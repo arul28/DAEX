@@ -5,10 +5,14 @@ import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentatio
 import { ChatDetailsText, formatChatErrorDetails, useChatTurnRetry } from "./chatCardPrimitives";
 import "./turnFailureCard.css";
 
-/** `icon`: the service the step goes to (GitHub's mark). `testId`: the button's. */
+/**
+ * `icon`: the service the step goes to (GitHub's mark). `testId`: the button's.
+ * `run`: a step that takes a moment and can fail: the button waits for it, and
+ * the message it resolves to shows on the card. One per card.
+ */
 export type TurnFailureAction =
   & { label: string; icon?: ReactNode; testId?: string; disabled?: boolean }
-  & ({ onClick: () => void } | { to: string });
+  & ({ onClick: () => void } | { to: string } | { run: () => Promise<string | null> });
 
 /**
  * A failed turn in the transcript: one quiet box in the chat's own ink.
@@ -68,6 +72,8 @@ export function TurnFailureCard({
   testId?: string;
 }) {
   const { retryPending, retryError, retry } = useChatTurnRetry(onRetry);
+  const runStep = actions.find((action): action is Extract<TurnFailureAction, { run: unknown }> => "run" in action);
+  const step = useChatTurnRetry(runStep?.run);
   const [detailsOpen, setDetailsOpen] = useState(false);
   // What the card already says isn't repeated under Details.
   const details = formatChatErrorDetails(
@@ -80,7 +86,11 @@ export function TurnFailureCard({
     <span className="ade-tfc-count" title={`Failed the same way ${repeatCount} times`}>×{repeatCount}</span>
   ) : null;
   const steps = actions.map((action, index) => (
-    <ActionButton key={action.label} action={action} primary={index === 0} />
+    <ActionButton
+      key={action.label}
+      action={action === runStep ? { ...action, disabled: action.disabled || step.retryPending, onClick: () => { void step.retry(); } } : action}
+      primary={index === 0}
+    />
   ));
   const quiet = (
     <span className="ade-tfc-quiet">
@@ -113,7 +123,7 @@ export function TurnFailureCard({
   );
   const under = (
     <>
-      {retryError ? <p role="alert" className="ade-tfc-error">{retryError}</p> : null}
+      {step.retryError ?? retryError ? <p role="alert" className="ade-tfc-error">{step.retryError ?? retryError}</p> : null}
       {detailsOpen && details ? <ChatDetailsText text={details} className="ade-tfc-details" /> : null}
     </>
   );
@@ -160,7 +170,7 @@ export function TurnFailureCard({
 function ActionButton({ action, primary }: { action: TurnFailureAction; primary: boolean }) {
   return "to" in action
     ? <RouteButton action={action} to={action.to} primary={primary} />
-    : <StepButton action={action} primary={primary} onClick={action.onClick} />;
+    : <StepButton action={action} primary={primary} onClick={"onClick" in action ? action.onClick : () => undefined} />;
 }
 
 /** A step that opens a page of the app; nothing outside the app's router (a detached view). */

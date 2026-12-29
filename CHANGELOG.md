@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.158] - 2026-12-29
+
+DAEX 1.2.158 brings per-computer sign-in for Antigravity and Codex across desktop, Web and iPhone, unlocks every DAEX Cloud iPhone capability on every plan, adds unified two-way workspace sync, and makes DAEX Web faster and sharper.
+
+### New
+
+- Sign in to Antigravity separately on each computer with browser sign-in on desktop, paste-code sign-in on remote computers, Web, iPhone and DAEX Cloud, and an optional Gemini API key for DAEX Cloud (#4214, #4226, #4233).
+- Sign in to Codex separately on each computer, including private terminal sign-in on DAEX Cloud, with per-computer Settings across desktop, Web and iPhone (#4202, #4208).
+- Unify cross-OS two-way workspace sync and lane-scoped borrowed runners across your computers and DAEX Cloud (#4209, #4230).
+- Use every DAEX Cloud iPhone capability on every plan, including Free, with per-second simulator credit billing and a separate monthly allowance for cloud install links and TestFlight builds (#4227).
+- DAEX Cloud Macs gain a side table and resilient builds that survive a full drive (#4224, #4228).
+- DAEX Free Models start on without asking first in the United States outside California when Global Privacy Control is off, and turning ads off keeps your drafted message in place with quick options to turn ads back on or pick another model (#4218).
+
+### Improved
+
+- Picking an agent gets it ready in the background and shows an initializing status while it prepares (#4221).
+- Simulators, emulators and the Cloud iPhone share one header row and one boot screen, and the Cloud iPhone streams direct WebRTC with faster boots, live build progress and a redesigned status card (#4219, #4222, #4229, #4234).
+- DAEX Web opens on the Twilight Sky theme by default, shows your cached lists immediately on reload, keeps your connection when switching projects and stops redrawing the whole page while typing (#4211, #4212, #4215).
+- Lead chats show a lighter footer, underline needs-you status and keep older helper failures in history (#4220, #4234).
+- Large git blobs are scanned for secrets on a worker thread so repositories stay responsive (#4231).
+
+### Fixed
+
+- Antigravity usage keeps showing remaining model pools when one pool reaches 0% (#4210).
+- DAEX Web keeps the prompt toolbar on screen, restores attached pictures and treats marked network first-load failures as waiting (#4213, #4225).
+- Proof captured by a helper on another computer now appears in the chat (#4216).
+- Cloud Macs wake faster and stop billing right after a stop, and lost Cloud iPhone job status responses recover without replaying jobs (#4203, #4217).
+- Unshown saved ads expire after 55 minutes so impressions count reliably (#4207).
+- Desktop reconnects to a Brain service that becomes ready after an installer timeout, and provider login IPC timeouts cover long-running actions (#4204, #4232).
+
+### iOS
+
+- Manage Antigravity and Codex sign-ins per computer in Settings, including optional DAEX Cloud Gemini keys (#4202, #4208, #4226, #4233).
+- Turning off Free Models ads keeps your typed message with quick buttons to turn ads back on, use OpenCode Zen or pick another model (#4218).
+- Simulators and Cloud iPhone share the unified header, boot screen and faster WebRTC live progress, and Lead chats underline needs-you status and show helper proof from other computers (#4216, #4219, #4220, #4222, #4227, #4234).
+
+### Windows
+
+- Claude SDK usage probes spawn off the Windows event loop to avoid stalls (#4206).
+
 ## [1.2.157] - 2026-12-28
 
 DAEX 1.2.157 lets you connect custom OpenAI-compatible and API key providers from desktop, Web and iPhone, name individual models and pick tested keys directly in chat.
@@ -3392,7 +3432,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.157...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.158...HEAD
+[1.2.158]: https://github.com/arul28/DAEX/compare/v1.2.157...v1.2.158
 [1.2.157]: https://github.com/arul28/DAEX/compare/v1.2.156...v1.2.157
 [1.2.156]: https://github.com/arul28/DAEX/compare/v1.2.155...v1.2.156
 [1.2.155]: https://github.com/arul28/DAEX/compare/v1.2.154...v1.2.155

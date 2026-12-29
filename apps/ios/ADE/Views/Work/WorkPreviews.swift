@@ -2137,6 +2137,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// A long reply to select, copy and comment on (long-press a part, then
   /// Select text or Comment on this part). Comments are kept on the phone.
   case chatComments = "chat-comments"
+  /// A sent turn that waits while its machine gets Codex for the first time:
+  /// "Initializing Codex…" with the percentage.
+  case chatAgentSetup = "chat-agent-setup"
   /// A chat whose agent started a swarm: the start card with its board button.
   case chatTeamStart = "chat-team-start"
   /// The team board over a made-up swarm: its Board, Members and Plan tabs.
@@ -2161,6 +2164,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   case androidViewer = "android-viewer"
   case appleViewer = "apple-viewer"
   case appleViewerControl = "apple-viewer-control"
+  /// The boot screen (`DeviceBootView`): a simulator, and a cloud iPhone an app builds for.
+  case appleViewerBooting = "apple-viewer-booting"
+  case cloudIphoneBooting = "cloud-iphone-booting"
   /// The simulator drawer's phone row: a running preview with no link yet,
   /// one opening, and one whose Expo SDK App Store Expo Go can't run.
   case expoPhone = "expo-phone"
@@ -2569,6 +2575,11 @@ enum ADEPreviewScreen: String, CaseIterable {
   case leadAtRest = "lead-at-rest"
   /// A chat of the Lead needs the person: the line says what it asks.
   case leadNeedsYou = "lead-needs-you"
+  /// A Lead at work with one floating pill (one row), with several (its status
+  /// goes above them), and its Chat Info with an old helper failure under Done.
+  case leadOnePill = "lead-one-pill"
+  case leadManyPills = "lead-many-pills"
+  case leadChatInfo = "lead-chat-info"
   /// Delete Lead: closed, one lane open, while it checks, after a failure, one
   /// chat of the main checkout unticked, chats that are not the Lead's, and 12 lanes.
   case leadDelete = "lead-delete"
@@ -2716,12 +2727,15 @@ struct ADEPreviewScreenHost: View {
         }
     case .androidViewer:
       AndroidDeviceViewer(laneId: WorkProofPreviewData.laneId, preview: .running)
-    case .appleViewer, .appleViewerControl:
+    case .cloudIphoneBooting:
+      CloudIphoneBootPreviewHost()
+    case .appleViewer, .appleViewerControl, .appleViewerBooting:
       AppleDeviceViewer(
         laneId: WorkProofPreviewData.laneId,
         preview: AppleDeviceViewerPreview(
           status: WorkProofPreviewData.toolChipsAppleStatus,
-          mode: screen == .appleViewerControl ? .controlling : .watching
+          mode: screen == .appleViewerControl ? .controlling : .watching,
+          starting: screen == .appleViewerBooting
         )
       )
     case .linuxDesktopCard:
@@ -2911,6 +2925,17 @@ struct ADEPreviewScreenHost: View {
       }
     case .chatComments:
       WorkThreadCommentsPreviewHost()
+    case .chatAgentSetup:
+      NavigationStack {
+        workPreviewChatSessionView(
+          transcript: WorkFreeModelsPreviewData.agentSetupTranscript,
+          provider: "codex",
+          providerSignInHost: WorkFreeModelsPreviewData.agentSetupMachine,
+          isStreaming: true
+        )
+      }
+      .environmentObject(WorkPreviewData.syncService)
+      .environmentObject(WorkPreviewData.dictationController)
     case .chatTeamStart:
       let _ = { WorkTeamBoardPreviewData.servedInPreview = true }()
       NavigationStack {
@@ -3352,6 +3377,15 @@ struct ADEPreviewScreenHost: View {
     case .leadPromotion: WorkLeadPromotionPreview()
     case .leadAtRest: NavigationStack { workLeadPreview(WorkListPreviewData.restingLeadId, status: "idle") }
     case .leadNeedsYou: NavigationStack { workLeadPreview("wl-lead-release", status: "active") }
+    case .leadOnePill: NavigationStack { workLeadPillsPreview(prBadge: nil) }
+    case .leadManyPills:
+      NavigationStack {
+        workLeadPillsPreview(prBadge: WorkChatPrBadgeModel(
+          label: "#412", title: "Ship the 2.0 release", state: "open", checksStatus: "passing",
+          checksReason: nil, reviewStatus: nil, updatedAt: WorkPreviewData.iso(minutesAgo: 4), stack: nil
+        ))
+      }
+    case .leadChatInfo: WorkLeadChatInfoPreview()
     case .leadDelete, .leadDeleteOpen, .leadDeleteChecking, .leadDeleteFailed, .leadDeleteMain, .leadDeleteStrangers, .leadDeleteNew, .leadDeleteMany, .leadDeleteOff, .leadDeleteAsleep, .leadDeleteChatsOnly:
       ADEColor.pageBackground.ignoresSafeArea()
         .sheet(isPresented: .constant(true)) { WorkLeadDeleteSheet(model: WorkListPreviewData.leadDeleteModel(screen)) }
@@ -5034,6 +5068,23 @@ struct WorkChatInfoPreviewHost: View {
     var sources: WorkChatSourceList?
   }
 
+  private static let eventWaits: WorkEventWaitSource = {
+    func at(_ hours: Double) -> String { Date().addingTimeInterval(hours * 3600).ISO8601Format() }
+    let json = """
+    [{"id":"w1","title":"Release PRs merged","event":"github.pr_merged","status":"waiting","match":"all",
+      "numbers":[1204,1207],"matched":[1204],"repo":"example/checkout","targetBranch":"main",
+      "prompt":"Tag the release and post the notes.","createdAt":"\(at(-2))","expiresAt":"\(at(70))"},
+     {"id":"w2","title":"CI on main","event":"github.workflow_run_completed","status":"failed","match":"all",
+      "workflow":"CI","branch":"main","error":"Check GitHub access and retry.",
+      "createdAt":"\(at(-1))","expiresAt":"\(at(20))"}]
+    """
+    return WorkEventWaitSource(
+      sessionId: "preview",
+      read: { try JSONDecoder().decode([AgentChatEventWait].self, from: Data(json.utf8)) },
+      cancel: { _ in }
+    )
+  }()
+
   private static let derived: Derived = {
     let options = WorkChatScrollBenchOptions.fromLaunchArguments()
     guard let path = options.transcriptPath else { return Derived() }
@@ -5067,6 +5118,7 @@ struct WorkChatInfoPreviewHost: View {
       onSelect: { _ in },
       onCancelScheduledWork: { _ in },
       onSetScheduledWorkPaused: { _ in },
+      eventWaitSource: Self.eventWaits,
       onStopTask: { _ in },
       proof: WorkProofPreviewData.turnArtifacts,
       onShowProof: {},
@@ -5564,6 +5616,25 @@ final class WorkFreeModelsPreviewMachine: ObservableObject, ProviderAccountsHost
 @MainActor
 enum WorkFreeModelsPreviewData {
   static let defaultFreeModelId = "opencode/opencode/big-pickle"
+
+  /// `chat-agent-setup`: any agent's download reads like OpenCode's here.
+  static let agentSetupMachine = WorkFreeModelsPreviewMachine(opencode: .downloading)
+
+  static let agentSetupTranscript: [WorkChatEnvelope] = {
+    func at(_ secondsAgo: TimeInterval, _ sequence: Int, _ event: WorkChatEvent) -> WorkChatEnvelope {
+      WorkChatEnvelope(
+        sessionId: "preview-chat-session",
+        timestamp: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-secondsAgo)),
+        sequence: sequence,
+        event: event
+      )
+    }
+    return [
+      at(4, 1, .userMessage(text: "Add a test for empty search terms", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+      at(3, 2, .status(turnStatus: "started", message: nil, turnId: "turn-1")),
+      at(3, 3, .systemNotice(kind: AgentChatNoticeKind.agentDownload.rawValue, message: "Initializing Codex", detail: nil, turnId: "turn-1", steerId: nil)),
+    ]
+  }()
 
   static var statusBlock: [String: Any] {
     ["nothingSignedIn": true, "everSignedIn": false, "preferredDefaultModelIds": [defaultFreeModelId]]
@@ -6840,6 +6911,24 @@ private struct CloudLaneStatesPreviewHost: View {
   }
 }
 
+/// `cloud-iphone-booting`: the real live viewer over a decoded `cloudPhone.status`
+/// of a phone that starts while an app builds for it.
+private struct CloudIphoneBootPreviewHost: View {
+  private static let answer = #"{"access":"on","supported":true,"phone":{"id":"preview-boot","state":"starting","device":"iphone"},"toolchains":[{"xcode":"27.2","sdk":"iOS 27.2","buildsBeforePhone":true}],"build":{"tool":"app_run","seconds":42,"line":"Compiling Swift source files (18/24): ContentView.swift","logLink":null}}"#
+
+  var body: some View {
+    if let status = try? JSONDecoder().decode(CloudIphoneStatus.self, from: Data(Self.answer.utf8)) {
+      CloudIphoneLiveViewer(
+        laneId: WorkProofPreviewData.laneId,
+        sessionId: "preview-cloud-iphone",
+        initialStatus: status,
+        syncService: WorkPreviewData.syncService,
+        previewStatus: status
+      )
+    }
+  }
+}
+
 /// `cloud-iphone-idle-*`: the real `CloudIphoneSheet`, presented as the chat
 /// presents it, over a model seeded with one decoded `cloudPhone.status`
 /// answer. No machine or account is read.
@@ -7156,7 +7245,8 @@ private struct WorkSponsoredDockRunningPreviewHost: View {
 }
 
 /// A free model that can't answer, as the transcript draws it: daily limit with
-/// Unlimited DeepSeek/GLM quick-switches + provider chips, Plus upgrade, and GitHub hold.
+/// Unlimited DeepSeek/GLM quick-switches + provider chips, Plus upgrade, GitHub hold and
+/// ads off, after the ads-off card a stopped send shows above the prompt box.
 struct WorkFreeModelErrorPreviewHarness: View {
   init() {
     _ = seedDaexFreeModelsPreviewAccount(leftPercent: 0)
@@ -7175,6 +7265,7 @@ struct WorkFreeModelErrorPreviewHarness: View {
 
   private var cards: [WorkEventCardModel] {
     [
+      card(WorkAdeFreeHeldRefusal.consent.rawValue, "Turn on \(Brand.name) Free Models first."),
       card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "You've used today's allowance for this model. It resets at midnight UTC. Keep coding right now with DeepSeek or GLM, or switch to your own provider."),
       card(WorkAdeFreeHeldRefusal.planRequired.rawValue, "This free model is included with \(Brand.name) Plus and above, along with 2× daily allowance.", modelId: "opencode/ade-free/gpt-6.2-sol"),
       card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used the smaller daily limit for this model. It resets at midnight UTC. Connect a GitHub account at least 30 days old in Settings to raise it, or switch to another free model or a provider you already have an account for."),
@@ -7184,6 +7275,7 @@ struct WorkFreeModelErrorPreviewHarness: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 16) {
+        WorkFreeModelsAdsOffCard(modelId: "opencode/ade-free/deepseek-v4.1-flash-1214", onTurnAdsOn: {}, onUseZen: {}, onOtherModels: {})
         ForEach(Array(cards.enumerated()), id: \.offset) { _, card in
           WorkTurnErrorBlockView(
             card: card,
@@ -7191,6 +7283,8 @@ struct WorkFreeModelErrorPreviewHarness: View {
             onSwitchModel: {},
             onPickProvider: { _ in },
             onSelectFreeModel: { _ in },
+            onTurnAdsOn: {},
+            onUseZen: {},
             onConnectGitHub: {}
           )
         }
@@ -7207,6 +7301,11 @@ struct WorkFreeModelErrorPreviewHarness: View {
 /// CLI error, expanded `Details`, and GitHub auth action).
 @MainActor
 private func workLeadPreview(_ leadId: String, status: String) -> some View {
+  workLeadPreviewSession(leadId, status: status)
+}
+
+@MainActor
+private func workLeadPreviewSession(_ leadId: String, status: String) -> WorkChatSessionView {
   let fixture = WorkListPreviewData.leadsFixture()
   let now = Date()
   // Run the same raw wake, diagnostics and reply through the Lead thread as
@@ -7255,6 +7354,98 @@ private func workLeadPreview(_ leadId: String, status: String) -> some View {
     now: now
   )
   return view
+}
+
+/// A Lead whose helper failed hours ago, with another one at work since.
+@MainActor
+private enum WorkLeadFailurePreviewData {
+  static let leadId = "wl-lead-release"
+  static let now = Date()
+
+  static let summaries: [String: AgentChatSessionSummary] = {
+    var summaries = WorkListPreviewData.leadsFixture().chatSummaries
+    summaries["wl-lead-3"]?.title = "Read the store rules"
+    summaries["wl-lead-3"]?.provider = "antigravity"
+    summaries["wl-lead-3"]?.model = "antigravity/claude-opus-5-5"
+    summaries["wl-lead-3"]?.modelId = nil
+    summaries["wl-lead-3"]?.idleSinceAt = nil
+    return summaries
+  }()
+
+  static let sessions: [TerminalSessionSummary] = WorkListPreviewData.leadsFixture().sessions.compactMap { row in
+    var row = row
+    switch row.id {
+    case leadId: row.currentTurnStartedAt = iso(4)
+    case "wl-lead-1": row.startedAt = iso(6)
+    case "wl-lead-2", "wl-lead-4": return nil
+    case "wl-lead-3":
+      row.title = "Read the store rules"
+      row.status = "failed"
+      row.runtimeState = "failed"
+      row.startedAt = iso(185)
+      row.lastTurnFailedAt = iso(182)
+      row.chatIdleSinceAt = nil
+    default: break
+    }
+    return row
+  }
+
+  static let roster = workChatChildRoster(
+    parentId: leadId, sessions: sessions, chatSummaries: summaries, workspaceMachineKey: nil, now: now
+  )
+  static let snapshots = workChatInfoSubagentsWithChildChats(
+    [], roster: roster, summary: { summaries[$0] }, now: now
+  )
+  static var settledAt: Date? {
+    guard let lead = sessions.first(where: { $0.id == leadId }) else { return nil }
+    return workLeadFailuresSettledAt(
+      session: lead, summary: nil, state: CanonicalSessionState(phase: .running),
+      latestOwnChildStartedAt: workLatestOwnChildStart(of: leadId, in: roster.childrenById.values, summaries: summaries)
+    )
+  }
+
+  private static func iso(_ minutesAgo: Double) -> String {
+    ISO8601DateFormatter().string(from: now.addingTimeInterval(-minutesAgo * 60))
+  }
+}
+
+@MainActor
+private func workLeadPillsPreview(prBadge: WorkChatPrBadgeModel?) -> some View {
+  var view = workLeadPreviewSession(WorkLeadFailurePreviewData.leadId, status: "active")
+  view.subagentSnapshots = WorkLeadFailurePreviewData.snapshots
+  let unresolved = WorkLeadFailurePreviewData.snapshots.filter {
+    $0.status == .failed && !workSubagentFailureIsSettled($0, settledAt: WorkLeadFailurePreviewData.settledAt)
+  }
+  view.leadFailureShortTag = unresolved.isEmpty ? nil : "\(unresolved.count) failed"
+  view.chatInfoPill = WorkChatInfoPillModel(running: 1, proof: 0)
+  view.onOpenChatInfo = {}
+  if let prBadge {
+    view.prBadge = prBadge
+    view.onOpenPrDetails = {}
+    view.onOpenSideChat = {}
+  }
+  return view
+}
+
+private struct WorkLeadChatInfoPreview: View {
+  @State private var expanded: Set<String> = []
+
+  var body: some View {
+    WorkChatInfoDetailsSheet(
+      sessionId: "preview-lead-chat-info",
+      subagentSnapshots: WorkLeadFailurePreviewData.snapshots,
+      managedChildIds: WorkLeadFailurePreviewData.roster.managedIds,
+      leadConfig: WorkLeadFailurePreviewData.sessions.first { $0.id == WorkLeadFailurePreviewData.leadId }?.lead,
+      failuresSettledAt: WorkLeadFailurePreviewData.settledAt,
+      scheduledWorkSnapshots: [],
+      scheduledWorkPaused: false,
+      nextWakeAt: nil,
+      provider: "antigravity",
+      expandedTaskIds: $expanded,
+      sessionModel: "antigravity/gemini-4-neon",
+      onSelect: { _ in }
+    )
+  }
 }
 
 private struct WorkLeadPromotionPreview: View {

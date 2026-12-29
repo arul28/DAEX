@@ -24,8 +24,8 @@ import { isAccountOwnedCopyKey } from "./accountOwnedCaches";
  *   a restore asked for then waits and runs the moment the account is known
  *   (`onPendingLaneCacheRestore`). A sign-out or another account drops the
  *   last one's lists.
- * - **The hosted web client** keeps none (a browser can be shared) and drops
- *   any an older build left.
+ * - **The hosted web client** keeps none here (its own store is
+ *   `webclient/sync/domainCache.ts`) and drops any an older build left.
  */
 
 const LANE_CACHE_STORAGE_PREFIX = "ade.laneCache.v1:";

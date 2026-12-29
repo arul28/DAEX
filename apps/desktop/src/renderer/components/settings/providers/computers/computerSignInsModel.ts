@@ -33,7 +33,7 @@ import { formatPiProviderLabel } from "../../../../../shared/modelRegistry";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine } from "../../../../../shared/whereScope";
 import { BRAND } from "../../../../../shared/brand";
 import { agoText } from "../cloud/adeCloudTime";
-import { GONE_COMPUTER_NAME, keyringWords, signInOriginName } from "../cloud/adeCloudSignInModel";
+import { GONE_COMPUTER_NAME, signInOriginName } from "../cloud/adeCloudSignInModel";
 import type { ProviderStatusView } from "../types";
 
 export type SignInComputer = {
@@ -170,7 +170,7 @@ export function computerWords(computer: SignInComputer): string {
 
 /** These sign in once on each computer: their login can't be copied. */
 export function signsInOnEach(provider: ProviderLoginProvider): boolean {
-  return provider === "claude" || provider === "codex" || provider === "copilot" || provider === "muse";
+  return provider === "claude" || provider === "codex" || provider === "antigravity" || provider === "copilot" || provider === "muse";
 }
 
 /** More names than this read as a count. */
@@ -208,7 +208,7 @@ function signInId(signIn: ProviderLoginSignIn): string {
 }
 
 export function signInsOf(status: ProviderLoginStatus | null, provider: ProviderLoginProvider): ProviderLoginSignIn[] {
-  if (!status || provider === "codex") return [];
+  if (!status || provider === "codex" || provider === "antigravity") return [];
   return status.signIns.filter((signIn) =>
     signIn.provider === provider
     && !isClaudePassKey(signIn.key)
@@ -318,7 +318,7 @@ function unaskedRow(
 function cloudRow(provider: ProviderLoginProvider, computer: SignInComputer, account: ProviderLoginStatus | null, names: Names): ComputerRow {
   const row = (held: HeldAccount[], why: ComputerGap | null): ComputerRow => ({ computer, held, gap: why, lastKnown: false });
   if (!account) return row([], gap("checking", "Checking"));
-  if (provider === "claude") return row([], gap("none", "Sign in on each Cloud computer"));
+  if (provider === "claude" || provider === "antigravity") return row([], gap("none", "Sign in on each Cloud computer"));
   if (provider === "codex") {
     const savedKey = Object.entries(account.cloud.inUse).some(([place, key]) =>
       key === "key" && (place === provider || place.startsWith(`${provider}:`)));
@@ -435,23 +435,7 @@ function askedRow(
     return row([found ? heldSignIn(found, `Copied from ${inSentence(names(found))}`) : unnamed("Copied from your account", null)], null);
   }
   if (state === "os_store") {
-    const here = computerWords(computer);
-    const isThis = computer.kind === "this";
-    // agy keeps its login, email included, in the OS store, which DAEX reads only on a click there (macOS asks first).
-    const store = entry.keychain?.store ?? null;
-    // agy named it (`agy login --status`): the account, by its address, the same row as its copies elsewhere.
-    const named = entry.keychain?.account?.trim() || null;
-    if (named) {
-      return row([{
-        id: accountIdIn(provider, "", { email: named, id: null }), kind: "account", name: named, group: null, keys: [], ...cameBy(null),
-        note: `Kept in ${isThis ? keyringWords(store).where : `${here}'s ${keyringWords(store).name}`}.`,
-      }], null);
-    }
-    return row([unnamed(null, provider === "antigravity"
-      ? (isThis
-          ? `Kept in ${keyringWords(store).where}, which ${BRAND.NAME} opens only when you ask.`
-          : `Kept in ${here}'s ${keyringWords(store).name}, which ${BRAND.NAME} opens only when you ask. To see the account, choose Show account in ${BRAND.NAME} on ${here}.`)
-      : `Only on ${here}.`)], null);
+    return row([unnamed(null, `Only on ${computerWords(computer)}.`)], null);
   }
   if (state === "from_saved_key") {
     return row([SAVED_KEY], null);

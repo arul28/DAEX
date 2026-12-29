@@ -6,12 +6,12 @@ import { extractError } from "../../../lib/format";
 import { resolveChatRuntimeProvider } from "../../../lib/nativeLaunchControls";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../../state/cloudModelCatalog";
-import { askAdeFreeModelsConsentAnswer } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
+import { askAdeFreeModelsConsentAnswer, toastFreeModelsAdsOff } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { ModelPicker } from "../../shared/ModelPicker/ModelPicker";
 import { cn } from "../../ui/cn";
 import { Banner } from "../../ui/notice";
 
-/** The model a switch asked for. `declined`: they said no to DAEX Free Models on the way, so the server started another free model. */
+/** The model a switch asked for. `declined`: ads are off for the account, so the server started another free model. */
 export type CloudSignInModelChoice = { modelId: string; label: string; declined: boolean };
 
 /**
@@ -114,6 +114,12 @@ export function CloudSignInModelSwitcher({
     if (!trimmed || trimmed === currentModelId || busy || (cli && isAdeFreeModelId(trimmed))) return;
     setBusy(true);
     setError(null);
+    // These routes run the model asked for, so after a no the sign-in stays as it is.
+    const agreed = async (): Promise<boolean> => {
+      const consent = await askAdeFreeModelsConsentAnswer();
+      if (consent === "declined") toastFreeModelsAdsOff("Pick another model, or turn ads on.");
+      return consent === "granted";
+    };
     try {
       const switchCall = window.ade?.cloud?.launchSwitchModel;
       const freeCall = window.ade?.cloud?.launchFreeModel;
@@ -126,13 +132,10 @@ export function CloudSignInModelSwitcher({
       // the exact server-default free model (never silently launch a different model).
       const matchesLegacyFreeDefault = Boolean(freeModelId && trimmed === freeModelId);
       if ((!answer || (!answer.ok && answer.code === "unsupported")) && matchesLegacyFreeDefault && freeCall) {
-        let freeAnswer = await freeCall({ launchId });
-        let consent: string | null = null;
-        // After a saved no, this route moves the chat to OpenCode Zen's free model instead.
+        let freeAnswer = await freeCall({ launchId, modelId: trimmed });
         if (!freeAnswer.ok && freeAnswer.code === "free_models_consent") {
-          consent = await askAdeFreeModelsConsentAnswer();
-          if (!consent) return;
-          freeAnswer = await freeCall({ launchId });
+          if (!(await agreed())) return;
+          freeAnswer = await freeCall({ launchId, modelId: trimmed });
         }
         if (!freeAnswer.ok) {
           setError(freeAnswer.message);
@@ -141,7 +144,7 @@ export function CloudSignInModelSwitcher({
         onSwitched({
           modelId: trimmed,
           label: freeModelLabel?.trim() || labelForModel(trimmed),
-          declined: consent === "declined",
+          declined: false,
         });
         return;
       }
@@ -151,8 +154,7 @@ export function CloudSignInModelSwitcher({
       }
 
       if (!answer.ok && answer.code === "free_models_consent" && isAdeFreeModelId(trimmed)) {
-        // This route runs only the model asked for, so after a no the sign-in stays as it is.
-        if (await askAdeFreeModelsConsentAnswer() !== "granted") return;
+        if (!(await agreed())) return;
         answer = await switchCall!({ launchId, provider, modelId: trimmed });
       }
 

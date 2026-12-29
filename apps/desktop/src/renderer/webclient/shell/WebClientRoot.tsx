@@ -1,10 +1,12 @@
 import { createAccountSentPromptHistory, SentPromptHistoryContext } from "../../components/chat/chatPromptHistory";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountScope } from "../../state/accountScopedStorage";
 import { isRestingAdeCloudMachine } from "../../state/adeCloudLaneIndex";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseDeeplink, type DeeplinkTarget } from "../../../shared/deeplinks";
 import type { WebClientEnvironmentRecord, WebRelayAccess, AdeSyncClient } from "../sync";
 import type { OpenProjectBinding } from "../../../shared/types";
-import { clearDpopSecretHashCache, WebClientEnvStore } from "../sync";
+import { clearDpopSecretHashCache, sharedWebDomainCache, WebClientEnvStore } from "../sync";
 import {
   browserAccountIsSignedIn,
   type BrowserAccountClient,
@@ -138,6 +140,13 @@ async function loadAppRoot(
 }
 
 const ACCOUNT_LEASE_CHECK_INTERVAL_MS = 30_000;
+
+// The shell can open the new account's copy before this signal comes. A clear
+// then would turn the saved lists off until the next load.
+registerAccountOwnedCache("webDomainCache", () => {
+  const cache = sharedWebDomainCache();
+  if (cache.getActiveOwnerUserId() !== accountScope()) void cache.clearAll();
+});
 
 function accountEnvironmentOwner(snapshot: BrowserAccountSnapshot): string | null {
   return browserAccountIsSignedIn(snapshot.state) ? snapshot.userId : null;
@@ -325,10 +334,13 @@ export function WebClientRoot({
     options?: { preserveOnError?: boolean },
   ): Promise<WebClientEnvironmentRecord[] | null> => {
     const ownerUserId = accountEnvironmentOwner(snapshot);
-    // Cached project names are account data too: drop another account's before
-    // this one's recents are allowed to paint.
+    // Cached project names and domain snapshots are account data too: drop
+    // another account's before this one's recents or domains are allowed to paint.
     try {
-      await catalogStore.pruneMachineCatalogs(ownerUserId);
+      await Promise.all([
+        catalogStore.pruneMachineCatalogs(ownerUserId),
+        sharedWebDomainCache().hydrate(ownerUserId),
+      ]);
     } catch {
       // Without browser storage there is nothing cached to leak.
     }
@@ -671,6 +683,7 @@ export function WebClientRoot({
 
   useEffect(() => accountClient.onSessionCleared(() => {
     clearDpopSecretHashCache();
+    void sharedWebDomainCache().clearAll();
   }), [accountClient]);
 
   useEffect(() => {

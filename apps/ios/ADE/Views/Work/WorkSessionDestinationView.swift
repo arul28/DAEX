@@ -299,6 +299,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   var shouldSuppressDomainHydrationNotices: Bool
   var remoteChatConnectionId: ObjectIdentifier?
   var remoteLinkRevision: UInt64 = 0
+  var proofPeerLinks: Set<String> = []
   var hostDisplayName: String?
   /// Explicit target project on the workspace owner for `chat.modelCatalog`
   /// when this chat belongs to another project/checkout or an account project
@@ -557,6 +558,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       shouldSuppressDomainHydrationNotices: syncService.shouldSuppressDomainHydrationNotices,
       remoteChatConnectionId: remoteConnection.map(ObjectIdentifier.init),
       remoteLinkRevision: remoteConnection?.linkRevision ?? 0,
+      proofPeerLinks: personalChat ? [] : syncService.proofPeerLinks,
       hostDisplayName: remoteConnection?.hostName ?? syncService.hostName,
       modelPickerCatalogProject: modelPickerCatalogProject,
       modelPickerUsesPersonalScope: botChatActive && syncService.isAccountProjectScope,
@@ -844,6 +846,8 @@ private final class WorkDestinationRefreshTimestamps {
   /// Proof ids already observed in transcript frames for the current owner so
   /// streaming frames only trigger a refresh when a brand-new proof id appears.
   var seenFrameProofIds: Set<String> = []
+  /// Cited ids that no connected computer had, asked again when one connects.
+  var proofIdsNotFound: Set<String> = []
   /// See `WorkSessionDestinationContent.firstLinkAttemptRuns`.
   var linkAttemptEnded = false
   /// The chat's computer has answered for its details since this page opened.
@@ -1401,9 +1405,11 @@ struct WorkSessionDestinationContent: View {
   /// again when the account's live phone changes and after each turn (a turn
   /// is when a chat takes the phone); nil with none.
   @State var sponsoredHeldPhoneId: String?
-  /// Resumes the suspended `sendMessage` call once the user resolves or dismisses the tracking-off recovery sheet.
-  @State var trackingOffRecoveryContinuation: CheckedContinuation<Bool, Never>? = nil
-  @State var trackingOffRecoveryPresented = false
+  /// The DAEX Free Models sheet a send opened; `sendMessage` waits for its answer.
+  @State var freeModelsAsk: WorkCloudFreeModelsAsk?
+  @State var askingFreeModels = false
+  /// The DAEX Free Model a send stopped on because ads are off (`WorkFreeModelsAdsOffCard`).
+  @State var adsOffModelId: String?
   /// Counts this chat's finished turns, so the held phone is read again after each.
   @State private var sponsoredTurnsEnded = 0
   // Last non-nil summary this mounted instance ever observed. The composer's
@@ -1623,10 +1629,14 @@ struct WorkSessionDestinationContent: View {
   var proofRefreshKey: String {
     guard !personalChat else { return "personal:\(sessionId)" }
     let owner = syncInputs.proofOwnerKey.map { "\($0.machineKey)|\($0.ownerScope)|\($0.sessionId)" } ?? "none"
-    let connToken = syncInputs.isRemoteMachineChat
+    return "\(sessionId)|\(owner)|\(isLiveAndReachable)|\(syncInputs.supportsProofList)|\(syncInputs.savedCloudCopyAccountKey ?? "")|\(chatConnectionToken)"
+  }
+
+  /// Changes with each connection to the chat's computer, a brief flap too.
+  var chatConnectionToken: String {
+    syncInputs.isRemoteMachineChat
       ? (syncInputs.remoteChatConnectionId.map { String(describing: $0) } ?? "none") + ":" + String(syncInputs.remoteLinkRevision)
       : String(syncInputs.connectionGeneration)
-    return "\(sessionId)|\(owner)|\(isLiveAndReachable)|\(syncInputs.supportsProofList)|\(syncInputs.savedCloudCopyAccountKey ?? "")|\(connToken)"
   }
 
   @MainActor
@@ -1840,23 +1850,74 @@ struct WorkSessionDestinationContent: View {
     return state.lists(summary.modelId ?? "") || state.lists(summary.model) ? state : nil
   }
 
-  /// Resolves whether an outgoing send will actually run on a sponsored DAEX
-  /// Free Model: idle or resting-cloud sends carry any held model pick, whereas
-  /// active-turn steers still run on the active turn's model.
-  func sponsoredFreeModelsForOutgoingSend(useSteer: Bool) -> CloudFreeModelsState? {
-    guard let state = accountCloud.account?.freeModels, state.available, state.granted else { return nil }
+  /// The DAEX Free Model an outgoing send would run on: idle or resting-cloud
+  /// sends carry any held model pick, whereas active-turn steers still run on
+  /// the active turn's model. Nil also while the GitHub rule holds it (the line
+  /// above the prompt box says so) or the chat reports to a parent: the server's
+  /// or the computer's own refusal answers those. The model's own id says it is
+  /// one also before the account is read, and where it can't run them.
+  func freeModelForOutgoingSend(useSteer: Bool) -> String? {
+    let state = accountCloud.account?.freeModels
+    guard state?.locked == nil else { return nil }
     let summary = useSteer
       ? composerChatSummary
       : workSummaryShowingHeldPick(composerChatSummary, heldModelPick(for: sessionId))
-    guard let summary else { return nil }
-    return state.lists(summary.modelId ?? "") || state.lists(summary.model) ? state : nil
+    guard let summary,
+          !workChatReportsToParent(spawnKind: summary.spawnKind, parentSessionId: summary.orchestrationParentSessionId)
+    else { return nil }
+    return [summary.modelId ?? "", summary.model].first { state?.lists($0) == true || workIsAdeFreeModel($0) }
   }
 
-  func finishTrackingOffRecovery(shouldSend: Bool) {
-    let continuation = trackingOffRecoveryContinuation
-    trackingOffRecoveryContinuation = nil
-    trackingOffRecoveryPresented = false
-    continuation?.resume(returning: shouldSend)
+  /// The DAEX Free Model that stops an outgoing send until the person answers:
+  /// ads not agreed to, tracking not allowed on this iPhone, or a place they don't run in. The
+  /// server may know this chat from another device where all of that holds, so the phone decides.
+  /// Before the account is read, tracking alone does.
+  func freeModelHoldingSend(useSteer: Bool) -> String? {
+    guard let modelId = freeModelForOutgoingSend(useSteer: useSteer) else { return nil }
+    let tracking = CloudSponsoredStore.shared.tracking
+    let goes = accountCloud.account?.freeModels.map { $0.available && workFreeModelsSendStep($0, tracking: tracking, turningOn: false) == .send }
+      ?? (tracking == CloudSponsoredTracking.authorized)
+    return goes ? nil : modelId
+  }
+
+  /// Asks what `modelId` needs (`NewChatCloudPick.askFreeModelsIfNeeded`).
+  /// False: nothing is sent, and the message stays in the box.
+  @MainActor
+  func askFreeModels(_ modelId: String, turningOn: Bool = false) async -> Bool {
+    guard !askingFreeModels else { return false }
+    askingFreeModels = true
+    defer { askingFreeModels = false }
+    let answer = await NewChatCloudPick.askFreeModelsIfNeeded(
+      modelId: modelId, modelName: prettyWorkChatModelName(modelId), turningOn: turningOn, cloudStore: accountCloud,
+      zenModelId: { workFreeModelFallbackDefaultId }, into: $freeModelsAsk
+    )
+    switch answer {
+    case .send:
+      adsOffModelId = nil
+      return true
+    case .sendOn(let zen):
+      adsOffModelId = nil
+      return await selectModel(zen)
+    case .adsOff:
+      adsOffModelId = modelId
+      return false
+    case .stop(let message):
+      if let message { errorMessage = message }
+      return false
+    }
+  }
+
+  /// Turn ads on: whether the stopped message may go now.
+  @MainActor
+  func turnFreeModelAdsOn() async -> Bool {
+    // Not held any more (another model, turned on elsewhere): the send decides.
+    guard let modelId = freeModelForOutgoingSend(useSteer: false) else { return true }
+    return await askFreeModels(modelId, turningOn: true)
+  }
+
+  func cancelFreeModelsAsk() {
+    freeModelsAsk?.answer(nil)
+    freeModelsAsk = nil
   }
 
   var sessionCloudMachineKey: String? {
@@ -2697,6 +2758,21 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
+  /// On a Lead's chat, the instant before which a helper's failure is history.
+  private var leadFailuresSettledAt: Date? {
+    guard chatLead != nil, let session else { return nil }
+    let roster = effectiveChatChildRoster.withLiveRows(liveLeadChildren)
+    return workLeadFailuresSettledAt(
+      session: session,
+      summary: composerChatSummary,
+      state: workCanonicalSessionState(session: session, summary: composerChatSummary, now: Date()),
+      latestOwnChildStartedAt: workLatestOwnChildStart(
+        // By id: a helper this open chat just started is in no list yet.
+        of: sessionId, in: roster.childrenById.values, summaries: roster.summaries, archivedIds: roster.archivedIds
+      )
+    )
+  }
+
   /// Chat Info over this chat's own transcript snapshot. Shared by the sheet and
   /// the pane so the two can never show different rosters.
   @ViewBuilder
@@ -2720,6 +2796,7 @@ struct WorkSessionDestinationContent: View {
       subagentSnapshots: subagentSnapshots,
       managedChildIds: effectiveChatChildRoster.managedIds,
       leadConfig: chatLead,
+      failuresSettledAt: leadFailuresSettledAt,
       managedLaneNamesById: managedLaneNamesById,
       scheduledWorkSnapshots: scheduledWorkSnapshots,
       scheduledWorkPaused: composerChatSummary?.scheduledWorkPaused == true,
@@ -2734,6 +2811,7 @@ struct WorkSessionDestinationContent: View {
       onSelect: handleSubagentSelection,
       onCancelScheduledWork: scheduledWorkCancelAction,
       onSetScheduledWorkPaused: scheduledWorkPauseAction,
+      eventWaitSource: eventWaitSource,
       onStopTask: stopTaskAction,
       proof: personalChat ? [] : artifacts,
       hasProofCitations: !personalChat && hasProofCitations,
@@ -3504,6 +3582,30 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
+  /// Nil while the chat's computer is away (a read would only fail, or wake
+  /// it), and on a computer older than event waits.
+  private var eventWaitSource: WorkEventWaitSource? {
+    guard hostReachable, syncService.canInvokeChatRemoteAction("chat.listEventWaits", sessionId: sessionId) else {
+      return nil
+    }
+    return WorkEventWaitSource(
+      sessionId: sessionId,
+      connection: chatConnectionToken,
+      read: { try await syncService.listEventWaits(sessionId: sessionId) },
+      cancel: eventWaitCancelAction
+    )
+  }
+
+  private var eventWaitCancelAction: (@MainActor (AgentChatEventWait) async throws -> Void)? {
+    guard !isReadOnlyQuickLook,
+          syncService.canInvokeChatRemoteAction("chat.cancelEventWait", sessionId: sessionId) else {
+      return nil
+    }
+    return { wait in
+      try await syncService.cancelEventWait(sessionId: sessionId, id: wait.id)
+    }
+  }
+
   private var scheduledWorkPauseAction: (@MainActor (Bool) async -> Void)? {
     guard !isTerminalSession,
           syncService.canInvokeChatRemoteAction("chat.setScheduledWorkPaused", sessionId: sessionId) else {
@@ -3698,20 +3800,7 @@ struct WorkSessionDestinationContent: View {
       // downward swipe, so pulling down at the top of the thread (to load
       // older messages) closed the chat. Back is the button or the edge swipe.
       .adeAnalyticsScreen(.workSession)
-      .sheet(
-        isPresented: $trackingOffRecoveryPresented,
-        onDismiss: { finishTrackingOffRecovery(shouldSend: false) }
-      ) {
-        WorkTrackingOffRecoverySheet(
-          onSwitchToOpenCodeZen: {
-            let switched = await selectModel(workFreeModelFallbackDefaultId)
-            finishTrackingOffRecovery(shouldSend: switched)
-          },
-          onAuthorized: {
-            finishTrackingOffRecovery(shouldSend: true)
-          }
-        )
-      }
+      .workCloudFreeModelsAsk($freeModelsAsk)
       .sheet(item: $fullscreenImage) { image in
         WorkFullscreenImageView(image: image)
       }
@@ -3900,6 +3989,7 @@ struct WorkSessionDestinationContent: View {
       headerMenuPrLookupKey: column.wrappedValue.headerMenuPrLookupKey,
       pollingKey: column.wrappedValue.pollingKey,
       proofRefreshKey: column.wrappedValue.proofRefreshKey,
+      proofPeerLinks: column.wrappedValue.syncInputs.proofPeerLinks,
       proofOwnerKey: column.wrappedValue.syncInputs.proofOwnerKey,
       artifactDrawerPresented: column.wrappedValue.artifactDrawerPresented,
       threadCommentsRefreshKey: column.wrappedValue.threadCommentsRefreshKey,
@@ -3957,6 +4047,7 @@ struct WorkSessionDestinationContent: View {
         Task { await column.wrappedValue.refreshSessionRowFromLocalStore() }
       },
       onProofRefresh: { await column.wrappedValue.handleProofRefreshTrigger() },
+      onProofPeerConnected: { column.wrappedValue.handleProofPeerConnected() },
       onProofInvalidation: { owner in
         let chat = column.wrappedValue
         guard chat.currentProofOwnerKey == owner, chat.isLiveAndReachable, chat.syncInputs.supportsProofList else { return }
@@ -4147,7 +4238,7 @@ struct WorkSessionDestinationContent: View {
     // The unsubscribe task below outlives this view: it holds these, not the view.
     let syncService = self.syncService
     let sessionId = self.sessionId
-    finishTrackingOffRecovery(shouldSend: false)
+    cancelFreeModelsAsk()
     if chatDestinationVisible {
       chatDestinationVisible = false
       syncService.noteChatDestinationDisappeared(sessionId: sessionId)
@@ -4841,6 +4932,7 @@ struct WorkSessionDestinationContent: View {
     actions.onSendWithCompaction = { text, attachments, mode, enabled in
       await sendMessage(text, attachments: attachments, deliveryMode: mode, compactFirst: enabled)
     }
+    actions.onTurnFreeModelAdsOn = { await turnFreeModelAdsOn() }
     actions.onSteerPlainText = { text in await steerPlainText(text) }
     actions.onInterrupt = interruptSession
     actions.onRestoreCancelledQueue = restoreCancelledQueueAction
@@ -5039,6 +5131,7 @@ struct WorkSessionDestinationContent: View {
       toolsRelay: toolsRelay
     )
     chatView.composerSync = syncInputs.composer
+    chatView.providerSignInCloudInstanceId = providerSignInCloudInstanceId
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
     if chatView.leadConfig != nil {
@@ -5046,15 +5139,12 @@ struct WorkSessionDestinationContent: View {
       let canonical = workCanonicalSessionState(session: session, summary: composerChatSummary, now: now)
       let interrupted = session.lastTurnInterrupted == true || composerChatSummary?.lastTurnInterrupted == true
       let leadOwnFailed = canonical.phase == .failed && !interrupted
-      let leadRecoveryAt: Date? = (!leadOwnFailed && !interrupted)
-        ? workParsedDate(composerChatSummary?.idleSinceAt ?? session.chatIdleSinceAt)
-        : nil
-      let unresolvedFailedHelpers = workChatInfoSubagents(subagentSnapshots).filter { helper in
-        guard helper.status == .failed else { return false }
-        if let leadRecoveryAt, let updatedAt = workParsedDate(helper.updatedAt), leadRecoveryAt > updatedAt {
-          return false
-        }
-        return true
+      // Child chats only, as on desktop: a native subagent's failure goes
+      // straight back to the Lead's own turn.
+      let settledAt = leadFailuresSettledAt
+      let unresolvedFailedHelpers = subagentSnapshots.filter {
+        $0.status == .failed && workChatInfoChildSessionId($0) != nil
+          && !workSubagentFailureIsSettled($0, settledAt: settledAt)
       }
       chatView.leadStatusNote = session.statusNote
       chatView.leadWaitsLine = workSessionWaitsLine(session: session, summary: composerChatSummary, now: now)
@@ -5083,6 +5173,9 @@ struct WorkSessionDestinationContent: View {
     chatView.cloudHeld = cloudHeldThread(frame: thread.frame)
     chatView.sponsoredInstanceId = sponsoredInstanceId
     chatView.sponsoredFreeModels = sponsoredFreeModels
+    chatView.adsOffModelId = WorkFreeModelsAdsOffCard.shows(
+      stoppedOn: adsOffModelId, modelId: freeModelForOutgoingSend(useSteer: false), freeModels: syncInputs.account.freeModels
+    ) ? adsOffModelId : nil
     chatView.sponsoredHoldsPhone = sponsoredHeldPhoneId != nil || CloudSponsoredStore.shared.recentPhoneId(chatId: sessionId) != nil
     chatView.sponsoredChatTitle = composerChatSummary?.title ?? session.title
     chatView.modelPickerCloudCatalog = restingCloudModelCatalog
@@ -5731,7 +5824,23 @@ struct WorkSessionDestinationContent: View {
   /// project on this one from that project.
   @MainActor
   func loadThisChatArtifact(_ artifact: ComputerUseArtifactSummary, _ intent: WorkArtifactLoadIntent) async {
-    if readsProofFromScoutHome {
+    let ownsIt = ownsProofFile(artifact.id)
+    if !ownsIt, let owner = syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: artifact.id) {
+      await SyncFleetTaskRoute.$chat.withValue(owner.place) {
+        await loadArtifactContent(artifact, intent)
+      }
+      if case .error = artifactContent[artifact.id],
+         await syncService.proofWasDeleted(owner, sessionId: sessionId),
+         syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: artifact.id) == owner {
+        searchAgainForProof(artifact.id)
+      }
+    } else if !ownsIt, !readsProofFromScoutHome, citedProofArtifacts[artifact.id] != nil,
+              syncService.chatProofRoute(for: sessionId) != nil,
+              syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: artifact.id) == nil {
+      // Its computer was removed from this phone. The chat's own computer never
+      // had this file, so it is not asked for it.
+      searchAgainForProof(artifact.id)
+    } else if readsProofFromScoutHome {
       await SyncFleetTaskRoute.$botChat.withValue(sessionId) {
         await loadArtifactContent(artifact, intent)
       }
@@ -5748,6 +5857,34 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
+  /// The chat's own list has this proof, and its computer has the file.
+  private func ownsProofFile(_ artifactId: String) -> Bool {
+    artifacts.contains { $0.id == artifactId && $0.fileIsGone != true }
+  }
+
+  /// Shows the copy of a proof that another computer has.
+  @MainActor
+  private func citeProofElsewhere(_ owner: WorkProofOwner) {
+    let id = owner.artifact.id
+    // The Proof sheet can have asked the chat's own computer, which has only
+    // the record: that read, or its error, is not this copy's.
+    if citedProofArtifacts[id] == nil {
+      artifactContentLoadTasks.removeValue(forKey: id)?.cancel()
+      if case .error = artifactContent[id] { removeArtifactContent(for: id) }
+    }
+    citedProofArtifacts[id] = owner.artifact
+  }
+
+  /// The computer that held a cited proof has it no more: its card starts over.
+  @MainActor
+  private func searchAgainForProof(_ artifactId: String) {
+    WorkProofOwners.shared.forget(artifactId)
+    citedProofArtifacts.removeValue(forKey: artifactId)
+    workRemoveLoadedArtifactTempFile(artifactContent[artifactId])
+    removeArtifactContent(for: artifactId)
+    proofRetryGeneration &+= 1
+  }
+
   /// A scout's chat: its proof is on the scout's home.
   var readsProofFromScoutHome: Bool { syncService.botChatId(for: sessionId) != nil }
 
@@ -5760,6 +5897,7 @@ struct WorkSessionDestinationContent: View {
     cleanupLoadedArtifactContent()
     missingProofErrors.removeAll()
     refreshTimestamps.seenFrameProofIds.removeAll()
+    refreshTimestamps.proofIdsNotFound.removeAll()
     lastArtifactRefreshAt = .distantPast
     artifactRefreshError = nil
     if let newOwner, let cached = WorkChatProofMetadataCache.shared.cachedEntry(for: newOwner) {
@@ -5790,6 +5928,22 @@ struct WorkSessionDestinationContent: View {
     }
 
     await refreshArtifacts(force: isSubsequentChange)
+  }
+
+  /// Another computer connected: it may hold a cited proof that nobody had, or
+  /// one whose file did not load while that computer was away.
+  @MainActor
+  func handleProofPeerConnected() {
+    guard !personalChat else { return }
+    let failed = artifactContent.filter { id, content in
+      guard case .error = content else { return false }
+      return syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: id) != nil
+    }.map(\.key)
+    guard !failed.isEmpty || !refreshTimestamps.proofIdsNotFound.isEmpty else { return }
+    for id in failed { removeArtifactContent(for: id) }
+    for id in refreshTimestamps.proofIdsNotFound { missingProofErrors.removeValue(forKey: id) }
+    refreshTimestamps.proofIdsNotFound.removeAll()
+    proofRetryGeneration &+= 1
   }
 
   /// Opening the Proof sheet refreshes if an earlier attempt failed or if the
@@ -5825,7 +5979,7 @@ struct WorkSessionDestinationContent: View {
     guard !personalChat else { return }
     let trimmedId = artifactId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedId.isEmpty else { return }
-    if artifacts.contains(where: { $0.id == trimmedId }) || citedProofArtifacts[trimmedId] != nil {
+    if ownsProofFile(trimmedId) || citedProofArtifacts[trimmedId] != nil {
       missingProofErrors.removeValue(forKey: trimmedId)
       return
     }
@@ -5842,10 +5996,17 @@ struct WorkSessionDestinationContent: View {
     if let cached = syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: trimmedId) {
       guard currentProofOwnerKey == requestOwnerKey else { return }
       missingProofErrors.removeValue(forKey: trimmedId)
-      if !artifacts.contains(where: { $0.id == trimmedId }) {
+      if !ownsProofFile(trimmedId) {
         WorkChatProofMetadataCache.shared.storeCitedArtifact(cached, for: requestOwnerKey)
         citedProofArtifacts[trimmedId] = cached
       }
+      return
+    }
+
+    // Another computer is known to hold it: nobody is asked.
+    if let owner = syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: trimmedId) {
+      missingProofErrors.removeValue(forKey: trimmedId)
+      citeProofElsewhere(owner)
       return
     }
 
@@ -5863,16 +6024,19 @@ struct WorkSessionDestinationContent: View {
       guard !Task.isCancelled, currentProofOwnerKey == requestOwnerKey else { return }
       // A change can queue a trailing read after this card joined the first
       // one. Give that read a chance to satisfy every newly cited id.
-      if !artifacts.contains(where: { $0.id == trimmedId }), cache.hasInFlightList(for: requestOwnerKey) {
+      if !ownsProofFile(trimmedId), cache.hasInFlightList(for: requestOwnerKey) {
         await refreshArtifacts(force: false)
         guard !Task.isCancelled, currentProofOwnerKey == requestOwnerKey else { return }
       }
-      if artifacts.contains(where: { $0.id == trimmedId }) {
+      if ownsProofFile(trimmedId) {
         missingProofErrors.removeValue(forKey: trimmedId)
         return
       }
       // Avoid fanning out a timed-out list into one more timeout per image.
-      if artifactRefreshError != nil { return }
+      if let artifactRefreshError {
+        await findProofElsewhere(trimmedId, ownAnswer: .failed(artifactRefreshError), requestOwnerKey: requestOwnerKey)
+        return
+      }
       if let cached = syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: trimmedId) {
         missingProofErrors.removeValue(forKey: trimmedId)
         WorkChatProofMetadataCache.shared.storeCitedArtifact(cached, for: requestOwnerKey)
@@ -5892,7 +6056,7 @@ struct WorkSessionDestinationContent: View {
       switch outcome {
       case .found(let found):
         missingProofErrors.removeValue(forKey: trimmedId)
-        if !artifacts.contains(where: { $0.id == trimmedId }) {
+        if !ownsProofFile(trimmedId) {
           citedProofArtifacts[trimmedId] = found
         }
       case .notFound:
@@ -5900,18 +6064,66 @@ struct WorkSessionDestinationContent: View {
         // if the citation reappears after new proof is filed, and do not flag
         // a transport retry error.
         missingProofErrors.removeValue(forKey: trimmedId)
+        await findProofElsewhere(trimmedId, ownAnswer: .absent, requestOwnerKey: requestOwnerKey)
       case .unsupported:
-        missingProofErrors[trimmedId] = proofUnsupportedMessage()
+        await findProofElsewhere(trimmedId, ownAnswer: .failed(proofUnsupportedMessage()), requestOwnerKey: requestOwnerKey)
       case .unavailable:
-        if savedCloudCopyAccountKey == nil, !syncInputs.hostIsConnecting {
-          missingProofErrors[trimmedId] = proofUnavailableMessage()
-        }
+        let shows = savedCloudCopyAccountKey == nil && !syncInputs.hostIsConnecting
+        await findProofElsewhere(
+          trimmedId,
+          ownAnswer: .failed(shows ? proofUnavailableMessage() : nil),
+          requestOwnerKey: requestOwnerKey
+        )
       }
     } catch is CancellationError {
       return
     } catch {
       guard currentProofOwnerKey == requestOwnerKey else { return }
-      missingProofErrors[trimmedId] = error.localizedDescription
+      await findProofElsewhere(trimmedId, ownAnswer: .failed(error.localizedDescription), requestOwnerKey: requestOwnerKey)
+    }
+  }
+
+  /// What the chat's own computer said of a cited proof.
+  private enum OwnProofAnswer {
+    case absent
+    /// No answer, and what the card says of it.
+    case failed(String?)
+  }
+
+  /// The chat's own computer did not give the proof: the other connected
+  /// computers with a copy of the project are asked, its helpers' first.
+  @MainActor
+  private func findProofElsewhere(
+    _ artifactId: String,
+    ownAnswer: OwnProofAnswer,
+    requestOwnerKey: WorkChatProofOwnerKey
+  ) async {
+    // A scout's proof is only on its home.
+    if readsProofFromScoutHome {
+      if case .failed(let message) = ownAnswer { missingProofErrors[artifactId] = message }
+      return
+    }
+    var ownFailed = false
+    if case .failed = ownAnswer { ownFailed = true }
+    // Before the search: a computer that connects during it starts it again.
+    refreshTimestamps.proofIdsNotFound.insert(artifactId)
+    guard let answer = try? await syncService.findProofElsewhere(
+      sessionId: sessionId,
+      artifactId: artifactId,
+      ownFailed: ownFailed
+    ), !Task.isCancelled, currentProofOwnerKey == requestOwnerKey else { return }
+    if let owner = answer.owner {
+      missingProofErrors.removeValue(forKey: artifactId)
+      refreshTimestamps.proofIdsNotFound.remove(artifactId)
+      if !ownsProofFile(artifactId) { citeProofElsewhere(owner) }
+      return
+    }
+    switch ownAnswer {
+    case .absent:
+      missingProofErrors[artifactId] = answer.message ?? "None of your connected computers has this proof."
+    case .failed(let message):
+      let sentences = [message, answer.message].compactMap { $0 }
+      missingProofErrors[artifactId] = sentences.isEmpty ? nil : sentences.joined(separator: " ")
     }
   }
 
@@ -6012,9 +6224,14 @@ struct WorkSessionDestinationContent: View {
     // Sync cross-chat refs from the owner cache and promote any previously
     // cited proof that now appears in this chat's own authoritative list.
     var mergedCited = WorkChatProofMetadataCache.shared.cachedEntry(for: ownerKey)?.citedById ?? previousCited
-    for id in refreshedIds {
-      mergedCited.removeValue(forKey: id)
-      missingProofErrors.removeValue(forKey: id)
+    // Proof on another computer is not in the chat's own cache.
+    for (id, artifact) in previousCited where mergedCited[id] == nil
+      && syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: id)?.artifact == artifact {
+      mergedCited[id] = artifact
+    }
+    for artifact in refreshed where artifact.fileIsGone != true {
+      mergedCited.removeValue(forKey: artifact.id)
+      missingProofErrors.removeValue(forKey: artifact.id)
     }
     if citedProofArtifacts != mergedCited {
       citedProofArtifacts = mergedCited
@@ -6249,7 +6466,9 @@ struct WorkSessionDestinationContent: View {
       roster: roster,
       // The live summary cache first: the roster is the list's copy, and the
       // list stops rebuilding while a chat covers it on a phone.
-      summary: { id in syncService.chatSummaryCache[id] ?? roster.summaries[id] }
+      summary: { id in syncService.chatSummaryCache[id] ?? roster.summaries[id] },
+      // A child on another computer has no summary here until it is opened.
+      rosterModel: { id in syncService.remoteMachineRosterChatLookup(sessionId: id)?.chat.model }
     )
     .map(markingWaitingSubagents(workWaitingSubagentKeys(
       from: transcript,
@@ -6952,7 +7171,8 @@ extension WorkSessionDestinationContent {
         for id in ids where refreshTimestamps.seenFrameProofIds.insert(id).inserted {
           if !artifacts.contains(where: { $0.id == id }),
              citedProofArtifacts[id] == nil,
-             syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: id) == nil {
+             syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: id) == nil,
+             syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: id) == nil {
             hasNewUnknownProof = true
           }
         }
@@ -7165,6 +7385,7 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let headerMenuPrLookupKey: String
   let pollingKey: String
   let proofRefreshKey: String
+  let proofPeerLinks: Set<String>
   let proofOwnerKey: WorkChatProofOwnerKey?
   let artifactDrawerPresented: Bool
   let threadCommentsRefreshKey: String
@@ -7187,6 +7408,7 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let onTurnStatusChanged: (String, String) -> Void
   let onWorkProjectionTick: @MainActor () -> Void
   let onProofRefresh: () async -> Void
+  let onProofPeerConnected: () -> Void
   let onProofInvalidation: (WorkChatProofOwnerKey) async -> Void
   let onProofOwnerChanged: (WorkChatProofOwnerKey?, WorkChatProofOwnerKey?) -> Void
   let onProofDrawerPresented: (Bool) -> Void
@@ -7288,6 +7510,9 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
         onProofOwnerChanged(old, new)
       }
       .task(id: proofRefreshKey) { await onProofRefresh() }
+      .onChange(of: proofPeerLinks) { old, new in
+        if !new.isSubset(of: old) { onProofPeerConnected() }
+      }
       .onChange(of: artifactDrawerPresented) { _, presented in
         onProofDrawerPresented(presented)
       }

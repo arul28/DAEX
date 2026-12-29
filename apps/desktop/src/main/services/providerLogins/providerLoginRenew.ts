@@ -68,7 +68,7 @@ export function createOwnerRenewal(args: {
   let renewals = 0;
 
   function dueAt(target: OwnerRenewTarget): number | null {
-    if (target.provider === "codex" || target.provider === "claude") return null;
+    if (target.provider === "codex" || target.provider === "antigravity" || target.provider === "claude") return null;
     const ahead = args.renewer.aheadMs[target.provider];
     if (!ahead) return null;
     const tried = tries.get(target.key);

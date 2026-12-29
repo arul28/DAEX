@@ -16,15 +16,19 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   withoutPhoneProviderNames,
+  type CloudPhoneAppInstall,
+  type CloudPhoneArtifact,
   type CloudPhoneBuildNeed,
   type CloudPhoneFold,
   type CloudPhoneMinutes,
   type CloudPhoneProvider,
+  type CloudPhoneSummary,
 } from "../../../../../account-directory/src/cloud/contract";
 import { isPathInside } from "../shared/pathCompare";
 import { markExpected } from "../../../shared/expectedError";
 import type { CloudProvider } from "./cloudProvider";
 import type { CloudPhoneRunEnd } from "./cloudPhoneRun";
+import type { NomacProjectSyncPlan, ProjectFiles, ScopedSync } from "./cloudPhonePack";
 
 export const STOREKIT_MAX_BYTES = 10 * 1024 * 1024;
 export const STOREKIT_FILENAME_PATTERN = /^[A-Za-z0-9._ -]{1,120}\.storekit$/i;
@@ -221,6 +225,10 @@ export type CloudPhoneHeld = {
    * without app context; `undefined` when reused from another brain/session).
    */
   startedAppContext?: { appPackage?: string; buildVersion?: string } | null;
+  /** Last known server summary for this phone (avoids redundant `phoneState` round-trip right after `ensure()`). */
+  summary?: CloudPhoneSummary;
+  /** The app this phone's start put on it (`CloudPhoneStart.artifact`), until the install reads it. */
+  startedInstall?: { artifact: CloudPhoneArtifact; install: CloudPhoneAppInstall };
 } & (
   /** NoMac: a token for this phone alone, and NoMac's REST base it calls. */
   | { provider: "nomac"; token: string; apiBase: string }
@@ -253,8 +261,8 @@ export type CloudPhoneToolAnswer = {
   stopNotice: string | null;
 };
 
-/** A `.tar.gz` on this machine, made by the service. */
-export type CloudPhonePacked = { file: string; size: number; sha256: string };
+/** A `.tar.gz` on this machine, made by the service. `fingerprint`: a project's packed files as a hash (they may have changed since the build was planned). */
+export type CloudPhonePacked = { file: string; size: number; sha256: string; fingerprint?: string };
 
 /**
  * What a person or an agent reads: never the provider's name (`withoutPhoneProviderNames`). Its message is DAEX's
@@ -294,13 +302,47 @@ export type CloudPhoneDriverContext = {
    * shows it, so a long build reads as working, not stuck.
    */
   buildProgress?(phone: CloudPhoneHeld, progress: CloudPhoneBuildProgress | null): void;
+  /** A build on a runner may start for a command that drives this phone: its spending guard (`run.approve`) and progress, until `end`. */
+  runnerBuild?(phone: CloudPhoneHeld): { run: CloudPhoneRunnerRun; end: () => void };
 };
 
 /** What a running build last said (`CloudPhoneStatusView.build`). */
 export type CloudPhoneBuildProgress = { tool: string; startedAt: number; line: string | null; logLink: string | null };
 
+/** What a build on a runner last said. `id`: the server's id for it (`build:<id>`), from its start there. */
+export type CloudPhoneRunnerProgress = { tool: "app_run" | "app_install"; line?: string | null; id?: string };
+
+/** One simulator build on a build runner, which uses credits: whose it is, what holds it, and who hears of it. */
+export type CloudPhoneRunnerRun = {
+  /** The chat it runs for: its use and its ad price count there. */
+  chatId?: string;
+  /** The most minutes today (UTC) the person's cap allows. */
+  dailyCapMinutes?: number;
+  /** Asks the person before a build uses credits (it may refuse), and reads their daily cap into `dailyCapMinutes`. An app registered by its contents needs no build, so it never calls this. */
+  approve?: () => Promise<void>;
+  /** Throws when the command was stopped: the build is then cancelled, so it uses no more credits. */
+  check?: () => void;
+  progress?: (progress: CloudPhoneRunnerProgress) => void;
+};
+
+export type CloudPhoneNomacPrefetch = {
+  gitRemote: () => Promise<{ url: string; ref: string } | null>;
+  deltaPlan: () => Promise<NomacProjectSyncPlan | null>;
+};
+
 export type CloudPhoneRunInput = {
-  project: CloudPhonePacked;
+  /** Packed project tarball, or a lazy thunk that packs `.tar.gz` only when an archive upload is actually needed. */
+  project: CloudPhonePacked | (() => Promise<CloudPhonePacked>);
+  /** The files that go up, already listed: the app's own and what it uses (`cloudPhoneUploadScope.ts`), or the whole project's. */
+  projectFiles?: ProjectFiles;
+  /** The workspace those files sync to, and how to list them again. */
+  scopedSync?: ScopedSync;
+  /** Set by the driver when the phone checked out the whole repository itself, so nothing narrower went up. */
+  checkedOut?: boolean;
+  /** Set when only what changed was sent: the size of the whole list the phone now has, as last read. */
+  synced?: { files: number; bytes: number };
+  /** Pre-started NoMac git/delta sync preparation overlapped with phone boot. */
+  nomacPrefetch?: CloudPhoneNomacPrefetch;
   /** Local project root when available (enables incremental delta sync and `/sync/git` fast paths). */
   root?: string;
   /** The workspace folder the project unpacks into, the same each time. */
@@ -313,7 +355,7 @@ export type CloudPhoneRunInput = {
   /** Env values for the app's launch: `KEY=VALUE`, several split by spaces, commas or lines. */
   env?: string;
   clean?: boolean;
-  /** Build tools the project needs (`metal`, `expo`): a build before any phone goes only where a new phone would. */
+  /** Build tools the project needs (`expo`): a build before any phone goes only where a new phone would. */
   builds?: readonly CloudPhoneBuildNeed[];
   /** `sub` is an Expo app: its packages are installed and its iOS project generated where it builds (`packProject`). */
   expo?: boolean;
@@ -323,6 +365,12 @@ export type CloudPhoneRunInput = {
   cacheKey?: string;
   /** An Xcode version to build with instead of the default (`27.1`). */
   xcode?: string;
+  /** The source's own hash, so the account finds this build again (`build.lookup`). */
+  fingerprint?: string;
+  /** An Expo app's native code as a hash (`expoNativeFingerprint.ts`), read once when it is first asked for; null when it can't be read. */
+  nativeFingerprint?: () => Promise<string | null>;
+  /** An Expo app's Debug build that opens its JavaScript from a dev server (`expo preview`). */
+  devClient?: boolean;
 };
 
 /**
@@ -385,8 +433,8 @@ export type CloudPhoneDriver = {
   cancelRunningJob?(phone: CloudPhoneHeld): Promise<boolean>;
   /** Steps in `look`'s words. */
   act(phone: CloudPhoneHeld, steps: string[]): Promise<CloudPhoneToolAnswer>;
-  /** A full-size PNG of the screen, and the provider's link to it (empty when there is none). */
-  screenshot(phone: CloudPhoneHeld): Promise<{ bytes: Buffer; link: string }>;
+  /** A full-size PNG of the screen, and the provider's link to it (empty when there is none). `blank`: known from a same-pass rotation decode when available. */
+  screenshot(phone: CloudPhoneHeld): Promise<{ bytes: Buffer; link: string; blank?: boolean }>;
   /** Builds the packed project there and starts it: the app's first screen as text, or the build's errors. */
   run(phone: CloudPhoneHeld, input: CloudPhoneRunInput): Promise<CloudPhoneToolAnswer>;
   /** Installs a Simulator `.app` (the service launches it, `control` `launch`): the answer and the bundle id it names. */
@@ -414,22 +462,23 @@ export type CloudPhoneDriver = {
   deviceState?(phone: CloudPhoneHeld, input: { action: "list" | "snapshot" | "diff" | "userdefaults" | "sqlite"; snapshotId?: string; plistPath?: string; key?: string; dbPath?: string; sql?: string; params?: string[] }): Promise<CloudPhoneToolAnswer>;
   /**
    * Builds for the account on the provider's build runners, before any phone
-   * starts, so a failed build costs no phone minutes: `phone_builds` when this
+   * starts: it uses credits at the phone's price while it runs. `phone_builds` when this
    * account's builds run on the phone itself (the server says). `prebuilt`:
    * the upload is one Simulator `.app`, handed back as the build's app.
    * `nearlyDone` is called once, when only packing the built app is left, so
    * a phone can start alongside. `awake`: a phone already up, touched while
-   * the build runs so its idle stop doesn't come first.
+   * the build runs so its idle stop doesn't come first. `run`: its chat, cap
+   * and progress.
    */
-  buildOnRunner?(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld, slot?: string): Promise<CloudPhoneBuilt | "phone_builds">;
+  buildOnRunner?(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld, slot?: string, run?: CloudPhoneRunnerRun): Promise<CloudPhoneBuilt | "phone_builds">;
   /**
    * A Simulator `.app` built elsewhere as a build of the account's, before
    * any phone (where `buildOnRunner` is): the same app registered before (by
    * its `digest`) is used again with no upload, a new one goes up once, and
    * where that can't be done (an older server) a runner hands it back.
-   * `nearlyDone` and `awake` as `buildOnRunner`'s.
+   * `nearlyDone`, `awake` and `run` as `buildOnRunner`'s.
    */
-  buildApp?(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld, slot?: string): Promise<CloudPhoneBuilt | "phone_builds">;
+  buildApp?(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld, slot?: string, run?: CloudPhoneRunnerRun): Promise<CloudPhoneBuilt | "phone_builds">;
   /** Installs a build `buildOnRunner` made (`seconds` null: one made earlier, used again; `prebuilt`: an app built elsewhere) and, unless `launch` is false, launches it with `env`: the answer and its bundle id. */
   installBuilt?(phone: CloudPhoneHeld, built: { version: string; seconds: number | null; reusedFingerprint?: boolean }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /** A build's log by its job (`CloudPhoneBuilt.job`), for the account. */
@@ -484,6 +533,11 @@ export async function removePackedFile(file: string, logger: CloudPhoneDriverCon
   await fs.promises.rm(file, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
     logger?.warn?.(event, { error: error instanceof Error ? error.message : String(error) });
   });
+}
+
+/** Materializes `CloudPhoneRunInput.project` only when an archive upload is actually required. */
+export async function resolvePackedProject(project: CloudPhoneRunInput["project"]): Promise<CloudPhonePacked> {
+  return typeof project === "function" ? await project() : project;
 }
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

@@ -451,7 +451,7 @@ import {
   updateDraft,
 } from "../../../../desktop/src/main/services/chat/draftService";
 import { launchAgentChatCli } from "../../../../desktop/src/main/services/chat/agentChatCliLaunch";
-import { DEFAULT_API_CREDENTIAL_ID } from "../../../../desktop/src/shared/types/apiCredentials";
+import { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, DEFAULT_API_CREDENTIAL_ID, isAntigravityKeyProvider } from "../../../../desktop/src/shared/types/apiCredentials";
 import { deleteApiKey, listApiCredentials, storeApiCredential } from "../../../../desktop/src/main/services/ai/apiKeyStore";
 import type { AgentCliLoginStartArgs } from "../../../../desktop/src/shared/types/agentCliLogin";
 import type { AntigravitySignInStartArgs } from "../../../../desktop/src/shared/types/config";
@@ -2895,6 +2895,8 @@ function projectChatLineage(
 ) {
   return {
     ...session,
+    // Null is an answer (the chat has no level of its own); absent is not.
+    ...(chat.reasoningEffort !== undefined ? { reasoningEffort: chat.reasoningEffort?.trim() || null } : {}),
     // A watch survives a restart. A job or usage limit can outlast the watch.
     ...(session.status === "running" || session.status === "detached" ? {
       ...(chat.activePrWatch ? { activePrWatch: chat.activePrWatch } : {}),
@@ -4697,8 +4699,17 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
   // transport (this command, run_ade_action) gets the same import.
   register("chat.importCrossMachineHandoffLane", { viewerAllowed: true, queueable: false }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").importCrossMachineHandoffLane(payload));
-  register("lanes.list", { viewerAllowed: true }, async (payload) =>
-    (await args.laneService.list(parseListLanesArgs(payload))).map(phoneLaneSummary));
+  register("lanes.list", { viewerAllowed: true }, async (payload) => {
+    const lanes = (await args.laneService.list(parseListLanesArgs(payload))).map(phoneLaneSummary);
+    // `conditional: true` (newer web/mobile clients) asks for
+    // `{ lanes, signature, notModified }`, so periodic cross-machine polls and
+    // reconnects whose lane list did not change download a compact signature
+    // instead of the full lane array. Older clients omit the flag and receive
+    // the bare array unchanged; older hosts ignore it and return the bare array.
+    if (payload?.conditional !== true) return lanes;
+    const ifNoneMatch = asTrimmedString(payload.ifNoneMatch);
+    return respondWithSignature({ lanes }, ifNoneMatch, { lanes: [] }, args.getLanePresenceStamp?.() ?? "");
+  });
   register("lanes.listDeleteProgress", { viewerAllowed: true }, async () => args.laneService.listDeleteProgress());
   register("lanes.getBranchDrift", { viewerAllowed: true }, async (payload) =>
     args.laneService.getBranchDrift({
@@ -9417,13 +9428,13 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     return updateProviderMachineSettings({ patch });
   }, "runtime");
   register("ai.verifyProviderSignIn", claudeController, async payload => {
-    const provider = payload.provider === "claude" || payload.provider === "codex" ? payload.provider : null;
-    if (!provider) throw new Error("Choose Claude Code or Codex.");
+    const provider = payload.provider;
+    if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") throw new Error("Choose Claude Code, Codex or Antigravity.");
     return requireService(args.aiIntegrationService, "AI integration service not available.").verifyProviderSignIn(provider);
   }, "runtime");
   register("ai.getProviderContextInventory", claudeController, async payload => {
-    const provider = payload.provider === "claude" || payload.provider === "codex" ? payload.provider : null;
-    if (!provider) throw new Error("Choose Claude Code or Codex.");
+    const provider = payload.provider;
+    if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") throw new Error("Choose Claude Code, Codex or Antigravity.");
     const { getProviderContextInventory } = await import("../../../../desktop/src/main/services/ai/providerContextInventory");
     return getProviderContextInventory({
       projectRoot: requireProjectRoot(args, "ai.getProviderContextInventory"),
@@ -9443,12 +9454,14 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     const label = requireString(payload.label, "Name this key.");
     const envVar = asTrimmedString(payload.envVar);
     const protocol = payload.protocol;
-    if (envVar && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CURSOR_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
+    if (envVar && !(provider === ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL && envVar === "GOOGLE_API_KEY")
+      && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CURSOR_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
       throw new Error("Unsupported provider key.");
     }
-    const hasDefault = listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
+    const singleKey = isAntigravityKeyProvider(provider);
+    const hasDefault = !singleKey && listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
     if (hasDefault && provider === "cursor") throw new Error("Replace the saved Cursor key in Settings on that computer.");
-    storeApiCredential({
+    const credentialId = storeApiCredential({
       provider, label, key,
       ...(!hasDefault ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
       ...(envVar ? { envVar } : {}),
@@ -9457,7 +9470,7 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(Array.isArray(payload.models) ? { models: payload.models.filter((model): model is string => typeof model === "string") } : {}),
     });
     invalidateReadinessAfterSignIn();
-    return { saved: true };
+    return { saved: true, credentialId };
   }, "runtime");
   register("ai.cliLoginStart", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     (await cliLoginRunner()).start(payload as unknown as AgentCliLoginStartArgs), "runtime");
@@ -9479,7 +9492,7 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     return state;
   }, "runtime");
   register("ai.antigravitySignInStart", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
-    (await antigravitySignIn()).startAntigravitySignIn(payload as unknown as AntigravitySignInStartArgs), "runtime");
+    (await antigravitySignIn()).startAntigravitySignIn({ ...payload, transport: "paste" } as AntigravitySignInStartArgs), "runtime");
   register("ai.antigravitySignInComplete", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     (await antigravitySignIn()).completeAntigravitySignIn({
       flowId: requireString(payload.flowId, "ai.antigravitySignInComplete requires flowId."),
@@ -9494,11 +9507,17 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   const pinnedProviderTools = () => import("../../../../desktop/src/main/services/ai/pinnedProviderTools");
   // `open`: a model surface opened this provider's page, so a missing agent
   // this machine shows signs of using starts downloading (`askForModels`).
-  // A viewer may read the status, but only a controller's `open` downloads.
+  // `picked`: the person chose one of its models, so it starts with no other
+  // sign. A viewer may read the status, but only a controller's ask downloads.
   register("ai.pinnedToolStatus", { viewerAllowed: true }, async (payload, context) => {
     const provider = requireString(payload.provider, "ai.pinnedToolStatus requires provider.");
-    if (payload.open === true && context.controller === true) {
-      (await agentToolSignInFetch()).requestAgentToolForModels(provider, { kind: provider === "cursor" ? "cli" : "chat" });
+    if (context.controller === true) {
+      (await agentToolSignInFetch()).requestAgentToolForStatusRead({
+        provider,
+        open: payload.open === true,
+        picked: payload.picked === true,
+        cli: payload.cli === true,
+      });
     }
     return (await pinnedProviderTools()).getPinnedProviderToolStatus(provider);
   }, "runtime");
@@ -10404,8 +10423,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   // service the desktop reaches through its runtime pin. `status` is a read.
   // The rest are the person's own writes, so only a controlling device (the
   // person's phone or browser) may send them; agents and outside apps never
-  // reach sync commands. The this-computer-only action (`allowKeychain`)
-  // stays on the desktop in front of that computer.
+  // reach sync commands.
   const providerLogins = buildProviderLoginsDomainService();
   register("providerLogins.status", { viewerAllowed: true }, async (payload) =>
     await providerLogins.status(payload), "runtime");

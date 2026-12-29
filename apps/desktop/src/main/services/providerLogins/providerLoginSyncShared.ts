@@ -1,16 +1,14 @@
 /**
  * The sign-in sync's shared parts: its limits, words and types, and the one
  * state object every job of the sync reads (`createSyncShared`). Each job
- * (capture, apply, the gate, the takeover, the person's writes, the
- * OS keyring and GitHub CLI reads, the ticks) is its own file and takes this
- * object; `providerLoginSync.ts` builds them and returns the service.
+ * (capture, apply, the gate, the takeover, the person's writes, status
+ * and the ticks) takes this object. `providerLoginSync.ts` builds the service.
  *
  * Never logs a value, a hash or a file's content: events carry the provider,
  * the slot, sizes and reason codes.
  */
 
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
-import { peekAntigravityKeyringPresent } from "../ai/antigravityAuth";
 import os from "node:os";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
@@ -18,11 +16,9 @@ import {
   accountIdentityOf,
   type ProviderLoginApplyState,
   type ProviderLoginCaptureOffReason,
-  type ProviderLoginGhCliStatus,
   type ProviderLoginLocalState,
   type ProviderLoginOffHere,
   type ProviderLoginProvider,
-  type ProviderLoginProviderStatus,
   type ProviderLoginOrigin,
   type ProviderLoginSignIn,
   type ProviderLoginStatus,
@@ -643,13 +639,6 @@ export type SyncJobs = {
   armTakeover(provider: ProviderLoginProvider, place: string, key: string): void;
   claimAt(key: string): number | null;
   ownerLabelOf(key: string): string;
-  // the OS keyring and GitHub CLI parts of the status (providerLoginAllow.ts)
-  keychainStatus(
-    provider: ProviderLoginProvider,
-    off: ProviderLoginCaptureOffReason | null,
-    vault: ProviderLoginVault | null,
-  ): { part: NonNullable<ProviderLoginProviderStatus["keychain"]>; key: string | null } | null;
-  ghCliStatus(): Promise<ProviderLoginGhCliStatus | null>;
   // which computers have an account (providerLoginWhere.ts)
   matchCloudSwitch(key: string, where: WhereScope): void;
   whereForPush(provider: ProviderLoginProvider, memo: LoginMemo, vault: ProviderLoginVault, rows: Map<string, VaultRow>, state: ProviderLoginStateFile, machine: ProviderLoginMachine): WhereScope | null | undefined;
@@ -731,7 +720,6 @@ export type SyncShared = {
   signInsFromVault(vault: ProviderLoginVault | null, origin12: string | null, setting: CloudSetting, deviceId?: string | null, withOffHere?: boolean): ProviderLoginSignIn[];
   originOf(row: VaultRow, origin12: string | null): ProviderLoginOrigin;
   liveSignInKeys(vault: ProviderLoginVault): Set<string>;
-  clearMirroredKeyring(provider: ProviderLoginProvider, place?: string): Promise<boolean>;
 };
 
 export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
@@ -743,7 +731,11 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
   const metaMemo: SyncShared["metaMemo"] = new Map();
   const localStates: SyncShared["localStates"] = new Map();
 
-  const cloudSetting = (): CloudSetting => readCloudSetting(deps.settings()?.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING));
+  const cloudSetting = (): CloudSetting => {
+    const setting = readCloudSetting(deps.settings()?.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING));
+    delete setting.inUse.antigravity;
+    return setting;
+  };
 
   async function captureOffReason(): Promise<ProviderLoginCaptureOffReason | null> {
     if (deps.staticOff) return deps.staticOff;
@@ -949,52 +941,13 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
     signInsFromVault,
     originOf,
     liveSignInKeys,
-    async clearMirroredKeyring(provider, place) {
-      // Antigravity's CLI reads the OS keyring before its token file and mirrors
-      // file tokens into the keyring on refresh. Remove any mirrored item on own
-      // computers so sign-out, account switch, or token refresh takes effect.
-      if (provider !== "antigravity" || deps.cloudComputer || !deps.signOutOfOwnLogin) return true;
-      try {
-        const removed = await deps.signOutOfOwnLogin("antigravity");
-        // Only drop the Allow record once removal or absence is confirmed; keep
-        // it when the keyring probe was inconclusive (timeout/error) so leaveKeyring retries.
-        if (removed != null || peekAntigravityKeyringPresent() === false) {
-          const accountUserId = deps.accountUserId();
-          if (accountUserId) {
-            const state = s.loadState(accountUserId);
-            if (state.keychain?.antigravity) {
-              delete state.keychain.antigravity;
-              saveState(state);
-            }
-          }
-        }
-        return true;
-      } catch (error: unknown) {
-        deps.logger.warn("provider_login.remove_failed", {
-          provider,
-          ...(place ? { place } : {}),
-          code: (error as NodeJS.ErrnoException)?.code ?? null,
-        });
-        return false;
-      }
-    },
   };
   return s;
 }
 
-/**
- * True when an applied file entry on an own computer is shadowed by an active
- * OS-keyring login (e.g. Kimi switched to keyring, or Antigravity with another
- * allowed keyring account taking precedence over the token file).
- */
-export function isAppliedShadowedByOsStore(
-  entry: AppliedEntry,
-  state: ProviderLoginStateFile,
-  ctx: CarryContext,
-): boolean {
-  if (ctx.cloudComputer || !carryRow(entry.provider).osStore?.(ctx)) return false;
-  if (entry.provider !== "antigravity") return true;
-  return Boolean(state.keychain?.antigravity?.key && state.keychain.antigravity.key !== entry.source);
+/** An OS-store login takes precedence over an applied file on an own computer. */
+export function isAppliedShadowedByOsStore(entry: AppliedEntry, ctx: CarryContext): boolean {
+  return !ctx.cloudComputer && Boolean(carryRow(entry.provider).osStore?.(ctx));
 }
 
 /**

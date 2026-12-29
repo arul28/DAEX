@@ -134,6 +134,7 @@ import type {
   AdeUsageStats,
   UsageSnapshot,
   PinnedProviderToolStatus,
+  PinnedToolStatusArgs,
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
   AntigravitySignInStartArgs,
@@ -723,7 +724,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     // The brain this client is connected to owns the chat, so a provider's
     // pinned tool status and its Download/Retry go there. Offline there is
     // nothing to report, so the card shows no download line.
-    pinnedToolStatus: async (args: { provider: string; open?: boolean }, pin?: RuntimePinArg) => {
+    pinnedToolStatus: async (args: PinnedToolStatusArgs, pin?: RuntimePinArg) => {
       resolveWebPinScope("ai.pinnedToolStatus", pin, infra);
       return await call<PinnedProviderToolStatus | null>("ai.pinnedToolStatus", args, null);
     },
@@ -748,7 +749,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     },
     antigravitySignInStart: async (args: AntigravitySignInStartArgs, pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("ai.antigravitySignInStart", pin, infra);
-      return await call<AntigravitySignInState | null>("ai.antigravitySignInStart", args, null, false);
+      return await call<AntigravitySignInState | null>("ai.antigravitySignInStart", { ...args, transport: "paste" }, null, false);
     },
     antigravitySignInComplete: async (args: AntigravitySignInCompleteArgs, pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("ai.antigravitySignInComplete", pin, infra);
@@ -834,7 +835,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     listApiKeys: async () => [],
     verifyApiKey: async () => ({ ok: false, error: "unsupported" }),
     verifyProviderSignIn: async (args: { provider: string }, pin?: RuntimePinArg) => {
-      if (args.provider === "claude" || args.provider === "codex") {
+      if (args.provider === "claude" || args.provider === "codex" || args.provider === "antigravity") {
         assertWebMachinePinRoutable("ai.verifyProviderSignIn", pin, client);
         return commands.call("ai.verifyProviderSignIn", args, mutation);
       }

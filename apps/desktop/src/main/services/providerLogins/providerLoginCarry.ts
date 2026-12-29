@@ -10,9 +10,8 @@
  * - `parse` returns secrets only inside `files`, `parts` and `familySecret`.
  *   The caller hashes `familySecret` and never logs any of them.
  * - A login in an OS keychain or keyring is never read here. `osStore` only
- *   says that one exists, for `status`. It is read only when the person
- *   allows it (Antigravity's Allow, `providerLoginAllow.ts`), never in a pass.
- * - Claude's and Codex's own logins and Pi's Anthropic login are never carried,
+ *   reports a local Droid or Kimi login for status and replacement checks.
+ * - Claude, Codex, Antigravity and Pi's Anthropic login are never carried,
  *   and neither is an Anthropic login held by OpenCode: only OpenCode's own
  *   opencode.ai sign-in travels. (Codex keeps its locator solely for applying a
  *   saved `OPENAI_API_KEY` on DAEX Cloud.)
@@ -40,7 +39,6 @@ import {
 import { isRetiredProxyAuth } from "../../../shared/types/subscriptionProxy";
 import { kimiCodeLoginInKeyring, parseProviderConfigToml, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { parseQwenUserSettings } from "../ai/qwenUserSettings";
-import { ANTIGRAVITY_TOKEN_FILE, peekAntigravityKeyringPresent } from "../ai/antigravityAuth";
 import { isRecord } from "../shared/utils";
 import { resolveAdeOpenCodeStoreDir } from "../../../shared/opencodeDataHome";
 import { isDetachedOpenCodeCredential, readOpenCodeCarryCredential, readOpenCodeCarryMark } from "../opencode/openCodeCredentials";
@@ -57,7 +55,6 @@ export type CarryRoot =
   | "cursorSdk"
   | "copilotHome"
   | "qwenHome"
-  | "antigravityHome"
   | "piAgent"
   | "proxyAuth"
   | "openCodeData";
@@ -148,59 +145,9 @@ function json(contents: ReadonlyMap<string, Buffer>, rel: string): Record<string
   }
 }
 
-/**
- * Antigravity's `settings.json`, read leniently: comments and trailing commas
- * out, then JSON, so ADE can still take out fields it wrote. agy itself reads
- * strict JSON and ignores a file with a comment (`antigravityAuth.ts`).
- * Anything still unreadable is null.
- */
-export function parseAntigravitySettings(raw: string): Record<string, unknown> | null {
-  try {
-    const withoutComments = raw
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/(^|[^:"'\\])\/\/[^\n]*/g, "$1");
-    const parsed = JSON.parse(withoutComments.replace(/,(\s*[}\]])/g, "$1")) as unknown;
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The agy CLI's own folder under `<home>/.gemini` (the `antigravityHome`
- * root): its settings (read, never written) and, when it uses its file
- * store, the Google sign-in.
- * Not Gemini CLI's `<GEMINI_HOME>/settings.json`; agy ignores GEMINI_HOME.
- */
-export const ANTIGRAVITY_SETTINGS_REL = "antigravity-cli/settings.json";
-export const ANTIGRAVITY_TOKEN_REL = `antigravity-cli/${ANTIGRAVITY_TOKEN_FILE}`;
-
-/**
- * agy's stored sign-in (verified, 1.5.6 on Windows): `{ token: { access_token,
- * refresh_token, expiry, … }, auth_method, id_token_email }`, the same JSON in
- * the keyring item and in the file store. `auth_method` is `consumer` for a
- * Google account; anything naming a business or enterprise login is the
- * Gemini Enterprise slot. agy keeps one item for both, so this picks the slot.
- */
-export function antigravitySlotFromLogin(login: Record<string, unknown> | null): "personal" | "business" {
-  const method = typeof login?.auth_method === "string" ? login.auth_method.toLowerCase() : "";
-  return /business|enterprise/.test(method) ? "business" : "personal";
-}
-
 function str(record: Record<string, unknown> | null | undefined, key: string): string | null {
   const value = record?.[key];
   return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function jwtClaims(token: string | null): Record<string, unknown> | null {
-  const payload = token?.split(".")[1];
-  if (!payload) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as unknown;
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
 }
 
 /** Carry the bytes as they are: UTF-8 text when it round-trips, else base64. */
@@ -614,48 +561,8 @@ const ROWS: CarryRow[] = [
   },
   {
     provider: "antigravity",
-    carry: "carried",
-    message: `${BRAND.NAME} copies Antigravity's Google sign-in. When the agy CLI keeps it in this computer's OS keyring `
-      + `(the Keychain, Credential Manager or the keyring), ${BRAND.NAME} reads it only when you allow it.`,
-    locate: (ctx) => {
-      // The file store (no working keyring, WSL, a container, every cloud
-      // computer) is read in the background like any login file.
-      const bundle = antigravityBundle(ctx);
-      if (ctx.cloudComputer || exists(bundle.files[0]!.abs)) return [bundle];
-      // No file: the sign-in may be in the OS keyring, read only on the
-      // person's Allow (`provider_logins.allowKeychain`). Not looked at, so an
-      // allowed copy is not "gone from this computer". Only a keyring known
-      // to be empty makes the missing file "not signed in".
-      return peekAntigravityKeyringPresent() === false ? [bundle] : [];
-    },
-    parse: (bundle, contents) => {
-      const tokenSpec = bundle.files[0]!;
-      const raw = text(contents, tokenSpec.rel);
-      const data = json(contents, tokenSpec.rel);
-      if (!raw || !data) return { unreadable: true };
-      const token = isRecord(data.token) ? data.token : null;
-      // A damaged item (no token agy could use) must not replace a working copy.
-      if (!str(token, "refresh_token") && !str(token, "access_token")) return { unreadable: true };
-      // The Allow names its slot in the bundle id; otherwise the login says.
-      const slot = bundle.id.endsWith("/business") ? "business"
-        : bundle.id.endsWith("/personal") ? "personal"
-          : antigravitySlotFromLogin(data);
-      // agy on Windows records the address; on macOS (1.4.7) only the ID token carries it.
-      const email = str(data, "id_token_email") ?? str(jwtClaims(str(data, "id_token")), "email");
-      return {
-        logins: [{
-          slot,
-          class: "fixed",
-          familySecret: str(token, "refresh_token") ?? raw,
-          account: email ? { email, id: null } : null,
-          expiresAt: null,
-          files: carriedFiles(bundle, contents),
-        }],
-        skipped: [],
-      };
-    },
-    // A keyring item, known from the cached presence check (no secret read, no process here).
-    osStore: (ctx) => !ctx.cloudComputer && peekAntigravityKeyringPresent() === true,
+    carry: "never",
+    message: `${BRAND.NAME} never copies Antigravity's Google login. Sign in to Antigravity on each computer.`,
   },
   {
     provider: "muse",
@@ -742,22 +649,6 @@ function proxyExpiry(data: Record<string, unknown>): number | null {
 
 export const PROVIDER_LOGIN_CARRY: ReadonlyArray<CarryRow> = ROWS;
 
-/**
- * Antigravity's bundle: the agy CLI's token file. agy keeps one sign-in for
- * both Google methods. Without a slot it is the background bundle (the login
- * names its slot); the Allow names its slot and fills the token file's part
- * from the OS keyring item instead of the file.
- */
-export function antigravityBundle(ctx: CarryContext, slot?: "personal" | "business"): CarryBundle {
-  const home = carryRootDir("antigravityHome", ctx)!;
-  return {
-    id: `antigravity/${slot ?? "google"}`,
-    files: [
-      file("antigravityHome", home, ANTIGRAVITY_TOKEN_REL),
-    ],
-  };
-}
-
 export function carryRow(provider: ProviderLoginProvider): CarryRow {
   return ROWS.find((row) => row.provider === provider)!;
 }
@@ -778,8 +669,6 @@ export function carryRootDir(root: CarryRoot, ctx: CarryContext): string | null 
     case "qwenHome": return qwenConfigHome(args);
     case "piAgent": return piAgentDir(args);
     case "cursorSdk": return path.join(ctx.homeDir, ".cursor", "sdk");
-    // agy keeps its folder under `<home>/.gemini` whatever GEMINI_HOME says.
-    case "antigravityHome": return path.join(ctx.homeDir, ".gemini");
     // ADE's subscription proxy keeps its logins under the ADE home (`cliProxyApiConfig.ts`).
     // ADE's own OpenCode store (`opencodeDataHome.ts`), never the person's own OpenCode.
     // Its ADE home falls back to this context's home, as the proxy's does, never the process's own.
@@ -805,7 +694,6 @@ const APPLY_FILES: Partial<Record<ProviderLoginProvider, { root: CarryRoot; rel:
   kimi: [{ root: "kimiHome", rel: /^credentials\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/ }, { root: "kimiHome", rel: /^device_id$/ }],
   qwen: [{ root: "qwenHome", rel: /^settings\.json$/ }, { root: "qwenHome", rel: /^\.env$/ }],
   devin: [{ root: "devinData", rel: /^credentials\.toml$/ }],
-  antigravity: [{ root: "antigravityHome", rel: /^antigravity-cli\/antigravity-oauth-token$/ }],
   // One file in the proxy's auth folder; never a lent login's name.
   proxy: [{ root: "proxyAuth", rel: /^(?!ade-borrow-)[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}\.json$/ }],
 };

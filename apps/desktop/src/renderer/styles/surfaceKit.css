@@ -71,6 +71,15 @@ html[data-scene="image"][data-theme="light"], [data-kit-theme-scope="image"][dat
   --kit-card-edge: color-mix(in srgb, white 45%, transparent);
 }
 
+/* The web client: a more opaque tint in place of the live blur. Home and the
+   project page hold a dozen cards, and each blur is drawn again while a
+   person types or scrolls beside it. */
+html[data-scene="image"][data-scene-flat],
+html[data-scene-flat] [data-kit-theme-scope="image"] {
+  --kit-card-bg: color-mix(in srgb, var(--color-bg) 88%, transparent);
+  --kit-card-blur: none;
+}
+
 /* Home owns this static sky. Dawn leaves the indigo layer out. */
 .ade-twilight {
   --sky-base: radial-gradient(130% 80% at 50% 110%, color-mix(in oklab, var(--sky-dusk) 46%, transparent), transparent 78%);

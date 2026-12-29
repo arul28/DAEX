@@ -222,7 +222,7 @@ export const CLOUD_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 const CLOUD_PHONE_SPEND_ACTION_SET: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND_ACTIONS);
-const MACHINE_LOCAL_CLOUD_PHONE_ACTIONS: ReadonlySet<string> = new Set(["installApp", "launch", "runTests", "tunnelStart", "expoPreview"]);
+const MACHINE_LOCAL_CLOUD_PHONE_ACTIONS: ReadonlySet<string> = new Set(["installApp", "launch", "build", "runTests", "tunnelStart", "expoPreview"]);
 
 /** True when a `cloud` or `cloud_phone` action runs its own cloud approval gate. */
 export function isCloudSelfApprovedAction(domain: string, action: string): boolean {

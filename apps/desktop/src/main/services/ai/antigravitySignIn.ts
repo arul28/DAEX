@@ -10,13 +10,9 @@
  *            shows) to the waiting sign-in
  *   cancel   end the flow and its process
  *
- * Google account (`oauth-personal`): ADE runs the pinned CLI's own terminal
- * sign-in, `agy acp --login`. It prints a Google link whose `redirect_uri` is
- * `https://antigravity.google/oauth-callback`, a page that shows a code, and
- * then reads the code from stdin (ADE takes it out of a pasted address). Nothing
- * listens on the machine, so the same paste works from any computer, the
- * phone and ADE Cloud. ADE validates the link and the pasted value, writes the
- * value to the CLI's stdin, and never logs either.
+ * Google account: on the local desktop agy login opens the browser and
+ * handles its loopback callback. Elsewhere agy acp --login prints a link
+ * to Google and waits for a one-time code on stdin. Never log either.
  *
  * Gemini Enterprise (`oauth-business`): the ACP `authenticate` request. The
  * CLI opens the OS browser itself (it ignores BROWSER) and waits on a
@@ -34,6 +30,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
 import type { Logger } from "../logging/logger";
 import type {
   AntigravityAuthMethod,
@@ -50,7 +47,8 @@ import {
 } from "../chat/acpHost/acpConnection";
 import { openAcpProbeSession } from "../chat/acpHost/acpProbeSession";
 import { ACP_METHOD } from "../chat/acpHost/acpProtocolTypes";
-import { antigravityDialect, antigravitySpawnEnv, buildAntigravitySpawnPlan } from "../chat/acpHost/acpDialects/antigravity";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { antigravityDialect, antigravityLoopbackEnv, antigravitySpawnEnv, buildAntigravitySpawnPlan } from "../chat/acpHost/acpDialects/antigravity";
 import { allocateAcpScratchDir, prepareAcpScratchDir, removeAcpScratchDir } from "../chat/acpHost/acpScratchDirs";
 import { resolveAntigravityExecutable, type AcpExecutableResolution } from "./acpExecutables";
 import { terminateChildProcessTree } from "../shared/utils";
@@ -85,6 +83,8 @@ type Flow = {
   authorizationUrl: string | null;
   /** The `state` of the printed link; a pasted address must carry the same one. */
   state: string | null;
+  loopback: boolean;
+  restoreSettings?: () => void;
   codeSent: boolean;
   message: string | null;
   expiresAtMs: number;
@@ -97,6 +97,11 @@ type Flow = {
 
 let current: Flow | null = null;
 let logger: Logger | null = null;
+
+/** Synchronous busy check. No keyring or credential reads on power ticks. */
+export function isAntigravitySignInActive(): boolean {
+  return current !== null && !current.done;
+}
 
 export function setAntigravitySignInLogger(next: Logger | null): void {
   logger = next;
@@ -195,7 +200,7 @@ const IDLE: Pick<AntigravitySignInState, "flowId" | "method" | "phase" | "author
 const SIGN_IN_METHODS: readonly AntigravityAuthMethod[] = ["oauth-personal", "gemini-api-key", "agent-platform"];
 
 async function snapshot(flow: Flow | null): Promise<AntigravitySignInState> {
-  const disk = await inspectAntigravityCredentials().catch(() => ({ authenticated: false, method: null }));
+  const disk = await inspectAntigravityCredentials().catch(() => ({ authenticated: false, method: null, authUnknown: true }));
   const base = flow
     ? {
         flowId: flow.id,
@@ -210,9 +215,11 @@ async function snapshot(flow: Flow | null): Promise<AntigravitySignInState> {
     : IDLE;
   return {
     ...base,
+    ...(flow?.method === "oauth-personal" ? { transport: flow.loopback ? "browser-loopback" : "paste" } : {}),
     supportedMethods: SIGN_IN_METHODS,
     recordedMethod: disk.method,
     signedIn: disk.authenticated,
+    ...(disk.authUnknown ? { authUnknown: true } : {}),
     agentPlatform: readAdeAntigravityAgentPlatformConfig(),
   };
 }
@@ -239,6 +246,14 @@ function finish(flow: Flow, phase: "succeeded" | "failed" | "cancelled", message
   stopChild(flow);
   flow.connection?.dispose(`antigravity sign-in ${phase}`);
   flow.connection = null;
+  if (phase !== "succeeded" && flow.restoreSettings) {
+    try {
+      flow.restoreSettings();
+    } catch {
+      logger?.warn("antigravity.sign_in_restore_settings_failed", { phase });
+    }
+  }
+  flow.restoreSettings = undefined;
   invalidateAntigravityAuthCache();
   logger?.info("antigravity.sign_in_finished", { method: flow.method, phase });
 }
@@ -268,7 +283,7 @@ function failureSentence(method: AntigravityAuthMethod, error: unknown): string 
   const text = error instanceof AcpRpcError
     ? `${error.message} ${typeof error.data === "string" ? error.data : JSON.stringify(error.data ?? "")}`
     : getErrorMessage(error);
-  if (text === GOOGLE_SETTING_BLOCKED || text === GOOGLE_PROVIDER_BLOCKED) return text;
+  if (text === LOOPBACK_FAILED || text === GOOGLE_SETTING_BLOCKED || text === GOOGLE_PROVIDER_BLOCKED) return text;
   if (/SUBSCRIPTION_REQUIRED/i.test(text)) return "Google requires an eligible Antigravity subscription for this account.";
   if (/access_denied|denied access|cancelled|canceled/i.test(text)) return "Google sign-in was not approved. Start sign-in again.";
   if (/invalid_grant|code.*(invalid|expired)/i.test(text)) return "Google did not accept that code. Start sign-in again and paste the new code.";
@@ -358,24 +373,26 @@ async function verifySession(flow: Flow, executable: AcpExecutableResolution): P
   });
 }
 
+const LOOPBACK_FAILED = "Antigravity could not open the browser or receive the local callback. Start sign-in again using a pasted code.";
+
 /**
- * `agy acp --login`: read the printed link, wait for the pasted code
+ * In paste mode, read the printed link, wait for the pasted code
  * (`completeAntigravitySignIn` writes it to stdin), and resolve when the CLI
  * exits. Output is scanned, never logged: it carries the link.
  */
-function runTerminalLogin(flow: Flow, executable: AcpExecutableResolution): Promise<void> {
+function runGoogleLogin(flow: Flow, executable: AcpExecutableResolution): Promise<void> {
   return new Promise((resolve, reject) => {
     const scratchDir = allocateAcpScratchDir("antigravity");
     flow.scratchDir = scratchDir;
     prepareAcpScratchDir(scratchDir);
-    const env = antigravitySpawnEnv({
-      baseEnv: { ...process.env, ...providerSelfUpdateEnv("antigravity") },
-      scratchDir,
-      method: flow.method,
-    });
+    const baseEnv = { ...process.env, ...providerSelfUpdateEnv("antigravity") };
+    const env = flow.loopback
+      ? antigravityLoopbackEnv(baseEnv, scratchDir)
+      : antigravitySpawnEnv({ baseEnv, scratchDir, method: flow.method });
+    const loginArgs = flow.loopback ? ["login"] : ["acp", "--login"];
     let child: ChildProcess;
     try {
-      child = spawn(executable.path, [...(executable.args ?? []), "acp", "--login"], {
+      child = spawn(executable.path, [...(executable.args ?? []), ...loginArgs], {
         cwd: os.homedir(),
         env,
         stdio: ["pipe", "pipe", "pipe"],
@@ -387,10 +404,21 @@ function runTerminalLogin(flow: Flow, executable: AcpExecutableResolution): Prom
       return;
     }
     flow.child = child;
+    if (flow.loopback) {
+      flow.phase = "waiting";
+      flow.message = "Finish Google sign-in in the browser on this computer.";
+    }
     let tail = "";
     const scan = (chunk: Buffer) => {
       if (flow.done) return;
       tail = `${tail}${chunk.toString("utf8")}`.slice(-MAX_URL_LENGTH * 2);
+      if (flow.loopback) {
+        // Headless/SSH and listener failures can leave agy waiting for stdin.
+        if (/--no-browser|(?:could not|cannot|unable to|failed to) (?:start|bind|listen|open|launch).{0,60}(?:browser|server|listener|port|callback)|address already in use|EADDRINUSE|https:\/\/accounts\.google\.com\/\S*antigravity\.google(?:\/|%2f)oauth-callback/i.test(tail)) {
+          reject(new Error(LOOPBACK_FAILED));
+        }
+        return;
+      }
       if (flow.authorizationUrl) return;
       // The last word may still be arriving: a link counts once whitespace ends it.
       const words = tail.split(/\s+/);
@@ -418,7 +446,7 @@ function runTerminalLogin(flow: Flow, executable: AcpExecutableResolution): Prom
       if (flow.done) return resolve();
       if (code === 0) return resolve();
       // Only a fixed sentence leaves this function; the output may hold the link.
-      reject(/invalid_grant/i.test(tail)
+      reject(/invalid_grant|code.*(?:invalid|expired|refused)/i.test(tail)
         ? new Error("invalid_grant")
         : new AntigravityLoginExitError(code, signal));
     });
@@ -436,12 +464,14 @@ async function runFlow(flow: Flow): Promise<void> {
     const executable = await pinnedExecutable();
     if (flow.done) return;
     if (flow.method === "oauth-personal") {
-      await runTerminalLogin(flow, executable);
+      await runGoogleLogin(flow, executable);
       if (flow.done) return;
-      if (!flow.codeSent) throw new Error("antigravity login ended before a code was entered");
+      if (!flow.loopback && !flow.codeSent) throw new Error("antigravity login ended before a code was entered");
       stopChild(flow);
+      flow.phase = "verifying";
+      flow.message = "Checking Antigravity access.";
       // A key method left in agy's settings would hide the new login.
-      const settings = pointAntigravitySettingsAtGoogle();
+      const settings = pointAntigravitySettingsAtGoogle(restore => { flow.restoreSettings = restore; });
       if (settings === "failed") throw new Error(GOOGLE_SETTING_BLOCKED);
       if (settings === "model-provider") throw new Error(GOOGLE_PROVIDER_BLOCKED);
       if (settings === "switched") logger?.info("antigravity.sign_in_settings_switched", { to: "oauth-personal" });
@@ -451,7 +481,7 @@ async function runFlow(flow: Flow): Promise<void> {
     await verifySession(flow, executable);
     if (flow.done) return;
     finish(flow, "succeeded", browserMethod(flow.method) ? "Signed in to Antigravity." : "Antigravity is connected.");
-    void refreshAfterSignIn(flow.method);
+    void refreshAfterSignIn();
   } catch (error) {
     if (flow.done) return;
     logger?.warn("antigravity.sign_in_failed", {
@@ -463,35 +493,8 @@ async function runFlow(flow: Flow): Promise<void> {
   }
 }
 
-/** A new login may be a different account: drop cached verdicts, clear shadowed sync state, and restart idle chats. */
-async function refreshAfterSignIn(method: AntigravityAuthMethod): Promise<void> {
-  if (browserMethod(method)) {
-    try {
-      const { providerLoginSync } = await import("../providerLogins/providerLoginSync");
-      const sync = providerLoginSync();
-      if (sync) {
-        await sync.onLocalSignIn("antigravity");
-      } else {
-        // Unpinned Electron-main onboarding path (no brain sync instance here):
-        // remove DAEX's unchanged applied token file if the OS keyring now holds
-        // the fresh sign-in, without touching applied.json (owned by the brain).
-        const { antigravityKeyringItemExists, invalidateAntigravityAuthCache } = await import("./antigravityAuth");
-        invalidateAntigravityAuthCache();
-        if (await antigravityKeyringItemExists()) {
-          const { resolveDefaultAdeHome } = await import("../../../shared/adeDirNames");
-          const { appliedEntryState, hasAppliedTargets, readAppliedState, removeApplied } = await import("../providerLogins/providerLoginApply");
-          const applied = readAppliedState(resolveDefaultAdeHome())?.applied.antigravity;
-          if (applied && hasAppliedTargets(applied) && appliedEntryState(applied) === "present") {
-            await removeApplied(applied);
-          }
-        }
-      }
-    } catch (error) {
-      logger?.warn("antigravity.sign_in_sync_cleanup_failed", {
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
+// finish() already invalidated the local auth cache. Refresh status and restart idle chats.
+async function refreshAfterSignIn(): Promise<void> {
   try {
     const { noteProviderLoginChanged } = await import("./providerLoginChanged");
     noteProviderLoginChanged("antigravity");
@@ -509,6 +512,17 @@ export async function getAntigravitySignInState(): Promise<AntigravitySignInStat
   return snapshot(current);
 }
 
+/** Decide ownership before any asynchronous status read. A new start sets
+ * current synchronously, so it cannot replace a paste flow started by Settings
+ * while a remote caller was waiting on the keyring. */
+export async function startOrJoinAntigravityPasteSignIn(timeoutMs?: number): Promise<{ flow: AntigravitySignInState; joined: boolean }> {
+  if (current && !current.done && current.method === "oauth-personal" && !current.loopback) {
+    return { flow: await snapshot(current), joined: true };
+  }
+  const flow = await startAntigravitySignIn({ method: "oauth-personal", transport: "paste", timeoutMs });
+  return { flow, joined: false };
+}
+
 export async function startAntigravitySignIn(args: AntigravitySignInStartArgs): Promise<AntigravitySignInState> {
   const method = args?.method;
   if (!isAntigravityAuthMethod(method)) throw new Error("Choose an Antigravity sign-in method.");
@@ -517,7 +531,11 @@ export async function startAntigravitySignIn(args: AntigravitySignInStartArgs): 
   }
   if (current && !current.done) finish(current, "cancelled", "Replaced by a new sign-in.");
 
+  const timeoutMs = typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)
+    ? Math.max(60_000, Math.min(15 * 60_000, Math.round(args.timeoutMs)))
+    : SIGN_IN_TIMEOUT_MS;
   const flow: Flow = {
+    loopback: args.transport === "browser-loopback" && !isAdeCloudComputer(),
     id: randomUUID(),
     method,
     phase: "starting",
@@ -525,7 +543,7 @@ export async function startAntigravitySignIn(args: AntigravitySignInStartArgs): 
     state: null,
     codeSent: false,
     message: browserMethod(method) ? "Starting Google sign-in." : "Checking credentials.",
-    expiresAtMs: Date.now() + SIGN_IN_TIMEOUT_MS,
+    expiresAtMs: Date.now() + timeoutMs,
     connection: null,
     child: null,
     scratchDir: null,
@@ -549,6 +567,7 @@ export async function startAntigravitySignIn(args: AntigravitySignInStartArgs): 
         const { storeApiCredential } = await import("./apiKeyStore");
         storeApiCredential({
           provider: ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL,
+          credentialId: DEFAULT_API_CREDENTIAL_ID,
           label: "Antigravity Agent Platform",
           key: apiKey,
           envVar: "GOOGLE_API_KEY",
@@ -563,7 +582,7 @@ export async function startAntigravitySignIn(args: AntigravitySignInStartArgs): 
 
   flow.timer = setTimeout(() => {
     finish(flow, "failed", browserMethod(method) ? "Google sign-in expired. Start sign-in again." : "Antigravity did not answer in time. Try again.");
-  }, SIGN_IN_TIMEOUT_MS);
+  }, timeoutMs);
   flow.timer.unref?.();
   logger?.info("antigravity.sign_in_started", { method });
   void runFlow(flow);
@@ -572,6 +591,8 @@ export async function startAntigravitySignIn(args: AntigravitySignInStartArgs): 
 
 export async function completeAntigravitySignIn(args: AntigravitySignInCompleteArgs): Promise<AntigravitySignInState> {
   const flow = current;
+  // A lost response can be retried even after the session probe finishes.
+  if (flow && flow.id === args?.flowId && flow.codeSent && (!flow.done || flow.phase === "succeeded")) return snapshot(flow);
   if (!flow || flow.id !== args?.flowId || flow.done) {
     throw new Error("This Antigravity sign-in is no longer running. Start sign-in again.");
   }
@@ -580,7 +601,6 @@ export async function completeAntigravitySignIn(args: AntigravitySignInCompleteA
     throw new Error("Google sign-in expired. Start sign-in again.");
   }
   if (!flow.state || !flow.child?.stdin) throw new Error("Wait for the Google sign-in link before you paste a code.");
-  if (flow.codeSent) throw new Error("The code was already sent. Wait for Antigravity to finish.");
   const checked = readAntigravityLoginPaste(flow.state, String(args.callbackUrl ?? ""));
   if (!checked.ok) throw new Error(checked.error);
   flow.codeSent = true;

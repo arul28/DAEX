@@ -33,7 +33,6 @@ export type CloudPhoneCapabilityVerdict =
         | "out_of_credits"
         | "busy"
         | "human_hold"
-        | "plan_required"
         | "unknown_plan"
         | "lacks_ability"
         | "toolchain_gap"
@@ -80,17 +79,15 @@ export type CloudPhoneEligibilityFacts = {
   capabilities: {
     /** Expo Go over live reverse tunnel (supported on both NoMac and Revyl, Free & Paid). */
     expoGoPreview: CloudPhoneCapabilityVerdict;
-    /** Ordinary SwiftUI / Xcode simulator compilation (Kind A — supported on Free & Paid via NoMac). */
+    /** SwiftUI / Xcode simulator compilation, Metal shaders included (every plan). */
     nativeCompile: CloudPhoneCapabilityVerdict;
-    /** Metal shader compilation (requires a toolchain without a `metal` gap; paid fallback if Free lacks it). */
-    nativeMetalCompile: CloudPhoneCapabilityVerdict;
-    /** Expo native prebuild + Xcode compilation (requires build runner without `expo` gap; Paid plan only). */
+    /** Expo native prebuild + Xcode compilation (every plan; needs a build runner without an `expo` gap). */
     expoCompile: CloudPhoneCapabilityVerdict;
     /** XCTest suites for native Xcode projects (supported on Free & Paid when `tests` ability is available). */
     xcTest: CloudPhoneCapabilityVerdict;
-    /** Signed App Store / TestFlight cloud release (0 phone minutes, Free & Paid). */
+    /** Signed App Store / TestFlight cloud release (no credits, every plan). */
     signedRelease: CloudPhoneCapabilityVerdict;
-    /** Unsigned ARM64 `.ipa` runner build for AppDrop / local install (0 phone minutes, Free & Paid). */
+    /** Unsigned ARM64 `.ipa` runner build for AppDrop / local install (no credits, every plan). */
     unsignedIpa: CloudPhoneCapabilityVerdict;
   };
   /** Live debug & control capabilities derived directly from `abilities`. */
@@ -192,11 +189,10 @@ export function measureAuthoritativeCloudIphoneMinutesTodayUtc(
  * Resolves live ability-based Cloud iPhone eligibility facts from server status + account status.
  *
  * Key invariants (Squad 4 H7 / H11):
- * - Ordinary SwiftUI / Xcode builds (`nativeCompile`) and XCTest (`xcTest`) work on Free AND Paid plans
- *   whenever the phone is available, has credits, is not held by another chat/human, and has the needed ability.
- * - Expo native compilation on the phone (`expoCompile`) requires a confirmed `"paid"` plan
- *   (unknown subscription status `planRulesId === null` fails closed as `"unknown_plan"`, never treated as paid!).
- * - Unsigned ARM64 `.ipa` runner builds (`unsignedIpa`) spend 0 Cloud iPhone minutes and work on Free & Paid plans.
+ * - Every plan has every simulator capability: SwiftUI / Xcode builds (`nativeCompile`), Expo apps with custom
+ *   native code (`expoCompile`) and XCTest (`xcTest`), whenever the phone is available, has credits, is not held
+ *   by another chat/human, and has the needed ability.
+ * - Unsigned ARM64 `.ipa` runner builds (`unsignedIpa`) spend no credits and work on every plan.
  * - Active session provenance distinguishes known holders from unknown-provenance sessions started elsewhere.
  */
 export function computeCloudPhoneEligibility(
@@ -279,34 +275,20 @@ export function computeCloudPhoneEligibility(
       ? { eligible: false, reason: "lacks_ability", missingAbility: "tunnel" }
       : { eligible: true, reason: "ok" };
 
-  // Ordinary SwiftUI / Xcode builds run on NoMac (Free & Paid) as well as Revyl (Paid).
+  // SwiftUI / Xcode builds run on every plan, Metal shaders included.
   const nativeCompile: CloudPhoneCapabilityVerdict = !basePhone.eligible
     ? basePhone
     : { eligible: true, reason: "ok" };
 
-  // Metal builds succeed if any available toolchain does not lack `metal`.
-  const allToolchainsLackMetal = toolchains.length > 0 && toolchains.every((tc) => tc.lacks?.includes("metal"));
-  const nativeMetalCompile: CloudPhoneCapabilityVerdict = !basePhone.eligible
-    ? basePhone
-    : allToolchainsLackMetal
-      ? planRulesId === "free"
-        ? { eligible: false, reason: "plan_required" }
-        : { eligible: false, reason: "toolchain_gap" }
-      : { eligible: true, reason: "ok" };
-
-  // Expo native compilation requires build runners (Paid plan only; fail closed when plan is unknown).
+  // An Expo app with custom native code needs a build runner that takes one (an older server's Free plan lists none).
   const allToolchainsLackExpo = toolchains.length > 0 && toolchains.every((tc) => tc.lacks?.includes("expo"));
   const expoCompile: CloudPhoneCapabilityVerdict = !basePhone.eligible
     ? basePhone
-    : planRulesId === "free"
-      ? { eligible: false, reason: "plan_required" }
-      : planRulesId !== "paid"
-        ? { eligible: false, reason: "unknown_plan" }
-        : allToolchainsLackExpo
-          ? { eligible: false, reason: "toolchain_gap" }
-          : { eligible: true, reason: "ok" };
+    : allToolchainsLackExpo
+      ? { eligible: false, reason: "toolchain_gap" }
+      : { eligible: true, reason: "ok" };
 
-  // XCTest runs on NoMac (Free & Paid) whenever `tests` ability is available on this slot/plan.
+  // XCTest runs on every plan whenever `tests` ability is available on this slot/plan.
   const xcTest: CloudPhoneCapabilityVerdict = !basePhone.eligible
     ? basePhone
     : !hasAbility("tests")
@@ -320,7 +302,7 @@ export function computeCloudPhoneEligibility(
       ? { eligible: true, reason: "ok" }
       : { eligible: false, reason: "unknown_plan" };
 
-  // Unsigned ARM64 `.ipa` runner spends 0 phone minutes and is available on Free & Paid plans.
+  // Unsigned ARM64 `.ipa` runner spends no credits and is available on every plan.
   const unsignedIpa: CloudPhoneCapabilityVerdict = !available
     ? { eligible: false, reason: "unavailable" }
     : { eligible: true, reason: "ok" };
@@ -345,7 +327,6 @@ export function computeCloudPhoneEligibility(
     capabilities: {
       expoGoPreview,
       nativeCompile,
-      nativeMetalCompile,
       expoCompile,
       xcTest,
       signedRelease,
@@ -365,15 +346,14 @@ export function computeCloudPhoneEligibility(
 
 /**
  * Evaluates whether a specific Apple planning operation can run on the DAEX Cloud iPhone,
- * separating ordinary SwiftUI compilation/XCTest (Kind A, Free + Paid) from Expo compilation
- * on the phone (Paid only), and excluding Expo XCTest where the backend refuses it.
+ * separating SwiftUI compilation and XCTest from Expo compilation, and excluding Expo XCTest,
+ * which the backend refuses.
  */
 export function evaluateCloudPhoneOperationEligibility(
   facts: CloudPhoneEligibilityFacts,
   op: {
     intent: MobilePlanIntent;
     appStack: AppleAppStack;
-    needsMetal?: boolean;
     requiredAbilities?: readonly CloudPhoneAbility[];
   },
 ): CloudPhoneCapabilityVerdict {
@@ -386,21 +366,17 @@ export function evaluateCloudPhoneOperationEligibility(
     if (isExpoStack) {
       return { eligible: false, reason: "unsupported_stack" };
     }
-    verdict = op.needsMetal && !facts.capabilities.nativeMetalCompile.eligible
-      ? facts.capabilities.nativeMetalCompile
-      : facts.capabilities.xcTest;
+    verdict = facts.capabilities.xcTest;
   } else if (op.intent === "preview") {
     if (op.appStack === "expo-go-compatible") {
       verdict = facts.capabilities.expoGoPreview;
     } else if (op.appStack === "native-expo") {
       verdict = facts.capabilities.expoCompile;
-    } else if (op.needsMetal) {
-      verdict = facts.capabilities.nativeMetalCompile;
     } else {
       verdict = facts.capabilities.nativeCompile;
     }
   } else {
-    // `share` / `my-iphone`: unsigned IPA route is available on Free & Paid.
+    // `share` / `my-iphone`: unsigned IPA route is available on every plan.
     verdict = facts.capabilities.unsignedIpa;
   }
 

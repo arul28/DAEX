@@ -435,7 +435,7 @@ export default defineConfig(({ command }) => ({
               test: (id) => {
                 const norm = id.replace(/\\/g, "/");
                 return (
-                  /\/src\/renderer\/webclient\/(account\/(client|sessionStore|devTestSession)|preConnectAnalytics|sync\/envStore|shell\/(ScreenShell|shellTokens|cloudPlanLink|githubCloudLink|pendingTarget|linkStash)|adapter\/account)\.tsx?$/.test(norm)
+                  /\/src\/renderer\/webclient\/(account\/(client|sessionStore|devTestSession)|preConnectAnalytics|sync\/(envStore|domainCache)|shell\/(ScreenShell|shellTokens|cloudPlanLink|githubCloudLink|pendingTarget|linkStash)|adapter\/account)\.tsx?$/.test(norm)
                   || /\/src\/shared\/(brand|packageChannel|accountDirectory|codedError|expectedError|webClientPaths|latestByTrack|cloudClientHeaders|clientUpdateGate|sentry\/(capture|logBridge|guardrails|expectedFailure|scrub))\.tsx?$/.test(norm)
                   || /\/src\/renderer\/lib\/(webClientMode|adeAvailability|scrollingIndicator|animationPhaseAlignment|staleChunkReload)\.tsx?$/.test(norm)
                   || /\/apps\/account-directory\/src\/(clientMinimumContract|latestReleasesContract|cloud\/(billingPaths|errorCodes|pricingHeader))\.ts$/.test(norm)
@@ -471,7 +471,7 @@ export default defineConfig(({ command }) => ({
               priority: 35,
               test: (id) => {
                 const norm = id.replace(/\\/g, "/");
-                if (/\/src\/renderer\/webclient\/(sync\/envStore|adapter\/account)\.ts$/.test(norm)) return false;
+                if (/\/src\/renderer\/webclient\/(sync\/(envStore|domainCache)|adapter\/account)\.ts$/.test(norm)) return false;
                 return (
                   /\/src\/renderer\/webclient\/(sync|workspace|adapter)\//.test(norm)
                   || /\/src\/renderer\/webclient\/account\/(cloudApi|leaseMonitor)\.ts$/.test(norm)

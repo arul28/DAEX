@@ -46,10 +46,13 @@ A DAEX Cloud Mac has two disks:
 
 A DAEX Cloud Mac stops after a few idle minutes (`mac.stopAfterIdleMinutes` in
 `daex cloud status`. A running build or test counts as
-work) and saves `~/drive` to storage. When only 15% of `~/drive` is free, DAEX
-removes package download caches, Xcode index data and Xcode/DAEX iOS Simulator
-build data unused for 3 days by itself (at most once an hour; it skips the
-caches of a tool that is running when it checks). When only 10% is free after
+work) and saves `~/drive` to storage. When less than 20% of `~/drive` is free,
+DAEX removes Xcode/DAEX iOS Simulator build data of projects unused for a day by
+itself, the oldest first. If that is not enough, new build data goes to `/` until
+the Mac stops, so the first build after the next wake is a full one. When only
+15% is free, it also removes package download caches and Xcode index data (at
+most once an hour; it skips the caches of a tool that is running when it
+checks). When only 10% is free after
 that, it also removes active Xcode/DAEX iOS Simulator build data when no Xcode
 tool runs (the next build is a full one), and a chat in use hears when it does.
 The agent gets a note as the drive passes 20%, 12% and 7% free. When the drive
@@ -99,6 +102,7 @@ Over DAEX MCP: `chat_start` and `lanes_create` accept `machine: "cloud"` with `s
 - A CLI session (Claude Code, Codex and others in a terminal) can be the first thing in a new cloud lane, but only from the DAEX app: the person picks CLI and Run on: DAEX Cloud. From the command line, start a chat or the lane alone.
 - **Claude and ChatGPT/Codex subscriptions are CLI-only on DAEX Cloud.** The host refuses subscription SDK chats for both. For a chat, choose **Run locally + Cloud** to offload tasks from the person's own computer, use a configured API key route (such as a saved `OPENAI_API_KEY` for Codex), or pick another model.
 - Claude and Codex sign in separately on each computer. On DAEX Cloud or a remote computer, the person completes `claude auth login` or `codex login --device-auth` in a private terminal there (Codex can also use a saved `OPENAI_API_KEY`). Never ask for a code in chat or try to drive the sign-in terminal.
+- Antigravity signs in with Google separately on each cloud computer. Have the person open the link and paste the code into the sign-in sheet. They can also save a Gemini API key for DAEX Cloud. A Google login on that computer takes priority.
 - Cloud setup and sign-in can run in parallel. Linux waits 15 minutes and Mac waits 10. On computers that use credits, only uncharged waits count toward the three per account per UTC day. A successful launch charges the wait. Other use starts charges from that point.
 - One computer holds one lane, so on a cloud computer plain `daex lanes create` is refused. Name another place with `--machine`: the person's own computers first.
 - Right after a new cloud lane starts, old-history commands (`git blame`, `git log -p`, diffs of old commits) can be slow for the first minutes while its history downloads in the background.
@@ -194,8 +198,8 @@ restarts of the same phone; DAEX asks again only when the price goes up.
 - Read live credit rates and usage from `daex cloud status --text`
   (`pricing.iphone` for the phone and `pricing.computers` or `mac` for a Mac).
   Waking a sleeping computer bills for time awake. Check abilities and idle
-  stop timers with `daex apple status --machine cloud --text`. Free includes
-  SwiftUI builds, XCTest, Expo Go tunnels (within credits), plus no-Mac
+  stop timers with `daex apple status --machine cloud --text`. Every plan has
+  every cloud iPhone ability (within credits), plus no-Mac
   install links and TestFlight releases (default ASC team enabled for DAEX
   Cloud; shared monthly build limit, no credits).
 - For Cloud iPhone abilities, tunnels, and spend discipline, see **daex-apple**
@@ -204,26 +208,27 @@ restarts of the same phone; DAEX asks again only when the price goes up.
 
 ## 6b. Borrowed DAEX Cloud compute (the agent stays where it is)
 
-When a chat runs on the person's local machine (for instance a busy Mac) and needs to offload heavy work — an Electron app (`app-control`), a desktop screen (`screen`), an Android emulator (`android`), a heavy build (`shell`), or a Cloud Mac (`--os mac`) — the agent stays local and borrows a private DAEX Cloud runner owned by this chat.
+When a chat runs on the person's local machine (for instance a busy Mac) and needs to offload heavy work — an Electron app (`app-control`), a desktop screen (`screen`), an Android emulator (`android`), a heavy build (`shell`), or a Cloud Mac (`--os mac`) — the agent stays local and borrows a DAEX Cloud runner shared by this lane and OS (Lead, subagents, and tracked CLI sessions in the same lane reuse one warm runner; personal and other non-lane chats stay chat-owned).
 
 A chat that already runs on a DAEX Cloud computer borrows only the other system: on Linux, a Mac (`--os mac`, for Xcode, the iOS Simulator or a macOS app); on a Mac, Linux. The same system is refused: run it here. The borrowed computer is a second one: it takes one more of the plan's computers and runs at full price, because the chat's ads cover the chat's own computer.
 
 ```bash
 daex devices use app@cloud --size medium          # or screen@cloud, android@cloud, ios@cloud --os mac
-daex app-control launch --command "npm run dev"   # now runs on this chat's DAEX Cloud runner
-daex shell start --machine cloud --wait -- npm test  # reuses this chat's Linux runner (or pass --size large in a chat with no Linux runner yet)
+daex app-control launch --command "npm run dev"   # runs on this lane's borrowed DAEX Cloud runner
+daex shell start --machine cloud --wait -- npm test  # reuses this lane's Linux runner (or pass --size large when starting one)
 daex app-control launch --machine cloud --os mac --command "npm run dev"
 daex shell start --machine cloud --os mac --wait -- xcodebuild -version  # from a chat on cloud Linux too
-daex cloud runner status --text                   # inspect this chat's runner
+daex cloud runner status --text                   # inspect this lane's (or personal chat's) runner
 daex cloud runner stop --text                     # put it to sleep when done
 daex cloud runner delete --text                   # remove it when no longer needed
 ```
 
 - **When to borrow:** the person asks or tags `@DAEX Cloud` (`@cloud:linux`, `@cloud:linux?size=medium`, `@cloud:mac`), or this computer is busy or lacks the system and none of their own computers fits. DAEX's card asks, with the cost: don't ask in chat.
-- **OS & size:** Linux supports `small`, `medium`, `large`, and `xlarge` (`--size`, default `defaultSize`); macOS uses `--os mac` (fixed spec). Linux runners reuse warm per-repo snapshots when present.
-- **Isolation & limits:** Each borrowing chat gets its own private runner (counts toward the plan's computer limit; no 1-per-account cap). Never target another DAEX Cloud lane's computer with `--machine` — per-lane cloud VMs are internal and refused for cross-machine borrowing.
-- **It goes with the chat:** deleting the chat or its lane deletes what it borrowed; archiving puts it to sleep, and removes it when it holds no work. Push or copy back anything you need from it first.
-- **Visibility & ads:** The runner streams live into this chat's Work tools pane, appears in the chat header's DAEX Cloud card, and follows the standard Pricing v3 ad and idle-sleep lifecycle.
+- **OS, size & resize parity:** Linux supports `small`, `medium`, `large`, and `xlarge` (`--size`, default `defaultSize`); macOS uses `--os mac` (fixed spec). Borrowed Linux runners have the same resize and Standard → Full move flow as Cloud lanes (`daex cloud resize --request --size ...` or `--type full --memory <GB>`); requesting a bigger size than an existing runner opens the resize approval flow instead of recreating it.
+- **Warm snapshots, setup & two-way sync:** Code tasks automatically reuse warm per-repo snapshots and run the lane setup template, then keep files synchronized in both directions (including unpushed, dirty, and large files; edits made on the runner sync back). Pure screen and device-only calls skip code checkout and setup.
+- **Isolation & limits:** Each lane shares at most one Linux runner and one Mac runner (personal chats stay per-chat; counts toward the plan's computer limit; no 1-per-account cap). Never target another DAEX Cloud lane's computer with `--machine` — per-lane cloud VMs are internal and refused for cross-machine borrowing.
+- **Lifecycle:** Closing or deleting a single chat leaves a shared lane runner in place; archiving the lane sleeps it, and deleting the lane releases it through the save/delete checks (reopening cancels pending cleanup). Personal/chat-owned runners still follow their chat.
+- **Visibility & ads:** The runner streams live into the chat's Work tools pane, appears in the chat header's DAEX Cloud card, and follows the standard Pricing v3 ad and idle-sleep lifecycle.
 
 ## 7. Recommendations (DAEX Cloud Free)
 
@@ -247,7 +252,7 @@ cards, they are watching).
 - Delete a computer you didn't make without the person's yes on its card (or any computer over DAEX MCP without their yes on the native approval card).
 - Change a size (`daex cloud resize <machine>`) yourself (growing the disk with `--free` is yours to do). Ask instead: `daex cloud resize --request --size large --reason "<why>"` (or `--type standard|full --memory <GB>`) puts a card in your chat, and the person confirms it. Don't wait in a loop: DAEX tells you in the chat when they keep the size, and when the change is done or stopped. Ask once per need: a repeat adds no second card, and after a no you get that no again until the person writes in the chat.
 - Wake computers to look at them: the status already knows.
-- Sign a provider in for the person, or save a sign-in. For Claude Code and Codex the person signs in separately on each computer, including after a move (Codex may also use a saved `OPENAI_API_KEY`). For providers with saved sign-ins, point them to DAEX (`daex://settings/integrations.ade-cloud-sign-ins`); for GitHub (DAEX for GitHub App, `gh` CLI, or a personal access token), point them to Settings › Integrations › GitHub (`daex://settings/integrations.github`).
+- Sign a provider in for the person, or save a sign-in. For Claude Code, Codex and Antigravity the person signs in separately on each computer, including after a move (Codex may also use a saved `OPENAI_API_KEY`). For providers with saved sign-ins, point them to DAEX (`daex://settings/integrations.ade-cloud-sign-ins`); for GitHub (DAEX for GitHub App, `gh` CLI, or a personal access token), point them to Settings › Integrations › GitHub (`daex://settings/integrations.github`).
 - Print, ask for or pass on a key or token.
 
 ## What you manage

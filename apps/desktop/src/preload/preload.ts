@@ -31,7 +31,7 @@ import type {
   AgentChatGetFallbackChainArgs,
   AgentChatSetFallbackChainArgs,
 } from "../shared/chatFallbackChain";
-import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
+import { contextBridge, ipcRenderer, sharedTexture, webFrame, webUtils } from "electron";
 import type { MessagesIntegrationSettings, MessagesIntegrationStatus } from "../shared/types/messagesIntegration";
 import type { MacAppId, MacAppSettings, MacAppStatus } from "../shared/types/macAppsIntegration";
 import type {
@@ -458,7 +458,7 @@ import type {
   BuiltInBrowserRemoteTabFrame,
   FailedFrontSummary,
 } from "../shared/types";
-import { adeActionAccess, thisDesktopOnlyRefusal } from "../shared/adeActionAccess";
+import { adeActionAccess } from "../shared/adeActionAccess";
 import type {
   ClaudePluginUiActArgs,
   ClaudePluginUiActResult,
@@ -562,6 +562,7 @@ import type {
   AdeCliStatus,
   AcpProviderDiagnostics,
   PinnedProviderToolStatus,
+  PinnedToolStatusArgs,
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
   AntigravitySignInStartArgs,
@@ -6527,11 +6528,46 @@ const macDesktopEventFanout = createIpcEventFanout<MacDesktopEventPayload>(
 const androidEmulatorEventFanout = createIpcEventFanout<AndroidEmulatorEvent>(
   IPC.androidEmulatorEvent,
 );
-const cloudPhoneViewFrameFanout = createIpcEventFanout<CloudPhoneViewFrame>(
-  IPC.cloudPhoneViewFrame,
+const cloudPhoneFrameListeners = new Set<(frame: CloudPhoneViewFrame) => void>();
+let cloudPhoneFramesReceived = false;
+/**
+ * A cloud iPhone's frames, painted by main on the GPU (`cloudPhoneNomacSurface.ts`).
+ * Main waits for this receiver before it takes a texture back, so it does no
+ * work of its own: each listener gets a `VideoFrame` of its own to close.
+ */
+function onCloudPhoneFrame(listener: (frame: CloudPhoneViewFrame) => void): () => void {
+  if (!cloudPhoneFramesReceived) {
+    cloudPhoneFramesReceived = true;
+    sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture }, meta: Omit<CloudPhoneViewFrame, "frame">) => {
+      try {
+        for (const deliver of [...cloudPhoneFrameListeners]) {
+          const frame = importedSharedTexture.getVideoFrame();
+          try {
+            deliver({ ...meta, frame });
+          } catch (error) {
+            // The bridge hands over this very frame, not a copy: the listener closes it.
+            frame.close();
+            console.error("cloud phone frame listener failed", error);
+          }
+        }
+      } finally {
+        importedSharedTexture.release();
+      }
+    });
+  }
+  cloudPhoneFrameListeners.add(listener);
+  return () => {
+    cloudPhoneFrameListeners.delete(listener);
+  };
+}
+const cloudPhoneViewActivityFanout = createIpcEventFanout<{ viewId: string }>(
+  IPC.cloudPhoneViewActivity,
 );
 const cloudPhoneViewStateFanout = createIpcEventFanout<CloudPhoneViewStateEvent>(
   IPC.cloudPhoneViewState,
+);
+const cloudPhoneStatusChangedFanout = createIpcEventFanout<{ slot?: string }>(
+  IPC.cloudPhoneStatusChanged,
 );
 const appControlEventFanout = createIpcEventFanout<AppControlEventPayload>(
   IPC.appControlEvent,
@@ -7955,7 +7991,7 @@ const adeBridge = {
     // ADE's pinned copy of a provider's tool lives in the tools cache of the
     // machine that runs the provider, so its status and Download/Retry go to
     // the machine that owns the chat, lane or Settings page.
-    pinnedToolStatus: bindScopedInvoke<{ provider: string; open?: boolean }, PinnedProviderToolStatus>("ai", "pinnedToolStatus", IPC.aiPinnedToolStatus, toolsCachePin),
+    pinnedToolStatus: bindScopedInvoke<PinnedToolStatusArgs, PinnedProviderToolStatus>("ai", "pinnedToolStatus", IPC.aiPinnedToolStatus, toolsCachePin),
     // What a provider's agent receives when a lane chat starts on the machine
     // `pin` names (a provider page's Initial context window). The service reads that
     // machine's files, so a pin always goes to its brain.
@@ -12710,20 +12746,23 @@ const adeBridge = {
     onEvent: subscribeAndroidEmulatorEvents,
   }),
   /**
-   * The ADE Cloud iPhone, drawn by an offscreen page in this app's main
+   * A DAEX Cloud iPhone that only has a page, shown by this app's main
    * process. Desktop-only: a browser has no `cloudPhoneView`, and its callers
    * fall back to a flat iframe (`useCloudPhoneFrames`).
    */
   cloudPhoneView: {
     open: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewOpen, args),
     close: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewClose, args),
-    input: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewInput, args),
-    scroll: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewScroll, args),
-    key: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewKey, args),
+    input: (args) => ipcRenderer.send(IPC.cloudPhoneViewInput, args),
+    scroll: (args) => ipcRenderer.send(IPC.cloudPhoneViewScroll, args),
+    key: (args) => ipcRenderer.send(IPC.cloudPhoneViewKey, args),
     home: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewHome, args),
     setHidden: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewSetHidden, args),
-    onFrame: cloudPhoneViewFrameFanout,
+    setBounds: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewSetBounds, args),
+    still: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewStill, args),
+    onFrame: onCloudPhoneFrame,
     onState: cloudPhoneViewStateFanout,
+    onActivity: cloudPhoneViewActivityFanout,
   } satisfies CloudPhoneViewPreloadApi,
   appControl: {
     // Every call names its lane: App Control keeps one session per lane, and
@@ -13783,25 +13822,13 @@ const adeBridge = {
     /** Start, then stop: the stop files the MP4 to the proof drawer. */
     record: (args: { action: "start" | "stop"; chatSessionId?: string | null; laneId?: string | null }, pin?: OpenProjectBinding | null): Promise<{ failed: boolean; text: string; artifactId: string | null }> =>
       callCloudPhone<{ failed: boolean; text: string; artifactId: string | null }>("record", args, pin),
+    onStatusChanged: (cb: (event: { slot?: string }) => void): (() => void) => cloudPhoneStatusChangedFanout(cb),
   },
   providerLogins: {
     status: (args: { provider?: ProviderLoginProvider | null } = {}, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> =>
       callProviderLogins<ProviderLoginSyncStatus>("status", args, pin),
     captureNow: (args: { provider?: ProviderLoginProvider | null } = {}, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> =>
       callProviderLogins<ProviderLoginSyncStatus>("captureNow", args, pin),
-    /**
-     * The one OS keyring read (the macOS Keychain, Windows Credential Manager
-     * or a Linux keyring) for Antigravity's agy CLI sign-in, on the computer in
-     * front of the person. Never the tab's bound machine: a call for another
-     * computer (a remote pin or a remote binding) is refused here, since the
-     * keyring and its prompt belong to that computer.
-     */
-    allowKeychain: async (args: { provider: "antigravity"; slot?: "personal" | "business" | null }, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> => {
-      if (pin?.kind === "remote" || (!pin && !unpinnedAccountCallsGoHere(pin) && await getRemoteProjectBinding())) {
-        throw new Error(thisDesktopOnlyRefusal("provider_logins", "allowKeychain") ?? "Run this on that computer.");
-      }
-      return await ipcRenderer.invoke(IPC.providerLoginsCall, { action: "allowKeychain", args: { ...args } }) as ProviderLoginSyncStatus;
-    },
     use: (args: { provider: ProviderLoginProvider; key: string | null; slot?: string | null }, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> =>
       callProviderLogins<ProviderLoginSyncStatus>("use", args, pin),
     setCloud: (args: { key: string; on: boolean }, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> =>
@@ -15802,7 +15829,7 @@ const adeBridge = {
     sendLaunchSignInCode: (args: { instanceId: string; jobId: string; code: string }): Promise<CloudRemoteSignInStatus> =>
       ipcRenderer.invoke(IPC.cloudLaunchSignInCode, args),
     /** A launch waiting in its sign-in step starts on DAEX Free Models instead: account-level, by its id, no pin. */
-    launchFreeModel: (args: { launchId: string }): Promise<CloudLaunchFreeModelResult> => ipcRenderer.invoke(IPC.cloudLaunchFreeModel, args),
+    launchFreeModel: (args: { launchId: string; modelId?: string }): Promise<CloudLaunchFreeModelResult> => ipcRenderer.invoke(IPC.cloudLaunchFreeModel, args),
     /** A launch waiting in its sign-in step switches to any available provider/model on the same computer. */
     launchSwitchModel: (args: { launchId: string; provider: string; modelId: string }): Promise<CloudLaunchSwitchModelResult> =>
       ipcRenderer.invoke(IPC.cloudLaunchSwitchModel, args),

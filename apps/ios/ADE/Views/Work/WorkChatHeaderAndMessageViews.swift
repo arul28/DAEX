@@ -3672,7 +3672,8 @@ func workLeadStatusLine(
   return step ?? "Thinking"
 }
 
-/// A Lead's live status, directly above the composer: its face and one line.
+/// A Lead's live status, directly above the composer: its small face and one
+/// line, inline like any chat's working line, with no surface of its own.
 /// Tapping it opens the steps, or Chat Info between turns; for a thread that
 /// waits for the person, that thread.
 struct WorkLeadWorkingFooter: View {
@@ -3703,9 +3704,22 @@ struct WorkLeadWorkingFooter: View {
 
   private var line: String { (needsYou || failed) ? status : held?.line ?? status }
   private var needsYou: Bool { waitingCount > 0 }
-  private var ask: String { waitingCount > 1 ? "needs you, and \(waitingCount - 1) more" : "needs you" }
+  private static func ask(_ waitingCount: Int) -> String {
+    waitingCount > 1 ? "needs you, and \(waitingCount - 1) more" : "needs you"
+  }
+  /// `ask` with "needs you" underlined, as on desktop.
+  private static func underlinedAsk(_ waitingCount: Int) -> AttributedString {
+    var text = AttributedString(ask(waitingCount))
+    if let range = text.range(of: "needs you") { text[range].underlineStyle = .single }
+    return text
+  }
+  /// The whole request in one line, as VoiceOver says it. The chat announces it
+  /// (`WorkChatSessionView`), since this view moves between two rows.
+  static func spokenRequest(status: String, waitingCount: Int, asks: String?) -> String {
+    "\(status) \(ask(waitingCount))\(asks.map { ": \($0)" } ?? "")"
+  }
   private var spoken: String {
-    if needsYou { return "\(status) \(ask)\(asks.map { ": \($0)" } ?? "")" }
+    if needsYou { return Self.spokenRequest(status: status, waitingCount: waitingCount, asks: asks) }
     if let failureTag, !failed { return "\(line), \(failureTag)" }
     return line
   }
@@ -3725,13 +3739,13 @@ struct WorkLeadWorkingFooter: View {
           Image(systemName: status.hasPrefix("Watching") || status.hasPrefix("Shipping") ? "arrow.triangle.pull" : "alarm")
             .font(.footnote.weight(.medium))
             .foregroundStyle(ADEColor.textMuted)
-            .frame(width: 22, height: 22)
+            .frame(width: 24, height: 24)
         } else {
           LeadAvatarView(
             lead: lead,
             seed: seed,
             appearance: (needsYou || failed) ? LeadAvatarAppearance(state: .blocked) : .working,
-            size: 30
+            size: 24
           )
         }
         if failed && !needsYou {
@@ -3750,7 +3764,7 @@ struct WorkLeadWorkingFooter: View {
               .multilineTextAlignment(.leading)
             if needsYou {
               // Never clipped: it is what asks the person to act.
-              Text(ask)
+              Text(Self.underlinedAsk(waitingCount))
                 .foregroundStyle(ADEColor.activityText(for: .amber))
                 .fixedSize()
             } else if let failureTag, !failed {
@@ -3770,17 +3784,15 @@ struct WorkLeadWorkingFooter: View {
         .foregroundStyle(ADEColor.textSecondary)
       }
       .padding(.leading, 4)
-      .padding(.trailing, 14)
-      .padding(.vertical, 3)
-      .workChatGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
       .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: line)
       .frame(minHeight: 44)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .allowsHitTesting(onOpen != nil)
-    // The 44 pt tap area reaches into the gaps above and below, not the layout.
-    .padding(.vertical, -4)
+    // The 44 pt tap area reaches into the gaps above and below, not the layout:
+    // one line is as tall as the pill row it can share.
+    .padding(.vertical, -(44 - workChatComposerChipRowHeight) / 2)
     .dynamicTypeSize(...workComposerMaxDynamicType)
     .frame(maxWidth: .infinity, alignment: .leading)
     .task(id: needsYou ? nil : status) {
@@ -3793,9 +3805,6 @@ struct WorkLeadWorkingFooter: View {
     }
     .accessibilityLabel(spoken)
     .accessibilityHint(onOpen == nil ? "" : hint)
-    .onChange(of: needsYou ? spoken : nil, initial: true) { _, request in
-      if let request { AccessibilityNotification.Announcement(request).post() }
-    }
     .accessibilityIdentifier("Work.Chat.LeadWorkingFooter")
   }
 }

@@ -3481,12 +3481,12 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   After start, use the returned session id with:
     $ daex terminal read --terminal <session-id> --text
 
-  On another machine (in your code there: ${BRAND.NAME} keeps a copy of this chat's code
-  on that machine, at your commit, which must be pushed, with your uncommitted
-  changes applied):
+  On another machine (in your code there: ${BRAND.NAME} keeps a shared workspace
+  for this lane on that machine, syncing unpushed commits, dirty edits, and
+  runner-created files in both directions):
     $ daex shell start --machine <name> --wait -- npm test  Stream the output, exit with its code
-    $ daex shell start --machine <name> --code as-is -- git status  Run on the copy there as it is (not your files)
-    $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first (legacy work copies; shared workspaces resolve conflicts instead)
+    $ daex shell start --machine <name> --code as-is -- git status  Skip preparation and run on the existing copy as it is
+    $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first (older chat-owned copies; shared workspaces resolve conflicts instead)
     $ daex shell clean --machine <name>              Delete your code there and everything it held
     $ daex shell clean remote-work-<id> --machine <name>  Delete the code a chat you started left there.
                                                     Unpushed work stays (exit 1) unless --force. The id
@@ -3497,15 +3497,18 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex shell start --machine <name> --no-code --wait -c "df -h | tail -1"
                                                     -c takes one line with shell syntax; that machine's own shell
                                                     runs it (PowerShell on Windows). It works with your code too.
-  --code synced (the default) makes your code there match this checkout before
-  the command runs. Each call opens a new shell there and syncs again, so put
-  all the steps in one call: --wait -- sh -c "npm ci && npm test", or one script.
-  --code as-is sends nothing: it runs on whatever commit the copy there is on
-  (often an older one), not your local files. It prints the copy's commit and
-  your HEAD, and warns on stderr when they differ.
-  Files made there that git does not track (a generated .xcodeproj, a pushed
-  file) stay through a sync; edits there to the repo's files refuse it.
-  --no-code needs no commit or push, only a project open in ${BRAND.NAME} there.
+  --code synced (the default) syncs this lane's shared workspace in both
+  directions before the command runs (and flushes runner edits back when it
+  finishes). Concurrent commands can share one workspace, though batching
+  steps in one call (--wait -- sh -c "npm ci && npm test") is still faster.
+  --code as-is skips preparation on an existing copy (live sync and other
+  sessions may still edit it; on older legacy copies, it runs on whatever
+  commit is there and warns on stderr when it differs from HEAD).
+  If both sides edit the same file, ${BRAND.NAME} preserves both versions outside the
+  checkout and prints the conflicts directory while other files keep syncing
+  (match the JSON record's "path" to the conflicted file, set "resolve" to
+  "local" or "runner", and rerun).
+  --no-code needs no checkout or push (pure screen/device calls also skip code setup).
   A sleeping ${BRAND.CLOUD_NAME} computer starts for a command that does work
   there and the command waits for it (a Mac takes a few minutes); a read never
   starts one. --no-wake keeps it asleep and fails instead.
@@ -3586,15 +3589,15 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex files quick-open --workspace <lane> -q src --include-directories
                                                     Also offer folders; they print with a trailing slash
 
-  On another machine (your code there, the one daex shell start --machine uses;
-  paths there are relative to its top, / or \\ both work):
-    $ daex files push --machine <name> ./fixture.bin test/fixtures/  Copy a file there (your code is put there at your commit if missing)
+  On another machine (your code there, the shared workspace daex shell start
+  --machine uses; paths there are relative to its top, / or \\ both work):
+    $ daex files push --machine <name> ./fixture.bin test/fixtures/  Copy a file there (prepares your code there if missing)
     $ daex files pull --machine <name> build/out.log ./logs/         Copy a file back here
-  Up to 256 MiB per file, sent in chunks and checked by sha256. Use these, not
-  base64 in shell commands. A pushed file git does not track stays there
-  through the next sync (--code fresh drops it); one that replaces a file of
-  the repo is a change made there, so the next sync needs --code as-is or
-  --code fresh.
+  Up to 256 MiB per file, sent in chunks and checked by sha256. Use these for
+  ignored fixtures or build artifacts, not base64 in shell commands. Ordinary
+  workspace edits sync automatically in both directions (older chat-owned
+  copies still require --code as-is or --code fresh after overwriting a
+  tracked file there).
 `,
   session: `${ADE_BANNER}
   Session lifecycle
@@ -4395,6 +4398,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple launch --watch-on-phone         Also post a card that streams this simulator to DAEX Mobile
 
   Cloud iPhone tools (check apple status --machine cloud, repeat --slot <name> when used)
+    $ daex apple build --machine cloud         Check a compile with no phone (uses the phone's credits a minute)
     $ daex apple extend --minutes 5 --machine cloud
     $ daex apple network --limit 20 --machine cloud
     $ daex apple a11y-audit --machine cloud
@@ -4515,7 +4519,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple expo-status --text              Metro servers this lane runs
     $ daex apple expo-stop --text                Stop this lane's Metro
     $ daex apple expo-skills --text              Expo's own agent skills into this project's .daex/skills/
-    $ daex expo preview --machine cloud         Expo Go and Fast Refresh on the DAEX Cloud iPhone
+    $ daex expo preview --machine cloud         Fast Refresh on the DAEX Cloud iPhone, in Expo Go or the app's own build
     $ daex apple tunnel 3000 --machine cloud    Reach local port 3000 from the DAEX Cloud iPhone
 
   Recording:
@@ -4768,10 +4772,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   --out must be inside the lane worktree or the OS temp dir (%TEMP%, $TMPDIR).
 
   Another machine: --machine <name> drives that machine's screen (Mac,
-  Windows or Linux Desktop) with no lane there. The screen belongs to your
-  code there (${BRAND.NAME} puts it there at your commit on the first start or open;
-  the commit must be pushed), and this chat owns it, as for a lane. status,
-  windows and stream status put nothing there. --lane is refused. screen
+  Windows or Linux Desktop) with no lane there. Pure screen actions skip code
+  setup on borrowed runners, and this chat owns the screen session as for a
+  lane. status, windows and stream status put nothing there. --lane is refused. screen
   proof and a captioned recording are filed in this chat's proof drawer.
   lease and start --shared ask in a chat on that machine, so they are
   refused; use the default input instead. daex devices use screen@<name>
@@ -5085,17 +5088,17 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   start a second emulator or cut every lane's emulator off adb.
 
   Another machine: --machine <name> runs the command on that machine, with
-  no new lane. Without --lane, the emulator there runs your code there (${BRAND.NAME}
-  puts it there at your commit on first use; the commit must be pushed).
+  no new lane. Without --lane, builds and tests run in your lane's shared
+  workspace there (synced automatically in both directions, unpushed and dirty
+  edits included; device-only commands skip code setup).
   Every view of this chat then shows it in the Android tool. status and
   devices put nothing there. --lane <id> uses a lane on that machine
   instead. Files are written there; a screenshot, a recording or a proof
   bundle is also filed in this chat's proof drawer. install and launch with
-  --gradle or --apk, test and preview make your code there match this
-  checkout first, uncommitted changes included (--code as-is runs on
-  whatever commit the copy there is on, not your files, and warns when it is
-  not your HEAD; --code fresh throws away changes made there; an APK that git ignores
-  does not travel: use --gradle). A Gradle build or a boot there waits as
+  --gradle or --apk, test and preview sync the shared workspace first
+  (--code as-is skips preparation on an existing copy; --code fresh is for
+  older chat-owned copies only — shared workspaces preserve conflicts instead; an
+  APK that git ignores does not travel: use --gradle). A Gradle build or a boot there waits as
   long as it would here and prints "still running" lines to stderr
   meanwhile. --clone sets this repo up there first. The emulator's lease is
   let go when this chat's turn ends (it stays on). daex devices use
@@ -5237,12 +5240,11 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex app-control actions --text              List every callable app_control action
 
   Another machine: --machine <name> runs the app on that machine with no lane
-  there. The app runs from your code there (at your commit; the commit must
-  be pushed), and this chat owns the session, as for a lane. launch makes
-  your code there match this checkout first, uncommitted changes included
-  (--code as-is runs on whatever commit the copy there is on, not your
-  files, and warns when it is not your HEAD; --code fresh throws away
-  changes made there) and runs in a terminal there; --cwd must be inside this checkout and
+  there. The app runs from this lane's shared workspace there, and this chat
+  owns the session, as for a lane. launch syncs the workspace in both
+  directions first, unpushed and dirty edits included (--code as-is skips
+  preparation on an existing copy; --code fresh is for older chat-owned copies only
+  — shared workspaces preserve conflicts instead) and runs in a terminal there; --cwd must be inside this checkout and
   is the same folder there. status and drivers put nothing there. --lane is
   refused. proof and a captioned recording are filed in this chat's proof
   drawer. daex devices use app@<name> sends every app-control command there
@@ -5878,6 +5880,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
     $ daex providers status --text                  Every provider here: signed in, needs sign-in, not installed
                                                     or unknown, with the link that opens its sign-in page.
+                                                    "initializing 42%": its agent downloads now.
                                                     Read-only; starts no provider. --provider <p>, --machine <name>
     $ daex providers accounts list --text           All accounts, both providers
     $ daex providers accounts list --provider claude --text
@@ -6201,7 +6204,7 @@ ${ASC_HELP}`,
     $ daex cloud backups [forget <lane id>]       Unpushed work that ${BRAND.NAME} saved for each lane
     $ daex cloud snapshots [delete <id>]          Warm per-repo snapshots saved to your account for free
     $ daex cloud jobs [cancel <id>]               Launches, moves and copies ${BRAND.NAME}'s server runs now
-    $ daex cloud runner [status|stop|delete]      Inspect, sleep, or delete this chat's borrowed ${BRAND.CLOUD_NAME} runner
+    $ daex cloud runner [status|stop|delete]      Inspect, sleep, or delete this lane's borrowed ${BRAND.CLOUD_NAME} runner (or this chat's in personal chats)
                                                     (a cloud chat may borrow the other OS only; runs at full price)
     $ daex cloud project [--origin <origin>]      One project's whole ${BRAND.CLOUD_NAME} view
 
@@ -27195,8 +27198,8 @@ function formatCloudPhoneProviderRead(value: unknown): string {
 ${change}`;
   }
   // The usual order, never a promise: the server decides each start (an overdue plan gets Free's rules, and Revyl
-  // can be off or past the plan's allowance), so the plan read here can't say where the next phone lands.
-  return `Cloud iPhone provider: Auto. A new cloud iPhone usually starts on NoMac; paid plans can go to Revyl when NoMac is busy or a command needs what only Revyl does (perf, shake, rotate, pinch), while Revyl can start and the monthly allowance lasts. ${BRAND.CLI} apple status names the provider of each phone this period.
+  // can be off), so the plan read here can't say where the next phone lands.
+  return `Cloud iPhone provider: Auto. A new cloud iPhone usually starts on NoMac; a command that needs what only Revyl does (perf, shake, rotate, pinch) starts on Revyl, and paid plans can also go to Revyl when NoMac is busy. ${BRAND.CLI} apple status names the provider of each phone this period.
 ${change}`;
 }
 
@@ -37674,7 +37677,7 @@ async function runServe(
           },
         };
         const sources = { projectRegistry, scopeRegistry: readyScopes };
-        const [facts, nextWakeAt, phoneAwake] = await Promise.all([
+        const [facts, nextWakeAt, phoneAwake, antigravity] = await Promise.all([
           readMachineBusyFacts({ ...sources, personalChatScope, botsScope: botsScopeForTimers, logger: headlessProjectLogger }),
           readMachineNextScheduledWakeAt({
             ...sources,
@@ -37689,6 +37692,7 @@ async function runServe(
               headlessProjectLogger.warn("cloud.keep_awake_phone_read_failed", { error: error instanceof Error ? error.message : String(error) });
               return false;
             }),
+          import("../../desktop/src/main/services/ai/antigravitySignIn"),
         ]);
         const { busy, reasons, waitingOnPerson } = cloudKeepAwakeModule.decideCloudBusy({
           ...facts,
@@ -37696,6 +37700,7 @@ async function runServe(
           holds: [
             ...cloudKeepAwakeModule.cloudBusyHolds(layout.adeDir),
             ...(phoneAwake ? [cloudKeepAwakeModule.CLOUD_PHONE_BUSY_REASON] : []),
+            ...(antigravity.isAntigravitySignInActive() ? ["provider_sign_in"] : []),
             ...(crossScopeChatsForPower?.hasActiveDeliveries() ? [cloudKeepAwakeModule.CLOUD_OUTBOX_DELIVERY_BUSY_REASON] : []),
           ],
         }, Date.now());
@@ -40507,6 +40512,7 @@ async function runServe(
   // sign-in --remote`): the agent-CLI login runner lives here, in the brain,
   // so it outlives the short command ADE's server runs over exec.
   const remoteProviderSignIn = embedded ? null : createRemoteProviderSignIn({
+    antigravity: () => import("../../desktop/src/main/services/ai/antigravitySignIn"),
     agentClis: async () => {
       const runner = (await import("../../desktop/src/main/services/ai/machineAgentCliLoginRunner")).getMachineAgentCliLoginRunner();
       return {
@@ -40555,13 +40561,7 @@ async function runServe(
   // A chat whose provider isn't signed in here waits for the person's sign-in
   // (a launch, and a message queued for an existing chat).
   const cloudProviderReady = createBrainProviderReady(process.env, headlessProjectLogger);
-  const cloudRemoteSignIn = remoteProviderSignIn
-    ? {
-      start: (provider: string, options?: { timeoutMs?: number }) => remoteProviderSignIn.start(provider, options),
-      status: (jobId: string) => remoteProviderSignIn.status(jobId),
-      cancel: (jobId: string) => remoteProviderSignIn.cancel(jobId),
-    }
-    : undefined;
+  const cloudRemoteSignIn = remoteProviderSignIn ?? undefined;
   // Pulls the vault and settings, then runs one sign-in pass on it, so a pass
   // or key saved on another screen is applied here now.
   const cloudRefreshVault = async () => {
@@ -41252,8 +41252,8 @@ async function runServe(
   // and status polls do not: an idle window polling one must not bill it all month.
   // A launch's sign-in wait is free until someone uses the computer (`signInWait.ts` on the server):
   // a person who only has Files, Git or a terminal's output open (the desktop's once-a-minute
-  // "still watching") hasn't used it; a screen, a preview, a device or any write has. Outside the
-  // wait every "still watching" counts as before. An older desktop names no tool: it counts.
+  // "still watching") hasn't used it. A screen, a preview, a device or a write outside sign-in counts.
+  // Outside the wait every "still watching" counts as before. An older desktop names no tool: it counts.
   const READ_ONLY_WATCH_TOOLS = new Set(["files", "git", "terminal", "side-chat"]);
   const isWatchingReadOnlyTool = (params: unknown): boolean => {
     if (!isRecord(params) || params.name !== "run_ade_action" || !isRecord(params.arguments)) return false;
@@ -41289,9 +41289,16 @@ async function runServe(
     return null;
   };
   const withRemoteUseNoted = <H extends JsonRpcHandler>(peerDeviceId: string | null, handler: H): H => {
-    if (!peerDeviceId) return handler;
+    if (!peerDeviceId && !cloudKeepAwake) return handler;
     return Object.assign(async (request: Parameters<JsonRpcHandler>[0]) => {
-      const directUseKind = classifyRemoteRpcUse(request);
+      // The server runs remote sign-in over exec. Its local socket has no peer
+      // id, but the write must still meet the idle-sleep freeze before dispatch.
+      // Paired Settings wraps its sign-in writes in run_ade_action.
+      const signInWrite = cloudKeepAwakeModule?.isRemoteSignInWrite(
+        request.method, peerDeviceId ? request.params : undefined,
+      ) === true;
+      if (!peerDeviceId && !signInWrite) return handler(request);
+      const directUseKind = signInWrite ? "work" : classifyRemoteRpcUse(request);
       if (!cloudKeepAwake) {
         const toolWrite = !directUseKind && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
         const toolWork = toolWrite != null && !CLEANUP_ADE_TOOLS.has(toolWrite);
@@ -41364,7 +41371,7 @@ async function runServe(
         // A tool called by its name never ends a sign-in wait. A chat's completion wake is work, but no person sent it.
         const refusal = await cloudRest?.noteRemoteWork({
           report: useKind === "work" || toolWork,
-          signInUse: remoteWork && !isWatchingReadOnlyTool(request.params),
+          signInUse: remoteWork && !signInWrite && !isWatchingReadOnlyTool(request.params),
           person: !deliverWakeWakesParent,
         });
         if (refusal) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, refusal);

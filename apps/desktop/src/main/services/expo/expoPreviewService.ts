@@ -24,6 +24,7 @@ import { ensureExpoGoIosApp, ExpoGoCacheError, type ExpoGoIosApp } from "./expoG
 import { createExpoMetroService, expoChildEnv, ExpoMetroError, resolveExpoCliScript } from "./expoMetroService";
 import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime";
 import { detectExpoProject, EXPO_DYNAMIC_CONFIG_FILES, expoAppDisplayName, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
+import { overflowMissingBuildData } from "../ios/buildDataOverflow";
 import { linkAbortSignal, makeAbortError, sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
 import { XCODEBUILD_STALL_MS } from "../ios/xcodebuildProcess";
 import { syncExpoProjectSkills } from "./expoProjectSkills";
@@ -464,6 +465,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       }
       const logDir = path.dirname(input.derivedData);
       await fs.promises.mkdir(input.derivedData, { recursive: true });
+      overflowMissingBuildData(input.derivedData, deps.logger);
       if (!committedIos) {
         assertBuildActive();
         try {

@@ -17,7 +17,7 @@ import {
   type CanonicalSessionPhase,
   type SessionBackgroundWork,
 } from "./sessionCanonicalState";
-import { subagentKeepsParentBusy } from "./sessionSpawnNesting";
+import { subagentKeepsParentBusy, unwrapParentSessionId } from "./sessionSpawnNesting";
 import {
   scheduledWakeState,
   sessionStatusPresentation,
@@ -150,8 +150,10 @@ export type LeadOperationalState = {
   needsYou: boolean;
   /** True when the Lead's own latest state is a genuine, non-recovered red failure. */
   leadOwnFailed: boolean;
-  /** Children whose red failure has not been superseded by subsequent clean Lead activity. */
+  /** Children whose red failure the Lead has not moved on from (`failuresSettledMs`). */
   unresolvedFailedThreads: readonly TerminalSessionSummary[];
+  /** A helper failure before this instant is history: the Lead has moved on from it. Null when nothing says so. */
+  failuresSettledMs: number | null;
   /** Genuine unresolved failure on the Lead or its crew. Never masked by passive waiting. */
   hasFailed: boolean;
   /** Pure passive wait (no Lead work, no active crew, no unresolved failure, no needs-you). */
@@ -451,17 +453,47 @@ export function sessionHasGenuineRedFailure(
   return presentation?.tone === "red";
 }
 
-function sessionFailureInstantMs(session: TerminalSessionSummary): number | null {
+/** When a failed session's failure happened. */
+export function sessionFailureInstantMs(
+  session: Pick<TerminalSessionSummary, "lastTurnFailedAt" | "endedAt" | "lastActivityAt">,
+): number | null {
   return parseIsoMs(session.lastTurnFailedAt)
     ?? parseIsoMs(session.endedAt)
     ?? parseIsoMs(session.lastActivityAt);
 }
 
-function leadCleanRecoveryInstantMs(lead: TerminalSessionSummary): number | null {
-  // Only a completed clean turn (`chatIdleSinceAt`) counts as Lead recovery.
-  // Never use `lastActivityAt`, which advances on in-progress turns and idle
-  // bookkeeping (scheduled-work updates, metadata changes, etc.).
-  return parseIsoMs(lead.chatIdleSinceAt);
+/** Helpers of one batch start this close together, so a sooner start says nothing about a failure in the batch. */
+const HELPER_BATCH_WINDOW_MS = 2 * 60_000;
+
+/**
+ * The instant before which a helper's failure is history, because the Lead has
+ * moved on: it began a later turn, finished one cleanly, or started another
+ * helper of its own after the failure. Null when nothing says so.
+ *
+ * `chatIdleSinceAt` alone is not enough: the host clears it while a turn runs,
+ * so every old failure came back red each time the Lead worked. Never use
+ * `lastActivityAt`, which bookkeeping (schedules, metadata) also advances.
+ * Mirrored by iOS `workLeadFailuresSettledAt`.
+ */
+function leadFailuresSettledMs(
+  lead: TerminalSessionSummary | null,
+  children: readonly TerminalSessionSummary[],
+  state: { ownFailed: boolean; turnLive: boolean },
+): number | null {
+  if (!lead) return null;
+  let settled = Number.NEGATIVE_INFINITY;
+  if (state.turnLive) {
+    settled = Math.max(settled, parseIsoMs(lead.currentTurnStartedAt) ?? settled);
+  }
+  if (!state.ownFailed && lead.lastTurnInterrupted !== true) {
+    settled = Math.max(settled, parseIsoMs(lead.chatIdleSinceAt) ?? settled);
+  }
+  for (const child of children) {
+    if (child.toolType === "shell" || unwrapParentSessionId(child.orchestrationParentSessionId) !== lead.id) continue;
+    const startedMs = parseIsoMs(child.startedAt);
+    if (startedMs != null) settled = Math.max(settled, startedMs - HELPER_BATCH_WINDOW_MS);
+  }
+  return Number.isFinite(settled) ? settled : null;
 }
 
 function pickEarliestLiveSchedule(
@@ -647,11 +679,11 @@ export function deriveLeadOperationalState(
     && !isLeadTurnRunning
     && sessionHasGenuineRedFailure(lead, nowMs, phase ?? undefined),
   );
-  // If the Lead itself is neither failed nor explicitly interrupted, its last
-  // clean completed turn supersedes historical child failures from earlier turns.
-  const leadRecoveryMs = lead && !leadOwnFailed && lead.lastTurnInterrupted !== true
-    ? leadCleanRecoveryInstantMs(lead)
-    : null;
+  const failuresSettledMs = leadFailuresSettledMs(lead, children, {
+    // By phase: a turn that hit a usage limit reads amber, but it did not finish cleanly.
+    ownFailed: phase === "failed",
+    turnLive: isLeadTurnRunning || phase === "needs_you",
+  });
 
   const seenChildIds = new Set<string>();
   const activeThreads: TerminalSessionSummary[] = [];
@@ -683,9 +715,7 @@ export function deriveLeadOperationalState(
 
     if (sessionHasGenuineRedFailure(child, nowMs, childPhase)) {
       const childFailedMs = sessionFailureInstantMs(child);
-      const supersededByLeadRecovery =
-        leadRecoveryMs != null && childFailedMs != null && leadRecoveryMs > childFailedMs;
-      if (!supersededByLeadRecovery) {
+      if (failuresSettledMs == null || childFailedMs == null || failuresSettledMs <= childFailedMs) {
         unresolvedFailedThreads.push(child);
       }
       continue;
@@ -809,6 +839,7 @@ export function deriveLeadOperationalState(
     needsYou,
     leadOwnFailed,
     unresolvedFailedThreads,
+    failuresSettledMs,
     hasFailed,
     isWaiting,
     passiveWait,

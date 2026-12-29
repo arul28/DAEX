@@ -438,6 +438,8 @@ type SessionIdentity = {
 
 type SessionState = {
   readonly localProjectSocket?: boolean;
+  /** Local listener, including Settings calls pinned to this machine. */
+  readonly localDesktopSocket?: boolean;
   initialized: boolean;
   protocolVersion: string;
   clientName: string;
@@ -5295,10 +5297,10 @@ const CLOUD_PHONE_SPEND_ACTIONS: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND
 /**
  * Cloud iPhone actions that spend no credits but read the calling chat: what
  * its phones used (`getStatus`, `stop`), and plan mode's refusal of a build
- * (`build`). Stamped with the caller's chat, never taken from the arguments,
+ * (`release`, `buildUnsignedIpa`). Stamped with the caller's chat, never taken from the arguments,
  * with no person-or-agent decision.
  */
-const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "build", "release", "extend", "buildUnsignedIpa"]);
+const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "release", "extend", "buildUnsignedIpa"]);
 
 /**
  * Domains whose calls can take or let go of a tool a session holds (a device
@@ -8855,8 +8857,8 @@ async function runTool(args: {
         ?? asOptionalTrimmedString(trustedChatSessionId)
         ?? null;
       const callerIsPerson = mayUseUserOnlyActions(session) && !chatSessionId;
-      // Enforce the authenticated caller's permission ceiling directly for state-mutating chat actions (`extend`, `build`, `release`).
-      if (!callerIsPerson && (action === "extend" || action === "build" || action === "release")) {
+      // Enforce the authenticated caller's permission ceiling directly for state-mutating chat actions (`extend`, `release`).
+      if (!callerIsPerson && (action === "extend" || action === "release")) {
         const ceiling = chatSessionId
           ? runtime.agentChatService?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null
           : null;
@@ -9516,6 +9518,15 @@ async function runTool(args: {
       } else {
         externalSessionsAccessDenied(`run_ade_action:${domain}.${action}`);
       }
+    }
+    if (domain === "ai" && action === "antigravitySignInStart") {
+      // Only this computer's desktop can finish an OS-browser callback here.
+      if (argsList || hasScalarArg) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "ai.antigravitySignInStart takes one object argument.");
+      }
+      const local = session.localDesktopSocket && mayUseThisDesktopOnlyActions(session)
+        && !session.identity.remoteMcpConnectionId && !isAdeCloudComputer();
+      scopedObjectArgs = { ...scopedObjectArgs, transport: local && scopedObjectArgs.transport !== "paste" ? "browser-loopback" : "paste" };
     }
     if (domain === "lane_share") {
       // Only the runtime says who calls (`laneShareCallerOf` in the action
@@ -12586,6 +12597,7 @@ const APP_NAVIGATE_SUPPORTED_KINDS = new Set([
 export function createAdeRpcRequestHandler(args: {
   /** Set by the listener only. Never inferred from ade/initialize. */
   localProjectSocket?: boolean;
+  localDesktopSocket?: boolean;
   runtime: AdeRuntime;
   serverVersion: string;
 }): JsonRpcHandler & { dispose: () => void } {
@@ -12593,6 +12605,7 @@ export function createAdeRpcRequestHandler(args: {
 
   const session: SessionState = {
     localProjectSocket: args.localProjectSocket,
+    localDesktopSocket: args.localDesktopSocket ?? args.localProjectSocket,
     initialized: false,
     protocolVersion: DEFAULT_PROTOCOL_VERSION,
     clientName: "unknown",

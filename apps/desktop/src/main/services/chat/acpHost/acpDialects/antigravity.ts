@@ -9,7 +9,7 @@
  * `~/.gemini/antigravity-cli` folder and the OS keyring (Credential Manager,
  * Keychain, Secret Service; a file where none works). ADE never passes
  * `--gemini-dir`, so a sign-in in the user's terminal and in ADE is one login.
- * The Google-account sign-in is `agy acp --login` (`ai/antigravitySignIn.ts`).
+ * Google sign-in uses agy login locally and agy acp --login remotely.
  *
  * ## Spawn
  *
@@ -323,7 +323,15 @@ export function antigravityNoopBrowser(platform: NodeJS.Platform = process.platf
   return "/usr/bin/true";
 }
 
-/** The agent's own environment for one launch. Exported for the sign-in runner. */
+/** Local Google sign-in lets agy open the user's browser and own the callback. */
+export function antigravityLoopbackEnv(baseEnv: NodeJS.ProcessEnv, scratchDir: string): NodeJS.ProcessEnv {
+  const env = antigravityCredentialEnv(baseEnv, "oauth-personal");
+  for (const key of Object.keys(env)) {
+    if (/^(ANTIGRAVITY_HARNESS_PATH|TMPDIR|TEMP|TMP)$/i.test(key)) delete env[key];
+  }
+  return { ...env, TMPDIR: scratchDir, TEMP: scratchDir, TMP: scratchDir };
+}
+
 export function antigravitySpawnEnv(args: {
   baseEnv: NodeJS.ProcessEnv;
   scratchDir: string;

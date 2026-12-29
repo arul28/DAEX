@@ -4,10 +4,22 @@
  * scope's is in the page's list. One place, so the two never disagree.
  */
 import { THIS_MACHINE_ID } from "../../../../shared/machineIdentity";
-import { isProviderInstanceProvider } from "../../../../shared/types/providerInstances";
+import { isProviderInstanceProvider, type ProviderInstanceProvider } from "../../../../shared/types/providerInstances";
 import { isProviderLoginProvider, type ProviderLoginProvider } from "../../../../shared/types/providerLogins";
 import { ownComputersOf, type ComputerRead, type SignInComputer } from "./computers/computerSignInsModel";
 import type { ProviderDescriptor } from "./types";
+
+/**
+ * Providers that use the machine-first Settings page (top computer strip:
+ * This computer, each own computer, and DAEX Cloud). Only Claude and Codex
+ * (`isProviderInstanceProvider`) hold multiple local config-home accounts;
+ * Antigravity uses single-account per-computer sign-in on the same shell.
+ */
+export type MachineFirstSettingsProvider = ProviderInstanceProvider | "antigravity";
+
+export function isMachineFirstSettingsProvider(id: string | null | undefined): id is MachineFirstSettingsProvider {
+  return isProviderInstanceProvider(id) || id === "antigravity";
+}
 
 /** Claude and Codex are the only providers that hold more than one local login, so they are the only ones with account cards. */
 export function multiAccountOf(id: string) {

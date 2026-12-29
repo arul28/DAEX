@@ -5,7 +5,7 @@ import { createManagedVoice } from "./voice";
 import type { AutoUpdateSnapshot, ProjectInfo } from "../../../shared/types";
 import type { UpdateTrack } from "../../../shared/updateTrack";
 import type { SyncMobileProjectSummary } from "../../../shared/types/sync";
-import type { AdeSyncClient } from "../sync";
+import { sharedWebDomainCache, type AdeSyncClient, type WebDomainCache } from "../sync";
 import { BrowserAccountClient, browserAccountIsSignedIn } from "../account/client";
 import { createComposioAccountClient } from "../../../shared/composioAccountClient";
 import type {
@@ -107,6 +107,7 @@ export function createAdeWebAdapter(
   client: AdeSyncClient,
   initialCatalog?: SyncMobileProjectSummary[],
   providedAccountClient?: BrowserAccountClient,
+  providedDomainCache?: WebDomainCache,
 ): AdeWebAdapter {
   const disposers: Array<() => void> = [];
   const addDispose = (dispose: () => void) => disposers.push(dispose);
@@ -115,6 +116,7 @@ export function createAdeWebAdapter(
   const localState = createLocalState(() => state.getProjectId());
   const commands = new CommandCaller(client, state);
   const terminalRegistry = new TerminalRegistry();
+  const domainCache = providedDomainCache ?? sharedWebDomainCache();
   const infra: AdapterInfra = {
     client,
     commands,
@@ -122,6 +124,7 @@ export function createAdeWebAdapter(
     events,
     localState,
     terminalRegistry,
+    domainCache,
     addDispose,
   };
 
@@ -152,6 +155,13 @@ export function createAdeWebAdapter(
     events as never,
   );
   addDispose(invalidationScheduler);
+  if (typeof client.onActiveProjectChanged === "function") {
+    addDispose(client.onActiveProjectChanged(() => {
+      // An in-place project switch emits its own full table invalidation; never
+      // suppress it under a reconnect deduplication window from <50 ms earlier.
+      lastReconnectInvalidationAtMs = Number.NEGATIVE_INFINITY;
+    }));
+  }
   addDispose(
     events.on("invalidation", (event) => {
       for (const domain of event.domains) {

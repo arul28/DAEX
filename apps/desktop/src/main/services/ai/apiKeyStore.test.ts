@@ -536,6 +536,21 @@ describe("apiKeyStore", () => {
     ]);
   });
 
+  it.each(["antigravity-gemini", "antigravity-agent-platform"])("keeps explicit %s credentials separate from default replacements", async provider => {
+    const store = await loadStoreModule();
+    store.initApiKeyStore(tempRoot, { credentialStore: new MemoryCredentialStore() });
+    const save = (key: string, credentialId?: string) => store.storeApiCredential({ provider, label: "Test", key, credentialId });
+
+    expect(save("own-first")).toBe("default");
+    expect(save("cloud-first", "ade-cloud")).toBe("ade-cloud");
+    expect(save("cloud-next", "ade-cloud")).toBe("ade-cloud");
+    expect(store.getApiCredentialKey(provider)).toBe("own-first");
+    expect(save("own-next")).toBe("default");
+    expect(store.getApiCredentialKey(provider)).toBe("own-next");
+    expect(store.getApiCredentialKey(provider, "ade-cloud")).toBe("cloud-next");
+    expect(store.listApiCredentials(provider)).toHaveLength(2);
+  });
+
   it("stores and removes a second credential without exposing its secret in metadata", async () => {
     delete process.env.OPENAI_API_KEY;
     const credentialStore = new MemoryCredentialStore();

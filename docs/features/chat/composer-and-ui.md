@@ -336,10 +336,25 @@ The iPhone draws the waiting effort / fast-mode change with the same X
   this device under `ade-held:<id>/<name>` (`heldChatAttachments.ts`, ≤ 64 MB in
   memory). The send copies them first (`prepareDeviceHeldForSend`); a failed
   copy sends nothing and restores text and files. A send with files always goes
-  direct, never through the account queue. On desktop, held files persist in
-  IndexedDB so a reload keeps them; an account change clears them
-  (`registerAccountOwnedCache`). The hosted web client keeps them in memory
-  only.
+  direct, never through the account queue. Held files also go to IndexedDB, so
+  a reload keeps them; an account change clears them
+  (`registerAccountOwnedCache`). On DAEX Web each stored file names its
+  account, and only that account reads it back. A check that can't wait calls
+  `hydrateHeldAttachments` first.
+- **A draft's pictures outlive the page and the link (DAEX Web).** A browser
+  discards idle tabs, and a deploy reloads them. Home keeps its unsent draft in
+  the tab's session storage on `pagehide` (`homeLayout.ts`, 7 days, this
+  account only), with its project and computer: a destination that is gone is
+  picked again, never replaced. A sent prompt no chat took in 60 s goes back to
+  Home the same way (`homePromptHandoff.ts`). A picture this window attached is drawn from the window's own
+  bytes before the machine is asked (`attachmentImage.ts`), and a preview that
+  failed on the link reads again (`useImagePreviewRetry.ts`). A machine binding
+  that goes away for a moment is a dropped link, not a move: the upload stays,
+  or fails with Retry. An upload still running at a reload is lost.
+- **The toolbar stays on screen.** The prompt box grows to 200 px, or to
+  `--composer-editor-cap` when that is lower, then its text scrolls. A new chat
+  sets the cap from the room its other rows leave (`DraftComposerFit.tsx`; the
+  logo goes first), Home sets it in `ProjectWelcomePage.css`.
 - **A send stays with its chat.** One pane shows many chats, and a send that
   wakes a cloud computer can take minutes. `submit` reads the chat's machine,
   model picks and ad target at Enter and uses them to the end; never read an
@@ -748,7 +763,10 @@ it.
   Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
     (an ad after each reply, powered partly by Gravity, best for work that
-    isn't private). The answer is per account (`PUT /cloud/free-models/consent`).
+    isn't private): **Agree** or **Disable ads**. The answer is per account
+    (`PUT /cloud/free-models/consent`). In the US outside California nobody is
+    asked. After a no, a send stops with **Turn ads on** or another model
+    ([DAEX Cloud](../ade-cloud/README.md#daex-free-models-starting-on)).
   - **Ads.** `SponsoredReplySlot` with `freeModelChat` shows an ad per
     finished reply once the answer is `granted`, with no DAEX Cloud computer
     (`instanceId: null`). Never in a subagent view.
@@ -784,10 +802,10 @@ it.
   - **Turning them off.** Settings > DAEX Cloud has a **DAEX Free Models**
     switch beside the add-ons (`CloudPlans.tsx`; iOS `CloudFreeModelsCard` on
     the cloud dashboard). Off saves the consent's no on the account, which
-    stops them on every device and deletes the viewer records; on (desktop and
-    web) opens the consent sheet. The phone turns them on from the picker only.
-    With the answer `declined`, the desktop and web picker lists no DAEX
-    Free Models rows; a chat already on one gets the server's sentence.
+    stops them on every device and deletes the viewer records; on opens the
+    consent sheet. With the answer `declined`, no picker lists the DAEX Free
+    Models rows; a send in a chat already on one stops with **Turn ads on** or
+    another model.
   - **Account level.** Consent, the viewer report and ad requests take no
     pin; only the chat's launch and turns go to its machine.
 - **DAEX Cloud drafts.** A new chat on DAEX Cloud lists
@@ -802,7 +820,7 @@ it.
   check never asks for a key for a free model. With nothing on the account
   to run a chat there, a fresh draft starts on a free model chosen from the
   account, not a machine; a DAEX Free Model with no yes yet, while they run
-  for the person, asks for it with the consent sheet at Send, and a no sends the same message on Zen
+  for the person, asks for it with the consent sheet at Send, and a no keeps the message in the box with **Turn ads on** or another model
   ([DAEX Cloud › A new chat with nothing signed in](../ade-cloud/README.md#a-new-chat-with-nothing-signed-in)).
 - **A held free plan on DAEX Cloud.** When `freePlan.github` holds a free
   account (why its hours are 0), the label above the box and a resting lane
@@ -1081,14 +1099,24 @@ Schedule in one scroller.
   `filedSubagentsOf` (`chatSubagentRoster.ts`) adds chats filed under this one;
   a waiting child reads **needs you**.
 - Schedule rows from `deriveScheduledWorkSnapshots()`; pause/play calls
-  `agentChat.setScheduledWorkPaused`. A parent turn ending never marks a
-  background row stopped.
+  `agentChat.setScheduledWorkPaused`. The chat's event waits
+  (`useChatEventWaits`, `ChatEventWaitRow.tsx`) are rows of the same section,
+  which shows for waits alone too; a pause holds their
+  wakes too, so Resume shows while paused. A failed wait
+  stays for a day (on an older host, a day past its deadline). A parent turn
+  ending never marks a background row stopped.
 - Caps: Subagents 12 active, Background 8, Schedule 10, with **Show all** and a
   `Completed (N)` fold.
 - Claude Workflow runs show a **Workflow activity** card; Codex parallel agents
   map their statuses into completed/failed/stopped.
 - The actions badge shows proof count, else running subagents, else task
-  progress; the drawer opens once per chat when content first appears.
+  progress. The drawer opens by itself once per chat, and only for a first
+  action that started while the chat was on screen in a visible window
+  (`chatActionsAutoOpen.ts`): past work read from history never opens it. It
+  waits until the chat's history is read, then takes the first event held of an
+  action as its start (a schedule: its start in the chat's own list). For a chat on another
+  computer the times are compared on that computer's clock (`hostClock.ts`).
+  Closing the drawer by hand also spends the one auto-open.
 
 ## Chat Actions and Sources
 

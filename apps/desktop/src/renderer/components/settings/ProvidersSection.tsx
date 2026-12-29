@@ -69,7 +69,7 @@ import type { LocalProviderDraft, ProvidersViewContext, SettingsProviderId } fro
 import { requirePin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
 import { useProjectPageShown } from "../../lib/projectPageShown";
-import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
+import { isMachineFirstSettingsProvider } from "./providers/providerPageModel";
 import { BRAND } from "../../../shared/brand";
 
 const PROVIDER_STATUS_FAILED = `${BRAND.NAME} couldn't read the provider status.`;
@@ -98,7 +98,7 @@ function toastActionError(title: string, err: unknown): void {
  */
 export function ProvidersSection(props: ProvidersSectionProps = {}) {
   const place = useProvidersPlace();
-  const machineFirstProvider = isProviderInstanceProvider(props.providerParam) ? props.providerParam : null;
+  const machineFirstProvider = isMachineFirstSettingsProvider(props.providerParam) ? props.providerParam : null;
   if (place === "ade-cloud" && !machineFirstProvider) return <AdeCloudProvidersView providerParam={props.providerParam ?? null} onProviderChange={props.onProviderChange} />;
   if (machineFirstProvider) {
     return <MachineFirstProviderPage provider={machineFirstProvider} OnComputer={ProviderOnComputer} />;

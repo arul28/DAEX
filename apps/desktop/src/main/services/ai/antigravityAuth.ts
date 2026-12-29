@@ -1,10 +1,9 @@
 /**
- * What ADE knows about an Antigravity sign-in without starting the agent.
+ * What DAEX knows about an Antigravity sign-in without starting the agent.
  *
  * The agy CLI (`agy acp` for chats, the TUI for terminals) keeps its state in
  * `<home>/.gemini/antigravity-cli/` whatever GEMINI_HOME says. The CLI writes
- * there; ADE writes one value only, on the person's own Google sign-in
- * (`pointAntigravitySettingsAtGoogle`):
+ * there. DAEX can change auth.type for a Cloud key or Google sign-in.
  *
  *   settings.json             the CLI's settings (the recorded sign-in
  *                             method, when it keeps one)
@@ -17,7 +16,7 @@
  * is the Keychain item `-s gemini -a antigravity` on macOS and the generic
  * credential `gemini:antigravity` in Windows Credential Manager. The status
  * check asks only whether that item exists, never for its secret: `security
- * find-generic-password` without `-w`, `cmdkey /list:<target>`, and Secret
+ * find-generic-password` without `-w`, `cmdkey /list`, and Secret
  * Service `SearchItems`. Each answer is cached, and none runs synchronously.
  *
  * The status is a heuristic, like every ACP disk check (`verified: false`).
@@ -25,7 +24,7 @@
  */
 
 import { execFile } from "node:child_process";
-import { execFileOffThread, offThreadSpawnEnabled, spawnOffThread } from "../shared/offThreadSpawn";
+import { execFileAuto, offThreadSpawnEnabled, spawnOffThread } from "../shared/offThreadSpawn";
 import fs from "node:fs";
 // Default import (not named destructuring) so vi.spyOn(os, "homedir") intercepts reads.
 import os from "node:os";
@@ -35,9 +34,13 @@ import {
   type AntigravityAuthMethod,
   type AntigravityAgentPlatformConfig,
 } from "../../../shared/types/config";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { getApiCredentialKey } from "./apiKeyStore";
+import { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, ANTIGRAVITY_GEMINI_KEY_CREDENTIAL } from "../../../shared/types/apiCredentials";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { windowsPowerShellCommand } from "../shared/processExecution";
+import { writeFileAtomic } from "../state/durableFile";
 
 /**
  * Credential and routing variables the agent reads. ADE removes all of them
@@ -74,8 +77,7 @@ const AGENT_PLATFORM_AMBIENT_KEYS = [
 ] as const;
 
 /** ADE key-store slots. The Gemini key is the one the provider page's key sheet saves. */
-export const ANTIGRAVITY_GEMINI_KEY_CREDENTIAL = "antigravity-gemini";
-export const ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL = "antigravity-agent-platform";
+export { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, ANTIGRAVITY_GEMINI_KEY_CREDENTIAL };
 
 /**
  * The CLI's OS keyring item (go-keyring service and user). One item holds the
@@ -83,23 +85,19 @@ export const ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL = "antigravity-agent-plat
  */
 export const ANTIGRAVITY_KEYCHAIN_SERVICE = "gemini";
 export const ANTIGRAVITY_KEYRING_USER = "antigravity";
-/** Kept for the sign-in sync's slot API: both Google methods share the one item. */
-export const ANTIGRAVITY_KEYCHAIN_ACCOUNT: Readonly<Partial<Record<AntigravityAuthMethod, string>>> = {
-  "oauth-personal": ANTIGRAVITY_KEYRING_USER,
-  "oauth-business": ANTIGRAVITY_KEYRING_USER,
-};
 
 export function isAntigravityAuthMethod(value: unknown): value is AntigravityAuthMethod {
   return typeof value === "string" && (ANTIGRAVITY_AUTH_METHODS as readonly string[]).includes(value);
 }
 
 /** The CLI's own directory. GEMINI_HOME does not move it. */
-export function antigravityCliDir(): string {
-  return path.join(os.homedir(), ".gemini", "antigravity-cli");
+export function antigravityCliDir(homeDir = os.homedir()): string {
+  return path.join(homeDir, ".gemini", "antigravity-cli");
 }
 
 /** The CLI's file store for the Google sign-in (used when no OS keyring works). */
 export const ANTIGRAVITY_TOKEN_FILE = "antigravity-oauth-token";
+export const ANTIGRAVITY_TOKEN_FILES = [ANTIGRAVITY_TOKEN_FILE, "antigravity-oauth-token-unified"] as const;
 
 /**
  * agy reads settings.json as strict JSON: a comment or a trailing comma makes
@@ -227,7 +225,8 @@ export function storedAntigravityAgentPlatformKey(): string | null {
  * variable removed, then only the chosen method's put back. `null` method
  * (nothing recorded yet) passes no credential at all.
  *
- * - Gemini API key: GEMINI_API_KEY from ADE's key store, else the machine's.
+ * - Gemini API key: DAEX Cloud injects the selected vault key, which may
+ *   differ from the default key. Own computers prefer their stored key.
  * - Agent Platform: GOOGLE_API_KEY from ADE's key store, else the machine's
  *   ADC variables, then ADE's saved project/location for whatever is unset.
  * - Google account / Gemini Enterprise: nothing; the agent uses its own token.
@@ -250,7 +249,8 @@ export function antigravityCredentialEnv(
     return null;
   };
   if (method === "gemini-api-key") {
-    const key = storedAntigravityGeminiKey() ?? ambient("GEMINI_API_KEY");
+    const selected = ambient("GEMINI_API_KEY");
+    const key = isAdeCloudComputer(baseEnv) && selected ? selected : storedAntigravityGeminiKey() ?? selected;
     if (key) env.GEMINI_API_KEY = key;
   } else if (method === "agent-platform") {
     const key = storedAntigravityAgentPlatformKey();
@@ -277,37 +277,28 @@ const KEYRING_CACHE_MS = 30_000;
  * every 30 s only queues more dialogs, so that answer is kept for longer.
  */
 const KEYRING_TIMEOUT_CACHE_MS = 10 * 60_000;
-/** `present: null`: the check itself failed (timeout, missing command), so nobody knows. */
-/** `quiet`: agy reads the item without the OS asking the person (an unlocked Linux keyring; always on macOS and Windows). */
-let keyringCache: { at: number; ttlMs: number; present: boolean | null; createdAtMs: number | null; quiet: boolean } | null = null;
-let keyringInFlight: Promise<boolean> | null = null;
+export const ANTIGRAVITY_KEYRING_UNREADABLE = "Antigravity’s keyring is locked or unreadable. Unlock it and try again.";
+export type AntigravityKeyringStatus = "present" | "absent" | "unavailable" | "unreadable";
+type KeyringAnswer = { status: AntigravityKeyringStatus; createdAtMs: number | null };
+let keyringCache: (KeyringAnswer & { key: string; until: number }) | null = null;
+let keyringInFlight: { key: string; result: Promise<AntigravityKeyringStatus> } | null = null;
 /** Bumped when the cache is dropped: a check started before then must not refill it. */
 let keyringGeneration = 0;
 
-/**
- * `notFoundExit`: the exit code that means "no such item" (macOS `security`
- * exits 44, errSecItemNotFound). Any other failure is unknown, never absent:
- * an absent answer can let ADE drop a copied login from the account.
- */
 type PresenceProbe = {
   command: string;
   args: string[];
-  present: (stdout: string) => boolean;
+  status: (stdout: string) => AntigravityKeyringStatus;
   notFoundExit?: number;
-  /** When the item was created, from the same attribute-only answer (macOS `cdat`); null when it does not say. */
   createdAtMs?: (stdout: string) => number | null;
-  /** Whether reading the item would ask the person nothing; left out: it never asks. */
-  quiet?: (stdout: string) => boolean;
 };
 
-/**
- * Secret Service `SearchItems` answers `(unlocked, locked)`. An item in the
- * first list reads without an unlock prompt; one in the second makes the
- * keyring ask for its password first.
- */
-function secretServiceItemUnlocked(stdout: string): boolean {
-  const unlocked = /^\s*\(\s*(?:@ao\s*)?\[([^\]]*)\]/.exec(stdout)?.[1] ?? "";
-  return unlocked.includes("/org/freedesktop/secrets/");
+/** SearchItems lists unlocked and locked paths separately. Never request Unlock or GetSecret. */
+function secretServiceStatus(stdout: string): AntigravityKeyringStatus {
+  const lists = /^\s*\(\s*(?:@ao\s*)?\[([^\]]*)\]\s*,\s*(?:@ao\s*)?\[([^\]]*)\]\s*\)\s*$/.exec(stdout);
+  if (!lists || lists[2]!.trim()) return "unreadable";
+  if (!lists[1]!.trim()) return "absent";
+  return lists[1]!.includes("/org/freedesktop/secrets/") ? "present" : "unreadable";
 }
 
 /**
@@ -349,7 +340,7 @@ function keyringPresenceProbe(platform: NodeJS.Platform, env: NodeJS.ProcessEnv)
     return {
       command: "/usr/bin/security",
       args: ["find-generic-password", "-s", ANTIGRAVITY_KEYCHAIN_SERVICE, "-a", ANTIGRAVITY_KEYRING_USER],
-      present: () => true,
+      status: () => "present",
       notFoundExit: 44,
       createdAtMs: parseKeychainCreatedAtMs,
     };
@@ -362,7 +353,7 @@ function keyringPresenceProbe(platform: NodeJS.Platform, env: NodeJS.ProcessEnv)
     return {
       command: path.join(systemRoot, "System32", "cmdkey.exe"),
       args: ["/list"],
-      present: (stdout) => hasWindowsCmdkeyTarget(stdout, target),
+      status: (stdout) => hasWindowsCmdkeyTarget(stdout, target) ? "present" : "absent",
     };
   }
   if (platform === "linux") {
@@ -379,8 +370,7 @@ function keyringPresenceProbe(platform: NodeJS.Platform, env: NodeJS.ProcessEnv)
         "--method", "org.freedesktop.Secret.Service.SearchItems",
         `{'service': '${ANTIGRAVITY_KEYCHAIN_SERVICE}', 'username': '${ANTIGRAVITY_KEYRING_USER}'}`,
       ],
-      present: (stdout) => stdout.includes("objectpath"),
-      quiet: secretServiceItemUnlocked,
+      status: secretServiceStatus,
     };
   }
   return null;
@@ -394,46 +384,51 @@ export function hasAntigravityKeyringProbe(
   return keyringPresenceProbe(platform, env) !== null;
 }
 
-/** True when the OS keyring holds the CLI's sign-in item. Attributes only; cached. */
-export function antigravityKeyringItemExists(
+/** Only an explicit not-found answer counts as absence. Scope the cache to the store probed. */
+export function probeAntigravityKeyringStatus(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  { freshAbsence = false }: { freshAbsence?: boolean } = {},
+): Promise<AntigravityKeyringStatus> {
+  const probe = keyringPresenceProbe(platform, env);
+  const key = platform === "linux" ? `linux:${env.DBUS_SESSION_BUS_ADDRESS?.trim() || env.XDG_RUNTIME_DIR}` : platform;
+  if (!probe) {
+    keyringCache = null;
+    return Promise.resolve("unavailable");
+  }
+  if (keyringCache?.key === key && Date.now() < keyringCache.until && !(freshAbsence && keyringCache.status === "absent")) return Promise.resolve(keyringCache.status);
+  if (keyringInFlight?.key === key) return keyringInFlight.result;
+  const generation = keyringGeneration;
+  const result: Promise<AntigravityKeyringStatus> = execFileAuto(probe.command, probe.args, { timeoutMs: 2_000, maxBuffer: 512 * 1024, env })
+    .then(({ stdout, stderr, exitCode, timedOut, error }): AntigravityKeyringStatus => {
+      // agy uses D-Bus directly. A missing gdbus executable tells us nothing
+      // about the login. Only the bus can confirm that Secret Service is absent.
+      const unavailable = platform === "linux" && !timedOut && !error && exitCode !== 0
+        && /\b(?:org\.freedesktop\.DBus\.Error\.ServiceUnknown|NameHasNoOwner)\b/.test(stderr);
+      const status = unavailable ? "unavailable" : timedOut || error ? "unreadable"
+        : exitCode === 0 ? probe.status(stdout)
+        : exitCode === probe.notFoundExit ? "absent" : "unreadable";
+      if (generation === keyringGeneration && keyringInFlight?.result === result) {
+        const createdAtMs = status === "present" ? probe.createdAtMs?.(stdout) ?? null : null;
+        const until = Date.now() + (timedOut ? KEYRING_TIMEOUT_CACHE_MS : KEYRING_CACHE_MS);
+        keyringCache = { key, until, status, createdAtMs };
+      }
+      return status;
+    })
+    .catch((): AntigravityKeyringStatus => "unreadable")
+    .finally(() => {
+      if (generation === keyringGeneration && keyringInFlight?.result === result) keyringInFlight = null;
+    });
+  keyringInFlight = { key, result };
+  return result;
+}
+
+/** A positive answer only. Callers that need to establish absence use the status above. */
+export async function antigravityKeyringItemExists(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
-  if (keyringCache && Date.now() - keyringCache.at < keyringCache.ttlMs) return Promise.resolve(keyringCache.present === true);
-  if (keyringInFlight) return keyringInFlight;
-  const probe = keyringPresenceProbe(platform, env);
-  if (!probe) {
-    // No keyring probe is available here (e.g. headless Linux with neither
-    // DBUS_SESSION_BUS_ADDRESS nor $XDG_RUNTIME_DIR/bus). Cache `present: null`
-    // (unknown, never absent) so capture never deletes an Allowed keyring copy.
-    keyringCache = { at: Date.now(), ttlMs: KEYRING_CACHE_MS, present: null, createdAtMs: null, quiet: false };
-    return Promise.resolve(false);
-  }
-  const generation = keyringGeneration;
-  // One answer, from either spawn path: cached unless a sign-in or sign-out started a new generation meanwhile.
-  // A failed probe is "absent" only on the store's own not-found exit; else unknown.
-  const settle = (stdout: string, failed: boolean, exitCode: number | string | null | undefined, timedOut: boolean): boolean => {
-    const present = !failed ? probe.present(stdout)
-      : probe.notFoundExit !== undefined && exitCode === probe.notFoundExit ? false
-        : null;
-    const createdAtMs = present === true ? probe.createdAtMs?.(stdout) ?? null : null;
-    const quiet = present === true && (probe.quiet?.(stdout) ?? true);
-    if (generation === keyringGeneration) {
-      keyringCache = { at: Date.now(), ttlMs: timedOut ? KEYRING_TIMEOUT_CACHE_MS : KEYRING_CACHE_MS, present, createdAtMs, quiet };
-      keyringInFlight = null;
-    }
-    return present === true;
-  };
-  const asked = offThreadSpawnEnabled()
-    ? execFileOffThread(probe.command, probe.args, { timeoutMs: 2_000, maxBuffer: 512 * 1024, env }).then((result) =>
-        settle(result.stdout, Boolean(result.error) || (result.exitCode !== null && result.exitCode !== 0), result.exitCode, result.timedOut === true))
-    : new Promise<boolean>((resolve) => {
-        execFile(probe.command, probe.args, { timeout: 2_000, windowsHide: true, maxBuffer: 512 * 1024, env }, (error, stdout) => {
-          resolve(settle(String(stdout ?? ""), Boolean(error), error?.code, Boolean(error?.killed)));
-        });
-      });
-  keyringInFlight = asked;
-  return asked;
+  return (await probeAntigravityKeyringStatus(env, platform)) === "present";
 }
 
 /**
@@ -496,17 +491,11 @@ function deleteWindowsGenericCredential(target: string, platform: NodeJS.Platfor
 export async function removeAntigravityKeyringItem(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Promise<void> {
   const probe = keyringPresenceProbe(platform, env);
   if (!probe) return;
-  const run = (args: string[]) => {
-    if (offThreadSpawnEnabled()) {
-      return execFileOffThread(probe.command, args, { timeoutMs: 10_000, maxBuffer: 64 * 1024 }).then((result) => {
-        if (result.error) throw result.error;
-        if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `${probe.command} exited ${result.exitCode ?? "null"}`);
-        return result.stdout;
-      });
-    }
-    return new Promise<string>((resolve, reject) => {
-      execFile(probe.command, args, { timeout: 10_000, windowsHide: true, maxBuffer: 64 * 1024 }, (error, stdout) => (error ? reject(error) : resolve(String(stdout ?? ""))));
-    });
+  const run = async (args: string[]) => {
+    const result = await execFileAuto(probe.command, args, { timeoutMs: 10_000, maxBuffer: 64 * 1024, env });
+    if (result.error) throw result.error;
+    if (result.exitCode !== 0) throw new Error("Could not remove the Antigravity keyring item.");
+    return result.stdout;
   };
   try {
     if (platform === "darwin") await run(["delete-generic-password", ...probe.args.slice(1)]);
@@ -520,7 +509,9 @@ export async function removeAntigravityKeyringItem(env: NodeJS.ProcessEnv = proc
         await run([`/delete:${target}`]).catch(() => undefined);
       }
     } else {
-      for (const [, item] of (await run(probe.args)).matchAll(/'(\/org\/freedesktop\/secrets\/[^']+)'/g)) {
+      const items = await run(probe.args);
+      if (secretServiceStatus(items) === "unreadable") throw new AdeExpectedError(ANTIGRAVITY_KEYRING_UNREADABLE, "user");
+      for (const [, item] of items.matchAll(/'(\/org\/freedesktop\/secrets\/[^']+)'/g)) {
         await run(["call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", item!, "--method", "org.freedesktop.Secret.Item.Delete"]);
       }
     }
@@ -528,7 +519,9 @@ export async function removeAntigravityKeyringItem(env: NodeJS.ProcessEnv = proc
     invalidateAntigravityAuthCache();
   }
   // A command that found nothing to delete can succeed too.
-  if (await antigravityKeyringItemExists(env, platform)) throw new Error("Antigravity's sign-in is still in the keyring.");
+  if (await probeAntigravityKeyringStatus(env, platform) !== "absent") {
+    throw new Error("Could not confirm removal of Antigravity’s keyring sign-in.");
+  }
 }
 
 /**
@@ -536,7 +529,7 @@ export async function removeAntigravityKeyringItem(env: NodeJS.ProcessEnv = proc
  * (macOS only; null elsewhere, before the first check, and when it failed).
  */
 export function peekAntigravityKeyringCreatedAtMs(): number | null {
-  return keyringCache?.present === true ? keyringCache.createdAtMs : null;
+  return keyringCache?.status === "present" ? keyringCache.createdAtMs : null;
 }
 
 /** Changes whenever the cached answers are dropped (a sign-in or sign-out here): a cache keyed by it starts over. */
@@ -546,20 +539,17 @@ export function antigravityAuthGeneration(): number {
 
 /** The last keyring answer, without asking again: null before the first, and when the check failed. */
 export function peekAntigravityKeyringPresent(): boolean | null {
-  return keyringCache ? keyringCache.present : null;
+  return keyringCache?.status === "present" ? true : keyringCache?.status === "absent" ? false : null;
 }
 
 /**
- * The keyring holds the item, and agy can read it without the OS asking the
- * person anything: macOS and Windows, or a Linux keyring that is unlocked.
- * An answer past its time is checked again first (attributes only, never a
- * prompt): a keyring locked since then must not be read. `fresh`: just before
- * agy reads it, a Linux keyring's lock is checked again even within that time.
+ * agy reads its own login on macOS and Windows. DAEX checks only whether
+ * the item exists. On Linux, "present" also requires an unlocked item, so
+ * recheck the lock immediately before asking agy for its account.
  */
 export async function antigravityKeyringReadsQuietly({ fresh = false }: { fresh?: boolean } = {}): Promise<boolean> {
-  if (fresh && process.platform === "linux" && keyringCache && !keyringInFlight) keyringCache = { ...keyringCache, at: 0 };
-  await antigravityKeyringItemExists();
-  return keyringCache?.present === true && keyringCache.quiet;
+  if (fresh && process.platform === "linux" && keyringCache && !keyringInFlight) keyringCache.until = 0;
+  return antigravityKeyringItemExists();
 }
 
 /** The settings value of a key method, as agy or a user may have written it. */
@@ -569,9 +559,8 @@ const KEY_METHOD_SETTING = /("auth"\s*:\s*\{[^{}]*?"type"\s*:\s*")(gemini-api-ke
  * After a Google-account sign-in: when agy's settings still name a key method
  * from an earlier sign-in, agy ignores the new login and answers
  * "Authentication required" (verified 1.5.6; `agy acp --login` leaves the
- * setting as it was). The person's own Google sign-in is the one time ADE
- * writes agy's settings, and it changes only that value to `oauth-personal`;
- * every other byte of the file stays.
+ * setting as it was). DAEX changes only that value to `oauth-personal`
+ * on Google sign-in. Every other byte of the file stays.
  *
  * - "unchanged": no settings file, or it names no key method.
  * - "switched": the value now reads `oauth-personal`.
@@ -581,7 +570,9 @@ const KEY_METHOD_SETTING = /("auth"\s*:\s*\{[^{}]*?"type"\s*:\s*")(gemini-api-ke
  *   sign-in. That is the person's choice of backend, not a leftover, so ADE
  *   leaves it and says so.
  */
-export function pointAntigravitySettingsAtGoogle(): "unchanged" | "switched" | "failed" | "model-provider" {
+export function pointAntigravitySettingsAtGoogle(
+  onSwitch?: (restore: () => void) => void,
+): "unchanged" | "switched" | "failed" | "model-provider" {
   const file = path.join(antigravityCliDir(), "settings.json");
   let raw: string;
   try {
@@ -603,7 +594,16 @@ export function pointAntigravitySettingsAtGoogle(): "unchanged" | "switched" | "
   try {
     const mode = fs.statSync(file).mode & 0o777;
     fs.writeFileSync(temp, next, { mode });
+    const written = fs.statSync(temp, { bigint: true });
     fs.renameSync(temp, file);
+    // Undo our exact edit only. A new file or a later save belongs to the user.
+    onSwitch?.(() => {
+      const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!current?.isFile() || current.ino !== written.ino || current.mtimeNs !== written.mtimeNs
+        || fs.readFileSync(file, "utf8") !== next) return;
+      writeFileAtomic(file, raw, { mode, renameOnly: true });
+      settingsCache = null;
+    });
   } catch {
     fs.rmSync(temp, { force: true });
     return "failed";
@@ -675,6 +675,7 @@ export function invalidateAntigravityAuthCache(): void {
 
 export type AntigravityCredentialState = {
   authenticated: boolean;
+  authUnknown?: boolean;
   verified: false;
   /** The method the CLI recorded, or null when it records none. */
   method: AntigravityAuthMethod | null;
@@ -702,6 +703,7 @@ export async function inspectAntigravityCredentials(
     return result(Boolean(storedAntigravityAgentPlatformKey()) || has("GOOGLE_API_KEY") || (project && location));
   }
   // A Google-account or Gemini Enterprise sign-in: the CLI's file store, else its keyring item.
-  if (fs.existsSync(path.join(antigravityCliDir(), ANTIGRAVITY_TOKEN_FILE))) return result(true);
-  return result(await antigravityKeyringItemExists(env));
+  if (ANTIGRAVITY_TOKEN_FILES.some((name) => fs.existsSync(path.join(antigravityCliDir(), name)))) return result(true);
+  const status = await probeAntigravityKeyringStatus(env);
+  return status === "unreadable" ? { ...result(false), authUnknown: true } : result(status === "present");
 }

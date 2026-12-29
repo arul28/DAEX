@@ -744,7 +744,9 @@ account bearer. The plan rules, hours, disk and cleanups are in
 | `POST /cloud/lanes/archived/:lane`, `POST /cloud/runner-chat/archived` (`laneArchive.ts`), `GET /cloud/lanes/deleted`, `POST …/:lane/restore`, `DELETE …/:lane` (`deletedLanes.ts`) | Archive a lane whose computer rests (409 `computer_awake` else) and what its chats borrowed; the 30-day undo of deleted lanes |
 
 - `cloud_computers` records each computer's owner. A call for another
-  account's or an unknown instance id is 404.
+  account's or an unknown instance id is 404. D1 allows 100 columns in a table
+  and it has 99, so a new fact about a DAEX Cloud Mac goes in `cloud_macs`
+  (one row for each Mac, `computer_id` = `instance_id`, deleted with it).
 - Every wake, start, send and create refusal is `{ code, message }` from
   `CLOUD_REFUSAL_CODES`. Clients show `message`. `computer_limit` adds
   `CloudComputerLimitDetail` (`planId`, `limit`, `total`, `lanes`,
@@ -904,13 +906,10 @@ start's `needs`; a failed start moves on). Revyl starts phones only with the
 owner's switch `CLOUD_PHONE_REVYL=on`. Each phone row keeps the provider it
 started on, and a Revyl phone is still read and stopped with the switch off.
 No answer names a provider; what differs is `abilities`. Without a tester's
-pick, a free plan's phone is NoMac's alone (a refusal answers 503 `phone_busy`
-with the paid plans' line) and a paid plan's falls back to Revyl, up to what
-the plan itself costs each period at Revyl's rate (`revylLimitMicros`: about
-80 minutes on Plus, 330 on Pro, 830 on Max; the phone's `stop_at` stops at
-it). Past that, a paid plan's phone is NoMac's alone and a refusal is the same
-`phone_busy` without the upgrade line. The limit is internal: no answer names
-it. The daily cost report lists paid iPhone minutes and Revyl's share. Who may use it is the
+pick, a start that needs what only Revyl does goes to Revyl on every plan.
+When NoMac has no phone free, a paid plan's start falls back to Revyl and a
+free plan's answers 503 `phone_busy` with the paid plans' line. Only credits
+bound the phones: no plan has a limit of its own on Revyl. The daily cost report lists paid iPhone minutes and Revyl's share. Who may use it is the
 var `CLOUD_PHONE_ACCESS`: `beta` (the default: only accounts the owner adds;
 everyone else reads `off`, and a start answers 403 `phone_not_on_account`),
 `all`, or `off`. `CLOUD_PHONES_PAUSED=1` refuses
@@ -940,7 +939,7 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
 - `POST /cloud/phone/call` `{ action, body?, query? }` (Revyl phones only, which
   have no per-phone token): one call to the account's live phone, Revyl's answer
   passed back as it is. `proxy.<name>` is an allowlisted device call;
-  `build.upload_url|start|status|logs|install` build the brain's packed source
+  `build.upload_url|start|status|logs|cancel|install` build the brain's packed source
   (an Xcode project or an Expo app, `expo: true`; or a prebuilt `.app`) on
   Revyl's runners into the workspace's app; `build.app_version|app_upload|app_register`
   register a prebuilt `.app` by its content digest with no runner. A new
@@ -948,6 +947,24 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   (`cloud_phone_app_uploads`, 429 `app_upload_limit`); the same app again
   that day counts once (up to 3 upload sessions), a session registers only
   its own digest, and a digest lookup never counts.
+- Four actions of `POST /cloud/phone/call` are not for Revyl phones only.
+  `build.lookup` finds a finished simulator build of the account
+  (`cloud_phone_build_cache`, `src/cloud/phoneBuildCache.ts`) before anything is
+  uploaded or charged. `app.install_artifact` and `app.install_status` put a
+  build or Expo Go on the live phone, whoever runs it (`src/cloud/phoneArtifacts.ts`).
+  `expo_go.resolve` says whether the server has an SDK's Expo Go. The client names
+  only `{ kind: "simulator", versionId }` or `{ kind: "expo_go", sdkMajor,
+  clientVersion }`, also as `artifact` on `POST /cloud/phone`. The Worker makes the
+  download link and never answers, logs or keeps it. Deploy migration
+  `0171_cloud_phone_build_cache.sql` before the Worker.
+- A simulator build on Revyl's runners (`build.start`) uses credits at the
+  phone's price, by the second it ran (`src/cloud/phoneBuildMeter.ts`,
+  migration `0170_cloud_phone_build_metering.sql`). Deploy the migration before the
+  Worker. The start needs `buildCredits: true`, else 409 `phone_needs_update`.
+  Install links and TestFlight builds (`build.unsigned_ipa`, `build.release`)
+  use no credits. They have a monthly allowance of their own
+  (`deviceBuildLimitMicros`); past it, 503 `phone_busy` with `reason:
+  "cloud_build_allowance"` and one `cloud_build_allowance_hit` in Sentry and PostHog.
 - The phone draws from the account's credits at one a minute (`credits.ts`):
   the plan's, then earned ones, then any minute while extra credits (the
   extra-hours switch) are on. Each phone is a `cloud_phones` row (label
@@ -985,8 +1002,14 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   `npx wrangler secret put AGENT37_WEBHOOK_SECRET [--env production]`.
 - `POST /cloud/nomac/webhook`: NoMac's deliveries, checked against
   `NOMAC_WEBHOOK_SECRET` (`nomac-signature`, refused past 5 minutes), each id
-  taken once. `phone.*` settle a phone; `credit.low` emails the owner.
-  Make the webhook at NoMac with `phone.ready`, `phone.ended` and `credit.low`.
+  taken once. `phone.*` settle a phone, `mac.*` and `drive.*` move a DAEX
+  Cloud Mac (`docs/features/ade-cloud/README.md`), and the credit events email
+  the owner. Make the webhook at NoMac with `phone.ready`, `phone.ended`,
+  `mac.ready`, `mac.ended`, `mac.ending_soon`, `drive.saved`, `drive.deleted`,
+  `credit.low` and `credit.auto_top_up`. An event it isn't subscribed to is
+  missed, not refused. The minute tick still starts, extends and ends Macs
+  without them, only later. Nothing else brings the spend-cap and credit
+  warnings, why a Mac's session ended, or what a drive's save cost.
 - Secrets: `NOMAC_API_KEY` (`nmk_…`), `NOMAC_WEBHOOK_SECRET`, and optional
   `NOMAC_EMBED_SECRET` (`nme_…`) for NoMac; `REVYL_PARTNER_API_KEY` for Revyl,
   which makes one workspace per account (`ade-<userId>`, a synthetic
@@ -998,6 +1021,37 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   `0047_cloud_phone_beta.sql`, `0048_cloud_phone_usage.sql` and
   `0057_cloud_phone_provider.sql` before the Worker that reads them deploys.
 - The owner adds accounts with `POST /cloud/owner/phone-beta`, below.
+
+#### Expo Go for cloud iPhones
+
+A cloud iPhone can get Expo Go from DAEX's own R2 bucket, so no person uploads its
+400 MB or more. The bucket holds only Expo's official Simulator app: no account data is in it,
+and an account's deletion never touches it. The binding `EXPO_GO` is a comment in
+`wrangler.jsonc`, because a deploy that binds a bucket that does not exist fails.
+Without the binding, or for an SDK with no manifest, the server answers
+`available: false` and DAEX uses its own copy.
+
+To turn it on, run these steps from `apps/account-directory`:
+
+1. Create the bucket: `npx wrangler r2 bucket create ade-expo-go-production`.
+2. On a Mac or Linux with `tar` and `zip`, publish each SDK that people use, one at a time:
+   `node scripts/publish-expo-go.mjs --sdk 58 --bucket ade-expo-go-production`.
+   Add `--dry-run` in place of `--bucket` to make the archive and send nothing.
+3. Remove the comment marks from the `EXPO_GO` line of `env.production` in
+   `wrangler.jsonc` and deploy.
+4. Run `daex expo preview --machine cloud` in an Expo Go project. The phone must
+   show Expo Go with no upload.
+
+Run step 2 again when Expo releases a new Expo Go. An object's name has the
+SHA-256 of its content and is never overwritten; the manifest is written last. To
+turn the feature off, put the comment marks back and deploy. The development
+Worker uses `ade-expo-go` in the same way.
+
+An R2 binding can't sign links, so the phone downloads through this Worker
+(`GET /cloud/phone/expo-go/…`) with an HMAC-signed link that lives 30 minutes.
+DAEX's own code never logs it. Cloudflare's sampled invocation logs
+(`observability`) keep request URLs, so a link can be in them for those 30 minutes.
+It opens only the public Expo Go file.
 
 ### Payments
 

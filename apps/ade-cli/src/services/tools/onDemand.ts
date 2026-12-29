@@ -74,6 +74,14 @@ export type PinnedToolFailure = {
   lockHolder?: { pid: number; host: string };
 };
 
+/**
+ * Tools whose running or last failed download a prefetch started
+ * (`prefetchPinnedTool`). The backoff after such a failure holds back the next
+ * prefetch only: the first real use tries again at once, so a prefetch that
+ * failed offline never turns the message sent after it into an error.
+ */
+const unusedPrefetches = new Set<string>();
+
 /** The last tracked download of each tool that failed, until one succeeds. */
 const lastFailure = new Map<string, PinnedToolFailure>();
 /** Bytes so far of each tracked download that reports progress. */
@@ -207,15 +215,19 @@ export function pinnedToolDownload(name: string, context: ToolsContext = {}): Pr
   if (fetchEnabled) {
     noteToolUse(name, toolUsageRootFor(context));
   }
+  // A join keeps the mark: a warm-up joins too, and the use after a failure
+  // must still try again at once.
   const running = inFlight.get(name);
   if (running) return running;
+  if (unusedPrefetches.delete(name)) lastFailureAt.delete(name);
   if (!pinnedToolNeedsFetch(name, context)) return null;
   return startTrackedDownload(name, context);
 }
 
 /**
  * A download on a sign of use, not a use: a sign-in to the tool's provider
- * appeared on this machine (`agentToolSignInFetch.ts` in desktop). Like
+ * appeared on this machine (`agentToolSignInFetch.ts` in desktop), or a person
+ * picked or mentioned one of its models and has not sent yet. Like
  * `pinnedToolDownload`, held back by a recent failure and off where
  * downloads are off, but it records no use, so a sign-in alone never keeps a
  * tool current at launch. Null when there is nothing to fetch.
@@ -224,6 +236,7 @@ export function prefetchPinnedTool(name: string, context: ToolsContext = {}): Pr
   const running = inFlight.get(name);
   if (running) return running;
   if (!pinnedToolNeedsFetch(name, context)) return null;
+  unusedPrefetches.add(name);
   return startTrackedDownload(name, context);
 }
 
@@ -237,6 +250,7 @@ export function retryPinnedToolDownload(name: string, context: ToolsContext = {}
   if (running) return running;
   if (!pinnedToolFetchAllowed(name, context) || !pinnedToolFetchPending(name, context)) return null;
   lastFailureAt.delete(name);
+  unusedPrefetches.delete(name);
   return startTrackedDownload(name, context);
 }
 
@@ -254,6 +268,7 @@ function startTrackedDownload(name: string, context: ToolsContext): Promise<Tool
       fetchLogger?.warn("tools.on_demand_fetch_failed", { tool: name, kind: error.kind, httpStatus: error.httpStatus ?? null });
     } else {
       lastFailureAt.delete(name);
+      unusedPrefetches.delete(name);
       fetchLogger?.info("tools.on_demand_fetch_complete", { tool: name });
     }
     return error;

@@ -13,7 +13,7 @@ const USAGE = `Usage: node scripts/cloud-owner.mjs <command> [args]
 
 Accounts (an email, or a Clerk user id that starts with user_):
   show <account>                         the real plan, gift, bonus credits, test, what is in force, the change log
-  comp <account> <plus|pro|max|off>      give a real paid plan everywhere (Revyl iPhones, monthly renewals,
+  comp <account> <plus|pro|max|off>      give a real paid plan everywhere (backup iPhones, monthly renewals,
                                          idle cleanup) at $0 with no end date by default; off takes it back like a
                                          normal downgrade. Options: --days N (optional end date), --note "why",
                                          --force (stack on an active Stripe sub), --no-email (skip welcome email)

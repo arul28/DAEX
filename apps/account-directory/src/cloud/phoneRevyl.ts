@@ -25,7 +25,9 @@ import {
   type CloudPhoneTunnelControlResponse,
 } from "./contract";
 import { fail, json } from "./http";
-import { LIVE_STATES, TOKEN_MINUTES, VIEW_MINUTES, stopRefused, type PhoneProviderServer, type PhoneRead, type PhoneWhere } from "./phoneProvider";
+import { buildBundleId, buildDownloadLink } from "./phoneArtifacts";
+import { LIVE_STATES, TOKEN_MINUTES, VIEW_MINUTES, saysLinkFailed, stopRefused, type PhoneProviderServer, type ProviderInstall, type PhoneRead, type PhoneStarted, type PhoneWhere } from "./phoneProvider";
+import { REVYL_MICROS_PER_SECOND } from "./phoneBuildMeter";
 import { reportRevylFailure, revylDefaultImage, revylToolchainOf } from "./phoneRevylBuild";
 import {
   SLOW_REQUEST_TIMEOUT_MS,
@@ -46,8 +48,6 @@ import {
 } from "./phoneRevylWorkspace";
 import { accountRules, spendStatements, logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
-/** What Revyl bills ADE: the second, at $3.60 an hour, which is 1,000 micro-dollars a second. */
-export const REVYL_MICROS_PER_SECOND = 1_000;
 /** Revyl's idle stop takes 300 to 900 seconds. */
 const MIN_IDLE_SECONDS = CLOUD_PHONE_PROVIDER_IDLE_SECONDS.revyl;
 
@@ -57,7 +57,7 @@ const REVYL_DEVICES: Record<CloudPhoneDevice, { model: string; os: string }> = {
   "iphone-pro-max": { model: "iPhone 18 Pro Max", os: "iOS 27.0" },
   // Revyl's foldable (docs.revyl.com, devices/iphone-duo): folded or unfolded through `set_fold_state`.
   "iphone-duo": { model: "iPhone Duo", os: "iOS 27.1" },
-  ipad: { model: "iPad Pro 13-inch (M4)", os: "iOS 26.2" },
+  ipad: { model: "iPad Pro 13-inch (M4)", os: "iOS 27.0" },
 };
 
 /** A Revyl phone in the shape `phones.ts` keeps (NoMac's session shape). */
@@ -136,7 +136,7 @@ function revylSessionOf(
   const ended = !LIVE.has(status) && status !== "stopping";
   // Revyl fills `duration_seconds` once a session ends; until then it has run since `started_at`.
   const endedAt = isoOf(raw.ended_at);
-  const ran = startedAt ? (Date.parse(endedAt ?? new Date().toISOString()) - Date.parse(startedAt)) / 1_000 : 0;
+  const ran = startedAt ? ((endedAt ? Date.parse(endedAt) : Date.now()) - Date.parse(startedAt)) / 1_000 : 0;
   const seconds = Math.max(0, Math.ceil(Number(raw.duration_seconds) || ran) || 0);
   const rawDevice = revylDeviceOf(raw);
   const hasRawDeviceField = hasRawRevylDeviceField(raw);
@@ -302,28 +302,26 @@ async function startRevylPhone(
   device: CloudPhoneDevice | undefined,
   idleSeconds: number,
   now: number,
-  options: { idempotencyKey?: string; reservationDevice?: CloudPhoneDevice | null; recovering?: boolean; appPackage?: string; buildVersion?: string } = {},
-): Promise<{ session: RevylPhoneSession; reused: boolean } | Response> {
+  options: { idempotencyKey?: string; reservationDevice?: CloudPhoneDevice | null; recovering?: boolean; appPackage?: string; buildVersion?: string; initialLocale?: string } = {},
+): Promise<PhoneStarted | Response> {
   const workspace = await workspaceOf(env, userId, now);
   if (workspace instanceof Response) return workspace;
   // Reservation device is authoritative when recovering an existing reservation.
   const named = options.reservationDevice ?? device ?? "iphone";
-  const expectedDevice = options.reservationDevice ?? device ?? "iphone";
-  const discovered = await findUntrackedRevylSession(env, userId, slot, { expectedDevice, workspace });
+  // A previous start may have reached Revyl even when D1 has no recovery marker.
+  const discovered = await findUntrackedRevylSession(env, userId, slot, { expectedDevice: named, workspace });
   if (discovered.kind === "error") {
-    reportCloudFailure("cloud.phone_start_failed.revyl_discovery", { userId, status: discovered.status, recovering: Boolean(options.recovering) }, "cloud-phone");
+    reportCloudFailure("cloud.phone_start_failed.revyl_discovery", { userId, status: discovered.status, recovering: !!options.recovering }, "cloud-phone");
     return fail("phone_unavailable", "The DAEX Cloud iPhone isn't answering right now. Try again in a moment.", 502);
   }
   if (discovered.kind === "mismatched") {
     return fail(
       "phone_running",
-      `Your DAEX Cloud iPhone is already running as ${discovered.session.device ?? "another device"}. Stop it first (daex apple stop) to start an ${expectedDevice}.`,
+      `Your DAEX Cloud iPhone is already running as ${discovered.session.device ?? "another device"}. Stop it first (daex apple stop) to start an ${named}.`,
       409,
     );
   }
-  if (discovered.kind === "found") {
-    return { session: discovered.session, reused: true };
-  }
+  if (discovered.kind === "found") return { session: discovered.session, reused: true };
   const target = REVYL_DEVICES[named];
   // When starting for a known build or app bundle ID (e.g. Expo Go, compiled launch, prebuilt install),
   // forward app_package (and verified build_id/app_id with skip_app_install) so Revyl initializes the
@@ -379,6 +377,11 @@ async function startRevylPhone(
   // Prefer authoritative bundle metadata from the verified compiled build over any local heuristic guess.
   const resolvedAppPackage = verifiedBuild?.bundleId ?? options.appPackage ?? null;
   const hasAppContext = Boolean(resolvedAppPackage || verifiedBuild);
+  const executionMode = {
+    ...(hasAppContext ? { skip_app_install: true } : {}),
+    ...(options.initialLocale ? { initial_locale: options.initialLocale } : {}),
+  };
+  const hasExecutionMode = Object.keys(executionMode).length > 0;
   const started = await workspaceJson(env, workspace, "POST", "/execution/start_device", {
     body: {
       platform: "ios",
@@ -391,14 +394,14 @@ async function startRevylPhone(
       // Request standard diagnostics capture so live network, perf, and `device_state` samplers are enabled.
       run_config: {
         diagnostics_mode: "standard",
-        ...(hasAppContext ? { execution_mode: { skip_app_install: true } } : {}),
+        ...(hasExecutionMode ? { execution_mode: executionMode } : {}),
       },
     },
     idempotencyKey: options.idempotencyKey,
     timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
   });
   const sessionId = started.body?.session_id;
-  if (started.status >= 300 || typeof sessionId !== "string") {
+  if (started.status >= 300 || typeof sessionId !== "string" || !sessionId.trim()) {
     const { code } = revylErrorOf(started);
     reportCloudFailure(`cloud.phone_start_failed.revyl_${code.replace(/[^A-Za-z0-9_]/g, "").slice(0, 40)}`, { userId, status: started.status, code }, "cloud-phone");
     if (started.status === 429) return fail("phone_busy", "Too many phones started in a row. Wait a minute, then try again.", 429);
@@ -413,25 +416,41 @@ async function startRevylPhone(
       "update cloud_phone_start_reservations set provider_phone_id = ? where user_id = ? and slot = ? and idempotency_key = ?",
     ).bind(sessionId, userId, slot, options.idempotencyKey).run().catch(() => undefined);
   }
-  const readDetailed = await readRevylPhoneDetailed(env, userId, sessionId, null, workspace);
-  // Preserve provider-reported model on fresh start (or fail closed if an unrecognized model string is returned) (#14).
-  if (readDetailed.kind === "ok" && readDetailed.hasRawDeviceField && !readDetailed.rawDevice) {
-    return fail("phone_unavailable", "The DAEX Cloud iPhone returned an unrecognized device model. Try again in a moment.", 502);
-  }
-  const read = readDetailed.kind === "ok"
-    ? { ...readDetailed.session, device: readDetailed.rawDevice ?? named }
+  const raw = started.body!;
+  const ref = typeof raw.workflow_run_id === "string" && raw.workflow_run_id.trim() ? raw.workflow_run_id : null;
+  const initial = revylSessionOf({ ...raw, id: sessionId }, null);
+  const startedDevice = revylDeviceOf(raw);
+  const needsRead = !ref || typeof raw.device_model !== "string" || !raw.device_model.trim() || !raw.status;
+  const detail = needsRead
+    ? await readRevylPhoneDetailed(env, userId, sessionId, null, workspace).catch(() => null)
     : null;
-  if (read && read.device && read.device !== named) {
-    return fail("phone_running", `Your DAEX Cloud iPhone started as ${read.device} instead of ${named}. Stop it first (daex apple stop) and retry.`, 409);
+  const checked = needsRead ? (detail?.kind === "ok" ? detail : null) : initial;
+  // A detailed read may fill gaps, but cannot override an explicit rejection in the start response.
+  const invalidStart = raw.status != null && raw.status !== "" && (!initial || !LIVE_STATES.has(initial.session.state));
+  const actual = checked?.rawDevice ?? startedDevice;
+  const invalidDevice = (hasRawRevylDeviceField(raw) && !startedDevice)
+    || (checked?.hasRawDeviceField && !checked.rawDevice) || !actual;
+  const mismatch = startedDevice && startedDevice !== named ? startedDevice : actual;
+  const invalidState = invalidStart || !checked || !LIVE_STATES.has(checked.session.state);
+  if (invalidState || invalidDevice || mismatch !== named) {
+    const rejection = invalidState || invalidDevice
+      ? fail("phone_unavailable", "The DAEX Cloud iPhone could not confirm the requested session. Try again in a moment.", 502)
+      : fail("phone_running", `Your DAEX Cloud iPhone started as ${mismatch} instead of ${named}. Try again in a moment.`, 409);
+    const stopped = await REVYL_PHONE.stop(env, userId, sessionId, { provider: "revyl", ref, device: actual })
+      .catch(() => null);
+    // Commit even an unreadable stop with the reservation. A refused stop stays due for the minute tick.
+    const session = stopped?.ok && stopped.after ? stopped.after.session : {
+      ...(checked ?? initial)?.session,
+      id: sessionId,
+      device: actual ?? undefined,
+      ref,
+      state: stopped?.ok ? "stopped" : "provisioning",
+      ended: stopped?.ok ? { reason: "stopped", at: null } : null,
+    };
+    return { session, reused: false, rejection };
   }
   return {
-    session: read ?? {
-      id: sessionId,
-      state: "provisioning",
-      device: named,
-      created_at: new Date(now).toISOString(),
-      ref: typeof started.body?.workflow_run_id === "string" ? started.body.workflow_run_id : null,
-    },
+    session: { ...checked.session, device: named, ref: checked.session.ref ?? ref },
     reused: false,
   };
 }
@@ -494,8 +513,8 @@ async function revylPrices(env: RevylCostEnv): Promise<Map<string, number> | nul
  * Each workspace's charges on each of `days` (UTC) beyond its phones' time,
  * written to `cloud_revyl_days` (a day read again gets the new amount and
  * keeps its first `free`, so a later plan change never moves past use). `free`
- * is the plan the account's Revyl phones that day started on, or its plan at
- * the first read on a day it ran none (a build with no phone). Answers how many
+ * is the plan the account's Revyl phones and builds that day started on, or its
+ * plan at the first read on a day with neither on record. Answers how many
  * workspace-days could not be read.
  */
 async function writeWorkspaceDays(env: RevylCostEnv, prices: Map<string, number>, workspaces: CostWorkspace[], days: string[], now: number): Promise<number> {
@@ -504,7 +523,10 @@ async function writeWorkspaceDays(env: RevylCostEnv, prices: Map<string, number>
   for (const day of days) {
     const from = Date.parse(`${day}T00:00:00Z`);
     const phoneFree = new Map(((await env.DB.prepare(`
-      select user_id, max(free) as free from cloud_phones where provider = 'revyl' and created_at >= ? and created_at < ? group by user_id
+      select user_id, max(free) as free from (
+        select user_id, free from cloud_phones where provider = 'revyl' and created_at >= ?1 and created_at < ?2
+        union all select user_id, free from cloud_phone_builds where kind is not null and free is not null and started_at >= ?1 and started_at < ?2
+      ) group by user_id
     `).bind(from, from + 86_400_000).all<{ user_id: string; free: number }>()).results ?? []).map((row) => [row.user_id, row.free]));
     const range = new URLSearchParams({ from: `${day}T00:00:00Z`, to: new Date(from + 86_400_000).toISOString().replace(".000Z", "Z") });
     for (const workspace of workspaces) {
@@ -684,6 +706,8 @@ export async function revylRevokeRelay(env: CloudEnv, userId: string, relayId: s
  * `build.install` puts a build's app on it; `storekit.*` configures StoreKit
  * testing files on the workspace's app. Anything else is refused: no call
  * reaches another phone, another workspace, or Revyl's AI-billed steps.
+ * Revyl's own `install` and `install_async` are not here: they take a link,
+ * and only the server makes one (`phoneArtifacts.ts`).
  */
 const PROXY_ACTIONS: Record<string, "GET" | "POST"> = {
   health: "GET",
@@ -709,8 +733,6 @@ const PROXY_ACTIONS: Record<string, "GET" | "POST"> = {
   open_url: "POST",
   launch: "POST",
   kill_app: "POST",
-  install: "POST",
-  install_async: "POST",
   set_location: "POST",
   push_notification: "POST",
   set_permissions: "POST",
@@ -808,6 +830,59 @@ function classifyRevylInstallPayload(body: Record<string, unknown> | null): "suc
   }
   if (states.some((s) => SUCCEEDED_INSTALL_STATES.has(s))) return "succeeded";
   return "invalid";
+}
+
+type InstallStart =
+  | { kind: "accepted"; installId: string }
+  | { kind: "installed"; body: Record<string, unknown> }
+  | { kind: "failed"; body: Record<string, unknown> }
+  /** An older worker with no `install_async`. */
+  | { kind: "unsupported" }
+  | { kind: "refused" }
+  | { kind: "invalid" };
+
+/** Asks the phone to download and install an app (`install_async`), and says what the answer means. `status` and `body` are Revyl's own. */
+async function startRevylInstall(
+  env: CloudEnv,
+  workspace: WorkspaceRow,
+  run: string,
+  payload: { app_url: string; build_id?: string; bundle_id?: string },
+  limits: { timeoutMs: number; deadlineMs?: number },
+): Promise<InstallStart & { status: number; raw: Record<string, unknown> | null }> {
+  const answer = await workspaceJson(env, workspace, "POST", `/execution/device-proxy/${encodeURIComponent(run)}/install_async`, {
+    body: payload,
+    substituteGatewayStatus: true,
+    ...limits,
+  });
+  const said = { status: answer.status, raw: answer.body };
+  if (answer.status === 404 || answer.status === 405 || answer.status === 501) return { ...said, kind: "unsupported" };
+  if (answer.status >= 300) return { ...said, kind: "refused" };
+  const verdict = classifyRevylInstallPayload(answer.body);
+  if (verdict === "failed") return { ...said, kind: "failed", body: answer.body ?? {} };
+  const installId = typeof answer.body?.install_id === "string" ? answer.body.install_id.trim() : "";
+  if (verdict === "pending" && answer.body?.status === "accepted" && INSTALL_ID_PATTERN.test(installId)) return { ...said, kind: "accepted", installId };
+  if (answer.status === 200 && verdict === "succeeded" && answer.body) return { ...said, kind: "installed", body: answer.body };
+  return { ...said, kind: "invalid" };
+}
+
+/** Revyl's own words for an install that failed, from whichever part of its answer has them. */
+function installErrorOf(body: Record<string, unknown> | null): string {
+  for (const part of [body, body?.result, body?.data] as Array<Record<string, unknown> | null | undefined>) {
+    if (!part || typeof part !== "object") continue;
+    for (const field of ["error", "message", "detail"] as const) {
+      const value = part[field];
+      if (typeof value === "string" && value.trim()) return value.trim();
+      const message = (value as { message?: unknown } | null | undefined)?.message;
+      if (typeof message === "string" && message.trim()) return message.trim();
+    }
+  }
+  return "";
+}
+
+/** The bundle id an install's answer names, or null. */
+function installedBundleOf(body: Record<string, unknown> | null): string | null {
+  const result = body?.result as Record<string, unknown> | null | undefined;
+  return typeof body?.bundle_id === "string" ? body.bundle_id : typeof result?.bundle_id === "string" ? result.bundle_id : null;
 }
 
 async function routeRevylStoreKit(
@@ -921,11 +996,17 @@ async function routeRevylStoreKit(
  * device calls, `storekit.*`, and `build.install`. `phone` names that phone
  * (`phones.ts` read it live just now).
  */
-async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string; ref: string | null }, body: Record<string, unknown>, now: number): Promise<Response> {
+async function routeRevylCall(
+  env: CloudEnv,
+  userId: string,
+  phone: { id: string; ref: string | null; workspace?: WorkspaceRow | null; recordingRef?: string | null },
+  body: Record<string, unknown>,
+  now: number,
+): Promise<Response> {
   const { action, args, query } = callParts(body);
   // Establish end-to-end deadline BEFORE workspace lookup so token/app refresh and retries share one budget (#21).
   const requestStartMs = Date.now();
-  const workspace = await knownWorkspace(env, userId);
+  const workspace = phone.workspace !== undefined ? phone.workspace : await knownWorkspace(env, userId);
   if (!workspace) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
 
   if (action.startsWith("storekit.")) {
@@ -940,12 +1021,14 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
     // Revyl names a recording only when it starts: the phone's row keeps it, so any brain of the account stops it.
     const stopping = resolved.base === "stop_screen_recording";
     if (stopping && typeof args.recording_id !== "string") {
-      const row = await env.DB.prepare("select recording_ref from cloud_phones where phone_id = ? and user_id = ?").bind(phone.id, userId).first<{ recording_ref: string | null }>();
-      if (!row?.recording_ref) return fail("not_recording", "No recording is running on this cloud iPhone.", 404);
-      args.recording_id = row.recording_ref;
+      const recordingRef = phone.recordingRef !== undefined
+        ? phone.recordingRef
+        : (await env.DB.prepare("select recording_ref from cloud_phones where phone_id = ? and user_id = ?").bind(phone.id, userId).first<{ recording_ref: string | null }>())?.recording_ref ?? null;
+      if (!recordingRef) return fail("not_recording", "No recording is running on this cloud iPhone.", 404);
+      args.recording_id = recordingRef;
     }
     // A launch restarts the app, its launch values included: slow on a large app.
-    const slow = resolved.base === "install" || resolved.base === "launch" || resolved.base === "set_fold_state" || resolved.base === "uninstall_app" || resolved.base === "accessibility_audit" || stopping;
+    const slow = resolved.base === "launch" || resolved.base === "set_fold_state" || resolved.base === "uninstall_app" || resolved.base === "accessibility_audit" || stopping;
     const proxyBudgetMs = slow ? SLOW_REQUEST_TIMEOUT_MS : 30_000;
     const proxyDeadlineMs = requestStartMs + proxyBudgetMs;
     const response = await workspaceCall(env, workspace, resolved.method, `/execution/device-proxy/${encodeURIComponent(phone.ref)}/${resolved.path}`, {
@@ -1003,26 +1086,19 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
     return fail("phone_unavailable", "The cloud iPhone couldn't read the build right now. Try again in a moment.", build.status === 429 ? 429 : 502);
   }
   if (build.status !== 200 || build.body?.app_id !== app) return fail("bad_request", "That build isn't one of this account's.", 400);
-  const named = typeof build.body?.download_url === "string" && build.body.download_url.startsWith("https://") ? build.body.download_url : undefined;
-  const download = named ?? Object.values(build.body ?? {}).find((value): value is string => typeof value === "string" && value.startsWith("https://"));
+  const download = buildDownloadLink(build.body)
+    ?? Object.values(build.body ?? {}).find((value): value is string => typeof value === "string" && value.startsWith("https://"));
   if (!download) {
     reportRevylFailure("install", "build_lookup", "missing_download");
     return fail("phone_unavailable", "The build has no app to install.", 502);
   }
-  const bundleId = typeof (build.body?.metadata as { bundle_id?: unknown } | undefined)?.bundle_id === "string"
-    ? (build.body!.metadata as { bundle_id: string }).bundle_id
-    : typeof build.body?.package_id === "string" ? build.body.package_id : undefined;
+  const bundleId = buildBundleId(build.body);
   const installPayload = { app_url: download, build_id: version, ...(bundleId ? { bundle_id: bundleId } : {}) };
   const startTimeout = budgetMs(30_000);
   if (startTimeout <= 0) return timedOut("install_async");
-  const asyncStarted = await workspaceJson(env, workspace, "POST", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install_async`, {
-    body: installPayload,
-    substituteGatewayStatus: true,
-    timeoutMs: startTimeout,
-    deadlineMs: deadline,
-  });
+  const asyncStarted = await startRevylInstall(env, workspace, phone.ref, installPayload, { timeoutMs: startTimeout, deadlineMs: deadline });
   // Older workers without install_async answer 404/405/501: fall back seamlessly to synchronous install.
-  if (asyncStarted.status === 404 || asyncStarted.status === 405 || asyncStarted.status === 501) {
+  if (asyncStarted.kind === "unsupported") {
     const syncTimeout = budgetMs(SLOW_REQUEST_TIMEOUT_MS);
     if (syncTimeout <= 0) return timedOut("install_sync_fallback");
     const installed = await workspaceJson(env, workspace, "POST", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install`, {
@@ -1044,23 +1120,19 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
     reportRevylFailure("install", "install_sync_fallback", installed.status);
     return json({ ...(installed.body ?? {}), ...(bundleId && !installed.body?.bundle_id ? { bundle_id: bundleId } : {}) }, installed.status);
   }
-  if (asyncStarted.status >= 300) {
+  if (asyncStarted.kind === "refused") {
     reportRevylFailure("install", "install_async", asyncStarted.status);
-    return json({ ...(asyncStarted.body ?? {}), ...(bundleId && !asyncStarted.body?.bundle_id ? { bundle_id: bundleId } : {}) }, asyncStarted.status);
+    return json({ ...(asyncStarted.raw ?? {}), ...(bundleId && !asyncStarted.raw?.bundle_id ? { bundle_id: bundleId } : {}) }, asyncStarted.status);
   }
-  const startVerdict = classifyRevylInstallPayload(asyncStarted.body);
-  if (startVerdict === "failed") {
-    return json({ ...(asyncStarted.body ?? {}), success: false }, 500);
+  if (asyncStarted.kind === "failed") return json({ ...asyncStarted.body, success: false }, 500);
+  if (asyncStarted.kind === "installed") {
+    return json({ ...asyncStarted.body, ...(bundleId && !asyncStarted.body.bundle_id ? { bundle_id: bundleId } : {}) }, 200);
   }
-  const installId = typeof asyncStarted.body?.install_id === "string" ? asyncStarted.body.install_id.trim() : "";
-  const validAccepted = startVerdict === "pending" && asyncStarted.body?.status === "accepted" && INSTALL_ID_PATTERN.test(installId);
-  if (!validAccepted) {
-    if (asyncStarted.status === 200 && startVerdict === "succeeded" && asyncStarted.body) {
-      return json({ ...asyncStarted.body, ...(bundleId && !asyncStarted.body.bundle_id ? { bundle_id: bundleId } : {}) }, 200);
-    }
+  if (asyncStarted.kind === "invalid") {
     reportRevylFailure("install", "install_async", "invalid_response");
     return fail("install_invalid_response", "The cloud iPhone returned an invalid install response. Try again.", 502);
   }
+  const { installId } = asyncStarted;
   // Modern brains poll `proxy.install_status/<install_id>` themselves, eliminating Cloudflare 100s timeout risk on large .apps.
   if (asyncClient) {
     return json({ status: "accepted", install_id: installId, ...(bundleId ? { bundle_id: bundleId } : {}) }, 202);
@@ -1130,9 +1202,64 @@ export const REVYL_PHONE: PhoneProviderServer = {
   // Builds run on Revyl's build runners, before a phone starts (`routeRevylBuild`).
   toolchain: (env) => ({ ...revylToolchainOf(revylDefaultImage(env)), buildsBeforePhone: true }),
 
-  async start(env, { userId, slot, device, now, idempotencyKey, reservationDevice, recovering, appPackage, buildVersion }) {
-    const started = await startRevylPhone(env, userId, slot, device, CLOUD_PHONE_IDLE_SECONDS, now, { idempotencyKey, reservationDevice, recovering, appPackage, buildVersion });
-    return started instanceof Response ? started : { session: { ...started.session, provider: "revyl" }, reused: started.reused };
+  async start(env, { userId, slot, device, now, idempotencyKey, reservationDevice, recovering, appPackage, buildVersion, initialLocale }) {
+    const started = await startRevylPhone(env, userId, slot, device, CLOUD_PHONE_IDLE_SECONDS, now, { idempotencyKey, reservationDevice, recovering, appPackage, buildVersion, initialLocale });
+    return started instanceof Response ? started : { ...started, session: { ...started.session, provider: "revyl" } };
+  },
+
+  // An app from its link: a build of the account, or Expo Go, which has no build at Revyl.
+  async installApp(env, { phone, app }) {
+    if (!phone.workspace) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
+    if (!phone.ref) return fail("phone_starting", "Your DAEX Cloud iPhone is still starting. Try again in a moment.", 409);
+    const payload = {
+      app_url: app.url,
+      ...(app.buildId ? { build_id: app.buildId } : {}),
+      ...(app.bundleId ? { bundle_id: app.bundleId } : {}),
+    };
+    const started = await startRevylInstall(env, phone.workspace, phone.ref, payload, { timeoutMs: 45_000 });
+    const failed = (error: string): ProviderInstall => ({ id: "refused", status: "failed", bundleId: null, error, linkFailed: saysLinkFailed(error) });
+    if (started.kind === "accepted") return { id: started.installId, status: "pending", bundleId: null };
+    if (started.kind === "installed") return { id: "installed", status: "installed", bundleId: installedBundleOf(started.body) };
+    if (started.kind === "failed") return failed(installErrorOf(started.body));
+    if (started.kind === "unsupported") {
+      // An older worker installs while the call waits, as `build.install` does it.
+      const done = await workspaceJson(env, phone.workspace, "POST", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install`, {
+        body: payload, substituteGatewayStatus: true, timeoutMs: SLOW_REQUEST_TIMEOUT_MS - 45_000,
+      });
+      const verdict = done.status < 300 ? classifyRevylInstallPayload(done.body) : "invalid";
+      if (verdict === "succeeded") return { id: "installed", status: "installed", bundleId: installedBundleOf(done.body) };
+      if (verdict === "failed" || [400, 422].includes(done.status)) return failed(installErrorOf(done.body));
+      if (done.status === 404 || done.status === 410) return fail("phone_not_running", "The cloud iPhone this command was using has stopped.", 409);
+      reportRevylFailure("install", "install_sync_fallback", done.status < 300 ? "invalid_response" : done.status);
+      return fail("phone_unavailable", "The cloud iPhone couldn't take the app right now. Try again in a moment.", done.status === 429 ? 429 : 502);
+    }
+    if (started.kind === "refused" && started.status < 500 && started.status !== 408 && started.status !== 409 && started.status !== 429) {
+      return failed(installErrorOf(started.raw));
+    }
+    reportRevylFailure("install", "install_async", started.kind === "invalid" ? "invalid_response" : started.status);
+    if (started.status === 409) return fail("phone_starting", "Your DAEX Cloud iPhone is still starting. Try again in a moment.", 409);
+    return fail("phone_unavailable", "The cloud iPhone couldn't take the app right now. Try again in a moment.", started.status === 429 ? 429 : 502);
+  },
+
+  async installStatus(env, { phone, installId }) {
+    if (!phone.workspace || !phone.ref) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
+    // An install Revyl answered as done at once has no id to ask about.
+    if (installId === "installed") return { id: installId, status: "installed", bundleId: null };
+    const answer = await workspaceJson(env, phone.workspace, "GET", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install_status/${encodeURIComponent(installId)}`, {
+      substituteGatewayStatus: true,
+      timeoutMs: 30_000,
+    });
+    if (answer.status === 404 || answer.status === 410) return { id: installId, status: "failed", bundleId: null, error: "The phone lost this install. Try again." };
+    const verdict = answer.status < 300 ? classifyRevylInstallPayload(answer.body) : "invalid";
+    if (verdict === "invalid") {
+      reportRevylFailure("install", "install_status", answer.status < 300 ? "invalid_response" : answer.status);
+      return fail("phone_unavailable", "The cloud iPhone isn't answering right now. Try again in a moment.", answer.status === 429 ? 429 : 502);
+    }
+    if (verdict === "failed") {
+      const error = installErrorOf(answer.body);
+      return { id: installId, status: "failed", bundleId: null, error, linkFailed: saysLinkFailed(error) };
+    }
+    return { id: installId, status: verdict === "succeeded" ? "installed" : "pending", bundleId: installedBundleOf(answer.body) };
   },
 
   read: (env, userId, phoneId, where) => readKept(env, userId, phoneId, where),

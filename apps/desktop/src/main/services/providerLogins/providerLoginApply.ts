@@ -12,9 +12,6 @@
  * - Pi's `auth.json` is merged one entry at a time under Pi's own lock (the
  *   `<file>.lock` folder of proper-lockfile). Kimi's config gets one section,
  *   only when it has none. Qwen's settings get only their auth part.
- *   Antigravity's sign-in is the agy CLI's token file
- *   (`~/.gemini/antigravity-cli/antigravity-oauth-token`); the CLI's settings
- *   are not written.
  * - OpenCode's sign-in is a row of ADE's own OpenCode store, written through
  *   OpenCode's own API (`setOpenCodeCredentialWriter`), never by SQL: OpenCode
  *   makes and migrates its store, checks the value, and a running server has
@@ -44,6 +41,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { ProviderLoginProvider } from "../../../shared/types/providerLogins";
+import { ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, probeAntigravityKeyringStatus } from "../ai/antigravityAuth";
 import { writeFileAtomic } from "../state/durableFile";
 import { captureError } from "../../../shared/sentry/capture";
 import { isRecord } from "../shared/utils";
@@ -56,7 +54,6 @@ import {
   carryRootDir,
   carryRow,
   isApplyFileAllowed,
-  parseAntigravitySettings,
   type CarriedFile,
   type CarryContext,
   type ParsedLogin,
@@ -80,13 +77,13 @@ export type AppliedEntry = {
   loginHashes: string[];
   pi?: { authPath: string; slot: string; entryHash: string };
   kimiConfig?: { path: string };
+  /** Only auth.type is ours. Restore the prior OAuth selector on removal. */
+  antigravity?: { path: string; previousType?: "oauth-personal" | "oauth-business"; createdAuth: boolean };
   qwen?: { path: string; partHash: string; envKeys: string[]; wroteProviders: boolean };
   /** The OpenCode credential row apply wrote: its id, and the short hash of its value as OpenCode stored it. */
   openCode?: OpenCodeAppliedRow;
   /** Earlier OpenCode rows apply wrote whose removal failed (a busy store): each later apply and the sign-out try again. */
   openCodeLeft?: OpenCodeAppliedRow[];
-  /** The agent settings fields apply wrote, by dotted name, with the short hash of each value. */
-  antigravity?: { path: string; fields: Record<string, string> };
   /** The copy's expiry (epoch ms), for the short wait before a turn (step 3a); null when it has none. */
   expiresAt?: number | null;
   /** This cloud computer took the renewal over: the full copy is here, and it renews and pushes it (step 3b). */
@@ -224,7 +221,7 @@ export type AppliedEntryState = "present" | "missing" | "changed" | "unreadable"
 
 /** True when an applied entry wrote files or store entries on disk (not an own-login or memory-only marker). */
 export function hasAppliedTargets(entry: AppliedEntry): boolean {
-  return entry.files.length > 0 || Boolean(entry.pi || entry.qwen || entry.openCode);
+  return entry.files.length > 0 || Boolean(entry.pi || entry.qwen || entry.antigravity || entry.openCode);
 }
 
 /**
@@ -233,7 +230,6 @@ export function hasAppliedTargets(entry: AppliedEntry): boolean {
  * - "missing": at least one written part is gone and none changed (signed out / removed).
  * - "changed": at least one written part was replaced or modified locally.
  * - "unreadable": a file or store could not be read right now (lock, permissions).
- * Antigravity's settings fields are left out: Antigravity rewrites them itself.
  */
 export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
   let missing = false;
@@ -248,6 +244,12 @@ export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
     if (current === "unreadable") return "unreadable";
     if (current === "missing" || !(entry.pi.slot in current)) missing = true;
     else if (shortHash(JSON.stringify(current[entry.pi.slot])) !== entry.pi.entryHash) return "changed";
+  }
+  if (entry.antigravity && entry.source === "key:antigravity") {
+    const current = readJsonObject(entry.antigravity.path);
+    if (current === "unreadable") return "unreadable";
+    if (current === "missing" || !isRecord(current.auth) || !("type" in current.auth)) missing = true;
+    else if (current.auth.type !== "gemini-api-key") return "changed";
   }
   if (entry.qwen) {
     const current = readJsonObject(entry.qwen.path);
@@ -272,8 +274,7 @@ export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
  * Every part of an applied entry is still what ADE wrote, or gone: its files,
  * and the parts kept outside them, Pi's entry in its shared auth file and
  * Qwen's auth fields in its settings (an entry for them has no files). A
- * changed part is someone's own sign-in now. Antigravity's fields are left
- * out: Antigravity rewrites them itself.
+ * changed part is someone's own sign-in now.
  */
 export function appliedEntryUnchanged(entry: AppliedEntry): boolean {
   const state = appliedEntryState(entry);
@@ -405,37 +406,6 @@ function qwenPartOf(settings: Record<string, unknown>, envKeys?: readonly string
 }
 
 const qwenPartHash = (part: QwenPart): string => shortHash(JSON.stringify(part));
-
-// ── Antigravity's agent settings (`~/.gemini/antigravity-cli/settings.json`) ──
-
-function readDotted(record: Record<string, unknown>, name: string): unknown {
-  const [group, field] = name.split(".") as [string, string];
-  const inner = record[group];
-  return isRecord(inner) ? inner[field] : undefined;
-}
-
-const fieldHash = (record: Record<string, unknown>, name: string): string => shortHash(JSON.stringify(readDotted(record, name) ?? null));
-
-/** Take these dotted fields out, and a group left empty with them. */
-function withoutFields(record: Record<string, unknown>, names: readonly string[]): Record<string, unknown> {
-  const next = { ...record };
-  for (const name of names) {
-    const [group, field] = name.split(".") as [string, string];
-    if (!isRecord(next[group])) continue;
-    const inner = { ...(next[group] as Record<string, unknown>) };
-    delete inner[field];
-    if (Object.keys(inner).length) next[group] = inner;
-    else delete next[group];
-  }
-  return next;
-}
-
-/** The settings file as an object, "missing", or "unreadable" (Hjson the loose read cannot take). */
-function readAntigravitySettingsFile(file: string): Record<string, unknown> | "missing" | "unreadable" {
-  const raw = readBytes(file);
-  if (!raw) return "missing";
-  return parseAntigravitySettings(raw.toString("utf8")) ?? "unreadable";
-}
 
 // ── the readback that tells capture "this file is the account's" ──────
 
@@ -762,10 +732,6 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
       const left = earlier.length ? await removeOpenCodeRows(earlier) : [];
       if (left.length) entry.openCodeLeft = left;
     }
-
-    // Antigravity: the token file is the whole sign-in (it names its own
-    // method), so agy's settings are not touched. An entry an earlier ADE left
-    // in them is undone by `removeEntry`.
   } catch (error) {
     return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
   }
@@ -870,6 +836,62 @@ function codexKeyFileBytes(token: string): Buffer {
   return encodeJson({ auth_mode: "apikey", OPENAI_API_KEY: token });
 }
 
+/** Refuse redirected settings paths, including a symlinked .gemini directory. */
+function safeAntigravitySettings(dir: string): string | null {
+  const file = path.join(dir, "settings.json");
+  for (const part of [path.dirname(dir), dir, file]) {
+    const stat = fs.lstatSync(part, { throwIfNoEntry: false });
+    if (stat && !(part === file ? stat.isFile() : stat.isDirectory())) return null;
+  }
+  return file;
+}
+
+/**
+ * A Cloud Gemini key stays in the environment. Select it only in the absence
+ * of a native Google login, even when the last pass already selected the key.
+ * null means the computer's own sign-in wins.
+ */
+export async function applyAntigravityKey(
+  source: string, token: string, ctx: CarryContext, previous: AppliedEntry | null, now: number,
+): Promise<ApplyResult | null> {
+  if (!ctx.cloudComputer || source !== "key:antigravity") return { ok: false, reason: "refused_path" };
+  const dir = antigravityCliDir(ctx.homeDir);
+  const status = await probeAntigravityKeyringStatus(ctx.env, ctx.platform, { freshAbsence: true });
+  if (status === "present") return null;
+  try {
+    const file = safeAntigravitySettings(dir);
+    if (!file) return { ok: false, reason: "refused_path" };
+    if (ANTIGRAVITY_TOKEN_FILES.some(name => fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false }))) return null;
+    const current = readJsonObject(file);
+    if (current === "unreadable") return { ok: false, reason: "unreadable_target" };
+    const settings = current === "missing" ? {} : current;
+    if (settings.auth !== undefined && !isRecord(settings.auth)) return { ok: false, reason: "unreadable_target" };
+    const auth = settings.auth ?? {};
+    const type = auth.type;
+    // A timed-out probe proves neither presence nor absence. Keep an existing
+    // selection, but never install a new one over an unknown Google sign-in.
+    if (status === "unreadable" && (previous?.source !== source || type !== "gemini-api-key")) return null;
+    const contentHash = shortHash(token);
+    let mark = previous?.source === source && previous.antigravity?.path === file ? previous.antigravity : undefined;
+    if (type === "gemini-api-key") {
+      // A pre-existing selector belongs to the user. Never claim it on removal.
+      if (previous?.source === source && previous.contentHash === contentHash) return { ok: true, entry: previous };
+    } else {
+      if (type !== undefined && type !== "oauth-personal" && type !== "oauth-business") return null;
+      mark = { path: file, previousType: type, createdAuth: !settings.auth };
+      // Keep type before nested settings for agy's in-place switch back to Google.
+      const { type: _previous, ...rest } = auth;
+      writePrivateFileAtomic(file, encodeJson({ ...settings, auth: { type: "gemini-api-key", ...rest } }));
+    }
+    return { ok: true, entry: {
+      provider: "antigravity", source, contentHash, accessOnly: false, renewalSafe: true,
+      files: [], loginHashes: [], appliedAt: now, ...(mark ? { antigravity: mark } : {}),
+    } };
+  } catch (error) {
+    return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
+  }
+}
+
 export function applyCodexKey(source: string, token: string, ctx: CarryContext, previous: AppliedEntry | null, now: number): ApplyResult {
   const abs = path.join(carryRootDir("codexHome", ctx)!, "auth.json");
   // Codex no longer has a capture probe. A native sign-in or a file changed
@@ -958,10 +980,40 @@ export function applyQwenKey(source: string, token: string, ctx: CarryContext, p
 /**
  * Take one applied sign-in away: each file only while it is still the one
  * ADE wrote; Pi's entry only while it is unchanged; Kimi's section only when
- * ADE wrote it; Qwen's auth part only while it is unchanged; Antigravity's
- * settings fields only while they are still the values apply wrote.
+ * ADE wrote it; Qwen's auth part only while it is unchanged.
  */
-export async function removeApplied(entry: AppliedEntry): Promise<{ kept: number }> {
+export async function removeApplied(entry: AppliedEntry, homeDir?: string): Promise<{ kept: number }> {
+  if (entry.provider === "antigravity") {
+    if (entry.source === "key:antigravity") {
+      const mark = entry.antigravity;
+      if (!mark) return { kept: 0 };
+      const file = safeAntigravitySettings(antigravityCliDir(homeDir));
+      if (!file || file !== mark.path) return { kept: 1 };
+      const current = readJsonObject(file);
+      if (current === "unreadable") throw Object.assign(new Error("Antigravity settings are unreadable."), { code: "EBUSY" });
+      if (current === "missing") return { kept: 0 };
+      if (!isRecord(current.auth) || current.auth.type !== "gemini-api-key") return { kept: 1 };
+      if (mark.previousType) current.auth.type = mark.previousType;
+      else delete current.auth.type;
+      if (mark.createdAuth && !Object.keys(current.auth).length) delete current.auth;
+      writePrivateFileAtomic(file, encodeJson(current));
+      return { kept: 0 };
+    }
+    // Only this file was carried. Never follow a redirected directory, touch
+    // legacy settings fields, or sign out the native keyring or unified store.
+    const dir = antigravityCliDir(homeDir);
+    const token = path.join(dir, ANTIGRAVITY_TOKEN_FILE);
+    const file = entry.files.find((candidate) => candidate.abs === token);
+    if (!file || !entry.source.startsWith("antigravity/")) return { kept: 0 };
+    for (const part of [path.dirname(dir), dir, token]) {
+      const stat = fs.lstatSync(part, { throwIfNoEntry: false });
+      if (!stat) return { kept: 0 };
+      if (part === token ? !stat.isFile() : !stat.isDirectory()) return { kept: 1 };
+    }
+    const bytes = readBytesChecked(token);
+    if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
+    return { kept: bytes !== "missing" && removeIfOurs(file, bytes) === "changed" ? 1 : 0 };
+  }
   let kept = 0;
   const taken: Array<{ abs: string; bytes: Buffer }> = [];
   try {
@@ -1036,16 +1088,6 @@ export async function removeApplied(entry: AppliedEntry): Promise<{ kept: number
   if (entry.openCodeLeft?.length && (await removeOpenCodeRows(entry.openCodeLeft)).length) {
     // The entry stays (the caller keeps it on a throw), so the next pass tries again.
     throw Object.assign(new Error("An earlier OpenCode copy is still there."), { code: "EBUSY" });
-  }
-  if (entry.antigravity && isRecord(entry.antigravity.fields)) {
-    const { path: settingsPath, fields } = entry.antigravity;
-    const current = readAntigravitySettingsFile(settingsPath);
-    if (isRecord(current)) {
-      // Each field still as apply wrote it leaves; one the agent or the person changed stays.
-      const unchanged = Object.entries(fields).filter(([name, hash]) => fieldHash(current, name) === hash).map(([name]) => name);
-      kept += Object.keys(fields).length - unchanged.length;
-      if (unchanged.length) writePrivateFileAtomic(settingsPath, encodeJson(withoutFields(current, unchanged)));
-    }
   }
   return { kept };
 }

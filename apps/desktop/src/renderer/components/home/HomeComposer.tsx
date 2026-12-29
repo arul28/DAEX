@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { CaretDown, Check, DownloadSimple, GitBranch, GitFork, Terminal } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useNavigate } from "react-router-dom";
@@ -44,7 +44,8 @@ import { remoteTargetMachineKeyNow, useRemoteTargetVersion } from "../../state/p
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { defaultCloudModel, resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../state/cloudModelCatalog";
 import { ACCOUNT_MACHINE_TARGET_PREFIX, localBindingFromRecent } from "../app/projectTabGrouping";
-import { AgentChatComposer } from "../chat/AgentChatComposer";
+import { AgentChatComposer, LiveDraftComposer } from "../chat/AgentChatComposer";
+import type { ComposerDraftStore } from "../chat/chatLiveEvents";
 import { adeCloudAccountBlock, runAdeCloudTrayAction, type AdeCloudTrayAction } from "../chat/useAdeCloudDraft";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import { askToPublishToGitHub } from "../projects/accountProjectCopies";
@@ -126,6 +127,7 @@ const AI_STATUS_RETRY_MS = 1_500;
 /** Run on's one row for a projectless chat: it runs on the person's own computer. */
 const HOME_PERSONAL_OPTION_ID = "home-personal";
 const NO_LANES: LaneSummary[] = [];
+const NOOP_DRAFT_SUBSCRIBE = () => () => {};
 const noop = () => {};
 const searchNothing = async () => [];
 
@@ -398,6 +400,7 @@ export default function HomeComposer({
   onProjectAction,
   onSubmit,
   draft: controlledDraft,
+  draftStore,
   onDraftChange,
   attachments: controlledAttachments,
   onAttachmentsChange,
@@ -409,7 +412,6 @@ export default function HomeComposer({
   onSendRequestTaken,
   autoFocus = false,
   firstPrompt = false,
-  onReady,
   className,
 }: {
   projectItems: readonly HomePickerProjectItem[];
@@ -429,6 +431,7 @@ export default function HomeComposer({
   onProjectAction: (intent: HomeProjectAction) => void;
   onSubmit: (payload: HomeComposerSubmitPayload) => Promise<boolean> | boolean;
   draft?: string;
+  draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
   onDraftChange?: (next: string) => void;
   attachments?: AgentChatFileRef[];
   onAttachmentsChange?: (updater: AgentChatFileRef[] | ((current: AgentChatFileRef[]) => AgentChatFileRef[])) => void;
@@ -441,7 +444,6 @@ export default function HomeComposer({
   onSendRequestTaken?: () => void;
   autoFocus?: boolean;
   firstPrompt?: boolean;
-  onReady?: (ready: boolean) => void;
   className?: string;
 }) {
   const navigate = useNavigate();
@@ -456,7 +458,18 @@ export default function HomeComposer({
 
   const [uncontrolledDraft, setUncontrolledDraft] = useState("");
   const [uncontrolledAttachments, setUncontrolledAttachments] = useState<AgentChatFileRef[]>(NO_ATTACHMENTS);
+  const useLiveDraftStore = controlledDraft === undefined && draftStore != null;
   const draft = controlledDraft ?? uncontrolledDraft;
+  const getLiveDraft = useCallback(
+    () => (useLiveDraftStore ? draftStore.get() : draft),
+    [draft, draftStore, useLiveDraftStore],
+  );
+  const storeDraftHasText = useSyncExternalStore(
+    useLiveDraftStore ? draftStore.subscribe : NOOP_DRAFT_SUBSCRIBE,
+    () => (useLiveDraftStore ? draftStore.get().trim().length > 0 : false),
+    () => false,
+  );
+  const draftHasText = useLiveDraftStore ? storeDraftHasText : draft.trim().length > 0;
   const attachments = controlledAttachments ?? uncontrolledAttachments;
   const setDraft = useCallback((next: string) => {
     if (onDraftChange) onDraftChange(next);
@@ -471,10 +484,6 @@ export default function HomeComposer({
   // Send pressed with nowhere to send: one line above the box, gone once a destination is picked.
   const [sendHint, setSendHint] = useState<string | null>(null);
   const [queuedSendWhileHydrating, setQueuedSendWhileHydrating] = useState(false);
-  useEffect(() => {
-    onReady?.(true);
-    return () => onReady?.(false);
-  }, [onReady]);
 
   const [focusRequest, setFocusRequest] = useState(() => (autoFocus ? 1 : 0));
   const [aiStatusEntry, setAiStatusEntry] = useState<{ scopeKey: string; status: AiSettingsStatus } | null>(null);
@@ -579,6 +588,20 @@ export default function HomeComposer({
   }, [personal, requestedKey, requestedModelId, selected?.id]);
   const executionDestination: "local" | "cloud" = isCloudTarget ? "cloud" : "local";
   const pickKey = pick ? homePickKey(pick) : null;
+  // A draft kept for a reload keeps where it was going. Its computer comes back
+  // as a choice, so one that left the project is picked again, never replaced.
+  const restoredMachine = useHomeComposerDraftStore((state) => state.restoredDestination?.machine ?? null);
+  useEffect(() => {
+    if (restoredMachine) setMachine(restoredMachine);
+  }, [restoredMachine]);
+  useEffect(() => {
+    if (!selected) return;
+    const chosen = machine?.project === selected.id ? machine : null;
+    useHomeComposerDraftStore.getState().noteDestination({
+      target: selected.kind === "project" ? { kind: "project", id: selected.id } : selected,
+      machine: chosen ?? (pickKey ? { project: selected.id, key: pickKey } : null),
+    });
+  }, [machine, pickKey, selected]);
   useEffect(() => {
     if (selected) setSendHint(null);
   }, [selected, pickKey]);
@@ -835,7 +858,7 @@ export default function HomeComposer({
 
   const triggerSend = async () => {
     if (sendInFlightRef.current || locked || connectionBlock) return;
-    const text = draft;
+    const text = getLiveDraft();
     if (!text.trim() && attachments.length === 0) return;
     // Account projects still hydrating: queue one pending submission instead of blocking with "Pick a project first."
     if (!selected && destinationsLoading) {
@@ -1163,7 +1186,7 @@ export default function HomeComposer({
       : null;
   const blockedReportedRef = useRef<string | null>(null);
   useEffect(() => {
-    const hasDraft = draft.trim().length > 0 || attachments.length > 0;
+    const hasDraft = draftHasText || attachments.length > 0;
     if (!hasDraft || !blockedReasonKind) {
       blockedReportedRef.current = null;
       return;
@@ -1178,7 +1201,124 @@ export default function HomeComposer({
       modelFamily: promptModelFamily,
       reason: blockedReasonKind,
     });
-  }, [attachments.length, blockedReasonKind, draft, promptCheckoutMode, promptDestination, promptModelFamily]);
+  }, [attachments.length, blockedReasonKind, draftHasText, promptCheckoutMode, promptDestination, promptModelFamily]);
+
+  const sharedComposerProps = {
+    focusRequest,
+    shouldAutofocus: autoFocus,
+    modelId: effectiveModelId,
+    modelEmptyLabel,
+    availableModelIds: isCloudTarget ? cloudModels : aiStatus?.availableModelIds,
+    constrainModelSelection: isCloudTarget && cloudModels.length > 0,
+    skipRuntimeCatalogFilter: isCloudTarget,
+    modelsFromAccount: isCloudTarget,
+    offersAdeFreeModels: true,
+    providerAuthStatus,
+    providerRuntimeMissing,
+    modelRuntimePin: destinationBinding,
+    catalogScopeKey: destinationScopeKey,
+    activeHarnessPresetId: preset?.presetId ?? null,
+    onOpenHarnessSettings: () => navigate(settingsRouteFor("agents.harnesses")),
+    onOpenAiSettings: (family: Parameters<NonNullable<ComponentProps<typeof AgentChatComposer>["onOpenAiSettings"]>>[0]) => {
+      if (!family) {
+        navigate(settingsRouteFor("agents.harnesses"));
+        return;
+      }
+      void import("../chat/ProviderSignInCard").then(({ providerSettingsEntryId }) => navigateToAppTarget({
+        kind: "settings",
+        entryId: providerSettingsEntryId(family),
+        machineId: machineIdForBinding(destinationBinding),
+      }));
+    },
+    reasoningEffort,
+    fastMode,
+    fastTier: fastMode ? modelChoice?.fastTier ?? null : null,
+    fastModeAllowed: fastAllowed,
+    onFastModeLocked: () => navigate(settingsRouteFor("chat.fast-mode")),
+    attachments,
+    composerMachineBinding: attachmentBinding,
+    holdFilesOnDevice,
+    holdFilesMaxBytes: isCloudTarget ? CLOUD_LAUNCH_MAX_FILE_BYTES : undefined,
+    attachmentPersistenceUnavailableReason: attachmentUnavailable,
+    allowAttachmentOnlySubmit: true,
+    pendingInput: null,
+    turnActive: false,
+    sendOnEnter: HOME_SEND_ON_ENTER,
+    busy: false,
+    inputLockMessage: submitting
+      ? "Opening your chat..."
+      : queuedSendWhileHydrating
+        ? "Getting your projects ready..."
+        : null,
+    modelSelectionLocked: locked,
+    effortSelectionLocked: locked,
+    permissionModeLocked: locked,
+    sendBlockedReason: connectionBlock ?? cloudGate?.blocked ?? (effectiveCloudNotice?.tone === "blocked" ? effectiveCloudNotice.message : null),
+    aboveComposerSlot: (
+      <HomeCloudSlot
+        gate={cloudGate}
+        accountNotice={effectiveCloudNotice}
+        sendHint={connectionBlock ?? sendHint}
+        onRetryHint={connectionBlock ? retryConnection :
+          sendHint != null && sendHint === destinationsError ? onRetryDestinations : undefined}
+        onAction={onCloudTrayAction}
+      />
+    ),
+    sessionProvider: provider,
+    interactionMode: controls.interactionMode,
+    claudePermissionMode: controls.claudePermissionMode,
+    codexApprovalPolicy: controls.codexApprovalPolicy,
+    codexSandbox: controls.codexSandbox,
+    codexConfigSource: controls.codexConfigSource,
+    opencodePermissionMode: controls.opencodePermissionMode,
+    droidPermissionMode: controls.droidPermissionMode,
+    copilotPermissionMode: controls.copilotPermissionMode,
+    musePermissionMode: controls.musePermissionMode,
+    devinPermissionMode: controls.devinPermissionMode,
+    messagePlaceholder: placeholder,
+    onModelChange: (id: string, options?: ModelPickerSelection) => {
+      useHomeComposerDraftStore.getState().requestModel(null);
+      setModelChoice({ id, options: options ?? { fastMode: false }, fastTier: modelChoice?.fastTier ?? null });
+      recordRecent(id);
+      return true;
+    },
+    onReasoningEffortChange: (effort: string | null) => setEffortChoice({ modelId: effectiveModelId, effort }),
+    onFastModeChange: (enabled: boolean, tier?: FastTier | null) => setModelChoice({
+      id: effectiveModelId,
+      options: { ...(modelChoice?.options ?? { fastMode: false }), fastMode: enabled },
+      fastTier: tier ?? null,
+    }),
+    onDraftChange: (value: string) => setDraft(value),
+    onClearDraft: () => {
+      // Clearing the box gives up the send it was for.
+      clearPendingHomeOperation(accountProjectListUserId());
+      useHomeComposerDraftStore.getState().requestModel(null);
+      setDraft("");
+    },
+    onSubmit: () => void triggerSend(),
+    onInterrupt: noop,
+    onApproval: noop,
+    onAddAttachment: (attachment: AgentChatFileRef) => setAttachments((current) => (
+      current.some((entry) => entry.path === attachment.path) ? current : [...current, attachment]
+    )),
+    onRemoveAttachment: (path: string) => setAttachments((current) => current.filter((entry) => entry.path !== path)),
+    onSearchAttachments: searchNothing,
+    onInteractionModeChange: (interactionMode: NativeControlState["interactionMode"]) => updateControls({ interactionMode }),
+    onClaudeModeChange: (mode: NativeControlState["claudePermissionMode"]) => updateControls({
+      interactionMode: mode === "plan" ? "plan" : "default",
+      claudePermissionMode: mode,
+    }),
+    onCodexPresetChange: (next: Partial<NativeControlState>) => updateControls(next),
+    onOpenCodePermissionModeChange: (opencodePermissionMode: NativeControlState["opencodePermissionMode"]) => updateControls({ opencodePermissionMode }),
+    onDroidPermissionModeChange: (droidPermissionMode: NativeControlState["droidPermissionMode"]) => updateControls({ droidPermissionMode }),
+    onCopilotPermissionModeChange: (copilotPermissionMode: NonNullable<NativeControlState["copilotPermissionMode"]>) => updateControls({ copilotPermissionMode }),
+    onMusePermissionModeChange: (musePermissionMode: NativeControlState["musePermissionMode"], interactionMode: NativeControlState["interactionMode"]) => updateControls({ musePermissionMode, interactionMode }),
+    onDevinPermissionModeChange: (devinPermissionMode: NonNullable<NativeControlState["devinPermissionMode"]>) => updateControls({
+      devinPermissionMode,
+      opencodePermissionMode: openCodePermissionModeForDevin(devinPermissionMode),
+    }),
+    onCursorModeChange: (cursorModeId: NativeControlState["cursorModeId"]) => updateControls({ cursorModeId }),
+  };
 
   return (
     <ChatChromeTintContext.Provider value={chatChromeTint}>
@@ -1191,123 +1331,11 @@ export default function HomeComposer({
     >
       <ChatRuntimeScopeProvider pin={attachmentBinding} binding={attachmentBinding} laneId={null} sessionId={null}>
         <div data-chat-composer-wrapper data-chat-appearance-root style={appearanceStyle} className="relative z-10 w-full shrink-0">
-          <AgentChatComposer
-            focusRequest={focusRequest}
-            shouldAutofocus={autoFocus}
-            modelId={effectiveModelId}
-            modelEmptyLabel={modelEmptyLabel}
-            availableModelIds={isCloudTarget ? cloudModels : aiStatus?.availableModelIds}
-            constrainModelSelection={isCloudTarget && cloudModels.length > 0}
-            skipRuntimeCatalogFilter={isCloudTarget}
-            modelsFromAccount={isCloudTarget}
-            offersAdeFreeModels
-            providerAuthStatus={providerAuthStatus}
-            providerRuntimeMissing={providerRuntimeMissing}
-            modelRuntimePin={destinationBinding}
-            catalogScopeKey={destinationScopeKey}
-            activeHarnessPresetId={preset?.presetId ?? null}
-            onOpenHarnessSettings={() => navigate(settingsRouteFor("agents.harnesses"))}
-            onOpenAiSettings={(family) => {
-              if (!family) {
-                navigate(settingsRouteFor("agents.harnesses"));
-                return;
-              }
-              void import("../chat/ProviderSignInCard").then(({ providerSettingsEntryId }) => navigateToAppTarget({
-                kind: "settings",
-                entryId: providerSettingsEntryId(family),
-                machineId: machineIdForBinding(destinationBinding),
-              }));
-            }}
-            reasoningEffort={reasoningEffort}
-            fastMode={fastMode}
-            fastTier={fastMode ? modelChoice?.fastTier ?? null : null}
-            fastModeAllowed={fastAllowed}
-            onFastModeLocked={() => navigate(settingsRouteFor("chat.fast-mode"))}
-            draft={draft}
-            attachments={attachments}
-            composerMachineBinding={attachmentBinding}
-            holdFilesOnDevice={holdFilesOnDevice}
-            holdFilesMaxBytes={isCloudTarget ? CLOUD_LAUNCH_MAX_FILE_BYTES : undefined}
-            attachmentPersistenceUnavailableReason={attachmentUnavailable}
-            allowAttachmentOnlySubmit
-            pendingInput={null}
-            turnActive={false}
-            sendOnEnter={HOME_SEND_ON_ENTER}
-            busy={false}
-            inputLockMessage={submitting
-              ? "Opening your chat..."
-              : queuedSendWhileHydrating
-                ? "Getting your projects ready..."
-                : null}
-            modelSelectionLocked={locked}
-            effortSelectionLocked={locked}
-            permissionModeLocked={locked}
-            sendBlockedReason={connectionBlock ?? cloudGate?.blocked ?? (effectiveCloudNotice?.tone === "blocked" ? effectiveCloudNotice.message : null)}
-            aboveComposerSlot={(
-              <HomeCloudSlot
-                gate={cloudGate}
-                accountNotice={effectiveCloudNotice}
-                sendHint={connectionBlock ?? sendHint}
-                onRetryHint={connectionBlock ? retryConnection :
-                  sendHint != null && sendHint === destinationsError ? onRetryDestinations : undefined}
-                onAction={onCloudTrayAction}
-              />
-            )}
-            sessionProvider={provider}
-            interactionMode={controls.interactionMode}
-            claudePermissionMode={controls.claudePermissionMode}
-            codexApprovalPolicy={controls.codexApprovalPolicy}
-            codexSandbox={controls.codexSandbox}
-            codexConfigSource={controls.codexConfigSource}
-            opencodePermissionMode={controls.opencodePermissionMode}
-            droidPermissionMode={controls.droidPermissionMode}
-            copilotPermissionMode={controls.copilotPermissionMode}
-            musePermissionMode={controls.musePermissionMode}
-            devinPermissionMode={controls.devinPermissionMode}
-            messagePlaceholder={placeholder}
-            onModelChange={(id, options) => {
-              useHomeComposerDraftStore.getState().requestModel(null);
-              setModelChoice({ id, options: options ?? { fastMode: false }, fastTier: modelChoice?.fastTier ?? null });
-              recordRecent(id);
-              return true;
-            }}
-            onReasoningEffortChange={(effort) => setEffortChoice({ modelId: effectiveModelId, effort })}
-            onFastModeChange={(enabled, tier) => setModelChoice({
-              id: effectiveModelId,
-              options: { ...(modelChoice?.options ?? { fastMode: false }), fastMode: enabled },
-              fastTier: tier ?? null,
-            })}
-            onDraftChange={(value) => setDraft(value)}
-            onClearDraft={() => {
-              // Clearing the box gives up the send it was for.
-              clearPendingHomeOperation(accountProjectListUserId());
-              useHomeComposerDraftStore.getState().requestModel(null);
-              setDraft("");
-            }}
-            onSubmit={() => void triggerSend()}
-            onInterrupt={noop}
-            onApproval={noop}
-            onAddAttachment={(attachment) => setAttachments((current) => (
-              current.some((entry) => entry.path === attachment.path) ? current : [...current, attachment]
-            ))}
-            onRemoveAttachment={(path) => setAttachments((current) => current.filter((entry) => entry.path !== path))}
-            onSearchAttachments={searchNothing}
-            onInteractionModeChange={(interactionMode) => updateControls({ interactionMode })}
-            onClaudeModeChange={(mode) => updateControls({
-              interactionMode: mode === "plan" ? "plan" : "default",
-              claudePermissionMode: mode,
-            })}
-            onCodexPresetChange={(next) => updateControls(next)}
-            onOpenCodePermissionModeChange={(opencodePermissionMode) => updateControls({ opencodePermissionMode })}
-            onDroidPermissionModeChange={(droidPermissionMode) => updateControls({ droidPermissionMode })}
-            onCopilotPermissionModeChange={(copilotPermissionMode) => updateControls({ copilotPermissionMode })}
-            onMusePermissionModeChange={(musePermissionMode, interactionMode) => updateControls({ musePermissionMode, interactionMode })}
-            onDevinPermissionModeChange={(devinPermissionMode) => updateControls({
-              devinPermissionMode,
-              opencodePermissionMode: openCodePermissionModeForDevin(devinPermissionMode),
-            })}
-            onCursorModeChange={(cursorModeId) => updateControls({ cursorModeId })}
-          />
+          {useLiveDraftStore ? (
+            <LiveDraftComposer {...sharedComposerProps} draftStore={draftStore} />
+          ) : (
+            <AgentChatComposer {...sharedComposerProps} draft={draft} />
+          )}
         </div>
       </ChatRuntimeScopeProvider>
 
@@ -1352,13 +1380,14 @@ export default function HomeComposer({
               onChange={setLaneChoice}
             />
           ) : null}
-          {selected && (personal || pick || syntheticCloudChosen || isNewProject) ? (
+          {selected && (personal || pick || syntheticCloudChosen || isNewProject || picks.length > 0) ? (
             <DraftMachinePicker
               machines={machineOptions}
               selectedMachineId={selectedMachineOptionId}
               onChange={(key) => {
                 if (personal || key === HOME_PERSONAL_OPTION_ID) return;
                 useHomeComposerDraftStore.getState().requestModel(null);
+                useHomeComposerDraftStore.getState().dropRestoredDestination();
                 setMachine({ project: selected.id, key });
                 // Lanes belong to one computer's copy.
                 if (typeof laneChoice === "object") setLaneChoice(isNewProject ? "primary" : "new-lane");
@@ -1366,7 +1395,8 @@ export default function HomeComposer({
               disabled={locked}
               side="bottom"
               menuLabel="Run on"
-              showWhenSingle={isNewProject || isCloudTarget}
+              // No pick: the computer a kept draft named is gone, and this is where another is chosen.
+              showWhenSingle={isNewProject || isCloudTarget || (!personal && !pick)}
             />
           ) : null}
           {selected && isCloudTarget && availableCloudTiers.length > 0 ? (

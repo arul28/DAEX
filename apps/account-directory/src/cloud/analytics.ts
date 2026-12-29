@@ -65,6 +65,7 @@ export type CloudWaitUntil = ((promise: Promise<unknown>) => void) | undefined;
 
 const CAPTURE_TIMEOUT_MS = 2_000;
 const HOUR_MS = 60 * 60_000;
+const BUILD_ATTEMPT_MS = 10 * 60_000;
 const MINUTE_MS = 60_000;
 
 /** What a capture reads: PostHog's token and host, and Clerk's key for `is_internal`. */
@@ -741,6 +742,33 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
         ...(event.route ? { route: event.route } : {}),
         $geoip_disable: true,
       },
+    });
+  })());
+}
+
+/** The month's install link and TestFlight builds are used up (`deviceBuildAllowance`): what was asked, and the money (micro-dollars). */
+export type BuildAllowanceHit = {
+  plan: CloudPlanId;
+  kind: "release" | "unsigned_ipa";
+  free: boolean;
+  /** `upload`: refused before its app was sent. `start`: at the build itself. */
+  stage: "upload" | "start";
+  allowance_micros: number;
+  spent_micros: number;
+  reserved_micros: number;
+};
+
+/** One `cloud_build_allowance_hit` per account, kind and ten minutes: an upload refused and its start, or a retry, are one attempt. */
+export function captureBuildAllowanceHit(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, hit: BuildAllowanceHit, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const bucket = Math.floor(now / BUILD_ATTEMPT_MS) * BUILD_ATTEMPT_MS;
+  hold(waitUntil, (async () => {
+    await sendAccountEvent(env, userId, {
+      event: "cloud_build_allowance_hit",
+      uuid: await uuidFromSeed(`cloud-build-allowance-hit-v1:${userId}:${hit.kind}:${bucket}`),
+      // The bucket's own time: PostHog drops a repeat by its uuid and its time.
+      timestamp: new Date(bucket).toISOString(),
+      properties: { client: "account", ...hit, $geoip_disable: true },
     });
   })());
 }

@@ -157,7 +157,7 @@ import { detectCliAuthStatuses } from "../ai/authDetector";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { getProviderMachineSettingsSnapshot, updateProviderMachineSettings } from "../ai/providerMachineSettings";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../../../shared/providerMachineSettings";
-import { requestAgentToolForCatalogRead, requestAgentToolForModels, requestSavedKeyAgentTool } from "../tools/agentToolSignInFetch";
+import { requestAgentToolForCatalogRead, requestAgentToolForStatusRead, requestSavedKeyAgentTool } from "../tools/agentToolSignInFetch";
 import { buildClaudeAvailabilityFromConnection, connectionListable } from "../ai/claudeAvailability";
 import { buildProviderConnections } from "../ai/providerConnectionStatus";
 import { resolveCopilotSdkRuntime } from "../ai/acpExecutables";
@@ -769,6 +769,7 @@ import type {
   AiProviderConnections,
   AcpProviderDiagnostics,
   PinnedProviderToolStatus,
+  PinnedToolStatusArgs,
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
   AntigravitySignInStartArgs,
@@ -6390,8 +6391,8 @@ export function registerIpc({
   // The unpinned route: ADE's pinned copy of a provider's tool on this
   // machine. A pinned call goes to the owning machine's `ai.pinnedToolStatus`
   // / `ai.pinnedToolDownload`.
-  handle(IPC.aiPinnedToolStatus, async (_event, arg: { provider: string; open?: boolean }): Promise<PinnedProviderToolStatus> => {
-    if (arg.open === true) requestAgentToolForModels(arg.provider, { kind: arg.provider === "cursor" ? "cli" : "chat" });
+  handle(IPC.aiPinnedToolStatus, async (_event, arg: PinnedToolStatusArgs): Promise<PinnedProviderToolStatus> => {
+    requestAgentToolForStatusRead(arg);
     const { getPinnedProviderToolStatus } = await import("../ai/pinnedProviderTools");
     return getPinnedProviderToolStatus(arg.provider);
   });
@@ -6445,7 +6446,7 @@ export function registerIpc({
   handle(IPC.aiAntigravitySignInStart, async (_event, arg: AntigravitySignInStartArgs): Promise<AntigravitySignInState> => {
     const { startAntigravitySignIn, setAntigravitySignInLogger } = await import("../ai/antigravitySignIn");
     setAntigravitySignInLogger(getCtx().logger);
-    return startAntigravitySignIn(arg);
+    return startAntigravitySignIn({ ...arg, transport: arg?.transport ?? "browser-loopback" });
   });
   handle(IPC.aiAntigravitySignInComplete, async (_event, arg: AntigravitySignInCompleteArgs): Promise<AntigravitySignInState> => {
     const { completeAntigravitySignIn } = await import("../ai/antigravitySignIn");

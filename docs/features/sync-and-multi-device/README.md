@@ -563,7 +563,7 @@ sockets over. Rules of the contract:
   caps it.
 - `project_host_changed` without a request id means the socket moved, whichever
   device asked. The previous host dropped its requests in flight, so the phone
-  fails them. With a request id, the host that took the switch request is still
+  and the web client fail them. With a request id, the host that took the switch request is still
   serving the socket.
 - When another device moved the machine, the phone rebinds its cursor and keeps
   its own project. It holds its outbound changes until that project is served

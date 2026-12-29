@@ -1265,7 +1265,7 @@ extension SyncService {
     "chat.list", "chat.getSummary", "chat.read", "chat.getTranscript",
     "chat.getEventHistory", "chat.getEventHistoryPage", "chat.pendingInputs",
     "chat.models", "chat.modelCatalog", "chat.slashCommands", "chat.streamEvents",
-    "chat.listScheduledWork", "chat.getFallbackChain", "chat.listChildren",
+    "chat.listScheduledWork", "chat.listEventWaits", "chat.getFallbackChain", "chat.listChildren",
     "chat.getImageDataUrl", "chat.getContextUsage", "chat.listOutputs",
     "chat.listProof", "chat.readProof",
     "chat.cancelStart",

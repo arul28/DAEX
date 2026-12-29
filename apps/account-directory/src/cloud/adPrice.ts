@@ -1,6 +1,6 @@
 import type { CloudWaitUntil } from "./analytics";
 import { sendOwnerAlert } from "./blocks";
-import { PHONE_CREDIT_MILLI_PER_MINUTE } from "./credits";
+import { PHONES_AND_BUILDS_SQL, PHONE_CREDIT_MILLI_PER_MINUTE, buildIdOf } from "./credits";
 import { meterResetStatement } from "./freeModelsMeter";
 import {
   CLOUD_FULL_PRICE_WORK,
@@ -511,6 +511,16 @@ export async function syncAdPricesInTick(env: GravityEnv, tickRows: ComputerRow[
   }
 }
 
+/** One account's running phones and simulator builds on their price now: a build that just began to run (`phoneBuildMeter.ts`). Never fails the caller. */
+export async function syncAccountPhonePrices(env: GravityEnv, userId: string, now: number): Promise<void> {
+  try {
+    const switches = await pricingSwitches(env);
+    if (switches.mode !== "off") await syncPhonePrices(env, [userId], null, now, switches);
+  } catch (error) {
+    reportCloudFailure("cloud.ad_price.build_price_failed", { message: error instanceof Error ? error.message : "unknown" });
+  }
+}
+
 /**
  * The minute tick's cloud iPhones (`cron.ts`, whatever the computers' part
  * does): each live one on its price now. At `off`, a phone's running ad
@@ -522,7 +532,10 @@ export async function syncPhonePricesInTick(env: GravityEnv, now: number): Promi
   try {
     const switches = await pricingSwitches(env);
     if (switches.mode !== "off") await syncPhonePrices(env, null, null, now, switches);
-    else await env.DB.prepare("update cloud_phones set ad_paid_until = max(coalesce(ad_paid_until, 0), ad_mark_at), ad_mark_at = null where ad_mark_at is not null").run();
+    else {
+      const clear = "set ad_paid_until = max(coalesce(ad_paid_until, 0), ad_mark_at), ad_mark_at = null where ad_mark_at is not null";
+      await env.DB.batch([env.DB.prepare(`update cloud_phones ${clear}`), env.DB.prepare(`update cloud_phone_builds ${clear} and ended_at is null`)]);
+    }
   } catch (error) {
     reportCloudFailure("cloud.ad_price.phone_tick_failed", { message: error instanceof Error ? error.message : "unknown" });
   }
@@ -559,14 +572,28 @@ async function contextsFor(env: GravityEnv, switches: PricingSwitches, userIds: 
   return new Map((accounts.results ?? []).map((account) => [account.user_id, contextOf(switches, account, testers.has(account.user_id), consentBy.get(account.user_id) ?? null)]));
 }
 
-/* ---- The cloud iPhone ---- */
+/* ---- The cloud iPhone ----
+ *
+ * A simulator build on a runner is priced as a phone (`PHONES_AND_BUILDS_SQL`), under its own target, so a build with
+ * no phone up gets the price with ads too. One beside a phone also follows that phone's proofs. */
 
-type PhonePriceRow = { phone_id: string; user_id: string; rate_milli: number | null; ad_mark_at: number | null; ad_paid_until: number | null };
+type PhonePriceRow = { phone_id: string; user_id: string; rate_milli: number | null; ad_mark_at: number | null; ad_paid_until: number | null; beside_phone_id: string | null };
 
 /** One phone's move: credits its ad minutes take off (at `adMilli` a minute), its new mark, and where its minutes taken off end. */
 type PhoneMove = { addMilli: number; adMilli: number; markAt: number | null; paidUntil: number };
 
-const PHONE_PRICE_COLUMNS = "phone_id, user_id, rate_milli, ad_mark_at, ad_paid_until";
+const PHONE_PRICE_COLUMNS = "phone_id, user_id, rate_milli, ad_mark_at, ad_paid_until, beside_phone_id";
+
+type PricedPhone = Pick<PhonePriceRow, "phone_id" | "beside_phone_id">;
+const priceTargets = (phone: PricedPhone): string[] => [phoneTarget(phone.phone_id), ...(phone.beside_phone_id ? [phoneTarget(phone.beside_phone_id)] : [])];
+
+/** What proves a phone in use: its own target, and for a build beside a phone that phone's, each proof the newer of the two. */
+function targetFor(phone: PricedPhone, targets: ReadonlyMap<string, AdTargetRow>): AdTargetRow | null {
+  const [own, beside] = priceTargets(phone).map((target) => targets.get(target) ?? null);
+  if (!own || !beside) return own ?? beside ?? null;
+  const newer = (a: number | null, b: number | null): number | null => (a == null || b == null ? a ?? b : Math.max(a, b));
+  return { ...own, proof_at: newer(own.proof_at, beside.proof_at), fm_proof_at: newer(own.fm_proof_at, beside.fm_proof_at) };
+}
 
 /**
  * A phone's move, written only over the mark and end it was read with (a
@@ -574,11 +601,13 @@ const PHONE_PRICE_COLUMNS = "phone_id, user_id, rate_milli, ad_mark_at, ad_paid_
  * `ad_rate_milli` keeps the lowest ad rate a minute was taken off at: the
  * floor of its charge (`credits.ts`).
  */
-const phoneMoveStatement = (env: GravityEnv, phone: PhonePriceRow, move: PhoneMove, live: boolean): D1PreparedStatement =>
-  env.DB.prepare(`update cloud_phones set ad_saved_milli = ad_saved_milli + ?, ad_mark_at = ?, ad_paid_until = max(coalesce(ad_paid_until, 0), ?),
+const phoneMoveStatement = (env: GravityEnv, phone: PhonePriceRow, move: PhoneMove, live: boolean): D1PreparedStatement => {
+  const buildId = buildIdOf(phone.phone_id);
+  return env.DB.prepare(`update ${buildId ? "cloud_phone_builds" : "cloud_phones"} set ad_saved_milli = ad_saved_milli + ?, ad_mark_at = ?, ad_paid_until = max(coalesce(ad_paid_until, 0), ?),
       ad_rate_milli = case when ? > 0 then min(coalesce(ad_rate_milli, ?), ?) else ad_rate_milli end
-    where phone_id = ? and ad_mark_at is ? and ad_paid_until is ?${live ? " and state = 'live'" : ""}`)
-    .bind(move.addMilli, move.markAt, move.paidUntil, move.addMilli, move.adMilli, move.adMilli, phone.phone_id, phone.ad_mark_at, phone.ad_paid_until);
+    where ${buildId ? "id" : "phone_id"} = ? and ad_mark_at is ? and ad_paid_until is ?${live ? (buildId ? " and ended_at is null" : " and state = 'live'") : ""}`)
+    .bind(move.addMilli, move.markAt, move.paidUntil, move.addMilli, move.adMilli, move.adMilli, buildId ?? phone.phone_id, phone.ad_mark_at, phone.ad_paid_until);
+};
 
 /**
  * The live v3 phones (`rate_milli` set) of these accounts (null: all), each
@@ -589,17 +618,17 @@ const phoneMoveStatement = (env: GravityEnv, phone: PhonePriceRow, move: PhoneMo
  * write per phone that moved.
  */
 async function syncPhonePrices(env: GravityEnv, userIds: readonly string[] | null, known: Map<string, AdContext> | null, now: number, switches?: PricingSwitches): Promise<number> {
-  const rows = await env.DB.prepare(`select ${PHONE_PRICE_COLUMNS} from cloud_phones where state = 'live' and credits = 1 and rate_milli is not null and ready_at is not null${userIds ? " and user_id in (select value from json_each(?))" : ""}`)
+  const rows = await env.DB.prepare(`select ${PHONE_PRICE_COLUMNS} from ${PHONES_AND_BUILDS_SQL} where state = 'live' and credits = 1 and rate_milli is not null and ready_at is not null${userIds ? " and user_id in (select value from json_each(?))" : ""}`)
     .bind(...(userIds ? [JSON.stringify(userIds)] : [])).all<PhonePriceRow>();
   const phones = rows.results ?? [];
   if (phones.length === 0) return 0;
   const ctxs = known ?? (await contextsFor(env, switches ?? (await pricingSwitches(env)), [...new Set(phones.map((phone) => phone.user_id))]));
-  const targets = await targetsOf(env, phones.map((phone) => phoneTarget(phone.phone_id)));
+  const targets = await targetsOf(env, phones.flatMap(priceTargets));
   const statements: D1PreparedStatement[] = [];
   for (const phone of phones) {
     const ctx = ctxs.get(phone.user_id);
     if (!ctx) continue;
-    const move = phoneMoveAt(phone, targets.get(phoneTarget(phone.phone_id)) ?? null, ctx, now);
+    const move = phoneMoveAt(phone, targetFor(phone, targets), ctx, now);
     if (!move) continue;
     statements.push(phoneMoveStatement(env, phone, move, true));
   }
@@ -622,18 +651,25 @@ function phoneMoveAt(phone: PhonePriceRow, target: AdTargetRow | null, ctx: AdCo
  * A phone that ended (`phones.ts`, before its final charge, which never
  * shrinks after): the minutes it began at the ad price since its last move go
  * in, up to its end, and its mark clears. Pricing v3 off since: up to the
- * mark only. Nothing without a mark. Never fails the caller.
+ * mark only. Nothing without a mark, but for a build: a short one can end
+ * before anyone saw it run, and on the ad price at its end it gets the minute
+ * it began. Never fails the caller.
  */
 export async function settlePhoneAtEnd(env: GravityEnv, phoneId: string, endedAt: number): Promise<void> {
   try {
-    const phone = await env.DB.prepare(`select ${PHONE_PRICE_COLUMNS} from cloud_phones where phone_id = ? and ad_mark_at is not null`)
-      .bind(phoneId).first<PhonePriceRow>();
-    if (phone?.ad_mark_at == null) return;
+    const buildId = buildIdOf(phoneId);
+    const phone = buildId
+      ? await env.DB.prepare(`select ? as phone_id, user_id, rate_milli, ad_mark_at, ad_paid_until, phone_id as beside_phone_id from cloud_phone_builds
+          where id = ? and ended_at is null and rate_milli is not null`).bind(phoneId, buildId).first<PhonePriceRow>()
+      : await env.DB.prepare("select phone_id, user_id, rate_milli, ad_mark_at, ad_paid_until, null as beside_phone_id from cloud_phones where phone_id = ? and ad_mark_at is not null")
+        .bind(phoneId).first<PhonePriceRow>();
+    if (!phone) return;
     const ctx = (await contextsFor(env, await pricingSwitches(env), [phone.user_id])).get(phone.user_id);
-    const move = ctx ? phoneMoveAt(phone, (await targetsOf(env, [phoneTarget(phoneId)])).get(phoneTarget(phoneId)) ?? null, ctx, endedAt) : null;
+    const move = ctx ? phoneMoveAt(phone, targetFor(phone, await targetsOf(env, priceTargets(phone))), ctx, endedAt) : null;
+    if (phone.ad_mark_at == null && !move) return;
     // Still on the ad price at its end: the minutes begun up to it go in all the same.
     const ended = move?.markAt != null ? { ...move, markAt: null } : move;
-    await phoneMoveStatement(env, phone, ended ?? { addMilli: 0, adMilli: 0, markAt: null, paidUntil: phone.ad_mark_at }, false).run();
+    await phoneMoveStatement(env, phone, ended ?? { addMilli: 0, adMilli: 0, markAt: null, paidUntil: phone.ad_mark_at ?? 0 }, false).run();
   } catch (error) {
     reportCloudFailure("cloud.ad_price.phone_end_failed", { message: error instanceof Error ? error.message : "unknown" });
   }
@@ -1750,16 +1786,16 @@ export async function adTimesOf(env: GravityEnv, account: AccountRow, computers:
 export async function phoneAdTimesOf(
   env: GravityEnv,
   account: AccountRow,
-  phones: ReadonlyArray<{ phone_id: string; rate_milli: number | null }>,
+  phones: ReadonlyArray<PricedPhone & { rate_milli: number | null }>,
   now: number,
 ): Promise<Array<{ phoneId: string; until: number | null; twoPrices: boolean }>> {
   if (phones.length === 0) return [];
   const { ctx } = await adContextFor(env, account);
   if (!ctx.v3) return [];
-  const targets = await targetsOf(env, phones.map((phone) => phoneTarget(phone.phone_id)));
+  const targets = await targetsOf(env, phones.flatMap(priceTargets));
   return phones.map((phone) => {
     const rates = phoneRatesMilli(phone.rate_milli, ctx.discountPct);
-    const target = targets.get(phoneTarget(phone.phone_id)) ?? null;
+    const target = targetFor(phone, targets);
     return { phoneId: phone.phone_id, until: adWindow(target, ctx, false).until, twoPrices: rates.fullMilli !== rates.adMilli };
   });
 }
@@ -1866,9 +1902,11 @@ export async function pricingAccountState(
   if ((await pricingV3Mode(env, settings)) === "off") return undefined;
   const { ctx, consent } = await adContextFor(env, account, await pricingSwitches(env, settings));
   if (!ctx.v3) return undefined;
-  const live = await env.DB.prepare("select phone_id, rate_milli from cloud_phones where user_id = ? and state = 'live' and credits = 1 order by created_at desc limit 1")
-    .bind(account.user_id).first<{ phone_id: string; rate_milli: number | null }>();
-  const targets = await targetsOf(env, [...computers.map((computer) => computer.instance_id), ...(live ? [phoneTarget(live.phone_id)] : [])]);
+  // The live phone, or with none up the simulator build that runs.
+  const live = await env.DB.prepare(`select phone_id, rate_milli, beside_phone_id from ${PHONES_AND_BUILDS_SQL} where user_id = ? and state = 'live' and credits = 1
+      order by phone_id like 'build:%', created_at desc limit 1`)
+    .bind(account.user_id).first<PricedPhone & { rate_milli: number | null }>();
+  const targets = await targetsOf(env, [...computers.map((computer) => computer.instance_id), ...(live ? priceTargets(live) : [])]);
   const here: AdsWhere = { available: available && ctx.adsReach };
   const ads: CloudAdsState = {
     available: here.available,
@@ -1893,7 +1931,7 @@ export async function pricingAccountState(
     return { instanceId: computer.instance_id, ...priceOf(decision, rates, here) };
   });
   const phone = live
-    ? { phoneId: live.phone_id, ...priceOf(decide(targets.get(phoneTarget(live.phone_id)) ?? null, null), phoneRatesMilli(live.rate_milli, ctx.discountPct), here) }
+    ? { phoneId: live.phone_id, ...priceOf(decide(targetFor(live, targets), null), phoneRatesMilli(live.rate_milli, ctx.discountPct), here) }
     : null;
   return { state: { creditScale: CREDIT_SCALE, ads, computers: computerPrices, phone }, catalog: { discountPct: ctx.discountPct, smallFullMilli: smallFullMilli(ctx), freeSmallMilli: smallFullMilli({ ...ctx, freeRule: true }) } };
 }
@@ -1985,7 +2023,8 @@ export async function adPriceReport(env: GravityEnv, now: number, days: number) 
       .bind(since, until).all<{ kind: string; total: number }>(),
     env.DB.prepare("select coalesce(sum(ad_discount_milli), 0) as discount, coalesce(sum(ad_ms), 0) as ms, coalesce(sum(metered_ms), 0) as metered from cloud_computer_days where day >= ? and day <= ?")
       .bind(since, until).first<{ discount: number; ms: number; metered: number }>(),
-    env.DB.prepare("select coalesce(sum(ad_saved_milli), 0) as discount from cloud_phones where created_at >= ? and created_at < ?")
+    env.DB.prepare(`select (select coalesce(sum(ad_saved_milli), 0) from cloud_phones where created_at >= ?1 and created_at < ?2)
+        + (select coalesce(sum(ad_saved_milli), 0) from cloud_phone_builds where started_at >= ?1 and started_at < ?2) as discount`)
       .bind(sinceMs, untilMs).first<{ discount: number }>(),
     readCloudSettings(env),
   ]);

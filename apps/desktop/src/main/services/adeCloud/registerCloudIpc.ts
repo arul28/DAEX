@@ -89,6 +89,7 @@ import {
 } from "./cloudSleep";
 import { openExternalUrl } from "../shared/externalLinks";
 import { getErrorMessage, isRecord } from "../shared/utils";
+import { setCloudPhoneUserFocused, watchCloudPhoneStatus } from "../adeActions/cloudChatHooks";
 import { normalizeAppPackageChannel } from "../../../shared/packageChannel";
 import { createCloudPendingCreateStore, sweepCloudPendingCreates } from "./cloudPendingCreates";
 import { createLaneFollower } from "./cloudLaneFollow";
@@ -227,6 +228,15 @@ export function registerCloudIpc(args: {
   };
   recheckCloudAccess = () => void readAccess();
   watchCloudAccessForSkills(credentials);
+  watchCloudPhoneStatus((slot) => sendToAllWindows(IPC.cloudPhoneStatusChanged, { slot }));
+  const syncCloudPhoneFocus = () => setCloudPhoneUserFocused(
+    typeof BrowserWindow?.getFocusedWindow === "function" ? BrowserWindow.getFocusedWindow() !== null : false,
+  );
+  syncCloudPhoneFocus();
+  if (typeof app?.on === "function") {
+    app.on("browser-window-focus", syncCloudPhoneFocus);
+    app.on("browser-window-blur", syncCloudPhoneFocus);
+  }
 
   const pendingCreates = createCloudPendingCreateStore(getMachineStore, logger);
   // Read now, before any create of this session can add to it.
@@ -314,13 +324,14 @@ export function registerCloudIpc(args: {
   // "Start with a free model instead" on a launch waiting in its sign-in step:
   // the account server moves the chat to DAEX Free Models and the launch's
   // computer starts it. Account level, by the launch id: no pin.
-  ipcMain.handle(IPC.cloudLaunchFreeModel, async (event, arg?: { launchId?: unknown }): Promise<CloudLaunchFreeModelResult> => {
+  ipcMain.handle(IPC.cloudLaunchFreeModel, async (event, arg?: { launchId?: unknown; modelId?: unknown }): Promise<CloudLaunchFreeModelResult> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudLaunchFreeModel)) throw new Error(`${BRAND.NAME} can't do that from here.`);
     const launchId = typeof arg?.launchId === "string" ? arg.launchId.trim() : "";
     if (!launchId || launchId.length > 80) throw new Error(`${BRAND.NAME} doesn't know that start.`);
     const baseUrl = directoryBaseUrl();
     if (!baseUrl) throw new Error(`${BRAND.NAME}'s account service isn't set up on this computer.`);
-    return await launchFreeModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), launchId);
+    const modelId = typeof arg?.modelId === "string" ? arg.modelId.trim().slice(0, 200) : "";
+    return await launchFreeModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), launchId, modelId || undefined);
   });
   ipcMain.handle(IPC.cloudLaunchSwitchModel, async (event, arg?: { launchId?: unknown; provider?: unknown; modelId?: unknown }): Promise<CloudLaunchSwitchModelResult> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudLaunchSwitchModel)) throw new Error(`${BRAND.NAME} can't do that from here.`);
@@ -384,6 +395,7 @@ export function registerCloudIpc(args: {
     const phoneId = typeof arg?.phoneId === "string" && arg.phoneId.length <= 128 ? arg.phoneId : undefined;
     const answer = await accountApi().phoneStop(phoneId);
     logger.info("cloud.phone_account_stop", { stopped: answer.stopped });
+    if (answer.stopped) sendToAllWindows(IPC.cloudPhoneStatusChanged, {});
     return answer;
   });
   // A hidden card, for the formats' A/B test: an account call, no machine pin.

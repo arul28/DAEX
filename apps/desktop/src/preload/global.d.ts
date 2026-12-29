@@ -629,6 +629,7 @@ import type {
   BudgetCapConfig,
   AcpProviderDiagnostics,
   PinnedProviderToolStatus,
+  PinnedToolStatusArgs,
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
   AntigravitySignInStartArgs,
@@ -2148,10 +2149,11 @@ declare global {
         /**
          * ADE's pinned copy of a provider's tool on the machine `pin` names.
          * `open`: a model surface opened the provider's page, so that machine
-         * starts a missing copy it shows signs of using (an older host ignores it).
+         * starts a missing copy it shows signs of using. `picked`: the person chose
+         * one of its models, so it starts with no other sign. An older host ignores both.
          * Optional: an older preload predates it, so callers guard.
          */
-        pinnedToolStatus?: (args: { provider: string; open?: boolean }, pin?: OpenProjectBinding | null) => Promise<PinnedProviderToolStatus>;
+        pinnedToolStatus?: (args: PinnedToolStatusArgs, pin?: OpenProjectBinding | null) => Promise<PinnedProviderToolStatus>;
         /**
          * What a provider's agent receives when a lane chat starts on the
          * machine `pin` names. Optional: an older preload predates it.
@@ -2855,6 +2857,7 @@ declare global {
         list: (
           args: ListLanesArgs | undefined,
           pin: OpenProjectBinding,
+          options?: import("../shared/types").SavedListOptions,
         ) => Promise<LaneSummary[]>;
         listSnapshots: (args: ListLanesArgs | undefined, pin: OpenProjectBinding) => Promise<LaneListSnapshot[]>;
         create: (args: CreateLaneArgs, pin: OpenProjectBinding) => Promise<LaneSummary>;
@@ -5093,6 +5096,7 @@ declare global {
         keepAlive: (pin?: OpenProjectBinding | null) => Promise<{ ok: boolean }>;
         screenshot: (args: { chatSessionId?: string | null; laneId?: string | null }, pin?: OpenProjectBinding | null) => Promise<{ artifactId: string | null }>;
         record: (args: { action: "start" | "stop"; chatSessionId?: string | null; laneId?: string | null }, pin?: OpenProjectBinding | null) => Promise<{ failed: boolean; text: string; artifactId: string | null }>;
+        onStatusChanged?: (cb: (event: { slot?: string }) => void) => () => void;
       };
       /**
        * The account's provider sign-ins for ADE Cloud (P5). `status` reads (any
@@ -5104,12 +5108,6 @@ declare global {
       providerLogins: {
         status: (args?: { provider?: ProviderLoginProvider | null }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         captureNow: (args?: { provider?: ProviderLoginProvider | null }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
-        /**
-         * Copy Antigravity's agy CLI sign-in from this computer's OS keyring, once (macOS, or a
-         * locked Linux keyring, asks first). Refused on a cloud computer and for another
-         * computer's pin or binding ("Run this on that computer").
-         */
-        allowKeychain: (args: { provider: "antigravity"; slot?: "personal" | "business" | null }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         use: (args: { provider: ProviderLoginProvider; key: string | null; slot?: string | null }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         setCloud: (args: { key: string; on: boolean }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         setCloudAll: (args: { on: boolean }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
@@ -5908,7 +5906,7 @@ declare global {
          * window's machine. `state: "failed"` with `reason` when refused.
          */
         sendLaunchSignInCode?: (args: { instanceId: string; jobId: string; code: string }) => Promise<CloudRemoteSignInStatus>;
-        launchFreeModel?: (args: { launchId: string }) => Promise<CloudLaunchFreeModelResult>;
+        launchFreeModel?: (args: { launchId: string; modelId?: string }) => Promise<CloudLaunchFreeModelResult>;
         launchSwitchModel?: (args: { launchId: string; provider: string; modelId: string }) => Promise<CloudLaunchSwitchModelResult>;
         /**
          * A message for an existing ADE Cloud chat whose computer is asleep
@@ -6263,7 +6261,7 @@ declare global {
         reconcileNow: (pin: OpenProjectBinding) => Promise<void>;
         /** Throttled catch-up reconcile on the machine `pin` names (bound machine when omitted). */
         reconcileOnFocus: (pin: OpenProjectBinding) => Promise<void>;
-        listAll: (pin: OpenProjectBinding) => Promise<PrSummary[]>;
+        listAll: (pin: OpenProjectBinding, options?: import("../shared/types").SavedListOptions) => Promise<PrSummary[]>;
         /** See preload `listAllConditional`; optional so bridges that predate it type-check. */
         listAllConditional?: (ifNoneMatch: string | null, pin: OpenProjectBinding) => Promise<PrSummary[] | PrListConditionalReply>;
         listOpenForRepo: (pin: OpenProjectBinding) => Promise<BranchPullRequest[]>;

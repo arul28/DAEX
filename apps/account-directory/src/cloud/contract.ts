@@ -333,7 +333,7 @@ export const CLOUD_PATHS = {
   accountLedgerEntries: "/account/ledger/entries",
   /**
    * The ADE Cloud iPhone (`phones.ts`): `GET` its `CloudPhoneState`; `POST`
-   * `{ device?, attach?, providers?, needs?, appPackage?, buildVersion? }` starts the account's phone or
+   * `{ device?, attach?, providers?, needs?, appPackage?, buildVersion?, initialLocale?, artifact? }` starts the account's phone or
    * answers its live one (`CloudPhoneStart`, a fresh token each time; with
    * `attach` it never starts one and answers 409 `phone_not_running`);
    * `providers` lists the `CloudPhoneProvider`s the client can drive (none
@@ -353,8 +353,19 @@ export const CLOUD_PATHS = {
    * a provider that has no per-phone token (Revyl). The server holds the key,
    * names the phone, and passes the provider's answer back as it is (JSON or
    * bytes). `PROXY_ACTIONS` and `BUILD_ACTIONS` in `phoneRevyl.ts` list the actions.
+   *
+   * Four actions work with every provider (`CLOUD_PHONE_ARTIFACT_ACTIONS`):
+   * `build.lookup` and `expo_go.resolve` need no phone, `app.install_artifact`
+   * and `app.install_status` need a live one. They name an app only by its
+   * identity (`CloudPhoneArtifact`), never by a link.
    */
   phoneCall: "/cloud/phone/call",
+  /**
+   * `GET|HEAD <prefix><sdk>/<version>/<sha256>.app.zip?exp=&sig=`: Expo Go's
+   * Simulator app for a phone to download (`phoneExpoGo.ts`). The signature is
+   * the permission. Only the server makes these links, and no client sees one.
+   */
+  phoneExpoGoFile: "/cloud/phone/expo-go/",
   /** `POST { provider }` (`CloudPhoneProviderChoice`): a tester picks the provider of their phones. 403 `phone_not_on_account` for anyone else. */
   phoneProvider: "/cloud/phone/provider",
   /**
@@ -4951,6 +4962,7 @@ export type CloudLaunchSignIn = {
 };
 
 /** The sentences a waiting launch's `reason` carries when something changed (the apps show them as they are). */
+export const CLOUD_SIGN_IN_CODE_RETRY = "That code didn’t work. Check the code on the sign-in page and paste it again.";
 export const CLOUD_SIGN_IN_CODE_REFUSED = "That code didn't work. Open sign-in again and paste the new code.";
 export const CLOUD_SIGN_IN_LINK_CHANGED = "The sign-in page changed. Open it again.";
 export const CLOUD_SIGN_IN_CODE_EXPIRED = "The code expired. Open the page again and type the new code.";
@@ -5087,7 +5099,7 @@ export type CloudLaunchStagesUpdate = {
 export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "terminal", "api_key", "desktop"] as const;
 export type CloudRemoteSignInKind = (typeof CLOUD_REMOTE_SIGN_IN_KINDS)[number];
 /** The sign-ins the account vault keeps for ADE Cloud (the desktop's `CloudSignInId`). OpenRouter's key serves OpenCode and Pi. */
-export type CloudAccountSignInId = "claude" | "codex" | "cursor" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+export type CloudAccountSignInId = "claude" | "codex" | "antigravity" | "cursor" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 export type CloudRemoteSignInRow = {
   provider: string;
   label: string;
@@ -5137,6 +5149,8 @@ export const CLOUD_LAUNCH_ZEN_QUERY = "zenFreeModel";
  * for Codex so they never show a hardcoded Claude sign-in sheet.
  */
 export const CLOUD_LAUNCH_CODEX_TERMINAL_QUERY = "codexTerminal";
+/** Clients that can finish Antigravity's Google sign-in with a pasted code. */
+export const CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY = "antigravityRemote";
 /**
  * The reason a launch's own cleanup sends with its computer delete (every
  * desktop and CLI brain since server launches). The server refuses that delete
@@ -5214,7 +5228,7 @@ export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
   { provider: "cursor", label: "Cursor", remoteSignIn: "api_key", reason: "Cursor on DAEX Cloud uses your Cursor API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "cursor" },
   { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "Add an OpenRouter key or choose a model from an API connection shared with DAEX Cloud in Settings → Providers.", accountSignIn: "openrouter" },
   { provider: "pi", label: "Pi", remoteSignIn: "api_key", reason: "Pi on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
-  { provider: "antigravity", label: "Antigravity", remoteSignIn: "desktop", reason: "Antigravity signs in with Google in a browser on the same computer.", accountSignIn: null },
+  { provider: "antigravity", label: "Antigravity", remoteSignIn: "url_paste", reason: null, accountSignIn: "antigravity" },
   // Qwen's own OAuth sign-in ended on 2026-04-15; Qwen Code runs on a DashScope API key.
   { provider: "qwen", label: "Qwen Code", remoteSignIn: "api_key", reason: "Qwen Code on DAEX Cloud uses your Alibaba Cloud Model Studio (DashScope) API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "qwen" },
 ];
@@ -5237,7 +5251,7 @@ export function cloudRemoteSignInOf(provider: unknown): CloudRemoteSignInRow | n
 
 /** `POST /cloud/instances/:id/sign-ins`: the provider's own flow started on the computer. */
 export type CloudRemoteSignInStart = { jobId: string; url: string | null; userCode: string | null; needsPastedCode: boolean };
-export type CloudRemoteSignInState = "pending" | "done" | "failed";
+export type CloudRemoteSignInState = "pending" | "running" | "verifying" | "done" | "failed";
 /** `GET .../sign-ins/:job`, and the answer to a pasted code. `reason` is the provider's own, when it failed. */
 export type CloudRemoteSignInStatus = {
   jobId: string;
@@ -5248,7 +5262,7 @@ export type CloudRemoteSignInStatus = {
   reason: string | null;
   /**
    * The answer to a pasted code, read for a few seconds after it: `refused`
-   * (with `state: "failed"` and `CLOUD_SIGN_IN_CODE_REFUSED`), `accepted` (the
+   * (retry inline while running and still accepting a code), `accepted` (the
    * provider took it; DAEX is finishing). Null or absent: no verdict yet (and
    * from a computer whose DAEX predates it).
    */
@@ -5935,8 +5949,8 @@ export type CloudPhoneProviderChoiceAnswer = { ok: true; provider: CloudPhonePro
  * Duo's fold closed or open). Each provider has some of these; people and
  * agents see only these names and never the provider's. A start that needs
  * one goes to a provider that has it (`routeForNeeds`): NoMac first when it
- * can, Revyl when only it can, which a paid plan may use and Free may not;
- * the brain refuses a command the live phone can't do.
+ * can, Revyl when only it can, on every plan; the brain refuses a command the
+ * live phone can't do.
  */
 export const CLOUD_PHONE_ABILITIES = [
   "tests", "perf", "uninstall", "storekit", "locale", "timezone", "statusBar",
@@ -6017,17 +6031,12 @@ export const cloudPhoneAbilitiesOf = (value: unknown): CloudPhoneAbility[] =>
   Array.isArray(value) ? [...new Set(value.filter(isCloudPhoneAbility))] : [];
 
 /**
- * Build tools a project needs that a provider's build hosts may lack. `metal`
- * is Apple's Metal Toolchain, a separate download since Xcode 26, for any
- * `.metal` file in the app or a Swift package: hosts may lack it for a while.
- * A start names the ones its project needs (`builds` on `POST /cloud/phone`);
- * a brain whose build failed for want of one reports it (`missing`). The
- * server then keeps that provider out of such starts for
- * `CLOUD_PHONE_BUILD_GAP_MS`, after which one start tries it again, so a
- * provider that added the tool gets the work back by itself. `expo` is an
- * Expo app's build (its packages installed, its iOS project generated, then
- * Xcode): a provider whose build only runs Xcode never does it
- * (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`), so such a start always goes elsewhere.
+ * What a project's build needs beyond plain Xcode. A start names it (`builds`
+ * on `POST /cloud/phone`). `expo` is an Expo app's build (its packages
+ * installed, its iOS project generated, then Xcode): a provider whose build
+ * only runs Xcode never does it (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`), so such
+ * a start always goes elsewhere. `metal` (Apple's Metal Toolchain) moves no
+ * start: every provider's hosts have it. It stays because older brains send it.
  */
 export const CLOUD_PHONE_BUILD_NEEDS = ["metal", "expo"] as const;
 export type CloudPhoneBuildNeed = (typeof CLOUD_PHONE_BUILD_NEEDS)[number];
@@ -6040,7 +6049,7 @@ export const CLOUD_PHONE_BUILD_NEED_WORDS: Readonly<Record<CloudPhoneBuildNeed, 
   metal: "build apps with Metal shaders",
   expo: "build Expo apps",
 };
-/** Build needs a provider's builds never meet (they run Xcode on the source as it went up): always a gap, never reported. */
+/** Build needs a provider's builds never meet (they run Xcode on the source as it went up). */
 export const CLOUD_PHONE_PROVIDER_BUILD_LACKS: Readonly<Record<CloudPhoneProvider, readonly CloudPhoneBuildNeed[]>> = {
   nomac: ["expo"],
   revyl: [],
@@ -6058,7 +6067,7 @@ export const CLOUD_PHONE_NODE_LOCKFILES = ["bun.lock", "bun.lockb", "pnpm-lock.y
 export const CLOUD_PHONE_NATIVE_LOCKFILES = ["Package.resolved", "Podfile.lock"] as const;
 /**
  * The longest one build on build runners runs (Revyl's `timeout_seconds`) and
- * counts toward a plan's limit there: a cold Expo build (packages, `expo
+ * is charged or counted for: a cold Expo build (packages, `expo
  * prebuild`, `pod install`, React Native's compile) or a Metal Toolchain fetch
  * before a large compile outran 15 minutes. Revyl allows 4 hours.
  */
@@ -6075,8 +6084,6 @@ export const CLOUD_RELEASE_ARGS = {
   team: { pattern: /^[A-Z0-9]{10}$/, words: "The team is the Apple team id: ten capital letters and digits (App Store Connect › Membership)." },
   bundleId: { pattern: /^[A-Za-z0-9.-]{1,155}$/, words: "The bundle id is the app's bundle id, such as com.example.app." },
 } as const;
-/** How long a reported missing build tool keeps that provider out of the starts that need it. */
-export const CLOUD_PHONE_BUILD_GAP_MS = 24 * 60 * 60_000;
 
 /** The phone models a cloud iPhone can be (ADE's names; each provider maps them to its own). */
 export const CLOUD_PHONE_DEVICES = ["iphone", "iphone-pro-max", "iphone-duo", "ipad"] as const;
@@ -6178,16 +6185,16 @@ export type CloudPhoneState = {
    * server, and for a tester's pick (which never moves).
    */
   onRequest?: CloudPhoneAbility[];
-  /** With no phone running: what only a paid plan's phone can do (Free's start that needs one is refused). Absent as `onRequest`. */
+  /** Always empty: every plan's phone can do everything. Older apps read it. Absent as `onRequest`. */
   paidOnly?: CloudPhoneAbility[];
   /**
-   * What builds use: the live phone's, or each stop of the route a new phone
-   * would take, first one first (a project with Metal shaders moves past one
-   * that `lacks` it, on a paid plan). Absent from an older server.
+   * What builds use: the live phone's, or each place a new phone or build may
+   * go, first one first (an Expo app's build moves past one that `lacks` it).
+   * Absent from an older server.
    */
   toolchains?: CloudPhoneToolchain[];
   /**
-   * With `?chat=<chat id>`: what the phones that chat drove used this period
+   * With `?chat=<chat id>`: what the phones and builds of that chat used this period
    * (their minutes, as `recent` counts them), every one of them, from the
    * account's own links (`CLOUD_PATHS.phoneChat`). Absent without `chat`, or
    * from an older server.
@@ -6205,6 +6212,11 @@ export type CloudPhoneState = {
   usageTodayUtc?: { seconds: number; minutes: number; committedSeconds?: number; slotRemainingSeconds?: number };
   /** Signed App Store / TestFlight cloud builds (`build.release`) work on Free here. Absent from a server from before: Free is refused there (402). */
   freeSignedRelease?: true;
+  /**
+   * This server takes `CLOUD_PHONE_ARTIFACT_ACTIONS` and `artifact` on a start, so a build
+   * for one kind of phone runs on another. Absent from an older server: the phone that builds an app runs it.
+   */
+  installsByArtifact?: true;
 };
 
 /**
@@ -6230,12 +6242,12 @@ export type CloudPhoneToolchain = {
   /** The iOS SDK it builds against (`iOS 27.2`). */
   sdk: string;
   /**
-   * True: a build runs on build runners before any phone starts, so a failed
-   * build costs no phone minutes and `ade apple build` checks a compile with
-   * no phone. False: the build runs on the phone itself, with the phone up.
+   * True: a build runs on build runners before any phone starts, at the
+   * phone's price for the time it runs, and `ade apple build` checks a compile
+   * with no phone. False: the build runs on the phone itself, with the phone up.
    */
   buildsBeforePhone: boolean;
-  /** Build tools its hosts were found without in the last day (`metal`). */
+  /** What its builds never do (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`). */
   lacks: CloudPhoneBuildNeed[];
 };
 
@@ -6293,7 +6305,74 @@ export type CloudPhoneStart = {
   provider?: CloudPhoneProvider;
   /** The phone's screen in points, when the provider says (Revyl does). */
   points?: { width: number; height: number } | null;
+  /**
+   * With `artifact` in the request: the app this start already puts on the
+   * phone. Absent when the phone was live already, when the phone takes no app
+   * at its start, or from an older server: `app.install_artifact` then.
+   */
+  artifact?: CloudPhoneAppInstall;
 };
+
+/**
+ * An app the server puts on a phone, by its identity alone. The server finds
+ * the download link itself, checks that a `simulator` build is this
+ * account's, and never answers the link. A request with any other field (a
+ * link, say) is refused.
+ * - `simulator`: a finished simulator build of this account.
+ * - `expo_go`: Expo's own Expo Go for one SDK (`expo_go.resolve` names the version).
+ */
+export type CloudPhoneArtifact =
+  | { kind: "simulator"; versionId: string }
+  | { kind: "expo_go"; sdkMajor: number; clientVersion: string };
+
+/** The actions on `CLOUD_PATHS.phoneCall` that every provider's phone takes. */
+export const CLOUD_PHONE_ARTIFACT_ACTIONS = ["build.lookup", "expo_go.resolve", "app.install_artifact", "app.install_status"] as const;
+export type CloudPhoneArtifactAction = (typeof CLOUD_PHONE_ARTIFACT_ACTIONS)[number];
+
+/**
+ * An install the server asked a phone for: the answer of `app.install_artifact
+ * { artifact, install_id? }` and `app.install_status { install_id, artifact }`,
+ * and `CloudPhoneStart.artifact`. A status only reads, so it may be asked again.
+ */
+export type CloudPhoneAppInstall = {
+  status: "pending" | "installed" | "failed";
+  install_id: string;
+  bundle_id: string | null;
+  /** Why it failed, in words for a person. Never a link. */
+  error?: string;
+  /** The download link ran out: `app.install_artifact` with this `install_id` asks once more, with a new one. */
+  needs_new_link?: true;
+};
+
+/**
+ * `build.lookup`: a finished simulator build that a new one would repeat.
+ * - `source`: the same source and choices. Nothing needs to build.
+ * - `native`: an Expo app's Debug build with the same native code. Its
+ *   JavaScript comes from the dev server, so nothing needs to build.
+ * - `shell`: an Expo app's Release build with the same native code. A build
+ *   must run, but it only replaces the JavaScript (`build.start` picks that).
+ * - null: a build must run.
+ */
+export type CloudPhoneBuildLookup = {
+  match: "source" | "native" | "shell" | null;
+  version_id?: string;
+  job?: string;
+  bundle_id?: string | null;
+  created_at?: number;
+};
+
+/** `expo_go.resolve { sdk_major, client_version? }`. `available: false`: the server has no Expo Go for it, so the client takes its own copy there. */
+export type CloudPhoneExpoGo =
+  | { available: false; sdk_major: number }
+  | { available: true; sdk_major: number; client_version: string; bundle_id: string; digest: string; size: number };
+
+/**
+ * The URL scheme every Debug build of an Expo app gets on the runner
+ * (`dev_client` on `build.start`), so the dev client opens the project's dev
+ * server whatever schemes the app has itself. It does not start with `exp+`:
+ * Expo's repack of an earlier build renames every scheme that does.
+ */
+export const cloudPhoneDevClientScheme = (cacheKey: string): string => `daex-${cacheKey.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
 
 /** `POST /cloud/phone/call`. */
 export type CloudPhoneCallRequest = {
@@ -6304,6 +6383,15 @@ export type CloudPhoneCallRequest = {
   phoneId?: string;
   /** Multi-slot override for testers (`default` when omitted). */
   slot?: string;
+  /**
+   * On `build.start`: this brain knows that a build uses credits and asked its
+   * person first. Without it the start is refused (409 `phone_needs_update`).
+   */
+  buildCredits?: true;
+  /** On `build.start`: the chat it runs for, so its use and its ad card count there. */
+  chatId?: string;
+  /** On `build.start`: the most minutes today (UTC) the person's cap allows, as on a phone's start. */
+  dailyCapMinutes?: number;
   /**
    * For a build's calls (`build.upload_url`, `build.start`) with no phone of
    * the provider's up: the build tools the project needs and the providers
@@ -6569,8 +6657,11 @@ export const CLOUD_FREE_MODELS_TERMS_VERSION = 3;
  * - `available`: they run for this person from where they are now; false
  *   with `reason` (`country`: outside the countries Gravity serves).
  * - `consent`: the person's answer to the one-time sheet (cards in these
- *   chats, and who receives them). Null: never asked, or a yes to a version
- *   that no longer counts (`FREE_MODELS_OLDEST_ANSWER_VERSION`).
+ *   chats, and who receives them), and the one switch for that sheet. Also
+ *   `granted` with no answer where these models start on (`freeStartsOn`: the
+ *   US outside California, no Global Privacy Control). Null: the person is to
+ *   be asked (never answered, a yes that doesn't hold where they are, or one
+ *   to a version that no longer counts, `FREE_MODELS_OLDEST_ANSWER_VERSION`).
  * - `format`: where cards show in these chats.
  * - `test`: Gravity's test ads (nothing paid). True until go-live.
  */

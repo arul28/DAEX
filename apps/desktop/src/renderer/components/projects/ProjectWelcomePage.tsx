@@ -39,6 +39,8 @@ import { useAddProjectRequest, type AddProjectIntent, type AddProjectRequest } f
 import { useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
+import { ChatSceneBackdrop } from "../personalChats/ChatSceneBackdrop";
+import { DEFAULT_SCENE_PREFERENCES, isWebDefaultScene } from "../../scene/scenePreferences";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { webStoppedTabCopies } from "../app/webResumeOwnedTabs";
 import { Banner, type NoticeAction } from "../ui/notice";
@@ -60,7 +62,7 @@ import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { HomeWidgetGrid, useHomeGridMetrics } from "../home/HomeWidgetGrid";
 import { gridMetrics } from "../home/homeGridPack";
 import { HomeDataContext, HomeRenderWidgetContext } from "../home/homeData";
-import { layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
+import { homeComposerDraftStore, layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
 import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
   buildHomeProjectPickerItems,
@@ -72,11 +74,12 @@ import {
 } from "../home/homeProjectPickerModel";
 import { isHomeSendKey } from "../home/homeSendKey";
 import { useAppearanceStore } from "../../state/appearanceStore";
-import { scheduleAfterIdleAndTyping, subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
+import { noteComposerTypingActivity, subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
 import {
   clearFirstRunPreferredProject,
   FIRST_RUN_PREFERRED_PROJECT_EVENT,
   peekFirstRunPreferredProject,
+  peekHomePromptHandoff,
 } from "../../lib/homePromptHandoff";
 import { useHomeComposerSend } from "./useHomeComposerSend";
 import { arePathsEqual } from "../../lib/pathUtils";
@@ -142,51 +145,6 @@ const MergeWorktreeProjectDialog = lazy(() =>
   import("./MergeWorktreeProjectDialog").then((m) => ({ default: m.MergeWorktreeProjectDialog })),
 );
 
-/** The web default stays plain outside Home. Do not even assign an image
- * source until the composer is ready, the catalog is empty and input is idle. */
-function TwilightPicture() {
-  const [requested, setRequested] = useState(false);
-  const [ready, setReady] = useState(false);
-  useEffect(() => {
-    const wide = window.matchMedia("(min-width: 1024px)");
-    const connection = (navigator as Navigator & { connection?: EventTarget & { saveData?: boolean } }).connection;
-    let cancel: (() => void) | undefined;
-    const update = () => {
-      cancel?.();
-      if (!wide.matches || connection?.saveData) {
-        setRequested(false);
-        setReady(false);
-        return;
-      }
-      // A parked tab can run timers before it has painted a single frame.
-      const frame = requestAnimationFrame(() => {
-        cancel = scheduleAfterIdleAndTyping(() => setRequested(true));
-      });
-      cancel = () => cancelAnimationFrame(frame);
-    };
-    update();
-    wide.addEventListener("change", update);
-    connection?.addEventListener?.("change", update);
-    return () => {
-      cancel?.();
-      wide.removeEventListener("change", update);
-      connection?.removeEventListener?.("change", update);
-    };
-  }, []);
-  if (!requested) return null;
-  return (
-    <img
-      className="ade-home-twilight-picture"
-      data-ready={ready}
-      alt=""
-      draggable={false}
-      decoding="async"
-      src={`${import.meta.env.BASE_URL}scenes/1920/twilight-sky.webp`}
-      onLoad={() => setReady(true)}
-    />
-  );
-}
-
 function recentKey(rp: RecentProjectSummary): string {
   return recentProjectLocationKey(rp);
 }
@@ -216,8 +174,7 @@ export function ProjectWelcomePage() {
   // The first recents read finished (or failed): Home's catalog read waits for it.
   const [recentsLoaded, setRecentsLoaded] = useState(false);
   const [projectRequest, setProjectRequest] = useState<AddProjectRequest | null>(null);
-  const webTwilight = useAppearanceStore((s) => webMode && !s.interfacePreferences.scene?.choiceMade);
-  const [composerReady, setComposerReady] = useState(false);
+  const webTwilight = useAppearanceStore((s) => webMode && isWebDefaultScene(s.interfacePreferences.scene ?? DEFAULT_SCENE_PREFERENCES));
   const openProjectWindow = useCallback((intent: AddProjectIntent) => setProjectRequest({ intent }), []);
   const openAddProject = useCallback(() => openProjectWindow("project-add"), [openProjectWindow]);
   useAddProjectRequest(setProjectRequest);
@@ -872,7 +829,6 @@ export function ProjectWelcomePage() {
     return () => window.removeEventListener(FIRST_RUN_PREFERRED_PROJECT_EVENT, syncPreferred);
   }, []);
   const [manualSelection, setManualSelection] = useState<HomePickerSelection | null>(null);
-  const composerDraft = useHomeComposerDraftStore((state) => state.draft);
   const setComposerDraft = useHomeComposerDraftStore((state) => state.setDraft);
   const composerAttachments = useHomeComposerDraftStore((state) => state.attachments);
   const setComposerAttachments = useHomeComposerDraftStore((state) => state.setAttachments);
@@ -881,7 +837,9 @@ export function ProjectWelcomePage() {
   // Scope the persisted Home composer draft to the active account.
   useEffect(() => {
     syncComposerDraftOwner(accountStatus.userId ?? null);
-  }, [accountStatus.userId, syncComposerDraftOwner]);
+    // A prompt a reload left on its way too long comes back to the box here (once the list names its account).
+    if (accountStatus.userId) peekHomePromptHandoff();
+  }, [accountListState, accountStatus.userId, syncComposerDraftOwner]);
 
   const handleOpenComposerTarget = useCallback(
     (target: HomePickerSelection) => {
@@ -903,7 +861,11 @@ export function ProjectWelcomePage() {
     [handleOpen, navigate, openWebChats, switchProjectToPath, webMode],
   );
 
+  // A draft that came back after a reload keeps its destination. Never the default in its place:
+  // the prompt and its pictures would go to another project.
+  const restoredTarget = useHomeComposerDraftStore((state) => state.restoredDestination?.target ?? null);
   const handleSelectComposerTarget = useCallback((next: HomePickerSelection) => {
+    useHomeComposerDraftStore.getState().dropRestoredDestination();
     setManualSelection(next);
   }, []);
 
@@ -915,25 +877,30 @@ export function ProjectWelcomePage() {
   const firstPrompt = homeMode === "chat" && emptyHome && !editingHome;
 
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
-    if (manualSelection) {
-      if (manualSelection.kind === "personal") {
-        return showChatWithoutProject ? manualSelection : null;
+    if (!manualSelection && restoredTarget?.kind === "project") {
+      return pickerItems.find((item) => item.id === restoredTarget.id) ?? null;
+    }
+    const picked = manualSelection ?? (restoredTarget?.kind === "project" ? null : restoredTarget);
+    if (picked) {
+      if (picked.kind === "personal") {
+        return showChatWithoutProject ? picked : null;
       }
-      if (manualSelection.kind === "new") {
-        return manualSelection;
+      if (picked.kind === "new") {
+        return picked;
       }
-      if (manualSelection.kind === "local-folder") {
+      if (picked.kind === "local-folder") {
         // Once the folder is a saved project, its real row takes over.
         const saved = pickerItems.find(
-          (item) => item.isLocal && arePathsEqual(item.row.rp.rootPath, manualSelection.rootPath),
+          (item) => item.isLocal && arePathsEqual(item.row.rp.rootPath, picked.rootPath),
         );
-        return saved ?? manualSelection;
+        return saved ?? picked;
       }
       // The same project under a new row (the account list took it in) stays picked.
-      const updated = pickerItems.find((item) => item.id === manualSelection.id)
-        ?? pickerItems.find((item) => sameProjectRow(item, manualSelection));
+      const updated = pickerItems.find((item) => item.id === picked.id)
+        ?? pickerItems.find((item) => sameProjectRow(item, picked));
       // A pick that left the list (removed, renamed key) falls back to the usual default, not to nothing.
-      if (updated) return updated;
+      // Never for a draft that came back: the person picks where it goes.
+      if (updated || restoredTarget) return updated ?? null;
     }
     const existingDefault = defaultHomePickerSelection({
       items: pickerItems,
@@ -952,8 +919,13 @@ export function ProjectWelcomePage() {
     manualSelection,
     pickerItems,
     preferredFirstRunRoot,
+    restoredTarget,
     showChatWithoutProject,
   ]);
+  // From here it is a normal pick, so it follows the project if its row changes.
+  useEffect(() => {
+    if (!manualSelection && restoredTarget?.kind === "project" && selectedComposerTarget) setManualSelection(selectedComposerTarget);
+  }, [manualSelection, restoredTarget, selectedComposerTarget]);
   const accountListError = accountListFailed && (webMode || accountStatus.signedIn)
     ? `${BRAND.NAME} couldn't load your projects. Your draft is safe.`
     : null;
@@ -1229,8 +1201,9 @@ export function ProjectWelcomePage() {
       }}
     >
       <div aria-hidden className={webTwilight ? "ade-home-backdrop ade-twilight" : "ade-home-backdrop"}>
+        {/* The web default: a painted sky at once, and the picture over it once it is decoded. */}
         {webTwilight
-          ? firstPrompt && destinationsHydrated && composerReady && <TwilightPicture />
+          ? <ChatSceneBackdrop />
           : <WorkToolPickerBackdrop theme={theme} field="window" />}
       </div>
       {isDragOver ? (
@@ -1383,26 +1356,13 @@ export function ProjectWelcomePage() {
               ) : null}
 
               <Suspense fallback={firstPrompt ? (
-                <textarea
-                  autoFocus
-                  aria-label="Message"
-                  className="ade-home-first-draft"
-                  placeholder="Describe your idea..."
-                  value={composerDraft}
-                  readOnly={composerSendRequested}
-                  aria-busy={composerSendRequested}
-                  onChange={(event) => setComposerDraft(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (!isHomeSendKey(event)) return;
-                    event.preventDefault();
-                    // The box sends it as soon as it is here.
-                    if (composerDraft.trim()) setComposerSendRequested(true);
-                  }}
+                <HomeFirstDraftFallback
+                  sendRequested={composerSendRequested}
+                  onSendRequested={() => setComposerSendRequested(true)}
                 />
               ) : <div className="ade-liquid-glass ade-liquid-glass-strong h-[153px] w-full rounded-[var(--chat-radius-shell)]" />}>
                 <HomeComposer
                   firstPrompt={firstPrompt}
-                  onReady={webTwilight ? setComposerReady : undefined}
                   projectItems={pickerItems}
                   selected={selectedComposerTarget}
                   onSelectTarget={handleSelectComposerTarget}
@@ -1413,7 +1373,7 @@ export function ProjectWelcomePage() {
                   showChatWithoutProject={showChatWithoutProject}
                   onProjectAction={openProjectWindow}
                   onSubmit={handleHomeComposerSubmit}
-                  draft={composerDraft}
+                  draftStore={homeComposerDraftStore}
                   onDraftChange={setComposerDraft}
                   attachments={composerAttachments}
                   onAttachmentsChange={setComposerAttachments}
@@ -1623,7 +1583,7 @@ export function ProjectWelcomePage() {
                     showChatWithoutProject={showChatWithoutProject}
                       onProjectAction={openProjectWindow}
                     onSubmit={handleHomeComposerSubmit}
-                    draft={composerDraft}
+                    draftStore={homeComposerDraftStore}
                     onDraftChange={setComposerDraft}
                     attachments={composerAttachments}
                     onAttachmentsChange={setComposerAttachments}
@@ -1695,5 +1655,42 @@ export function ProjectWelcomePage() {
         </Suspense>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * Isolated fallback textarea while the lazy `HomeComposer` chunk loads.
+ * Keeps `useHomeComposerDraftStore.draft` subscriptions out of the top-level
+ * `ProjectWelcomePage` so typing never re-renders the whole welcome surface.
+ */
+function HomeFirstDraftFallback({
+  sendRequested,
+  onSendRequested,
+}: {
+  sendRequested: boolean;
+  onSendRequested: () => void;
+}) {
+  const draft = useHomeComposerDraftStore((state) => state.draft);
+  const setDraft = useHomeComposerDraftStore((state) => state.setDraft);
+  return (
+    <textarea
+      autoFocus
+      aria-label="Message"
+      className="ade-home-first-draft"
+      placeholder="Describe your idea..."
+      value={draft}
+      readOnly={sendRequested}
+      aria-busy={sendRequested}
+      onChange={(event) => {
+        noteComposerTypingActivity();
+        setDraft(event.target.value);
+      }}
+      onKeyDown={(event) => {
+        if (!isHomeSendKey(event)) return;
+        event.preventDefault();
+        // The box sends it as soon as it is here.
+        if (draft.trim()) onSendRequested();
+      }}
+    />
   );
 }

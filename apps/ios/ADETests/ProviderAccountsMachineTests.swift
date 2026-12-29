@@ -121,6 +121,28 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertEqual(store.settings?.smartBalance, false)
   }
 
+  /// A new Antigravity key never deletes the old one first (the delete reaches
+  /// every computer on the account), and counts only when the computer names
+  /// the credential Antigravity reads. An older computer replies with no id.
+  func testAntigravityKeyIsReplacedInPlaceAndOnlyTheDefaultCredentialCounts() async throws {
+    let cases: [(reply: [String: Any], replaced: Bool)] = [
+      (["saved": true, "credentialId": "default"], true),
+      (["saved": true, "credentialId": "k-2"], false),
+      (["saved": true], false),
+    ]
+    for c in cases {
+      let host = FakeHost(responses: ["ai.addProviderApiKey": c.reply])
+      let replaced = try await host.replaceAntigravityKey(["provider": "antigravity-gemini", "label": "Key", "key": "fake"])
+      XCTAssertEqual(replaced, c.replaced, "\(c.reply)")
+      XCTAssertEqual(host.actions, ["ai.addProviderApiKey"])
+    }
+    let refusing = FakeHost(responses: ["ai.addProviderApiKey": ["saved": false]])
+    do {
+      _ = try await refusing.replaceAntigravityKey([:])
+      XCTFail("A key that wasn't saved must throw.")
+    } catch {}
+  }
+
   /// Programmable host for sign-in lifecycle tests (backgrounding into Safari,
   /// transient socket teardown/reconnect, and permanent host refusals).
   private final class SignInTestHost: ProviderAccountsHost {
@@ -193,11 +215,20 @@ final class ProviderAccountsMachineTests: XCTestCase {
       "authorizationUrl": "https://accounts.google.com/o/oauth2/auth?state=1",
       "acceptsCallbackUrl": true,
     ]
+    // The computer has the code and Google still checks it.
+    let deliveredState: [String: Any] = [
+      "flowId": "flow-1",
+      "phase": "waiting",
+      "authorizationUrl": "https://accounts.google.com/o/oauth2/auth?state=1",
+      "acceptsCallbackUrl": false,
+    ]
     let succeededState: [String: Any] = [
       "flowId": "flow-1",
       "phase": "succeeded",
       "acceptsCallbackUrl": false,
     ]
+    var codeDelivered = false
+    var checkFinished = false
 
     var statusAttempts = 0
     var completeAttempts = 0
@@ -219,7 +250,8 @@ final class ProviderAccountsMachineTests: XCTestCase {
         }
         onRecoveredPoll?()
         onRecoveredPoll = nil
-        return waitingState
+        if checkFinished { return succeededState }
+        return codeDelivered ? deliveredState : waitingState
       case "ai.antigravitySignInComplete":
         completeAttempts += 1
         if completeAttempts == 1 {
@@ -228,7 +260,8 @@ final class ProviderAccountsMachineTests: XCTestCase {
             "ADEErrorCode": "not_connected",
           ])
         }
-        return succeededState
+        codeDelivered = true
+        return deliveredState
       default:
         return [:]
       }
@@ -253,6 +286,9 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertEqual(controller.phase, .waiting)
     XCTAssertTrue(controller.awaitingCode)
     XCTAssertEqual(openedURLs.count, 1)
+    let start = host.calls.first { $0.action == "ai.antigravitySignInStart" }
+    XCTAssertEqual(start?.args["method"] as? String, "oauth-personal")
+    XCTAssertEqual(start?.args["transport"] as? String, "paste")
 
     host.providerAccountsConnected = false
     let callsWhileBackgrounded = host.calls.count
@@ -274,6 +310,14 @@ final class ProviderAccountsMachineTests: XCTestCase {
     // Submitting a pasted code during a reconnect blip retries and completes.
     await controller.submit(code: "4/0A-google-auth-code")
     XCTAssertEqual(completeAttempts, 2)
+    // Delivered, not signed in yet: the field goes, and the check goes on.
+    XCTAssertEqual(controller.phase, .verifying)
+    XCTAssertFalse(controller.awaitingCode)
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      onRecoveredPoll = { continuation.resume() }
+      checkFinished = true
+    }
+    for _ in 0..<20 where controller.phase != .done { await Task.yield() }
     XCTAssertEqual(controller.phase, .done)
     XCTAssertFalse(controller.reconnecting)
 

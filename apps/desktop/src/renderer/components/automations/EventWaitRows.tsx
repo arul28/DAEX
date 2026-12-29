@@ -245,6 +245,19 @@ export function EventWaitFacts({ wait }: { wait: ChatEventWait }) {
   );
 }
 
+/** The last read failed: say whether the rows on screen are old, and offer a retry. */
+export function EventWaitsReadNotice({ hasRows, onRetry }: { hasRows: boolean; onRetry: () => void }) {
+  return (
+    <Banner layout="inline" model={{
+      id: "active-waits-load",
+      tone: "warning",
+      title: "Couldn’t refresh event waits",
+      detail: hasRows ? "Showing the last known progress." : undefined,
+      actions: [{ label: "Try again", onClick: onRetry }],
+    }} />
+  );
+}
+
 /**
  * A chat's event waits as one compact panel. A press on a row opens its details
  * in place. A failed read keeps the last known rows and offers a retry,
@@ -261,15 +274,7 @@ export function EventWaitRows({
 }) {
   const nowMs = useMinuteClock(waits.length > 0);
   const [openId, setOpenId] = useState<string | null>(null);
-  const warning = onRetry ? (
-    <Banner layout="inline" model={{
-      id: "active-waits-load",
-      tone: "warning",
-      title: "Couldn’t refresh event waits",
-      detail: waits.length ? "Showing the last known progress." : undefined,
-      actions: [{ label: "Try again", onClick: onRetry }],
-    }} />
-  ) : null;
+  const warning = onRetry ? <EventWaitsReadNotice hasRows={waits.length > 0} onRetry={onRetry} /> : null;
   if (waits.length === 0) return warning;
   return (
     <>

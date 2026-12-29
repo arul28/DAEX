@@ -159,6 +159,7 @@ import {
 } from "./chatTranscriptChrome";
 import { useAppStore } from "../../state/appStore";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { pinnedToolDownloadPercent, usePinnedToolStatus } from "../../hooks/usePinnedToolStatus";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { useChatLinkOpener } from "./useChatLinkOpener";
 import { readerAnchorOffset, readReaderAnchor, type ReaderAnchor } from "./chatReaderAnchor";
@@ -2401,6 +2402,7 @@ function WorkingIndicator({
   activity,
   activityKind,
   startedAt,
+  setupPercent = null,
   toolEntries,
   replyWritesScene,
   onNavigateSuggestion,
@@ -2411,6 +2413,8 @@ function WorkingIndicator({
   activity: string | null;
   activityKind: DaexActivityKind;
   startedAt: number | null;
+  /** 0-100 while the turn waits for its agent to reach the machine, when that download reports its size. */
+  setupPercent?: number | null;
   toolEntries: ChatWorkLogEntry[];
   /** The reply has started its own scene fence, whose box now stands in for the draft. */
   replyWritesScene?: boolean;
@@ -2458,7 +2462,9 @@ function WorkingIndicator({
     if (replyWritesScene) return null;
     return latestScenePreviewOutput(toolEntries);
   }, [toolEntries, replyWritesScene]);
-  const progress = runningToolProgress(toolEntries.findLast((entry) => entry.status === "running"));
+  const progress = setupPercent != null
+    ? `${setupPercent}%`
+    : runningToolProgress(toolEntries.findLast((entry) => entry.status === "running"));
   const status = (
     <span className="inline-flex min-w-0 items-center gap-2 font-sans text-[length:calc(var(--chat-font-size)*12/14)]">
       <ThinkingIndicator
@@ -2469,7 +2475,7 @@ function WorkingIndicator({
       {progress ? (
         <>
           <span className="shrink-0 text-fg/28" aria-hidden>·</span>
-          <span className="min-w-0 truncate text-fg/55">{progress}</span>
+          <span className="min-w-0 truncate text-fg/55 tabular-nums">{progress}</span>
         </>
       ) : null}
       <span className="shrink-0 text-fg/28" aria-hidden>·</span>
@@ -3284,6 +3290,8 @@ function renderEvent(
     onRetryCompaction?: () => void;
     /** Merge key of the chat's latest compaction; only that divider offers Retry. */
     latestCompactionKey?: string | null;
+    /** The composer shows a DAEX Free Model, the one a retry runs on. */
+    retriesOnAdeFreeModel?: boolean;
     onChooseProviderFailureModel?: () => void;
     onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
     onSwitchFreeModel?: (options?: { withoutDaex?: boolean; modelId?: string }) => void;
@@ -5179,8 +5187,10 @@ function renderEvent(
     // The account's day is over for metered DAEX Free Models; no-bar models (DeepSeek & GLM) may still be available.
     const daexDayUsed = freeModelsRefusal === "used_up" || freeModelsRefusal === "metered_day_used";
     const planRequired = freeModelsRefusal === "plan_required";
+    // Ads are off for the account: the way on is turning them on for this message, or a model without ads.
+    const adsOff = freeModelsRefusal === "consent";
     const switchFreeModel = options?.onSwitchFreeModel
-      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed })
+      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed || adsOff })
       : options?.onChooseProviderFailureModel;
     const selectFreeModel = options?.onSwitchFreeModel
       ? (modelId: string) => options.onSwitchFreeModel!({ modelId })
@@ -5200,6 +5210,9 @@ function renderEvent(
             mark={failureMark}
             daexDayUsed={daexDayUsed}
             planRequired={planRequired}
+            onTurnAdsOn={adsOff && options?.retriesOnAdeFreeModel && options.onRetryProviderFailure
+              ? () => options.onRetryProviderFailure!(event.turnId ?? null, undefined, true)
+              : undefined}
             resetAtMs={daexDayUsed ? (Date.parse(envelope.timestamp) || Date.now()) : undefined}
             repeatCount={envelope.repeatCount ?? 1}
             disabled={Boolean(options?.sessionTurnActive)}
@@ -5218,7 +5231,7 @@ function renderEvent(
       ? [{ label: "Switch model", onClick: options.onChooseProviderFailureModel }]
       : [];
     const failureActions = ((): TurnFailureAction[] => {
-      if (freeModelsRefusal === "consent" || freeModelsRefusal === "tracking") return switchModel;
+      if (freeModelsRefusal === "tracking") return switchModel;
       if (freeModelsRefusal === "locked") return [{ label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() }];
       if (freeModelsRefusal === "connect_github") {
         return [
@@ -5241,9 +5254,8 @@ function renderEvent(
           repeatCount={envelope.repeatCount ?? 1}
           disabled={Boolean(options?.sessionTurnActive)}
           actions={failureActions}
-          retryLabel={freeModelsRefusal === "consent" ? "Review and retry" : "Retry"}
           onRetry={options?.onRetryProviderFailure
-            ? () => options.onRetryProviderFailure!(event.turnId ?? null, undefined, freeModelsRefusal === "consent")
+            ? () => options.onRetryProviderFailure!(event.turnId ?? null)
             : undefined}
         />
         {renderAgentCliAuthCard()}
@@ -6146,6 +6158,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   onRetryCompaction?: () => void;
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
+  retriesOnAdeFreeModel?: boolean;
   onChooseProviderFailureModel?: () => void;
   onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
   onSwitchFreeModel?: (options?: { withoutDaex?: boolean; modelId?: string }) => void;
@@ -6247,6 +6260,7 @@ function EventRowContent({
   onRetryProviderFailure,
   onRetryCompaction,
   latestCompactionKey,
+  retriesOnAdeFreeModel,
   onChooseProviderFailureModel,
   onOpenModelPicker,
   onSwitchFreeModel,
@@ -6404,6 +6418,7 @@ function EventRowContent({
             onRetryProviderFailure,
             onRetryCompaction,
             latestCompactionKey,
+            retriesOnAdeFreeModel,
             onChooseProviderFailureModel,
             onOpenModelPicker,
             onSwitchFreeModel,
@@ -6546,18 +6561,18 @@ const MeasuredEventRow = React.memo(function MeasuredEventRow({
   // Keyed by the row, not its position: an older page prepended above shifts
   // every index, and re-running this effect forced a layout read per mounted
   // row on every page (a quarter of a long chat's history fill).
+  // When `ResizeObserver` is available, defer the initial measurement to the
+  // shared observer instead of reading `offsetHeight` / `getBoundingClientRect`
+  // synchronously inside `commitLayoutEffects`. Observing a newly mounted row
+  // delivers all mounted rows in a single batched pre-paint callback right
+  // after the browser's natural layout pass — eliminating per-row forced
+  // synchronous layouts during virtualized scroll and avoiding the sub-pixel
+  // mismatch between `offsetHeight` and `borderBoxSize` under hosted-web zoom.
   useLayoutEffect(() => {
     const el = rowRef.current;
     if (!el) return;
-    // Never force synchronous layout reads (`offsetHeight`/`getBoundingClientRect`)
-    // when this chat sits inside a parked (`content-visibility: hidden`) surface.
-    if (!isInParkedSurface(el)) {
-      // The rect is screen pixels under hosted-web body zoom; the heights the
-      // scroll math stores are layout pixels.
+    if (typeof ResizeObserver === "undefined" && !isInParkedSurface(el)) {
       const height = Math.max(el.offsetHeight, toLayoutPx(el.getBoundingClientRect().height));
-      // A row that draws nothing measures 0 and must say so, or it keeps its
-      // estimate as blank space. A 0 from a hidden pane (no layout box) is not
-      // a measurement.
       if (height > 0 || el.getClientRects().length > 0) onMeasure(rowKey, height);
     }
     return observeRow(rowKey, el);
@@ -7161,6 +7176,7 @@ function AgentChatMessageListMain({
   onRetryProviderFailure,
   onRetryCompaction,
   latestCompactionKey,
+  retriesOnAdeFreeModel,
   onChooseProviderFailureModel,
   onOpenModelPicker,
   onSwitchFreeModel,
@@ -7266,6 +7282,7 @@ function AgentChatMessageListMain({
   onRetryCompaction?: () => void;
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
+  retriesOnAdeFreeModel?: boolean;
   onChooseProviderFailureModel?: () => void;
   onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
   onSwitchFreeModel?: (options?: { withoutDaex?: boolean; modelId?: string }) => void;
@@ -7455,6 +7472,8 @@ function AgentChatMessageListMain({
     requestIssueCreate(issueCreateRequestFromSelection(text, { sessionId: sessionId ?? null, laneId: laneId ?? null, laneName: scopeLaneName, binding: chatScope.binding }));
   }, [chatScope.binding, laneId, scopeLaneName, sessionId]);
   const contentWrapperRef = useRef<HTMLDivElement | null>(null);
+  /** The column that holds the mounted virtual rows, without the spacers. */
+  const mountedRowsRef = useRef<HTMLDivElement | null>(null);
   const olderHistorySentinelRef = useRef<HTMLDivElement | null>(null);
   const lastHandledScrollToRowRequestIdRef = useRef<number | null>(null);
   const lastHandledPromptHistoryRequestIdRef = useRef<number | null>(null);
@@ -7552,6 +7571,10 @@ function AgentChatMessageListMain({
   const pinAfterTurnFoldRef = useRef(false);
   // Scroll restore opened the fold holding its anchor row (once per view).
   const scrollRestoreRevealRequestedRef = useRef(false);
+  const scrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollSettleKeyRef = useRef<string | null>(null);
+  /** The rows the saved scroll memory was last written for. */
+  const scrollMemoryRowKeysRef = useRef<readonly string[] | null>(null);
   const scrollMemoryKeyRef = useRef(resolvedScrollMemoryKey);
   const scrollMemorySnapshotByKeyRef = useRef(new Map<string, ChatScrollMemory>());
   useLayoutEffect(() => {
@@ -7591,6 +7614,13 @@ function AgentChatMessageListMain({
       clearTimeout(anchorHighlightTimerRef.current);
       anchorHighlightTimerRef.current = null;
     }
+    if (scrollSettleTimerRef.current !== null) {
+      clearTimeout(scrollSettleTimerRef.current);
+      scrollSettleTimerRef.current = null;
+    }
+    scrollSettleKeyRef.current = null;
+    lastScrollTopRef.current = 0;
+    liveScrollTopRef.current = 0;
     pendingChatEventAnchorRef.current = null;
     programmaticScrollTargetRef.current = null;
     pendingFoldAnchorRef.current = null;
@@ -7665,7 +7695,6 @@ function AgentChatMessageListMain({
     }
     return landed;
   }, []);
-  const scrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [containerHeight, setContainerHeight] = useState(0);
   const [measurementTick, setMeasurementTick] = useState(0);
   const [anchoredRowKey, setAnchoredRowKey] = useState<string | null>(null);
@@ -8176,12 +8205,19 @@ function AgentChatMessageListMain({
     showStreamingIndicator,
     sessionEnded,
   });
-  // "Getting Claude Code ready…" while the turn waits for ADE to download the
-  // agent, read only while a working line shows.
+  // "Initializing Claude Code…" while the turn waits for ADE to download the
+  // agent, read only while a working line shows. The download runs on the
+  // chat's machine, so its percentage is read there, and only for this wait.
   const agentSetupWait = useMemo(
     () => ((showStreamingIndicator || wakingSinceMs != null) && !sessionEnded ? deriveAgentSetupWait(events) : null),
     [events, sessionEnded, showStreamingIndicator, wakingSinceMs],
   );
+  const agentSetupTool = usePinnedToolStatus(agentSetupWait ? sessionProvider : null, chatScope.homePin, {
+    enabled: chatScope.scoutRests === undefined || chatScope.homePin != null,
+  });
+  const agentSetupPercent = agentSetupWait && agentSetupTool.status?.downloading
+    ? pinnedToolDownloadPercent(agentSetupTool.status)
+    : null;
   // True once the active turn's reply has opened a ```scene fence: from then
   // on the reply's own drawing box stands for the scene, and the drafting box
   // under the working indicator goes. Text arrives in fragments, so a short
@@ -9857,6 +9893,7 @@ function AgentChatMessageListMain({
       clearTimeout(scrollSettleTimerRef.current);
       scrollSettleTimerRef.current = null;
     }
+    scrollSettleKeyRef.current = null;
   }, []);
 
   // Opening or closing a fold keeps the fold row where the reader clicked it.
@@ -10534,61 +10571,94 @@ function AgentChatMessageListMain({
     anchor.keys = groupedRowKeysRef.current;
   }, [captureReaderAnchor]);
 
-  const handleMeasure = useCallback((key: string, height: number) => {
-    const index = rowIndexByKey.get(key);
-    if (index === undefined) return;
-    if (heightsWidthRef.current != null) (firstMeasurements.current ??= new Set()).add(key);
-    const reusable = reusableGeometry.current?.heights;
-    if (reusable && reusable !== measuredHeights.current) reusable.set(key, height);
-    const prev = measuredHeights.current.get(key);
-    if (prev !== height) {
+  const handleMeasureBatch = useCallback((measurements: ReadonlyArray<readonly [string, number]>) => {
+    if (measurements.length === 0) return;
+    let changedCount = 0;
+    let onlyLastRowGrewWhileFollowing = true;
+    const isFollowingBottom = stickToBottomRef.current;
+    const scrollEl = scrollRef.current;
+    const shouldReconcileScroll = Boolean(scrollEl && shouldVirtualize && !isFollowingBottom);
+    const lastRowIndex = rowIndexByKey.size - 1;
+    let runningScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+    let scrollAdjusted = false;
+    let anchorShiftApplied = false;
+
+    for (let i = 0; i < measurements.length; i += 1) {
+      const [key, height] = measurements[i]!;
+      const index = rowIndexByKey.get(key);
+      if (index === undefined) continue;
+      if (heightsWidthRef.current != null) (firstMeasurements.current ??= new Set()).add(key);
+      const reusable = reusableGeometry.current?.heights;
+      if (reusable && reusable !== measuredHeights.current) reusable.set(key, height);
+      const prev = measuredHeights.current.get(key);
+      if (prev !== undefined && Math.abs(prev - height) < 0.05) continue;
       const previousHeight = prev ?? heightForKey(key);
       measuredHeights.current.set(key, height);
       measuredHeightsVersionRef.current += 1;
-      const scrollEl = scrollRef.current;
-      if (scrollEl && shouldVirtualize && !stickToBottomRef.current) {
-        const anchorShift = takeReaderAnchorShift(scrollEl);
-        const adjustedScrollTop = anchorShift !== null
-          ? Math.max(0, scrollEl.scrollTop + anchorShift)
-          : reconcileMeasuredScrollTop({
-          index,
-          previousHeight,
-          nextHeight: height,
-          scrollTop: scrollEl.scrollTop,
-          clientHeight: scrollEl.clientHeight,
-          isLastRow: index === rowIndexByKey.size - 1,
-          rowHeight,
-          rowGap: timelineRowGapPx,
-          firstMeasure: prev === undefined,
-        });
-        if (movedByAPixel(scrollEl.scrollTop, adjustedScrollTop)) {
-          setScrollTop(writeListScrollTop(scrollEl, adjustedScrollTop));
-          if (readerAnchorRef.current) readerAnchorRef.current.scrollTop = scrollEl.scrollTop;
+      changedCount += 1;
+      if (!(isFollowingBottom && height > previousHeight && index === lastRowIndex)) {
+        onlyLastRowGrewWhileFollowing = false;
+      }
+      if (shouldReconcileScroll && scrollEl) {
+        if (!anchorShiftApplied) {
+          const anchorShift = takeReaderAnchorShift(scrollEl);
+          if (anchorShift !== null) {
+            runningScrollTop = Math.max(0, runningScrollTop + anchorShift);
+            scrollAdjusted = true;
+            anchorShiftApplied = true;
+            continue;
+          }
+        }
+        if (!anchorShiftApplied) {
+          const nextTop = reconcileMeasuredScrollTop({
+            index,
+            previousHeight,
+            nextHeight: height,
+            scrollTop: runningScrollTop,
+            clientHeight: scrollEl.clientHeight,
+            isLastRow: index === lastRowIndex,
+            rowHeight,
+            rowGap: timelineRowGapPx,
+            firstMeasure: prev === undefined,
+          });
+          if (nextTop !== runningScrollTop) {
+            runningScrollTop = nextTop;
+            scrollAdjusted = true;
+          }
         }
       }
-      // Debounce measurement tick updates to batch rapid height changes
-      // into a single re-render instead of one per row.
-      const isFollowingBottom = stickToBottomRef.current;
-      // A pinned reader's last row growing moves no row's start offset: the
-      // plain list draws nothing from heights, the virtual window stays
-      // anchored to the end with no spacer below, its box only has a minimum
-      // height, and the scroll memory of a pinned reader reads none. So a
-      // reply that grows at the end needs no list render (this was one per
-      // streamed update), and the content observer keeps the view pinned. The
-      // next render reads the new height. A row that shrank still renders:
-      // the box's minimum would otherwise keep the old height below it.
-      if (isFollowingBottom && height > previousHeight && index === rowIndexByKey.size - 1) return;
-      if (measureFlushTimer.current) {
-        if (!isFollowingBottom) return;
-        clearTimeout(measureFlushTimer.current);
-      }
-      measureFlushTimer.current = setTimeout(() => {
-        measureFlushTimer.current = null;
-        setMeasurementTick((value) => value + 1);
-        if (isFollowingBottom) scrollToBottomSoon(2);
-      }, isFollowingBottom ? 16 : 80);
     }
+
+    if (changedCount === 0) return;
+
+    if (shouldReconcileScroll && scrollEl && scrollAdjusted && movedByAPixel(scrollEl.scrollTop, runningScrollTop)) {
+      setScrollTop(writeListScrollTop(scrollEl, runningScrollTop));
+      if (readerAnchorRef.current) readerAnchorRef.current.scrollTop = scrollEl.scrollTop;
+    }
+
+    // A pinned reader's last row growing moves no row's start offset: the
+    // plain list draws nothing from heights, the virtual window stays
+    // anchored to the end with no spacer below, its box only has a minimum
+    // height, and the scroll memory of a pinned reader reads none. So a
+    // reply that grows at the end needs no list render (this was one per
+    // streamed update), and the content observer keeps the view pinned. The
+    // next render reads the new height. A row that shrank still renders:
+    // the box's minimum would otherwise keep the old height below it.
+    if (isFollowingBottom && onlyLastRowGrewWhileFollowing) return;
+    if (measureFlushTimer.current) {
+      if (!isFollowingBottom) return;
+      clearTimeout(measureFlushTimer.current);
+    }
+    measureFlushTimer.current = setTimeout(() => {
+      measureFlushTimer.current = null;
+      setMeasurementTick((value) => value + 1);
+      if (isFollowingBottom) scrollToBottomSoon(2);
+    }, isFollowingBottom ? 16 : 80);
   }, [rowIndexByKey, heightForKey, rowHeight, scrollToBottomSoon, shouldVirtualize, takeReaderAnchorShift, timelineRowGapPx, writeListScrollTop]);
+
+  const handleMeasure = useCallback((key: string, height: number) => {
+    handleMeasureBatch([[key, height]]);
+  }, [handleMeasureBatch]);
 
   // Compute the visible window of rows when virtualization is active.
   // measurementTick forces recomputation when row heights are measured so
@@ -10655,20 +10725,54 @@ function AgentChatMessageListMain({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shouldVirtualize, stickToBottom, groupedRows.length, windowScrollTop, windowContainerHeight, rowHeight, rowStartOffsets, timelineRowGapPx, narrowFirstWindow]);
 
-  // The narrow first window, checked against the rows' own heights: the rows
-  // measured themselves in their layout effects (they run before this one),
-  // and estimates can run high. Rows that leave part of the pane empty widen
-  // the window now, in a render before paint.
+  // The first window, checked against what its rows really take: the estimates
+  // can run high, and the observer reports the rows' own heights only after
+  // this commit. The mounted rows are read together (one layout), so a window
+  // that leaves part of the pane empty grows now, in a render before paint. It
+  // stops when the pane is full or a pass finds no new height. A parked
+  // surface has no layout to read, so there the estimates decide.
+  const firstFillPendingRef = useRef(false);
   useLayoutEffect(() => {
-    if (!narrowFirstWindow || endIndex <= startIndex) return;
-    const paneHeight = windowContainerHeight;
-    if (paneHeight <= 0) return;
+    if (narrowFirstWindow) firstFillPendingRef.current = true;
+    if (!firstFillPendingRef.current) return;
+    if (!shouldVirtualize || !stickToBottom) {
+      firstFillPendingRef.current = false;
+      return;
+    }
+    if (endIndex <= startIndex || windowContainerHeight <= 0) return;
+    const column = mountedRowsRef.current;
+    const batch: Array<readonly [string, number]> = [];
+    if (column && !isInParkedSurface(column)) {
+      const mounted = column.querySelectorAll<HTMLElement>(":scope > [data-chat-virtualized-row]");
+      if (mounted.length === endIndex - startIndex) {
+        mounted.forEach((el, offset) => {
+          const key = groupedRowKeys[startIndex + offset];
+          if (!key) return;
+          const height = toLayoutPx(el.getBoundingClientRect().height);
+          if (height > 0 || el.getClientRects().length > 0) batch.push([key, height]);
+        });
+      }
+    }
+    // A kept height counts too: a row that was open when it was measured can
+    // mount closed again.
+    const versionBefore = measuredHeightsVersionRef.current;
+    handleMeasureBatch(batch);
     let mountedHeight = 0;
     for (let index = startIndex; index < endIndex; index += 1) {
       mountedHeight += rowHeight(index) + timelineRowGapPx;
     }
-    if (mountedHeight < paneHeight) setFirstWindowWidened(true);
-  }, [narrowFirstWindow, startIndex, endIndex, windowContainerHeight, rowHeight, timelineRowGapPx]);
+    if (mountedHeight < windowContainerHeight && startIndex > 0) {
+      if (narrowFirstWindow) {
+        setFirstWindowWidened(true);
+        return;
+      }
+      if (measuredHeightsVersionRef.current !== versionBefore) {
+        setMeasurementTick((value) => value + 1);
+        return;
+      }
+    }
+    firstFillPendingRef.current = false;
+  }, [narrowFirstWindow, startIndex, endIndex, windowContainerHeight, rowHeight, timelineRowGapPx, shouldVirtualize, stickToBottom, groupedRowKeys, handleMeasureBatch, measurementTick]);
 
   // The rest of the overscan: in the first task after the narrow window's
   // paint (a frame, then a task), so a scroll right after the open still finds
@@ -10866,7 +10970,7 @@ function AgentChatMessageListMain({
       anchorOffsetPx,
       distanceFromBottomPx: !pinned
         ? (options?.distanceFromBottomPx
-          ?? (el ? Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) : null))
+          ?? (!options?.skipDomRead && el ? Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) : null))
         : null,
       lastSeenRowKey: keys.length ? keys[keys.length - 1]! : null,
       savedAtMs: Date.now(),
@@ -10883,16 +10987,40 @@ function AgentChatMessageListMain({
   useLayoutEffect(() => {
     if (!resolvedScrollMemoryKey || !scrollRestoreSettledRef.current || scrollRestoreActiveRef.current) return;
     const el = scrollRef.current;
-    // A reader following the tail is saved as "pinned", which reads nothing
-    // from the DOM. Reading scrollTop here forced a layout on every streamed
-    // row-height tick, before the bottom pin moved the view again.
-    const scrollTopAtExit = stickToBottomRef.current
+    // During active scrolling for THIS view (`scrollSettleTimerRef.current !== null`
+    // and matching `scrollSettleKeyRef`), `handleScroll` already captured scroll
+    // memory with `skipDomRead: true` and the settle timer refines it from the
+    // DOM once scrolling pauses. Reading `el.scrollTop` / `getBoundingClientRect()`
+    // here on every virtual window shift forced a synchronous full-tree style
+    // recalc & layout inside `commitLayoutEffects` on every scroll frame.
+    const activelyScrolling =
+      scrollSettleTimerRef.current !== null
+      && scrollSettleKeyRef.current === resolvedScrollMemoryKey;
+    const scrollTopAtExit = stickToBottomRef.current || activelyScrolling
       ? lastScrollTopRef.current
       : (el?.scrollTop ?? lastScrollTopRef.current);
+    // The distance from the last scroll event holds only while the rows are the
+    // same: a row that arrived below the reader makes it too short.
+    const previousMemory = activelyScrolling && scrollMemoryRowKeysRef.current === groupedRowKeys
+      ? scrollMemorySnapshotByKeyRef.current.get(resolvedScrollMemoryKey)
+      : undefined;
+    scrollMemoryRowKeysRef.current = groupedRowKeys;
+    const existingDistance = previousMemory?.distanceFromBottomPx
+      ?? (activelyScrolling && el && !stickToBottomRef.current
+        ? Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight)
+        : undefined);
     rememberBoundedChatScrollMemory(
       scrollMemorySnapshotByKeyRef.current,
       resolvedScrollMemoryKey,
-      captureScrollMemory(groupedRowKeys, stickToBottomRef.current, el, scrollTopAtExit),
+      captureScrollMemory(
+        groupedRowKeys,
+        stickToBottomRef.current,
+        el,
+        scrollTopAtExit,
+        activelyScrolling
+          ? { skipDomRead: true, ...(existingDistance != null ? { distanceFromBottomPx: existingDistance } : {}) }
+          : undefined,
+      ),
     );
   }, [captureScrollMemory, groupedRowKeys, measurementTick, resolvedScrollMemoryKey, scrollTop, stickToBottom]);
 
@@ -11063,8 +11191,13 @@ function AgentChatMessageListMain({
   /** One exact commit, reader anchor and scroll-memory read once scrolling has been quiet. */
   const armScrollSettle = useCallback(() => {
     if (scrollSettleTimerRef.current) clearTimeout(scrollSettleTimerRef.current);
+    const armedKey = resolvedScrollMemoryKeyRef.current ?? null;
+    scrollSettleKeyRef.current = armedKey;
     scrollSettleTimerRef.current = setTimeout(() => {
       scrollSettleTimerRef.current = null;
+      const settledKey = scrollSettleKeyRef.current;
+      scrollSettleKeyRef.current = null;
+      if (settledKey !== (resolvedScrollMemoryKeyRef.current ?? null)) return;
       const settledScrollTop = lastScrollTopRef.current;
       setScrollTop(settledScrollTop);
       captureReaderAnchor();
@@ -11453,45 +11586,86 @@ function AgentChatMessageListMain({
   // added (they close over the row keys), and a new identity re-rendered every
   // mounted row on each streamed item. The call still reaches the latest one.
   const rowMeasure = useLatestCallback(handleMeasure);
+  const rowMeasureBatch = useLatestCallback(handleMeasureBatch);
   const rowScrollToRowKey = useLatestCallback(scrollToRowKey);
 
   // One shared ResizeObserver for every mounted virtualized row instead of
-  // allocating a separate ResizeObserver instance per row. Calling `rowMeasure`
-  // directly inside the observer callback reconciles scrolled-up heights in the
-  // same frame before paint (avoiding a 1-frame jump from an extra rAF hop).
+  // allocating a separate ResizeObserver instance per row. Batching all
+  // entries in one observer delivery reconciles scrolled-up heights once in the
+  // same frame before paint without per-row DOM read/write thrashing.
   const sharedRowResizeObserverRef = useRef<ResizeObserver | null>(null);
   const rowKeyByElementRef = useRef<WeakMap<Element, string>>(new WeakMap());
+  const parkedRowElementsRef = useRef<Set<HTMLElement>>(new Set());
   useEffect(() => () => {
     sharedRowResizeObserverRef.current?.disconnect();
     sharedRowResizeObserverRef.current = null;
+    parkedRowElementsRef.current.clear();
   }, []);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return undefined;
+    let unparkFrame = 0;
+    const stopUnpark = observeSurfaceUnparked(el, () => {
+      if (unparkFrame || parkedRowElementsRef.current.size === 0) return;
+      unparkFrame = requestAnimationFrame(() => {
+        unparkFrame = 0;
+        if (isInParkedSurface(el) || parkedRowElementsRef.current.size === 0) return;
+        const batch: Array<readonly [string, number]> = [];
+        for (const target of [...parkedRowElementsRef.current]) {
+          if (!target.isConnected) {
+            parkedRowElementsRef.current.delete(target);
+            continue;
+          }
+          if (isInParkedSurface(target)) continue;
+          parkedRowElementsRef.current.delete(target);
+          const key = rowKeyByElementRef.current.get(target);
+          if (!key) continue;
+          const height = Math.max(target.offsetHeight, toLayoutPx(target.getBoundingClientRect().height));
+          if (height > 0 || target.getClientRects().length > 0) batch.push([key, height]);
+        }
+        if (batch.length > 0) rowMeasureBatch(batch);
+      });
+    });
+    return () => {
+      if (unparkFrame) cancelAnimationFrame(unparkFrame);
+      stopUnpark();
+    };
+  }, [rowMeasureBatch]);
   const observeRow = useCallback((rowKey: string, el: HTMLElement): (() => void) => {
     if (typeof ResizeObserver === "undefined") return () => {};
     let observer = sharedRowResizeObserverRef.current;
     if (!observer) {
       observer = new ResizeObserver((entries) => {
+        const batch: Array<readonly [string, number]> = [];
         for (const entry of entries) {
           const target = entry.target;
-          if (!(target instanceof HTMLElement) || isInParkedSurface(target)) continue;
+          if (!(target instanceof HTMLElement)) continue;
+          if (isInParkedSurface(target)) {
+            parkedRowElementsRef.current.add(target);
+            continue;
+          }
+          parkedRowElementsRef.current.delete(target);
           const key = rowKeyByElementRef.current.get(target);
           if (!key) continue;
           const boxHeight = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
           if (boxHeight > 0) {
-            rowMeasure(key, boxHeight);
+            batch.push([key, boxHeight]);
           } else if (target.getClientRects().length > 0) {
-            rowMeasure(key, Math.max(target.offsetHeight, toLayoutPx(target.getBoundingClientRect().height)));
+            batch.push([key, Math.max(target.offsetHeight, toLayoutPx(target.getBoundingClientRect().height))]);
           }
         }
+        if (batch.length > 0) rowMeasureBatch(batch);
       });
       sharedRowResizeObserverRef.current = observer;
     }
     rowKeyByElementRef.current.set(el, rowKey);
     observer.observe(el);
     return () => {
+      parkedRowElementsRef.current.delete(el);
       rowKeyByElementRef.current.delete(el);
       sharedRowResizeObserverRef.current?.unobserve(el);
     };
-  }, [rowMeasure]);
+  }, [rowMeasureBatch]);
 
   /** Renders a single row with turn-divider logic. Used by both paths. */
   const turnEndFoldByRowKeyRef = useRef(new Map<string, { foldId: string; open: boolean }>());
@@ -11611,6 +11785,7 @@ function AgentChatMessageListMain({
           onRetryProviderFailure={onRetryProviderFailure}
           onRetryCompaction={onRetryCompaction}
           latestCompactionKey={latestCompactionKey}
+          retriesOnAdeFreeModel={retriesOnAdeFreeModel}
           onChooseProviderFailureModel={onChooseProviderFailureModel}
           onOpenModelPicker={onOpenModelPicker}
           onSwitchFreeModel={onSwitchFreeModel}
@@ -11703,6 +11878,7 @@ function AgentChatMessageListMain({
         onRetryProviderFailure={onRetryProviderFailure}
         onRetryCompaction={onRetryCompaction}
         latestCompactionKey={latestCompactionKey}
+        retriesOnAdeFreeModel={retriesOnAdeFreeModel}
         onChooseProviderFailureModel={onChooseProviderFailureModel}
         onOpenModelPicker={onOpenModelPicker}
         onSwitchFreeModel={onSwitchFreeModel}
@@ -11767,7 +11943,7 @@ function AgentChatMessageListMain({
         turnWorkInFold={turnWorkInFold}
       />
     );
-  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onOpenModelPicker, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
+  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, retriesOnAdeFreeModel, onChooseProviderFailureModel, onOpenModelPicker, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
 
   // Compute the bottom spacer height for virtualized mode.
   const bottomSpacerHeight = useMemo(() => {
@@ -11844,7 +12020,7 @@ function AgentChatMessageListMain({
     >
       {ctoSurface ? (
         <CtoWorkingLine
-          activity={scoutStart?.label ?? workingActivity}
+          activity={scoutStart?.label ?? (agentSetupPercent != null && workingActivity === agentSetupWait ? `${agentSetupWait} ${agentSetupPercent}%` : workingActivity)}
           startedAt={scoutStart?.sinceMs ?? (wakingIndicator ? wakingSinceMs : (activeTurnStartedAt ?? fallbackTurnStartedAtMs))}
           toolEntries={scoutStart || wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries}
           onNavigateSuggestion={handleNavigateSuggestion}
@@ -11856,6 +12032,7 @@ function AgentChatMessageListMain({
         <WorkingIndicator
           activity={workingActivity}
           activityKind={workingActivityKind}
+          setupPercent={activeProviderRetryActivity ? null : agentSetupPercent}
           startedAt={wakingIndicator ? wakingSinceMs : (activeTurnStartedAt ?? fallbackTurnStartedAtMs)}
           toolEntries={wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries}
           replyWritesScene={activeTurnReplyWritesScene}
@@ -11977,7 +12154,7 @@ function AgentChatMessageListMain({
               <div style={{ minHeight: totalHeight, position: "relative", ...(stickToBottom ? END_ALIGNED_VIRTUAL_BOX_STYLE : null) }}>
                 {/* Top spacer pushes rendered rows to their correct scroll position */}
                 <div style={{ height: offsetTop }} aria-hidden />
-                <div className="flex flex-col gap-[length:var(--chat-row-gap)]">
+                <div ref={mountedRowsRef} className="flex flex-col gap-[length:var(--chat-row-gap)]">
                   {groupedRows.slice(startIndex, Math.min(endIndex, groupedRows.length)).map((envelope, i) =>
                     renderRow(envelope, startIndex + i, true)
                   )}

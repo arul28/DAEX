@@ -21,18 +21,20 @@ import {
   envValues,
   readVerifiedStoreKitFile,
   removePackedFile,
+  resolvePackedProject,
   sleep,
   textAnswer,
   type CloudPhoneDriver,
   type CloudPhoneDriverContext,
   type CloudPhoneHeld,
+  type CloudPhoneNomacPrefetch,
   type CloudPhonePacked,
   type CloudPhoneRead,
   type CloudPhoneRunInput,
   type CloudPhoneToolAnswer,
   type VerifiedStoreKitFile,
 } from "./cloudPhoneDriver";
-import { detectCleanGitRemote, prepareNomacDeltaSync, type NomacManifestEntry } from "./cloudPhonePack";
+import { detectCleanGitRemote, prepareNomacDeltaSync, type NomacManifestEntry, type ScopedSync } from "./cloudPhonePack";
 import type { CloudPhoneRunEnd } from "./cloudPhoneRun";
 import { BRAND } from "../../../shared/brand";
 
@@ -69,6 +71,7 @@ function phoneEnv(text: string): { env: string } | { refused: CloudPhoneToolAnsw
 }
 
 const CALL_POLL_MS = 1_000;
+const CALL_POLL_STEPS_MS = [250, 500, 750, 1_000] as const;
 const PHONE_BUSY_WAIT_MS = 60_000;
 const JOB_STATUS_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
 /** Parts of a project (pages of its file list, pieces of its files) sent at a time: more, and the phone refuses them, or the calls of another chat. */
@@ -80,7 +83,10 @@ const SYNC_CALLS_AT_ONCE = 2;
  */
 const STATE_SAVE_WAIT_MS = 10 * 60_000;
 const STATE_RESTORE_WAIT_MS = 10 * 60_000;
-const STATE_POLL_MS = 5_000;
+const STATE_POLL_STEPS_MS = [1_000, 2_000, 3_000, 5_000] as const;
+
+const pollStepMs = (steps: readonly number[], attempt: number): number =>
+  steps[Math.min(attempt, steps.length - 1)]!;
 /**
  * NoMac's build takes Debug or Release only (its app_run refuses another after
  * the upload): the sentence for another, or null. The service asks it before a
@@ -185,7 +191,8 @@ const SYNC_ENVELOPE_OVERHEAD_BYTES = 512;
 const SYNC_MIN_PAGE_BYTES = 16 * 1024;
 const SYNC_MAX_PAGES = 256;
 const SYNC_INLINE_CHUNK = 256 * 1024;
-const SYNC_INLINE_MAX = 8 * 1024 * 1024;
+/** Deltas larger than 1 MiB go in 1 PUT via `/sync/upload` instead of many sequential 256 KiB inline chunks. */
+const SYNC_INLINE_MAX = 1 * 1024 * 1024;
 const FINISHED_JOBS_CAP = 256;
 
 export function pageManifestEntries(
@@ -753,10 +760,16 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const jobBy = by - TOOL_WAIT_MS + JOB_WAIT_MS;
       const startedAt = Date.now();
       let logLink: string | null = null;
+      let lastReportedLine: string | null | undefined = undefined;
+      let lastReportedLogLink: string | null | undefined = undefined;
       const report = (text: string) => {
         logLink = text.match(FILE_LINK)?.at(-1) ?? logLink;
+        const line = progressLine(text);
+        if (reported && line === lastReportedLine && logLink === lastReportedLogLink) return;
         reported = true;
-        ctx.buildProgress?.(phone, { tool: name, startedAt, line: progressLine(text), logLink });
+        lastReportedLine = line;
+        lastReportedLogLink = logLink;
+        ctx.buildProgress?.(phone, { tool: name, startedAt, line, logLink });
       };
       if (slot) {
         slot.job = job;
@@ -768,6 +781,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         while (slot?.cancelling) await slot.cancelling;
         if (replaced()) throw new CloudPhoneError(`${doing} was stopped: a newer build or a stop replaced it.`, "job_cancelled");
       };
+      let jobPollAttempt = 0;
       while (job) {
         await checkCancellation();
         // v0.19.4 discipline: never re-poll a job already known to be finished on this phone.
@@ -826,7 +840,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         if (isNomacJobStillRunning(next, result, currentJob)) {
           if (slot) report(result.text);
           // NoMac holds this question while the job works. One that waits its turn is answered at once: not asked without a pause.
-          const pause = CALL_POLL_MS - (Date.now() - askedAt);
+          const pause = pollStepMs(CALL_POLL_STEPS_MS, jobPollAttempt++) - (Date.now() - askedAt);
           if (pause > 0) await sleep(pause);
         } else {
           markJobFinished(phone, currentJob);
@@ -879,11 +893,31 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
   /**
    * Fast Path A: `/sync/git` when `root` is on a clean pushed commit at a
-   * public GitHub/GitLab/Bitbucket remote (zero archive upload). Returns the
-   * workspace root on success, or null to fall back cleanly (e.g. private repo).
+   * public GitHub/GitLab/Bitbucket remote (zero archive upload). The phone
+   * checks out the whole commit, so the whole project is compared, never a
+   * narrowed list, and its workspace is the checkout's own. Returns the
+   * workspace root on success, or null to fall back cleanly (e.g. private repo
+   * or checkout became dirty/moved during phone boot).
    */
-  async function tryGitSync(phone: CloudPhoneHeld, root: string): Promise<string | null> {
-    const remote = await detectCleanGitRemote(root);
+  async function tryGitSync(phone: CloudPhoneHeld, root: string, prefetch?: CloudPhoneNomacPrefetch): Promise<string | null> {
+    let remote: { url: string; ref: string } | null;
+    if (prefetch) {
+      const prefetched = await prefetch.gitRemote();
+      if (!prefetched) {
+        remote = null;
+      } else {
+        // Validate prefetched snapshot against live checkout right after phone boot.
+        const fresh = await detectCleanGitRemote(root);
+        if (fresh && fresh.url === prefetched.url && fresh.ref === prefetched.ref) {
+          remote = prefetched;
+        } else {
+          ctx.logger?.info?.("cloud_phone.nomac_sync_git_prefetch_stale", { ref: prefetched.ref.slice(0, 12) });
+          remote = null;
+        }
+      }
+    } else {
+      remote = await detectCleanGitRemote(root);
+    }
     if (!remote) return null;
     const answer = await nomac(phone, "POST", "/sync/git", { url: remote.url, ref: remote.ref }, newKey()).catch((error: unknown) => {
       ctx.logger?.warn?.("cloud_phone.nomac_sync_git_failed", { error: error instanceof Error ? error.message : String(error) });
@@ -906,11 +940,28 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * packing & uploading full project tarballs on repeat `app_run` / `tests_run`.
    * Returns workspace root on success, or null (unsupported, or a file changed meanwhile) so caller falls back.
    */
-  async function tryDeltaSync(phone: CloudPhoneHeld, root: string): Promise<string | null> {
-    const plan = await prepareNomacDeltaSync(root).catch((error: unknown) => {
-      ctx.logger?.warn?.("cloud_phone.nomac_sync_delta_prepare_failed", { error: error instanceof Error ? error.message : String(error) });
-      return null;
-    });
+  async function tryDeltaSync(phone: CloudPhoneHeld, root: string, input: CloudPhoneRunInput): Promise<string | null> {
+    const { scopedSync, nomacPrefetch: prefetch } = input;
+    let plan: Awaited<ReturnType<typeof prepareNomacDeltaSync>> | null = null;
+    if (prefetch) {
+      const prefetched = await prefetch.deltaPlan();
+      if (prefetched) {
+        const fresh = prefetched.validateFresh
+          ? await prefetched.validateFresh().catch(() => false)
+          : false;
+        if (fresh) {
+          plan = prefetched;
+        } else {
+          ctx.logger?.info?.("cloud_phone.nomac_sync_delta_prefetch_stale", { files: prefetched.entries.length });
+        }
+      }
+    }
+    if (!plan) {
+      plan = await prepareNomacDeltaSync(root, undefined, undefined, scopedSync).catch((error: unknown) => {
+        ctx.logger?.warn?.("cloud_phone.nomac_sync_delta_prepare_failed", { error: error instanceof Error ? error.message : String(error) });
+        return null;
+      });
+    }
     if (!plan) return null;
     let pageByteLimit = SYNC_PAGE_BYTES;
     let syncId = "";
@@ -998,6 +1049,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       }
     }
     const deadline = Date.now() + 10 * 60_000;
+    let placePoll = 0;
     for (;;) {
       const placed = await nomac(phone, "POST", "/sync", { op: "place", sync: syncId, ...(archive ? { archive } : {}) }, undefined, { by: deadline });
       if (await isGone(phone, placed)) throw new CloudPhoneGoneError();
@@ -1006,23 +1058,26 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       if (placed.status !== 200) throw failureOf(placed, "Applying synced project files");
       if (placed.body?.state === "done" && typeof placed.body.root === "string") {
         ctx.logger?.info?.("cloud_phone.nomac_sync_delta", { files: plan.entries.length, sent: missing.length });
+        input.synced = { files: plan.entries.length, bytes: plan.entries.reduce((sum, entry) => sum + entry.size, 0) };
         return placed.body.root;
       }
       if (placed.body?.state !== "running") throw new CloudPhoneError(`Syncing the project failed: ${why}.`, "fetch_failed");
       if (Date.now() >= deadline) throw new CloudPhoneError("Syncing the project took over 10 minutes.", "fetch_timeout");
-      await sleep(CALL_POLL_MS);
+      await sleep(pollStepMs(CALL_POLL_STEPS_MS, placePoll++));
     }
   }
 
-  /** Syncs the project using `/sync/git` -> incremental delta sync -> full tarball fallback. */
+  /** Syncs the project using `/sync/git` -> incremental delta sync -> lazy full tarball fallback. */
   async function syncProject(phone: CloudPhoneHeld, input: CloudPhoneRunInput): Promise<string> {
     if (input.root) {
-      const gitRoot = await tryGitSync(phone, input.root);
+      const gitRoot = await tryGitSync(phone, input.root, input.nomacPrefetch);
+      input.checkedOut = gitRoot !== null;
+      input.synced = undefined;
       if (gitRoot) return gitRoot;
-      const deltaRoot = await tryDeltaSync(phone, input.root);
+      const deltaRoot = await tryDeltaSync(phone, input.root, input);
       if (deltaRoot) return deltaRoot;
     }
-    return (await uploadPacked(phone, input.project, input.name, "the project")).root;
+    return (await uploadPacked(phone, await resolvePackedProject(input.project), input.name, "the project")).root;
   }
 
   /** Uploads a packed archive with the closed link, then has the phone unpack it under `name`. */
@@ -1036,6 +1091,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     const key = `ade-fetch-${createHash("sha256").update(`${packed.sha256}\0${name}`).digest("hex").slice(0, 32)}`;
     // By the clock, not by tries: each one can wait for a busy phone (`send`).
     const deadline = Date.now() + 10 * 60_000;
+    let fetchPoll = 0;
     while (Date.now() < deadline) {
       const response = await nomac(phone, "POST", "/sync/fetch", { sha256: packed.sha256, name }, key, { by: deadline });
       const body = response.body;
@@ -1049,7 +1105,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       if (state !== undefined && state !== "running" && state !== "queued" && state !== "pending") {
         throw new CloudPhoneError(`Unpacking ${what} failed: ${whyOf(response, state === "done" ? "no folder answered" : state)}.`, "fetch_failed");
       }
-      await sleep(CALL_POLL_MS);
+      await sleep(pollStepMs(CALL_POLL_STEPS_MS, fetchPoll++));
     }
     throw new CloudPhoneError(`Unpacking ${what} took over 10 minutes.`, "fetch_timeout");
   }
@@ -1078,6 +1134,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     if (!put.ok) throw new CloudPhoneError(`Uploading the StoreKit configuration failed (${put.status}).`, "upload_failed");
     const key = `ade-fetch-${createHash("sha256").update(`${archiveSha}\0${folder}`).digest("hex").slice(0, 32)}`;
     const deadline = Date.now() + 2 * 60_000;
+    let storekitPoll = 0;
     while (Date.now() < deadline) {
       const response = await nomac(phone, "POST", "/sync/fetch", { sha256: archiveSha, name: folder }, key, { by: deadline });
       const body = response.body;
@@ -1105,7 +1162,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           "fetch_failed",
         );
       }
-      await sleep(CALL_POLL_MS);
+      await sleep(pollStepMs(CALL_POLL_STEPS_MS, storekitPoll++));
     }
     throw new CloudPhoneError("Unpacking the StoreKit configuration timed out.", "fetch_timeout");
   }
@@ -1267,7 +1324,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
               break;
             } catch (error) {
               lastError = error;
-              await sleep(STATE_POLL_MS);
+              await sleep(pollStepMs(STATE_POLL_STEPS_MS, attempt));
             }
           }
           if (lastError) throw lastError;
@@ -1276,6 +1333,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           const at = await stateSavedAt(phone, name).catch(() => null);
           return at !== null && at !== savedBefore && at >= startedAt - 60_000;
         };
+        let statePollAttempt = 0;
         for (;;) {
           // Under way, it answers `running` (with the state's id). A restore's answer, asked again with the
           // same key, turns done once the phone is back; a save's only replays `running`, so a save is read
@@ -1290,7 +1348,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
             ctx.logger?.warn?.("cloud_phone.state_timed_out", { action, status: answer?.status ?? null, state: typeof body?.state === "string" ? body.state : null });
             return textAnswer(`${doing} didn't finish in ${Math.round((by - startedAt) / 60_000)} minutes. ${BRAND.CLI} apple state list says whether "${name}" was saved; try once more if it isn't there.`, true);
           }
-          await sleep(STATE_POLL_MS);
+          await sleep(pollStepMs(STATE_POLL_STEPS_MS, statePollAttempt++));
         }
       }
       // A Duo's fold is `device_use` with `fold`, which answers once that screen is in use (simulator-use's README).

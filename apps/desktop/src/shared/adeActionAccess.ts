@@ -862,7 +862,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   provider_logins: {
     read: ["status"],
-    write: ["captureNow", "allowKeychain", "use", "setCloud", "setCloudAll", "remove", "setOnComputer", "chooseComputers", "signOutEverywhere"],
+    write: ["captureNow", "use", "setCloud", "setCloudAll", "remove", "setOnComputer", "chooseComputers", "signOutEverywhere"],
   },
 };
 
@@ -884,7 +884,7 @@ export function adeActionAccess(domain: string, action: string): AdeActionAccess
 /**
  * Actions that only the ADE desktop app on the computer that runs them may
  * call, never a desktop driving this computer from another one: the action
- * acts on what is in front of the person (an OS keyring or a prompt on this screen).
+ * acts on what is in front of the person (a browser or a prompt on this screen).
  * Each one is also user-only (`ADE_ACTION_USER_ONLY` in actionPolicy).
  * The value is the refusal the person sees, the same in the preload and in
  * the brain.
@@ -896,9 +896,6 @@ export const ADE_ACTION_THIS_DESKTOP_ONLY: Readonly<Record<string, Readonly<Reco
     passkeysForRp: `Passkeys are used by ${BRAND.NAME}'s browser on the computer you are using.`,
     savePasskey: `Passkeys are saved by ${BRAND.NAME}'s browser on the computer you are using.`,
     exportSecrets: "A .env export is written on the computer you are using, after Touch ID or Windows Hello.",
-  },
-  provider_logins: {
-    allowKeychain: `Run this on that computer. ${BRAND.NAME} reads a computer's OS keyring only on the computer you are using.`,
   },
   app_store_connect: {
     setAllowLocalAscLogin: `Run this on that computer. Allowing this computer's local asc login is controlled only by you on that computer.`,
@@ -1125,6 +1122,8 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   // AI passive usage / refreshes / cancellations / stops
   "ai.getCursorAgentUsage",
   "ai.refreshModelsDev",
+  "ai.antigravitySignInStart",
+  "ai.antigravitySignInComplete",
   "ai.antigravitySignInCancel",
   "ai.cliLoginCancel",
   "ai.opencodeOAuthCancel",

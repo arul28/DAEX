@@ -278,14 +278,36 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   read, `?wait=20`, inside the request's `waitUntil`, `watchMacReady`, so a
   late or lost `mac.ready` doesn't wait for the tick; a client's read never
   long-polls); three failed boots stop the Mac and
-  fail its launch with what to do. A client's read answers with the Mac's last state
-  and writes none: only the tick and the webhook move a Mac to running and
-  start its charge. Whoever polls, one client read of a Mac in 10 s asks
-  NoMac (`mac_read_at`), for 1.5 s at most (NoMac takes seconds at the moment
+  fail its launch with what to do. A client's read writes one thing: a Mac
+  NoMac says is ready moves to running and starts its charge, by the same
+  guarded move as `mac.ready` (`moveMacToReady`), so a late webhook leaves
+  nobody on "Starting". The tick and the webhook write every other change.
+  Whoever polls, one client read of a Mac in 10 s asks NoMac (`mac_read_at`), for 1.5 s at most (NoMac takes seconds at the moment
   a Mac turns ready); it starts a boot that is due after its answer
   (`waitUntil`, 20 s), and the tick or the webhook finishes it. The tick also extends a session near
-  its time limit, and stops NoMac sessions no row holds. Webhooks (`mac.*`,
-  `drive.*`) re-read the Mac rather than trust the delivery. A channel with
+  its time limit, and stops NoMac sessions no row holds.
+- **Webhooks.** A signed delivery is trusted as sent, with no read before the
+  answer (NoMac waits 5 s; `handleMacWebhook`): `mac.ready` and `mac.ended`
+  apply the session they carry, for the row's own session only. NoMac says why
+  a session ended only in `mac.ended`'s `data.reason`, so a start that never
+  became ready is classified by it (`macStateOfSession`: `queue_expired`,
+  `no_capacity` and `drive_saving` can be started again, `drive_unavailable` is
+  a lost drive). `drive.saved` tries a held start at once instead of at the
+  next tick. `mac.ending_soon` extends the Mac for its time limit and alerts
+  the owner for the spend cap or the credit. Only `drive.deleted` is checked
+  with a short read. `credit.low` alerts the owner unless auto top-up is on;
+  `credit.auto_top_up` alerts when a charge failed, it paused, or it reached
+  its monthly limit (`alertNomacCredit`). The webhook must be subscribed to
+  these events at NoMac.
+- **Two writers at once.** A webhook, the tick, a client's read and a stop may
+  all hold an older copy of the row, so the rules are in the writes. Once
+  `stopMac` marks a session (`mac_stopped_session_id`), nothing moves its Mac
+  to running; a stop NoMac never answered is asked again by the tick
+  (`stop_retried`). An end lands only on the status and meter it was read
+  with, else the next read ends it, so no meter stays open without a session.
+  A held start's retries take a timed claim (`MAC_START_CLAIM_MS`), so the
+  tick and `drive.saved` ask NoMac once.
+- **Template drive.** A channel with
   no template drive uses stable's; with none at all, no Mac is made or
   started (NoMac copies a template only into a new drive).
 - **Test Worker.** A test Worker (`MAC_DIRECTORY_URL`, label prefix
@@ -303,9 +325,14 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   catalog's `mac.adCreditMilliPerMinute` is sent only under Pricing v3, and
   `/public/pricing` says `mac: true` only while `mac_computers` is `all` in
   force (`macMode`). The drive is the
-  Mac's (no plan disk). A kept drive unused for 25 days gets a short upkeep
-  session (DAEX pays). The owner report carries Mac minutes, drive saves and
-  upkeep.
+  Mac's (no plan disk). A kept drive, or a template drive, unused for 25 days
+  gets a short upkeep session (DAEX pays), stopped as soon as it is ready and
+  recorded at NoMac's own cost (0 when it never ran). The owner report carries
+  Mac minutes, drive saves and upkeep. The daily check
+  (`unexplainedMacMinutes`, `GET /api/v1/usage/labels`) emails the owner Mac
+  minutes NoMac billed that no session DAEX knows explains (over 15); it
+  changes no one's credits. It keeps its own last day (`mac_reconciled_day`),
+  so days NoMac couldn't give in full are read again, up to 3 back.
 - **Delete while the drive saves.** NoMac refuses a label's delete while a
   session of the label shuts down (`label_in_use`) or the drive saves
   (`label_busy`, `drive_saving`), and a 5xx, 429 or timeout is a wait too
@@ -329,17 +356,18 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   (`cloudRestingWorkState`), so the delete window asks for a tick. A session DAEX stopped itself (`mac_stopped_session_id`,
   written with the stop) never reads as a failed start, whenever NoMac
   reports its end.
-- **Updates and the screen.** Before starting the brain on each session, the
-  drive's supervisor updates DAEX to the newer of the channel feed (selected by
-  `ADE_CLOUD_CHANNEL` from `bootMac` after `followAccountTrack`, falling back
-  to the running build's channel) and `ADE_MIN_VERSION` (`mac_min_version_<channel>`,
-  which `promote-template.mjs` advances alongside Linux promotions so older
-  drives update on their next wake too), bounded by `DAEX_UPDATE_SECONDS` /
-  `DAEX_UPDATE_APPLY_SECONDS`. If that startup update fails or times out, the
-  brain starts on the drive's existing build and retries once at an idle moment
-  (no chat turn, launch or terminal work, no chat waiting on the person): the
-  brain stops itself and the supervisor installs it before the next brain
-  starts (`updateIfBehind` in `cloudComputerReports.ts`). Each release also
+- **Updates and the screen.** Only a drive whose DAEX is below
+  `ADE_MIN_VERSION` (`mac_min_version_<channel>`, which only the owner raises,
+  for a breaking change; a release never does) updates before its brain starts,
+  bounded by `DAEX_UPDATE_SECONDS` / `DAEX_UPDATE_APPLY_SECONDS`. Any other
+  drive starts its brain at once. Its supervisor looks up the channel feed's
+  newest build beside it (the channel is `ADE_CLOUD_CHANNEL` from `bootMac`
+  after `followAccountTrack`, else the running build's) and notes it for an idle
+  moment (no chat turn, launch or terminal work, no chat waiting on the
+  person): the brain stops itself and the supervisor installs it before the
+  next brain starts (`updateIfBehind` in `cloudComputerReports.ts`). A floor
+  update that fails starts the drive's own build and is noted the same way.
+  Each release also
   rebuilds its channel's template drive (`cloud-template.yml`), so a new Mac
   lane usually has nothing to update. The start grants the brain Screen Recording and
   Accessibility, so `daex screen` drives the Mac's own screen (including real
@@ -347,7 +375,7 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   still respecting viewer takeovers). A stop keeps `~/drive` (repositories,
   chats, build caches); Simulator devices on `/` do not survive a stop, and
   `cloudMacDriveCare` cleans both Xcode's DerivedData and DAEX's per-worktree
-  `ios-simulator/DerivedData` under `~/drive/src/`. A brain of a
+  build folders (simulator, release, Expo, unsigned app) under `~/drive/src/`. A brain of a
   later release brings an older drive's scripts to its own. Details:
   `infra/ade-cloud-mac/README.md`.
 - **Commands and `--machine` calls.** A Mac takes minutes to start, longer
@@ -393,11 +421,14 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   `CloudServerClient.macView`. A 404 (an older server) reads as no link, and
   the Mac Desktop pane keeps its own video ([Mac Desktop](../mac-desktop/README.md#the-pane)).
 - **Waiting for the drive's last save.** A start NoMac holds because the
-  drive still saves (`drive_saving`, `label_busy`) is queued with
-  `MAC_DRIVE_SAVING_MARK`; the Mac's state says
+  drive still saves (`drive_saving`, `label_busy`) is queued, with the reason
+  and NoMac's own bounds in the Mac's `cloud_macs` row (`macWaits.ts`); the
+  Mac's state says
   `CLOUD_MAC_DRIVE_SAVING_SENTENCE` ("Finishing saving your Mac's drive...",
-  with the minutes left when NoMac gave them) and carries `driveSaving:
-  { secondsLeft }`.
+  with the minutes left when NoMac gave them) in its `message`. The wait counts
+  only for the state it was written in, so it ends when the Mac is ready, stops
+  or ends. A row queued by an older Worker has a mark in `mac_start_failed`
+  instead, which is read the same way and never written.
 - **What each computer used.** `GET /cloud/instances` carries each
   computer's spend this period (`usedMilli` in the server's units, `usedCredits`
   as the reading app shows credits; `cloudMachineOfInstance` keeps both). The
@@ -669,9 +700,9 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
   sign-in check already makes (`cloudSignInFactsOfAccount`), while the draft
   is bound for DAEX Cloud, on any model, and again on each sign-in change
   event; the answer is dropped when the draft stops being bound there or the
-  account changes. ADE Web reads `GET /cloud/sign-ins` once for each fresh
-  DAEX Cloud draft and account (`cloudSignInFactsOfSignIns`, the read
-  `useAdeCloudDraft.ts` makes for Antigravity), kept for that draft only. The
+  account changes. DAEX Web reads `GET /cloud/sign-ins` once for each fresh
+  DAEX Cloud draft and account (`cloudSignInFactsOfSignIns` in
+  `useAdeCloudDraft.ts`), kept for that draft only. The
   phone reads the same route with the model list, again each time the new
   chat screen opens, and takes the answer of its keys screen's read, save or
   removal. That route's `carriedOn` (from the account setting
@@ -686,19 +717,25 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
 - **Home** (`resolveHomeDefaultModel` in `HomeComposer.tsx`) reads no sign-ins:
   a new project on DAEX Cloud starts on the DAEX Free Model by this rule, then
   the last-used model if DAEX Cloud lists it, then OpenCode Zen's free model.
-- **The yes is asked at the first message.** When a person sends the first
-  message of a new DAEX Cloud chat on a DAEX Free Model, the account state
-  lists them as available and not locked, and `freeModels.consent` is not
-  `granted`, Send opens the existing consent sheet once (desktop and web:
-  `confirmCloudFreeModelSend` in `useFreeModelsDraft`, called from
-  `AgentChatPane`'s cloud send; iPhone: `workCloudFreeModelsAsk` from
-  `submitOnCloud`). Otherwise the send goes on as it is. A yes is saved, then the
-  message goes. A no is saved, the draft moves to the Zen model the rule
-  picks, and the same message goes on it with no second press (no Zen model
-  listed: nothing is sent). Closing the sheet sends nothing and keeps the
-  composer as it was; a save that fails keeps the sheet open with its error.
-  A second press while the sheet is open does nothing, and a model the
-  picker already asked for (a yes) is not asked again.
+- **The first message, by where the person is.**
+  - *The US outside California, no Global Privacy Control:* nobody is asked.
+    The account state already reads `freeModels.consent: granted`
+    ([Starting on](#daex-free-models-starting-on)), so the message goes.
+  - *California, the UK, Australia, Canada, or a browser with Global Privacy
+    Control:* Send opens the consent sheet once (desktop and web:
+    `confirmFreeModelSend`, from `confirmCloudFreeModelSend` in
+    `useFreeModelsDraft` for a new chat; iPhone:
+    `NewChatCloudPick.askFreeModelsIfNeeded`). **Agree** saves the yes, then
+    the message goes. **Disable ads** saves the no and sends nothing: the
+    draft keeps its message and its model, and `FreeModelsAdsOffCard`
+    (iPhone: `WorkFreeModelsAdsOffCard`) shows above the prompt box with **Turn ads on** (the sheet again, then the
+    message goes), **Use OpenCode Zen** and the model picker. A later Send
+    after a no shows the card, not the sheet. iPhone apps from before this
+    say **Not now**, and their no sends the message on Zen.
+  - *Anywhere else:* the draft starts on Zen's free model, and nothing is asked.
+  - Closing the sheet sends nothing and keeps the composer as it was; a save
+    that fails keeps the sheet open with its error. A second press while the
+    sheet is open does nothing.
 - A model picked by hand, a restored draft, CLI mode, a parallel set and a
   subagent keep their model. The pick is not remembered as a launch default.
 - Only the composer does this. A launch from an automation, an outside agent
@@ -736,7 +773,8 @@ Medium-hour; the person sees credits.
   computer may come back at the one it had. A message that restores a kept
   lane without naming a size gets the lane's last one only when it is one of
   the four rows, else Small, as apps in use say. The DAEX Cloud iPhone draws one credit a minute,
-  charged by the second (`credits.ts`, `phones.ts`); the Mac stays by the whole minute. Pricing v3 changes the shown scale and these
+  charged by the second (`credits.ts`, `phones.ts`), and so does a simulator build on a build runner before
+  the phone (`phoneBuildMeter.ts`); the Mac stays by the whole minute. Pricing v3 changes the shown scale and these
   rates: [the ad price](#the-ad-price-pricing-v3-behind-a-switch).
 - **How apps show sizes** (`shared/cloudTiers.ts`): two kinds, **Standard**
   (container, `default`) and **Full** (`vm`: Docker, the Android emulator, a
@@ -790,7 +828,7 @@ Medium-hour; the person sees credits.
   Both via `POST /cloud/billing/checkout`. Extra credits are one Stripe metered
   price per plan, added when the person first turns them on.
 - **DAEX Cloud iPhone** access is behind `CLOUD_PHONE_ACCESS` (`beta`: only added
-  testers, including emails that sign up later).
+  testers, including emails that sign up later). Every plan has every ability of it, and only credits bound its use.
 - `past_due` follows Free's rules for credits and outside agents but keeps its
   computers and limit.
 - A deleted computer leaves the machine list and is signed out of DAEX
@@ -1800,12 +1838,36 @@ the inference keys and handles consent and country checks
   OpenAI-compatible
   `GET /cloud/free-models/v1/models` and `POST /cloud/free-models/v1/chat/completions`
   with the chat in `X-ADE-Chat-Id`.
-- **Sending and recovery on desktop and web.** Before a Free Model send,
+- <a id="daex-free-models-starting-on"></a>**Starting on, with nobody asked.**
+  Where `startsOnFor` (`sponsoredConsent.ts`) holds, the US outside
+  California with no Global Privacy Control, an account that never answered
+  reads `consent: granted`, so no app, older ones included, asks at Send. A
+  read saves nothing. The person's first use (`/seen`, or a launch they sent)
+  saves the yes with the hashed email Gravity needs (`startFreeModels`), with
+  `terms_version` 0 (`FREE_MODELS_UNASKED_VERSION`, no terms were shown) in
+  `cloud_free_model_consent`; an email that can't be read saves nothing, and
+  the next use tries again. A server from before this reads such a row as no
+  answer and asks, so a rollback is safe. That yes holds only where the
+  models start on: in California or the UK the same person is asked, and their
+  first look from there drops the viewer rows, so a running chat stops: an app
+  sends one look for an open chat even while `consent` is null. A no is
+  never overridden. An unknown state or country is asked. Global Privacy
+  Control over no answer, or over an unasked yes, saves an unasked no: no device
+  starts them on after it, and the person is asked (`consent: null`).
+- **A no while a request is out** stops what would follow it: the answer is read
+  again right before each call to Gravity, a card request or the fallback. A
+  card request that says `freeModels: true`, and a thumbs up on a card asked
+  for such a chat, follow this answer even where no record of the chat is left.
+- **Sending and recovery.** Before a Free Model send,
   the composer checks the account and asks for consent if needed. Closing
   the sheet cancels the send. If the server still returns
-  `free_models_consent`, **Review and retry** reopens the sheet for that
-  message. **Switch model** lets the person choose another model instead.
-  A tracking refusal on the watching iPhone has its own instructions.
+  `free_models_consent`, the turn shows `FreeModelFailureRecovery` with
+  **Turn ads on** (the sheet, then that message again), **Use OpenCode Zen**
+  and the model picker.
+  The iPhone's failure card (`WorkTurnErrorBlockView`) does the same.
+  A tracking refusal on the watching iPhone has its own instructions. The app
+  asks Apple's tracking question itself before such a send
+  ([iOS companion](../sync-and-multi-device/ios-companion.md)).
   Only a viewer report that returns `ok: true` counts as a recent look.
   A rejected report makes the next send refresh the account.
 - **Cards in the composer.** A visible desktop or web pane can claim a
@@ -2406,9 +2468,13 @@ releases. Clients suppress the `no_github` prompt.
   a GitHub claim, card or exemption. Defaults are a $25 warning
   (`unverified_daily_warn_usd`) and a $50/day cap (`unverified_daily_cap_usd`)
   across all such accounts, measured in hourly buckets over a rolling 24 hours.
-  Costs include compute, Free Models, Artifacts, Revyl cloud iPhones and cloud
-  device builds ($0.06/min), and late-settling Free Models calls for deleted
-  accounts. Hitting the cap alerts the owner and flips `free_github_gate` from
+  Costs include compute, Free Models, Artifacts, Revyl cloud iPhones and every
+  build on Revyl's runners ($0.06/min: simulator, install link and TestFlight),
+  and late-settling Free Models calls for deleted
+  accounts. A build's cost counts while it runs, on the UTC day that it ran
+  (`workspace:<day>` in `spendStatements`). Revyl's own daily bill
+  (`recordRevylDayCosts`) raises the same meter only by what it lacks, so
+  nothing counts twice. Hitting the cap alerts the owner and flips `free_github_gate` from
   `open` to `on`. Closing the gate (manually or by backstop) stops new
   unverified hosted projects, cloud computers, cloud iPhones, cloud automations
   and cloud device builds without taking hours from already admitted accounts
@@ -2580,11 +2646,11 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   and frees the renewal for another computer. It never runs the logout of a
   copied provider; only "Sign out everywhere" ends a login (OpenCode at
   opencode.ai; the answer says when it could not). A login that is never copied
-  (Claude's, Codex's, Copilot's own, Muse's, one in the OS keyring) signs out on
+  (Claude's, Codex's, Antigravity's, Copilot's own, Muse's or a keyring login) signs out on
   its own computer (`ai/providerOwnSignOut.ts`). "Switch account" moves a
   working login aside and puts it back when the new sign-in does not finish
   (`agentCliLoginSetAside.ts`); capture does not read that as a sign-out.
-  Claude, Codex, Copilot and Muse sign in once on each computer. The list queues
+  Claude, Codex, Antigravity, Copilot and Muse sign in once on each computer. The list queues
   one sign-in per checked computer (`signInQueue.tsx`). A sign-in from before
   this choice stays where it was (`WHERE_AS_BEFORE_KEY`). Codex logins are
   `NEVER_DOWN` and never copied into the account vault (`retireCodexCopies`
@@ -2611,6 +2677,14 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   vault. DAEX Cloud runs a ChatGPT/Codex subscription in the CLI only;
   subscription SDK chats are refused unless a saved OpenAI API key or
   non-OpenAI route is configured.
+- **Antigravity** keeps the Google login on the computer that runs agy.
+  Local Desktop uses `agy login` with a browser loopback. Remote Desktop,
+  hosted Web, iOS and DAEX Cloud use a link and pasted code (`url_paste`).
+  The vault never receives the Google login. Older clients still see
+  `carried.antigravity: false`. The optional Gemini API key is saved separately
+  under API keys (`cloud-key-antigravity`, mirrored in `provider_api_key`).
+  The Cloud brain supplies `GEMINI_API_KEY` when there is no native login.
+  Saving or removing the Cloud key leaves the computer's default key alone.
 - Eligible sign-ins also come down to the person's own computers that have
   none for that provider, never replacing a local one. A login the person removed
   from DAEX ("Remove login", account setting `providerLogins.removedOwn`,
@@ -2633,6 +2707,10 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   wakes without credits; waking any other one asks first. Never a Mac or a
   borrowed computer. With no usable cloud computer, the page opens Home on that
   provider's model and DAEX Cloud, and the first chat asks for the sign-in.
+  For Antigravity, choose a cloud computer and finish Google sign-in there
+  (`url_paste`, advertised with `antigravityRemote=1`), or save a Gemini API
+  key. Checking status leaves sleeping computers asleep. Waking a computer
+  to sign in requires a separate action.
   Claude and Codex sign in through the private terminal sheet at CLI launch
   (Codex can also use a saved OpenAI API key), while Copilot and Muse sign in
   on the computer itself because their logins are never copied to the account
@@ -2937,7 +3015,7 @@ containing edits is never a source for a new repository snapshot.
   a minute, 4 with ads), and never apply to outside DAEX MCP apps or to a Mac
   started from a terminal. With no credits an always-allowed start is refused;
   when DAEX can't read the credits it asks on a card. The DAEX Cloud iPhone asks
-  once when starting a new session and never per tap, screenshot, or follow-up
+  once when starting a new session or a simulator build before it (one yes covers both), and never per tap, screenshot, or follow-up
   action while that session is running. Every cloud approval card links directly
   to Settings > DAEX Cloud > Always allowed to start (`#cloud-agent-limits` on
   desktop/web, `CloudAlwaysAllowedScreen` on iPhone), where every saved rule can
@@ -3088,6 +3166,8 @@ and cloud automations send it with no computer. Routes:
   gate: DAEX Free Models when they can take the chat (409
   `free_models_consent` while there is no answer yet: the client asks, then
   calls again), Zen's model when they can't or the account said no to them.
+  `modelId` in the body is the model the button named: the chat starts on that
+  one or the call is refused, whatever the account's state became since.
   The first message, its files and its id
   stay, the computer stays, `chat.switchedFrom` keeps the first choice (a Retry
   that sends it again keeps the move), it runs once per launch, and an outside
@@ -3194,8 +3274,9 @@ and cloud automations send it with no computer. Routes:
   say later that nobody used it. No sweep and no Retry deletes it. One that
   nobody needs stops by itself (no credits) and goes with the idle cleanup. A
   Mac that never signed in is deleted, as before.
-- A Mac's brain also sends `/use` every few minutes while it is busy, so NoMac
-  does not stop it. A `busy` report alone keeps the sign-in wait free.
+- A Mac's brain also sends `/use` every few minutes while it is busy, and the
+  server runs an empty command on it at most every 25 minutes (`touchMac`), so
+  NoMac does not stop it. A `busy` report alone keeps the sign-in wait free.
   A chat, a regular terminal or a person using the live screen starts billing.
 - Messages sent before the chat exists queue on the server (`launchMessages.ts`).
 - Continue launches: see
@@ -4011,18 +4092,35 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   read's `disk` and the list's `mac.drive.live`; a stopped Mac or a new run
   before its first report shows the saved number. The lane menu (desktop, web,
   iPhone) and `daex cloud status` show "Drive 17 of 20 GB used"; from 80% used
-  it is a warning with one line on what happens next (download caches go at
-  15% free, the Xcode build data at 10%; new agent work pauses at 5% free).
-- **A Mac's drive care** (`cloudMacDriveCare.ts`), stage A: on the
-  keep-awake's minute check (no timer of its own), below 15% free and at most
+  it is a warning with one line on what happens next (old Xcode build data goes
+  under 20% free, download caches at 15%, the Xcode build data at 10%; new agent work pauses at 5% free).
+- **A Mac's drive care** (`cloudMacDriveCare.ts`): on the
+  keep-awake's minute check (no timer of its own), below 20% free (over 16 of
+  20 GiB used) and at most
   once an hour (10 minutes after a run that left a cache because its tool ran:
   Xcode's app stays open about 70 s after each build; also across restarts:
-  the last report), the brain
-  removes download caches in a fixed order (what is usually biggest and
-  quickest first; nothing is measured before) until 20% is free: Xcode build
-  data of an earlier Mac session (only while Xcode's DerivedData link is
-  there), and project folders of a gone project or unused for 3 days (not
-  Xcode's shared caches beside them), then Xcode index data, then the npm,
+  the last report), the brain first **trims** Xcode build data until 25% is
+  free: that of an earlier Mac session (only while Xcode's DerivedData link is
+  there), of gone projects, then of projects unused for a day, the oldest first
+  (not Xcode's shared caches beside them, and never the project used last, so
+  the first build after a wake stays quick).
+  **Overflow**: still under 20%, or no run is due, or a build holds the build
+  data, and new Xcode build data goes to the Mac's own disk (`/`) until the Mac
+  stops, so a new project's build doesn't fail for lack of space on the drive.
+  Xcode's DerivedData link then names `~/.daex-scratch/DerivedData`, with a link
+  to each project already on the drive (those build on incrementally there), and
+  a build folder on the drive gets a link for each part it does not have
+  (`buildDataOverflow.ts`; its `SourcePackages` stays). A new project in Xcode's
+  own root goes to `/` whole, its package checkouts included. It needs 10 GB free on
+  `/`. A stop erases that build data; the next start removes the links to it
+  (`layout.sh`) and uses the drive again. A build that already writes on the
+  drive keeps writing there. The log events are
+  `cloud.mac_derived_data_overflow` (`..._no_room`, `..._failed`) and
+  `ios_simulator.build_data_overflow`, and the report says `overflow`.
+  Stage A: below 15% free (at once when the last run only trimmed), the run goes
+  on with the download caches in a fixed order (what is usually biggest and
+  quickest first; nothing is measured before) until 20% is free: Xcode preview
+  and simulator caches and index data, then the npm,
   Yarn, CocoaPods, SwiftPM, Carthage, Homebrew, pip, Cargo, Gradle and Bun
   caches, then `pnpm store prune` (never a plain delete: `node_modules` may be
   hard links) and `git maintenance` (loose objects, incremental repack; no
@@ -4040,14 +4138,16 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   empty. The report is `<adeHome>/cloud/mac-drive-care.json` (written when a
   run starts, then with what each cache freed, or `skipped` with the program's
   name) and the log event `cloud.mac_drive_care`. On a Mac, Xcode's DerivedData
-  and the npm cache are on the drive (NoMac links them there), and pnpm keeps a
-  store at the drive's root for projects on it; the Yarn, pip and Homebrew
-  caches and the simulators default to the system disk, which a stop erases
+  is on the drive (NoMac links it there), and pnpm keeps a
+  store at the drive's root for projects on it; the npm (`layout.sh` moves it
+  off the drive at each start), Yarn, pip and Homebrew
+  caches and the simulators are on the system disk, which a stop erases
   and which is not the 20 GB, so they are skipped.
   Stage B: when the drive still has under 10% free after all of stage A, the
   same run removes this session's DerivedData but each project's package
   checkouts (`SourcePackages`) and plist: its build products, logs and index,
-  and the module caches beside the projects (the next build is a full one),
+  and the module caches beside the projects (the next build is a full one, on
+  the Mac's own disk),
   with the same checks (Xcode's programs not running, path rules). The
   report's `stage` is then `B`. When the build data went (or left for the
   trash, when the trash's delete failed), each chat on the Mac used in the

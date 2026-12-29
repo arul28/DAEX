@@ -33,6 +33,8 @@ export type CommandCallOptions<T> = {
    * would otherwise pin hundreds of MB of transcript and image bytes.
    */
   retainLastRead?: false;
+  /** `false`: never the answer of a request already out, which can be from before a change. */
+  joinInFlight?: false;
 };
 
 /**
@@ -299,7 +301,7 @@ export class CommandCaller {
 
     let value: T;
     try {
-      if (!readKey) {
+      if (!readKey || ("joinInFlight" in options && options.joinInFlight === false)) {
         value = await send();
       } else {
         // Every idempotent read joins an identical in-flight request: several
@@ -393,7 +395,7 @@ function isRecoverable(error: unknown): boolean {
   );
 }
 
-function isTransportFailure(error: unknown): boolean {
+export function isTransportFailure(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const code = "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
   if (TRANSPORT_FAILURE_CODES.has(code)) return true;

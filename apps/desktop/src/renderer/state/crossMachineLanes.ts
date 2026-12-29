@@ -3155,6 +3155,9 @@ async function resolveLaneCadence(
   return lanes;
 }
 
+/** This store reads each machine again on its events and on its cadence. */
+const SAVED_ROWS_FIRST = { allowSaved: true } as const;
+
 async function readMachine(
   machineId: string,
   machineName: string,
@@ -3186,7 +3189,7 @@ async function readMachine(
   const track = <T,>(promise: Promise<T>): Promise<T> => trackMachineCall(machineId, promise);
   const readLanes = (includeStatus: boolean) =>
     withTimeout(
-      track(listLanes({ includeArchived: false, includeStatus }, binding)),
+      track(listLanes({ includeArchived: false, includeStatus }, binding, SAVED_ROWS_FIRST)),
       includeStatus ? heavyReadTimeoutMs : lightReadTimeoutMs,
       `lane.list on ${machineName}`,
     );
@@ -3220,7 +3223,7 @@ async function readMachine(
     if (!isAdeAvailable(listPrs)) return null;
     try {
       const response = await withTimeout(
-        track(listPrs(binding)),
+        track(listPrs(binding, SAVED_ROWS_FIRST)),
         heavyReadTimeoutMs,
         `pr.listAll on ${machineName}`,
       );
@@ -3236,7 +3239,7 @@ async function readMachine(
     const statusDue = shouldReadLaneStatus(machineId, depth);
     const lanesDue = statusDue || shouldReadLanes(machineId);
     const readSessionList = () => withTimeout(
-      track(listSessions(foreignSessionListArgs(machineId), binding)),
+      track(listSessions(foreignSessionListArgs(machineId), binding, SAVED_ROWS_FIRST)),
       lightReadTimeoutMs,
       `session.list on ${machineName}`,
     );

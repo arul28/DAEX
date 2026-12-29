@@ -258,6 +258,9 @@ export function projectChatOntoSession(
     // be the same value here rather than an empty string the UI has to re-test.
     ...(chat.model?.trim() ? { model: chat.model.trim() } : {}),
     ...(chat.modelId?.trim() ? { modelId: chat.modelId.trim() } : {}),
+    // Null is an answer here (the chat has no level of its own); an undefined
+    // one is not, and stays absent.
+    ...(chat.reasoningEffort !== undefined ? { reasoningEffort: chat.reasoningEffort?.trim() || null } : {}),
     ...(chat.claudeTag !== undefined ? { claudeTag: chat.claudeTag } : {}),
     // Absent stays absent: a chat on the provider's default account has no id
     // to report, and writing an explicit null would make every row carry the

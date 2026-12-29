@@ -239,6 +239,18 @@ export function deriveChatTaskList(events: readonly AgentChatEventEnvelope[]): C
   return list;
 }
 
+/** When the current list got its first task: a cleared list starts over. */
+export function chatTaskListStartedAt(events: readonly AgentChatEventEnvelope[]): string | null {
+  let list: ChatTaskListSnapshot | null = null;
+  let startedAt: string | null = null;
+  for (const { event, timestamp } of events) {
+    if (event.type !== "plan" && event.type !== "todo_update") continue;
+    list = reduceChatTaskList(list, event);
+    startedAt = list ? startedAt ?? timestamp : null;
+  }
+  return startedAt;
+}
+
 export type ChatTaskListProgress = {
   /** Settled items: done, including skipped ones. */
   done: number;

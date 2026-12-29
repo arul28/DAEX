@@ -1293,9 +1293,9 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     // (`capturedAt`), then takes that account's freshest copy, while an
     // explicit `chosenKey` pin always wins.
     const candidates = [
-      { key: "antigravity/old.default", identity: "old@example.test", capturedAt: 1_000, renewedAt: 9_000 },
-      { key: "antigravity/new-origin.default", identity: "new@example.test", capturedAt: 5_000, renewedAt: null },
-      { key: "antigravity/new-copy.default", identity: "new@example.test", capturedAt: 4_000, renewedAt: 7_500 },
+      { key: "grok/old.default", identity: "old@example.test", capturedAt: 1_000, renewedAt: 9_000 },
+      { key: "grok/new-origin.default", identity: "new@example.test", capturedAt: 5_000, renewedAt: null },
+      { key: "grok/new-copy.default", identity: "new@example.test", capturedAt: 4_000, renewedAt: 7_500 },
     ];
     const read = {
       key: (entry: (typeof candidates)[number]) => entry.key,
@@ -1303,8 +1303,8 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       capturedAt: (entry: (typeof candidates)[number]) => entry.capturedAt,
       renewedAt: (entry: (typeof candidates)[number]) => entry.renewedAt,
     };
-    expect(pickCloudSignIn(candidates, undefined, read)?.key).toBe("antigravity/new-copy.default");
-    expect(pickCloudSignIn(candidates, "antigravity/old.default", read)?.key).toBe("antigravity/old.default");
+    expect(pickCloudSignIn(candidates, undefined, read)?.key).toBe("grok/new-copy.default");
+    expect(pickCloudSignIn(candidates, "grok/old.default", read)?.key).toBe("grok/old.default");
 
     // 2. Applying a synced login on an own computer immediately preserves its
     // vault key in `local.state === "from_account"` (never `null`).

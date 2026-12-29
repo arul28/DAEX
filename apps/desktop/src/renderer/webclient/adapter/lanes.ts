@@ -6,14 +6,17 @@ import {
   type LaneBranchNameCheck,
   type LaneLifecycleEvent,
   type LaneListSnapshot,
+  type LaneSummary,
   type NewLaneDefaultsSnapshot,
   type SetComputerBranchNamesArgs,
   type RenameLaneBranchResult,
   type ResolveLaneBranchDriftResult,
   type RestoreLaneResult,
+  type SavedListOptions,
 } from "../../../shared/types";
 import type { NewLaneDefaults } from "../../../shared/laneStart";
 import type { AdapterInfra, AdeNamespace } from "./types";
+import { createConditionalList } from "./infra/domainReads";
 import { assertWebRuntimePinRoutable, isWebRuntimePinUnroutableError, type RuntimePinArg } from "./runtimePinGuard";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
@@ -21,6 +24,20 @@ import { readDeleteLaneTarget } from "../../../shared/laneDeleteFollow";
 
 export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes"> {
   const { commands, events } = infra;
+  // A table invalidation says the lane set changed, not what happened to
+  // which lane. Borrowing a real transition type here made every refresh
+  // nudge read as a user-visible archive.
+  const announceLanesChanged = (): void => events.emit("lanesLifecycle", {
+    type: "lanes-invalidated",
+    laneId: LANES_INVALIDATED_LANE_ID,
+    laneName: "",
+  });
+  const laneList = createConditionalList<LaneSummary>(infra, {
+    action: "lanes.list",
+    domain: "lanes",
+    field: "lanes",
+    onChanged: announceLanesChanged,
+  });
 
   // A read carries a fallback; a mutation has none — its fallback could never
   // be resolved — so the two shapes stay disjoint at the wrapper too.
@@ -48,15 +65,9 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
 
   infra.addDispose(
     events.on("lanesInvalidated", (event) => {
+      laneList.invalidate();
       commands.invalidateCache(["lanes.list", "lanes.refreshSnapshots"]);
-      // A table invalidation says the lane set changed, not what happened to
-      // which lane. Borrowing a real transition type here made every refresh
-      // nudge read as a user-visible archive.
-      events.emit("lanesLifecycle", {
-        type: "lanes-invalidated",
-        laneId: LANES_INVALIDATED_LANE_ID,
-        laneName: "",
-      });
+      announceLanesChanged();
       events.emit("rebaseInvalidated", event);
     })
   );
@@ -73,7 +84,7 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
   };
 
   const lanes: Record<string, unknown> = {
-    list: (args?: unknown, pin?: RuntimePinArg) => {
+    list: (args?: unknown, pin?: RuntimePinArg, options?: SavedListOptions) => {
       try {
         guardPin("list", pin);
       } catch (error) {
@@ -83,10 +94,9 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
         if (isWebRuntimePinUnroutableError(error)) void refused.catch(() => {});
         return refused;
       }
-      return commands.call("lanes.list", asRecord(args), {
-        fallback: lanesUnavailable,
-        idempotent: true,
-        cacheTtlMs: 3_000,
+      return laneList.read(asRecord(args), {
+        unavailable: lanesUnavailable,
+        allowSaved: options?.allowSaved,
       });
     },
     listSnapshots: async (args?: unknown) => {

@@ -382,6 +382,12 @@ Android emulator) from Work, Chats, a scout's Browser and Screen tabs, the web
 client or the phone, and an agent can hand one to them (`daex ui handoff <tool>
 --reason`, also `daex screen|apple|android handoff`).
 
+- **Offered only from someone.** An open tool has one row: its machine menu on
+  the left; on the right what the agent does and **Take over**, or the hold with
+  **Done** ("Return to agent" on the phone). With no agent on the device the
+  right side is empty (the person just uses it), and while the device is off or
+  boots there is nothing to take, so neither shows. `ToolHoldBar.tsx` and
+  `WorkToolPanelBar.tsx` (`deviceLive`), `WorkDeviceSourceBar` on the phone.
 - **One gate for every provider.** The brain keeps the holds
   (`apps/ade-cli/src/services/workTools/toolHolds.ts`, contract in
   `shared/types/toolHolds.ts`). `adeRpcServer.ts` refuses an agent's acting

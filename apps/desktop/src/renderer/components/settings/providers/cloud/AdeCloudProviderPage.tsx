@@ -66,7 +66,7 @@ export function AdeCloudProviderPage({
   /** The view's switch write (it asks first for Copilot). */
   setSwitch: (key: string, on: boolean, confirmOn: boolean) => Promise<boolean>;
   heldWrites: HeldWrites;
-  /** The tile's own action (Sign in here, Allow, Re-check), for a page with no card. */
+  /** The tile's own action (Sign in here, Re-check), for a page with no card. */
   tileAction: ProviderTileAction | null;
   /** The account carries this provider's sign-ins (cards); else it is a fallback provider. */
   carried: boolean;

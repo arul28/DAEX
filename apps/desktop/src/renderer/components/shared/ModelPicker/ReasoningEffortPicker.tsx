@@ -49,6 +49,12 @@ export type ReasoningEffortPickerProps = {
    * turns run on, and the family's memory is another chat's pick.
    */
   showFamilyDefault?: boolean;
+  /**
+   * True while the open chat's own level is not known yet. The trigger then
+   * names the control ("Effort"), not a level the chat may not run on: "Auto"
+   * there read as the chat's level, then changed by itself.
+   */
+  effortLoading?: boolean;
   compact?: boolean;
   disabled?: boolean;
   className?: string;
@@ -310,6 +316,7 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
   harness,
   useFamilyDefaults = true,
   showFamilyDefault = true,
+  effortLoading = false,
   compact = false,
   disabled = false,
   className,
@@ -366,14 +373,14 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
   const family = descriptor?.family;
   const useCodex56Labels = usesCodexNamedEffortLabels(descriptor?.providerModelId);
 
-  const displayedEffort = useMemo<string | null>(() => resolveDisplayedReasoningEffort({
+  const displayedEffort = useMemo<string | null>(() => effortLoading ? null : resolveDisplayedReasoningEffort({
     tiers,
     explicitEffort: reasoningEffort,
     rememberedForFamily: useFamilyDefaults && showFamilyDefault && family ? getReasoningForFamily(family) ?? null : null,
     modelDefault: descriptor?.defaultReasoningEffort ?? null,
-  }), [descriptor?.defaultReasoningEffort, family, getReasoningForFamily, reasoningEffort, showFamilyDefault, tiers, useFamilyDefaults]);
+  }), [descriptor?.defaultReasoningEffort, effortLoading, family, getReasoningForFamily, reasoningEffort, showFamilyDefault, tiers, useFamilyDefaults]);
 
-  const savedEffort = !showFamilyDefault && reasoningEffort?.trim() ? reasoningEffort.trim() : null;
+  const savedEffort = !effortLoading && !showFamilyDefault && reasoningEffort?.trim() ? reasoningEffort.trim() : null;
   const savedEffortOffLadder = savedEffort && !tiers.includes(savedEffort) ? savedEffort : null;
   const isPersistentActive = (savedEffortOffLadder ?? displayedEffort) === "persistent";
   const lastLinearEffortRef = useRef<{ modelId: string | null | undefined; effort: string } | null>(null);
@@ -420,7 +427,9 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
       )
       : reasoningToneKeyForTier(displayedEffort, activeIndex, sliderTiers.length)
   ];
-  const activeLabel = savedEffortOffLadder
+  const activeLabel = effortLoading
+    ? "Loading…"
+    : savedEffortOffLadder
     ? tierLabel(savedEffortOffLadder, useCodex56Labels)
     : isPersistentActive
       ? tierLabel("persistent", useCodex56Labels)
@@ -821,7 +830,9 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
     );
   }
 
-  const shortLabel = reasoningChipLabel(savedEffortOffLadder ?? displayedEffort, useCodex56Labels) ?? "Auto";
+  const shortLabel = effortLoading
+    ? "Effort"
+    : reasoningChipLabel(savedEffortOffLadder ?? displayedEffort, useCodex56Labels) ?? "Auto";
   return (
     // Inside a dialog, portal into it: a modal dialog blocks pointer events
     // and focus everywhere outside its content.
@@ -831,7 +842,7 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
       portalContainer={portalContainer}
       trigger={
         <ReasoningEffortTrigger
-          label={activeLabel}
+          label={effortLoading ? "Effort" : activeLabel}
           shortLabel={shortLabel}
           tone={activeTone}
           tiers={meterTiers}

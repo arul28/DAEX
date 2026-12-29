@@ -34,21 +34,27 @@ function makeCloudStatus(rulesId: "free" | "paid" | null, creditsLeft = 100): Cl
   } as unknown as CloudAccountStatus;
 }
 
+/** The account server's toolchains: NoMac builds on the phone and lacks Expo, the build runners lack nothing. */
+const BOTH_TOOLCHAINS = [
+  { xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: false, lacks: ["expo" as const] },
+  { xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: true, lacks: [] },
+];
+
 describe("cloudPhoneEligibility (H7 / H10 / H11 contracts)", () => {
-  it("allows Free-plan ordinary SwiftUI builds and XCTest and releases while blocking Expo compile and Expo XCTest on the phone", () => {
-    const facts = computeCloudPhoneEligibility(makePhoneStatus({ freeSignedRelease: true }), makeCloudStatus("free", 30));
+  it("gives a Free plan every compile, XCTest and release, and keeps XCTest off an Expo Go app", () => {
+    const facts = computeCloudPhoneEligibility(makePhoneStatus({ freeSignedRelease: true, toolchains: BOTH_TOOLCHAINS }), makeCloudStatus("free", 30));
 
     expect(facts.capabilities.nativeCompile).toEqual({ eligible: true, reason: "ok" });
     expect(facts.capabilities.xcTest).toEqual({ eligible: true, reason: "ok" });
     expect(facts.capabilities.expoGoPreview).toEqual({ eligible: true, reason: "ok" });
     expect(facts.capabilities.unsignedIpa).toEqual({ eligible: true, reason: "ok" });
-    expect(facts.capabilities.expoCompile).toEqual({ eligible: false, reason: "plan_required" });
+    expect(facts.capabilities.expoCompile).toEqual({ eligible: true, reason: "ok" });
     expect(facts.capabilities.signedRelease).toEqual({ eligible: true, reason: "ok" });
 
     expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "preview", appStack: "swiftui-xcode" })).toEqual({ eligible: true, reason: "ok" });
     expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "test", appStack: "swiftui-xcode" })).toEqual({ eligible: true, reason: "ok" });
     expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "test", appStack: "expo-go-compatible" })).toEqual({ eligible: false, reason: "unsupported_stack" });
-    expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "preview", appStack: "native-expo" })).toEqual({ eligible: false, reason: "plan_required" });
+    expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "preview", appStack: "native-expo" })).toEqual({ eligible: true, reason: "ok" });
     expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "ship", appStack: "native-expo" })).toEqual({ eligible: true, reason: "ok" });
   });
 
@@ -60,11 +66,11 @@ describe("cloudPhoneEligibility (H7 / H10 / H11 contracts)", () => {
     expect(release("free", makePhoneStatus({ freeSignedRelease: true })).eligible).toBe(true);
   });
 
-  it("fails closed on unknown subscription status even with Free release support", () => {
-    const facts = computeCloudPhoneEligibility(makePhoneStatus({ freeSignedRelease: true }), makeCloudStatus(null, 30));
+  it("needs a known plan only for releases", () => {
+    const facts = computeCloudPhoneEligibility(makePhoneStatus({ freeSignedRelease: true, toolchains: BOTH_TOOLCHAINS }), makeCloudStatus(null, 30));
 
     expect(facts.capabilities.nativeCompile).toEqual({ eligible: true, reason: "ok" });
-    expect(facts.capabilities.expoCompile).toEqual({ eligible: false, reason: "unknown_plan" });
+    expect(facts.capabilities.expoCompile).toEqual({ eligible: true, reason: "ok" });
     expect(facts.capabilities.signedRelease).toEqual({ eligible: false, reason: "unknown_plan" });
   });
 
@@ -211,7 +217,7 @@ describe("cloudPhoneEligibility (H7 / H10 / H11 contracts)", () => {
     expect(unknown.allowed).toBe(false);
   });
 
-  it("checks Metal toolchain on XCTest and counts onRequest abilities when idle", () => {
+  it("counts onRequest abilities when idle, and ignores an old server's Metal gap", () => {
     const idleOnRequest = makePhoneStatus({
       abilities: ["tunnel"],
       onRequest: ["tests"],
@@ -220,10 +226,7 @@ describe("cloudPhoneEligibility (H7 / H10 / H11 contracts)", () => {
     });
     const facts = computeCloudPhoneEligibility(idleOnRequest, makeCloudStatus("free", 30));
     expect(facts.capabilities.xcTest).toEqual({ eligible: true, reason: "ok" });
-    expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "test", appStack: "swiftui-xcode", needsMetal: true })).toEqual({
-      eligible: false,
-      reason: "plan_required",
-    });
+    expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "test", appStack: "swiftui-xcode" })).toEqual({ eligible: true, reason: "ok" });
   });
 
   it("reports slot provenance cleanly for unknown-provenance sessions vs known holders", () => {

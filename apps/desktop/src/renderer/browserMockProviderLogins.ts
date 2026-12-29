@@ -6,7 +6,7 @@
  * `?mockSignIns=<scenario>` turns it on. Without the flag nothing here runs
  * and every other preview is unchanged.
  *  - `on` (default): sign-ins from Mac Studio and MacBook, both cloud
- *    computers awake (T3–T7, T9, T11, T12, F2, F3, C8).
+ *    computers awake (T3–T7, T9, T10, T12, F2, F3, C8).
  *  - `none`: no cloud computer yet (F4).
  *  - `asleep`: cloud computers exist, none is awake (F5).
  *  - `noanswer`: cloud-a never answers; the page says so after 8 s (F5).
@@ -19,17 +19,11 @@
  *  - `showcase`: as `on`, but every carried sign-in is healthy and in use
  *    (Droid comes from MacBook, Cursor does not end soon), for screenshots.
  *
- * `&mockGhCli=<state>` stages Mac Studio's GitHub CLI login for Copilot:
- * `on` (default: in the account, in use), `off`, `classic` (a classic
- * token), `timeout` (gh did not answer) or `absent` (gh not signed in).
- * `&mockGhCliOn=<end>` decides how a press on ON ends: `ok` (default),
- * `classic` or `timeout`, after a 2.5 s wait (the keychain prompt).
- *
- * `&mockSignInRow=<row>` stages one row: T1–T12 on the Grok tile, F1–F5 on
+ * `&mockSignInRow=<row>` stages one row: T1–T10 or T12 on the Grok tile, F1–F5 on
  * the Muse tile (T1, T2, F4 and F5 switch the scenario they need).
  *
  * The writes change the in-memory state and fire `providerLogins.onChanged`,
- * so the switch, Turn on, Allow on this Mac, Use on ADE Cloud, Remove and
+ * so the switch, Turn on, Use on ADE Cloud, Remove and
  * the saved key can be pressed. Each write logs one `[browser mock]` line.
  *
  * The Grok sign-in from MacBook was last renewed by cloud-a, which renews it
@@ -105,7 +99,6 @@ type MockState = {
   row: string | null;
   enabled: boolean;
   signIns: ProviderLoginSignIn[];
-  antigravityAllowedAt: string | null;
   saved: Set<CloudSignInId>;
   /** The account's picks (place → key, or "key"), as `cloud.inUse` carries them. */
   inUse: Record<string, string>;
@@ -151,7 +144,6 @@ function initialState(): MockState {
     row,
     enabled: scenario !== "off",
     signIns,
-    antigravityAllowedAt: null,
     saved,
     inUse: { codex: "key" },
   };
@@ -185,7 +177,6 @@ function applyGrokRow(state: MockState, now: number): void {
       }
       break;
     case "T10":
-    case "T11":
       state.signIns = state.signIns.filter((entry) => entry.provider !== "grok");
       break;
     case "T12":
@@ -204,7 +195,7 @@ function applyGrokRow(state: MockState, now: number): void {
 
 function providerRows(state: MockState, own = true): ProviderLoginProviderStatus[] {
   const carry = (provider: ProviderLoginProvider): ProviderLoginProviderStatus["carry"] => {
-    if (provider === "claude" || provider === "codex") return "never";
+    if (provider === "claude" || provider === "codex" || provider === "antigravity") return "never";
     if (provider === "muse") return "fallback";
     if (provider === "copilot" && state.scenario === "copilot-fallback") return "fallback";
     return "carried";
@@ -220,18 +211,6 @@ function providerRows(state: MockState, own = true): ProviderLoginProviderStatus
       state: state.signIns.some((entry) => entry.provider === provider && entry.origin.thisComputer) ? "captured" : "not_signed_in",
       key: state.signIns.find((entry) => entry.provider === provider && entry.origin.thisComputer)?.key ?? null,
     },
-    ...(provider === "antigravity"
-      ? {
-        keychain: {
-          store: "keychain",
-          canAllow: true,
-          allowedAt: state.antigravityAllowedAt,
-          message: state.antigravityAllowedAt
-            ? `Your ${BRAND.NAME} account has a copy of this sign-in. Copy it again only after you sign in to Antigravity again on this computer.`
-            : `Antigravity keeps this sign-in in this Mac's Keychain. To use it on ${BRAND.CLOUD_NAME}, let ${BRAND.NAME} copy it into your ${BRAND.NAME} account; macOS may ask you first.`,
-        },
-      }
-      : {}),
     ...(provider === "copilot" ? { gitHubLogin: param("mockGitHub") !== "none", ...(own ? { ghCli: { present: true, user: "ada-gh" } } : {}) } : {}),
   }));
 }
@@ -287,8 +266,7 @@ function appliedRows(state: MockState): ProviderLoginApplied[] {
       case "T7": return row("grok", { state: "failed", key: null, message: "The disk is full." });
       case "T8": return row("grok", { key: keyOf("grok"), ownerOff: { ownerLabel: "Mac Studio", at: iso(now - 10 * 60_000) } });
       case "T9": return row("grok", { state: "none", key: null });
-      case "T10":
-      case "T11": return row("grok", { state: "none", key: null });
+      case "T10": return row("grok", { state: "none", key: null });
       case "T12": return row("grok", { key: keyOf("grok"), renewalSafe: false });
       default: return row("grok", { key: keyOf("grok") });
     }
@@ -414,17 +392,6 @@ export function applyBrowserMockProviderLogins(ade: any): void {
       await wait(800);
       return statusFor(pin);
     },
-    allowKeychain: async () => {
-      console.info("[browser mock] providerLogins.allowKeychain started");
-      // macOS asks first; the preview waits as long as a person reading the prompt.
-      await wait(2500);
-      state.antigravityAllowedAt = iso(Date.now());
-      // `mockAgy=named`: the copy is the account agy named on this computer.
-      const account = param("mockAgy") === "named" ? { account: { email: "ada@example.com", id: null } } : {};
-      state.signIns.push(signIn("antigravity", MAC_STUDIO, { slot: "personal", key: "antigravity/mac-studio.personal", inUseOnCloud: true, ...account }));
-      changed();
-      return accountStatus(state);
-    },
     use: async (args: { provider: ProviderLoginProvider; key: string | null }) => {
       console.info(`[browser mock] providerLogins.use ${args.provider} ${args.key ?? "newest"}`);
       await wait(300);
@@ -476,7 +443,7 @@ export function applyBrowserMockProviderLogins(ade: any): void {
 
   const computersShown = state.scenario === "none" ? [] : state.scenario === "one" ? CLOUD_COMPUTERS.slice(0, 1) : CLOUD_COMPUTERS;
   const awake = new Set<string>(awakeComputers(state).map((computer) => computer.id));
-  const savedList = () => (["codex", "cursor", "droid", "grok", "copilot", "devin", "muse", "openrouter"] as CloudSignInId[])
+  const savedList = () => (["codex", "antigravity", "cursor", "droid", "grok", "copilot", "devin", "muse", "openrouter"] as CloudSignInId[])
     .map((id) => ({ id, saved: state.saved.has(id), savedAt: state.saved.has(id) ? Date.now() - 5 * DAY : null }));
   const signInListeners = new Set<() => void>();
   const signInStatus = (): CloudSignInStatus => ({ saved: savedList(), unknown: false });

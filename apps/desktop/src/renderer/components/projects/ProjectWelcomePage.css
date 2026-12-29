@@ -1003,6 +1003,17 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
   box-sizing: border-box;
 }
 
+/* The prompt box never shrinks, so with rows of pictures in a short window the page scrolls to its toolbar. */
+.ade-home[data-mode="hybrid"] { overflow-y: auto; }
+
+/* A long prompt scrolls inside its box in a short window, so the box's toolbar
+   stays on screen. 330px: the logo, the greeting, and the box's pictures,
+   toolbar and shelf (`COMPOSER_EDITOR_CAP_VAR`, `DraftComposerFit.tsx`). */
+.ade-home-chat-stage,
+.ade-home-hybrid-prompt {
+  --composer-editor-cap: clamp(64px, calc(100cqh - 330px), 200px);
+}
+
 .ade-home-chat-stage {
   flex: 1 1 auto;
   min-height: 0;
@@ -1063,6 +1074,10 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
   align-items: center;
   justify-content: center;
 }
+/* No room for the logo above the prompt box and its toolbar. */
+@container welcome (max-height: 420px) {
+  .ade-home-chat-wordmark { display: none; }
+}
 
 .ade-home-chat-greeting {
   margin: 0;
@@ -1097,7 +1112,13 @@ html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
   cursor: pointer;
   transition: color 120ms ease;
 }
-.ade-home-install-link:hover {
+/* Small print cannot sit straight on a picture. */
+html[data-scene="image"] .ade-home-install-link {
+  background: var(--kit-card-bg);
+  color: var(--kit-text-2);
+}
+.ade-home-install-link:hover,
+html[data-scene="image"] .ade-home-install-link:hover {
   color: var(--color-fg);
 }
 .ade-home-install-link:focus-visible {
@@ -1151,22 +1172,13 @@ html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
   from { opacity: 0; transform: translateY(6px); }
 }
 
-/* Home's web sky is a page layer, independent of the stored scene. */
+/* Home's page layer: the scene, and on the web the painted sky under it. */
 .ade-home-backdrop {
   position: absolute;
   inset: 0;
   z-index: -1;
   pointer-events: none;
 }
-.ade-home-twilight-picture {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: 50% 100%;
-  opacity: 0;
-}
-.ade-home-twilight-picture[data-ready="true"] { opacity: .76; }
-[data-theme="light"] .ade-home-twilight-picture[data-ready="true"] { opacity: .22; }
 .ade-home-backdrop .ade-scene-image[src$="/twilight-sky.webp"] { object-position: 50% 100% !important; }
 
 /* Safe centring lets short views scroll from the greeting down. */
@@ -1201,8 +1213,8 @@ html:not([data-motion="reduced"]) [data-first-prompt] .ade-home-composer { anima
 [data-first-prompt] .ade-home-composer [data-chat-composer-mode].ade-liquid-glass-strong:focus-within {
   border-color: color-mix(in srgb, var(--color-accent) 44%, color-mix(in srgb, var(--color-fg) 16%, transparent));
 }
-html[data-scene="image"] [data-first-prompt] :is(.ade-home-first-draft, [data-chat-composer-mode]),
-.ade-welcome:has(.ade-home-twilight-picture[data-ready="true"]) [data-first-prompt] [data-chat-composer-mode] {
+/* Not on the web: a live blur under the prompt box draws the window again for every keystroke. */
+html[data-scene="image"]:not([data-scene-flat]) [data-first-prompt] :is(.ade-home-first-draft, [data-chat-composer-mode]) {
   backdrop-filter: blur(28px) saturate(1.35);
 }
 .ade-home-first-draft {
@@ -1232,7 +1244,6 @@ html[data-scene="image"] [data-first-prompt] :is(.ade-home-first-draft, [data-ch
 }
 [data-first-prompt] [data-chat-composer-mode]:focus-within::after { opacity: .75; }
 @media (prefers-reduced-motion: no-preference) {
-  html:not([data-motion="reduced"]) .ade-home-twilight-picture { transition: opacity 600ms ease-out; }
   html:not([data-motion="reduced"]) [data-first-prompt] [data-chat-composer-mode]::after { transition: opacity 160ms ease-out; }
 }
 @media (prefers-reduced-transparency: reduce) {

@@ -55,6 +55,7 @@ import type {
   AgentChatSessionStatus,
 } from "../../../shared/types";
 import { chatGoalIsLive } from "../../../shared/chatGoals";
+import { sessionFailureInstantMs } from "../../../shared/leadOperationalState";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import type { SubagentCapability } from "../../../shared/subagentCapabilities";
 import { BottomDrawerSection } from "./BottomDrawerSection";
@@ -64,7 +65,11 @@ import { chatToolProvider } from "../../../shared/sessionSpawnNesting";
 import { selfHealBackgroundSnapshots, paneRowChildSessionId, resolveSubagentDisplayStatus, type SubagentDisplayStatus } from "./chatPaneSelfHeal";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { requestChatActionsPane } from "./chatActionsPaneRequests";
-import { useChatEventWaitRows } from "./useChatEventWaitRows";
+import { ChatEventWaitRow } from "./ChatEventWaitRow";
+import { useChatEventWaits } from "./useChatEventWaitRows";
+import { EventWaitsReadNotice } from "../automations/EventWaitRows";
+import { isActiveEventWait } from "../automations/eventWaitPresentation";
+import type { ChatEventWait } from "../../../shared/chatEventWait";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { awayRunningWorkLabel, useChatActionsAvailabilityContext } from "./chatActionsCloudState";
 import { useChatSubagentRows } from "./chatSubagentRoster";
@@ -236,6 +241,7 @@ const COMPACT_PANE_WORD: Record<string, string> = {
   stopped: "stop",
   done: "done",
   scheduled: "sched",
+  waiting: "wait",
 };
 
 function compactPaneHint(parts: Array<{ count: number; text: string }>): { full: string; compact: string } {
@@ -494,7 +500,7 @@ function PaneScalableSection<T>({
   idOf, renderActiveRow, renderEarlierRow, onToggleCollapsed, onToggleEarlier,
   onClear, onRestore, onShowAll, showAll, hasPrecedingSection, showAllLabel,
   animateActiveRows = true, animateEarlierRows = false, keepEmptyActiveList = true,
-  subagentTaskIdOf, failedFold,
+  subagentTaskIdOf, failedFold, notice, alwaysCollapsible = false,
 }: {
   sectionKey: ScalablePaneSectionKey;
   label: string;
@@ -523,6 +529,10 @@ function PaneScalableSection<T>({
   subagentTaskIdOf?: (item: T) => string;
   /** Failed rows folded out of `capped.visible`, shown under the live rows. */
   failedFold?: PaneFailedFold<T> | null;
+  /** Said under the header even while the section is folded, like a failed read. */
+  notice?: ReactNode;
+  /** The header folds the section even when it is short. */
+  alwaysCollapsible?: boolean;
 }) {
   const allClear = groups.active.length === 0 && groups.earlier.length === 0 && groups.clearedCount > 0;
   const earlierExpanded = paneUi.earlier[sectionKey] === true;
@@ -560,7 +570,8 @@ function PaneScalableSection<T>({
   // ("Subagents · 3 done"), and the header opens the finished list itself, so
   // an idle section never spends a second line on "Completed (N)".
   const onlyEarlier = groups.active.length === 0 && groups.earlier.length > 0;
-  const collapsible = onlyEarlier || groups.earlier.length > 0 || groups.active.length > cap;
+  const collapsible = onlyEarlier || groups.earlier.length > 0 || groups.active.length > cap
+    || (alwaysCollapsible && groups.active.length > 0);
   const collapsed = onlyEarlier ? !earlierExpanded : collapsible && paneUi.collapsed[sectionKey] === true;
   const clearAction = groups.earlier.length > 0 ? (
     <PaneTextAction onClick={() => onClear(groups.earlier.map(idOf))}>Clear</PaneTextAction>
@@ -602,6 +613,7 @@ function PaneScalableSection<T>({
         onToggle={onlyEarlier ? onToggleEarlier : onToggleCollapsed}
         action={extraHeaderAction === undefined ? sectionAction : <>{sectionAction}{extraHeaderAction}</>}
       />
+      {notice}
       {onlyEarlier ? (
         <SectionDisclosure open={earlierExpanded}>
           <div className="space-y-px px-2 pb-1">
@@ -911,6 +923,15 @@ function ScheduledWorkRow({
       ) : null}
     </div>
   );
+}
+
+/** The Schedule section holds what wakes the chat: at a time, or on an event. */
+type ScheduleSectionItem =
+  | { kind: "schedule"; id: string; snapshot: ChatScheduledWorkSnapshot }
+  | { kind: "wait"; id: string; wait: ChatEventWait };
+
+function scheduleItemFailed(item: ScheduleSectionItem): boolean {
+  return (item.kind === "wait" ? item.wait.status : item.snapshot.status) === "failed";
 }
 
 function ScheduleHistoryRow({ snapshot }: { snapshot: ChatScheduledWorkSnapshot }) {
@@ -1609,6 +1630,7 @@ export function ChatSubagentsPanel({
   sessionProvider = null,
   runtimeAlive,
   childChatStatuses,
+  failuresSettledMs = null,
   waitingSubagentKeys,
   workflowPlans,
   teamCard,
@@ -1707,6 +1729,12 @@ export function ChatSubagentsPanel({
    * (`useChatChildRoster`), which also give filing and "needs you".
    */
   childChatStatuses?: ReadonlyMap<string, AgentChatSessionStatus>;
+  /**
+   * A Lead's chat only: a failure before this instant is history, since the
+   * Lead has moved on (`LeadOperationalState.failuresSettledMs`). Its row files
+   * under Done instead of staying red at the top.
+   */
+  failuresSettledMs?: number | null;
   /**
    * Row keys (`subagentAgentKey`) of the provider-native subagents whose card
    * is open in this chat. Their rows read "needs you" like a waiting child chat.
@@ -1837,7 +1865,7 @@ export function ChatSubagentsPanel({
   const computerDisconnected = availability.disconnected;
   const computerGone = availability.gone;
   const computerAway = availability.away;
-  const waitRows = useChatEventWaitRows(computerAway ? null : sessionId, scope.pin);
+  const eventWaits = useChatEventWaits(computerAway ? null : sessionId, scope.pin, { includeFailed: true });
   // Self-healed first, so every count, cap, grouping and label below reads the
   // truthful status rather than a "running" the event stream never closed.
   const { rows: healedSnapshots, childById, managedChildIds } = useChatSubagentRows(
@@ -1990,9 +2018,21 @@ export function ChatSubagentsPanel({
     [pinnedSubagentIds],
   );
 
+  const isEarlierSubagent = useCallback((snapshot: ChatSubagentSnapshot): boolean => {
+    if (isEarlierSubagentSnapshot(snapshot)) return true;
+    if (failuresSettledMs == null || snapshot.status !== "failed") return false;
+    const childId = paneRowChildSessionId(snapshot);
+    const child = childId ? childById.get(childId) : undefined;
+    if (child?.phase === "needs_you" || waitingSubagentKeys?.has(subagentAgentKey(snapshot) ?? snapshot.taskId)) return false;
+    const failedMs = child?.phase === "failed"
+      ? sessionFailureInstantMs(child.session)
+      : Date.parse(snapshot.updatedAt);
+    return failedMs != null && failedMs < failuresSettledMs;
+  }, [childById, failuresSettledMs, waitingSubagentKeys]);
+
   const subagentGroups = useMemo(() => {
     const grouped = groupPaneSectionItems(subagents, {
-      isEarlier: isEarlierSubagentSnapshot,
+      isEarlier: isEarlierSubagent,
       // Clear hides finished rows; a row that is running again comes back.
       isCleared: (snapshot) => snapshot.status !== "running" && clearedSubagentIds.has(snapshot.taskId),
       isPinned: isPinnedSubagent,
@@ -2003,10 +2043,10 @@ export function ChatSubagentsPanel({
       active: visible(grouped.active),
       earlier: visible(grouped.earlier),
     };
-  }, [clearedSubagentIds, hiddenDescendantIds, isPinnedSubagent, subagents]);
+  }, [clearedSubagentIds, hiddenDescendantIds, isEarlierSubagent, isPinnedSubagent, subagents]);
   const managedGroups = useMemo(() => {
     const grouped = groupPaneSectionItems(managed, {
-      isEarlier: isEarlierSubagentSnapshot,
+      isEarlier: isEarlierSubagent,
       // Same rule as Subagents: Clear hides finished chats, a working one comes back.
       isCleared: (snapshot) => snapshot.status !== "running" && clearedManagedIds.has(snapshot.taskId),
       isPinned: isPinnedSubagent,
@@ -2024,17 +2064,24 @@ export function ChatSubagentsPanel({
       ...grouped,
       active: [...grouped.active].sort((a, b) => managedRank(a) - managedRank(b)),
     };
-  }, [childById, clearedManagedIds, isPinnedSubagent, managed, waitingSubagentKeys]);
+  }, [childById, clearedManagedIds, isEarlierSubagent, isPinnedSubagent, managed, waitingSubagentKeys]);
   const backgroundGroups = useMemo(() => groupPaneSectionItems(healedBackgroundItems, {
     isEarlier: isEarlierBackgroundItem,
     isCleared: (snapshot) => clearedBackgroundIds.has(snapshot.id),
     isPinned: () => false,
   }), [healedBackgroundItems, clearedBackgroundIds]);
-  const scheduleGroups = useMemo(() => groupPaneSectionItems(scheduleItems, {
-    isEarlier: isEarlierScheduleItem,
-    isCleared: (snapshot) => clearedScheduleIds.has(snapshot.id),
+  const eventWaitItems = eventWaits?.rows;
+  const scheduleGroups = useMemo(() => groupPaneSectionItems<ScheduleSectionItem>([
+    ...(eventWaitItems ?? []).map((wait) => ({ kind: "wait" as const, id: `wait:${wait.id}`, wait })),
+    ...scheduleItems.map((snapshot) => ({ kind: "schedule" as const, id: snapshot.id, snapshot })),
+  ], {
+    // A failed wait stays in view, like failed scheduled work.
+    isEarlier: (item) => item.kind === "wait"
+      ? !isActiveEventWait(item.wait) && item.wait.status !== "failed"
+      : isEarlierScheduleItem(item.snapshot),
+    isCleared: (item) => clearedScheduleIds.has(item.id),
     isPinned: () => false,
-  }), [clearedScheduleIds, scheduleItems]);
+  }), [clearedScheduleIds, eventWaitItems, scheduleItems]);
 
   // Three or more failed rows fold behind one "Failed (N)" line under the live
   // rows. A selected or opened failed row stays in the fold (so a click never
@@ -2084,7 +2131,7 @@ export function ChatSubagentsPanel({
   const cappedSchedule = useMemo(() => (
     showAll.schedule
       ? { visible: scheduleGroups.active, hiddenCount: 0 }
-      : capPaneSectionItems(scheduleGroups.active, SCHEDULE_ACTIVE_CAP, (snapshot) => snapshot.status === "failed")
+      : capPaneSectionItems(scheduleGroups.active, SCHEDULE_ACTIVE_CAP, scheduleItemFailed)
   ), [scheduleGroups.active, showAll.schedule]);
 
   useEffect(() => {
@@ -2103,19 +2150,26 @@ export function ChatSubagentsPanel({
     return () => window.cancelAnimationFrame(frame);
   }, [paneUi.collapsed.subagents, selectedTaskId, updatePaneUi]);
 
+  const activeWaitCount = scheduleGroups.active.filter((item) => item.kind === "wait" && !scheduleItemFailed(item)).length;
+  const failedWaitCount = scheduleGroups.active.filter((item) => item.kind === "wait" && scheduleItemFailed(item)).length;
+  const waitsUnread = eventWaits?.failed === true;
+  const activeScheduleCount = scheduleGroups.active.filter((item) => item.kind === "schedule").length;
   const headerSummary = useMemo(() => {
     const parts: string[] = [];
     // A running workflow is not a Subagents row, but the drawer is not idle.
     if (runningCount + workflowRunningCount) parts.push(`${runningCount + workflowRunningCount} running`);
     if (bgRunningCount) parts.push(`${bgRunningCount} bg`);
     if (backgroundGroups.active.length) parts.push(`${backgroundGroups.active.length} background`);
-    if (scheduleGroups.active.length) parts.push(`${scheduleGroups.active.length} scheduled`);
+    if (activeWaitCount) parts.push(`${activeWaitCount} waiting`);
+    if (failedWaitCount) parts.push(`${failedWaitCount} failed ${failedWaitCount === 1 ? "wait" : "waits"}`);
+    if (activeScheduleCount) parts.push(`${activeScheduleCount} scheduled`);
     if (scheduleGroups.earlier.length) parts.push(`${scheduleGroups.earlier.length} earlier`);
     if (completedCount) parts.push(`${completedCount} done`);
     if (!parts.length && subagents.length + managed.length) parts.push(`${subagents.length + managed.length} tracked`);
-    if (!parts.length) parts.push("idle");
+    // Waits that could not be read may still be running: that is not idle.
+    if (!parts.length) parts.push(waitsUnread ? "waits not refreshed" : "idle");
     return parts.join(" · ");
-  }, [backgroundGroups.active.length, completedCount, runningCount, workflowRunningCount, bgRunningCount, scheduleGroups.active.length, scheduleGroups.earlier.length, subagents.length, managed.length]);
+  }, [backgroundGroups.active.length, completedCount, runningCount, workflowRunningCount, bgRunningCount, activeWaitCount, failedWaitCount, waitsUnread, activeScheduleCount, scheduleGroups.earlier.length, subagents.length, managed.length]);
 
   const takeover = (snap: ChatSubagentSnapshot) => {
     setExpandedTaskId(null);
@@ -2261,9 +2315,17 @@ export function ChatSubagentsPanel({
   ]);
   const backgroundRunningCount = computerAway ? 0 : backgroundGroups.active.filter((item) => item.status === "running").length;
   const backgroundFailedCount = backgroundGroups.active.filter((item) => item.status === "failed").length;
-  const scheduleRunningCount = computerAway ? 0 : scheduleGroups.active.filter((item) => item.status === "running").length;
+  const scheduleRunningCount = computerAway ? 0 : scheduleGroups.active.filter((item) => item.kind === "schedule" && item.snapshot.status === "running").length;
   const shellRunningCount = computerAway ? 0 : shells.filter((shell) => shell.status === "running").length;
-  const scheduleFailedCount = scheduleGroups.active.filter((item) => item.status === "failed").length;
+  const scheduleFailedCount = scheduleGroups.active.filter(scheduleItemFailed).length;
+  // Scheduled is the resting state, so it gives way to running and failed work,
+  // as it does without waits. All of them together do not fit a narrow pane.
+  const scheduleHintParts = compactPaneHint([
+    { count: scheduleRunningCount, text: "running" },
+    { count: activeWaitCount, text: "waiting" },
+    { count: scheduleRunningCount || scheduleFailedCount ? 0 : activeScheduleCount, text: "scheduled" },
+    { count: scheduleFailedCount, text: "failed" },
+  ]);
 
   const stickyHeaders = variant === "pane";
 
@@ -2273,10 +2335,10 @@ export function ChatSubagentsPanel({
   const hasManaged = managed.length > 0;
   const hasWorkflowRuns = workflowTaskIds.size > 0;
   const hasBackground = healedBackgroundItems.length > 0;
-  const hasScheduled = scheduleItems.length > 0;
+  const hasScheduled = scheduleItems.length > 0 || eventWaits != null;
   const hasWatches = terminalWatches.length > 0;
   const hasTerminalsReadFailure = Boolean(shellsLoadFailure || terminalWatchesLoadFailure);
-  const hasAnything = Boolean(waitRows || teamCard) || hasGoal || hasTasks || hasSubagents || hasManaged || hasWorkflowRuns || shells.length > 0
+  const hasAnything = Boolean(teamCard) || hasGoal || hasTasks || hasSubagents || hasManaged || hasWorkflowRuns || shells.length > 0
     || hasTerminalsReadFailure || hasWatches || hasBackground || hasScheduled;
   const retryTerminalsRead = () => {
     if (shellsLoadFailure) onRetryShells?.();
@@ -2511,16 +2573,23 @@ export function ChatSubagentsPanel({
         />
       ) : null}
 
-      {waitRows}
-      {/* ── Schedule (schedule kinds only) ───────────────────────── */}
+      {/* ── Schedule (scheduled work and event waits) ────────────── */}
       {hasScheduled ? (
         <PaneScalableSection
           sectionKey="schedule" label="Schedule" tone="scheduled" cap={SCHEDULE_ACTIVE_CAP}
           hint={availability.isRowWaking("schedule")
             ? availability.wakingLabel
-            : paneSectionHint({ activeCount: scheduleGroups.active.length, runningCount: scheduleRunningCount, failedCount: scheduleFailedCount })}
+            : eventWaits
+              ? scheduleHintParts.full ? <FitText full={scheduleHintParts.full} compact={scheduleHintParts.compact} /> : null
+              : paneSectionHint({ activeCount: scheduleGroups.active.length, runningCount: scheduleRunningCount, failedCount: scheduleFailedCount })}
+          alwaysCollapsible={eventWaits != null}
+          notice={eventWaits?.failed ? (
+            <div className="px-2 pb-1.5">
+              <EventWaitsReadNotice hasRows={eventWaits.rows.length > 0} onRetry={eventWaits.refresh} />
+            </div>
+          ) : null}
           groups={scheduleGroups} capped={cappedSchedule} paneUi={paneUi} sticky={stickyHeaders}
-          extraHeaderAction={<>{onToggleSchedulesPaused ? (
+          extraHeaderAction={<>{onToggleSchedulesPaused && (schedulesPaused || scheduleItems.length > 0) ? (
             <button
               type="button"
               disabled={availability.isItemPending("schedule", "toggle-pause") || Boolean(availability.blockedReason)}
@@ -2537,21 +2606,27 @@ export function ChatSubagentsPanel({
             </button>
           ) : null}</>}
           idOf={(item) => item.id}
-          renderActiveRow={(item) => (
-            <ScheduledWorkRow
-              snapshot={item}
-              schedulesPaused={schedulesPaused}
-              onCancel={onCancelScheduledWork ? () => onCancelScheduledWork(item) : undefined}
-              onStop={
-                item.sourceTaskId && onStopBackgroundTask
-                  ? () => onStopBackgroundTask(item)
-                  : undefined
-              }
-            />
-          )}
-          renderEarlierRow={(item) => isFiredOneShotWakeup(item)
-            ? <ScheduleHistoryRow snapshot={item} />
-            : <ScheduledWorkRow snapshot={item} schedulesPaused={schedulesPaused} />}
+          renderActiveRow={(item) => {
+            if (item.kind === "wait") return <ChatEventWaitRow wait={item.wait} onCancel={() => eventWaits?.cancel(item.wait)} />;
+            const { snapshot } = item;
+            return (
+              <ScheduledWorkRow
+                snapshot={snapshot}
+                schedulesPaused={schedulesPaused}
+                onCancel={onCancelScheduledWork ? () => onCancelScheduledWork(snapshot) : undefined}
+                onStop={
+                  snapshot.sourceTaskId && onStopBackgroundTask
+                    ? () => onStopBackgroundTask(snapshot)
+                    : undefined
+                }
+              />
+            );
+          }}
+          renderEarlierRow={(item) => item.kind === "wait"
+            ? <ChatEventWaitRow wait={item.wait} onCancel={() => eventWaits?.cancel(item.wait)} />
+            : isFiredOneShotWakeup(item.snapshot)
+              ? <ScheduleHistoryRow snapshot={item.snapshot} />
+              : <ScheduledWorkRow snapshot={item.snapshot} schedulesPaused={schedulesPaused} />}
           onToggleCollapsed={() => toggleSection("schedule")} onToggleEarlier={() => toggleEarlier("schedule")}
           onClear={(ids) => clearEarlier("schedule", ids)} onRestore={() => restoreCleared("schedule")}
           onShowAll={() => setShowAll((current) => ({ ...current, schedule: true }))} showAll={showAll.schedule === true}

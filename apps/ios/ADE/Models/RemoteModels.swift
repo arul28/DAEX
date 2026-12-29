@@ -4319,6 +4319,10 @@ enum AgentChatNoticeKind: String, Codable, Equatable {
   /// machine (`status: "claude_root_full_access"`). Promoted so the timeline
   /// can draw the "Allow" control, not a dead sentence.
   case claudeRootFullAccess = "claude_root_full_access"
+  /// "Initializing Codex": the turn waits while its machine gets the agent for
+  /// the first time (`status: "agent_download"`). Promoted so the working line
+  /// can read it. It is progress, not history, so no row draws it.
+  case agentDownload = "agent_download"
 
   // The host's noticeKind union (see apps/desktop/src/shared/types/chat.ts) grows
   // over time. `system_notice.noticeKind` is a required, non-optional decode, so an
@@ -4367,6 +4371,7 @@ func normalizedSystemNoticeKind(from status: String?) -> AgentChatNoticeKind? {
   case AgentChatNoticeKind.ctoContextRefreshed.rawValue: return .ctoContextRefreshed
   case AgentChatNoticeKind.claudeRootFullAccess.rawValue: return .claudeRootFullAccess
   case AgentChatNoticeKind.modelFallback.rawValue: return .modelFallback
+  case AgentChatNoticeKind.agentDownload.rawValue: return .agentDownload
   case AgentChatNoticeKind.subagentAnswerUnsent.rawValue: return .subagentAnswerUnsent
   default: return nil
   }
@@ -8651,6 +8656,9 @@ struct ComputerUseArtifactSummary: Codable, Identifiable, Hashable {
   var reviewState: String?
   var workflowState: String?
   var reviewNote: String?
+  /// The computer has the record and not the file: a copy of the project that
+  /// syncs gets only the record. Nil when nobody said.
+  var fileIsGone: Bool? = nil
 }
 
 struct ComputerUseArtifactReviewMetadata: Codable, Equatable {

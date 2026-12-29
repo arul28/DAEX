@@ -9,8 +9,11 @@ import { compactSponsoredTailEvents, lastFinishedTurn, lastUserMessage } from ".
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
 import { ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, assertCliModelAllowed, ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, adeFreeUsageNow, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
-import { cloudChatFreeDefaultModelId, daexFreeModelSkipsBar, daexFreeModelsRunNow, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
+import { cloudChatFreeDefaultModelId, daexFreeModelSkipsBar, daexFreeModelsRunNow, freeModelEntry, isFreeModelId, zenFreeDefaultModelId } from "../../../shared/freeModels";
 import { confirmFreeModelSend } from "./freeModelSendConsent";
+import { FREE_MODELS_ADS_OFF_RETRY_MESSAGE } from "./adeFreeModelsRefusal";
+import { FreeModelsAdsOffCard } from "./FreeModelFailureRecovery";
+import { toastFreeModelsAdsOff } from "../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { msToNextBeat } from "../../lib/workBeat";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { sentenceCase } from "../../lib/format";
@@ -388,6 +391,7 @@ import {
   writeCloudTranscriptDiskCache,
   type CloudTranscriptDiskCacheEntry,
 } from "../../state/cloudTranscriptDiskCache";
+import { peekSharedWebDomainCache } from "../../webclient/sync/domainCache";
 import { isRemoteOrCloudChatSession } from "../../state/cloudTranscriptPrefetch";
 import { hasClippedLeadingAssistantMessage } from "../../../shared/chatSnapshotBoundary";
 import { ThreadEntityProvider } from "./threadEntities";
@@ -508,7 +512,7 @@ import { readWorkflowToolCallPlan, type ChatWorkflowScriptPlan } from "../../../
 import { isBareSessionMetaNudge } from "../../../shared/sessionMetaEvents";
 import { attachedShellNestParentId } from "../../../shared/sessionSpawnNesting";
 import { deriveChatSubagentSnapshotsIncremental, deriveTurnDiffSummaries, mergeManagedScheduledWorkSnapshots, sameTurnDiffSummaries, type ChatSubagentDerivation } from "./chatExecutionSummary";
-import { chatTaskListProgress, deriveChatTaskList } from "../../../shared/chatTaskList";
+import { chatTaskListProgress, chatTaskListStartedAt, deriveChatTaskList, isChatTaskListEvent } from "../../../shared/chatTaskList";
 import { usePopoutFrame } from "../popout/popoutChats";
 import { useChatPopout } from "../popout/useChatPopout";
 import { navigateToSpawnedChat } from "./spawnNavigation";
@@ -530,7 +534,8 @@ import { WORK_HEADER_ICON_BUTTON_CLASS } from "../work/WorkHeaderPaneToggles";
 import { deriveMissionSnapshot, missionHasContent } from "./chatMission";
 import { resolvePendingInputs, type DerivedPendingInput } from "./pendingInput";
 import { useTimedOutCard } from "./timedOutCard";
-import { noteHostTime } from "./hostClock";
+import { chatActionsAutoOpenDecision } from "./chatActionsAutoOpen";
+import { clockReading, hostTimeAt, noteHostAnswer, noteHostTime, subscribeHostClock } from "./hostClock";
 import { agentCardForRequest, askToRetryMessage } from "../../../shared/agentCard";
 import { deriveRuntimeState, userMessageVisibleText, type PendingSteerEntry } from "./chatRuntimeState";
 export { deriveRuntimeState, type PendingSteerEntry } from "./chatRuntimeState";
@@ -737,7 +742,8 @@ import { chatNoticeReducer, noticeForChat, shownChatNotice, type ChatNotice } fr
 import { chatQueueMachineKey, isCloudChatPin, isCloudPin, isSavedChatsPin, isSavedCopySummary, noteQueuedChatPicksSent, queuedSendSettings, savedChatComputerGone, savedChatLocation } from "../../state/cloudSavedChats";
 import { isCloudMacInstanceId, type CloudComputerOs } from "../../../shared/cloudMac";
 import { wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
-import { hasHeldAttachmentBytesInMemory, holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
+import { DraftComposerFit } from "./DraftComposerFit";
+import { hasHeldAttachmentBytesInMemory, holdAttachmentBytes, hydrateHeldAttachments, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
 import {
   buildAttachmentOrdinalIds,
   normalizeAttachmentOrdinalIds,
@@ -1140,6 +1146,7 @@ function routeLoginProvider(target: Pick<HarnessLaunchTarget, "harness" | "sourc
 function providerLoginMissing(provider: string, connection: AiProviderConnectionStatus | null | undefined): boolean {
   return providerSignInKnownBeforeSend(provider)
     && connection?.runtimeDetected === true
+    && connection.signInState !== "unknown"
     && (connection.authAvailable === false || connection.signInState === "signed-out")
     && connection.runtimeAvailable === false;
 }
@@ -2719,6 +2726,49 @@ function markChatHistoryRead(step: "asked" | "answered", detail: { resume: boole
   }
 }
 
+/**
+ * The list row is read more often than a closed chat's summary, so its level
+ * shows meanwhile (`rowReasoningEffort`), and the old one is not held.
+ */
+function withoutOldEffort(summary: AgentChatSessionSummary, rowEffort: string | null | undefined): AgentChatSessionSummary {
+  return rowEffort === undefined ? summary : { ...summary, reasoningEffort: undefined };
+}
+
+function peekWebDomainCachedSummary(
+  sessionId: string | null | undefined,
+  pin: OpenProjectBinding | null | undefined,
+): AgentChatSessionSummary | null {
+  if (!sessionId || pin?.kind !== "remote") return null;
+  const cache = peekSharedWebDomainCache();
+  if (!cache) return null;
+  const hit = cache.peek<AgentChatSessionSummary>({
+    machineKey: pin.targetId,
+    projectId: pin.projectId,
+    domain: "chatSummary",
+    subKey: sessionId,
+  });
+  return hit?.value?.sessionId === sessionId ? hit.value : null;
+}
+
+/**
+ * Total bytes are recomputed from the live entries on each write (one number
+ * per cached chat), so no running counter can drift. The list of entries is
+ * built only when the cache is over its limit: this runs on every flush of a
+ * retained chat.
+ */
+function evictAgentChatSessionViewCacheOverflow(): void {
+  let totalBytes = 0;
+  for (const entry of agentChatSessionViewCacheBySessionId.values()) totalBytes += entry.estimatedBytes;
+  if (totalBytes <= MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL) return;
+  const evictions = selectAgentChatSessionViewEvictions(
+    [...agentChatSessionViewCacheBySessionId].map(([id, entry]) => ({
+      sessionId: id,
+      estimatedBytes: entry.estimatedBytes,
+    })),
+  );
+  for (const evicted of evictions) removeAgentChatSessionViewCache(evicted);
+}
+
 function readAgentChatSessionViewCache(sessionId: string | null | undefined): AgentChatSessionViewCache | null {
   if (!AGENT_CHAT_VIEW_CACHE_ENABLED || !sessionId) return null;
   const inRam = agentChatSessionViewCacheBySessionId.get(sessionId);
@@ -2732,6 +2782,7 @@ function readAgentChatSessionViewCache(sessionId: string | null | undefined): Ag
   if (!onDisk) return null;
   const promoted = viewCacheFromDiskEntry(onDisk);
   agentChatSessionViewCacheBySessionId.set(sessionId, promoted);
+  evictAgentChatSessionViewCacheOverflow();
   // Seed the locked summary fallback from disk metadata so the composer shows
   // the last known model immediately instead of "Loading model…" until RPC lands.
   if (!lastLockedSessionSummaryById.has(sessionId)) {
@@ -2836,20 +2887,7 @@ function writeAgentChatSessionViewCache(
   // Persist remote/cloud chats to the bounded IndexedDB mirror (coalesced async)
   // so reopening after reload, project switch, or cloud sleep paints in 0 ms.
   syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
-  // Total bytes are recomputed from the live entries on each write (one number
-  // per cached chat), so no running counter can drift. The list of entries is
-  // built only when the cache is over its limit: this runs on every flush of a
-  // retained chat.
-  let totalBytes = 0;
-  for (const entry of agentChatSessionViewCacheBySessionId.values()) totalBytes += entry.estimatedBytes;
-  if (totalBytes <= MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL) return;
-  const evictions = selectAgentChatSessionViewEvictions(
-    [...agentChatSessionViewCacheBySessionId].map(([id, entry]) => ({
-      sessionId: id,
-      estimatedBytes: entry.estimatedBytes,
-    })),
-  );
-  for (const evicted of evictions) removeAgentChatSessionViewCache(evicted);
+  evictAgentChatSessionViewCacheOverflow();
 }
 
 /**
@@ -5640,6 +5678,7 @@ function AgentChatPaneContent({
   initialSessionSummary,
   lockSessionId,
   lockSessionProvider = null,
+  lockSessionReasoningEffort,
   runtimePin: hostRuntimePin,
   sessionTitleById,
   hideSessionTabs = false,
@@ -5717,6 +5756,12 @@ function AgentChatPaneContent({
    * switch frame.
    */
   lockSessionProvider?: AgentChatProvider | null;
+  /**
+   * Effort of `lockSessionId` from the host's row (`TerminalSessionSummary.reasoningEffort`),
+   * shown until the chat's summary is read. Null: the chat has none of its own.
+   * Omitted: the host does not know it.
+   */
+  lockSessionReasoningEffort?: string | null;
   /**
    * Host-resolved pin for a locked Work chat. When the Work tab already knows
    * the session's machine — including a sticky pin after the dropdown moved —
@@ -6100,7 +6145,13 @@ function AgentChatPaneContent({
     ?? (isWorkDraftComposer
       ? WORK_START_DRAFT_COMPANION_STATE_KEY
       : laneId ? `draft:${laneId}` : "draft");
-  const [sessions, setSessions] = useState<AgentChatSessionSummary[]>([]);
+  const [sessions, setSessions] = useState<AgentChatSessionSummary[]>(() => {
+    if (!lockSessionId) return [];
+    if (initialSessionSummary?.sessionId === lockSessionId) return [initialSessionSummary];
+    const remembered = lastLockedSessionSummaryById.get(lockSessionId)
+      ?? peekWebDomainCachedSummary(lockSessionId, hostRuntimePin ?? projectBinding);
+    return remembered ? [withoutOldEffort(remembered, lockSessionReasoningEffort)] : [];
+  });
   const [archivedSessions, setArchivedSessions] = useState<AgentChatSessionSummary[]>([]);
   // A locked pane re-selects its own chat on every streamed event.
   const [selectedSessionId, setSelectedSessionId] = useStateSkippingSameValue<string | null>(
@@ -6699,9 +6750,17 @@ function AgentChatPaneContent({
   /** `useFreeModelsDraft`'s ask at Send, written where the hook runs (the send callback is defined earlier). */
   const confirmCloudFreeModelSendRef = useRef<ReturnType<typeof useFreeModelsDraft>["confirmCloudFreeModelSend"] | null>(null);
   const askingChatFreeModelsConsentRef = useRef(false);
+  /**
+   * A send of this composer that stopped because ads are off: its message is
+   * still in the box, and `FreeModelsAdsOffCard` shows above it. `resend`
+   * sends it again, with what this one send carried.
+   */
+  const [freeModelsAdsOff, setFreeModelsAdsOff] = useState<{ draftKey: string; resend: () => void } | null>(null);
+  /** `onAdsOff`: how this caller says ads are off, instead of the toast. */
   const confirmExistingChatFreeModelConsent = useCallback(async (
     reviewConsent = false,
     stillWanted?: () => boolean,
+    onAdsOff: () => void = () => toastFreeModelsAdsOff(`${BRAND.NAME} Free Models need ads. Turn them on and try again, or pick another model.`),
   ): Promise<boolean> => {
     if (askingChatFreeModelsConsentRef.current) return false;
     const key = composerDraftStorageKeyRef.current;
@@ -6717,14 +6776,11 @@ function AgentChatPaneContent({
       askingChatFreeModelsConsentRef.current = false;
     }
     if (!current()) return false;
-    if (answer === "granted") return true;
-    if (answer === "declined") {
-      showToast({
-        tone: "info",
-        title: `${BRAND.NAME} Free Models are off`,
-        message: "Pick another model to send this message.",
-      });
+    if (answer === "granted") {
+      setFreeModelsAdsOff(null);
+      return true;
     }
+    if (answer === "declined") onAdsOff();
     return false;
   }, []);
   /** The open chat's lane kept without a computer, or null (written below, where the chat's binding exists). */
@@ -8011,6 +8067,16 @@ function AgentChatPaneContent({
   }), []);
   const answeredSummaryReadRef = useRef<{ sessionId: string; seq: number } | null>(null);
   /**
+   * The chat whose summary its computer has not confirmed since it came on
+   * screen: the one it had last time, one handed in, or one held while hidden.
+   * It shows, but a send does not carry its effort.
+   */
+  const [unconfirmedSummarySessionId, setUnconfirmedSummarySessionId] = useState<string | null>(() => (
+    lockedSingleSessionMode ? sessions[0]?.sessionId ?? null : null
+  ));
+  const unconfirmedSummarySessionIdRef = useRef(unconfirmedSummarySessionId);
+  unconfirmedSummarySessionIdRef.current = unconfirmedSummarySessionId;
+  /**
    * Whether the answer of a summary read may be shown: not after the answer of
    * a read that started later. Every summary read of the open chat asks here.
    * `answered` false: it failed, or a cached list answered it, so it keeps no other answer out.
@@ -8022,6 +8088,30 @@ function AgentChatPaneContent({
     return true;
   }, []);
   const [summaryGeneration, setSummaryGeneration] = useState<number | null>(null);
+  /** The effort the person picked here since the chat came on screen. A message names no other. */
+  const [pickedEffort, setPickedEffort] = useState<{ sessionId: string; effort: string | null } | null>(null);
+  const pickedEffortRef = useRef(pickedEffort);
+  pickedEffortRef.current = pickedEffort;
+  /** `saved` reached the chat's computer: from here the chat's own effort counts, also when it changes elsewhere. */
+  const retirePickedEffort = useCallback((saved: typeof pickedEffort) => {
+    setPickedEffort((picked) => (picked === saved ? null : picked));
+  }, []);
+  const holdUnconfirmedSummary = useCallback((sessionId: string) => {
+    setUnconfirmedSummarySessionId(sessionId);
+    // A pick saves at once, and then the chat's own effort counts. One made with
+    // a model or a preset that waits for Send is held only here.
+    const waitsForSend = isDeferredComposerModelSelection(
+      composerModelIdRef.current,
+      selectedSessionModelRef.current.modelId,
+      deferredComposerSessionIdRef.current,
+      sessionId,
+    ) || isPendingSessionRoutePick(
+      sessionRoutePickRef.current,
+      sessionId,
+      sessionsRef.current.find((session) => session.sessionId === sessionId)?.presetId,
+    );
+    if (!waitsForSend) setPickedEffort(null);
+  }, []);
   const summaryNotRead = (isRemoteChat || computerSlept) && summaryGeneration !== listGeneration;
   const proofNotRead = !renderedStateSnapshot || computerUseSnapshot?.generation !== listGeneration;
   const summaryNotReadRef = useRef(summaryNotRead);
@@ -8652,6 +8742,14 @@ function AgentChatPaneContent({
     lastViewedAtMs: number;
     openedAtMs: number;
   } | null>(null);
+  const unreadSince = useMemo(
+    () => (
+      unreadWindow && unreadWindow.sessionId === selectedSessionId
+        ? { sinceMs: unreadWindow.lastViewedAtMs, openedAtMs: unreadWindow.openedAtMs }
+        : null
+    ),
+    [selectedSessionId, unreadWindow],
+  );
   const promptHistoryJumpSequenceRef = useRef(0);
   const [promptHistoryJumpRequest, setPromptHistoryJumpRequest] = useState<{
     eventKey: string;
@@ -8671,7 +8769,7 @@ function AgentChatPaneContent({
   useEffect(() => {
     if (!selectedSessionId) {
       setUnreadWindow(null);
-      return;
+      return undefined;
     }
     const storageKey = `ade.chat.lastViewed.v1:${selectedSessionId}`;
     const openedAtMs = Date.now();
@@ -8699,13 +8797,6 @@ function AgentChatPaneContent({
       }
     };
   }, [selectedSessionId]);
-  // Memoized: the message list is memoized and a fresh object would re-render it on every keystroke.
-  const unreadSince = useMemo(
-    () => (unreadWindow && unreadWindow.sessionId === selectedSessionId
-      ? { sinceMs: unreadWindow.lastViewedAtMs, openedAtMs: unreadWindow.openedAtMs }
-      : null),
-    [selectedSessionId, unreadWindow],
-  );
   const dispatchedAuthRecoveryRef = useRef<Set<string>>(new Set());
   // The transcript is scanned for cited proof only while the computer is away.
   // After a wake the last list stays, so streamed text scans nothing.
@@ -9660,6 +9751,7 @@ function AgentChatPaneContent({
         setSessions((prev) => (prev.some((session) => session.sessionId === sessionId)
           ? prev.map((session) => (session.sessionId === sessionId ? live : session))
           : [...prev, live]));
+        setUnconfirmedSummarySessionId(null);
         noteLiveSummary(live, read);
         if (!unchanged(live)) {
           setError(CHANGED_WHILE_ASLEEP_MESSAGE);
@@ -9701,7 +9793,8 @@ function AgentChatPaneContent({
   // affordance, so the panel doesn't keep re-opening every time a new task or
   // subagent appears or the user navigates back to the chat. We only slide it in
   // on the first tracked action within a session — after that, opening is up to
-  // the user.
+  // the user. An action from before the chat came on screen counts as that
+  // first one and opens nothing (`chatActionsAutoOpenDecision`).
   // Persisted to localStorage so the suppression survives remounts.
   const chatActionsAutoOpenedSessionsRef = useRef<Set<string>>(new Set());
 
@@ -9713,11 +9806,53 @@ function AgentChatPaneContent({
     }
   }, []);
 
+  const markChatActionsAutoOpened = useCallback((sessionId: string) => {
+    if (chatActionsAutoOpenedSessionsRef.current.has(sessionId)) return;
+    chatActionsAutoOpenedSessionsRef.current.add(sessionId);
+    try {
+      window.localStorage.setItem(
+        getChatActionsAutoOpenStorageKey(sessionId),
+        encodeChatActionsAutoOpenRecord(Date.now()),
+      );
+    } catch {
+      /* best-effort persistence */
+    }
+  }, []);
+
+  // Closed by hand, also by opening a device viewer in its place: the first
+  // action to come must not open it again.
+  const dismissChatActions = useCallback(() => {
+    if (chatActionsOpen && selectedSessionId) markChatActionsAutoOpened(selectedSessionId);
+    setChatActionsOpen(false);
+  }, [chatActionsOpen, markChatActionsAutoOpened, selectedSessionId]);
+
+  // When the selected chat last came on screen, by this window's clock. A
+  // hidden or minimized window shows no chat.
+  const chatOnScreen = isTileVisible && documentVisible;
+  // On the clock that nobody sets: a new date must not move it.
+  const chatShownAtRef = useRef(0);
+  useEffect(() => {
+    chatShownAtRef.current = performance.now();
+  }, [chatOnScreen, selectedSessionId]);
+  // Another computer's stamps mean nothing here until it said its time. A
+  // cached transcript is on screen before that.
+  const hostClockMark = selectedSessionId ? chatHistoryConnectionMark(chatRuntimePin, selectedSessionId) : "";
+  const actionTimesReadable = useSyncExternalStore(
+    subscribeHostClock,
+    () => !isRemoteChat || hostTimeAt(selectedSessionId, hostClockMark, 0) !== null,
+  );
+  const historySettled = selectedSessionId != null
+    && settledLiveHistoryKeys.has(`${selectedSessionId}\0${chatRuntimePin?.key ?? ""}\0${hostClockMark}`);
+
   useEffect(() => {
     if (!selectedSessionId) {
       if (chatActionsOpen) setChatActionsOpen(false);
       return;
     }
+    // Decided once the chat is on screen: what started before then is past.
+    if (!chatOnScreen || !actionTimesReadable) return;
+    // For one commit of a switch the events are already the next chat's.
+    if (renderedSessionId !== selectedSessionId) return;
     const trackedActionCount = selectedSubagentSnapshots.length + selectedTaskCount + selectedScheduledWorkSnapshots.length;
     if (trackedActionCount === 0) {
       return;
@@ -9725,6 +9860,8 @@ function AgentChatPaneContent({
     if (chatActionsAutoOpenedSessionsRef.current.has(selectedSessionId)) {
       return;
     }
+    // Before the chat's history is read, an update can be the first sign of an old action.
+    if (!historySettled) return;
     try {
       if (hasChatActionsAutoOpenFired(window.localStorage, selectedSessionId)) {
         chatActionsAutoOpenedSessionsRef.current.add(selectedSessionId);
@@ -9733,27 +9870,22 @@ function AgentChatPaneContent({
     } catch {
       /* localStorage unavailable; fall back to in-memory ref */
     }
-    const markChatActionsAutoOpened = () => {
-      chatActionsAutoOpenedSessionsRef.current.add(selectedSessionId);
-      try {
-        window.localStorage.setItem(
-          getChatActionsAutoOpenStorageKey(selectedSessionId),
-          encodeChatActionsAutoOpenRecord(Date.now()),
-        );
-      } catch {
-        /* best-effort persistence */
-      }
-    };
     // The drawer always shows the agents section first, so an already-open
     // drawer already shows what the auto-open would show. Mark it and leave
     // the user where they are.
-    if (chatActionsOpen) {
-      markChatActionsAutoOpened();
-      return;
-    }
-    markChatActionsAutoOpened();
-    openChatActionsPane();
-  }, [chatActionsOpen, openChatActionsPane, selectedSessionId, selectedSubagentSnapshots.length, selectedScheduledWorkSnapshots.length, selectedTaskCount]);
+    markChatActionsAutoOpened(selectedSessionId);
+    if (chatActionsOpen) return;
+    const shownAtMs = Date.now() - (performance.now() - chatShownAtRef.current);
+    const decision = chatActionsAutoOpenDecision([
+      ...selectedSubagentSnapshots.map((item) => item.startedAt),
+      // The chat's own list names the real start of a schedule set up long ago.
+      ...selectedScheduledWorkSnapshots.map((item) => (
+        effectiveSelectedSession?.scheduledWork?.find((work) => work.id === item.id)?.createdAt ?? item.createdAt
+      )),
+      ...(selectedTaskCount > 0 ? [chatTaskListStartedAt(selectedEvents)] : []),
+    ], isRemoteChat ? hostTimeAt(selectedSessionId, hostClockMark, shownAtMs) ?? Number.NaN : shownAtMs);
+    if (decision === "live") openChatActionsPane();
+  }, [actionTimesReadable, chatActionsOpen, chatOnScreen, effectiveSelectedSession?.scheduledWork, historySettled, hostClockMark, isRemoteChat, markChatActionsAutoOpened, openChatActionsPane, renderedSessionId, selectedEvents, selectedSessionId, selectedSubagentSnapshots, selectedScheduledWorkSnapshots, selectedTaskCount]);
 
   const persistParallelLaunchState = useCallback(async (
     state: AgentChatParallelLaunchState | null,
@@ -9927,14 +10059,43 @@ function AgentChatPaneContent({
   // when it has none: the family's memory is the last pick in ANY chat, and
   // showing it there read as the chat's effort changing by itself (B14-34).
   const composerHasChat = Boolean(lockSessionId ?? selectedSessionId);
+  // An open chat's transcript can name its model seconds before its summary
+  // brings its effort. No level in that gap means "not read yet", not "Auto".
+  // A live summary always answers (null: none); a saved one can leave it out.
+  const summaryUnconfirmed = selectedSession != null && unconfirmedSummarySessionId === selectedSession.sessionId;
+  const lockSessionReasoningEffortRef = useRef(lockSessionReasoningEffort);
+  lockSessionReasoningEffortRef.current = lockSessionReasoningEffort;
+  const effortPicked = pickedEffort !== null
+    && pickedEffort.sessionId === selectedSessionId && pickedEffort.effort === reasoningEffort;
+  const sessionEffortUnread = composerHasChat
+    && reasoningEffort === null
+    && !effortPicked
+    && (!selectedSession || (selectedSession.reasoningEffort === undefined && (summaryNotRead || summaryUnconfirmed)));
+  // The row's effort stands in for display only: a send never carries it
+  // (`buildDeferredSessionUpdate`), since the row can trail the chat.
+  const rowReasoningEffort = sessionEffortUnread && lockSessionId === selectedSessionId
+    ? lockSessionReasoningEffort
+    : undefined;
+  const shownReasoningEffort = reasoningEffort ?? rowReasoningEffort ?? null;
+  // A summary kept from before can be older than another client's pick. A
+  // message names only a level picked here (its save can still be under way);
+  // with none named, the chat runs on its own.
+  const sessionEffortConfirmed = Boolean(selectedSession) && !sessionEffortUnread
+    && !summaryNotRead && !summaryUnconfirmed;
+  // A launch says which effort it runs on, and an away computer may never
+  // answer: both keep showing the model's default.
+  const reasoningEffortLoading = sessionEffortUnread
+    && rowReasoningEffort === undefined
+    && !chatLaunch
+    && !chatComputerAway;
   const effectiveReasoningEffort = useMemo(() => resolveDisplayedReasoningEffort({
     tiers: reasoningTiers,
-    explicitEffort: reasoningEffort,
+    explicitEffort: shownReasoningEffort,
     rememberedForFamily: !composerHasChat && reasoningDescriptor?.family
       ? getReasoningForFamily(reasoningDescriptor.family) ?? null
       : null,
     modelDefault: reasoningDescriptor?.defaultReasoningEffort ?? null,
-  }), [composerHasChat, getReasoningForFamily, reasoningEffort, reasoningDescriptor, reasoningTiers]);
+  }), [composerHasChat, getReasoningForFamily, reasoningDescriptor, reasoningTiers, shownReasoningEffort]);
   const localRuntimeState = useMemo(() => {
     const provider = selectedModelDesc?.authTypes.includes("local")
       ? (selectedModelDesc.family as LocalProviderFamily)
@@ -10050,7 +10211,7 @@ function AgentChatPaneContent({
     && activeProviderConnection
     && !activeProviderConnection.runtimeAvailable
     // ADE's copy is downloading, or downloads at this chat's first turn: an
-    // expected wait the chat shows itself ("Getting <agent> ready" on the
+    // expected wait the chat shows itself ("Initializing <agent>…" on the
     // turn), never a runtime problem with a Report button.
     && activeProviderConnection.runtimeDownloadPending !== true
     // ADE's copy is there and only the login is missing: the sign-in card in
@@ -10576,7 +10737,13 @@ function AgentChatPaneContent({
     )) {
       // A model picked in this chat is local until Send. Session permission
       // fields still describe the previous provider, so hydrating from them
-      // would snap the new model's picker back to its default.
+      // would snap the new model's picker back to its default. The chat keeps
+      // its effort over a model switch, so the box follows it until one is picked
+      // here. The control marks a level that the new model does not have.
+      if (session.reasoningEffort !== undefined && pickedEffortRef.current?.sessionId !== session.sessionId) {
+        composerEffortSessionIdRef.current = session.sessionId;
+        setReasoningEffort(session.reasoningEffort);
+      }
       return;
     }
     if (isPendingSessionRoutePick(sessionRoutePickRef.current, session.sessionId, session.presetId)) {
@@ -10659,15 +10826,29 @@ function AgentChatPaneContent({
   );
   const hasComputerUseSelectionChanged = false;
   const launchModeEditable = !selectedSessionId || selectedEvents.length === 0;
+  const rosterFallbackTitle = useMemo(() => {
+    const rowTitle = selectedChatRow?.title?.trim() || "";
+    if (rowTitle && rowTitle !== "New chat") return rowTitle;
+    const mappedTitle = selectedSessionId ? sessionTitleById?.get(selectedSessionId)?.trim() ?? "" : "";
+    return mappedTitle && mappedTitle !== "New chat" ? mappedTitle : null;
+  }, [selectedChatRow?.title, selectedSessionId, sessionTitleById]);
   const resolvedTitle = presentation?.title?.trim()
     || (surfaceMode === "resolver"
       ? "AI Resolver"
       : selectedSession
         ? chatSessionTitle(selectedSession)
-        // A launching chat has no session yet; its launch knows the title.
-        : chatLaunch?.title?.trim() || "New chat");
+        : effectiveSelectedSession
+          ? chatSessionTitle(effectiveSelectedSession)
+          : renderedSession
+            ? chatSessionTitle(renderedSession)
+            // Roster / Leads shelf already knows this thread's title on frame 1;
+            // never flash "New chat" while the summary RPC is in flight.
+            : rosterFallbackTitle
+              // A launching chat has no session yet; its launch knows the title.
+              || chatLaunch?.title?.trim()
+              || "New chat");
   const assistantLabel = presentation?.assistantLabel?.trim()
-    || resolveAssistantLabel(selectedModelDesc, selectedSession?.provider);
+    || resolveAssistantLabel(selectedModelDesc, selectedSession?.provider ?? lockSessionProvider);
   // In CLI mode the prompt starts a terminal session, so say which CLI it starts.
   const defaultMessagePlaceholder = isWorkCliLaunchDraft
     ? `Prompt to start the ${resolveAssistantLabel(selectedModelDesc, null) === "Assistant" ? "agent" : resolveAssistantLabel(selectedModelDesc, null)} CLI…`
@@ -11549,28 +11730,45 @@ function AgentChatPaneContent({
   ]);
 
   /** Reads "Send with Enter". With no project open, or while a cloud computer rests, the last answer (or the default) holds. */
+  const sendOnEnterUnreadRef = useRef(false);
+  /** The project the shown "Send with Enter" belongs to. */
+  const sendOnEnterProjectRef = useRef<string | null>(null);
   const readSendOnEnter = useCallback((isCurrent: () => boolean) => {
     const pin = chatRuntimePinRef.current;
     if (!projectRoot || isAccountAnsweredPin(pin) || chatComputerAwayRef.current) return;
+    sendOnEnterUnreadRef.current = true;
     void getProjectConfigCached({ projectRoot, pin })
       .then((snapshot) => {
-        if (isCurrent()) setSendOnEnter(snapshot.effective.ai?.chat?.sendOnEnter ?? true);
+        if (!isCurrent()) return;
+        // DAEX Web fills in a config with no file paths when the computer could
+        // not give its own: that is not an answer, so this project's last one holds.
+        const answered = Boolean(snapshot.paths?.sharedPath);
+        if (!answered && sendOnEnterProjectRef.current === projectRoot) return;
+        sendOnEnterProjectRef.current = projectRoot;
+        sendOnEnterUnreadRef.current = !answered;
+        setSendOnEnter(snapshot.effective.ai?.chat?.sendOnEnter ?? true);
       })
       .catch(() => {
-        // Keep the last answer.
+        // Keep the last answer. The next chat the pane shows reads it again.
       });
   }, [projectRoot]);
 
-  // The chat's computer woke up while the pane was open: nothing here asked it
-  // while it slept, so its sign-ins, models and "Send with Enter" are read now.
+  // The chat's computer woke up, or the pane moved from a chat whose computer
+  // is away to one whose is not: nothing here asked it yet, so its sign-ins,
+  // models and "Send with Enter" are read now. The other way round, the refresh
+  // asks nothing and drops what the computer of the chat before said.
   const awaySessionIdRef = useRef<string | null>(null);
   useEffect(() => {
-    const sleptFor = awaySessionIdRef.current;
+    const awayBefore = awaySessionIdRef.current;
     awaySessionIdRef.current = chatComputerAway ? selectedSessionId : null;
-    if (!sleptFor || chatComputerAway) return;
-    // Also for another chat, whose computer is awake: the pane has read no setting yet when it opened on this one.
-    readSendOnEnter(() => selectedSessionIdRef.current === selectedSessionId);
-    if (sleptFor === selectedSessionId) void refreshAvailableModels();
+    if (chatComputerAway) {
+      if (awayBefore !== selectedSessionId) void refreshAvailableModels();
+      return;
+    }
+    if (awayBefore || sendOnEnterUnreadRef.current) {
+      readSendOnEnter(() => selectedSessionIdRef.current === selectedSessionId);
+    }
+    if (awayBefore) void refreshAvailableModels();
   }, [chatComputerAway, readSendOnEnter, refreshAvailableModels, selectedSessionId]);
 
   useEffect(() => {
@@ -11717,9 +11915,15 @@ function AgentChatPaneContent({
     let readFailed = false;
     let readLive = false;
     const read = beginListRead();
-    if (!options?.force && !seededInitialSummaryRef.current && initialSessionSummary?.sessionId === lockSessionId) {
+    // An opening read brings the summary too, and can have started before this.
+    let answerSeq = read.seq;
+    const summaryConfirmed = sessionsRef.current[0]?.sessionId === lockSessionId
+      && unconfirmedSummarySessionIdRef.current !== lockSessionId;
+    if (!options?.force && !seededInitialSummaryRef.current && !summaryConfirmed && initialSessionSummary?.sessionId === lockSessionId) {
       summary = initialSessionSummary;
       seededInitialSummaryRef.current = true;
+      // The one handed in can be an old list row: ask the chat's computer too.
+      if (!read.away) void refreshLockedSessionSummaryRef.current({ force: true }).catch(() => undefined);
     } else {
       try {
         summary = await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), async (chatPin) => {
@@ -11727,7 +11931,12 @@ function AgentChatPaneContent({
             clearCachedBundledSummary(lockSessionId, chatPin);
           } else {
             const bundled = await consumePendingOpenBundleSummary(lockSessionId, chatPin);
-            if (bundled.hit) return bundled.summary;
+            const last = answeredSummaryReadRef.current;
+            // One older than the answer on screen says nothing new: ask again.
+            if (bundled.hit && !(last?.sessionId === lockSessionId && last.seq > bundled.seq)) {
+              answerSeq = bundled.seq;
+              return bundled.summary;
+            }
           }
           return agentChatApiRef.current.getSummary({ sessionId: lockSessionId }, chatPin);
         });
@@ -11740,7 +11949,7 @@ function AgentChatPaneContent({
     // The pane moved to another chat (or unmounted) while this read was in
     // flight; its answer belongs to nobody on screen now.
     if (lockedSummarySessionRef.current !== lockSessionId) return summary;
-    if (!takeSummaryRead(lockSessionId, read, summary != null)) return summary;
+    if (!takeSummaryRead(lockSessionId, { seq: answerSeq }, summary != null)) return summary;
 
     // The summary is the only source of this chat's title and model. A failed
     // read (the brain restarting, a slow warm-up) keeps the summary already
@@ -11751,7 +11960,11 @@ function AgentChatPaneContent({
     if (summary) {
       resetLockedSummaryRetry();
       rememberLockedSessionSummary(summary);
-      if (readLive) noteLiveSummary(summary, read);
+      if (readLive) {
+        // A hidden chat takes no live changes, so its answer is soon old.
+        if (isTileVisibleRef.current) setUnconfirmedSummarySessionId(null);
+        noteLiveSummary(summary, read);
+      }
     } else if (!keepHeld) {
       lastLockedSessionSummaryById.delete(lockSessionId);
       // Its machine says, past the confirm window, that the chat is gone: a
@@ -11807,6 +12020,25 @@ function AgentChatPaneContent({
   }, [lockSessionId, runLockedSessionSummaryRead]);
   const refreshLockedSessionSummaryRef = useRef(refreshLockedSessionSummary);
   refreshLockedSessionSummaryRef.current = refreshLockedSessionSummary;
+  const summaryHiddenRef = useRef(false);
+  const refreshedGenerationRef = useRef<number | null>(null);
+  const computerSleptRef = useRef(computerSlept);
+  computerSleptRef.current = computerSlept;
+  useEffect(() => {
+    if (!lockSessionId) return;
+    if (!isTileVisible) {
+      summaryHiddenRef.current = true;
+      holdUnconfirmedSummary(lockSessionId);
+    } else if (summaryHiddenRef.current) {
+      summaryHiddenRef.current = false;
+      // A read from before can miss a change made while it was hidden.
+      takeSummaryRead(lockSessionId, beginListRead(), true);
+      // Back from a time away: the read of the new generation asks (below).
+      const { generation, away } = listReadRef.current;
+      if (computerSleptRef.current && !away && refreshedGenerationRef.current !== generation) return;
+      void refreshLockedSessionSummaryRef.current({ force: true }).catch(() => undefined);
+    }
+  }, [beginListRead, holdUnconfirmedSummary, isTileVisible, lockSessionId, takeSummaryRead]);
   // Set during render, so a read in flight across a chat switch is already
   // stale by the time it resolves, even before the effects below run.
   lockedSummarySessionRef.current = lockSessionId ?? null;
@@ -12527,9 +12759,10 @@ function AgentChatPaneContent({
             });
           const read = async () => {
             markChatHistoryRead("asked", { resume: resume !== null });
+            const askedAt = clockReading();
             const snapshot = await readSnapshot(resume);
             markChatHistoryRead("answered", { resume: resume !== null, events: snapshot?.events?.length ?? 0 });
-            return { snapshot, summary: bundledSummarySeen ? bundledSummaryValue : undefined };
+            return { snapshot, askedAt, summary: bundledSummarySeen ? bundledSummaryValue : undefined };
           };
           const result = historyPin?.kind === "remote" && !isBoundScopePane && options?.skipIfInFlight
             ? await shareOpeningHistory(JSON.stringify([account?.generation, historyRouteKey, connectionMark, sessionId, resume]), read)
@@ -12541,6 +12774,7 @@ function AgentChatPaneContent({
           }
           let snapshot: AgentChatEventHistorySnapshot = result.snapshot;
           noteHostTime(sessionId, snapshot?.capturedAt);
+          noteHostAnswer(sessionId, connectionMark, result.askedAt, snapshot?.capturedAt);
           if (resume && snapshot?.sessionId === sessionId && snapshot.resumedFromOffset === resume.offset) {
             // The delta opens with the last event this pane already had; if that
             // seam is gone (the view was trimmed or replaced meanwhile), read
@@ -13320,17 +13554,25 @@ function AgentChatPaneContent({
     if (!lockedSingleSessionMode || !lockSessionId) return;
     if (initialSessionSummary?.sessionId !== lockSessionId) {
       // No summary handed in: show the one this chat had last time it was
-      // open until the fresh read lands, so its model is known meanwhile.
-      const remembered = lastLockedSessionSummaryById.get(lockSessionId);
+      // open (from RAM or persistent Web IndexedDB cache) until the fresh read
+      // lands, so its title and model paint on frame 1.
+      const remembered = lastLockedSessionSummaryById.get(lockSessionId)
+        ?? peekWebDomainCachedSummary(lockSessionId, chatRuntimePinRef.current);
       if (remembered) {
-        setSessions((prev) => (prev[0]?.sessionId === lockSessionId ? prev : [remembered]));
+        rememberLockedSessionSummary(remembered);
+        if (sessionsRef.current[0]?.sessionId !== lockSessionId) holdUnconfirmedSummary(lockSessionId);
+        const held = withoutOldEffort(remembered, lockSessionReasoningEffortRef.current);
+        setSessions((prev) => (prev[0]?.sessionId === lockSessionId ? prev : [held]));
       }
       return;
     }
+    // A later list row can be older than what the chat's computer said since.
+    if (sessionsRef.current[0]?.sessionId === lockSessionId && unconfirmedSummarySessionIdRef.current !== lockSessionId) return;
+    holdUnconfirmedSummary(lockSessionId);
     setSessions((prev) => reuseStructurallyEqualArray([initialSessionSummary], prev));
     draftSelectionLockedRef.current = false;
     setSelectedSessionId(lockSessionId);
-  }, [initialSessionSummary, lockSessionId, lockedSingleSessionMode, setSelectedSessionId]);
+  }, [holdUnconfirmedSummary, initialSessionSummary, lockSessionId, lockedSingleSessionMode, setSelectedSessionId]);
 
   useLayoutEffect(() => {
     const nextInitialSessionId = initialSessionId ?? null;
@@ -13510,16 +13752,18 @@ function AgentChatPaneContent({
     return draftStore.subscribe(onDraft);
   }, [draftStore, isTileActive, selectedSessionId, selectedSessionModelId, turnActive]);
 
+  // Project/machine-level boot: `sendOnEnter` and the model catalog belong to
+  // the project/runtime, not to an individual thread. Keeping this separate
+  // from `lockSessionId` / `refreshSessions` prevents every thread switch in
+  // Work from re-firing `projectConfig` and `ai.getStatus` RPCs.
   useEffect(() => {
     let cancelled = false;
 
-    const boot = async () => {
-      const hasRenderableSession = Boolean(selectedSessionIdRef.current || lockSessionId || initialSessionSummary);
-      setLoading(!hasRenderableSession);
+    const bootProject = async () => {
       // Only re-gate preferences when there is genuinely something to wait for:
       // a different project root, or a cold model catalog. Re-running this
-      // effect for the same project (a remount, or a `refreshSessions` identity
-      // change) used to blank `preferencesReady` and re-block the composer.
+      // effect for the same project (a remount, or a new machine) must not
+      // blank `preferencesReady` and re-block the composer.
       const projectRootChanged = preferencesProjectRootRef.current !== projectRoot;
       preferencesProjectRootRef.current = projectRoot;
       if (projectRootChanged || !hasWarmChatModelCatalog(projectRoot)) {
@@ -13527,8 +13771,50 @@ function AgentChatPaneContent({
       }
       // On a live remote chat open, yield one microtask so the sibling
       // `loadHistory` effect in this same commit starts `chat.openBundle` and
-      // registers its pending seeds for `aiStatus`, `projectConfig`,
-      // `slashCommands`, and `summary` before `boot()` fires standalone RPCs.
+      // registers its pending seeds for `projectConfig` and `summary` before
+      // standalone RPCs fire.
+      const bootPin = chatRuntimePinRef.current;
+      if (
+        (isTileVisibleRef.current || preloadHistory)
+        && Boolean(selectedSessionIdRef.current || lockedSummarySessionRef.current)
+        && bootPin?.kind === "remote"
+        && !isAccountAnsweredPin(bootPin)
+      ) {
+        await Promise.resolve();
+        if (cancelled) return;
+      }
+      // Fire-and-forget: this snapshot only feeds `sendOnEnter`, so awaiting it
+      // put a config round trip in front of the model catalog on every boot.
+      // Don't auto-restore model — user must pick one explicitly each session.
+      readSendOnEnter(() => !cancelled);
+
+      const modelsRefresh = refreshAvailableModels().catch(() => []);
+      // The readiness gate is the FIRST refresh for this project root; later
+      // mounts still run their own refresh for state, but wait on the settled
+      // one so they are ready in a microtask.
+      const modelsReadinessGate = rememberChatBootModelRefresh(projectRoot, modelsRefresh);
+      try {
+        await modelsReadinessGate;
+      } finally {
+        if (!cancelled) {
+          setPreferencesReady(true);
+        }
+      }
+    };
+
+    void bootProject();
+    return () => {
+      cancelled = true;
+    };
+  }, [projectRoot, readSendOnEnter, refreshAvailableModels]);
+
+  // Session summary refresh on mount or thread switch.
+  useEffect(() => {
+    let cancelled = false;
+
+    const bootSessions = async () => {
+      const hasRenderableSession = Boolean(selectedSessionIdRef.current || lockSessionId || initialSessionSummary);
+      setLoading(!hasRenderableSession);
       const bootPin = chatRuntimePinRef.current;
       if (
         (isTileVisibleRef.current || preloadHistory)
@@ -13539,39 +13825,20 @@ function AgentChatPaneContent({
         await Promise.resolve();
         if (cancelled) return;
       }
-      // Fire-and-forget: this snapshot only feeds `sendOnEnter`, so awaiting it
-      // put a config round trip in front of the session list AND the model
-      // catalog on every single boot.
-      // Don't auto-restore model — user must pick one explicitly each session
-      readSendOnEnter(() => !cancelled);
-
-      const sessionsRefresh = refreshSessions().catch(() => undefined);
-      const modelsRefresh = refreshAvailableModels().catch(() => []);
-      // The readiness gate is the FIRST refresh for this project root; later
-      // mounts still run their own refresh for state, but wait on the settled
-      // one so they are ready in a microtask.
-      const modelsReadinessGate = rememberChatBootModelRefresh(projectRoot, modelsRefresh);
       try {
-        await sessionsRefresh;
+        await refreshSessions().catch(() => undefined);
       } finally {
         if (!cancelled) {
           setLoading(false);
         }
       }
-      try {
-        await modelsReadinessGate;
-      } finally {
-        if (!cancelled) {
-          setPreferencesReady(true);
-        }
-      }
     };
 
-    void boot();
+    void bootSessions();
     return () => {
       cancelled = true;
     };
-  }, [initialSessionSummary, lockSessionId, projectRoot, readSendOnEnter, refreshAvailableModels, refreshSessions]);
+  }, [initialSessionSummary, lockSessionId, projectRoot, refreshSessions]);
 
   // "Send with Enter" applies to a chat that is already open.
   useEffect(() => {
@@ -14453,7 +14720,6 @@ function AgentChatPaneContent({
   // Once per time away, when the computer is back: the summary, the proof and
   // the transcript are read again. The generation says so, not the connection's
   // time, which a relay can keep through a sleep.
-  const refreshedGenerationRef = useRef<number | null>(null);
   useEffect(() => {
     if (!computerSlept || chatActionsAway || !isTileVisible || !readableSessionId) return;
     if (refreshedGenerationRef.current === listGeneration) return;
@@ -14546,6 +14812,10 @@ function AgentChatPaneContent({
                 if (!isParentVisibleTranscriptEnvelope(envelope)) return;
                 if (envelope.event.type === "session_meta_updated" && envelope.event.historyInvalidated) {
                   invalidateRecentChatHistoryEvents(retainedBinding.key, envelope.sessionId);
+                }
+                // An opening read still out brings the summary from before the change.
+                if (envelope.event.type === "session_meta_updated" && envelope.event.reasoningEffort !== undefined) {
+                  clearCachedBundledSummary(envelope.sessionId, retainedBinding);
                 }
                 listener(envelope);
               }, retainedBinding, {
@@ -15142,15 +15412,18 @@ function AgentChatPaneContent({
   // Upgrade an already queued refresh too. The session list cache can still
   // describe the previous timer when the new one is armed in the same turn.
   const forceScheduleReadRef = useRef(false);
+  // Read when the timer fires: it can outlive a switch to another chat.
+  const refreshSessionsRef = useRef(refreshSessions);
+  refreshSessionsRef.current = refreshSessions;
   const scheduleSessionsRefresh = useCallback(() => {
     if (refreshSessionsTimerRef.current != null) return;
     refreshSessionsTimerRef.current = window.setTimeout(() => {
       refreshSessionsTimerRef.current = null;
       const force = forceScheduleReadRef.current;
       forceScheduleReadRef.current = false;
-      void refreshSessions({ force }).catch(() => {});
+      void refreshSessionsRef.current({ force }).catch(() => {});
     }, 120);
-  }, [refreshSessions]);
+  }, []);
 
   // The open hold (`openPaintHoldRef`). It starts in the commit that shows a
   // chat and ends in the task after the frame that draws its transcript, or
@@ -15203,13 +15476,16 @@ function AgentChatPaneContent({
     };
   }, [isTileVisible, renderedSessionId, selectedChatCold]);
 
-  const refreshAfterScheduleChange = (sessionId: string) => {
-    // Older reads must not undo the confirmed mutation before refresh.
-    takeSummaryRead(sessionId, beginListRead(), true);
+  const refreshAfterChatChange = (sessionId: string) => {
+    // Older reads must not undo the confirmed change before refresh.
+    if (selectedSessionIdRef.current === sessionId) takeSummaryRead(sessionId, beginListRead(), true);
+    clearCachedBundledSummary(sessionId, chatRuntimePinRef.current);
     invalidateCurrentChatSessionList();
     forceScheduleReadRef.current = true;
     scheduleSessionsRefresh();
   };
+  const refreshAfterChatChangeRef = useRef(refreshAfterChatChange);
+  refreshAfterChatChangeRef.current = refreshAfterChatChange;
 
   const patchSessionSummary = useCallback((
     sessionId: string,
@@ -15436,7 +15712,11 @@ function AgentChatPaneContent({
         if (meta.model !== undefined) summaryPatch.model = meta.model;
         if (meta.modelId !== undefined) summaryPatch.modelId = meta.modelId ?? undefined;
         if (meta.presetId !== undefined) summaryPatch.presetId = meta.presetId ?? undefined;
-        if (meta.reasoningEffort !== undefined) summaryPatch.reasoningEffort = meta.reasoningEffort;
+        if (meta.reasoningEffort !== undefined) {
+          summaryPatch.reasoningEffort = meta.reasoningEffort;
+          // A summary read sent before this change still names the old level.
+          if (envelope.sessionId === selectedSessionIdRef.current) refreshAfterChatChangeRef.current(envelope.sessionId);
+        }
         if (meta.fellBackToModelId !== undefined) summaryPatch.fellBackToModelId = meta.fellBackToModelId;
         if (Object.keys(summaryPatch).length > 0) {
           patchSessionSummary(envelope.sessionId, summaryPatch);
@@ -16615,9 +16895,10 @@ function AgentChatPaneContent({
     const retryModel = options?.retryModelId || selectedSessionModelRef.current.modelId || composerModelIdRef.current;
     const freeModelOnRetry = isAdeFreeModelId(retryModel) || (!retryModel && options?.reviewConsent);
     const retryAccount = accountReadStamp();
-    if (freeModelOnRetry && !(await confirmExistingChatFreeModelConsent(options?.reviewConsent))) {
+    let adsOff = false;
+    if (freeModelOnRetry && !(await confirmExistingChatFreeModelConsent(options?.reviewConsent, undefined, () => { adsOff = true; }))) {
       rejectAuthRetry(sessionId);
-      return null;
+      return adsOff ? FREE_MODELS_ADS_OFF_RETRY_MESSAGE : null;
     }
     const events = readVisibleTranscript();
     let userEvent = failedTurnId ? findUserMessageForTurn(events, failedTurnId) : null;
@@ -19539,6 +19820,8 @@ function AgentChatPaneContent({
     );
   }, [buildDraftLaunchSnapshotForCurrentState, copyPromptForLaunch, launchDraftIntoNewLane, modelId]);
 
+  /** The newest `launchDraftSession`, for a send that goes again after ads are on. */
+  const launchDraftSessionRef = useRef<((kind: DraftLaunchKind, mode: DraftLaunchMode, homeCloud?: HomeCloudLaunchOptions | null) => Promise<void>) | null>(null);
   const launchDraftSession = useCallback(async (
     kind: DraftLaunchKind,
     mode: DraftLaunchMode,
@@ -19705,19 +19988,17 @@ function AgentChatPaneContent({
         stillWanted: () => paneMountedRef.current && composerDraftStorageKeyRef.current === key
           && composerModelIdRef.current === modelBeforeConsent && liveDraftRef.current === draftBeforeConsent
           && attachmentsRef.current === filesBeforeConsent && isAccountReadCurrent(originAtSend.account),
-        onNoFreeModel: () => {
-          // No free model to fall back on: point at the two ways forward
-          // instead of a bare "Select a model" with nothing to select.
-          showToast({
-            tone: "info",
-            title: "No free model is open right now",
-            message: "Add an API key or sign in to a provider.",
-            actions: [{ label: "Open AI settings", onClick: openHarnessSettings }],
-          });
-        },
+        onAdsOff: () => setFreeModelsAdsOff({
+          draftKey: key,
+          resend: () => {
+            // The copy's destination was already confirmed for this message.
+            draftCopyConfirmedRef.current = copyConfirmed;
+            void launchDraftSessionRef.current?.(kind, mode, homeCloud);
+          },
+        }),
       });
       if (!confirmed) return;
-      snapshot = confirmed;
+      setFreeModelsAdsOff(null);
     }
     if (copyTarget) {
       // The project is copied by the launch itself, so only where it goes is settled here.
@@ -19832,7 +20113,14 @@ function AgentChatPaneContent({
           return;
         }
         if (isWebClientMode()) {
-          const refusal = webCloudDraftRefusal(prepareDraftLaunch(snapshot).selectedAttachments);
+          const { selectedAttachments } = prepareDraftLaunch(snapshot);
+          // After a reload the files are in the stored copy, not in memory yet.
+          await hydrateHeldAttachments(selectedAttachments);
+          if (!paneMountedRef.current) {
+            draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
+            return;
+          }
+          const refusal = webCloudDraftRefusal(selectedAttachments);
           if (refusal) {
             draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
             setError({ message: refusal, kind: "status" });
@@ -20062,6 +20350,7 @@ function AgentChatPaneContent({
     workDraftProjectStateKey,
   ]);
 
+  launchDraftSessionRef.current = launchDraftSession;
   const launchDraftChat = useCallback(
     (mode: DraftLaunchMode, homeCloud: HomeCloudLaunchOptions | null = null) => launchDraftSession("chat", mode, homeCloud),
     [launchDraftSession],
@@ -21737,12 +22026,14 @@ function AgentChatPaneContent({
    * it read before its first await, so a chat opened meanwhile cannot lend
    * this one its controls. `whole` writes every field instead of the change
    * from the chat's summary, for a summary an unfinished switch made stale.
+   * `unfinishedSwitch` says that it is one: the effort is then the pick's too.
    */
   const buildDeferredSessionUpdate = useCallback((
     sessionId: string,
     nativeControls: NativeControlState = nativeControlsRef.current,
     whole = false,
     routePickOverride?: typeof sessionRoutePickRef.current,
+    unfinishedSwitch = false,
   ) => {
     // A pick can move the chat onto a preset or off one, which the model id
     // alone cannot show: the row can already name the model while the
@@ -21759,10 +22050,10 @@ function AgentChatPaneContent({
     const pickedWithoutSessionModel = !selectedSessionModelId
       && Boolean(modelId)
       && deferredComposerSessionIdRef.current === sessionId;
-    const modelChanged = (whole && Boolean(modelId))
-      || (Boolean(selectedSessionModelId) && selectedSessionModelId !== modelId)
+    const modelPicked = (Boolean(selectedSessionModelId) && selectedSessionModelId !== modelId)
       || pickedWithoutSessionModel
       || routeChanged;
+    const modelChanged = modelPicked || (whole && Boolean(modelId));
     const fastModeChanged = whole
       || (selectedSession?.fastMode === true) !== fastMode
       || (selectedSession?.fastTier === "ultrafast") !== (fastMode && fastTier === "ultrafast");
@@ -21774,9 +22065,13 @@ function AgentChatPaneContent({
     // so what runs is what the person sees.
     // Only this chat's own summary can say it has no level: one still
     // loading (or another chat's) must not let the default overwrite it.
-    const summaryLoaded = selectedSession?.sessionId === sessionId;
+    const summaryLoaded = selectedSession?.sessionId === sessionId && sessionEffortConfirmed;
     const sessionEffort = summaryLoaded ? selectedSession?.reasoningEffort ?? null : null;
-    const sendEffort = reasoningEffort ?? (summaryLoaded && sessionEffort === null ? effectiveReasoningEffort : null);
+    const sendEffort = effortPicked || sessionEffortConfirmed || unfinishedSwitch
+      // An unfinished switch can have dropped the level the control still shows.
+      ? reasoningEffort ?? (unfinishedSwitch ? shownReasoningEffort : null)
+        ?? (summaryLoaded && sessionEffort === null ? effectiveReasoningEffort : null)
+      : null;
     const reasoningChanged = sendEffort !== null && (
       whole
       || sessionEffort !== sendEffort
@@ -21807,7 +22102,7 @@ function AgentChatPaneContent({
           : {}),
       },
     };
-  }, [effectiveReasoningEffort, fastMode, fastTier, modelId, reasoningEffort, reasoningTiers, selectedSession, selectedSessionModelId, sessionProvider]);
+  }, [effectiveReasoningEffort, fastMode, fastTier, modelId, reasoningEffort, reasoningTiers, selectedSession, selectedSessionModelId, effortPicked, sessionEffortConfirmed, sessionProvider, shownReasoningEffort]);
 
   /**
    * Sends the composer's text to an ADE Cloud chat whose computer is gone,
@@ -21943,7 +22238,8 @@ function AgentChatPaneContent({
     // pick compares against is stale: the pick writes its whole state, and it
     // replaces that switch even when it goes back to the stored model.
     const afterUnfinishedSwitch = newest.has(sessionId);
-    const { modelChanged, update } = buildDeferredSessionUpdate(sessionId, nativeControlsRef.current, afterUnfinishedSwitch);
+    const { modelChanged, update } = buildDeferredSessionUpdate(sessionId, nativeControlsRef.current, afterUnfinishedSwitch, undefined, afterUnfinishedSwitch);
+    const effortPick = pickedEffortRef.current;
     if (!modelChanged) return;
     const routePick = sessionRoutePickRef.current;
     // The chat's machine as the pick rendered, kept for the queued write.
@@ -21978,6 +22274,7 @@ function AgentChatPaneContent({
         if (latestComposerPick.current === pick && renderSelectedSessionIdRef.current === sessionId) {
           if (deferredComposerSessionIdRef.current === sessionId) deferredComposerSessionIdRef.current = null;
           setSessionRoutePick((current) => current === routePick ? null : current);
+          retirePickedEffort(effortPick);
         }
       })
       .catch((switchError: unknown) => {
@@ -22165,7 +22462,12 @@ function AgentChatPaneContent({
     const sameDraft = () => !submitInFlightRef.current && !rootAppStoreApi.getState().projectTransition
       && (!selectedSessionId || !sendingByChatRef.current.has(selectedSessionId) || (goingOut && !waitsForMore))
       && stripPendingAttachmentTokens(draftStore.get()) === draft && !composerAttachmentsOrContextChanged();
-    const confirmDraftConsent = () => confirmExistingChatFreeModelConsent(false, sameDraft);
+    const adsOffDraftKey = composerDraftStorageKeyRef.current;
+    const showAdsOff = () => setFreeModelsAdsOff({
+      draftKey: adsOffDraftKey,
+      resend: () => { void submitRef.current(activeTurnDispatchMode, homeCloud); },
+    });
+    const confirmDraftConsent = () => confirmExistingChatFreeModelConsent(false, sameDraft, showAdsOff);
     // A launch or sleeping computer takes the message before the live send
     // path below. Check the model that will actually receive it, including a
     // pending switch away from a Free Model. Drafts have their own fallback.
@@ -23538,6 +23840,8 @@ function AgentChatPaneContent({
         // Only this chat's picks: the pane may show another chat by now.
         if (deferredComposerSessionIdRef.current === updateSessionId) deferredComposerSessionIdRef.current = null;
         setSessionRoutePick((current) => (current?.sessionId === updateSessionId ? null : current));
+        // The pick from when Send was pressed: another chat can be open by now.
+        if (effortPicked) retirePickedEffort(pickedEffort);
         void refreshSessions().catch(() => {});
       } else if (!sessionId) {
         // No session yet — create one. The empty-state composer holds the
@@ -23775,7 +24079,8 @@ function AgentChatPaneContent({
             ...threadCommentSendFields,
             attachments: selectedAttachments,
             contextAttachments: selectedContextAttachments,
-            reasoningEffort,
+            // Left out, the chat keeps its own level: the one it was made with, or has now.
+            ...(effortPicked ? { reasoningEffort } : {}),
             executionMode: launchModeEditable ? executionMode : null,
             interactionMode: sendInteractionMode,
             ...(sessionProvider === "cursor" ? { runtime: cursorRuntime } : {}),
@@ -24243,6 +24548,9 @@ function AgentChatPaneContent({
     return steerResult;
   }, [
     confirmExistingChatFreeModelConsent,
+    effortPicked,
+    pickedEffort,
+    retirePickedEffort,
     setChatSending,
     buildDeferredSessionUpdate,
     countSentMessages,
@@ -24664,11 +24972,15 @@ function AgentChatPaneContent({
       if (modelId !== composerModelIdRef.current) return "The selected model changed. Retry with the new model.";
       const retryPin = chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current);
       const deferred = buildDeferredSessionUpdate(selectedSessionId, nativeControlsRef.current);
+      const effortPick = pickedEffortRef.current;
       // A preset is written by id alone. A routine skips resendLastUserMessage,
       // and a model switch can itself release work, so check before either.
       const retryModelId = deferred.modelChanged ? modelId : selectedSessionModelRef.current.modelId || modelId;
       if ((deferred.modelChanged || scheduleId) && isAdeFreeModelId(retryModelId)) {
-        if (!(await confirmExistingChatFreeModelConsent(reviewConsent))) return null;
+        let adsOff = false;
+        if (!(await confirmExistingChatFreeModelConsent(reviewConsent, undefined, () => { adsOff = true; }))) {
+          return adsOff ? FREE_MODELS_ADS_OFF_RETRY_MESSAGE : null;
+        }
         reviewConsent = false;
         if (freeModelSendSeenRef.current) await noteFreeModelChatSend(selectedSessionId);
         if (selectedSessionId !== renderSelectedSessionIdRef.current || modelId !== composerModelIdRef.current) return null;
@@ -24688,6 +25000,7 @@ function AgentChatPaneContent({
           || modelId !== composerModelIdRef.current) return "The chat changed. Review it and retry.";
         if (deferredComposerSessionIdRef.current === selectedSessionId) deferredComposerSessionIdRef.current = null;
         setSessionRoutePick(null);
+        retirePickedEffort(effortPick);
       }
       if (scheduleId) {
         if (selectedSessionId !== renderSelectedSessionIdRef.current) return "This chat is no longer selected.";
@@ -24698,7 +25011,7 @@ function AgentChatPaneContent({
       }
       return resendLastUserMessage(selectedSessionId, failedTurnId, { reviewConsent, retryModelId });
     },
-    [buildDeferredSessionUpdate, confirmExistingChatFreeModelConsent, cursorCloudServiceTier, modelId, resendLastUserMessage, selectedSessionId, sessionProvider, turnActive],
+    [buildDeferredSessionUpdate, confirmExistingChatFreeModelConsent, cursorCloudServiceTier, modelId, resendLastUserMessage, retirePickedEffort, selectedSessionId, sessionProvider, turnActive],
   );
   const chooseScopeModel = chatScope?.openModelSettings;
   const handleListChooseProviderFailureModel = useCallback(() => {
@@ -24988,6 +25301,8 @@ function AgentChatPaneContent({
     rememberPersonalPick(composerModelIdRef.current ?? modelId, nextReasoningEffort);
     setReasoningEffort(nextReasoningEffort);
     if (!selectedSessionId) return;
+    const picked = { sessionId: selectedSessionId, effort: nextReasoningEffort };
+    setPickedEffort(picked);
     if (isPersistentIdentitySurface && sessionMutationKind) return;
     // A preset switch with the same model is still a pending route change: the
     // picker is showing the NEW preset's ladder, so updating the old preset's
@@ -25007,6 +25322,8 @@ function AgentChatPaneContent({
 
     const seq = ++reasoningEffortUpdateCounterRef.current;
     const targetSessionId = selectedSessionId;
+    // A summary read already out still names the level before this pick.
+    takeSummaryRead(targetSessionId, beginListRead(), true);
     patchSessionSummary(targetSessionId, { reasoningEffort: nextReasoningEffort });
     void withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.updateSession({
       sessionId: targetSessionId,
@@ -25014,28 +25331,31 @@ function AgentChatPaneContent({
     }, chatPin)).then((updatedSession) => {
       if (seq !== reasoningEffortUpdateCounterRef.current) return;
       const reconciled = updatedSession.reasoningEffort ?? null;
+      retirePickedEffort(picked);
       patchSessionSummary(targetSessionId, { reasoningEffort: reconciled });
       if (selectedSessionIdRef.current === targetSessionId) {
         setReasoningEffort(reconciled);
       }
-      void refreshSessions().catch(() => {});
+      refreshAfterChatChangeRef.current(targetSessionId);
     }).catch((err) => {
       if (seq === reasoningEffortUpdateCounterRef.current
         && selectedSessionIdRef.current === targetSessionId) {
         setReasoningEffort(previousReasoningEffort);
         patchSessionSummary(targetSessionId, { reasoningEffort: previousReasoningEffort });
       }
-      void refreshSessions().catch(() => {});
+      refreshAfterChatChangeRef.current(targetSessionId);
       setError(reportChatSettingError(err, `${BRAND.NAME} couldn't change the reasoning effort.`));
     });
   }, [
+    beginListRead,
     draftLaunchConfigScopeKey,
     isPersistentIdentitySurface,
     modelId,
     rememberPersonalPick,
     patchSessionSummary,
     reasoningEffort,
-    refreshSessions,
+    retirePickedEffort,
+    takeSummaryRead,
     selectedSession?.presetId,
     selectedSessionId,
     sessionMutationKind,
@@ -26486,7 +26806,6 @@ function AgentChatPaneContent({
     draftKeepsMachineDefaultsRef,
     draftModelChosenRef,
     refreshAvailableModels,
-    cloudModelIds: adeCloudModelIds,
   });
   confirmCloudFreeModelSendRef.current = confirmCloudFreeModelSend;
 
@@ -27544,7 +27863,7 @@ function AgentChatPaneContent({
       }
       return true;
     });
-    const nextModelId = alternatives.find((id) => isAdeFreeModelId(id)) ?? alternatives[0] ?? null;
+    const nextModelId = alternatives.find((id) => isAdeFreeModelId(id)) ?? zenFreeDefaultModelId(alternatives) ?? alternatives[0] ?? null;
     if (nextModelId) {
       const outcome = latestPickHandlersRef.current.picker?.(nextModelId)
         ?? personModelChangeRef.current?.(nextModelId)
@@ -27906,6 +28225,14 @@ function AgentChatPaneContent({
     bindingKey: projectBinding?.key,
     accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
   });
+  // A send that stopped because ads are off, until ads are on, or another model or draft takes its place.
+  const adsOnElsewhere = useCloudAccount(freeModelsAdsOff != null)?.freeModels?.consent === "granted";
+  const freeModelsAdsOffHere = freeModelsAdsOff?.draftKey === composerDraftStorageKeyValue && isAdeFreeModelId(modelId) && !adsOnElsewhere
+    ? freeModelsAdsOff
+    : null;
+  useEffect(() => {
+    if (freeModelsAdsOff && !freeModelsAdsOffHere) setFreeModelsAdsOff(null);
+  }, [freeModelsAdsOff, freeModelsAdsOffHere]);
   const homeSendCover = useHomePromptHandoff({
     coverAllowed: (isWorkDraftComposer && workDraftKind === "chat")
       || (hasComposerSurface && chatScope?.kind === "personal" && !lockSessionId),
@@ -27914,7 +28241,7 @@ function AgentChatPaneContent({
       && (selectedEvents.length > 0 || optimisticOutgoingMessage != null || (launchAwaitingSession && chatLaunch != null)),
     shownSessionId: renderedSessionId,
     // A status note that ends in "…" is progress (Waking…); any other note says why the send stopped.
-    stopped: shownNotice != null && !(shownNotice.kind === "status" && shownNotice.message.trim().endsWith("…")),
+    stopped: freeModelsAdsOffHere != null || (shownNotice != null && !(shownNotice.kind === "status" && shownNotice.message.trim().endsWith("…"))),
     coverMatches: (target) => (chatScope?.kind === "personal"
       ? target.kind === "personal"
       : homeHandoffTargetsThisTab(target)),
@@ -28220,6 +28547,7 @@ function AgentChatPaneContent({
       onRetryTerminalWatches={chatTerminalWatches.retry}
       runtimeAlive={chatComputerGone ? false : selectedSession?.runtimeAlive}
       childChatStatuses={knownChatStatusesById}
+      failuresSettledMs={chatLead ? chatLeadStatus.failuresSettledMs : null}
       waitingSubagentKeys={waitingSubagentKeys}
       events={selectedEvents}
       taskList={selectedTaskList}
@@ -28229,13 +28557,14 @@ function AgentChatPaneContent({
       onToggleSchedulesPaused={selectedSessionId ? () => {
         const paused = effectiveSelectedSession?.scheduledWorkPaused !== true;
         void runSummaryChange("schedule", "toggle-pause", selectedSessionId, (live) => (
-          Boolean(live.scheduledWork?.length) && (live.scheduledWorkPaused === true) !== paused
+          // A pause holds event waits too, so a chat with waits alone can resume.
+          (!paused || Boolean(live.scheduledWork?.length)) && (live.scheduledWorkPaused === true) !== paused
         ), async (pin) => {
           const result = await agentChatApiRef.current.setScheduledWorkPaused({ sessionId: selectedSessionId, paused }, pin);
           patchSessionSummary(selectedSessionId, {
             scheduledWorkPaused: result.paused, nextWakeAt: result.nextWakeAt, scheduledWorkConfirmedAtMs: Date.now(),
           });
-          refreshAfterScheduleChange(selectedSessionId);
+          refreshAfterChatChange(selectedSessionId);
         });
       } : undefined}
       onCancelScheduledWork={selectedSessionId ? (schedule) => {
@@ -28268,7 +28597,7 @@ function AgentChatPaneContent({
               ? scheduledWork.filter((item) => item.id !== schedule.id)
               : scheduledWork.map((item) => (item.id === schedule.id ? result.schedule : item)),
           }));
-          refreshAfterScheduleChange(selectedSessionId);
+          refreshAfterChatChange(selectedSessionId);
         });
       } : undefined}
       onStopBackgroundTask={selectedSessionId ? (snapshot) => {
@@ -28900,6 +29229,7 @@ function AgentChatPaneContent({
     laneToolsVisible,
     iosSimulatorAvailable,
     openIosSimulatorDrawer,
+    dismissChatActions,
     selectedSession?.laneId,
     composerRuntimePin,
     iosSimulatorOpen,
@@ -28965,7 +29295,7 @@ function AgentChatPaneContent({
                   setIosSimulatorOpen((current) => {
                     const next = !current;
                     if (next) {
-                      setChatActionsOpen(false);
+                      dismissChatActions();
                       setAppControlOpen(false);
                     }
                     return next;
@@ -29006,7 +29336,7 @@ function AgentChatPaneContent({
                   setAppControlOpen((current) => {
                     const next = !current;
                     if (next) {
-                      setChatActionsOpen(false);
+                      dismissChatActions();
                       setIosSimulatorOpen(false);
                     }
                     return next;
@@ -29133,14 +29463,8 @@ function AgentChatPaneContent({
       className={cn(WORK_HEADER_ICON_BUTTON_CLASS, "relative")}
       onClick={() => {
         setError(null);
-        setChatActionsOpen((current) => {
-          const next = !current;
-          if (next) {
-            setIosSimulatorOpen(false);
-            setAppControlOpen(false);
-          }
-          return next;
-        });
+        if (chatActionsOpen) dismissChatActions();
+        else openChatActionsPane();
       }}
       title={chatActionsOpen ? "Close chat progress" : "Open chat progress"}
       aria-label={chatActionsOpen ? "Close chat actions drawer" : "Open chat actions drawer"}
@@ -29712,7 +30036,10 @@ function AgentChatPaneContent({
       );
       setCursorCloudServiceTier(nextCursorCloudTier);
     } else if (options) {
-      if (presetEffort !== undefined) setReasoningEffort(presetEffort);
+      if (presetEffort !== undefined) {
+        setReasoningEffort(presetEffort);
+        setPickedEffort({ sessionId: selectedSessionId, effort: presetEffort });
+      }
       setFastModeState(
         options.fastMode,
         modelSupportsUltrafast(snapshot.nextDesc) ? fastTierRef.current : null,
@@ -29940,8 +30267,10 @@ function AgentChatPaneContent({
             adeFreeModelsBlockedInChat={reportsToParent}
             modelsFromAccount={composerModelsFromAccount}
             accountModels={restingModelsSource}
-            reasoningEffort={subagentComposerModel ? subagentComposerModel.effort : reasoningEffort}
-            effectiveReasoningEffort={subagentComposerModel ? subagentComposerModel.effort : effectiveReasoningEffort}
+            reasoningEffort={subagentComposerModel ? subagentComposerModel.effort : shownReasoningEffort}
+            // Shown, but not this chat's for sure: a scheduled send must not carry it.
+            effectiveReasoningEffort={subagentComposerModel ? subagentComposerModel.effort : reasoningEffortLoading ? null : effectiveReasoningEffort}
+            reasoningEffortLoading={!subagentComposerModel && reasoningEffortLoading}
             fastMode={subagentComposerModel ? false : fastMode}
             codexDaybreak={codexDaybreak}
             {...(subagentComposerModel ? {} : { onCodexDaybreakChange: handleCodexDaybreakChange })}
@@ -30283,7 +30612,7 @@ function AgentChatPaneContent({
               setIosSimulatorOpen((current) => {
                 const next = !current;
                 if (next) {
-                  setChatActionsOpen(false);
+                  dismissChatActions();
                   setAppControlOpen(false);
                 }
                 return next;
@@ -30295,7 +30624,7 @@ function AgentChatPaneContent({
               setAppControlOpen((current) => {
                 const next = !current;
                 if (next) {
-                  setChatActionsOpen(false);
+                  dismissChatActions();
                   setIosSimulatorOpen(false);
                 }
                 return next;
@@ -30501,6 +30830,21 @@ function AgentChatPaneContent({
     />
   ) : null;
 
+  const freeModelsAdsOffCard = freeModelsAdsOffHere ? (
+    <div className="ade-tfc-dock text-left" style={composerBannerStyle}>
+      <FreeModelsAdsOffCard
+        modelId={modelId}
+        disabled={turnActive}
+        onTurnAdsOn={async () => {
+          if (await confirmExistingChatFreeModelConsent(true, undefined, () => undefined)) freeModelsAdsOffHere.resend();
+          return null;
+        }}
+        onUseZen={() => listSwitchFreeModel({ withoutDaex: true })}
+        onOpenModelPicker={handleListOpenModelPicker}
+      />
+    </div>
+  ) : null;
+
   const composerWithTypographyRoot = (
     <div
       ref={composerDockRef}
@@ -30653,6 +30997,7 @@ function AgentChatPaneContent({
       {claudeModUi}
       {copilotShellAuthCard}
       {sponsoredDock}
+      {freeModelsAdsOffCard}
       {composerElement}
     </div>
   );
@@ -31215,6 +31560,7 @@ function AgentChatPaneContent({
                         onRetryProviderFailure={listRetryProviderFailure}
                         onRetryCompaction={retryCompaction}
                         latestCompactionKey={latestCompactionKey}
+                        retriesOnAdeFreeModel={isAdeFreeModelId(modelId)}
                         onChooseProviderFailureModel={handleListChooseProviderFailureModel}
                         onOpenModelPicker={handleListOpenModelPicker}
                         onSwitchFreeModel={listSwitchFreeModel}
@@ -31261,6 +31607,7 @@ function AgentChatPaneContent({
                                           {claudeModUi}
                         {copilotShellAuthCard}
                         {sponsoredDock}
+                        {freeModelsAdsOffCard}
                         {composerElement}
                       </div>
                     ) : null}
@@ -31291,7 +31638,7 @@ function AgentChatPaneContent({
                     style={splitChatColStyle}
                     className={cn("flex min-w-0 min-h-0 flex-1 basis-0 flex-col", inlineDraftLayout ? null : "overflow-hidden")}
                   >
-                    <div className={cn(
+                    <DraftComposerFit active={!inlineDraftLayout && !popupDraftLayout && !appPanelOpen} className={cn(
                       "flex min-h-0 flex-1 justify-center",
                       // Optical lift: 100px keeps the stack slightly below the
                       // old 136px rest, so the prompt and usage sit a little lower.
@@ -31315,7 +31662,9 @@ function AgentChatPaneContent({
                         >
                           {emptyStateHero ?? <AdeWordmark
                             alt={BRAND.NAME}
-                            className="relative z-10 h-full w-full object-contain"
+                            // Out of flow: a percentage height does not resolve in a
+                            // shrunk row, and the logo then ran under the composer.
+                            className="absolute inset-0 z-10 h-full w-full object-contain"
                           />}
                         </motion.div>}
 
@@ -31547,7 +31896,7 @@ function AgentChatPaneContent({
                           />
                         ) : null}
                       </div>
-                    </div>
+                    </DraftComposerFit>
                     {appPanelOpen ? (
                       <div className="shrink-0 border-t border-fg/[0.06]">
                         {composerWithTypographyRoot}

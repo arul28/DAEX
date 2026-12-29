@@ -188,7 +188,9 @@ rm -rf "$HOME/drive/.daex/ade.previous"
 if [ -d "$HOME/drive/.daex/ade" ]; then mv "$HOME/drive/.daex/ade" "$HOME/drive/.daex/ade.previous"; fi
 mv "$ade_dir" "$HOME/drive/.daex/ade" || { [ -d "$HOME/drive/.daex/ade.previous" ] && mv "$HOME/drive/.daex/ade.previous" "$HOME/drive/.daex/ade"; exit 1; }
 rm -rf "$HOME/drive/.daex/ade.previous" "$stage"
+# Picking the DAEX also writes its bin/.version (env.sh), so no copy of this drive starts DAEX just to ask its version.
 . "$HOME/drive/.daex/env.sh"
+[ -s "$HOME/drive/.daex/ade/bin/.version" ] || { echo "FAIL: env.sh kept no version of the release on the drive." >&2; exit 1; }
 DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 ADE_TEMPLATE_CHECK=1 "$daex_bin" --version
 `;
 // The branch's runtime in place of the release's, laid out as install.sh lays a release out.
@@ -265,7 +267,7 @@ try {
   log("the Mac is ready");
   // Each script is parsed on the Mac's own bash before it goes on the drive: one that doesn't parse starts no brain.
   // A brain of a later release brings an existing drive's scripts to its own (cloudMacDriveScripts.ts).
-  const scripts = ["env.sh", "boot.sh", "supervise.sh", "update.sh", "screen.sh"];
+  const scripts = ["env.sh", "boot.sh", "supervise.sh", "layout.sh", "update.sh", "screen.sh"];
   await run("put the scripts", [
     "mkdir -p \"$HOME/drive/.daex/bin\"",
     ...[...scripts, "bin/timeout"].map(putFile),

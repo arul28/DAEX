@@ -29,7 +29,7 @@ import {
 } from "./contract";
 import { readClerkUser } from "./email";
 import { FAVICON_TIMEOUT_MS, adOfGravity, gravityConsentFor, gravityUserTags, inlineFavicon, modelUsageOf, pickOfIndex, type GravityUserTags } from "./gravityAd";
-import { IS_PREFETCHED_SQL, PREFETCH_LATEST_TURN_ID, STALE_CLAIM_MS, TURN_TTL_MS, claimPrefetchedLatest, claimRetry, claimTurn, markTurnShown, readLatestUnshownTurn, readTurn, releaseExpiredUnshown, releaseIncompatiblePrefetch, releaseTurn, restoreSendNoFill, saveTurn, type PrefetchTargets, type StoredTurn } from "./sponsoredTurns";
+import { IS_PREFETCHED_SQL, PREFETCH_LATEST_TURN_ID, STALE_CLAIM_MS, TURN_TTL_MS, askedForFreeModels, claimPrefetchedLatest, claimRetry, claimTurn, markTurnShown, readLatestUnshownTurn, readTurn, releaseExpiredUnshown, releaseIncompatiblePrefetch, releaseTurn, restoreSendNoFill, saveTurn, type PrefetchTargets, type StoredTurn } from "./sponsoredTurns";
 import { CARD_RETRY_MS, handleRoutedAd, handleSidebarAd, twice, writeCardProof, type BackgroundCardDeps } from "./gravityCards";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, knowsPricingV3, readJson, shortString, tooManyRequests } from "./http";
 import { utcDay } from "./plans";
@@ -54,11 +54,12 @@ import { noFillStatement, noteRealFill, readFreeModelMeter, throttleOf } from ".
 import type { CloudWaitUntil } from "./analytics";
 import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
 import { AD_COPIES_SQL, adCopyPlace, adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
+import { PHONES_AND_BUILDS_SQL } from "./credits";
 import { handleSent, handleStarted } from "./adProof";
 import { borrowedComputerAdPlace } from "./runnerComputers";
 import { sendOwnerAlert } from "./blocks";
 import { cardRulesOf, cardsAllowedByDeploy, claimCardSlot, isServerCardKey, markTurnEnded, namedByTurn, releaseCardSlot, serverKeySql, slotRetryInMs, timedTurnOf, type CardSlot } from "./sponsoredCards";
-import { LAUNCH_CLAIM_MS, freeYesHolds, honorFreeGpc, outsideInferenceCountries, readFreeConsent, readFreeModelChat, yesNamesOtherProviders } from "./freeModelsConsent";
+import { LAUNCH_CLAIM_MS, freeYesHolds, freeYesNow, honorFreeGpc, outsideInferenceCountries, readFreeConsent, readFreeModelChat, yesNamesOtherProviders } from "./freeModelsConsent";
 import {
   loadAccount,
   logCloud,
@@ -668,11 +669,11 @@ const STOPPED_SEND_SKEW_MS = 10_000;
 /** How long a brand-new cloud launch links its first chat before its copy is saved. */
 const RECENT_LAUNCH_CHAT_MS = 24 * 60 * 60_000;
 
-/** The account's live cloud iPhone by its id, or null (Pricing v3: a chat that holds it proves it). */
+/** The account's live cloud iPhone, or its running simulator build (`build:<id>`), by its id, or null (Pricing v3: a chat that holds it proves it). */
 export async function ownLivePhone(env: GravityEnv, userId: string, value: unknown): Promise<string | null> {
   const phoneId = shortString(value, 160);
   if (!phoneId || !ROW_ID.test(phoneId)) return null;
-  const row = await env.DB.prepare("select phone_id from cloud_phones where user_id = ? and phone_id = ? and state = 'live' and credits = 1")
+  const row = await env.DB.prepare(`select phone_id from ${PHONES_AND_BUILDS_SQL} where user_id = ? and phone_id = ? and state = 'live' and credits = 1`)
     .bind(userId, phoneId).first<{ phone_id: string }>();
   return row?.phone_id ?? null;
 }
@@ -712,7 +713,9 @@ async function turnBeganAt(env: GravityEnv, userId: string, chatId: string, turn
 
 /**
  * The account's Cloud iPhone eligible for a chat's ad card:
- * - A live v3 credit phone named by `value` (exact `ownLivePhone` rule).
+ * - A live v3 credit phone named by `value` (exact `ownLivePhone` rule). A
+ *   simulator build that runs with no phone up counts as one throughout: its
+ *   start links it to its chat (`cloud_phone_chats`), as a phone's does.
  * - When `recentEnded` names the turn (reply-end / prefetch), also a v3 credit
  *   phone linked to `chatId` in `cloud_phone_chats` that is still live OR ended
  *   within `RECENT_PHONE_END_MS` — even if the client missed polling it before
@@ -737,7 +740,7 @@ async function ownEligiblePhone(
   type Row = { phone_id: string; state: string; ended_at: number | null };
   const row = explicitId && ROW_ID.test(explicitId)
     ? await env.DB.prepare(`
-      select p.phone_id, p.state, p.ended_at from cloud_phones p
+      select p.phone_id, p.state, p.ended_at from ${PHONES_AND_BUILDS_SQL} p
       join cloud_phone_chats c on c.phone_id = p.phone_id and c.user_id = p.user_id
       where p.user_id = ? and p.phone_id = ? and c.chat_id = ? and p.credits = 1
         and (p.state = 'live' or (p.ended_at is not null and p.ended_at >= ?))
@@ -745,7 +748,7 @@ async function ownEligiblePhone(
     `).bind(userId, explicitId, chatId, since).first<Row>()
     : await env.DB.prepare(`
       select p.phone_id, p.state, p.ended_at from cloud_phone_chats c
-      join cloud_phones p on p.phone_id = c.phone_id and p.user_id = c.user_id
+      join ${PHONES_AND_BUILDS_SQL} p on p.phone_id = c.phone_id and p.user_id = c.user_id
       where c.user_id = ? and c.chat_id = ? and p.credits = 1
         and (p.state = 'live' or (p.ended_at is not null and p.ended_at >= ?))
       order by p.created_at desc limit 1
@@ -809,7 +812,7 @@ async function stoppedTurnCheck(
 
   if (targets.phoneId) {
     const phone = await env.DB.prepare(`
-      select state, ended_at from cloud_phones where user_id = ? and phone_id = ? limit 1
+      select state, ended_at from ${PHONES_AND_BUILDS_SQL} where user_id = ? and phone_id = ? limit 1
     `).bind(userId, targets.phoneId).first<{ state: string; ended_at: number | null }>();
     if (!phone) return "no_turn";
     if (phone.ended_at != null) {
@@ -950,6 +953,10 @@ type FreeModelAdGate = { reason: CloudSponsoredNoAdReason } | { live: boolean; e
  * its first model call comes after the ask. The report is the app's word, as
  * the chat id on a model call is; it buys one request under the day's DAEX
  * Free Models count and the turn's record, nothing more.
+ *
+ * `freeModelsHint`: the app says the chat runs one of these models. With
+ * nothing recorded for it (a no deletes the reports), it still follows their
+ * answer: without that yes it gets no card, whatever the sponsored answer is.
  */
 export async function freeModelAdGate(
   env: GravityEnv,
@@ -959,6 +966,8 @@ export async function freeModelAdGate(
   now: number,
   { reportedOpen = false, freeModelsHint = false, instanceId = null, phoneId = null }: { reportedOpen?: boolean; freeModelsHint?: boolean; instanceId?: string | null; phoneId?: string | null } = {},
 ): Promise<FreeModelAdGate | null> {
+  const unrecorded = async (): Promise<FreeModelAdGate | null> =>
+    freeModelsHint && await inferenceReaches(env, userId, await inferenceSwitch(env)) && !(await freeYesNow(env, userId, who, now)) ? { reason: "consent" } : null;
   const chat = await readFreeModelChat(env, userId, chatId, 0);
   if (!chat) {
     const [meter, seen] = await Promise.all([
@@ -985,14 +994,14 @@ export async function freeModelAdGate(
         ) as hit
       `).bind(userId, chatId, now - TURN_TTL_MS, reportedOpen ? 1 : 0, now - LAUNCH_CLAIM_MS, instanceId ?? null, phoneId ?? null, freeModelsHint ? 1 : 0).first<{ hit: number }>(),
     ]);
-    if (!seen?.hit || !(reportedOpen || (meter && throttleOf(meter, now)))) return null;
-  } else if (chat.last_at < now - TURN_TTL_MS && !throttleOf(await readFreeModelMeter(env, userId), now)) return null;
+    if (!seen?.hit || !(reportedOpen || (meter && throttleOf(meter, now)))) return unrecorded();
+  } else if (chat.last_at < now - TURN_TTL_MS && !throttleOf(await readFreeModelMeter(env, userId), now)) return unrecorded();
   const settings = await readCloudSettings(env);
   const inference = await inferenceSwitch(env, settings);
   if (!(await inferenceReaches(env, userId, inference))) return null;
   // A browser's Global Privacy Control from the US opts the account out of ADE Free Models too.
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
-  if (!freeYesHolds(consent, who)) return { reason: "consent" };
+  if (!freeYesHolds(env, consent, who)) return { reason: "consent" };
   if (outsideInferenceCountries(env, who.country)) {
     // Ad countries outside `GRAVITY_INFERENCE_COUNTRIES` run DAEX Free Models strictly via DAEX's own key
     // when fallback is active and still show Gravity ads here to reset their Free Models meter.
@@ -1312,9 +1321,9 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
         : json({ ad: existing.ad, ...(existing.turnId !== PREFETCH_LATEST_TURN_ID ? { key: existing.turnId } : {}) } satisfies CloudSponsoredAdAnswer);
     }
   }
-  const ask: GravityAsk = { userId, sessionChatId: chatId, device, emailHash, messages, format, placementId, renderer, live, freeModel: free != null, usage: free?.usage ?? null, tags: gravityUserTags(account, surface, free != null), country: who.country, kind: "reply" };
+  const ask: GravityAsk = { userId, sessionChatId: chatId, device, emailHash, messages, format, placementId, renderer, live, freeModel: free != null, usage: free?.usage ?? null, tags: gravityUserTags(account, surface, free != null), country: who.country, kind: "reply", ...(free ? { stillYes: () => freeYesNow(env, userId, who, now) } : {}) };
   /** A DAEX Free Models chat's card request answered with no ad is one more in a row (`no_fill_streak`); Gravity failing to answer is nobody's. */
-  const noFillOf = (answer: CloudSponsoredAdAnswer) => free && live && !answer.ad && answer.reason !== "unavailable"
+  const noFillOf = (answer: CloudSponsoredAdAnswer) => free && live && !answer.ad && answer.reason !== "unavailable" && answer.reason !== "consent"
     ? (saved: { sql: string; binds: unknown[] }) => [noFillStatement(env, userId, now, saved)] : undefined;
   if (timed) {
     // The turn's own card request (the ask sent with its message: its mark, or its turn row), kept by this server
@@ -1377,7 +1386,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (free) await twice(() => startMeterOverOnce(env, userId, chatId, key, now), "cloud.sponsored.card_event_failed");
     const answer = await askGravity(env, request, { ...ask, kind: "card" }, now, waitUntil) ?? { ad: null, reason: "unavailable" as const };
     // Counted as a turn's own request is (below): a turn that runs for hours asks only here.
-    await saveTurn(env, userId, chatId, key, now, answer, { withIt: noFillOf(answer) });
+    await saveTurn(env, userId, chatId, key, now, answer, { freeModels: free != null, withIt: noFillOf(answer) });
     return json({ ...answer, key } satisfies CloudSponsoredAdAnswer);
   }
   // One request per turn: the ask at the reply's end after the one at the send, a reload or a
@@ -1758,7 +1767,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   // real ad a later request of it got, which sets the streak back (`askGravity`). A second request adds none.
   const withIt = cardRequest ? noFillOf(answer) : undefined;
   // Its claim was taken over meanwhile (`claimRetry`, a stale claim): the turn's kept answer, never a second card.
-  if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, answer, { fromSend: atSend, fromPrefetch: isPrefetch, deferredSendTargets: atSend && free != null && !free.verifiedChat, prefetchTargets, withIt }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
+  if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, answer, { fromSend: atSend, fromPrefetch: isPrefetch, deferredSendTargets: atSend && free != null && !free.verifiedChat, prefetchTargets, freeModels: free != null || body.freeModels === true, withIt }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
   return drawn(answer);
 }
 
@@ -1807,6 +1816,8 @@ export type GravityAsk = {
    * `cover`, the server's own request for an uncovered DAEX Free Models call (`askFreeModelCoverage`).
    */
   kind: "reply" | "retry" | "card" | "cover";
+  /** A DAEX Free Models chat's: whether the person's yes still holds, asked right before the request goes. */
+  stillYes?: () => Promise<boolean>;
 };
 
 /** The owner's counts when a request goes (`request`) and when it got a card (`fill`). */
@@ -1847,6 +1858,7 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
   await countLater(env, now, userId, askCounts(ask).request, waitUntil);
   const hashedEmail = hashedEmailFor(device, ask.emailHash);
   const consent = gravityConsentFor(ask.country);
+  if (ask.stillYes && !(await ask.stillYes())) return { ad: null, reason: "consent" };
   const result = await gravityAds(
     {
       body: {
@@ -1940,7 +1952,7 @@ const watcherUa = (ua: string | null): string | null =>
  */
 export async function askFreeModelCoverage(
   env: GravityEnv,
-  input: { userId: string; chatId: string; watcher: FreeModelWatcher; emailHash: string; text: string; live: boolean; settings: CloudSettings },
+  input: { userId: string; chatId: string; watcher: FreeModelWatcher; emailHash: string; text: string; live: boolean; settings: CloudSettings; stillYes: () => Promise<boolean> },
   now: number,
   waitUntil?: CloudWaitUntil,
 ): Promise<boolean> {
@@ -1992,11 +2004,12 @@ export async function askFreeModelCoverage(
       // The country the watcher's device was last seen in: its privacy signal, as on the reply's own requests.
       country: input.watcher.country,
       kind: "cover",
+      stillYes: input.stillYes,
     }, now, waitUntil);
     // No targets kept with it: the reply that shows it backs what its own request verifies (`backCard`).
     if (claimed && answer?.ad) kept = await saveTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, now, answer, { fromPrefetch: true }).catch(keepFailed);
     await countLater(env, now, userId, answer ? ["fm_cover_answered", ...(answer.ad ? ["fm_cover_fill"] : [])] : ["fm_cover_failed"], waitUntil);
-    return answer !== null;
+    return answer !== null && answer.reason !== "consent";
   } finally {
     // A claim that kept no card goes, whatever happened, so no later call waits on it.
     if (claimed && !kept) await releaseTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, now).catch(keepFailed);
@@ -2111,8 +2124,8 @@ const THUMBS_DOWN_REASONS = ["not_interested"];
  * asked under from its own kept row, so a client can only react to a card
  * this account got, within the day it is kept. One reaction per card (the
  * first write wins), which also bounds the rate: never more than the account's
- * cards. Nothing goes while the card's own ads are off: a DAEX Free Models
- * chat's by that answer (`freeModelAdGate`), any other by the switch and the
+ * cards. Nothing goes while the card's own ads are off: one asked for a DAEX Free
+ * Models chat by that answer (`askedForFreeModels`), any other by the switch and the
  * sponsored answer (a US browser's Global Privacy Control saved as a no). Gravity's answer never
  * reaches the person (`waitUntil`); a failure is the owner's to hear of.
  */
@@ -2126,10 +2139,14 @@ async function handleFeedback(request: Request, env: GravityEnv, userId: string,
   const answer = (recorded: boolean) => json({ ok: true, recorded } satisfies CloudSponsoredFeedbackAnswer);
   if (!env.GRAVITY_API_KEY?.trim()) return answer(false);
   const who = sponsoredRequester(request);
-  // A DAEX Free Models chat's card follows that answer (`freeModelAdGate`), any other card the sponsored one. A US
-  // browser's Global Privacy Control is saved as the account's no here too, as on every other ads route.
-  const free = await freeModelAdGate(env, userId, chatId, who, now);
-  if (!free || "reason" in free) {
+  const kept = await env.DB.prepare("select reason from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null")
+    .bind(userId, chatId, turnId).first<{ reason: string | null }>();
+  if (!kept) return answer(false);
+  // A card asked for a DAEX Free Models chat follows that answer, any other card the sponsored one, whatever model
+  // the chat runs by now. A US browser's Global Privacy Control is saved as that answer's no, as on every other ads route.
+  if (askedForFreeModels(kept.reason)) {
+    if (outsideCountryList(env, who.country) || !(await freeYesNow(env, userId, who, now))) return answer(false);
+  } else {
     const account = await loadAccount(env, userId, now);
     if (!(await switchReaches(env, account, (await gravitySwitches(env)).mode))) return answer(false);
     const consent = await honorGpc(env, account, await readConsent(env, userId), who, now);

@@ -247,6 +247,7 @@ import {
   restoreCopiedComposerAttachments,
 } from "./composerAttachmentClipboard";
 import { ChatComposerShell } from "./ChatComposerShell";
+import { COMPOSER_EDITOR_CAP_VAR } from "./DraftComposerFit";
 import { ComposerSmartLinkMenu } from "./ComposerSmartLinkMenu";
 import { smartLinkChipMarkSvg } from "./smartLinkChipMark";
 import {
@@ -376,11 +377,13 @@ import {
   projectStateKeyForBinding,
   selectActiveProjectStateKey,
   useAppStore,
+  rootAppStoreApi,
   useRootAppStore,
 } from "../../state/appStore";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { harnessBodyLabel, harnessEffortTiers, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import type { AccountModelsSource, ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
+import { useAgentToolPrefetch } from "../../hooks/useAgentToolPrefetch";
 import { useVoiceModelInstalled } from "../../hooks/useVoiceModelInstalled";
 import {
   ComposerDrafts,
@@ -456,6 +459,11 @@ const MAX_PLAIN_ULTRATHINK_OVERLAY_CHARS = 2_048;
 // leg the bytes take, which depends on the machine that owns the chat. See
 // `chatAttachmentStaging.ts` and `shared/chatAttachmentLimits.ts`.
 const CLIPBOARD_IMAGE_PASTE_FALLBACK_DELAY_MS = 80;
+/** Scrolls the textarea only when its text is taller than the box it got (one pixel of rounding aside). */
+function syncFallbackOverflow(el: HTMLTextAreaElement): void {
+  el.style.overflowY = el.scrollHeight > el.clientHeight + 1 ? "auto" : "hidden";
+}
+
 /** The plain composer sizes itself with CSS; older web-client browsers measure instead. */
 const TEXTAREA_FIELD_SIZING_SUPPORTED =
   typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
@@ -2640,6 +2648,7 @@ function AgentChatComposerImpl({
   onOpenHarnessSettings,
   reasoningEffort,
   effectiveReasoningEffort,
+  reasoningEffortLoading = false,
   fastMode = false,
   fastTier = null,
   codexDaybreak = false,
@@ -2731,7 +2740,7 @@ function AgentChatComposerImpl({
   hideModelControls = false,
   messagePlaceholder,
   inputLockMessage,
-  onModelChange,
+  onModelChange: applyModelChange,
   onReasoningEffortChange,
   onFastModeChange,
   onCursorCloudServiceTierChange,
@@ -2806,7 +2815,7 @@ function AgentChatComposerImpl({
   onParallelConfiguringIndexChange,
   onParallelAddModel,
   onParallelRemoveModel,
-  onParallelSlotModelChange,
+  onParallelSlotModelChange: applyParallelSlotModelChange,
   onParallelSlotReasoningChange,
   onParallelSlotFastModeChange,
   parallelLaunchBusy = false,
@@ -2927,6 +2936,8 @@ function AgentChatComposerImpl({
    * `reasoningEffort`.
    */
   effectiveReasoningEffort?: string | null;
+  /** The open chat's own effort is not known yet, so the control names no level. */
+  reasoningEffortLoading?: boolean;
   fastMode?: boolean;
   /**
    * Whether this ADE account allows Fast at all. False never turns Fast on:
@@ -3818,6 +3829,13 @@ function AgentChatComposerImpl({
   const attachmentMachineBinding = composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
   const latestComposerMachineBindingRef = useRef(attachmentMachineBinding);
   latestComposerMachineBindingRef.current = attachmentMachineBinding;
+  // No machine at all is a link that dropped, not a move: the upload goes on to
+  // the machine it started for, and fails with Retry if that one is gone. Read
+  // as a move, a short reconnect took the picture out of the box.
+  const attachmentMachineMoved = (startedOn: OpenProjectBinding | null | undefined) => {
+    const current = latestComposerMachineBindingRef.current;
+    return current != null && current.key !== startedOn?.key;
+  };
   // Read when an attachment fails: "<machine> is updating" instead of "the
   // connection dropped" while that machine installs an update.
   const composerMachineLabelRef = useRef(composerMachineLabel);
@@ -3854,6 +3872,39 @@ function AgentChatComposerImpl({
   // DOM callbacks (chip hydration) read the latest lookup without re-binding.
   const describeChipModelRef = useRef(describeChipModel);
   describeChipModelRef.current = describeChipModel;
+  // A pick or an `@` model mention gets that model's agent ready on the chat's
+  // machine before Send. Never on a computer that rests, is out of reach or
+  // does not exist yet (a new DAEX Cloud lane gets its agent when it starts).
+  const prefetchAgentTool = useAgentToolPrefetch(
+    modelRuntimePin ?? null,
+    sessionId ?? null,
+    !modelsFromAccount
+      && !chatRuntimeScope.machineRests
+      && (modelRuntimePin != null || chatRuntimeScope.online),
+  );
+  const prefetchForModel = useCallback((nextModelId: string, presetId?: string) => {
+    const harness = resolveHarnessLaunchTarget(presetId, rootAppStoreApi.getState().harnessPresets, modelCatalogScopeKey)?.harness;
+    const descriptor = harness
+      ? null
+      : resolveModelDescriptorWithRuntimeCatalog(nextModelId, modelCatalogScopeKey, modelsFromAccount) ?? getModelById(nextModelId);
+    prefetchAgentTool(
+      harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : null),
+      { cli: allowCliOnlyModels },
+    );
+  }, [allowCliOnlyModels, modelCatalogScopeKey, modelsFromAccount, prefetchAgentTool]);
+  const onModelChange = useCallback<typeof applyModelChange>((nextModelId, options, onApplied) => {
+    const prefetch = () => prefetchForModel(nextModelId, options?.presetId);
+    const result = applyModelChange(nextModelId, options, () => {
+      prefetch();
+      onApplied?.();
+    });
+    if (result !== false && result !== "pending") prefetch();
+    return result;
+  }, [applyModelChange, prefetchForModel]);
+  const onParallelSlotModelChange = useCallback<NonNullable<typeof applyParallelSlotModelChange>>((index, nextModelId, options) => {
+    applyParallelSlotModelChange?.(index, nextModelId, options);
+    prefetchForModel(nextModelId);
+  }, [applyParallelSlotModelChange, prefetchForModel]);
   // The model picker's synced recents (desktop, iOS); the `@` menu leads with them.
   const { recents: modelRecents, recordUsage: recordModelRecent } = useModelRecents();
   const modelMentionOptions = useMemo(() => {
@@ -4349,29 +4400,16 @@ function AgentChatComposerImpl({
     };
   }, [sessionId, voiceBotId]);
 
+  // A new chat in a short window lowers this (`DraftComposerFit`).
   const textareaMaxHeightPx = layoutVariant === "grid-tile" ? (composerMaxHeightPx ?? 200) : 200;
-  const resizeTextarea = useCallback(() => {
-    // Where `field-sizing: content` works (Electron's Chromium) the textarea
-    // grows in the browser's own layout pass. Measuring it here set the height
-    // to 0 and read scrollHeight on every keystroke, twice: two forced layouts
-    // of the whole window per key.
-    if (useRichComposer || TEXTAREA_FIELD_SIZING_SUPPORTED) return;
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "0px";
-    const next = Math.min(Math.max(el.scrollHeight, 28), textareaMaxHeightPx);
-    el.style.height = `${next}px`;
-    el.style.overflowY = el.scrollHeight > textareaMaxHeightPx ? "auto" : "hidden";
-  }, [textareaMaxHeightPx, useRichComposer]);
   useEffect(() => {
-    resizeTextarea();
     if (!shouldAutofocus) return;
     if (useRichComposer) {
       richEditorRef.current?.focus({ preventScroll: true });
       return;
     }
     textareaRef.current?.focus({ preventScroll: true });
-  }, [resizeTextarea, shouldAutofocus, useRichComposer]);
+  }, [shouldAutofocus, useRichComposer]);
   useEffect(() => {
     const objectPreviewUrls = objectPreviewUrlsRef.current;
     return () => {
@@ -4397,11 +4435,6 @@ function AgentChatComposerImpl({
     // something. The files stay staged and ride the next turn, which is also
     // how a file reaches an answer: no provider adapter accepts one inline.
   }, [closeCommandMenu, composerInputLocked]);
-  const fallbackResizeDraft = useRichComposer || TEXTAREA_FIELD_SIZING_SUPPORTED ? null : draft;
-  useLayoutEffect(() => {
-    if (fallbackResizeDraft === null) return;
-    resizeTextarea();
-  }, [fallbackResizeDraft, resizeTextarea]);
 
   const attachedPaths = useMemo(() => new Set(attachments.map((a) => a.path)), [attachments]);
   const effectiveSlashCommands = useMemo(
@@ -4723,18 +4756,19 @@ function AgentChatComposerImpl({
 
   const plainOverlayShown = plainOverlayContent != null;
   const plainTextareaStyle = useMemo<React.CSSProperties>(
-    () => ({ maxHeight: textareaMaxHeightPx, ...(plainOverlayShown ? { caretColor: "var(--color-fg)" } : {}) }),
+    () => ({ maxHeight: `min(${textareaMaxHeightPx}px, var(${COMPOSER_EDITOR_CAP_VAR}, ${textareaMaxHeightPx}px))`, ...(plainOverlayShown ? { caretColor: "var(--color-fg)" } : {}) }),
     [plainOverlayShown, textareaMaxHeightPx],
   );
 
   // Pre-warm the lane's quick-open file index as soon as the composer is
   // bound to a session so the first "@" query is served from a warm index.
-  // The empty-query fileSearch is a cheap warm ping: it returns [] right away
-  // and kicks the name-index build in the background.
+  // Skip on remote/web pins: over the relay each empty-query fileSearch costs a
+  // round-trip file request on every thread switch and contends with chat history.
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId || isWebClientMode()) return;
     try {
       const warmPin = requireChatPin(chatApiPin(chatRuntimePinRef.current, !projectChatPane));
+      if (warmPin?.kind === "remote") return;
       void agentChatApiRef.current?.fileSearch?.({ sessionId, query: "" }, warmPin)?.catch?.(() => {});
     } catch {
       // warming is best-effort
@@ -5087,6 +5121,8 @@ function AgentChatComposerImpl({
     const retryable: File[] = [];
     let chipPlacement: AttachmentChipPlacement = options.chipPlacement ?? { kind: "end" };
     const attachmentOwnerBinding = attachmentMachineBinding;
+    // A file kept on this device goes with the draft to any machine.
+    const uploadMachineMoved = () => !holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding);
     const attachmentApi = agentChatApiRef.current;
     // A personal pane's adapter knows its computer; it has no binding when no project is open.
     const attachmentApiPin = chatApiPin(attachmentOwnerBinding, !projectChatPane);
@@ -5102,7 +5138,7 @@ function AgentChatComposerImpl({
         : await readAttachmentStagingMode(attachmentApiPin, attachmentApi);
       for (const file of pickedFiles) {
         if (sessionSwitched()) break;
-        if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+        if (uploadMachineMoved()) {
           noteAttachmentMachineChange();
           if (retryPending) dropPendingImageAttachment(retryPending.id);
           break;
@@ -5155,7 +5191,7 @@ function AgentChatComposerImpl({
             requiresHeicConversion: isHeicUpload,
             canRetry,
             cancelled: () => sessionSwitched()
-              || latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key
+              || uploadMachineMoved()
               || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
             holdOnDevice: holdWritesOnDevice,
           });
@@ -5169,7 +5205,8 @@ function AgentChatComposerImpl({
             notAttached();
             break;
           }
-          if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+          // No room to hold it: it went to the machine after all.
+          if (!isHeldAttachmentPath(staged.path) && attachmentMachineMoved(attachmentOwnerBinding)) {
             notAttached();
             if (pendingImage) dropPendingImageAttachment(pendingImage.id);
             noteAttachmentMachineChange();
@@ -5210,7 +5247,7 @@ function AgentChatComposerImpl({
           addedInBatch += 1;
         } catch (error) {
           if (sessionSwitched()) break;
-          if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+          if (uploadMachineMoved()) {
             if (pendingImage) dropPendingImageAttachment(pendingImage.id);
             noteAttachmentMachineChange();
             break;
@@ -5239,7 +5276,7 @@ function AgentChatComposerImpl({
     } catch (error) {
       // Only a retry has a tile to mark; a batch's probe failing reads as before.
       if (sessionSwitched()) return;
-      if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+      if (uploadMachineMoved()) {
         if (retryPending) dropPendingImageAttachment(retryPending.id);
         noteAttachmentMachineChange();
         return;
@@ -5295,7 +5332,7 @@ function AgentChatComposerImpl({
     try {
       const image = await window.ade.app.readClipboardImage();
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
-      if (latestComposerMachineBindingRef.current?.key !== attachmentMachineBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentMachineBinding)) {
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
         return;
@@ -5318,7 +5355,7 @@ function AgentChatComposerImpl({
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
       // Reading this computer's clipboard failed: nothing to retry with.
       dropPendingImageAttachment(pendingImage.id);
-      if (latestComposerMachineBindingRef.current?.key !== attachmentMachineBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentMachineBinding)) {
         noteAttachmentMachineChange();
         return;
       }
@@ -5388,7 +5425,7 @@ function AgentChatComposerImpl({
         if (heldPath) releaseHeldAttachments([heldPath]);
       };
       if (attachmentSessionEpochRef.current !== ownerEpoch) return notAttached();
-      if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding)) {
         notAttached();
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
@@ -5413,7 +5450,7 @@ function AgentChatComposerImpl({
         cancelledPendingImageAttachmentsRef.current.delete(pendingImage.id);
         return;
       }
-      if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding)) {
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
         return;
@@ -6042,9 +6079,8 @@ function AgentChatComposerImpl({
       } catch {
         // selection may not apply if the node is detached; ignore
       }
-      resizeTextarea();
     });
-  }, [resizeTextarea]);
+  }, []);
 
   const createComposerTokenChipNode = useCallback((
     kind: "file" | "command" | "mention",
@@ -7088,10 +7124,9 @@ function AgentChatComposerImpl({
         } catch {
           // selection may not apply if the node is detached; ignore
         }
-        resizeTextarea();
       });
     }
-  }, [draft, draftStore, insertTextIntoRichEditor, onDraftChange, resizeTextarea, useRichComposer]);
+  }, [draft, draftStore, insertTextIntoRichEditor, onDraftChange, useRichComposer]);
 
   const dictationInstance = useId();
   const dictationOrigin = JSON.stringify([
@@ -9064,6 +9099,7 @@ function AgentChatComposerImpl({
     } else if (item.type === "model" && commandMenuTrigger) {
       // Shared with the model picker's Recents, so the next `@` leads with it.
       recordModelRecent(item.model.modelId);
+      prefetchAgentTool(item.model.provider);
       const mention = initialModelMention(item.model);
       const token = formatModelMentionToken(mention);
       if (useRichComposer) {
@@ -9148,7 +9184,7 @@ function AgentChatComposerImpl({
       }
     }
     closeCommandMenu();
-  }, [attachmentTransferPending, attachBlockedReason, canAttach, closeCommandMenu, commandMenuTrigger, composerInputLocked, draft, effectiveSlashCommands, handleSlashSelect, insertTextIntoRichEditor, onAddAttachment, onDraftChange, onMentionLabelChange, openCloudChipSegment, openModelChipSegment, recordModelRecent, replaceRichTriggerWith, restoreTextareaCaret, setAttachError, useRichComposer]);
+  }, [attachmentTransferPending, attachBlockedReason, canAttach, closeCommandMenu, commandMenuTrigger, composerInputLocked, draft, effectiveSlashCommands, handleSlashSelect, insertTextIntoRichEditor, onAddAttachment, onDraftChange, onMentionLabelChange, openCloudChipSegment, openModelChipSegment, prefetchAgentTool, recordModelRecent, replaceRichTriggerWith, restoreTextareaCaret, setAttachError, useRichComposer]);
 
   const handleRichEditorInput = useCallback((event?: React.FormEvent<HTMLDivElement>) => {
     if (suppressRichInputSyncRef.current) return;
@@ -10093,7 +10129,7 @@ function AgentChatComposerImpl({
             cloudCodexKeySaved={cloudCodexKeySaved}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
             onChange={(next, options) =>
-              onParallelSlotModelChange?.(parallelConfiguringIndex, next, options)}
+              onParallelSlotModelChange(parallelConfiguringIndex, next, options)}
             {...(availableModelIds ? { availableModelIds } : {})}
             constrainToAvailableModelIds={constrainModelSelection}
             {...(skipRuntimeCatalogFilter ? { skipRuntimeCatalogFilter: true } : {})}
@@ -10236,6 +10272,7 @@ function AgentChatComposerImpl({
             reasoningEffort={reasoningEffort}
             // An open chat shows its own level: the family's memory is another chat's pick (B14-34).
             showFamilyDefault={!sessionId}
+            effortLoading={reasoningEffortLoading}
             squeezed={modelHintVisible}
             onChange={handleReasoningEffortPickerChange}
             disabled={effortSelectionLocked ?? modelSelectionLocked}
@@ -10275,7 +10312,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudCodexKeySaved, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudCodexKeySaved, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -11371,7 +11408,7 @@ function AgentChatComposerImpl({
                     // editor) makes the whole prompt box render and type centered.
                     // Start, not left, so a Hebrew or Arabic line (dir="auto",
                     // per-line `plaintext` direction) lines up on the right.
-                    "block max-h-[200px] min-h-[2.6rem] w-full overflow-auto whitespace-pre-wrap break-words bg-transparent px-4 py-2.5 text-start [unicode-bidi:plaintext] font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-fg/88 outline-none transition-colors",
+                    "block max-h-[min(200px,var(--composer-editor-cap,200px))] min-h-[2.6rem] w-full overflow-auto whitespace-pre-wrap break-words bg-transparent px-4 py-2.5 text-start [unicode-bidi:plaintext] font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-fg/88 outline-none transition-colors",
                     dragActive ? "opacity-30" : "",
                     parallelLaunchBusy || composerInputLocked ? "cursor-not-allowed opacity-50" : "",
                     // Re-homed inside the question card, the editor drops the
@@ -11582,7 +11619,7 @@ function AgentChatComposerImpl({
                     }
                     evaluatePlainTrigger(event.currentTarget, cursorPos, true);
                   }}
-                  onInput={TEXTAREA_FIELD_SIZING_SUPPORTED ? undefined : resizeTextarea}
+                  maxHeightPx={textareaMaxHeightPx}
                   onScroll={(event) => {
                     if (plainOverlayTokenCount || plainUserShellChipRange) {
                       setPlainOverlayScrollTop(event.currentTarget.scrollTop);
@@ -12160,8 +12197,8 @@ function PlainComposerTextareaField({
   textareaRef,
   draft,
   draftStore,
+  maxHeightPx,
   onChange,
-  onInput,
   onScroll,
   onCompositionStart,
   onCompositionEnd,
@@ -12180,8 +12217,8 @@ function PlainComposerTextareaField({
   textareaRef: React.RefObject<HTMLTextAreaElement>;
   draft: string;
   draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
+  maxHeightPx: number;
   onChange: React.ChangeEventHandler<HTMLTextAreaElement>;
-  onInput?: React.FormEventHandler<HTMLTextAreaElement>;
   onScroll: React.UIEventHandler<HTMLTextAreaElement>;
   onCompositionStart: React.CompositionEventHandler<HTMLTextAreaElement>;
   onCompositionEnd: React.CompositionEventHandler<HTMLTextAreaElement>;
@@ -12202,6 +12239,27 @@ function PlainComposerTextareaField({
     draftStore ? draftStore.get : () => draft,
   );
   const value = draftStore ? storeValue : draft;
+  // On web browsers without `field-sizing: content` (Safari, Firefox), size the
+  // textarea right inside this leaf component
+  // so `LiveDraftComposer` can stay bailed out on plain typing instead of
+  // re-rendering the entire 205-hook `AgentChatComposerImpl` tree per keystroke.
+  useLayoutEffect(() => {
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED) return;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "0px";
+    const next = Math.min(Math.max(el.scrollHeight, 28), maxHeightPx);
+    el.style.height = `${next}px`;
+    syncFallbackOverflow(el);
+  }, [maxHeightPx, textareaRef, value]);
+  // The CSS cap also moves with the window, with no key pressed.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED || !el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => syncFallbackOverflow(el));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [textareaRef]);
   return (
     <textarea
       ref={textareaRef}
@@ -12209,7 +12267,6 @@ function PlainComposerTextareaField({
       value={value}
       onChange={onChange}
       rows={1}
-      onInput={onInput}
       onScroll={onScroll}
       onCompositionStart={onCompositionStart}
       onCompositionEnd={onCompositionEnd}
@@ -12243,22 +12300,24 @@ const PlainComposerTextarea = memoWithLatestHandlers(PlainComposerTextareaField)
  */
 function isPlainNonEmptyDraft(text: string): boolean {
   if (!text) return false;
-  let hasNonWhitespace = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    // Special composer tokens: '@', '/', '$', '#', '<', '[', '!', ':' (for '://').
+  // Match JS `trim()` / `\s` semantics (including Unicode whitespace like U+3000)
+  // so empty-check and leading-`!` Codex/Muse shell detection (`^(\s*)!`) stay
+  // 100% aligned with `AgentChatComposerImpl`.
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.charCodeAt(0) === 33) return false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    // Special composer tokens: '@', '/', '$', '#', '<', '['.
+    // Note: ':' only matters for URLs ('://', already caught by '/') and '!'
+    // only triggers Codex/Muse user shell when it is the first non-whitespace char.
     if (
       code === 64 || code === 47 || code === 36 || code === 35
-      || code === 60 || code === 91 || code === 33 || code === 58
+      || code === 60 || code === 91
     ) {
       return false;
     }
-    if (!hasNonWhitespace && code > 32 && code !== 160) {
-      hasNonWhitespace = true;
-    }
   }
-  if (!hasNonWhitespace) return false;
-  if (text.length >= 9 && /(?:ultrathink|ultracode)/i.test(text)) return false;
+  if (trimmed.length >= 9 && /(?:ultrathink|ultracode)/i.test(trimmed)) return false;
   return true;
 }
 
@@ -12281,15 +12340,19 @@ export const LiveDraftComposer = memoWithLatestHandlers(function LiveDraftCompos
   const richModeActiveRef = useRef(false);
   const [richModeActive, setRichModeActive] = useState(false);
   const lastSyncedDraftRef = useRef<string>(draftStore.get());
+  // `sendBlockExempt` is only consulted when `sendBlockedReason` is truthy, and
+  // only its boolean outcome affects the Send button. Checking whether that
+  // boolean actually flipped inside `getSnapshot` lets plain typing bail out
+  // even on blocked/signed-out composers instead of re-rendering the entire
+  // 205-hook `AgentChatComposerImpl` tree on every keystroke.
   const mustSyncExactDraft = Boolean(
     richModeActive
-    || rest.sendBlockExempt
     || rest.pendingInput
-    || !TEXTAREA_FIELD_SIZING_SUPPORTED
     || rest.iosElementContextItems?.length
     || rest.appControlContextItems?.length
     || rest.builtInBrowserContextItems?.length,
   );
+  const sendBlockExemptWhenBlocked = rest.sendBlockedReason ? rest.sendBlockExempt : undefined;
   const getSnapshot = useCallback(() => {
     const live = draftStore.get();
     if (
@@ -12297,12 +12360,17 @@ export const LiveDraftComposer = memoWithLatestHandlers(function LiveDraftCompos
       || richModeActiveRef.current
       || !isPlainNonEmptyDraft(live)
       || !isPlainNonEmptyDraft(lastSyncedDraftRef.current)
+      || (
+        sendBlockExemptWhenBlocked != null
+        && Boolean(sendBlockExemptWhenBlocked(live.trim()))
+          !== Boolean(sendBlockExemptWhenBlocked(lastSyncedDraftRef.current.trim()))
+      )
     ) {
       lastSyncedDraftRef.current = live;
       return live;
     }
     return lastSyncedDraftRef.current;
-  }, [draftStore, mustSyncExactDraft]);
+  }, [draftStore, mustSyncExactDraft, sendBlockExemptWhenBlocked]);
   const draft = useSyncExternalStore(draftStore.subscribe, getSnapshot);
   return (
     <AgentChatComposerImpl

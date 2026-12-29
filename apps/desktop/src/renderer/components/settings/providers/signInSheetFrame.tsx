@@ -97,6 +97,8 @@ type SignInSheetFrameProps = {
   /** Close (Cancel, Esc, the ×, Close). A running sign-in is stopped by the owner. */
   onClose: () => void;
   onTryAgain?: () => void;
+  /** Secondary action shown beside Try again when a sign-in fails (e.g. paste-code fallback). */
+  secondaryFailureAction?: { label: string; onClick: () => void } | null;
   /** Keep the other account (the mismatch end state). */
   onKeep?: () => void;
   /** The form's button. */
@@ -133,6 +135,7 @@ export function SignInSheetFrame({
   view,
   onClose,
   onTryAgain,
+  secondaryFailureAction,
   onKeep,
   continueAction,
   deferApiKey = false,
@@ -203,6 +206,7 @@ export function SignInSheetFrame({
         ? [
             { label: "Close", onClick: onClose, variant: "secondary" },
             ...skip,
+            ...(secondaryFailureAction ? [{ label: secondaryFailureAction.label, onClick: secondaryFailureAction.onClick, variant: "secondary" as const }] : []),
             ...(onTryAgain ? [{ label: "Try again", onClick: onTryAgain, variant: "solid" as const }] : []),
           ]
         : [];

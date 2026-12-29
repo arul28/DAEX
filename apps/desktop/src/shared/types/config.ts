@@ -1519,6 +1519,20 @@ export type AcpProviderDiagnostics = {
   checkedAt: string;
 };
 
+/** `ai.pinnedToolStatus`. A host ignores a field it does not know and answers the plain read. */
+/** How far a provider's first download is. Null sizes: not known yet. */
+export type ProviderInitializingProgress = { receivedBytes: number | null; totalBytes: number | null };
+
+export type PinnedToolStatusArgs = {
+  provider: string;
+  /** A model surface opened this provider's page: that machine starts a missing copy it shows signs of using. */
+  open?: boolean;
+  /** The person picked or @-mentioned one of its models: that machine starts a missing copy now. */
+  picked?: boolean;
+  /** With `picked`: the model is for a terminal, whose CLI can be another tool than the chat's (Cursor, Copilot). */
+  cli?: boolean;
+};
+
 /**
  * ADE's pinned copy of one provider's tool on one machine, as the
  * `ai.pinnedToolStatus` and `ai.pinnedToolDownload` actions report it. ADE
@@ -1587,9 +1601,11 @@ export function isAntigravitySignInRunning(state: { phase: AntigravitySignInPhas
  * One machine's Antigravity sign-in, as the `ai.antigravitySignIn*` actions
  * report it. The sign-in runs on the machine that owns the provider row; a
  * client elsewhere opens `authorizationUrl` in any browser and pastes the
- * 127.0.0.1 page it lands on back as `callbackUrl`.
+ * one-time code or the Antigravity callback address as `callbackUrl`.
  */
 export type AntigravitySignInState = {
+  /** Effective transport of the current or last Google account flow. Absent on older runtimes. */
+  transport?: "browser-loopback" | "paste";
   /** The owning machine's pin. Older runtimes offered all four methods. */
   supportedMethods?: readonly AntigravityAuthMethod[];
   /** Present while a flow runs or just finished; actions name it. */
@@ -1612,10 +1628,16 @@ export type AntigravitySignInState = {
   recordedMethod: AntigravityAuthMethod | null;
   /** Disk check: a sign-in for `recordedMethod` exists (not verified against Google). */
   signedIn: boolean;
+  /** The keyring did not answer. Do not infer a sign-out. */
+  authUnknown?: boolean;
   agentPlatform: AntigravityAgentPlatformConfig;
 };
 
 export type AntigravitySignInStartArgs = {
+  /** Google account only. Remote callers always use paste. */
+  transport?: "browser-loopback" | "paste";
+  /** Five minutes by default, bounded to one through fifteen minutes. */
+  timeoutMs?: number;
   method: AntigravityAuthMethod;
   /** Agent Platform only. Empty strings clear the saved value. */
   agentPlatform?: { project?: string | null; location?: string | null; apiKey?: string | null };
@@ -2271,6 +2293,12 @@ export type AiSettingsStatus = {
   opencodeProviders?: OpenCodeProviderSummary[];
   /** True when opencodeProviders came from the persisted disk cache rather than a live/warm probe. */
   opencodeProvidersStale?: boolean;
+  /**
+   * Providers whose agent is being set up on this machine right now (its first
+   * download runs), by provider id. Read live, never from the status cache.
+   * Absent on older hosts and when none is.
+   */
+  initializingProviders?: Record<string, ProviderInitializingProgress>;
   customProviders?: AiCustomProviderConfig[];
   customModelSlugs?: string[];
   /** Epoch ms of the last successful models.dev fetch (or cache mtime on fallback); null if never fetched. */

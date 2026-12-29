@@ -15,6 +15,7 @@ import { fail, json } from "./http";
 import { CLOUD_OWNER_BONUS_REASON, CLOUD_SPONSORED_FORMATS, type CloudSponsoredFormat } from "./contract";
 import { accountWithUnsettledPhones } from "./credits";
 import { clerkUserIdsFor, handleOwnerPhoneBeta } from "./phoneBeta";
+import { periodBuildPhones } from "./phoneBuildMeter";
 import { enforcePhoneAllowance, periodPhones, phoneAccess, phoneCreditsFor, phoneUsageOf } from "./phones";
 import { CLOUD_PLANS, CREDIT_SCALE, isPaidPlanId, type CloudPaidPlanId } from "./plans";
 import {
@@ -216,7 +217,7 @@ async function describeAccount(env: CloudEnv, account: AccountRow, email: string
     env.DB.prepare("select at, action, detail from cloud_owner_log where user_id = ? order by at desc, id desc limit ?")
       .bind(account.user_id, LOG_ROWS).all<{ at: number; action: string; detail: string }>(),
     env.DB.prepare("select provider from cloud_phone_beta where user_id = ?").bind(account.user_id).first<{ provider: string | null }>(),
-    periodPhones(env, account.user_id, account.period_start),
+    Promise.all([periodPhones(env, account.user_id, account.period_start), periodBuildPhones(env, account.user_id, account.period_start, now)]).then((rows) => rows.flat()),
     phoneAccess(env, account.user_id),
     env.DB.prepare("select format, source from cloud_sponsored_formats where user_id = ?").bind(account.user_id).first<{ format: string; source: string }>(),
     readFreeModelMeter(env, account.user_id),

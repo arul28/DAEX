@@ -303,6 +303,7 @@ export function remoteDeviceStatus(
   }
   let line = "Ready";
   if (probe === "running") line = "Running";
+  else if (probe === "starting") line = "Starting";
   else if (probe === "off") line = "Off";
   return { line, detail: "This chat's code is there", running: probe === "running" };
 }

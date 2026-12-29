@@ -343,14 +343,7 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
     }
 
     // Kind B tracks native Expo previews. Releases use eligibility.capabilities.signedRelease.
-    let kindB: RawCloudIphoneFact["kindB"] = "unavailable";
-    if (eligibility.available) {
-      if (eligibility.planRulesId === "free") {
-        kindB = "plan-refused";
-      } else if (eligibility.planRulesId === "paid") {
-        kindB = "ok";
-      }
-    }
+    const kindB: RawCloudIphoneFact["kindB"] = eligibility.available ? "ok" : "unavailable";
 
     // Eligibility uses raw account units. Present the balance and rates in shown credits.
     // Always store the full rate (as for Cloud Mac) so a saved yes stays valid

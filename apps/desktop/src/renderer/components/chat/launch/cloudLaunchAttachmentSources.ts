@@ -78,7 +78,7 @@ export async function resolveCloudLaunchAttachmentSources(
 
 /**
  * Whether a non-image file can be uploaded directly from bytes currently held
- * in this window (DAEX Web has no IndexedDB store for held attachments).
+ * in this window. After a reload, call `hydrateHeldAttachments` first.
  */
 export function hasLocalCloudDraftBytes(file: AgentChatFileRef): boolean {
   if (file.type === "image-url") return true;

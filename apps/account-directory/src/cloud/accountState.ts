@@ -21,6 +21,7 @@ import { cloudCatalog, cloudMacOffer, isMeteredStatus, nextPlanOffer } from "./p
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
 import { upstreamAccountState } from "./upstream";
 import { readSummaryRow, referralSummary } from "./referrals";
+import { periodBuildPhones } from "./phoneBuildMeter";
 import { periodPhones, phoneAccess, phoneAccessConfigured, phoneAccountStateFrom, type PhoneRow } from "./phones";
 import {
   cloudOffers,
@@ -193,7 +194,7 @@ export async function buildAccountState(
           return false;
         }),
     phonesConfigured && phoneAccessRead?.access === "on"
-      ? periodPhones(env, account.user_id, account.period_start).catch((error: unknown) => {
+      ? Promise.all([periodPhones(env, account.user_id, account.period_start), periodBuildPhones(env, account.user_id, account.period_start, now)]).then((rows) => rows.flat()).catch((error: unknown) => {
           reportCloudFailure("cloud.phone_account_state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
           return null;
         })

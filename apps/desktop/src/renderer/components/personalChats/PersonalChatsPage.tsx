@@ -709,7 +709,14 @@ export function PersonalChatsPage({
           <AgentChatApiProvider scope={chatScope}>
             {toolPanel === "browser" ? (
               <div className="w-[min(44%,560px)] min-w-[340px] border-l border-fg/[0.07] bg-bg max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:w-[min(92%,560px)] max-lg:shadow-2xl">
-                <ChatToolHoldStrip chatSessionId={holdChatId} tool="browser" pin={null} laneId={null} testIdPrefix="personal-browser">
+                <ChatToolHoldStrip
+                  chatSessionId={holdChatId}
+                  tool="browser"
+                  pin={null}
+                  laneId={null}
+                  agentActivity={selectedBrowsingSince ? "using the browser" : null}
+                  testIdPrefix="personal-browser"
+                >
                 <React.Suspense fallback={null}>
                   <ChatBuiltInBrowserPanel
                     sessionId={selectedSessionId}

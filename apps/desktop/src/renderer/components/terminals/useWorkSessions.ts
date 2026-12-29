@@ -2728,7 +2728,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const listed = await Promise.race([
         listSessionsCached(
           WORK_SESSION_LIST_QUERY,
-          forceRead ? { force: true } : undefined,
+          { force: forceRead, allowSaved: true },
           hostPin,
         ),
         new Promise<never>((_, reject) => {

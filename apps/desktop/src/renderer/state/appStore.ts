@@ -110,6 +110,7 @@ import {
   type InterfacePreferences,
   type ThemeId,
 } from "./appearanceStore";
+import { isWebDefaultScene } from "../scene/scenePreferences";
 
 // The appearance values and their parsing live in `appearanceStore.ts`, so the
 // components that paint the look do not have to import this file. Everything
@@ -1647,7 +1648,8 @@ function withScheduledLook<T extends Pick<PersistedUserPreferences, "theme" | "t
     ...prefs.interfacePreferences,
     sansFont: look.sansFont,
     monoFont: look.monoFont,
-    scene: { ...look.scene, choiceMade: true },
+    // The web client's untouched default stays one: it has its own loader and light-theme veil.
+    scene: { ...look.scene, choiceMade: !isWebDefaultScene(look.scene) },
   });
   const theme = baseModeForThemeId(
     effectiveThemeId(themeId, look.followsSystem, systemColorScheme),
@@ -3932,7 +3934,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
         : await listLanesCoalesced({
             includeArchived: false,
             includeStatus: currentRequest.includeStatus,
-          }, { projectRoot: requestedProjectKey, pin: requestedPin });
+          }, { projectRoot: requestedProjectKey, pin: requestedPin, allowSaved: true });
       const lanes = laneSnapshots != null || currentRequest.includeStatus
         ? rawLanes
         : rawLanes.map((lane) => withPreservedLaneStatus(lane, previousLanesById, previousSnapshotsById));

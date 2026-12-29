@@ -44,8 +44,8 @@ import type { AgentChatSetFallbackChainArgs } from "../../../shared/chatFallback
 import { readImageFileAsDataUrl } from "../chat/imageAttachmentConverter";
 import { createAttachmentPartStore, type AttachmentPartArgs, type AttachmentPartStore } from "../chat/chatAttachmentParts";
 import { createHash } from "node:crypto";
-import { cloudCardChatLocator, cloudPhone, noteCloudPhoneHolderMayHaveMoved, type CloudCardChatService, type CloudCardChatTarget } from "./cloudChatHooks";
-export { cloudPhoneHolder, noteCloudPhoneChatTurn, noteCloudPhoneHolderMayHaveMoved, setCloudCardChatLocator, watchCloudPhoneHolder, type CloudCardChatTarget } from "./cloudChatHooks";
+import { cloudCardChatLocator, cloudPhone, isCloudPhoneUserFocused, noteCloudPhoneHolderMayHaveMoved, noteCloudPhoneStatusChanged, type CloudCardChatService, type CloudCardChatTarget } from "./cloudChatHooks";
+export { cloudPhoneHolder, noteCloudPhoneChatTurn, noteCloudPhoneHolderMayHaveMoved, setCloudCardChatLocator, setCloudPhoneUserFocused, watchCloudPhoneHolder, watchCloudPhoneStatus, type CloudCardChatTarget } from "./cloudChatHooks";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { assertOwnStatusReport } from "./ownStatusReport";
 import type { AdeRuntime } from "../../../../../ade-cli/src/bootstrap";
@@ -93,6 +93,7 @@ import type {
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
   AntigravitySignInStartArgs,
+  PinnedToolStatusArgs,
 } from "../../../shared/types/config";
 import type {
   AgentCliLoginRefArgs,
@@ -102,7 +103,7 @@ import type {
 import { getLastFetchedAt as getModelsDevLastFetchedAt, refreshNow as refreshModelsDevNow } from "../ai/modelsDevService";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { saveInstallTimingOnAccount } from "../updates/accountInstallTiming";
-import { requestAgentToolForCatalogRead, requestAgentToolForModels, requestSavedKeyAgentTool } from "../tools/agentToolSignInFetch";
+import { requestAgentToolForCatalogRead, requestAgentToolForStatusRead, requestSavedKeyAgentTool } from "../tools/agentToolSignInFetch";
 import { buildHarnessLaunchEnv, listHarnessRouteCatalog, probeOpenCodeKeyModelsInBackground } from "../chat/harnessRouteCatalog";
 import { testHarnessRoute } from "../chat/harnessRouteTest";
 import { resolveHarnessPresetForLaunch } from "../chat/harnessPresetLaunch";
@@ -4060,10 +4061,11 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
     // once; callers poll `pinnedToolStatus` for progress.
     // `open`: a model surface opened this provider's page (the picker, its
     // Settings page), so a missing agent the machine shows signs of using
-    // starts downloading now and the read already reports it.
-    pinnedToolStatus: async (args?: { provider?: string; open?: boolean }) => {
+    // starts downloading now and the read already reports it. `picked`: the
+    // person chose one of its models, so it starts with no other sign.
+    pinnedToolStatus: async (args?: Partial<PinnedToolStatusArgs>) => {
       const provider = requireNonEmptyString(args?.provider, "provider");
-      if (args?.open === true) requestAgentToolForModels(provider, { kind: provider === "cursor" ? "cli" : "chat" });
+      requestAgentToolForStatusRead({ ...args, provider });
       const { getPinnedProviderToolStatus } = await import("../ai/pinnedProviderTools");
       return getPinnedProviderToolStatus(provider);
     },
@@ -4086,10 +4088,8 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       const { startPinnedProviderToolDownload } = await import("../ai/pinnedProviderTools");
       return startPinnedProviderToolDownload(provider);
     },
-    // Antigravity sign-in on THIS machine: the ACP `authenticate` request run
-    // by ADE's pinned agent here. A browser elsewhere pastes the 127.0.0.1
-    // address Google ended on (`antigravitySignInComplete`), which is forwarded
-    // to the agent's listener on this machine only.
+    // The RPC server selects loopback only for the local desktop. Other
+    // callers, including older clients, can finish by pasting a code.
     antigravitySignInStatus: async () => {
       const { getAntigravitySignInState } = await import("../ai/antigravitySignIn");
       return getAntigravitySignInState();
@@ -4097,7 +4097,7 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
     antigravitySignInStart: async (args?: AntigravitySignInStartArgs) => {
       const { startAntigravitySignIn, setAntigravitySignInLogger } = await import("../ai/antigravitySignIn");
       setAntigravitySignInLogger(runtime.logger);
-      return startAntigravitySignIn(args as AntigravitySignInStartArgs);
+      return startAntigravitySignIn({ ...args, transport: args?.transport ?? "paste" } as AntigravitySignInStartArgs);
     },
     antigravitySignInComplete: async (args?: AntigravitySignInCompleteArgs) => {
       const { completeAntigravitySignIn } = await import("../ai/antigravitySignIn");
@@ -4364,6 +4364,9 @@ async function buildAiSettingsStatus(
     refreshOpenCodeInventory: options?.refreshOpenCodeInventory === true,
   });
   const usageBatch = aiIntegrationService.getDailyUsageBatch(AI_SETTINGS_FEATURE_KEYS);
+  // Read after the status, which can come from a cache: a download moves every second.
+  const { initializingProviderTools } = await import("../ai/pinnedProviderTools");
+  const initializingProviders = initializingProviderTools();
   return {
     mode: status.mode,
     availableProviders: status.availableProviders,
@@ -4378,6 +4381,7 @@ async function buildAiSettingsStatus(
     opencodeProviders: status.opencodeProviders,
     // `ade providers status` tells a list never read from one that has no login.
     opencodeProvidersStale: status.opencodeProvidersStale,
+    ...(initializingProviders ? { initializingProviders } : {}),
     piInstallation: status.piInstallation,
     apiKeyStore: status.apiKeyStore,
     features: AI_SETTINGS_FEATURE_KEYS.map((feature) => ({
@@ -5705,12 +5709,15 @@ function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService 
     logger: runtime.logger,
     // Never quietly auto-extend past an active daily spend cap, scoped to the phone's owning project when known.
     allowAutoExtend: (phone) => allowCloudPhoneAutoExtend(phone),
+    isUserActive: () => isCloudPhoneUserFocused(),
     // Any provider's chat shows it; a terminal session (a CLI agent) is not a chat and is skipped.
     notifyChat: (chatSessionId, message) => {
       // The service catches and logs a failed notice.
       (cloudPhoneChatRuntimes.get(chatSessionId) ?? runtime).agentChatService?.recordSystemNotice({ sessionId: chatSessionId, message });
     },
   });
+  cloudPhone.service.setUserFocused(isCloudPhoneUserFocused());
+  cloudPhone.service.onStatusChanged((slot) => noteCloudPhoneStatusChanged(slot));
   process.once("exit", disposeCloudPhoneService);
   return cloudPhone.service;
 }
@@ -5802,6 +5809,7 @@ type CloudPhoneStartApprover = (args: {
   check?: () => void;
   approval: CloudApproval;
   device?: CloudPhoneDevice | null;
+  build?: boolean;
   projectOrigin?: string | null;
 }) => Promise<void>;
 
@@ -5931,11 +5939,9 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     },
     screenshot: guarded((args) => service.screenshot(args, proof)),
     record: guarded((args) => service.record(args, proof)),
-    // No credits (`CLOUD_PHONE_BUILD_ACTIONS`): a build with no phone, held back only in plan mode, and its log.
-    build: async (args) => {
-      planGuard(args);
-      return await service.build(args);
-    },
+    // Uses credits as a phone does, so its person is asked as for a phone's start.
+    build: guarded(service.build),
+    // No credits (`CLOUD_PHONE_BUILD_ACTIONS`): held back only in plan mode, and a build's log.
     release: async (args) => {
       planGuard(args);
       return await service.release(args);
@@ -5952,7 +5958,7 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
 const planModeRefusal = (): CloudPhoneError => new CloudPhoneError(`This chat is in plan mode, so it doesn't use the ${BRAND.CLOUD_NAME} iPhone.`, "declined");
 
 /**
- * A build with no phone (`build`) spends no credits, so it skips the
+ * An install link's or a TestFlight build spends no credits, so it skips the
  * spending guard; a chat in plan mode still doesn't upload its project to
  * build. The chat is the one the RPC server stamped, never the caller's word.
  */
@@ -5974,6 +5980,9 @@ function cloudPhonePlanGuard(runtime: AccountDomainRuntime): (args: unknown) => 
  *   "Where should iPhone work run?" when there is none (`devicePicks`), in
  *   full-auto chats too. A saved always-allow rule under kind `"iphone"` counts
  *   as their yes. An automation starts one with no card.
+ * - A simulator build on a build runner uses credits before any phone runs, so
+ *   it asks as a start does. One yes covers it and the phone its command
+ *   starts next, never a later one.
  */
 async function resolveCloudPhoneSpendCapScope(
   runtime: AccountDomainRuntime,
@@ -6138,7 +6147,10 @@ function cloudPhoneStartGateFor(
     ...(stamp.viaAdeMcp === true ? { viaAdeMcp: true } : {}),
     ...(stamp.automation === true ? { automation: true } : {}),
   };
-  return async ({ device: startDevice, slot: startSlot, attach, check, generation }) => {
+  // One yes covers a command's build and its phone, in either order: the first of the two asks, the other doesn't.
+  let yesForItsPhone = false;
+  let yesForItsBuild = false;
+  return async ({ device: startDevice, slot: startSlot, attach, build, check, generation }) => {
     const level = chatSessionId ? chats?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null : null;
     if (level === "plan") throw planModeRefusal();
     const device = startDevice ?? requestedDevice;
@@ -6151,8 +6163,13 @@ function cloudPhoneStartGateFor(
     }
     const hasSpendCap = hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger);
     // Already running with no spend cap: never ask on taps, screenshots, launches, or follow-up calls. Nor for a
-    // command that only uses a running phone: with none, the server refuses it and starts nothing.
-    if (!hasSpendCap && (attach || await service.isSessionActive(device, phoneSlot ?? undefined))) return null;
+    // command that only uses a running phone: with none, the server refuses it and starts nothing. A build is charged
+    // beside the phone, so a running phone is no yes to it.
+    if (build && !hasSpendCap && yesForItsBuild) {
+      yesForItsBuild = false;
+      return null;
+    }
+    if (!build && !hasSpendCap && (attach || await service.isSessionActive(device, phoneSlot ?? undefined))) return null;
     check();
     // A card left open before Stop must not hold up the next intentional start.
     const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}:${phoneSlot ?? "default"}:${generation}`;
@@ -6183,7 +6200,7 @@ function cloudPhoneStartGateFor(
     };
     try {
       const active = attach || await service.isSessionActive(device, phoneSlot ?? undefined);
-      if (active && !hasSpendCap) {
+      if (active && !hasSpendCap && !build) {
         releaseAll();
         return null;
       }
@@ -6192,7 +6209,13 @@ function cloudPhoneStartGateFor(
         await enforceCloudPhoneDailySpendCap(runtime, service, args, { slot: phoneSlot, reusingLiveSlot: false });
       }
       check();
-      if (!active) await approvePhoneStart({ approval, device, check });
+      if (build ? !yesForItsBuild : !active && !yesForItsPhone) {
+        await approvePhoneStart({ approval, device, check, ...(build ? { build: true } : {}) });
+        if (build) yesForItsPhone = true;
+        else yesForItsBuild = true;
+      } else if (build) {
+        yesForItsBuild = false;
+      }
       check();
       // Re-check spend-cap presence after approval in case the person saved a cap while the card was open.
       const hasSpendCapNow = hasSpendCap || hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger);
@@ -6218,7 +6241,10 @@ function cloudPhoneStartGateFor(
       // Keep the lock held while `ensure()` boots the phone so a queued
       // sibling sees `isSessionActive(device) === true` when released.
       return {
-        started: () => { releaseCapLock?.(); },
+        started: () => {
+          if (!build) yesForItsPhone = false;
+          releaseCapLock?.();
+        },
         release: releaseAll,
         ...(cap.enforced && cap.maxSessionMinutes !== null ? { maxMinutes: cap.maxSessionMinutes } : {}),
         ...(cap.enforced && cap.capMinutesPerDay !== null ? { dailyCapMinutes: cap.capMinutesPerDay } : {}),

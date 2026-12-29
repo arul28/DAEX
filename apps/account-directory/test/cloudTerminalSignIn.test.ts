@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hasSavedCloudSignInKey } from "../src/cloud/accountSignIns";
-import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS } from "../src/cloud/contract";
+import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_RETRY, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS } from "../src/cloud/contract";
 import { SIGN_IN_ENDED_FREE_NOTE } from "../src/cloud/signInWait";
 import { buildCloudHarness, MINUTE, NOW, OWNER, seedAccount, type Harness } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
@@ -77,6 +77,49 @@ describe("Claude CLI launch sign-in", () => {
       const reply = await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/sign-ins`, { provider });
       expect(reply.status).toBe(409);
       expect(await reply.json()).toMatchObject({ error: { code: "sign_in_elsewhere", message: expect.stringMatching(/terminal/i) } });
+    }
+  });
+
+  it.each(["running", "verifying"])("forwards a %s Google sign-in status from the computer", async state => {
+    const { instanceId } = await (await harness.send(OWNER, "GET", path)).json() as { instanceId: string };
+    harness.exec("update cloud_computers set status = 'running' where instance_id = ?", instanceId);
+    harness.net.instances.get(instanceId)!.status = "running";
+    harness.net.hooks.exec = (_id, command) => command.includes("sign-in-status")
+      ? { exit_code: 0, stdout: JSON.stringify({ state }) } : null;
+    const status = await harness.send(OWNER, "GET", `/cloud/instances/${instanceId}/sign-ins/a_12345678`);
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({ jobId: "a_12345678", state });
+    if (state === "running") {
+      harness.net.hooks.exec = (_id, command) => command.includes("sign-in-code")
+        ? { exit_code: 0, stdout: JSON.stringify({ state, verdict: "refused", needsPastedCode: true }) } : null;
+      const refused = await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/sign-ins/a_12345678/code`, { code: "mistyped" });
+      expect(await refused.json()).toMatchObject({ state, verdict: "refused", needsPastedCode: true, reason: CLOUD_SIGN_IN_CODE_RETRY });
+    }
+  });
+
+  it("exposes the Antigravity link only to opted-in launch and queued-message clients", async () => {
+    const signIn = {
+      provider: "antigravity", kind: "url_paste", jobId: "a_12345678", signInId: "antigravity",
+      url: "https://accounts.google.com/o/oauth2/auth", userCode: null, needsPastedCode: true, expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS,
+    };
+    expect((await harness.send(OWNER, "PUT", path + "/stages", {
+      state: "waiting_for_sign_in", signIn, stages: [{ id: "sign_in", status: "running" }],
+    })).status).toBe(200);
+    const legacy = { kind: "desktop", jobId: null, url: null, userCode: null, needsPastedCode: false, reason: expect.stringMatching(/Update DAEX/) };
+    const modern = "?antigravityRemote=1";
+    const old = "?codexTerminal=1";
+    const { instanceId } = await (await harness.send(OWNER, "GET", path)).json() as { instanceId: string };
+    harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 4).toString("base64");
+    harness.exec("update cloud_computers set machine_key = 'mk-1' where instance_id = ?", instanceId);
+    harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-1", chat_id: "chat-1", instance_id: instanceId, r2_key: "chats/x", updated_at: clock });
+    const messages = "/cloud/chats/mk-1/chat-1/messages";
+    expect((await harness.send(OWNER, "POST", messages, { messageId: "msg_google_000001", text: "Hi" })).status).toBe(201);
+    harness.exec("update cloud_chat_messages set via_launch = 1, launch_id = ?, state = 'queued'", id);
+    for (const query of [old, modern]) {
+      const expected = query === modern ? signIn : legacy;
+      expect(await (await harness.send(OWNER, "GET", path + query)).json()).toMatchObject({ signIn: expected });
+      expect(await (await harness.send(OWNER, "POST", "/cloud/launches" + query, request)).json()).toMatchObject({ signIn: expected });
+      expect(await (await harness.send(OWNER, "GET", messages + query)).json()).toMatchObject({ messages: [{ signIn: expected }] });
     }
   });
 
@@ -171,7 +214,7 @@ describe("Claude CLI launch sign-in", () => {
     }
   });
 
-  it("handles DELETE /cloud/sign-ins/codex honestly across own-shared, cloud-mirrored, and empty vault states", async () => {
+  function signInVault() {
     const store = new Map<string, { scope: string; kind: string; key: string; value: string; updatedAt: string }>();
     const rowId = (kind: string, key: string) => `${kind}:${key}`;
     Object.assign(harness.env, {
@@ -180,6 +223,10 @@ describe("Claude CLI launch sign-in", () => {
         fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input));
           const method = (init?.method ?? "GET").toUpperCase();
+          if (method === "PUT" && url.pathname === "/attention/account/vault") {
+            for (const item of JSON.parse(String(init?.body)).items) store.set(rowId(item.kind, item.key), item);
+            return Response.json({ ok: true });
+          }
           if (method === "GET" && url.pathname === "/attention/account/vault/keys") {
             const kind = url.searchParams.get("kind");
             const items = [...store.values()]
@@ -205,6 +252,30 @@ describe("Claude CLI launch sign-in", () => {
       },
     });
 
+    return { store, rowId };
+  }
+
+  it("mirrors and removes just the Cloud Gemini key without accepting a retired login", async () => {
+    const { store, rowId } = signInVault();
+    const path = "/cloud/sign-ins/antigravity";
+    expect((await harness.send(OWNER, "PUT", path, { token: "retired-login" })).status).toBe(400);
+    const response = await harness.send(OWNER, "PUT", path, { key: "test-gemini-key" });
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(text).not.toContain("test-gemini-key");
+    expect(JSON.parse(text).signIns).toContainEqual(expect.objectContaining({ id: "antigravity", saved: true }));
+    const cloudRow = rowId("provider_api_key", "antigravity-gemini#ade-cloud");
+    expect(store.get(cloudRow)?.value).toBe("test-gemini-key");
+    expect((await harness.send(OWNER, "PUT", path, { key: "replacement-key" })).status).toBe(200);
+    expect(store.get(cloudRow)?.value).toBe("replacement-key");
+    expect(store.has(rowId("provider_api_key", "antigravity-gemini"))).toBe(false);
+    expect(store.has(rowId("integration", "cloud-key-antigravity"))).toBe(true);
+    expect((await harness.send(OWNER, "DELETE", path)).status).toBe(200);
+    expect(store.size).toBe(0);
+  });
+
+  it("handles DELETE /cloud/sign-ins/codex honestly across own-shared, cloud-mirrored, and empty vault states", async () => {
+    const { store, rowId } = signInVault();
     // (a) API-store-only computer-shared `openai` key returns 409 and preserves `openai`.
     store.set(rowId("provider_api_key", "openai"), {
       scope: "all", kind: "provider_api_key", key: "openai", value: "sk-computer-shared", updatedAt: "2026-11-01T00:00:00.000Z",

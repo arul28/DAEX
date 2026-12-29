@@ -109,9 +109,9 @@
   // the owner's switch: only `on` lets a new phone start on Revyl; unset (the
   // default), no new phone is Revyl's (a tester locked to Revyl can't start
   // one), and a Revyl phone already running is still read, billed and
-  // stopped. The order is fixed (phoneRoute.ts `routeOf`): NoMac first, then
-  // Revyl only on a paid plan when NoMac refuses; a free plan's phone is
-  // NoMac's alone. A tester (on the beta list) may pick one provider for their
+  // stopped. The order is fixed (phoneRoute.ts `routeOf`): NoMac first; Revyl
+  // for what only it does, on every plan, and on a paid plan when NoMac
+  // refuses. A tester (on the beta list) may pick one provider for their
   // phones from an ADE beta app. With neither provider able to start phones,
   // the phone reads `off`.
   //
@@ -416,6 +416,11 @@
       "binding": "CLOUD_CHATS",
       "bucket_name": "ade-cloud-chats"
     }
+    // Expo Go for cloud iPhones (src/cloud/phoneExpoGo.ts). A deploy that binds
+    // a bucket that does not exist fails, so this stays off until the bucket is
+    // there and filled (README, "Expo Go for cloud iPhones"). Without it the
+    // server offers no Expo Go, and DAEX uses its own copy.
+    // ,{ "binding": "EXPO_GO", "bucket_name": "ade-expo-go" }
   ],
   "env": {
     "production": {
@@ -485,8 +490,8 @@
         "STRIPE_DISK_PRICE_ID": "price_1UbMTkPWulQjqSYPQYFuKXln",
         "STRIPE_DISK_METER_EVENT": "ade_cloud_extra_disk_gb_days",
         "CLOUD_PHONE_ACCESS": "all",
-        // Revyl may start phones (owner's yes, 2026-11-23): second, after NoMac,
-        // and only on paid plans (or a tester's own pick).
+        // Revyl may start phones (owner's yes, 2026-11-23): second, after NoMac.
+        // Every plan gets it for what only Revyl does; a paid plan also when NoMac is busy.
         "CLOUD_PHONE_REVYL": "on",
         // Sponsored cards and the Index (src/cloud/gravity.ts): the ceiling of
         // the instant `gravity_ads` setting, which starts off (no row reads
@@ -564,6 +569,8 @@
           "binding": "CLOUD_CHATS",
           "bucket_name": "ade-cloud-chats-production"
         }
+        // Off until the bucket exists, as above.
+        // ,{ "binding": "EXPO_GO", "bucket_name": "ade-expo-go-production" }
       ]
     }
   }

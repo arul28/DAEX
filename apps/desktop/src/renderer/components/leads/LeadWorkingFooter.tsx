@@ -263,38 +263,52 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   // 1. Child needs user input/approval (highest priority, stays visible alongside active work).
   if (waitingThread) {
     const others = waitingThread.others;
-    const asks = `${waitingThread.asks}${others > 0 ? ` (and ${others} more)` : ""}`;
-    const title = `${waitingThread.title} needs you: ${asks}\n${others > 0 ? "Show managed threads" : "Open the chat"}`;
-    const workingSuffix = ownTurnActive || activeCrewCount > 0
-      ? (activeCrewCount > 0 ? ` · ${activeCrewCount} working` : " · working")
-      : null;
-    const failedSuffix = failure && failure.failedCount > 0
-      ? ` · ${failure.failedCount} failed`
+    const needs = others > 0 ? `needs you, and ${others} more` : "needs you";
+    const spoken = `${waitingThread.title} ${needs}: ${waitingThread.asks}`;
+    const working = activeCrewCount > 0 ? `${activeCrewCount} working` : ownTurnActive ? "working" : null;
+    const failed = failure && failure.failedCount > 0
+      ? `${failure.failedCount} failed`
       : failure?.ownFailed
-        ? " · last turn failed"
+        ? "last turn failed"
         : null;
+    const tallies = [failed, working].filter(Boolean).join(" · ");
+    // Two lines, so neither the thread's name nor what it asks loses its room
+    // to the other: who needs the person (and what else goes on), then the ask.
     return (
       <>
         <button
           type="button"
           onClick={others === 0 ? waitingThread.onOpen : onOpenManaging}
-          title={title}
+          title={`${spoken}${tallies ? `\n${tallies}` : ""}\n${others > 0 ? "Show managed threads" : "Open the chat"}`}
           data-testid="lead-working-footer"
           data-lead-footer-mode="needs_you"
-          className="group inline-flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
+          className="group flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
         >
           <LeadWorkingAvatar lead={lead} seed={seed} mode="blocked" />
-          <span className="flex min-w-0 items-baseline text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg">
-            <span className="min-w-0 truncate font-medium">{waitingThread.title}</span>
-            <span className={cn("shrink-0 whitespace-pre font-medium", SESSION_TONE_TEXT_CLASS.amber)}> needs you: </span>
-            <span className="min-w-0 shrink-[0.4] truncate" data-testid="lead-waiting-asks">{asks}</span>
-            {workingSuffix ? <span className="shrink-0 whitespace-pre text-fg/55">{workingSuffix}</span> : null}
-            {failedSuffix ? (
-              <span className={cn("shrink-0 whitespace-pre", SESSION_TONE_TEXT_CLASS.red)}>{failedSuffix}</span>
-            ) : null}
+          <span className="flex min-w-0 flex-col gap-0.5">
+            <span className="flex min-w-0 items-baseline gap-1.5 text-[length:calc(var(--chat-font-size)*13/14)] leading-tight">
+              <span className="min-w-[4em] truncate font-medium text-fg/80 transition-colors group-hover:text-fg">{waitingThread.title}</span>
+              <span className={cn("shrink-0 whitespace-nowrap font-medium", SESSION_TONE_TEXT_CLASS.amber)}>
+                <span className="underline decoration-current/50 decoration-1 underline-offset-[3px] transition-colors group-hover:decoration-current">needs you</span>
+                {others > 0 ? `, and ${others} more` : null}
+              </span>
+              {tallies ? (
+                // In a narrow pane these give way before the name does.
+                <span className="min-w-0 shrink-[999] truncate text-fg/45">
+                  {failed ? <span className={SESSION_TONE_TEXT_CLASS.red}>· {failed} </span> : null}
+                  {working ? `· ${working}` : null}
+                </span>
+              ) : null}
+            </span>
+            <span
+              className="min-w-0 truncate text-[length:calc(var(--chat-font-size)*12/14)] leading-tight text-fg/55"
+              data-testid="lead-waiting-asks"
+            >
+              {waitingThread.asks}
+            </span>
           </span>
         </button>
-        <span role="status" className="sr-only">{`${waitingThread.title} needs you: ${asks}`}</span>
+        <span role="status" className="sr-only">{spoken}</span>
       </>
     );
   }

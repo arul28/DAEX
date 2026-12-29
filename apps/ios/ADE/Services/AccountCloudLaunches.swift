@@ -345,7 +345,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       }
     }
     guard needsSignIns else { return }
-    // Whether a desktop-only sign-in (Antigravity) already reached ADE Cloud.
+    // The saved keys, and whether a desktop-only sign-in already reached DAEX Cloud.
     guard generation == accountGeneration else { return }
     let stamp = signInsStamp()
     signInsError = nil
@@ -997,7 +997,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     let generation = accountGeneration
     guard let client = await sync.cloudServerClient() else { return .failed("Sign in to \(Brand.name) again, then try again.") }
     do {
-      let record = try await client.startLaunchOnFreeModel(launchId)
+      let record = try await client.startLaunchOnFreeModel(launchId, modelId: freeModel.modelId)
       guard generation == accountGeneration else { return .started }
       patch(launchId) {
         guard $0.record?.state == "waiting_for_sign_in", $0.record?.instanceId == previous?.instanceId,

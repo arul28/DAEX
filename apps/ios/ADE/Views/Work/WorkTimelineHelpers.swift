@@ -6479,7 +6479,9 @@ func eventCard(
       // marker are state, not conversation (desktop hides both). Their kind is
       // promoted from `status` on the live and replay paths alike.
       guard kind != AgentChatNoticeKind.crossMachineHandoffState.rawValue,
-            kind != AgentChatNoticeKind.crossMachineHandoffArrived.rawValue
+            kind != AgentChatNoticeKind.crossMachineHandoffArrived.rawValue,
+            // The working line shows this wait while it lasts.
+            kind != AgentChatNoticeKind.agentDownload.rawValue
       else { return nil }
       // Automatic provider retries/reconnects are live working state. Older
       // hosts persisted one notice per attempt; keep replay from rebuilding
@@ -6718,9 +6720,12 @@ func eventCard(
       if let held = workAdeFreeHeldRefusal(message: message, detail: detail) {
         // Keep the reset local to the phone. The recovery view adds the choices still available.
         let date = workParsedDate(envelope.timestamp) ?? Date()
-        let body = held == .modelDayOver
-          ? "Resets at \(workAdeFreeResetTime(workAdeFreeNextReset(after: date)))."
-          : workAdeFreeLocalReset(cloudPhoneWords(message) ?? held.title, at: date)
+        let body: String
+        switch held {
+        case .modelDayOver: body = "Resets at \(workAdeFreeResetTime(workAdeFreeNextReset(after: date)))."
+        case .consent: body = "Ads pay for \(Brand.name) Free Models. Turn ads on to resend this message, or switch models."
+        default: body = workAdeFreeLocalReset(cloudPhoneWords(message) ?? held.title, at: date)
+        }
         var card = WorkEventCardModel(
           id: envelope.id,
           kind: "error",
@@ -6737,7 +6742,7 @@ func eventCard(
         card.offersModelSwitch = true
         card.offersGitHubConnect = held == .connectGitHub
         card.freeModelRefusal = held
-        card.errorCategory = held == .planRequired ? "configuration" : "rate_limit"
+        card.errorCategory = held == .planRequired || held == .consent ? "configuration" : "rate_limit"
         return card
       }
       // Title, next action and the technical fold are already resolved on the

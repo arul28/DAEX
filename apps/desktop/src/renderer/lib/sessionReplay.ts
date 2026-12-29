@@ -175,6 +175,7 @@ const CONTENT_SHAPES: readonly RegExp[] = [
   /\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,}\b/gi,
 ];
 
+let nameStates: readonly [AppState, AppState] | null = null;
 let nameSources: readonly unknown[] = [];
 let namePattern: RegExp | null = null;
 
@@ -223,6 +224,9 @@ function collectNames(states: readonly AppState[]): string[] {
 function knownNamePattern(): RegExp | null {
   const root = rootAppStoreApi.getState();
   const project = workViewStoreForProject(root.projectBinding?.key ?? root.project?.rootPath).getState();
+  // This runs for each masked text: nothing in either store moved since the last one.
+  if (nameStates?.[0] === root && nameStates[1] === project) return namePattern;
+  nameStates = [root, project];
   const sources = [root, project].flatMap((state) => [
     state.project,
     state.projectInfoByRoot,
@@ -273,7 +277,8 @@ export function maskSessionReplayText(text: string, element?: Element | null): s
 }
 
 export function maskSessionReplayAttribute(name: string, value: string, element?: Element | null): string {
-  const key = name.toLowerCase();
+  // Most names are lowercase layout attributes already: no copy for those.
+  const key = LAYOUT_ATTRIBUTES.has(name) ? name : name.toLowerCase();
   if (key.startsWith("rr_")) return value;
   if (UNMASKED_TEXT_ATTRIBUTES.has(key)) {
     return inUnmaskedRegion(element) ? scrubSessionReplayText(value) : "*".repeat(value.length);

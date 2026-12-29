@@ -166,6 +166,7 @@ export type ApplePlanPeerMac = {
 };
 
 export type ApplePlanCloudIphoneKindA = "ok" | "busy" | "out-of-credits" | "unavailable";
+/** `plan-refused` and `allowance-used`: from an older machine only; every plan has every simulator build now. */
 export type ApplePlanCloudIphoneKindB = "ok" | "plan-refused" | "allowance-used" | "unavailable";
 
 export type ApplePlanAppCapabilities = {

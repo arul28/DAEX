@@ -1,6 +1,6 @@
 import { runnerNotFencedSql } from "./runnerMoveFence";
 import * as Sentry from "@sentry/cloudflare";
-import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
+import { buildCreditMilliAtSql, phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
 import { cloudflareTransientKindOfText } from "../../../worker-common/src/cloudflareTransient";
 import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_REPO_SNAPSHOT_METADATA, CLOUD_SCOUT_TEXTS_PER_DAY, CLOUD_UPSTREAM_INCLUDED_MILLI, snapshotInfoFor, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId, type CloudUpstreamCredits } from "./contract";
@@ -31,6 +31,7 @@ import { keepLaneStatement, laneFactsOf } from "./lanesWithoutComputer";
 import { LAUNCH_AGENT_STAGE } from "./launchComputerUse";
 import { machineCopiesGoneStatements } from "../accountProjects/store";
 import { usedStatement, wakeSeenStatements } from "./timerIdle";
+import { withMacWaits, type MacWait } from "./macWaits";
 
 /**
  * The computers and accounts in D1, and the one place that moves hours. Live
@@ -144,6 +145,8 @@ export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerToken
   POSTHOG_HOST?: string;
   /** Saved chats: sealed transcript parts. Created at rollout; missing answers 503. */
   CLOUD_CHATS?: R2Bucket;
+  /** Expo Go for cloud iPhones (`phoneExpoGo.ts`), and no account's data. Created at rollout; missing means the server offers none. */
+  EXPO_GO?: R2Bucket;
   /** 32 random bytes, base64. Seals each user's chat key. Required for saved chats. */
   CLOUD_CHAT_MASTER_KEY?: string;
   /** `production` only in the deployed config (`sentry.ts`). */
@@ -362,6 +365,8 @@ export type ComputerRow = {
   mac_state?: string | null;
   mac_state_at?: number | null;
   mac_start_failed?: string | null;
+  /** Why its start waits. Kept in `cloud_macs` (migration 0169), not on the row: set by `withBotLinks` while it is queued or starting. */
+  mac_wait?: MacWait | null;
   mac_booted_session?: string | null;
   mac_hard_deadline_at?: number | null;
   mac_drive_used_bytes?: number | null;
@@ -947,12 +952,13 @@ export async function isSignedOut(env: CloudDb, instanceId: string): Promise<boo
 
 /**
  * Puts what side tables keep about each computer on its row: its bot (`cloud_bot_computers`, `botComputers.ts`),
- * the chat it is a runner of (`cloud_chat_runners`), and a lost sign-in (`cloud_computer_sign_ins`,
- * `computerSignIn.ts`). One read each. Never as columns of a whole-row read: `cloud_computers` is
+ * the chat it is a runner of (`cloud_chat_runners`), a lost sign-in (`cloud_computer_sign_ins`,
+ * `computerSignIn.ts`), and why a Mac's start waits (`cloud_macs`, `macWaits.ts`, read only for one that
+ * does). One read each. Never as columns of a whole-row read: `cloud_computers` is
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
 export async function withBotLinks<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream" | "mac_state" | "mac_wait">>,
 >(
   env: CloudDb,
   rows: T[],
@@ -997,6 +1003,7 @@ export async function withBotLinks<
             throw error;
           })
       : Promise.resolve({ results: [] as Array<{ user_id: string; launch_id: string }> }),
+    withMacWaits(env, rows),
   ]);
   const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
   const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
@@ -1025,7 +1032,7 @@ export async function withBotLinks<
 
 /** `withBotLinks` for one row, or none. */
 export async function withBotLink<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream" | "mac_state" | "mac_wait">>,
 >(
   env: CloudDb,
   row: T | null,
@@ -1599,6 +1606,7 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
   `).bind(now, now, computer.instance_id));
   statements.push(env.DB.prepare("update cloud_bot_computers set bot_project_origin = null where instance_id = ?").bind(computer.instance_id));
   statements.push(env.DB.prepare("update cloud_chat_runners set project_origin = null where instance_id = ?").bind(computer.instance_id));
+  statements.push(env.DB.prepare("delete from cloud_macs where computer_id = ?").bind(computer.instance_id));
   statements.push(endLaunchOfComputerStatement(env, computer.instance_id, now, by));
   return statements;
 }
@@ -2956,6 +2964,27 @@ async function startFreshPeriod(
     where user_id = ? and state = 'live' and credits = 1 and created_at >= ?
       and ${accountExistsSql}
   `).bind(...phonePeriod, ...accountGuardBinds));
+  // A running simulator build's time so far, by the same rule (`phoneBuildMeter.ts`). It isn't stopped: it ends within its granted time.
+  const buildMilliAt = buildCreditMilliAtSql(now);
+  statements.push(env.DB.prepare(`
+    update cloud_accounts set used_milli = used_milli + coalesce((
+      select sum(max(0, ${buildMilliAt} - credited_milli)) from cloud_phone_builds
+      where user_id = ? and ended_at is null and credits = 1 and started_at >= ?
+    ), 0)
+    where ${accountGuardSql}
+  `).bind(...phonePeriod, ...accountGuardBinds));
+  statements.push(env.DB.prepare(`
+    update cloud_phone_builds set credited_milli = max(credited_milli, ${buildMilliAt})
+    where user_id = ? and ended_at is null and credits = 1 and started_at >= ?
+      and ${accountExistsSql}
+  `).bind(...phonePeriod, ...accountGuardBinds));
+  // Cross-period live phones stop billing once `period_start` advances; mark them due immediately
+  // so the 1-minute tick (`stopPhonesDue`) and Revyl calls stop them instead of letting them run unbilled.
+  statements.push(env.DB.prepare(`
+    update cloud_phones set stop_at = min(coalesce(stop_at, ?), ?)
+    where user_id = ? and state = 'live' and credits = 1 and created_at < ?
+      and ${accountExistsSql}
+  `).bind(now, now, account.user_id, next.start, ...accountGuardBinds));
   // After the settles above, before `used_milli` resets below; both columns read the row as it was.
   statements.push(env.DB.prepare(`
     update cloud_accounts set earned_used_milli = earned_used_milli + ${EARNED_DRAW_SQL}
@@ -2966,9 +2995,10 @@ async function startFreshPeriod(
   // Run immediately before the period reset while `accountGuardSql` still matches iff the reset will succeed.
   statements.push(env.DB.prepare(`
     delete from cloud_phone_chats where user_id = ?
-      and phone_id in (select phone_id from cloud_phones where user_id = ? and created_at < ?)
+      and (phone_id in (select phone_id from cloud_phones where user_id = ? and created_at < ?)
+        or phone_id in (select 'build:' || id from cloud_phone_builds where user_id = ? and started_at < ?))
       and ${accountExistsSql}
-  `).bind(account.user_id, account.user_id, next.start, ...accountGuardBinds));
+  `).bind(account.user_id, account.user_id, next.start, account.user_id, next.start, ...accountGuardBinds));
   const restored = account.warned_zero_at != null ? now : account.hours_restored_at;
   // A refusal written since `account` was read still holds: the free hours are read from the row.
   const included = next.included === "free" ? `case when free_refused_at is not null or free_github_hold is not null then 0 else ${FREE_INCLUDED_MILLI} end` : "?";

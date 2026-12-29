@@ -119,7 +119,7 @@ export function describeCloudGithubSignIn(args: {
  */
 export function CloudSignIns() {
   const signIns = useAdeCloudSignIns();
-  const { account, cloud, saved, keyringIsThisComputer, accountPin } = signIns;
+  const { account, cloud, saved, accountPin } = signIns;
   const accountApp = useGithubAccountApp();
   const navigate = useNavigate();
   const location = useLocation();
@@ -131,12 +131,12 @@ export function CloudSignIns() {
     const now = Date.now();
     return descriptors.map((descriptor) => ({
       descriptor,
-      tile: adeCloudTile({ provider: descriptor.id, account, cloud, saved, keyringIsThisComputer, now }),
+      tile: adeCloudTile({ provider: descriptor.id, account, cloud, saved, now }),
     }));
-  }, [account, cloud, descriptors, keyringIsThisComputer, saved]);
+  }, [account, cloud, descriptors, saved]);
   const ready = rows.filter((row) => row.tile.state === "connected");
   const perComputer = rows.filter(
-    (row) => row.tile.state !== "connected" && (row.descriptor.id === "claude" || row.descriptor.id === "codex"),
+    (row) => row.tile.state !== "connected" && (row.descriptor.id === "claude" || row.descriptor.id === "codex" || row.descriptor.id === "antigravity"),
   );
   const perComputerSet = new Set(perComputer);
   const rest = rows.filter((row) => row.tile.state !== "connected" && !perComputerSet.has(row));
@@ -259,13 +259,13 @@ export function CloudSignIns() {
                 </li>
               ))}
               {perComputer.map(({ descriptor, tile }) => (
-                descriptor.id === "codex" ? (
+                descriptor.id === "codex" || descriptor.id === "antigravity" ? (
                   <li key={descriptor.id}>
                     <button type="button" className="adecd-signin" onClick={() => open(descriptor.id)}>
                       <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(descriptor, 22)}</span>
                       <span className="adecd-signin-text">
                         <b>{descriptor.label}</b>
-                        <span className="adecd-signin-wrap">{tile.chipLabel} · Optional OpenAI API key</span>
+                        <span className="adecd-signin-wrap">{tile.chipLabel} · {descriptor.id === "antigravity" ? "Optional Gemini API key" : "Optional OpenAI API key"}</span>
                       </span>
                     </button>
                   </li>

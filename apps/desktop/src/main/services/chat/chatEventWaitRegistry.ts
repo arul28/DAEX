@@ -229,7 +229,10 @@ export function createChatEventWaitRegistry(deps: {
   // to accept delivery, independent of how little of the wait was left.
   const deadline = (wait: ChatEventWait) =>
     new Date(Date.parse(wait.expiresAt) + (wait.status === "waiting" ? 0 : day)).toISOString();
-  const change = (old: ChatEventWait, next: ChatEventWait) => {
+  const change = (old: ChatEventWait, wanted: ChatEventWait) => {
+    const next = wanted.status === "failed" && !wanted.failedAt
+      ? { ...wanted, failedAt: new Date().toISOString() }
+      : wanted;
     if (!db.runChanged(
       "update chat_event_waits set status=?, payload=?, expires_at=?, updated_at=? where project_id=? and id=? and payload=?",
       [next.status, JSON.stringify(next), deadline(next), Date.now(), projectId, old.id, JSON.stringify(old)],

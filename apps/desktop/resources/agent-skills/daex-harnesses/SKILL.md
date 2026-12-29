@@ -137,9 +137,10 @@ harness is offered them. An OpenCode sign-in that is a subscription-only login
 client can use) is not offered either: route it with an OpenAI API key, or
 in Codex itself with `--via account:codex:<id>`.
 
-Antigravity's sign-in is never lent to the proxy: its CLI stores only a
-long-lived refresh token, and Google has suspended accounts that used it
-through other clients.
+Antigravity's Google sign-in stays on each computer and is never lent to
+the proxy. Local Desktop uses a browser callback. On another computer,
+Web, iOS or DAEX Cloud, the person pastes the code in the sign-in sheet.
+DAEX Cloud can also use a separately saved Gemini API key.
 
 When a setup cannot be honoured at launch, the chat says which part was
 dropped and runs on the harness's own sign-in. It does not fail the launch.

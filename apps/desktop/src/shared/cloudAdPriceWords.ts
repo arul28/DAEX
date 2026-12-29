@@ -352,20 +352,40 @@ export function cloudPhoneFullPriceReasonLine(
  * The cloud iPhone's price under Pricing v3: while a phone runs, what it costs
  * now (`pricing.phone`) and the full-price reason; otherwise the catalog's two
  * prices a minute. Null without Pricing v3 (today's words stay).
+ *
+ * `short` is only the price paid now ("4 credits/min"); `other` is the second
+ * price ("Price with ads (5/min with no ads)", "4/min with ads"), null with one.
+ * `withAds`: `short` is the price with ads.
  */
 export function cloudPhonePriceWords(
   account: (Pick<CloudAccountState, "plan"> & { pricing?: CloudPricingState | null; catalog?: CloudAccountState["catalog"] }) | null | undefined,
   words: CloudUnitWords,
   live: boolean,
-): { text: string; reason: string | null } | null {
+): { text: string; reason: string | null; short: string; other: string | null; withAds: boolean } | null {
   const pricing = cloudPricingOf(account);
   if (!pricing) return null;
   const view = cloudAdsViewOf(account);
   const now = live ? pricing.phone : null;
-  if (now) return { text: cloudPriceNowText(now, view, words, "minute"), reason: cloudPhoneFullPriceReasonLine(now, view) };
   const phone = account?.catalog?.phone;
-  if (!phone) return null;
-  return { text: cloudRateText({ fullMilli: phone.milliPerMinute, adMilli: phone.adMilliPerMinute }, view, words, "minute"), reason: null };
+  const pair = now ? cloudPriceNowPair(now) : phone ? { fullMilli: phone.milliPerMinute, adMilli: phone.adMilliPerMinute } : null;
+  if (!pair) return null;
+  const leadAd = now ? now.now === "ad" : view?.on === true;
+  const reason = now ? cloudPhoneFullPriceReasonLine(now, view) : null;
+  // The same prices for a place with no room for the sentence.
+  const { value, withAds } = compactRate(pair, view, leadAd);
+  const second = withAds
+    ? `${cloudRateCompact({ fullMilli: pair.fullMilli, adMilli: null }, null, words, "minute")} with no ads`
+    : view?.available && pair.adMilli != null && Math.max(0, pair.adMilli) !== Math.max(0, pair.fullMilli)
+      ? `${cloudRateCompact({ fullMilli: pair.adMilli, adMilli: null }, null, words, "minute")} with ads`
+      : null;
+  return {
+    text: cloudRateText(pair, view, words, "minute", leadAd),
+    reason,
+    short: cloudRateCompactCounted({ fullMilli: value, adMilli: null }, null, words, "minute"),
+    // A price with ads and no reason line says so here: `short` is only the number.
+    other: withAds && !reason ? `Price with ads (${second})` : second,
+    withAds,
+  };
 }
 
 /* ── A lane computer's menu: the price now and one sentence why ───────────

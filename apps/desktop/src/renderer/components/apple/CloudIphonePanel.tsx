@@ -1,8 +1,9 @@
-import { Record } from "@phosphor-icons/react";
+import { Record, Stop } from "@phosphor-icons/react";
 import { checkWebHostActionSupport } from "../../webclient/adapter/hostCapabilities";
 import { useEffect, useRef, useState, type ReactNode, useCallback } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
+  CLOUD_PHONE_DEFAULT_SLOT,
   CLOUD_PHONE_DEVICES,
   cloudPhoneIdleMinutesOf,
   CLOUD_PHONE_MODELS,
@@ -24,23 +25,25 @@ import { noteDeviceInput } from "../device/deviceInputSignal";
 import { RecordingPill } from "../shared/RecordingReceipt";
 import { WorkToolPreviewControls } from "../terminals/workToolPreviewControls";
 import { Button } from "../ui/Button";
+import { cn } from "../ui/cn";
 import { AppleDeviceConfirmBar } from "./AppleDeviceConfirmBar";
 import { AppleDeviceLoadingCard } from "./AppleDeviceLoadingCard";
 import { PaneMessage } from "./PaneMessage";
 import { AppleDeviceRail } from "./AppleDeviceRail";
 import { AppleDeviceStage } from "./AppleDeviceStage";
-import { AppleDeviceNoticeStrip, AppleDeviceStatusStrip } from "./AppleDeviceStatusStrip";
+import { AppleDeviceStatusStrip } from "./AppleDeviceStatusStrip";
+import { CloudPhoneFact, CloudPhoneStatusCard, CloudPhoneStatusRegion, type CloudPhoneCardAction } from "./CloudPhoneStatusCard";
 import { readAppleViewMode, writeAppleViewMode, type AppleViewMode } from "./appleDeviceState";
 import { useCloudPhoneFrames } from "./useCloudPhoneFrames";
 import {
   cloudPhoneEndedWords,
-  cloudPhoneMinutesLeft,
   formatPhoneSpan,
   noteCloudPhoneInput,
   keepCloudPhoneOn,
   readCloudPhoneStatus,
   useCloudPhoneLive,
   useCloudPhoneIdleCountdown,
+  usePhoneClock,
   stopCloudPhone,
 } from "../../state/cloudPhoneLive";
 import { BRAND } from "../../../shared/brand";
@@ -50,13 +53,12 @@ import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 /*
  * The ADE Cloud iPhone in the tools pane (`ios@cloud`).
  *
- * The phone runs at NoMac; the chat's brain starts it and reads it
- * (`cloud_phone`, always on the chat's machine: `pin`). This panel shows it two
- * ways, both from the same picture, in the same pane as a Mac's simulator:
- * the 3D body or the flat screen, with the shared rail and strips. The
- * picture comes from NoMac's control page painted offscreen in the desktop's
- * main process (`useCloudPhoneFrames`). ADE Web has no main process to paint
- * it, so its pane (no rail) shows the link in a flat iframe instead.
+ * The chat's brain starts the phone and reads it (`cloud_phone`, always on the
+ * chat's machine: `pin`). This panel shows it two ways, both from the same
+ * picture, in the same pane as a Mac's simulator: the 3D body or the flat
+ * screen, with the shared rail and strips. `useCloudPhoneFrames` says where
+ * the picture comes from. DAEX Web has no main process and no direct stream,
+ * so its pane (no rail) shows the link in a flat iframe instead.
  *
  * While the phone runs the pane reads it every 30 s: the picture says when it
  * ends, but the idle countdown needs the brain's last call (an agent working
@@ -72,6 +74,8 @@ const STARTING_READ_MS = 3_000;
 const LIVE_READ_MS = 30_000;
 /** A view link that could not be fetched is asked for again after this. */
 const LINK_RETRY_MS = 10_000;
+/** Coalesces bursts of phone status pushes into one read after a quiet spell. */
+const STATUS_CHANGED_DEBOUNCE_MS = 400;
 
 /**
  * How often the pane reads the phone: again, slowly, when it hasn't been read
@@ -89,7 +93,7 @@ function readCadence(status: CloudPhoneStatusView | null, failed: boolean): numb
 
 function useCloudPhoneStatus(pin: OpenProjectBinding | null, hidden: boolean) {
   // The account's phone, as any surface of this window last read it.
-  const status = useCloudPhoneLive().status;
+  const { status, readAt } = useCloudPhoneLive();
   const [error, setError] = useState<string | null>(null);
   // The account's live phone, read from the account server (no pin) when the
   // chat's machine can't answer (asleep, offline): the phone keeps costing, so
@@ -121,8 +125,67 @@ function useCloudPhoneStatus(pin: OpenProjectBinding | null, hidden: boolean) {
       setStranded(account === "unread" ? livePhoneOf(statusRef.current?.phone) : account);
     }
   }, []);
+  const hiddenRef = useRef(hidden);
+  hiddenRef.current = hidden;
+  const dirtyWhileHiddenRef = useRef(false);
   const pinKey = pin?.key ?? null;
   useEffect(() => { void refresh(); }, [pinKey, refresh]);
+  useEffect(() => {
+    if (!hidden && dirtyWhileHiddenRef.current) {
+      dirtyWhileHiddenRef.current = false;
+      void refresh();
+    }
+  }, [hidden, refresh]);
+  useEffect(() => {
+    let disposed = false;
+    let timer: number | null = null;
+    let inFlight = false;
+    let queued = false;
+    const run = async () => {
+      if (disposed) return;
+      if (hiddenRef.current) {
+        dirtyWhileHiddenRef.current = true;
+        return;
+      }
+      if (inFlight) {
+        queued = true;
+        return;
+      }
+      inFlight = true;
+      try {
+        await refresh();
+      } finally {
+        inFlight = false;
+        if (queued && !disposed) {
+          queued = false;
+          void run();
+        }
+      }
+    };
+    const schedule = () => {
+      if (disposed) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        void run();
+      }, STATUS_CHANGED_DEBOUNCE_MS);
+    };
+    const off = window.ade?.cloudPhone?.onStatusChanged?.((event) => {
+      const slot = event?.slot?.trim();
+      if (slot && slot !== CLOUD_PHONE_DEFAULT_SLOT) return;
+      if (hiddenRef.current) {
+        dirtyWhileHiddenRef.current = true;
+        return;
+      }
+      schedule();
+    });
+    return () => {
+      disposed = true;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = null;
+      off?.();
+    };
+  }, [refresh]);
   const cadence = readCadence(status, error != null);
   useEffect(() => {
     if (hidden || cadence == null) return undefined;
@@ -133,7 +196,7 @@ function useCloudPhoneStatus(pin: OpenProjectBinding | null, hidden: boolean) {
   }, [cadence, hidden, refresh]);
   // A stop that went through: the phone is no longer stranded (the next read says so too).
   const forgetStranded = useCallback(() => setStranded(null), []);
-  return { status, error, stranded, forgetStranded, refresh };
+  return { status, readAt, error, stranded, forgetStranded, refresh };
 }
 
 function livePhoneOf(phone: { id: string; state: string } | null | undefined): { id: string } | null {
@@ -157,44 +220,89 @@ async function readAccountPhone(): Promise<{ id: string } | null | "unread"> {
  * expires; a failed fetch is tried again after 10 s. Not fetched while the pane
  * is hidden: it waits until the pane shows.
  */
-function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | null, hidden: boolean): { link: CloudPhoneView | null; error: string | null } {
+function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | null, hidden: boolean): {
+  link: CloudPhoneView | null;
+  error: string | null;
+  /** Fetch a new link for the same phone now, at most once every 10 s. */
+  renew: () => void;
+  /** Counts the links `renew` brought. A provider may give the same one again, and the view must still retry. */
+  renewals: number;
+} {
   const [link, setLink] = useState<CloudPhoneView | null>(null);
+  const [renewals, setRenewals] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
+  /** Wakes a fetch deferred while the pane was hidden when it shows again. */
+  const wakeRef = useRef<(() => void) | null>(null);
+  const renewRef = useRef<(() => void) | null>(null);
   const pinKey = pin?.key ?? null;
   useEffect(() => {
     setLink(null);
     setError(null);
     if (!phoneId) return undefined;
     let cancelled = false;
+    let inFlight = false;
+    let waitingForVisibility = false;
+    let renewing = false;
+    let lastFetchAt = 0;
     let timer: number | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = undefined;
+    };
     const fetchLink = () => {
+      clearTimer();
+      if (cancelled || inFlight) return;
       if (hiddenRef.current) {
+        waitingForVisibility = true;
         timer = window.setTimeout(fetchLink, LINK_RETRY_MS);
         return;
       }
+      waitingForVisibility = false;
+      inFlight = true;
+      lastFetchAt = Date.now();
       void window.ade?.cloudPhone?.view({ control: true }, pinRef.current).then((next) => {
+        inFlight = false;
         if (cancelled) return;
         setLink(next);
         setError(null);
+        if (renewing) setRenewals((count) => count + 1);
+        renewing = false;
         // A minute before it expires, a fresh one (the page reconnects by itself).
         timer = window.setTimeout(fetchLink, Math.max(60_000, next.expiresAt - Date.now() - 60_000));
       }, (caught: unknown) => {
+        inFlight = false;
         if (cancelled) return;
         setError(caught instanceof Error ? ipcErrorMessage(caught) : String(caught));
         timer = window.setTimeout(fetchLink, LINK_RETRY_MS);
       });
     };
+    wakeRef.current = () => {
+      if (waitingForVisibility) fetchLink();
+    };
+    renewRef.current = () => {
+      renewing = true;
+      if (inFlight || waitingForVisibility) return;
+      clearTimer();
+      timer = window.setTimeout(fetchLink, Math.max(0, lastFetchAt + LINK_RETRY_MS - Date.now()));
+    };
     fetchLink();
     return () => {
       cancelled = true;
-      if (timer !== undefined) window.clearTimeout(timer);
+      wakeRef.current = null;
+      renewRef.current = null;
+      clearTimer();
     };
   }, [phoneId, pinKey]);
-  return { link, error };
+  // Showing the pane fetches a link that waited on visibility now, not up to 10 s later.
+  useEffect(() => {
+    if (!hidden) wakeRef.current?.();
+  }, [hidden]);
+  const renew = useCallback(() => renewRef.current?.(), []);
+  return { link, error, renew, renewals };
 }
 
 /**
@@ -202,7 +310,7 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
  * Start / Stop. Always on the chat's machine (`pin`).
  */
 function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
-  const { status, error: statusError, stranded, forgetStranded, refresh } = useCloudPhoneStatus(pin, hidden);
+  const { status, readAt, error: statusError, stranded, forgetStranded, refresh } = useCloudPhoneStatus(pin, hidden);
   // The account (already read for the header's meter): the iPhone has no
   // minutes of its own and draws from the credits. Account level, no pin.
   const account = useCloudAccount();
@@ -211,7 +319,7 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
   const ready = phone?.state === "ready";
   // Pricing v3: the phone's price now (and why full) while it runs, else its two prices a minute.
   const price = cloudPhonePriceWords(account, words, ready);
-  const { link, error: linkError } = useCloudPhoneLink(pin, ready ? phone.id : null, hidden);
+  const { link, error: linkError, renew: renewLink, renewals: linkRenewals } = useCloudPhoneLink(pin, ready ? phone.id : null, hidden);
   const device = cloudPhoneDeviceOf(phone?.device);
   const [error, setError] = useState<unknown>(null);
   // A dismissed read failure stays hidden until a different one comes (the reads go on retrying).
@@ -244,6 +352,8 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
   const minutes = status?.minutes ?? null;
   return {
     status,
+    /** When `status` was read (ms). */
+    readAt,
     /** When the billing period ends and the credits refill (ms), when known. */
     periodEnd: account?.billing?.periodEnd ?? null,
     /** Extra credits are on: the iPhone may still start with the included credits used up. */
@@ -253,6 +363,8 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
     stranded,
     ready,
     link,
+    renewLink,
+    linkRenewals,
     /** What the strip shows first: a failed Start/Stop or capture, else a failed read not dismissed. */
     /** A failed Start/Stop. */
     actionError: error,
@@ -272,7 +384,8 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
     words,
     minutesLine: minutes ? cloudPhoneLeftText(minutes.left, words, price?.text) : null,
     price,
-    off: !phone || phone.state === "ended",
+    // A build that runs before its phone shows on the boot card, with the job's own line.
+    off: (!phone || phone.state === "ended") && !status?.build,
     setError,
     busy,
     run,
@@ -282,76 +395,149 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
 type CloudPhoneControl = ReturnType<typeof useCloudPhoneControl>;
 
 /**
- * "418 credits left, 1 credit a minute": one balance, the iPhone has no
- * minutes of its own, so the phone's minutes left are the credits left at
- * its rate.
+ * "418 credits": one balance, the iPhone has no minutes of its own, so the
+ * phone's minutes left are the credits left at its rate.
  */
-function cloudPhoneLeftText(minutesLeft: number, words: CloudUnitWords, priceText?: string | null): string {
-  const perMinute = words.phoneMilliPerMinute / 1000;
-  return `${words.count(Math.floor(minutesLeft * perMinute * 10) / 10)} left, ${priceText ?? `${words.count(perMinute)} a minute`}`;
+function cloudPhoneCreditsLeft(minutesLeft: number, words: CloudUnitWords): string {
+  return words.count(Math.floor(minutesLeft * (words.phoneMilliPerMinute / 1000) * 10) / 10);
 }
 
-/** The one line on top, as the local pane has: a failure, else a fact about the device. */
-function CloudPhoneStrip({ control, failure = control.failure }: { control: CloudPhoneControl; failure?: unknown }) {
-  const { status, phone, stranded, minutes, words, off, busy, run, dismiss, price } = control;
+/** "418 credits left, 1 credit a minute". */
+function cloudPhoneLeftText(minutesLeft: number, words: CloudUnitWords, priceText?: string | null): string {
+  return `${cloudPhoneCreditsLeft(minutesLeft, words)} left, ${priceText ?? `${words.count(words.phoneMilliPerMinute / 1000)} a minute`}`;
+}
+
+const sentences = (...parts: (string | null | undefined)[]): string | null =>
+  parts.filter(Boolean).map((part) => (/[.!?]$/.test(part!) ? part : `${part}.`)).join(" ") || null;
+
+/** The price's facts for the card with no phone on: "1 credit/min", and the second price or why it is full. */
+function cloudPhoneCardPrice({ price, words }: CloudPhoneControl): { rate: string; note: string | null } {
+  if (!price) return { rate: `${words.count(words.phoneMilliPerMinute / 1000)}/min`, note: null };
+  return { rate: price.short, note: price.reason ? sentences(price.reason, price.other) : price.other };
+}
+
+/** What the phone uses now: "Using 4 credits/min (with ads)". */
+function CloudPhoneUsingFact({ price, words }: CloudPhoneControl) {
+  const rate = price?.short ?? `${words.count(words.phoneMilliPerMinute / 1000)}/min`;
+  return <CloudPhoneFact before={rate === "Free" ? undefined : "Using"} value={rate} after={price?.withAds ? "(with ads)" : undefined} />;
+}
+
+/** "418 credits left". */
+function CloudPhoneCreditsFact({ minutesLeft, words }: { minutesLeft: number; words: CloudUnitWords }) {
+  const [value, unit] = cloudPhoneCreditsLeft(minutesLeft, words).split(" ");
+  return <CloudPhoneFact value={value ?? ""} after={`${unit} left`} />;
+}
+
+/** The card on top, and the one place its changes of state are said from. */
+function CloudPhoneStrip(props: { control: CloudPhoneControl; failure?: unknown }) {
+  return (
+    <CloudPhoneStatusRegion>
+      <CloudPhoneStateCard {...props} />
+    </CloudPhoneStatusRegion>
+  );
+}
+
+/** A failure, else the phone's state, its numbers and what to do about it. */
+function CloudPhoneStateCard({ control, failure = control.failure }: { control: CloudPhoneControl; failure?: unknown }) {
+  const { status, phone, stranded, minutes, words, off, busy, run, dismiss } = control;
   // A live phone this pane can't reach through its computer still costs: never without Stop.
   if (stranded) {
     return (
-      <AppleDeviceNoticeStrip
-        sentence={control.actionError
-          ? `Couldn't stop the ${BRAND.CLOUD_NAME} iPhone: ${control.actionError instanceof Error ? ipcErrorMessage(control.actionError) : String(control.actionError)}`
-          : `The ${BRAND.CLOUD_NAME} iPhone is still on and uses credits, but its computer isn't answering.`}
-        actionLabel={busy === "stop" ? "Stopping" : "Stop"}
-        busy={busy === "stop"}
-        onAction={() => void run("stop")}
+      <CloudPhoneStatusCard
+        tone="warn"
+        title={`${BRAND.CLOUD_NAME} iPhone is still on`}
+        actions={[stopAction(control)]}
+        note="It uses credits, but its computer isn't answering."
+        error={control.actionError
+          ? `Couldn't stop it: ${control.actionError instanceof Error ? ipcErrorMessage(control.actionError) : String(control.actionError)}`
+          : null}
+        announce={`The ${BRAND.CLOUD_NAME} iPhone is still on and uses credits, but its computer isn't answering.`}
       />
     );
   }
   if (failure) return <AppleDeviceStatusStrip error={failure} onDismiss={dismiss} />;
   if (status?.access === "on" && off) {
-    const why = phone?.endReason ? ` ${cloudPhoneEndedWords(phone.endReason, phone)}` : "";
-    // With the credits used up, Start could only fail: the strip says when
+    const why = phone?.endReason ? cloudPhoneEndedWords(phone.endReason, phone) : null;
+    const { rate, note: priceNote } = cloudPhoneCardPrice(control);
+    const usedUp = minutes != null && minutes.left <= 0;
+    const facts = minutes ? <CloudPhoneCreditsFact minutesLeft={minutes.left} words={words} /> : null;
+    // With the credits used up, Start could only fail: the card says when
     // they come back and offers the way to add more instead.
-    if (minutes && minutes.left <= 0 && !control.extraOn) {
-      const refill = control.periodEnd ? `They refill on ${formatCloudDate(control.periodEnd)}` : "They refill with your next billing period";
-      const cost = price ? price.text : `${words.count(words.phoneMilliPerMinute / 1000)} a minute`;
+    if (usedUp && !control.extraOn) {
       return (
-        <AppleDeviceNoticeStrip
-          sentence={`Your ${BRAND.CLOUD_NAME} credits are used up. ${refill}, or add more now. The iPhone costs ${cost} while it runs.${why}`}
-          actionLabel="Add credits"
-          onAction={openCloudPlanSettings}
+        <CloudPhoneStatusCard
+          tone="warn"
+          title={`${BRAND.CLOUD_NAME} credits used up`}
+          actions={[{ id: "credits", label: "Add credits", primary: true, onClick: openCloudPlanSettings }]}
+          facts={facts}
+          rate={rate}
+          aside={control.periodEnd
+            ? <CloudPhoneFact before="Refill on" value={formatCloudDate(control.periodEnd)} />
+            : "Refill next billing period"}
+          note={sentences(why, priceNote)}
+          announce={`${BRAND.CLOUD_NAME} credits are used up.`}
         />
       );
     }
     return (
-      <AppleDeviceNoticeStrip
-        sentence={minutes && minutes.left <= 0
-          ? `Your included ${BRAND.CLOUD_NAME} credits are used up, so extra credits pay for the iPhone${price ? `: ${price.text}` : ""}.${why}`
-          : price
-          ? `The ${BRAND.CLOUD_NAME} iPhone is off. While it runs: ${price.text}.${why}`
-          : `The ${BRAND.CLOUD_NAME} iPhone is off. It uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute while it runs.${why}`}
-        actionLabel={busy === "start" ? "Starting" : "Start"}
-        busy={busy === "start"}
-        onAction={() => void run("start")}
+      <CloudPhoneStatusCard
+        tone="off"
+        title={`${BRAND.CLOUD_NAME} iPhone`}
+        since="off"
+        actions={[{ id: "start", label: busy === "start" ? "Starting" : "Start", primary: true, busy: busy === "start", disabled: busy != null, onClick: () => void run("start") }]}
+        facts={facts}
+        rate={rate}
+        aside="Only while it runs"
+        note={sentences(usedUp ? "Included credits are used up, so extra credits pay for it" : null, why, priceNote)}
+        announce={sentences(`The ${BRAND.CLOUD_NAME} iPhone is off`, why) ?? ""}
       />
     );
   }
-  if (phone?.stopNotice) return <AppleDeviceNoticeStrip sentence={phone.stopNotice} actionLabel="Stop" onAction={() => void run("stop")} />;
-  if (phone?.state === "ready") return <CloudPhoneRunningStrip control={control} />;
+  if (phone?.state === "ready" || phone?.stopNotice) return <CloudPhoneRunningCard control={control} />;
+  // A build with no phone yet uses credits: never without Stop. Its clock and
+  // its newest line are on the boot card below.
+  if (status?.build && (!phone || phone.state === "ended")) {
+    return (
+      <CloudPhoneStatusCard
+        tone="ok"
+        title={cloudPhoneJobLabel(status.build.tool)}
+        actions={[stopAction(control)]}
+        facts={<CloudPhoneUsingFact {...control} />}
+        note={control.price?.other}
+        announce={cloudPhoneJobLabel(status.build.tool)}
+      />
+    );
+  }
   return null;
 }
 
+function stopAction({ busy, run }: CloudPhoneControl): CloudPhoneCardAction {
+  return {
+    id: "stop",
+    label: busy === "stop" ? "Stopping" : "Stop",
+    busy: busy === "stop",
+    icon: <Stop size={10} weight="fill" aria-hidden="true" />,
+    disabled: busy != null,
+    onClick: () => void run("stop"),
+  };
+}
+
 /**
- * The running phone in one line: its model, how long it has been on, the
- * credits left, and when it stops with nothing to do. In the idle
- * countdown's last 90 s it counts in seconds and offers Keep on (one cheap
- * call to the phone, which NoMac counts as use).
+ * The running phone: its model and how long it is on (or the job it runs), then
+ * what it uses and when it stops with nothing to do. In the idle countdown's
+ * last 90 s the countdown stands where "on for" was, beside Keep on (one cheap
+ * call to the phone, which its provider counts as use); nothing else moves.
  */
-function CloudPhoneRunningStrip({ control }: { control: CloudPhoneControl }) {
+function CloudPhoneRunningCard({ control }: { control: CloudPhoneControl }) {
   const live = useCloudPhoneLive();
-  const { phone, model, busy, run, refresh, pinRef, hidden, words, price } = control;
+  const { status, readAt, phone, model, busy, refresh, pinRef, hidden } = control;
   // A parked pane neither ticks nor reads.
-  const { now, stopAt, warn } = useCloudPhoneIdleCountdown(live, !hidden, true);
+  const { now: idleNow, stopAt, warn } = useCloudPhoneIdleCountdown(live, !hidden, true);
+  const build = status?.build ?? null;
+  const buildStartedAt = build ? readAt - build.seconds * 1_000 : null;
+  // A time still under a minute is shown in seconds, so it counts them.
+  const youngestAt = Math.max(phone?.readyAt ?? 0, buildStartedAt ?? 0);
+  const now = Math.max(idleNow, usePhoneClock(!hidden && idleNow - youngestAt < 60_000, true));
   const [keeping, setKeeping] = useState(false);
   // Entering the last stretch, and at the stop itself: read again, since an
   // agent's calls (on any machine) keep the phone on without this pane knowing.
@@ -374,41 +560,83 @@ function CloudPhoneRunningStrip({ control }: { control: CloudPhoneControl }) {
       .finally(() => setKeeping(false));
   };
 
-  const left = cloudPhoneMinutesLeft(live, now);
-  const minutesPart = (left != null && live.status?.minutes ? ` · ${cloudPhoneLeftText(left, words, price?.text)}` : price ? ` · ${price.text}` : "")
-    + (price?.reason ? ` · ${price.reason}` : "");
-  const onFor = phone?.readyAt ? ` · on ${formatPhoneSpan(now - phone.readyAt, false)}` : "";
+  const facts = <CloudPhoneUsingFact {...control} />;
+  const priceNote = control.price?.reason ?? null;
+  const stop = stopAction(control);
+  const title = model.label;
+  // The boot screen is gone once the picture is up: a job still running is said here.
+  const job = build ? cloudPhoneJobLabel(build.tool) : null;
+  const since = job
+    ? job.charAt(0).toLowerCase() + job.slice(1)
+    : phone?.readyAt ? `on for ${formatPhoneSpan(now - phone.readyAt, false)}` : null;
+  const buildAside = buildStartedAt != null
+    ? <CloudPhoneFact before="Started" value={formatPhoneSpan(now - buildStartedAt, false)} after="ago" />
+    : null;
+  // Its time limit is near: Keep on can't help, so the notice stands with Stop alone.
+  if (phone?.stopNotice) {
+    return (
+      <CloudPhoneStatusCard
+        tone="warn"
+        title={title}
+        since={since}
+        actions={[stop]}
+        facts={facts}
+        aside={buildAside}
+        note={sentences(phone.stopNotice, priceNote)}
+        announce={phone.stopNotice}
+      />
+    );
+  }
   if (warn && stopAt != null) {
     // The deadline is this window's estimate (another machine's calls don't
     // reach it): Keep on stays while the phone reads ready, and never starts one.
     const remaining = stopAt - now;
     return (
-      <AppleDeviceNoticeStrip
-        sentence={keepError ?? (remaining > 0
-          ? `Stops in ${formatPhoneSpan(remaining, true)} with no command or input${minutesPart}.`
-          : `Stopping soon: nothing here used it for ${cloudPhoneIdleMinutesOf(phone)} minutes.`)}
-        actionLabel={keeping ? "Keeping on" : "Keep on"}
-        busy={keeping}
-        onAction={keepOn}
-        secondaryActionLabel={busy === "stop" ? "Stopping" : "Stop"}
-        onSecondaryAction={() => void run("stop")}
+      <CloudPhoneStatusCard
+        tone="warn"
+        title={title}
+        titleHint={`It stops after ${cloudPhoneIdleMinutesOf(phone)} minutes with no command or input.`}
+        since={remaining > 0 ? `will stop in ${formatPhoneSpan(remaining, true)}` : "stopping soon"}
+        urgent
+        actions={[
+          { id: "keep", label: keeping ? "Keeping on" : "Keep on", primary: true, busy: keeping, disabled: keeping || busy != null, onClick: keepOn },
+          stop,
+        ]}
+        facts={facts}
+        aside={job}
+        note={sentences(priceNote)}
+        error={keepError}
+        announce={remaining > 0
+          ? `The ${BRAND.CLOUD_NAME} iPhone stops soon with no command or input.`
+          : `The ${BRAND.CLOUD_NAME} iPhone is stopping.`}
       />
     );
   }
-  const idlePart = stopAt != null ? ` · idle stop in ${formatPhoneSpan(stopAt - now, false)}` : "";
   return (
-    <AppleDeviceNoticeStrip
-      sentence={`${model.label}${onFor}${minutesPart}${idlePart}`}
-      actionLabel={busy === "stop" ? "Stopping" : "Stop"}
-      busy={busy === "stop"}
-      onAction={() => void run("stop")}
+    <CloudPhoneStatusCard
+      tone="ok"
+      title={title}
+      since={since}
+      actions={[stop]}
+      facts={facts}
+      aside={buildAside
+        ?? (stopAt != null ? <CloudPhoneFact before="Idle stop in" value={formatPhoneSpan(stopAt - now, false)} /> : null)}
+      note={sentences(priceNote)}
+      announce={job ?? `${title} is on`}
     />
   );
 }
 
+/** What the phone's running job is, in words (`JOB_TOOLS` of the phone's driver). */
+function cloudPhoneJobLabel(tool: string): string {
+  if (tool === "tests_run") return "Running tests";
+  if (tool === "app_install") return "Installing the app";
+  return tool === "app_control" ? "Opening the app" : "Building the app";
+}
+
 /** Every viewport but the live phone: reading, not on this account, off, or starting. */
 function cloudPhoneIdleViewport(control: CloudPhoneControl, showing: boolean): ReactNode | null {
-  const { status, off, minutesLine, model, family, ready, run } = control;
+  const { status, readAt, off, minutesLine, model, family, ready, run } = control;
   if (!status) return <PaneMessage title={`${BRAND.CLOUD_NAME} iPhone`} description="Reading this account's cloud iPhone…" />;
   if (status.access !== "on") {
     return <PaneMessage title={`${BRAND.CLOUD_NAME} iPhone`} description={status.reason} />;
@@ -429,6 +657,13 @@ function cloudPhoneIdleViewport(control: CloudPhoneControl, showing: boolean): R
         isNew
         family={family}
         stage={ready ? "streaming" : "starting"}
+        // The reads are up to 30 s apart: the card's clock runs from when the job began.
+        build={status.build ? {
+          label: cloudPhoneJobLabel(status.build.tool),
+          startedAt: readAt - status.build.seconds * 1_000,
+          line: status.build.line,
+          logLink: status.build.logLink,
+        } : null}
         onRetry={() => void run("start")}
       />
     );
@@ -447,8 +682,8 @@ export function CloudIphonePanel(props: CloudIphonePanelProps) {
       />
     );
   }
-  // ADE Web has the phone's commands but no offscreen view (there is no main
-  // process to paint the phone): the link goes in a flat iframe instead.
+  // DAEX Web has the phone's commands but no view of its own (there is no main
+  // process to show the phone's page): the link goes in a flat iframe instead.
   return isAdeAvailable(window.ade?.cloudPhoneView)
     ? <CloudIphoneLive {...props} />
     : <CloudIphoneFlat {...props} />;
@@ -521,16 +756,24 @@ function usePhoneRecording(control: CloudPhoneControl, sessionId: string | null,
 function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }: CloudIphonePanelProps) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   // Off screen, the view stops painting and the status read stops, as the local pane's stream does.
-  // Parked too: the offscreen page only stops painting, so the phone is back at once.
+  // Parked too: the last picture stays up, so the phone is back at once.
   const offScreen = usePaneOffScreen(bodyRef, { parked: true });
   const hidden = hiddenProp || offScreen;
   const control = useCloudPhoneControl(pin, hidden);
-  const { ready, link, device, model, family, minutesLine, off, busy, refresh, run, setError, pinRef } = control;
-  const frames = useCloudPhoneFrames({ url: link?.url ?? null, family, pointSize: model.points, hidden });
-
+  const { ready, link, renewLink, linkRenewals, device, model, family, minutesLine, off, busy, refresh, run, setError, pinRef } = control;
   const [mode, setModeState] = useState<AppleViewMode>(() => readAppleViewMode(null));
-  const [canUse3d, setCanUse3d] = useState(true);
-  const [threeDisabledReason, setThreeDisabledReason] = useState<string | null>(null);
+  /** Why the 3D body itself cannot be drawn here, once it has failed. */
+  const [bodyFailure, setBodyFailure] = useState<string | null>(null);
+  const frames = useCloudPhoneFrames({
+    url: link?.url ?? null,
+    renewals: linkRenewals,
+    family,
+    pointSize: model.points,
+    mode: bodyFailure ? "flat" : mode,
+    hidden,
+    onLinkStale: renewLink,
+  });
+  const threeDisabledReason = bodyFailure ?? frames.threeUnavailable;
   const [viewNonce, setViewNonce] = useState(0);
   const [screenshotPending, setScreenshotPending] = useState(false);
   const { recordingSince, nowTick, toggleRecording } = usePhoneRecording(control, sessionId, laneId);
@@ -551,10 +794,13 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
   // The phone ended under the view (idle, its limit, the plan's minutes): read why, at once.
   const frameState = frames.state;
   useEffect(() => {
-    if (frameState === "ended" || frameState === "error") void refresh();
-  }, [frameState, refresh]);
+    if (frameState !== "ended" && frameState !== "error") return;
+    void refresh();
+    // Or only its link did: a phone still running gets a new one.
+    renewLink();
+  }, [frameState, refresh, renewLink]);
 
-  const effectiveMode: AppleViewMode = canUse3d ? mode : "flat";
+  const effectiveMode = frames.mode;
   const setMode = (next: AppleViewMode) => {
     setModeState(next);
     writeAppleViewMode(null, next);
@@ -593,29 +839,34 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
 
   const viewport = cloudPhoneIdleViewport(control, live) ?? (
     <AppleDeviceStage
-      screenSource={{ canvas: frames.canvas, pixelSize: frames.pixelSize }}
+      screenSource={frames.source}
       mode={effectiveMode}
       viewNonce={viewNonce}
       family={family}
       deviceTypeName={model.deviceTypeName}
-      orientation="portrait"
-      devicePointSize={model.points}
+      orientation={frames.orientation}
+      devicePointSize={frames.points}
       interactive
       onDeviceInput={({ phase, x, y }) => { noteCloudPhoneInput(); frames.input(phase, x, y); }}
       onDeviceScroll={({ x, y, deltaX, deltaY }) => { noteCloudPhoneInput(); frames.scroll(x, y, deltaX, deltaY); }}
       onDeviceKey={(event) => {
         if (event.metaKey || event.ctrlKey || event.altKey) return false;
+        if (!frames.key(event.key)) return false;
         noteCloudPhoneInput();
-        frames.key(event.key);
         return true;
       }}
-      frames={frames.canvas ? frames.frames : null}
-      onThreeUnavailable={(reason) => {
-        setCanUse3d(false);
-        setThreeDisabledReason(reason);
-      }}
+      frames={null}
+      onThreeUnavailable={setBodyFailure}
       railInset={DEVICE_RAIL_WIDTH}
-      className="bg-transparent"
+      className={cn(
+        "bg-transparent",
+        // A zoomed 3D phone can tuck behind the raised card. The failure
+        // strip has no such stacking layer, so leave its controls clear.
+        effectiveMode === "3d" && !failure && "-mt-6",
+        effectiveMode === "flat" && "mb-2.5",
+        // A native page lies over the pane: leave room for the recording pill.
+        frames.source.kind === "native" && recordingSince != null && "pb-12",
+      )}
     />
   );
 
@@ -624,12 +875,24 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
       data-apple-pane=""
       data-testid="cloud-iphone-panel"
       data-apple-device-state={live ? "live" : off ? "off" : "starting"}
-      className="relative flex h-full min-h-0 min-w-0 flex-col bg-surface"
+      className="ade-tool-picker-static relative flex h-full min-h-0 min-w-0 flex-col"
     >
       <CloudPhoneStrip control={control} failure={failure} />
       <div ref={bodyRef} className="@container relative flex min-h-0 min-w-0 flex-1">
-        <div className="ade-tool-picker-static relative flex min-h-0 min-w-0 flex-1 flex-col">
-          {viewport}
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          {/* The device views take keys, not text: a paste is typed on the phone. */}
+          <div
+            className="contents"
+            onPaste={(event) => {
+              const text = event.clipboardData.getData("text/plain");
+              if (!live || !text || !(event.target instanceof HTMLElement) || event.target.getAttribute("role") !== "application") return;
+              event.preventDefault();
+              noteCloudPhoneInput();
+              frames.text(text);
+            }}
+          >
+            {viewport}
+          </div>
 
           {live ? (
             <AppleDeviceRail
@@ -638,13 +901,13 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
               deviceRuntime={`iOS 27 · ${BRAND.CLOUD_NAME}${minutesLine ? ` · ${minutesLine}` : ""}`}
               inputConnected={live}
               mode={effectiveMode}
-              canUse3d={canUse3d}
+              canUse3d={threeDisabledReason == null}
               threeDisabledReason={threeDisabledReason}
               toolsOpen={false}
               inspecting={false}
               recording={recordingSince != null}
               screenshotPending={screenshotPending}
-              orientation="portrait"
+              orientation={frames.orientation}
               onHome={() => { noteCloudPhoneInput(); noteControlInput(); frames.home(); }}
               onScreenshot={screenshot}
               onMode={setMode}
@@ -698,9 +961,9 @@ function cloudPhoneEmbedUrl(url: string): string {
 }
 
 /**
- * ADE Web's pane: the same strip, off state and Start as the desktop, with
+ * DAEX Web's pane: the same strip, off state and Start as the desktop, with
  * NoMac's view in an iframe. The connected brain can record the phone
- * independently of the desktop's offscreen view.
+ * independently of the desktop's view.
  */
 function CloudIphoneFlat({ pin, sessionId, laneId, hidden: hiddenProp = false }: CloudIphonePanelProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -758,11 +1021,11 @@ function CloudIphoneFlat({ pin, sessionId, laneId, hidden: hiddenProp = false }:
       data-apple-pane=""
       data-testid="cloud-iphone-panel"
       data-apple-device-state={live ? "live" : off ? "off" : "starting"}
-      className="relative flex h-full min-h-0 min-w-0 flex-col bg-surface"
+      className="ade-tool-picker-static relative flex h-full min-h-0 min-w-0 flex-col"
     >
       <CloudPhoneStrip control={control} />
       <div className="relative flex min-h-0 min-w-0 flex-1">
-        <div className="ade-tool-picker-static relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           {viewport}
           {live && canRecord && (recordingSince == null || pending ? (
             <div className="absolute right-3 top-3">

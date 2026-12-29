@@ -101,8 +101,10 @@ struct HubInlineComposer: View {
   /// Goes up with every project, lane or computer the person picks. A
   /// connection that ends after a newer pick changes nothing.
   @State private var destinationSelectionGeneration = 0
-  /// The DAEX Free Models sheet the first message of a DAEX Cloud chat opened.
+  /// The DAEX Free Models sheet a first message opened.
   @State var cloudFreeModelsAsk: WorkCloudFreeModelsAsk?
+  /// The DAEX Free Model a send stopped on because ads are off (Work's rule).
+  @State var adsOffModelId: String?
   /// This layout's own composer: the open DAEX Free Models question it
   /// recorded (`HubComposerLiveSelection.freeModelsQuestion`) is its own.
   @State var layoutId = UUID()
@@ -212,6 +214,7 @@ struct HubInlineComposer: View {
       _runOnPresented = State(initialValue: live.runOnOpen)
       _modelPickedByPerson = State(initialValue: live.modelPickedByPerson)
       _launchIssues = State(initialValue: live.launchIssues)
+      _adsOffModelId = State(initialValue: live.adsOffModelId)
       _composerFocused = State(initialValue: live.isFocused)
       _resumedFreeModelsQuestion = State(initialValue: live.freeModelsQuestion)
       // DAEX Cloud's free default is never saved as the model: it comes from here.
@@ -258,7 +261,7 @@ struct HubInlineComposer: View {
 
   /// One of the composer's own sheets owns the screen.
   private var holdsSheet: Bool {
-    modelPickerPresented || placePresented || runOnPresented || importTarget != nil || copySheet != nil || presentedPicker != nil
+    modelPickerPresented || cloudFreeModelsAsk != nil || placePresented || runOnPresented || importTarget != nil || copySheet != nil || presentedPicker != nil
   }
 
   /// Collapses the panel, keeping the draft text and all settings.
@@ -542,6 +545,15 @@ struct HubInlineComposer: View {
         .padding(10)
         .background(ADEColor.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
       }
+      if adsOffHere {
+        WorkFreeModelsAdsOffCard(
+          modelId: modelId,
+          disabled: busy,
+          onTurnAdsOn: turnFreeModelAdsOn,
+          onUseZen: freeModelsZenId.map { zen in { pickOpenCodeZen(zen) } },
+          onOtherModels: { modelPickerPresented = true }
+        )
+      }
       if cloudCodexSignInFailed {
         WorkCloudCodexKeyRetryView {
           cloudLaunches.signInsMayHaveChanged()
@@ -648,6 +660,7 @@ struct HubInlineComposer: View {
     // The account's list loaded empty, or its first project arrived.
     .onChange(of: canStartNewProject) { _, _ in reconcileDestination() }
     .onChange(of: modelPickedByPerson) { _, _ in rememberLiveSelection() }
+    .onChange(of: adsOffModelId) { _, _ in rememberLiveSelection() }
     .onChange(of: launchIssues.map(\.id)) { _, _ in rememberLiveSelection() }
     .onChange(of: cloudCliProvider, initial: true) { _, required in
       if required != nil { sessionMode = .cli }
@@ -1514,6 +1527,20 @@ struct HubInlineComposer: View {
     }
   }
 
+  /// A message waits here on a model whose ads are off (`WorkFreeModelsAdsOffCard`).
+  private var adsOffHere: Bool {
+    WorkFreeModelsAdsOffCard.shows(stoppedOn: adsOffModelId, modelId: modelId, freeModels: cloudStore.account?.freeModels)
+  }
+
+  /// Turn ads on: the question again, then the message in the box goes.
+  private func turnFreeModelAdsOn() {
+    guard !busy else { return }
+    errorMessage = nil
+    Task { @MainActor in
+      if await askFreeModels(turningOn: true, into: $cloudFreeModelsAsk) { dispatch() }
+    }
+  }
+
   @MainActor
   private func dispatch() {
     guard canSend else { return }
@@ -1613,6 +1640,7 @@ struct HubInlineComposer: View {
     let isCloudPeer = syncService.isCloudFleetKey(key)
     let machineName = machineFleet.machine(for: key)?.name ?? "that computer"
 
+    guard await askFreeModelsIfNeeded(submission) else { return false }
     let request: WorkChatStartRequest
     do {
       request = try WorkChatStartRequest.composer(
@@ -1961,6 +1989,8 @@ struct HubInlineComposer: View {
   /// else the last cloud pick, else the catalog's default. Off DAEX Cloud, or
   /// once the free default no longer applies, the remembered model comes back.
   private func pickCloudModelIfNeeded() {
+    // Ads off never switches the model by itself: the card offers it.
+    guard !adsOffHere else { return }
     if let free = cloudFreeDefaultModelId {
       if NewChatCloudPick.takesFreeDefault(
         free, modelId: modelId, onFreeDefault: isOnCloudFreeDefault, pickedByPerson: modelPickedByPerson,
@@ -2349,6 +2379,7 @@ struct HubInlineComposer: View {
     live.runOnOpen = runOnPresented
     live.cloudFreeDefaultPick = cloudFreeDefaultPick
     live.modelPickedByPerson = modelPickedByPerson
+    live.adsOffModelId = adsOffModelId
     live.launchIssues = launchIssues
   }
 
@@ -2461,11 +2492,13 @@ final class HubComposerLiveSelection: WorkPendingSubmissionStore {
   var cloudFreeDefaultPick: String?
   /// The person picked a model in the composer: the free default leaves it alone.
   var modelPickedByPerson = false
+  /// The DAEX Free Model a send stopped on because ads are off.
+  var adsOffModelId: String?
   var launchIssues: [WorkLaunchIssue] = []
   /// The keyboard is up for the composer: the next pose keeps it up. Off when
   /// the Hub goes away.
   var isFocused = false
-  /// The DAEX Free Models question a DAEX Cloud send opened, with its message,
+  /// The DAEX Free Models question a send opened, with its message,
   /// while it waits for an answer. A pose change ends the layout's send (its
   /// sheet goes, answering nothing); the next layout asks again with the same
   /// message, so nothing is sent before the person answers.
@@ -2503,6 +2536,7 @@ final class HubComposerLiveSelection: WorkPendingSubmissionStore {
     runOnOpen = false
     cloudFreeDefaultPick = nil
     modelPickedByPerson = false
+    adsOffModelId = nil
     launchIssues = []
     isFocused = false
     freeModelsQuestion = nil

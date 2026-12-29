@@ -180,8 +180,9 @@ export async function deleteCloudAccount(
       on conflict (user_id, day) do update set cost_micros = max(cloud_revyl_days.cost_micros, excluded.cost_micros), read_at = excluded.read_at
     `).bind(gone, userId),
     env.DB.prepare("delete from cloud_revyl_days where user_id = ?").bind(userId),
-    // Its builds (the one-at-a-time claim and the Revyl limit): their charges are in `cloud_revyl_days` above, so they go.
+    // Its builds (settled in `deleteAccountPhone`): what they cost is in `cloud_revyl_days` above, so they go.
     env.DB.prepare("delete from cloud_phone_builds where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_phone_build_cache where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_phone_app_uploads where user_id = ?").bind(userId),
     // Which chat drove which phone (`cloud_phone_chats`): the person's own, so it goes.
     env.DB.prepare("delete from cloud_phone_chats where user_id = ?").bind(userId),
@@ -302,6 +303,8 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     env.DB.prepare("delete from cloud_bot_computers where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
     env.DB.prepare("delete from cloud_chat_runners where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
     env.DB.prepare("delete from cloud_computer_sign_ins where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
+    // A deleted Mac's row goes at its delete already; any left (a write that came with the delete) goes here.
+    env.DB.prepare("delete from cloud_macs where computer_id in (select instance_id from cloud_computers where user_id = ? and deleted_at is not null)").bind(userId),
     // Last: the day rows above tell the live computers by the account ID.
     env.DB.prepare(`
       update cloud_computers set user_id = ?, name = null, machine_key = null, request_id = null, moving_from = null,

@@ -4,7 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { DAEX_LOCAL_SAVE_REF_PREFIX, DAEX_SAVE_REF_PREFIX } from "../../../shared/codeHost";
 import { isCodedError } from "../../../shared/codedError";
-import { MAX_ARTIFACT_FILE_BYTES, checkGitHistory, containsSecretContent, forEachGitObject, isIgnoredAutoSavePath, isSecretFileName } from "./gitHistorySafety";
+import { MAX_ARTIFACT_FILE_BYTES, checkGitHistory, containsSecretContentAsync, forEachGitObject, isIgnoredAutoSavePath, isSecretFileName } from "./gitHistorySafety";
 import { isNonFastForward, isOnBranch } from "./branchSafety";
 import { runGit } from "./git";
 import { isGitAuthFailure, privateSaveDestination, runGitWithGithubAuthFallback, withRepositoryBarrier } from "./gitTransportAuth";
@@ -362,8 +362,8 @@ export function createDaexAutoSaveService(deps: {
         }
         if (added.size > 0) throw new Error("Cannot inspect the snapshot for secrets.");
         const excluded = new Set<string>();
-        await forEachGitObject(args.worktreePath, [...filesByOid.keys()], (oid, content) => {
-          if (content !== "too_large" && !containsSecretContent(content.toString("utf8"))) return;
+        await forEachGitObject(args.worktreePath, [...filesByOid.keys()], async (oid, content) => {
+          if (content !== "too_large" && !await containsSecretContentAsync(content)) return;
           for (const file of filesByOid.get(oid) ?? []) {
             (content === "too_large" ? skippedLargeFiles : skippedSecretFiles).push(file);
             excluded.add(file);

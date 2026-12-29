@@ -1,10 +1,14 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PNG } from "pngjs";
 import type { CloudPhoneCallRequest, CloudPhoneStart, CloudPhoneState } from "../../../../../account-directory/src/cloud/contract";
 import { CloudProviderError, type CloudProvider } from "./cloudProvider";
-import { createCloudPhoneService } from "./cloudPhoneService";
+import type { CloudPhoneHeld } from "./cloudPhoneDriver";
+import { createRevylDriver, uprightScreenshot } from "./cloudPhoneRevylDriver";
+import { createCloudPhoneService, detectProjectBundleId } from "./cloudPhoneService";
 import * as phonePack from "./cloudPhonePack";
 import { createCloudServerProvider } from "./cloudServerProvider";
 
@@ -93,7 +97,7 @@ describe("DAEX Cloud iPhone starts and cancellation", () => {
         packing.resolve();
         await resume.promise;
         fs.writeFileSync(file, "");
-        return { file, size: 0, count: 0, sub: undefined, expo: false, metal: false, lockfiles: [], fingerprint: "same", sha256: "" };
+        return { file, size: 0, count: 0, sub: undefined, expo: false, lockfiles: [], fingerprint: "same", sha256: "" };
       },
     });
     try {
@@ -223,4 +227,310 @@ describe("DAEX Cloud iPhone starts and cancellation", () => {
     if (said) expect(answer.text).toMatch(said);
     else expect(answer.text).not.toMatch(/no phone minutes|stopped at once/);
   }, 30_000);
+
+  it("uses adaptive 120s turn-end auto-stop when user is focused and emits onStatusChanged on lifecycle transitions", async () => {
+    const server = accountServer({ alreadyRunning: false });
+    const service = createCloudPhoneService({ provider: async () => server.client, whyNoProvider: async () => null });
+    const events: Array<string | undefined> = [];
+    const unsubscribe = service.onStatusChanged((slot) => events.push(slot));
+    try {
+      await service.start({ approval: { by: "agent", chatSessionId: "chat-focused" } } as Parameters<typeof service.start>[0]);
+      expect(events.length).toBeGreaterThanOrEqual(2);
+      service.setUserFocused(true);
+      vi.useFakeTimers();
+      service.agentTurnEnded("chat-focused");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(server.stops).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(server.stops).toHaveLength(1);
+    } finally {
+      unsubscribe();
+      vi.useRealTimers();
+      service.dispose();
+    }
+  });
+
+  it("allows open-Duo landscape orientation, preserves portrait-shaped Duo landscape screenshots, and uses proxy.health for keepAlive", async () => {
+    const calledActions: string[] = [];
+    const png = new PNG({ width: 20, height: 30 });
+    png.data.fill(200);
+    const portraitPng = PNG.sync.write(png);
+    const driver = createRevylDriver({
+      fetcher: (async () => new Response(null, { status: 204 })) as typeof fetch,
+      touched: () => {},
+      client: async () => ({
+        account: "acct-duo",
+        phoneCall: async (req: CloudPhoneCallRequest) => {
+          calledActions.push(req.action);
+          if (req.action === "proxy.set_orientation") return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ success: true })) };
+          if (req.action === "proxy.health") return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ screen_width: 669, screen_height: 951 })) };
+          if (req.action === "proxy.screenshot") return { status: 200, type: "image/png", body: portraitPng };
+          return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ ok: true })) };
+        },
+      }) as unknown as CloudProvider,
+    });
+    const phone: CloudPhoneHeld = {
+      provider: "revyl", phoneId: "rev-duo-1", renewBy: Date.now() + 60_000, device: "iphone-duo", fold: "open",
+      minutes: { included: 60, used: 0, left: 60 }, checkedAt: Date.now(), account: "acct-duo", points: { width: 951, height: 669 },
+    };
+    expect((await driver.control(phone, { action: "orientation", value: "landscape" })).failed).toBe(false);
+    expect(phone.rotated).toBe(true);
+    expect(phone.panel).toBeUndefined();
+    expect((await driver.screenshot(phone)).bytes.equals(portraitPng)).toBe(true);
+    expect(await driver.keepAlive(phone)).toBe("alive");
+    expect(calledActions).toContain("proxy.health");
+    expect(calledActions).not.toContain("proxy.hierarchy");
+    const decoded = PNG.sync.read(uprightScreenshot(portraitPng, true));
+    expect([decoded.width, decoded.height]).toEqual([30, 20]);
+  });
+
+  it("re-arms pending turn-end timers on focus/blur/viewer activity and re-checks isUserActive at expiry", async () => {
+    vi.useFakeTimers();
+    let userActive = false;
+    const server = accountServer({ alreadyRunning: false });
+    const service = createCloudPhoneService({
+      provider: async () => server.client,
+      whyNoProvider: async () => null,
+      isUserActive: () => userActive,
+    });
+    try {
+      // Case 1: Start unfocused (30s timer), then focus at 20s -> extends to 120s from turnEndedAt.
+      await service.start({ approval: { by: "agent", chatSessionId: "chat-a" } } as Parameters<typeof service.start>[0]);
+      service.agentTurnEnded("chat-a");
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(server.stops).toHaveLength(0);
+      service.setUserFocused(true);
+      await vi.advanceTimersByTimeAsync(25_000); // 45s total: would have stopped at 30s if not re-armed!
+      expect(server.stops).toHaveLength(0);
+      // Now blur at 45s: 45s >= 30s from turnEndedAt, so shortening to 30s triggers immediate stop!
+      service.setUserFocused(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(server.stops).toHaveLength(1);
+
+      // Case 2: Start focused (120s timer), blur at 10s -> shortens to 30s from turnEndedAt (stops at 30s).
+      service.setUserFocused(true);
+      await service.start({ approval: { by: "agent", chatSessionId: "chat-b" } } as Parameters<typeof service.start>[0]);
+      service.agentTurnEnded("chat-b");
+      await vi.advanceTimersByTimeAsync(10_000);
+      service.setUserFocused(false);
+      await vi.advanceTimersByTimeAsync(19_000); // 29s total
+      expect(server.stops).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(2_000); // 31s total
+      expect(server.stops).toHaveLength(2);
+
+      // Case 3: Dynamic `isUserActive` turning true right before 30s expiry extends timer to 120s.
+      await service.start({ approval: { by: "agent", chatSessionId: "chat-c" } } as Parameters<typeof service.start>[0]);
+      service.agentTurnEnded("chat-c");
+      await vi.advanceTimersByTimeAsync(25_000);
+      userActive = true;
+      await vi.advanceTimersByTimeAsync(10_000); // 35s total: re-checked at expiry and extended to 120s!
+      expect(server.stops).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(90_000); // 125s total
+      expect(server.stops).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+      service.dispose();
+    }
+  });
+
+  it("skips phoneState on brand-new start() but refreshes minutes and summary when already held", async () => {
+    let minutesLeft = 100;
+    let stateCalls = 0;
+    const phone: CloudPhoneStart["phone"] = {
+      id: "phone-1", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "revyl",
+    };
+    const client = {
+      account: "account-1",
+      async phoneState(): Promise<CloudPhoneState> {
+        stateCalls += 1;
+        return {
+          access: "on",
+          minutes: { included: 100, used: 100 - minutesLeft, left: minutesLeft },
+          phone: { ...phone, stopNotice: "10 minutes left" },
+          toolchains: [{ xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: true, lacks: [] }],
+        };
+      },
+      async phoneStart(): Promise<CloudPhoneStart> {
+        return {
+          phone,
+          reused: false,
+          token: { token: "", expiresAt: Date.now() + 3_600_000 },
+          minutes: { included: 100, used: 0, left: 100 },
+          apiBase: "",
+          provider: "revyl",
+        };
+      },
+      async phoneCall() {
+        return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ ok: true })) };
+      },
+    } as unknown as CloudProvider;
+    const service = createCloudPhoneService({ provider: async () => client, whyNoProvider: async () => null });
+    try {
+      const first = await service.start({});
+      // Revyl's waitUntilReady reads phoneState once; brand-new start() skips a second redundant phoneState call.
+      expect(stateCalls).toBe(1);
+      expect(first.minutes.left).toBe(100);
+
+      minutesLeft = 42;
+      const second = await service.start({});
+      // Already-held start() MUST refresh minutes and summary via phoneState.
+      expect(stateCalls).toBe(2);
+      expect(second.minutes.left).toBe(42);
+      expect(second.phone?.stopNotice).toBe("10 minutes left");
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("detectProjectBundleId strips comments and rejects computed/ambiguous dynamic Expo configs", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-bundle-id-"));
+    dirs.push(dir);
+    const writeConfig = (content: string) => fs.writeFileSync(path.join(dir, "app.config.ts"), content);
+
+    // Commented-out old IDs must be ignored while the single literal wins.
+    writeConfig(`
+      // bundleIdentifier: "com.commented.old"
+      /* bundleIdentifier: "com.block.old" */
+      export default {
+        expo: {
+          ios: {
+            bundleIdentifier: "com.example.real",
+          },
+        },
+      };
+    `);
+    expect(detectProjectBundleId(dir)).toBe("com.example.real");
+
+    // Computed / env / fallback / ternary / template / concatenation / duplicate assignments must return undefined.
+    const invalidConfigs = [
+      `// bundleIdentifier: "com.only.comment"`,
+      `export default { ios: { bundleIdentifier: process.env.BUNDLE_ID ?? "com.example.app" } };`,
+      `export default { ios: { bundleIdentifier: "com.example.app" || fallback } };`,
+      `export default { ios: { bundleIdentifier: isDev ? "com.example.dev" : "com.example.prod" } };`,
+      `export default { ios: { bundleIdentifier: \`com.example.\${env}\` } };`,
+      `export default { ios: { bundleIdentifier: "com.example.app" + suffix } };`,
+      `export default { ios: { bundleIdentifier: "com.example.a" }, other: { bundleIdentifier: "com.example.b" } };`,
+    ];
+    for (const cfg of invalidConfigs) {
+      writeConfig(cfg);
+      expect(detectProjectBundleId(dir)).toBeUndefined();
+    }
+  });
+
+  it("validates NoMac git/delta prefetch after boot, throttles buildProgress broadcasts, and reports planned source bytes when tar is skipped", async () => {
+    vi.useFakeTimers();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-prefetch-"));
+    dirs.push(root);
+    fs.mkdirSync(path.join(root, "App.xcodeproj"), { recursive: true });
+    fs.writeFileSync(path.join(root, "App.xcodeproj", "project.pbxproj"), "// !$*UTF8*$!\n{}\n");
+    const appSwift = path.join(root, "App.swift");
+    fs.writeFileSync(appSwift, "let step = 1\n");
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: root });
+    execFileSync("git", ["config", "user.name", "T"], { cwd: root });
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/example/demo.git"], { cwd: root });
+    execFileSync("git", ["add", "-A"], { cwd: root });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: root });
+    const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+    execFileSync("git", ["update-ref", "refs/remotes/origin/main", sha], { cwd: root });
+
+    const bootGate = Promise.withResolvers<void>();
+    const bootStarted = Promise.withResolvers<void>();
+    let syncGitCalled = false;
+    let manifestEntries: Array<{ path: string; sha256: string }> = [];
+    let jobPolls = 0;
+
+    const phone: CloudPhoneStart["phone"] = {
+      id: "nomac-1", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "nomac",
+    };
+    const client = {
+      account: "account-1",
+      async phoneState(): Promise<CloudPhoneState> {
+        return {
+          access: "on",
+          minutes: { included: 100, used: 0, left: 100 },
+          phone: null,
+          toolchains: [{ xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: false, lacks: [] }],
+        };
+      },
+      async phoneStart(): Promise<CloudPhoneStart> {
+        bootStarted.resolve();
+        await bootGate.promise;
+        return {
+          phone,
+          reused: false,
+          token: { token: "tok", expiresAt: Date.now() + 3_600_000 },
+          minutes: { included: 100, used: 0, left: 100 },
+          apiBase: "https://nomac.test",
+          provider: "nomac",
+        };
+      },
+      async phoneStop() {
+        return { stopped: true };
+      },
+    } as unknown as CloudProvider;
+
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : null;
+      if (url.endsWith("/sessions/nomac-1") && (!init?.method || init.method === "GET")) {
+        return Response.json({ session: { state: "ready" } });
+      }
+      if (url.endsWith("/sync/git")) {
+        syncGitCalled = true;
+        return Response.json({ root: "/ws/demo" });
+      }
+      if (url.endsWith("/sync") && body?.op === "manifest") {
+        manifestEntries = body.entries as Array<{ path: string; sha256: string }>;
+        return Response.json({ missing: [] });
+      }
+      if (url.endsWith("/sync") && body?.op === "place") {
+        return Response.json({ state: "done", root: "/ws/demo" });
+      }
+      if (url.endsWith("/tools/app_run")) {
+        return Response.json({ result: { content: [{ type: "text", text: "Building...\njob_status job_id: job-1" }] } });
+      }
+      if (url.endsWith("/tools/job_status")) {
+        jobPolls += 1;
+        if (jobPolls === 1) return Response.json({ result: { content: [{ type: "text", text: "Compiling A\njob_status job_id: job-1" }] } });
+        if (jobPolls === 2) return Response.json({ result: { content: [{ type: "text", text: "Compiling A\njob_status job_id: job-1" }] } });
+        if (jobPolls === 3) return Response.json({ result: { content: [{ type: "text", text: "Compiling B\njob_status job_id: job-1" }] } });
+        return Response.json({ result: { content: [{ type: "text", text: "App launched OK" }] } });
+      }
+      return Response.json({}, { status: 404 });
+    }) as typeof fetch;
+
+    const service = createCloudPhoneService({ provider: async () => client, whyNoProvider: async () => null, fetch: fetcher });
+    const statusEvents: Array<string | undefined> = [];
+    const off = service.onStatusChanged((slot) => statusEvents.push(slot));
+    try {
+      const launching = service.launch({ root });
+      await bootStarted.promise;
+      // Mutate repo during phone boot: invalidates prefetched clean git remote AND prefetched delta snapshot!
+      fs.writeFileSync(appSwift, "let step = 2 // edited mid-boot\n");
+      bootGate.resolve();
+      // Drive fake timers for job_status poll sleeps.
+      for (let i = 0; i < 6; i += 1) {
+        await vi.advanceTimersByTimeAsync(1_500);
+      }
+      const result = await launching;
+
+      // Stale git prefetch was rejected (no /sync/git call); fresh delta manifest carried the mid-boot edit!
+      expect(syncGitCalled).toBe(false);
+      const freshPlan = await phonePack.prepareNomacDeltaSync(root);
+      const expectedSwiftHash = freshPlan.entries.find((e) => e.path === "App.swift")?.sha256;
+      expect(manifestEntries.find((e) => e.path === "App.swift")?.sha256).toBe(expectedSwiftHash);
+
+      // Lazy tar was skipped (delta sync had missing: []), so `bytes` reports planned total source bytes (> 0), not 0!
+      expect(result.failed).toBe(false);
+      expect(result.bytes).toBeGreaterThan(0);
+      expect(result.files).toBe(2);
+      // Duplicate "Compiling A" poll was deduped (events: hold, announceStart, buildStart, Compiling A, Compiling B, buildEnd <= 6).
+      expect(statusEvents.length).toBeLessThanOrEqual(6);
+    } finally {
+      off();
+      vi.useRealTimers();
+      service.dispose();
+    }
+  });
 });

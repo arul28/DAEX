@@ -130,8 +130,8 @@ final class CloudAccountRequestTests: XCTestCase {
         name: "sign-in: start with the free model instead",
         path: "/cloud/launches/launch-3/free-model",
         answer: #"{"launchId":"launch-3","state":"waiting_for_sign_in"}"#,
-        call: { _ = try await $0.startLaunchOnFreeModel("launch-3") },
-        expected: [:],
+        call: { _ = try await $0.startLaunchOnFreeModel("launch-3", modelId: "opencode/ade-free/deepseek-v4.1-flash") },
+        expected: ["modelId": "opencode/ade-free/deepseek-v4.1-flash"],
         absent: ["pin", "machineKey"]
       ),
       Case(
@@ -571,8 +571,35 @@ extension CloudAccountRequestTests {
       // The confirm is the request's `deleteComputer`: there only with the person's yes (other items may ride along).
       let items = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
       XCTAssertEqual(items.filter { $0.name == "deleteComputer" }.map(\.value), c.confirm ? ["1"] : [], c.name)
+      // Without these two the server sends a Codex or Antigravity sign-in step as one for the desktop.
+      XCTAssertTrue(items.contains(URLQueryItem(name: "codexTerminal", value: "1")), c.name)
+      XCTAssertTrue(items.contains(URLQueryItem(name: "antigravityRemote", value: "1")), c.name)
       XCTAssertEqual(record.keptComputerId, c.keptId, c.name)
     }
+
+    // A held message's step comes from the chat calls.
+    CloudAccountStubProtocol.reset()
+    CloudAccountStubProtocol.answer = Data(#"{"messages":[]}"#.utf8)
+    _ = try await client.queuedMessages(machineKey: "m-1", chatId: "c-1")
+    let held = try XCTUnwrap(CloudAccountStubProtocol.request?.url)
+    XCTAssertEqual(URLComponents(url: held, resolvingAgainstBaseURL: false)?.queryItems, [
+      URLQueryItem(name: "codexTerminal", value: "1"), URLQueryItem(name: "antigravityRemote", value: "1"),
+    ])
+  }
+
+  /// The server's `needsPastedCode` decides the code field; only a server that
+  /// doesn't say falls back to the kind. The flag going off is the same attempt.
+  func testASignInTakesACodeOnlyWhileTheServerAsksForOne() throws {
+    func signIn(_ extra: String) throws -> CloudLaunchSignIn {
+      try JSONDecoder().decode(CloudLaunchSignIn.self, from: Data(#"{"provider":"antigravity","jobId":"a_1"\#(extra)}"#.utf8))
+    }
+    let asks = try signIn(#","kind":"url_paste","needsPastedCode":true"#)
+    let taken = try signIn(#","kind":"url_paste","needsPastedCode":false"#)
+    XCTAssertTrue(asks.needsPastedCode)
+    XCTAssertFalse(taken.needsPastedCode)
+    XCTAssertEqual(asks.attemptIdentity, taken.attemptIdentity)
+    XCTAssertTrue(try signIn(#","kind":"url_paste""#).needsPastedCode)
+    XCTAssertFalse(try signIn(#","kind":"device""#).needsPastedCode)
   }
 }
 

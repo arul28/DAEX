@@ -1,6 +1,8 @@
+import { instanceIdOfMacLabel, readMacLabelUsage } from "./macNomac";
+import { macMode } from "./macSwitch";
 import { DISK_COST_MICROS_PER_GB_DAY, computeCostMicrosFor, hoursMilliFor, utcDay } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
-import { UPSTREAM_INCLUDED_MILLI, freeShareSql, reportCloudFailure, type CloudEnv } from "./store";
+import { UPSTREAM_INCLUDED_MILLI, freeShareSql, readSetting, reportCloudFailure, writeSetting, type CloudEnv } from "./store";
 
 const RECONCILE_DAYS_BEHIND = 3;
 const UNEXPLAINED_MINUTES = 15;
@@ -183,4 +185,58 @@ export async function reconcileDays(
     if (statements.length) await env.DB.batch(statements);
   }
   return unexplained;
+}
+
+/** The setting with the last day the Macs' check read NoMac in full: its own, as a failed read must not fail the day's other work. */
+export const MAC_RECONCILED_DAY = "mac_reconciled_day";
+/** NoMac may count a session a little after its end: one that ended this recently before the window still explains it. */
+const MAC_SETTLE_SLACK_MS = 60 * 60_000;
+
+/**
+ * The Macs' part of the daily check: the minutes NoMac billed each Mac's label
+ * over the days since the last full read (at most `RECONCILE_DAYS_BEHIND`), against
+ * the sessions DAEX knows of (`cloud_mac_sessions`, its own upkeep included).
+ * Only told to the owner, never charged or given back: a Mac is metered from
+ * its own ready and end as they happen, NoMac's label total holds DAEX's
+ * upkeep too, and NoMac doesn't say which day a session over midnight counts
+ * on. So every session that touches the window counts whole on DAEX's side,
+ * and what is left is time NoMac bills that DAEX has no record of (a session
+ * that ran on unseen). No NoMac call while the Mac is off. `complete` is false
+ * when nothing was checked (off, or a page NoMac didn't give): the caller then
+ * keeps the Macs' own day (`MAC_RECONCILED_DAY`), so the next run reads those
+ * days again. `last` (the whole daily run's) only starts it: that one moves on
+ * after a failed Mac read too.
+ */
+export async function unexplainedMacMinutes(env: CloudEnv, last: string | null, today: string, now: number): Promise<{ complete: boolean; unexplained: Array<{ instanceId: string; day: string; minutes: number }> }> {
+  const macDay = await readSetting(env, MAC_RECONCILED_DAY);
+  if (!macDay) await writeSetting(env, MAC_RECONCILED_DAY, last ?? utcDay(0), now);
+  last = macDay ?? last;
+  if (await macMode(env) === "off") return { complete: false, unexplained: [] };
+  const to = Date.parse(`${today}T00:00:00Z`);
+  const oldest = to - RECONCILE_DAYS_BEHIND * 86_400_000;
+  const from = Math.min(to - 86_400_000, Math.max(oldest, last ? Date.parse(`${last}T00:00:00Z`) : oldest));
+  const usage = await readMacLabelUsage(env, from, to);
+  if (!usage) {
+    reportCloudFailure("cloud.mac_reconcile_read_failed", { day: utcDay(from) }, "cloud-mac");
+    return { complete: false, unexplained: [] };
+  }
+  const billed = usage.flatMap(({ label, minutes }) => {
+    const instanceId = instanceIdOfMacLabel(env, label);
+    return instanceId && minutes > UNEXPLAINED_MINUTES ? [{ instanceId, minutes }] : [];
+  });
+  if (!billed.length) return { complete: true, unexplained: [] };
+  const known = new Map(((await env.DB.prepare(`
+    select instance_id, sum((billed_seconds + 59) / 60) as minutes from cloud_mac_sessions
+    where instance_id in (select value from json_each(?)) and created_at < ? and coalesce(ended_at, ?) >= ?
+    group by instance_id
+  `).bind(JSON.stringify(billed.map((entry) => entry.instanceId)), to, now, from - MAC_SETTLE_SLACK_MS).all<{ instance_id: string; minutes: number }>()).results ?? [])
+    .map((row) => [row.instance_id, row.minutes]));
+  const lastDay = utcDay(to - 1);
+  const day = utcDay(from) === lastDay ? lastDay : `${utcDay(from)} to ${lastDay}`;
+  return {
+    complete: true,
+    unexplained: billed
+      .map(({ instanceId, minutes }) => ({ instanceId, day, minutes: minutes - (known.get(instanceId) ?? 0) }))
+      .filter((entry) => entry.minutes > UNEXPLAINED_MINUTES),
+  };
 }

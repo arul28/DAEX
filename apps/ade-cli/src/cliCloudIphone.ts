@@ -276,7 +276,15 @@ function expoPreviewCall(args: Args): Call {
       ...(needs.length ? { needs } : {}),
     },
     label: "preview Expo on the cloud iPhone", timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS,
-    format: (value) => `Expo Go opened ${value.openedUrl} on the cloud iPhone. Fast Refresh is on.${value.installSkippedSameBuild ? " Expo Go was already installed." : ""}\n${tunnelIdleNote(value)}\n`,
+    format: (value) => {
+      const own = value.route === "dev-build";
+      const made = isRecord(value.build) ? value.build : null;
+      const how = made?.reused === true ? ` It used a finished build with the same native code (build ${made.job}).` : made ? ` It was built in ${made.seconds} s (build ${made.job}).` : "";
+      const opened = own
+        ? `The app's own Debug build is open on the cloud iPhone, with its JavaScript from Metro on this computer.${how} Fast Refresh is on.`
+        : `Expo Go opened ${value.openedUrl} on the cloud iPhone. Fast Refresh is on.`;
+      return `${opened}${value.installSkippedSameBuild ? ` ${own ? "The app" : "Expo Go"} was already installed.` : ""}\n${tunnelIdleNote(value)}\n`;
+    },
   };
 }
 
@@ -402,13 +410,13 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     format: (value) => {
       const servers = Array.isArray(value.servers) ? value.servers.filter(isRecord) : [];
       return servers.length
-        ? `${servers.map((server) => `Metro on local port ${server.port} · ${server.state}${server.phonePort ? ` · exp://127.0.0.1:${server.phonePort}` : ""}${server.needsPreview ? " · rerun daex expo preview after the phone port changed" : ""}`).join("\n")}\n${tunnelIdleNote(value)}\n`
+        ? `${servers.map((server) => `Metro on local port ${server.port} · ${server.state}${server.phonePort ? ` · ${server.route === "dev-build" ? "its own build, Metro at http" : "exp"}://127.0.0.1:${server.phonePort}` : ""}${server.needsPreview ? " · rerun daex expo preview after the phone port changed" : ""}`).join("\n")}\n${tunnelIdleNote(value)}\n`
         : "No cloud Expo previews here.\n";
     },
   }),
   "expo-stop": (args) => ({
     action: "expoStop", args: { root: args.root(), laneId: flag(args, "--lane") ?? process.env.ADE_LANE_ID?.trim() ?? null, all: args.flags.has("--all") }, timeoutMs: 30_000, label: "stop cloud Expo preview",
-    format: (value) => Array.isArray(value.stopped) && value.stopped.length ? "Stopped Metro and the cloud iPhone tunnel.\n" : "No matching cloud Expo previews.\n",
+    format: (value) => Array.isArray(value.stopped) && value.stopped.length ? "Stopped Metro and the cloud iPhone tunnel.\n" : value.cancelled ? "Stopped the cloud Expo preview that was starting.\n" : "No matching cloud Expo previews.\n",
   }),
   status: (args) => {
     const laneId = flag(args, "--lane") ?? process.env.ADE_LANE_ID?.trim() ?? null;
@@ -764,20 +772,18 @@ function foregroundText(value: Record<string, unknown>): string {
  * beyond the basics, in words. A start does not pick a phone by them (the
  * server's order does), so nothing here promises one that can.
  */
-export function cloudPhoneAbilityLines(value: { abilities?: unknown; lacks?: unknown; onRequest?: unknown; paidOnly?: unknown }, running: boolean): string {
+export function cloudPhoneAbilityLines(value: { abilities?: unknown; lacks?: unknown; onRequest?: unknown }, running: boolean): string {
   if (!Array.isArray(value.abilities)) return ""; // an older account server says nothing about abilities
   const can = cloudPhoneAbilitiesOf(value.abilities);
   const words = (list: readonly (typeof CLOUD_PHONE_ABILITIES)[number][]) => list.map((ability) => (CLOUD_PHONE_ABILITY_WORDS[ability] === ability ? ability : `${CLOUD_PHONE_ABILITY_WORDS[ability]} (${ability})`)).join("; ");
-  // With none running: what a start that needs it gets on this plan (it goes to a phone that can), and what only a paid plan's does.
+  // With none running: what a start that needs it gets (it goes to a phone that can).
   const onRequest = !running && Array.isArray(value.onRequest) ? cloudPhoneAbilitiesOf(value.onRequest).filter((ability) => !can.includes(ability)) : [];
-  const paidOnly = !running && Array.isArray(value.paidOnly) ? cloudPhoneAbilitiesOf(value.paidOnly).filter((ability) => !can.includes(ability) && !onRequest.includes(ability)) : [];
   const cannot = (Array.isArray(value.lacks) ? cloudPhoneAbilitiesOf(value.lacks) : CLOUD_PHONE_ABILITIES.filter((ability) => !can.includes(ability)))
-    .filter((ability) => !onRequest.includes(ability) && !paidOnly.includes(ability));
+    .filter((ability) => !onRequest.includes(ability));
   const subject = running ? "This cloud iPhone" : "A new cloud iPhone";
   return [
     can.length ? `${subject} can also: ${words(can)}\n` : "",
     onRequest.length ? `Started with --needs <name>, a new cloud iPhone can: ${words(onRequest)} (it goes to a phone that can; that phone can't do some of the above, and one already running is never swapped: daex apple stop first)\n` : "",
-    paidOnly.length ? `Only a paid plan's cloud iPhone can: ${words(paidOnly)} (on Free a command that needs it is refused with what to try instead)\n` : "",
     cannot.length ? `${subject} can't: ${words(cannot)}\n` : "",
   ].join("");
 }
@@ -852,18 +858,15 @@ function toolchainLines(toolchains: unknown, live: boolean): string {
   if (!Array.isArray(toolchains) || !toolchains.length) return "";
   const listed = toolchains.filter(isRecord);
   const lacksNeed = (toolchain: Record<string, unknown>, need: string): boolean => Array.isArray(toolchain.lacks) && toolchain.lacks.includes(need);
-  const lacksMetal = (toolchain: Record<string, unknown>): boolean => lacksNeed(toolchain, "metal");
-  // Where builds go, as the server routes them: the first one, or for Metal shaders the first not found without the toolchain.
-  const metalBuilder = live ? 0 : Math.max(0, listed.findIndex((toolchain) => !lacksMetal(toolchain)));
+  // Where builds go, as the server routes them: the first one, or for an Expo app the first that takes one.
+  const expoBuilder = live ? 0 : Math.max(0, listed.findIndex((toolchain) => !lacksNeed(toolchain, "expo")));
   const lines = listed.map((toolchain, index) => {
-    const check = index === 0 ? "; daex apple build checks a compile with no phone" : index === metalBuilder ? "; daex apple build checks a Metal project's compile with no phone" : "";
+    const check = index === 0 ? "; daex apple build checks a compile with no phone" : index === expoBuilder ? "; daex apple build checks an Expo app's compile with no phone" : "";
     const where = toolchain.buildsBeforePhone === true
-      ? `builds before the phone starts (a failed build uses no phone minutes${check})`
+      ? `builds before the phone starts (the build uses credits at the phone's price while it runs${check})`
       : `builds on the phone itself, with the phone up and counting${index === 0 ? " (so daex apple build can't check a compile without it; daex apple launch builds and runs it there)" : ""}`;
-    const lacks = `${lacksMetal(toolchain)
-      ? "; found without Apple's Metal Toolchain in the last day (a project with Metal shaders goes to the next one, on a paid plan)"
-      : ""}${lacksNeed(toolchain, "expo") ? "; builds no Expo apps (an Expo app goes to the next one, on a paid plan)" : ""}`;
-    const which = live ? "This cloud iPhone" : index === 0 ? "A new cloud iPhone" : index === metalBuilder ? "If that one is busy, and for Metal shaders" : "If that one is busy";
+    const lacks = lacksNeed(toolchain, "expo") ? "; builds no Expo apps with custom native code (they go to the next one)" : "";
+    const which = live ? "This cloud iPhone" : index === 0 ? "A new cloud iPhone" : index === expoBuilder ? "For an Expo app with custom native code" : "If that one is busy";
     return `  ${which}: Xcode ${asString(toolchain.xcode) ?? "?"} (${asString(toolchain.sdk) ?? "?"} SDK), ${where}${lacks}`;
   });
   return `builds:\n${lines.join("\n")}\n`;

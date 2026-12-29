@@ -203,7 +203,7 @@ export type PinnedToolLine = {
 
 /**
  * The one line a surface shows for a provider's pinned tool: Ready (pinned
- * vX), Getting <Tool> on <machine>… (with progress when the download
+ * vX), Initializing <Tool> on <machine>… (with progress when the download
  * reports it), Couldn't download <Tool>: <reason> (Retry), or <Tool> is not
  * available on this machine. `runtimeReady` is the connection status's own
  * verdict: a source checkout or a developer override runs a copy the tools
@@ -237,7 +237,7 @@ export function pinnedToolLine(
       const progress = percent != null && status.totalBytes && status.receivedBytes != null
         ? ` ${megabytes(status.receivedBytes)} of ${megabytes(status.totalBytes)} (${percent}%)`
         : "";
-      return { tone: "busy", text: `Getting ${label} on ${where}…${progress}`, action: null };
+      return { tone: "busy", text: `Initializing ${label} on ${where}…${progress}`, action: null };
     }
     case "failed":
       return {
@@ -282,7 +282,7 @@ export function toolNotice(
   const { status, starting, download } = handle;
   const run = () => void download();
   if (starting) {
-    return { tone: "info", title: `Getting ${label} on ${where}…`, detail: "Starting the download.", progress: null, busy: true, action: null };
+    return { tone: "info", title: `Initializing ${label} on ${where}…`, detail: "Starting…", progress: null, busy: true, action: null };
   }
   if (!status || status.state === "ready") return null;
   switch (status.state) {
@@ -291,7 +291,7 @@ export function toolNotice(
       const detail = percent != null && status.totalBytes && status.receivedBytes != null
         ? `${percent}% · ${megabytes(status.receivedBytes)} of ${megabytes(status.totalBytes)}. Its models show here when it finishes.`
         : "Its models show here when it finishes.";
-      return { tone: "info", title: `Getting ${label} on ${where}…`, detail, progress: percent, busy: true, action: null };
+      return { tone: "info", title: `Initializing ${label} on ${where}…`, detail, progress: percent, busy: true, action: null };
     }
     case "failed":
       return {

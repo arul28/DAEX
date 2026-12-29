@@ -107,8 +107,8 @@ Code: `apps/desktop/src/renderer/scene/`, styles in `styles/scene.css`.
   `gradient` (the theme's animated mesh), `image` (one picture) or `shuffle` (a
   picture from the library, changed on launch, wake, hourly or daily). The
   desktop default is `image` with `ade:twilight-sky`. Shuffle is a choice in
-  Settings. The hosted web client stores `plain` as its default and draws the
-  CSS twilight on Home (see Twilight).
+  Settings. The hosted web client has the same default, loaded after the page
+  is up (see "Twilight on the web").
   Bumping `SCENE_DEFAULTS_REVISION` in `scenePreferences.ts` puts every user
   back on the default once, whatever they had picked; use it only for a
   deliberate product reset.
@@ -156,6 +156,8 @@ Code: `apps/desktop/src/renderer/scene/`, styles in `styles/scene.css`.
 - **The veil.** The theme background lies over the picture at the user's `dim`
   strength, with a soft scrim behind the title bar so tab labels stay readable.
 - **The document.** `html[data-scene="image"]` is set while a picture shows.
+  `data-scene-pending` says that one is on its way, so the wordmark is already
+  gone and the composer does not move when the picture arrives.
   Surfaces that must change over a picture (the kit cards go frosted; the
   wordmark hides) key off that attribute, not off React state.
 - **Right-click.** Empty background on the new chat page and the project picker
@@ -189,16 +191,33 @@ indigo and clouds on both sides, above a rose and gold horizon.
   Keep Settings rows, Work panes, lists and toasts clear. Drawn stars, moons,
   clouds, cities and moving borders belong exclusively to DAEX Cloud.
 
-On the hosted web client, Home owns the sky layer. Leave the scene preference
-alone. The headline and an editable composer lead the first paint.
+### Twilight on the web
 
-| Place | Atmosphere | Image cost |
+The hosted web client shows the picture to everyone who never picked a scene,
+on each surface that has a scene backdrop: the top bar, Home, the new chat page
+and Chats. `scene/webDefaultScene.ts` loads it. The headline and an editable
+composer lead the first paint.
+
+| Moment | Backdrop | Image cost |
 | --- | --- | --- |
-| First paint with no projects | Static `.ade-twilight` CSS sky | None |
-| Same page after idle | Fade in `scenes/1920/twilight-sky.webp` over 600ms | One picture only at 1024px or wider with data saving off |
-| Home with projects | Static CSS sky | None |
-| Project dialogs | Plain panel, no painted light | None |
-| Other pages | Plain | None |
+| First paint, Home | Static `.ade-twilight` CSS sky | None |
+| First paint, other pages | The theme's flat background | None |
+| Page idle and a gap in the typing (2.5 s at most) | Same | One low-priority fetch of `scenes/1920/twilight-sky.webp` (117 KB), decoded off the main thread |
+| Decoded, and a gap in the typing (however late) | The picture fades in on every surface together | None |
+| Under 640px, data saving, or reduced transparency | Stays on the first-paint backdrop | None |
+
+- The default keeps the theme's own colours: no palette sample, and the accent
+  does not change after the first paint.
+- In a light theme the veil is 78%, because dark ink sits straight on the sky.
+  The web client's Veil slider goes to 80% for it (Desktop: 60%).
+- Only the window field draws the default picture. A box over it keeps a flat
+  tint (no `SceneFrost` slice, which measures itself when the composer grows),
+  and a panel with its own backdrop (the Work tools picker) starts no mesh.
+- The sign-in page has its own picture, so only a surface that draws the scene
+  starts this load (`observeOnly` in `useActiveScene`).
+- The web client has no live blur over a picture (`html[data-scene-flat]`):
+  cards and dialogs use a more opaque tint, and a transcript keeps its flat
+  canvas. A picture the person chose follows the same rule.
 
 ## Tactile craft
 

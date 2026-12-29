@@ -470,7 +470,9 @@ export function createWebCloudNamespace(
    * `sponsoredCards`, `freeModels`, or `upstream` altogether. Always read the
    * browser's own `/cloud/account` so they stay fresh and accurate.
    * A failed read shows no ads: no `sponsored`, no `sponsoredCards`, and the
-   * computer's prices with ads not offered.
+   * computer's prices with ads not offered. DAEX Free Models stay listed, but
+   * a yes that may hold only where the computer is never counts here: the
+   * person is asked at Send.
    */
   const withOwnAds = async (
     result: CloudMachinesResult,
@@ -489,7 +491,9 @@ export function createWebCloudNamespace(
         sponsored: own?.sponsored,
         pricing,
         sponsoredCards: own?.sponsoredCards,
-        freeModels: own?.freeModels ?? account.freeModels,
+        freeModels: own
+          ? own.freeModels
+          : account.freeModels && { ...account.freeModels, consent: account.freeModels.consent === "declined" ? "declined" : null },
         upstream: own ? own.upstream : account.upstream,
       },
     };
@@ -639,10 +643,10 @@ export function createWebCloudNamespace(
       return await api.sendSignInCode(instanceId, jobId, code);
     },
     // "Start with a free model instead" on a waiting launch: an account call by the launch id.
-    launchFreeModel: async ({ launchId }) => {
+    launchFreeModel: async ({ launchId, modelId }) => {
       const api = webAccountCloudApi(accountClient);
       if (!api) throw new Error("Account sign-in isn't configured for this web client.");
-      return await launchFreeModelVia(api, launchId);
+      return await launchFreeModelVia(api, launchId, modelId);
     },
     launchSwitchModel: async ({ launchId, provider, modelId }) => {
       const api = webAccountCloudApi(accountClient);

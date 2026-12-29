@@ -1808,6 +1808,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
       && lhs.freeModelVersion == rhs.freeModelVersion
       && lhs.canSelectFreeModel == rhs.canSelectFreeModel
       && lhs.canPickProvider == rhs.canPickProvider
+      && lhs.canTurnAdsOn == rhs.canTurnAdsOn
+      && lhs.canUseZen == rhs.canUseZen
       && lhs.canSignIn == rhs.canSignIn
   }
 
@@ -1824,6 +1826,9 @@ struct WorkTurnErrorBlockView: View, Equatable {
   var onPickProvider: ((String) -> Void)?
   var freeModelVersion: String?
   var onSelectFreeModel: ((String) -> Void)?
+  /// Ads are off for the account (`WorkAdeFreeHeldRefusal.consent`): the question, then this message again.
+  var onTurnAdsOn: (() -> Void)?
+  var onUseZen: (() -> Void)?
   @State private var showsCloudPlans = false
   var onSignIn: (() -> Void)? = nil
   var onConnectGitHub: (() -> Void)? = nil
@@ -1832,6 +1837,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
   let canSwitchModel: Bool
   let canSelectFreeModel: Bool
   let canPickProvider: Bool
+  let canTurnAdsOn: Bool
+  let canUseZen: Bool
   let canSignIn: Bool
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1849,6 +1856,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
     onPickProvider: ((String) -> Void)? = nil,
     freeModelVersion: String? = nil,
     onSelectFreeModel: ((String) -> Void)? = nil,
+    onTurnAdsOn: (() -> Void)? = nil,
+    onUseZen: (() -> Void)? = nil,
     onSignIn: (() -> Void)? = nil,
     onConnectGitHub: (() -> Void)? = nil
   ) {
@@ -1862,12 +1871,16 @@ struct WorkTurnErrorBlockView: View, Equatable {
     self.onPickProvider = onPickProvider
     self.freeModelVersion = freeModelVersion
     self.onSelectFreeModel = onSelectFreeModel
+    self.onTurnAdsOn = onTurnAdsOn
+    self.onUseZen = onUseZen
     self.onSignIn = onSignIn
     self.onConnectGitHub = onConnectGitHub
     self.canRetry = onRetry != nil
     self.canSwitchModel = onSwitchModel != nil
     self.canSelectFreeModel = onSelectFreeModel != nil
     self.canPickProvider = onPickProvider != nil
+    self.canTurnAdsOn = onTurnAdsOn != nil
+    self.canUseZen = onUseZen != nil
     self.canSignIn = onSignIn != nil
   }
 
@@ -1897,8 +1910,12 @@ struct WorkTurnErrorBlockView: View, Equatable {
     )
   }
 
+  /// Refused for ads that have been turned on since, or in a chat now on another model.
+  private var adsWereOff: Bool { card.freeModelRefusal == .consent && !canTurnAdsOn }
+
   private var displayTitle: String {
-    workTurnErrorDisplayTitle(
+    if adsWereOff { return "Ads were off" }
+    return workTurnErrorDisplayTitle(
       card.title,
       // GitHub isn't broken there, only not connected: the card's own title stands.
       authAction: card.offersGitHubConnect ? nil : authAction,
@@ -1932,6 +1949,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
   /// Every other failure keeps its words behind Details.
   private var instruction: String? {
     guard authAction != nil || card.offersModelSwitch || resolvedCategory == "auth" else { return nil }
+    if adsWereOff { return "\(Brand.name) Free Models need ads, so this message got no answer." }
     let summary = friendlyContent.summary
     return [summary, specificHostNextAction(summary: summary)].compactMap { $0 }.joined(separator: " ")
   }
@@ -1959,6 +1977,11 @@ struct WorkTurnErrorBlockView: View, Equatable {
     .accessibilityElement(children: .contain)
     .accessibilityLabel(displayTitle)
     .accessibilityIdentifier("Work.TurnError.Block")
+    .task(id: offersAdsOn || card.freeModelRefusal != .consent) {
+      // Refused, though this app's copy of the account may still say yes: read it again.
+      guard card.freeModelRefusal == .consent, !offersAdsOn else { return }
+      SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
+    }
   }
 
   private var actionCard: some View {
@@ -2122,7 +2145,14 @@ struct WorkTurnErrorBlockView: View, Equatable {
             CloudPaneSheet(syncService: SyncMenuSafePublisher.shared.service)
           }
       }
-      if card.offersModelSwitch, let onSwitchModel {
+      if offersAdsOn {
+        if let onTurnAdsOn {
+          pill("Turn ads on", identifier: "Work.TurnError.TurnAdsOn", prominent: true, disabled: retryDisabled, action: onTurnAdsOn)
+        }
+        if let onUseZen {
+          pill("Use OpenCode Zen", identifier: "Work.TurnError.UseZen", prominent: false, disabled: retryDisabled, action: onUseZen)
+        }
+      } else if card.offersModelSwitch, let onSwitchModel {
         pill(
           card.freeModelRefusal == .modelDayOver ? "Change model" : "Switch model",
           identifier: "Work.TurnError.SwitchModel",
@@ -2131,7 +2161,11 @@ struct WorkTurnErrorBlockView: View, Equatable {
         )
       }
       HStack(spacing: 16) {
-        if let onRetry {
+        if offersAdsOn {
+          if let onSwitchModel {
+            link("Other models", identifier: "Work.TurnError.SwitchModel", disabled: retryDisabled, action: onSwitchModel)
+          }
+        } else if let onRetry {
           link("Retry", identifier: "Work.TurnError.Retry", disabled: retryDisabled, action: onRetry)
         }
         if !details.isEmpty { detailsLink }
@@ -2139,12 +2173,16 @@ struct WorkTurnErrorBlockView: View, Equatable {
     }
   }
 
-  private func pill(_ title: String, identifier: String, prominent: Bool, action: @escaping () -> Void) -> some View {
+  /// Turn ads on replaces Retry: a retry alone would stop on the same refusal.
+  private var offersAdsOn: Bool { card.freeModelRefusal == .consent && canTurnAdsOn }
+
+  private func pill(_ title: String, identifier: String, prominent: Bool, disabled: Bool = false, action: @escaping () -> Void) -> some View {
     Button(title) {
       ADEHaptics.light()
       action()
     }
     .buttonStyle(ADEKitButtonStyle(prominent: prominent, adaptive: dynamicTypeSize.isAccessibilitySize))
+    .disabled(disabled)
     .accessibilityIdentifier(identifier)
   }
 
@@ -4119,6 +4157,9 @@ struct WorkChatInfoDetailsSheet: View {
   var managedChildIds: Set<String> = []
   /// Optional Lead configuration for this chat, used to enrich the Managing section.
   var leadConfig: SessionLeadConfig? = nil
+  /// On a Lead's chat, a helper failure before this instant is history: its row
+  /// files under Done (`workLeadFailuresSettledAt`).
+  var failuresSettledAt: Date? = nil
   /// Optional lane display names keyed by managed child session id.
   var managedLaneNamesById: [String: String] = [:]
   let scheduledWorkSnapshots: [WorkScheduledWorkSnapshot]
@@ -4134,6 +4175,8 @@ struct WorkChatInfoDetailsSheet: View {
   let onSelect: @MainActor (WorkSubagentSnapshot) async -> Void
   let onCancelScheduledWork: (@MainActor (WorkScheduledWorkSnapshot) async -> Void)?
   let onSetScheduledWorkPaused: (@MainActor (Bool) async -> Void)?
+  /// The chat's event waits, listed in Schedule. Nil: nothing to ask.
+  var eventWaitSource: WorkEventWaitSource? = nil
   var onStopTask: (@MainActor (String) async -> Void)? = nil
   /// The chat's proof, as desktop's drawer shows it between the agents and
   /// the sources: the latest few, and the way into all of it.
@@ -4158,6 +4201,8 @@ struct WorkChatInfoDetailsSheet: View {
   @SavedSetting private var paneClearedRaw: String
   @State private var showAllSections: Set<String> = []
   @State private var schedulePauseMutationInFlight = false
+  @StateObject private var eventWaits = WorkEventWaitsModel()
+  @Environment(\.scenePhase) private var scenePhase
   @State private var showAllSources = false
   @State private var showAllTasks = false
   @State private var sourceFavicons: [String: String] = [:]
@@ -4177,6 +4222,7 @@ struct WorkChatInfoDetailsSheet: View {
     subagentSnapshots: [WorkSubagentSnapshot],
     managedChildIds: Set<String> = [],
     leadConfig: SessionLeadConfig? = nil,
+    failuresSettledAt: Date? = nil,
     managedLaneNamesById: [String: String] = [:],
     scheduledWorkSnapshots: [WorkScheduledWorkSnapshot],
     scheduledWorkPaused: Bool,
@@ -4191,6 +4237,7 @@ struct WorkChatInfoDetailsSheet: View {
     onSelect: @escaping @MainActor (WorkSubagentSnapshot) async -> Void,
     onCancelScheduledWork: (@MainActor (WorkScheduledWorkSnapshot) async -> Void)? = nil,
     onSetScheduledWorkPaused: (@MainActor (Bool) async -> Void)? = nil,
+    eventWaitSource: WorkEventWaitSource? = nil,
     onStopTask: (@MainActor (String) async -> Void)? = nil,
     proof: [ComputerUseArtifactSummary] = [],
     hasProofCitations: Bool = false,
@@ -4214,6 +4261,7 @@ struct WorkChatInfoDetailsSheet: View {
     self.subagentSnapshots = subagentSnapshots
     self.managedChildIds = managedChildIds
     self.leadConfig = leadConfig
+    self.failuresSettledAt = failuresSettledAt
     self.managedLaneNamesById = managedLaneNamesById
     self.scheduledWorkSnapshots = scheduledWorkSnapshots
     self.scheduledWorkPaused = scheduledWorkPaused
@@ -4231,6 +4279,7 @@ struct WorkChatInfoDetailsSheet: View {
     self.onSelect = onSelect
     self.onCancelScheduledWork = onCancelScheduledWork
     self.onSetScheduledWorkPaused = onSetScheduledWorkPaused
+    self.eventWaitSource = sections.contains(.info) ? eventWaitSource : nil
     self.onStopTask = onStopTask
     self._paneUiRaw = SavedSetting(
       wrappedValue: #"{"collapsed":{},"earlier":{}}"#,
@@ -4272,8 +4321,13 @@ struct WorkChatInfoDetailsSheet: View {
     return workChatInfoScheduleItems(scheduledWorkSnapshots)
   }
 
+  /// Schedule holds the event waits too, and shows for waits alone.
+  private var hasSchedule: Bool {
+    !scheduleItems.isEmpty || !eventWaits.rows.isEmpty || eventWaits.failed
+  }
+
   private var isEmpty: Bool {
-    subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty
+    subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && !hasSchedule
       && sourceRefs.isEmpty && omittedSourceRefCount == 0
       && taskList == nil && !showsProofSection
       && !(leadConfig != nil && sections.contains(.agents))
@@ -4288,7 +4342,8 @@ struct WorkChatInfoDetailsSheet: View {
   }
 
   private var scheduleHeaderAccessory: AnyView? {
-    guard scheduledWorkPaused || onSetScheduledWorkPaused != nil else { return nil }
+    // A pause holds event waits too, so a paused chat with waits alone can resume.
+    guard scheduledWorkPaused || (!scheduleItems.isEmpty && onSetScheduledWorkPaused != nil) else { return nil }
     return AnyView(
       HStack(spacing: 6) {
         if scheduledWorkPaused {
@@ -4400,7 +4455,7 @@ struct WorkChatInfoDetailsSheet: View {
         active.append(item)
       } else if cleared.contains(item.taskId) {
         clearedCount += 1
-      } else if workSubagentIsEarlier(item) {
+      } else if workSubagentIsEarlier(item) || workSubagentFailureIsSettled(item, settledAt: failuresSettledAt) {
         earlier.append(item)
       } else {
         active.append(item)
@@ -4450,6 +4505,50 @@ struct WorkChatInfoDetailsSheet: View {
     running > 0 && failed > 0 ? "\(running) running · \(failed) failed" : "\(active + earlier)"
   }
 
+  /// The Schedule header's count, with the event waits in it.
+  private func scheduleHint(active: [WorkScheduledWorkSnapshot], earlierCount: Int, hidden: Int) -> String {
+    let failedWaits = eventWaits.rows.count { $0.isFailed }
+    let failed = active.count { $0.status.lowercased() == "failed" } + failedWaits
+    let running = active.count { $0.status.lowercased() == "running" }
+    var hint = sectionHint(
+      active: active.count + eventWaits.rows.count,
+      earlier: earlierCount,
+      hidden: hidden,
+      running: running,
+      failed: failed
+    )
+    if failedWaits > 0, running == 0 { hint += " · \(failed) failed" }
+    if eventWaits.failed { hint += " · not refreshed" }
+    return hint
+  }
+
+  private var eventWaitReadKey: [String]? {
+    eventWaitSource.map { [$0.sessionId, $0.connection] }
+  }
+
+  private func eventWaitCancel(_ wait: AgentChatEventWait) -> (@MainActor () async -> Void)? {
+    guard let source = eventWaitSource, source.cancel != nil else { return nil }
+    return { await eventWaits.cancel(wait, source: source) }
+  }
+
+  /// Schedule's event waits, above its timed work. Kept out of `body`, which
+  /// the compiler can no longer type-check with them in it.
+  @ViewBuilder
+  private func eventWaitRows(_ waits: [AgentChatEventWait]) -> some View {
+    if eventWaits.failed {
+      WorkEventWaitsReadNotice(hasRows: !eventWaits.rows.isEmpty) {
+        Task { await eventWaits.refresh(eventWaitSource) }
+      }
+    }
+    ForEach(waits) { wait in
+      WorkEventWaitRow(
+        wait: wait,
+        cancelFailed: eventWaits.cancelFailedId == wait.id,
+        onCancel: eventWaitCancel(wait)
+      )
+    }
+  }
+
   var body: some View {
     let subagentPartition = partitionSubagents(subagents)
     let managedPartition = partitionSubagents(managed, section: "managing")
@@ -4464,7 +4563,8 @@ struct WorkChatInfoDetailsSheet: View {
     let visibleBackground = capped(backgroundPartition.active, cap: backgroundCap, showAll: showAllSections.contains("background")) {
       $0.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
     }
-    let visibleSchedule = capped(schedulePartition.active, cap: scheduleCap, showAll: showAllSections.contains("schedule")) {
+    let visibleWaits = capped(eventWaits.rows, cap: scheduleCap, showAll: showAllSections.contains("schedule")) { $0.isFailed }
+    let visibleSchedule = capped(schedulePartition.active, cap: max(0, scheduleCap - visibleWaits.visible.count), showAll: showAllSections.contains("schedule")) {
       $0.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
     }
     Group {
@@ -4625,23 +4725,22 @@ struct WorkChatInfoDetailsSheet: View {
                 }
               }
             }
-            if !scheduleItems.isEmpty {
+            if hasSchedule {
+              let hasWaits = !eventWaits.rows.isEmpty || eventWaits.failed
               infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty) {
                 section(
                   style: .schedule,
-                  foldedCount: workChatInfoFoldedCount(schedulePartition),
-                  hint: sectionHint(
-                    active: schedulePartition.active.count,
-                    earlier: schedulePartition.earlier.count,
-                    hidden: schedulePartition.clearedCount,
-                    running: schedulePartition.active.count { $0.status.lowercased() == "running" },
-                    failed: schedulePartition.active.count { $0.status.lowercased() == "failed" }
+                  foldedCount: hasWaits ? nil : workChatInfoFoldedCount(schedulePartition),
+                  hint: scheduleHint(
+                    active: schedulePartition.active,
+                    earlierCount: schedulePartition.earlier.count,
+                    hidden: schedulePartition.clearedCount
                   ),
                   key: "schedule",
-                  collapsible: !schedulePartition.earlier.isEmpty || schedulePartition.active.count > scheduleCap,
+                  collapsible: hasWaits || !schedulePartition.earlier.isEmpty || schedulePartition.active.count > scheduleCap,
                   clearIds: schedulePartition.earlier.map(\.id),
                   clearedCount: schedulePartition.clearedCount,
-                  allClear: schedulePartition.active.isEmpty && schedulePartition.earlier.isEmpty && schedulePartition.clearedCount > 0,
+                  allClear: !hasWaits && schedulePartition.active.isEmpty && schedulePartition.earlier.isEmpty && schedulePartition.clearedCount > 0,
                   headerAccessory: scheduleHeaderAccessory
                 ) {
                   VStack(alignment: .leading, spacing: 4) {
@@ -4650,7 +4749,12 @@ struct WorkChatInfoDetailsSheet: View {
                         .font(.caption2)
                         .foregroundStyle(ADEColor.textMuted)
                     }
-                    scalableSectionBody(title: "Schedule", sectionKey: "schedule", spacing: 2, partition: schedulePartition, visible: visibleSchedule) { item, isEarlier in
+                    eventWaitRows(visibleWaits.visible)
+                    scalableSectionBody(
+                      title: "Schedule", sectionKey: "schedule", spacing: 2, partition: schedulePartition,
+                      visible: (visibleSchedule.visible, visibleSchedule.hiddenCount + visibleWaits.hiddenCount),
+                      showsAllClear: !hasWaits, onlyEarlierFolds: !hasWaits
+                    ) { item, isEarlier in
                       if isEarlier && workScheduleItemIsFiredOneShotWakeup(item) {
                         WorkScheduledWorkRow(item: item).opacity(0.55).allowsHitTesting(false)
                       } else {
@@ -4668,12 +4772,12 @@ struct WorkChatInfoDetailsSheet: View {
               }
             }
             if showsProofSection {
-              infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty) {
+              infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && !hasSchedule) {
                 proofSection
               }
             }
             if !sourceRefs.isEmpty || omittedSourceRefCount > 0 {
-              infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty && !showsProofSection) {
+              infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && !hasSchedule && !showsProofSection) {
                 VStack(alignment: .leading, spacing: 6) {
                   plainHeader(.sources, hint: "\(sourceRefs.count + omittedSourceRefCount)")
                   ForEach(Array(visibleSourceRefs), id: \.self) { source in
@@ -4715,6 +4819,22 @@ struct WorkChatInfoDetailsSheet: View {
           // the paired runtime does not advertise this command yet.
         }
       }
+    }
+    // Read on open, when the computer comes back, on a change it reports, and
+    // on a return to the app, which can have missed one.
+    .task(id: eventWaitReadKey) { await eventWaits.refresh(eventWaitSource) }
+    .task(id: eventWaits.nextHide) {
+      guard let hides = eventWaits.nextHide else { return }
+      try? await Task.sleep(for: .seconds(max(0, hides.timeIntervalSinceNow) + 1))
+      if !Task.isCancelled { eventWaits.hideOld() }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: .workEventWaitsChanged)) { note in
+      guard let source = eventWaitSource, note.userInfo?["sessionId"] as? String == source.sessionId else { return }
+      Task { await eventWaits.refresh(source) }
+    }
+    .onChange(of: scenePhase) { _, phase in
+      guard phase == .active, let eventWaitSource else { return }
+      Task { await eventWaits.refresh(eventWaitSource) }
     }
     .modifier(WorkChatInfoStackChrome(embedded: embedded, title: sections.title))
   }
@@ -4812,12 +4932,14 @@ struct WorkChatInfoDetailsSheet: View {
     title: String, sectionKey: String, spacing: CGFloat,
     partition: (active: [Item], earlier: [Item], clearedCount: Int),
     visible: (visible: [Item], hiddenCount: Int),
+    // Other rows stand above these (Schedule's event waits).
+    showsAllClear: Bool = true, onlyEarlierFolds: Bool = true,
     @ViewBuilder row: @escaping (Item, _ isEarlier: Bool) -> Row
   ) -> some View {
     // A folded section's header is its toggle: no second "Done (n)" line.
-    let onlyEarlier = workChatInfoFoldedCount(partition) != nil
+    let onlyEarlier = onlyEarlierFolds && workChatInfoFoldedCount(partition) != nil
     VStack(alignment: .leading, spacing: spacing) {
-      if partition.active.isEmpty && partition.earlier.isEmpty && partition.clearedCount > 0 { allClearRow(title) }
+      if showsAllClear, partition.active.isEmpty && partition.earlier.isEmpty && partition.clearedCount > 0 { allClearRow(title) }
       ForEach(visible.visible) { item in row(item, false) }
       showAllButton(section: sectionKey, hiddenCount: visible.hiddenCount)
       if !onlyEarlier {
@@ -5227,7 +5349,12 @@ private struct WorkChatInfoSubagentRow: View {
       parts.append(Text(agentType))
     }
     if let elapsed { parts.append(Text(elapsed)) }
-    if let attribution = workSubagentModelAttribution(snapshotModel: snapshot.model, sessionModel: sessionModel) {
+    // A child chat never inherits this chat's model: it can run on another
+    // provider. With its own model unknown, the row names none.
+    if let attribution = workSubagentModelAttribution(
+      snapshotModel: snapshot.model,
+      sessionModel: workChatInfoChildSessionId(snapshot) == nil ? sessionModel : nil
+    ) {
       var model = Text(attribution.label)
       if attribution.inherited {
         let inherited = Text(" · inherited").foregroundStyle(ADEColor.textMuted)

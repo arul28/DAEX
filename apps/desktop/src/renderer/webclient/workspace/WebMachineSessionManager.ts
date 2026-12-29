@@ -1,3 +1,4 @@
+import { shallow } from "zustand/shallow";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type {
   RemoteRuntimeConnectionSnapshot,
@@ -15,6 +16,7 @@ import {
   environmentPairing,
   sameEnvironmentPairing,
   bindProjectHostRecoveryClient,
+  sharedWebDomainCache,
   type AdeSyncClientStatus,
   type WebClientEnvironmentRecord,
   type WebClientMachineCatalogRecord,
@@ -141,6 +143,8 @@ function writeUserDisconnected(entries: ReadonlyMap<string, number | null>): voi
  * found the way any unconnected one is: through the account, or by a person.
  */
 const REST_LOOK_DELAYS_MS = [2_000, 15_000, 90_000] as const;
+/** How long the page must be hidden before its return dials the machines that have no connection. */
+const FOREGROUND_WAKE_MIN_HIDDEN_MS = 10_000;
 
 /**
  * How a connect behaves.
@@ -150,6 +154,14 @@ const REST_LOOK_DELAYS_MS = [2_000, 15_000, 90_000] as const;
  *   machine to make room, and it skips a machine the person disconnected.
  */
 export type WebMachineConnectOptions = { activate?: boolean; background?: boolean };
+
+/** A computer pushes its catalog again with no change: every field of every project, in the same order. */
+function sameProjectCatalog(
+  previous: readonly SyncMobileProjectSummary[],
+  next: readonly SyncMobileProjectSummary[],
+): boolean {
+  return previous.length === next.length && previous.every((project, index) => shallow(project, next[index]!));
+}
 
 /** A connect in flight, and whether nobody asked for it (it may be skipped). */
 type ConnectFlight = { promise: Promise<WebMachineSessionSnapshot>; background: boolean };
@@ -277,11 +289,14 @@ export class WebMachineSessionManager {
   private readonly authCleanupInFlight = new WeakSet<SessionRecord>();
   private readonly environmentConnects = new Map<string, ConnectFlight>();
   private readonly accountMachineConnects = new Map<string, ConnectFlight>();
+  /** The project last asked for on each machine, while that switch is on its way. */
+  private readonly projectSwitchTargets = new Map<string, { projectId: string }>();
   private admissionTail: Promise<void> = Promise.resolve();
   private readonly catalogs = new Map<string, WebClientMachineCatalogRecord>();
   private catalogStore: WebMachineCatalogStore | null = null;
   private catalogOwnerUserId: string | null = null;
   private lastActiveMachineKey: string | null = null;
+  private lifecycleDisposers: Array<() => void> = [];
 
   constructor(
     private readonly primaryClient: AdeSyncClient,
@@ -292,6 +307,40 @@ export class WebMachineSessionManager {
     this.allClients.add(primaryClient);
     this.availableClients.push(primaryClient);
     this.catalogStore = catalogStore;
+    if (typeof document !== "undefined") {
+      let hiddenAtMs: number | null = null;
+      const onVisibility = () => {
+        if (document.visibilityState !== "visible") {
+          hiddenAtMs ??= Date.now();
+          return;
+        }
+        const hiddenMs = hiddenAtMs == null ? 0 : Date.now() - hiddenAtMs;
+        hiddenAtMs = null;
+        // A look at another tab for a moment starts no new dials.
+        if (hiddenMs >= FOREGROUND_WAKE_MIN_HIDDEN_MS) this.wakeAllOnForeground();
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      this.lifecycleDisposers.push(() => document.removeEventListener("visibilitychange", onVisibility));
+    }
+    if (typeof window !== "undefined") {
+      const onOnline = () => this.wakeAllOnForeground();
+      window.addEventListener("online", onOnline);
+      this.lifecycleDisposers.push(() => window.removeEventListener("online", onOnline));
+    }
+  }
+
+  /**
+   * Recover eligible sessions that released their client after a failed dial
+   * while the tab was hidden/offline. Sessions with an attached `SyncConnection`
+   * already probe/reconnect via their own visibility/online listeners.
+   */
+  wakeAllOnForeground(): void {
+    for (const session of this.sessions.values()) {
+      if (session.parked || session.resting || this.userDisconnected.has(session.targetId)) continue;
+      if (!session.client && !this.environmentConnects.has(session.targetId) && this.hasRoom()) {
+        void this.connectAcceptedEnvironment(session.targetId, { background: true }).catch(() => undefined);
+      }
+    }
   }
 
   /**
@@ -335,6 +384,9 @@ export class WebMachineSessionManager {
     this.emit();
   }
 
+  /** Computers whose last catalog did not reach the browser's storage. */
+  private readonly unsavedCatalogs = new WeakSet<SessionRecord>();
+
   private rememberCatalog(session: SessionRecord): void {
     if (session.projects.length === 0) return;
     const record: WebClientMachineCatalogRecord = {
@@ -347,7 +399,9 @@ export class WebMachineSessionManager {
       savedAt: Date.now(),
     };
     this.catalogs.set(record.machineKey, record);
-    void this.catalogStore?.saveMachineCatalog(record).catch(() => undefined);
+    this.unsavedCatalogs.delete(session);
+    // A failed save is tried again with the next catalog push, also an equal one.
+    void this.catalogStore?.saveMachineCatalog(record).catch(() => { this.unsavedCatalogs.add(session); });
   }
 
   setRelayAccess(relayAccess: WebRelayAccess): void {
@@ -776,11 +830,18 @@ export class WebMachineSessionManager {
     let session = await this.connectEnvironment(targetId);
     let project = session.projects.find((entry) => entry.id === projectId) ?? null;
     if (!project) throw new Error("That project is no longer available on this machine.");
-    if (session.activeProjectId !== projectId) {
+    const pendingSwitch = this.projectSwitchTargets.get(targetId)?.projectId;
+    // Back to the open project while a switch away is on its way: ask for it
+    // again, or that switch would win over the later choice.
+    if (session.activeProjectId !== projectId || (pendingSwitch != null && pendingSwitch !== projectId)) {
       const record = this.sessions.get(targetId);
       const recordClient = record?.client;
       if (!record || !recordClient) throw new Error("The machine session was closed.");
-      const result = await recordClient.switchProject(projectId);
+      const asked = { projectId };
+      this.projectSwitchTargets.set(targetId, asked);
+      const result = await recordClient.switchProject(projectId).finally(() => {
+        if (this.projectSwitchTargets.get(targetId) === asked) this.projectSwitchTargets.delete(targetId);
+      });
       if (!result.ok) {
         throw new Error(result.message?.trim() || `Could not open ${project.displayName}.`);
       }
@@ -927,6 +988,7 @@ export class WebMachineSessionManager {
     this.disposeSession(targetId);
     this.setUserDisconnected(targetId, false);
     if (environment) this.forgetCatalog(machineCatalogKey(environment));
+    sharedWebDomainCache().deleteMatching({ machineKey: targetId });
     this.emit();
   }
 
@@ -941,9 +1003,15 @@ export class WebMachineSessionManager {
   }
 
   dispose(): void {
+    for (const dispose of this.lifecycleDisposers.splice(0)) dispose();
     for (const targetId of [...this.sessions.keys()]) this.disposeSession(targetId);
     bindProjectHostRecoveryClient(null);
-    for (const client of this.allClients) client.disconnect();
+    for (const client of this.allClients) {
+      // The primary client belongs to the shell. The others have no other
+      // owner, and only `dispose` removes their page listeners.
+      if (client === this.primaryClient) client.disconnect();
+      else client.dispose();
+    }
     this.availableClients.length = 0;
     this.allClients.clear();
     this.listeners.clear();
@@ -1016,6 +1084,10 @@ export class WebMachineSessionManager {
       }),
       client.onProjectCatalog((payload) => {
         if (!isAttached()) return;
+        if (sameProjectCatalog(session.projects, payload.projects)) {
+          if (this.unsavedCatalogs.has(session)) this.rememberCatalog(session);
+          return;
+        }
         session.projects = payload.projects;
         this.rememberCatalog(session);
         this.emit();

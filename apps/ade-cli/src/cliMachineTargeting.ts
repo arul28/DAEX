@@ -1103,7 +1103,7 @@ export async function createMachineRemoteConnection(
         if ([...cloudCheck.keys].some((cloudKey) => cloudKey.toLowerCase() === key)) {
           const label = selected.name?.trim() || machine;
           throw new CliUsageError(
-            `${label} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane, or to the chat that borrowed it. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (the computer this chat borrows).`,
+            `${label} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane or personal chat. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (the borrowed runner for this lane or personal chat).`,
           );
         }
       })();
@@ -2848,7 +2848,7 @@ export async function ensureCloudRunnerTarget(
     // A runner that is awake answers at once. A start or a wake can ask the person first, on a card in the chat.
     const slow = setTimeout(() => {
       process.stderr.write(
-        `· Getting this chat's ${BRAND.CLOUD_NAME} runner ready. If a card in the chat asks for approval, this command waits for the answer (up to 5 minutes).\n`,
+        `· Getting the borrowed ${BRAND.CLOUD_NAME} runner ready. If a card in the chat asks for approval, this command waits for the answer (up to 5 minutes).\n`,
       );
     }, CLOUD_RUNNER_SAY_WAIT_AFTER_MS);
     const answer = await client.request("cloud.call", {

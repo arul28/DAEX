@@ -1,4 +1,5 @@
 import { AD_COPIES_SQL, adTimesOf, notMarkerSql, phoneAdTimesOf, type ProofTargets } from "./adPrice";
+import { PHONES_AND_BUILDS_SQL } from "./credits";
 import { ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX, TIMED_KEY_PREFIX, type CloudSponsoredCardRules, type CloudSponsoredSidebarContext } from "./contract";
 import type { GravityEnv } from "./gravity";
 import { isMeteredStatus } from "./plans";
@@ -462,7 +463,7 @@ export async function owedSidebarCard(
   const [computersRes, viewersRes, phonesRes] = await Promise.all([
     env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null and awake_since is not null").bind(userId).all<ComputerRow>(),
     env.DB.prepare("select instance_id from cloud_sponsored_viewers where user_id = ? and seen_at > ?").bind(userId, now - ROUTED_WATCHED_MS).all<{ instance_id: string }>(),
-    env.DB.prepare("select phone_id, rate_milli from cloud_phones where user_id = ? and state = 'live' and credits = 1 and ready_at is not null").bind(userId).all<{ phone_id: string; rate_milli: number | null }>(),
+    env.DB.prepare(`select phone_id, rate_milli, beside_phone_id from ${PHONES_AND_BUILDS_SQL} where user_id = ? and state = 'live' and credits = 1 and ready_at is not null`).bind(userId).all<{ phone_id: string; rate_milli: number | null; beside_phone_id: string | null }>(),
   ]);
   const watched = new Set((viewersRes.results ?? []).map((row) => row.instance_id));
   const hydratedComputers = await withBotLinks(env, computersRes.results ?? []);
