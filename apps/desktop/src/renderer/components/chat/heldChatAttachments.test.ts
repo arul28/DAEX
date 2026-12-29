@@ -5,8 +5,12 @@ import type { AgentChatFileRef } from "../../../shared/types";
 
 type HeldModule = typeof import("./heldChatAttachments");
 
+let lastPageLoad = 0;
+
 /** A fresh copy of the module: what a window reload leaves (memory gone; no stored copy here). */
-async function freshHeldModule(): Promise<HeldModule> {
+async function freshHeldModule(pageLoadedAt = Math.max(lastPageLoad + 1, Date.now())): Promise<HeldModule> {
+  lastPageLoad = Math.max(lastPageLoad, pageLoadedAt);
+  Object.defineProperty(performance, "timeOrigin", { configurable: true, value: pageLoadedAt });
   vi.resetModules();
   return import("./heldChatAttachments");
 }
@@ -124,6 +128,7 @@ describe("files held on this device for a resting DAEX Cloud chat", () => {
       // Another tab signs in while this one still shows the last account.
       userId = "user_a";
       const staleTab = await freshHeldModule();
+      const staleLoadedAt = lastPageLoad;
       await staleTab.hydrateHeldAttachments([{ path, type: "image" }]);
       userId = "user_b";
       const otherTab = await freshHeldModule();
@@ -134,6 +139,17 @@ describe("files held on this device for a resting DAEX Cloud chat", () => {
       // That read ran after the late file's write had its turn.
       expect(fake.stores.bytes.has(late)).toBe(false);
       expect(fake.stores.bytes.has(theirs)).toBe(true);
+
+      // An old tab, of the last account or signed out, loads this code only now.
+      for (const old of ["user_a", null]) {
+        userId = old;
+        const lateModule = await freshHeldModule(staleLoadedAt);
+        await expect(lateModule.heldAttachmentImageDataUrl(theirs)).rejects.toThrow(/kept on this device/);
+        expect(fake.stores.bytes.has(theirs)).toBe(true);
+        await expect(otherTab.heldAttachmentImageDataUrl(theirs)).resolves.toBeTruthy();
+        const more = otherTab.holdAttachmentBytes({ data: "TU9SRQ==", filename: "more.png", mimeType: "image/png" })!;
+        await vi.waitFor(() => expect(fake.stores.bytes.has(more)).toBe(true));
+      }
     } finally {
       window.localStorage.clear();
       web.ade = previousAde;

@@ -64,10 +64,11 @@ const DB_VERSION = 1;
 const BYTES_STORE = "bytes";
 const META_STORE = "meta";
 /**
- * When this window loaded. A file stored after it came from a tab that may know
- * a newer account, so this window never drops it as another account's.
+ * When this page loaded, not this module: the page's account is from then. A
+ * file stored after it came from a tab that may know a newer account, so this
+ * page never drops it as another account's.
  */
-const LOADED_AT = Date.now();
+const LOADED_AT = performance.timeOrigin;
 /** A stored file nobody sent or removed in this long is dropped at the next open. */
 const STORED_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
@@ -103,16 +104,18 @@ function storedCopyAvailable(): boolean {
 }
 
 /**
- * The last account any tab of this browser saw sign in ("" after a sign-out).
- * Every tab shares the stored files, and each learns the account when it
- * loads, so a tab left open under the last account still names that one after
- * another tab changed it. DAEX Web only.
+ * The last account any tab of this browser saw sign in (null after a sign-out),
+ * and when that tab learned it. Every tab shares the stored files, and each
+ * learns the account when it loads, so a tab left open under the last account
+ * still names that one after another tab changed it. DAEX Web only.
  */
 const BROWSER_ACCOUNT_KEY = "ade.heldChatAttachments.account.v1";
+type BrowserAccount = { account: string | null; at: number };
 
-function readBrowserAccount(): string | null {
+function readBrowserAccount(): BrowserAccount | null {
   try {
-    return window.localStorage.getItem(BROWSER_ACCOUNT_KEY);
+    const parsed = JSON.parse(window.localStorage.getItem(BROWSER_ACCOUNT_KEY) ?? "null") as BrowserAccount | null;
+    return typeof parsed?.at === "number" ? parsed : null;
   } catch (error) {
     warnStoredCopy("read of the browser's account", error);
     return null;
@@ -121,10 +124,14 @@ function readBrowserAccount(): string | null {
 
 function noteBrowserAccount(next: AccountScope, previous: AccountScope): void {
   if (next === undefined) return;
+  const known = readBrowserAccount();
   // A sign-out this tab learns late must not sign the next account out for the other tabs.
-  if (next === null && previous && readBrowserAccount() !== previous) return;
+  if (next === null && previous && known?.account !== previous) return;
+  // The first account a page knows is as old as the page, however late this module loads.
+  const at = previous === undefined ? LOADED_AT : Date.now();
+  if (known && known.at > at) return;
   try {
-    window.localStorage.setItem(BROWSER_ACCOUNT_KEY, next ?? "");
+    window.localStorage.setItem(BROWSER_ACCOUNT_KEY, JSON.stringify({ account: next, at } satisfies BrowserAccount));
   } catch (error) {
     // Storage blocked: the stored copy is left alone, and memory holds the only one.
     warnStoredCopy("write of the browser's account", error);
@@ -142,7 +149,7 @@ function noteBrowserAccount(next: AccountScope, previous: AccountScope): void {
 async function storedCopyAccess(): Promise<{ known: boolean; signedOut: boolean; owner: string | undefined }> {
   if (!isWebClientMode()) return { known: true, signedOut: false, owner: undefined };
   const scope = await whenAccountScopeKnown();
-  if (scope !== undefined && readBrowserAccount() !== (scope ?? "")) return { known: false, signedOut: false, owner: undefined };
+  if (scope !== undefined && readBrowserAccount()?.account !== scope) return { known: false, signedOut: false, owner: undefined };
   return { known: typeof scope === "string", signedOut: scope === null, owner: scope ?? undefined };
 }
 
