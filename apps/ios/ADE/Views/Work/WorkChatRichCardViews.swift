@@ -4337,8 +4337,8 @@ struct WorkChatInfoDetailsSheet: View {
   }
 
   private var scheduleHeaderAccessory: AnyView? {
-    // Pausing holds scheduled work only, never an event wait.
-    guard !scheduleItems.isEmpty, scheduledWorkPaused || onSetScheduledWorkPaused != nil else { return nil }
+    // A pause holds event waits too, so a paused chat with waits alone can resume.
+    guard scheduledWorkPaused || (!scheduleItems.isEmpty && onSetScheduledWorkPaused != nil) else { return nil }
     return AnyView(
       HStack(spacing: 6) {
         if scheduledWorkPaused {

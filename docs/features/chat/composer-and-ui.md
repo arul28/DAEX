@@ -1101,7 +1101,8 @@ Schedule in one scroller.
 - Schedule rows from `deriveScheduledWorkSnapshots()`; pause/play calls
   `agentChat.setScheduledWorkPaused`. The chat's event waits
   (`useChatEventWaits`, `ChatEventWaitRow.tsx`) are rows of the same section,
-  which shows for waits alone too; pause does not touch them. A failed wait
+  which shows for waits alone too; a pause holds their
+  wakes too, so Resume shows while paused. A failed wait
   stays for a day (on an older host, a day past its deadline). A parent turn
   ending never marks a background row stopped.
 - Caps: Subagents 12 active, Background 8, Schedule 10, with **Show all** and a

@@ -2569,7 +2569,7 @@ export function ChatSubagentsPanel({
             </div>
           ) : null}
           groups={scheduleGroups} capped={cappedSchedule} paneUi={paneUi} sticky={stickyHeaders}
-          extraHeaderAction={<>{onToggleSchedulesPaused && scheduleItems.length > 0 ? (
+          extraHeaderAction={<>{onToggleSchedulesPaused && (schedulesPaused || scheduleItems.length > 0) ? (
             <button
               type="button"
               disabled={availability.isItemPending("schedule", "toggle-pause") || Boolean(availability.blockedReason)}

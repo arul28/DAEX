@@ -9818,6 +9818,13 @@ function AgentChatPaneContent({
     }
   }, []);
 
+  // Closed by hand, also by opening a device viewer in its place: the first
+  // action to come must not open it again.
+  const dismissChatActions = useCallback(() => {
+    if (chatActionsOpen && selectedSessionId) markChatActionsAutoOpened(selectedSessionId);
+    setChatActionsOpen(false);
+  }, [chatActionsOpen, markChatActionsAutoOpened, selectedSessionId]);
+
   // When the selected chat last came on screen, by this window's clock. A
   // hidden or minimized window shows no chat.
   const chatOnScreen = isTileVisible && documentVisible;
@@ -28548,7 +28555,8 @@ function AgentChatPaneContent({
       onToggleSchedulesPaused={selectedSessionId ? () => {
         const paused = effectiveSelectedSession?.scheduledWorkPaused !== true;
         void runSummaryChange("schedule", "toggle-pause", selectedSessionId, (live) => (
-          Boolean(live.scheduledWork?.length) && (live.scheduledWorkPaused === true) !== paused
+          // A pause holds event waits too, so a chat with waits alone can resume.
+          (!paused || Boolean(live.scheduledWork?.length)) && (live.scheduledWorkPaused === true) !== paused
         ), async (pin) => {
           const result = await agentChatApiRef.current.setScheduledWorkPaused({ sessionId: selectedSessionId, paused }, pin);
           patchSessionSummary(selectedSessionId, {
@@ -29219,6 +29227,7 @@ function AgentChatPaneContent({
     laneToolsVisible,
     iosSimulatorAvailable,
     openIosSimulatorDrawer,
+    dismissChatActions,
     selectedSession?.laneId,
     composerRuntimePin,
     iosSimulatorOpen,
@@ -29284,7 +29293,7 @@ function AgentChatPaneContent({
                   setIosSimulatorOpen((current) => {
                     const next = !current;
                     if (next) {
-                      setChatActionsOpen(false);
+                      dismissChatActions();
                       setAppControlOpen(false);
                     }
                     return next;
@@ -29325,7 +29334,7 @@ function AgentChatPaneContent({
                   setAppControlOpen((current) => {
                     const next = !current;
                     if (next) {
-                      setChatActionsOpen(false);
+                      dismissChatActions();
                       setIosSimulatorOpen(false);
                     }
                     return next;
@@ -29452,16 +29461,8 @@ function AgentChatPaneContent({
       className={cn(WORK_HEADER_ICON_BUTTON_CLASS, "relative")}
       onClick={() => {
         setError(null);
-        // Closed by hand: the first action to come must not open it again.
-        if (chatActionsOpen && selectedSessionId) markChatActionsAutoOpened(selectedSessionId);
-        setChatActionsOpen((current) => {
-          const next = !current;
-          if (next) {
-            setIosSimulatorOpen(false);
-            setAppControlOpen(false);
-          }
-          return next;
-        });
+        if (chatActionsOpen) dismissChatActions();
+        else openChatActionsPane();
       }}
       title={chatActionsOpen ? "Close chat progress" : "Open chat progress"}
       aria-label={chatActionsOpen ? "Close chat actions drawer" : "Open chat actions drawer"}
@@ -30605,7 +30606,7 @@ function AgentChatPaneContent({
               setIosSimulatorOpen((current) => {
                 const next = !current;
                 if (next) {
-                  setChatActionsOpen(false);
+                  dismissChatActions();
                   setAppControlOpen(false);
                 }
                 return next;
@@ -30617,7 +30618,7 @@ function AgentChatPaneContent({
               setAppControlOpen((current) => {
                 const next = !current;
                 if (next) {
-                  setChatActionsOpen(false);
+                  dismissChatActions();
                   setIosSimulatorOpen(false);
                 }
                 return next;
