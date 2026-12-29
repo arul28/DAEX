@@ -267,14 +267,16 @@ export function FilesSearchPanel({
   const [nameRetry, setNameRetry] = useState<{ key: string; count: number }>({ key: "", count: 0 });
   const [contentRetry, setContentRetry] = useState<{ key: string; count: number }>({ key: "", count: 0 });
   // Bounds automatic retries triggered by ambiguous path-less `files.onChange`
-  // bursts (or parked-tab return) to once per failed leg per query until a
-  // genuine reconnect resets the budget.
+  // bursts (or active `project_changed` recovery) to once per failed leg per
+  // query until a genuine reconnect resets the budget.
   const filesChangeAutoRetriesRef = useRef<{ key: string; names: number; contents: number }>({
     key: "",
     names: 0,
     contents: 0,
   });
-  const wasSurfaceActiveRef = useRef(surfaceActive);
+  const pageShown = useProjectPageShown();
+  const sidebarHeld = useProjectSidebarHeld();
+  const heldSidebarEligible = variant === "sidebar" && sidebarHeld;
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [active, setActive] = useState(0);
 
@@ -456,8 +458,10 @@ export function FilesSearchPanel({
   const retryOnFilesInvalidation = useCallback((): boolean => {
     if (!searchKey) return false;
     const budget = getAutoRetryBudget(searchKey);
-    const shouldRetryNames = (namesTransient || namesProjectChanged) && budget.names < MAX_FILES_CHANGE_AUTO_RETRIES_PER_LEG;
-    const shouldRetryContents = (contentsTransient || contentsProjectChanged) && budget.contents < MAX_FILES_CHANGE_AUTO_RETRIES_PER_LEG;
+    const shouldRetryNames = (namesTransient || (surfaceActive && namesProjectChanged))
+      && budget.names < MAX_FILES_CHANGE_AUTO_RETRIES_PER_LEG;
+    const shouldRetryContents = (contentsTransient || (surfaceActive && contentsProjectChanged))
+      && budget.contents < MAX_FILES_CHANGE_AUTO_RETRIES_PER_LEG;
     if (!shouldRetryNames && !shouldRetryContents) return false;
     if (shouldRetryNames) {
       budget.names += 1;
@@ -468,7 +472,7 @@ export function FilesSearchPanel({
       setContentRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
     }
     return true;
-  }, [searchKey, getAutoRetryBudget, namesTransient, namesProjectChanged, contentsTransient, contentsProjectChanged]);
+  }, [searchKey, getAutoRetryBudget, surfaceActive, namesTransient, namesProjectChanged, contentsTransient, contentsProjectChanged]);
 
   const retryAlreadyRestored = useCallback(() => {
     if (!searchKey) return;
@@ -480,13 +484,12 @@ export function FilesSearchPanel({
     }
   }, [searchKey, namesAlreadyRestoredEligible, contentsAlreadyRestoredEligible]);
 
-  // If a search failed with `project_changed` while this project tab was parked
-  // and the user returns to the exact same panel and owner, retry that leg once
-  // (bounded) so the panel recovers cleanly without leaking across projects.
+  // If a search failed with `project_changed` (while parked before returning,
+  // or when a slow pre-switch response rejects after the panel is active again),
+  // retry that leg once (bounded) while this panel and owner are active so it
+  // recovers cleanly without leaking across projects.
   useEffect(() => {
-    const returnedToActive = surfaceActive && !wasSurfaceActiveRef.current;
-    wasSurfaceActiveRef.current = surfaceActive;
-    if (!returnedToActive || !hasProjectChangedError || !searchKey) return;
+    if (!surfaceActive || !hasProjectChangedError || !searchKey) return;
     const budget = getAutoRetryBudget(searchKey);
     if (namesProjectChanged && budget.names < MAX_FILES_CHANGE_AUTO_RETRIES_PER_LEG) {
       budget.names += 1;
@@ -498,14 +501,19 @@ export function FilesSearchPanel({
     }
   }, [surfaceActive, hasProjectChangedError, searchKey, getAutoRetryBudget, namesProjectChanged, contentsProjectChanged]);
 
-  // Recover transient connection errors (and `project_changed` on this active
-  // owner) automatically when the connection or project host comes back, using
-  // existing push signals only (no polling, bounded against bulk watcher bursts).
+  // Recover transient connection errors (on active panels and visible
+  // History-held sidebars) and `project_changed` (active owner only) when the
+  // connection or project host comes back, using existing push signals only
+  // (no polling, bounded against bulk watcher bursts).
+  const canRecoverTransient = hasTransientError && (surfaceActive || heldSidebarEligible);
+  const canRecoverProjectChanged = hasProjectChangedError && surfaceActive;
   useEffect(() => {
-    if (!surfaceActive || (!hasTransientError && !hasProjectChangedError)) return;
+    if (!canRecoverTransient && !canRecoverProjectChanged) return;
+    if (!surfaceActive && !isVisibleSearchElement(panelRef.current)) return;
     let recovered = false;
     const recoverOnce = (retry: () => boolean | void) => {
       if (recovered) return;
+      if (!surfaceActive && !isVisibleSearchElement(panelRef.current)) return;
       if (retry() === false) return;
       recovered = true;
     };
@@ -524,7 +532,7 @@ export function FilesSearchPanel({
     }
 
     let unsubRemote: (() => void) | undefined;
-    if (hasTransientError && currentPin.kind === "remote") {
+    if (canRecoverTransient && currentPin.kind === "remote") {
       const targetId = currentPin.targetId;
       const remoteRuntime = window.ade?.remoteRuntime;
       const isTargetReady = (snapshot: RemoteRuntimeConnectionSnapshot | null | undefined): boolean => {
@@ -559,20 +567,20 @@ export function FilesSearchPanel({
     }
 
     const onOnline = () => {
-      if (hasTransientError) recoverOnce(retryOnGenuineReconnect);
+      if (canRecoverTransient) recoverOnce(retryOnGenuineReconnect);
     };
-    if (hasTransientError && typeof window !== "undefined") window.addEventListener("online", onOnline);
+    if (canRecoverTransient && typeof window !== "undefined") window.addEventListener("online", onOnline);
 
     return () => {
       recovered = true;
       unsubFiles?.();
       unsubRemote?.();
-      if (hasTransientError && typeof window !== "undefined") window.removeEventListener("online", onOnline);
+      if (canRecoverTransient && typeof window !== "undefined") window.removeEventListener("online", onOnline);
     };
   }, [
     canRecoverAlreadyReady,
-    hasProjectChangedError,
-    hasTransientError,
+    canRecoverProjectChanged,
+    canRecoverTransient,
     pinKey,
     retryAlreadyRestored,
     retryOnFilesInvalidation,
@@ -647,8 +655,6 @@ export function FilesSearchPanel({
     return false;
   }, []);
 
-  const pageShown = useProjectPageShown();
-  const sidebarHeld = useProjectSidebarHeld();
   // Listen only while this panel's page is active, or while its sidebar stays
   // visible under History/CTO (`ProjectSidebarHold`). Runtime visibility and
   // explorer-owner checks below still guard parked projects and sibling panels.
