@@ -146,14 +146,15 @@ function summarizeRows(
     if (!summary.effectiveCell) continue;
     activeCount += 1;
     maxPoolCount = Math.max(maxPoolCount, summary.poolCount);
-    if (summary.poolCount > 1) {
-      for (const pool of summary.usablePools) {
-        poolActiveCount.set(pool, (poolActiveCount.get(pool) ?? 0) + 1);
-      }
-      for (const pool of summary.exhaustedPools) {
-        poolActiveCount.set(pool, (poolActiveCount.get(pool) ?? 0) + 1);
-        poolExhaustedCount.set(pool, (poolExhaustedCount.get(pool) ?? 0) + 1);
-      }
+    // Count every named pool reported by each active account — including an
+    // account that only reported one named pool — so a single-pool reading
+    // with headroom prevents a false provider-level "<Pool> at limit" pill.
+    for (const pool of summary.usablePools) {
+      poolActiveCount.set(pool, (poolActiveCount.get(pool) ?? 0) + 1);
+    }
+    for (const pool of summary.exhaustedPools) {
+      poolActiveCount.set(pool, (poolActiveCount.get(pool) ?? 0) + 1);
+      poolExhaustedCount.set(pool, (poolExhaustedCount.get(pool) ?? 0) + 1);
     }
     if (summary.allAtLimit) {
       atLimitCount += 1;

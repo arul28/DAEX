@@ -138,11 +138,12 @@ families separately: "Gemini Models" and "Claude and GPT models" each report
 their own weekly and 5-hour buckets, so each becomes its own labelled window
 ("Weekly · Gemini", "5-hour · Claude & GPT") rather than one merged bar. When
 only one model family reaches 0% while another family still has headroom,
-summary tiles, header rings, Home limits, account headers (Desktop, Web, and
-iOS) and burn-rate pacing stay anchored on the available family and show an
-amber `<Pool> at limit` status pill instead of painting the whole provider red
-at `0%` / `Limit hit`; spend-cap checks also match an Antigravity chat or
-automation's model to its own family bucket.
+summary tiles, header rings (with sibling-pool tooltip details), Home limits,
+and burn-rate pacing stay anchored on the available family rather than painting
+the whole provider red at `0%` / `Limit hit`; the provider tile and account
+headers (Desktop, Web, and iOS) also show an amber `<Pool> at limit` status
+pill; spend-cap checks match an Antigravity chat or automation's model to its
+own family bucket.
 
 Grok is read in the background only when this computer uses it: a chat, a
 terminal, a one-shot task or a sign-in made in DAEX, or another agent launched

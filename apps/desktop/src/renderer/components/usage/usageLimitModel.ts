@@ -346,22 +346,26 @@ export function summarizeAccountLimit(cells: readonly AccountWindowCell[]): Acco
   const usablePools: string[] = [];
   const usableTightests: AccountWindowCell[] = [];
   let overallTightest: AccountWindowCell | null = null;
+  let hasExhaustedPool = false;
   for (const [pool, poolCells] of byPool) {
     const tightest = accountTightestCell(poolCells)!;
-    const poolName = pool || "Model pool";
+    // Record every named pool (even when an account reports only 1 named pool),
+    // and use a fallback label only when an unnamed pool sits alongside named ones.
+    const poolName = pool || (byPool.size > 1 ? "Model pool" : "");
     if (!overallTightest || tightest.segment.percentLeft < overallTightest.segment.percentLeft) {
       overallTightest = tightest;
     }
     if (tightest.segment.percentLeft <= 0) {
-      exhaustedPools.push(poolName);
+      hasExhaustedPool = true;
+      if (poolName) exhaustedPools.push(poolName);
     } else {
-      usablePools.push(poolName);
+      if (poolName) usablePools.push(poolName);
       usableTightests.push(tightest);
     }
   }
   const poolCount = byPool.size;
   const allAtLimit = poolCount > 0 && usableTightests.length === 0;
-  const partialAtLimit = exhaustedPools.length > 0 && usableTightests.length > 0;
+  const partialAtLimit = hasExhaustedPool && usableTightests.length > 0;
   const effectiveCell = usableTightests.length > 0
     ? accountTightestCell(usableTightests)
     : overallTightest;
@@ -401,11 +405,37 @@ export function selectPrimaryAndSecondaryCards(cards: readonly LimitCard[]): {
   const bareWeekly = weekly.find((card) => card.label === "Weekly");
   let chosenWeekly: LimitCard | null = bareWeekly ?? null;
   if (!chosenWeekly && weekly.length > 0) {
-    // Any pool with a 0% card (5-hour or weekly) is exhausted; prefer usable pools first.
-    const exhaustedPools = new Set<string>();
+    // Determine pool availability per account from each account's own reported
+    // windows: a missing 5-hour bucket on account B is valid (agy can report
+    // weekly-only for Gemini) and must not let account A's 0% 5-hour bucket
+    // exclude Gemini for the whole provider while account B still has room.
+    const accountPoolMin = new Map<string, Map<string, number>>();
     for (const card of cards) {
       const pool = windowPoolName({ label: card.label });
-      if (pool && card.percentLeft <= 0) exhaustedPools.add(pool);
+      if (!pool) continue;
+      let byAccount = accountPoolMin.get(pool);
+      if (!byAccount) {
+        byAccount = new Map<string, number>();
+        accountPoolMin.set(pool, byAccount);
+      }
+      if (card.segments.length === 0) {
+        const prev = byAccount.get("");
+        if (prev === undefined || card.percentLeft < prev) byAccount.set("", card.percentLeft);
+        continue;
+      }
+      for (const segment of card.segments) {
+        const accountKey = segment.account?.id ?? "";
+        const prev = byAccount.get(accountKey);
+        if (prev === undefined || segment.percentLeft < prev) {
+          byAccount.set(accountKey, segment.percentLeft);
+        }
+      }
+    }
+    const exhaustedPools = new Set<string>();
+    for (const [pool, byAccount] of accountPoolMin) {
+      if (byAccount.size > 0 && [...byAccount.values()].every((left) => left <= 0)) {
+        exhaustedPools.add(pool);
+      }
     }
     const usableWeekly = weekly.filter((card) => {
       const pool = windowPoolName({ label: card.label });

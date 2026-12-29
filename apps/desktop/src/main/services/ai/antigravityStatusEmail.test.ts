@@ -114,4 +114,26 @@ describe("antigravityStatusEmail", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(mockState.notify).toHaveBeenCalledTimes(1);
   });
+
+  it("fresh mode awaits agy and returns null rather than a stale email when keyring creation time is absent", async () => {
+    const antigravityStatusEmail = await load();
+    const first = antigravityStatusEmail();
+    await vi.advanceTimersByTimeAsync(0);
+    mockState.calls[0].resolve(signedInAs("old@example.com"));
+    expect(await first).toBe("old@example.com");
+
+    // External CLI switch without a generation bump: fresh lookup re-asks agy
+    // immediately instead of attributing the new account's quota to old@example.com.
+    const second = antigravityStatusEmail({ fresh: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mockState.calls).toHaveLength(2);
+    mockState.calls[1].resolve(signedInAs("new@example.com"));
+    expect(await second).toBe("new@example.com");
+
+    // When agy fails to answer on a fresh lookup without itemAt, return null (unattributed).
+    const third = antigravityStatusEmail({ fresh: true });
+    await vi.advanceTimersByTimeAsync(0);
+    mockState.calls[2].resolve(noAnswer);
+    expect(await third).toBeNull();
+  });
 });

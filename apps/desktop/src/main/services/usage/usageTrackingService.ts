@@ -2853,15 +2853,15 @@ function selectPacingWindow(windows: UsageWindow[]): UsageWindow | null {
       const sep = trimmed.indexOf(" · ");
       return sep >= 0 ? (trimmed.slice(sep + 3).trim() || null) : null;
     };
-    const exhaustedPools = new Set<string>();
+    const exhaustedAccountPools = new Set<string>();
     for (const w of windows) {
       const pool = poolOf(w.label);
-      if (pool && w.percentUsed >= 100) exhaustedPools.add(pool);
+      if (pool && w.percentUsed >= 100) exhaustedAccountPools.add(`${w.accountId ?? ""}\0${pool}`);
     }
     const usable = weeklies.filter((w) => {
       if (w.percentUsed >= 100) return false;
       const pool = poolOf(w.label);
-      return !pool || !exhaustedPools.has(pool);
+      return !pool || !exhaustedAccountPools.has(`${w.accountId ?? ""}\0${pool}`);
     });
     const candidates = usable.length > 0 ? usable : weeklies;
     return candidates.reduce((tightest, w) => (w.percentUsed > tightest.percentUsed ? w : tightest));

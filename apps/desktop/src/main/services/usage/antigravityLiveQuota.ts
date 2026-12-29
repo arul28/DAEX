@@ -264,7 +264,7 @@ const defaultEmailSources: AntigravityEmailSources = {
   method: () => readAntigravitySettings(process.env).method,
   tokenFile: readAntigravityTokenFileEmail,
   keyringItemExists: () => antigravityKeyringItemExists(),
-  statusEmail: antigravityStatusEmail,
+  statusEmail: () => antigravityStatusEmail({ fresh: true }),
 };
 
 /**
