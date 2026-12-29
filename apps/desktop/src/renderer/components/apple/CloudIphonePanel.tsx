@@ -359,7 +359,8 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
     words,
     minutesLine: minutes ? cloudPhoneLeftText(minutes.left, words, price?.text) : null,
     price,
-    off: !phone || phone.state === "ended",
+    // A build that runs before its phone shows on the boot card, with the job's own line.
+    off: (!phone || phone.state === "ended") && !status?.build,
     setError,
     busy,
     run,
@@ -425,6 +426,18 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
   }
   if (phone?.stopNotice) return <AppleDeviceNoticeStrip sentence={phone.stopNotice} actionLabel="Stop" onAction={() => void run("stop")} />;
   if (phone?.state === "ready") return <CloudPhoneRunningStrip control={control} />;
+  // A build with no phone yet uses credits: never without Stop.
+  if (status?.build && (!phone || phone.state === "ended")) {
+    const cost = price ? price.text : `${words.count(words.phoneMilliPerMinute / 1000)} a minute`;
+    return (
+      <AppleDeviceNoticeStrip
+        sentence={`${cloudPhoneJobLabel(status.build.tool)} · ${cost}`}
+        actionLabel={busy === "stop" ? "Stopping" : "Stop"}
+        busy={busy === "stop"}
+        onAction={() => void run("stop")}
+      />
+    );
+  }
   return null;
 }
 
@@ -499,6 +512,7 @@ function CloudPhoneRunningStrip({ control }: { control: CloudPhoneControl }) {
 /** What the phone's running job is, in words (`JOB_TOOLS` of the phone's driver). */
 function cloudPhoneJobLabel(tool: string): string {
   if (tool === "tests_run") return "Running tests";
+  if (tool === "app_install") return "Installing the app";
   return tool === "app_control" ? "Opening the app" : "Building the app";
 }
 

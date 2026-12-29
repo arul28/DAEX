@@ -26,7 +26,7 @@ brain event is declared but never captured, or a dashboard in
 | iOS | `ade_mobile_*` | `ADEAnalyticsEventName`, `apps/ios/ADE/Services/ProductAnalytics.swift` |
 | Marketing site | `ade_marketing_*` | `MARKETING_ANALYTICS_EVENTS`, `apps/web/src/lib/marketingAnalytics.ts` |
 | Account directory (server) | `ade_signed_up`, `ade_account_deleted` | `apps/account-directory/src/signupAnalytics.ts` (Clerk webhook) |
-| DAEX Cloud & Artifacts (account server) | `ade_cloud_*`, `ade_artifacts`, `ade_free_models_*`, `ade_jev_bonus`, `ade_daex_voice`, `ade_update_control` | `apps/account-directory/src/cloud/analytics.ts` |
+| DAEX Cloud & Artifacts (account server) | `ade_cloud_*`, `cloud_build_allowance_hit`, `ade_artifacts`, `ade_free_models_*`, `ade_jev_bonus`, `ade_daex_voice`, `ade_update_control` | `apps/account-directory/src/cloud/analytics.ts` |
 | Texting a scout (account server) | `ade_scout_texts` | `apps/account-directory/src/cloud/analytics.ts` |
 | DAEX Upstream tasks (account server) | `ade_upstream_task` | `apps/account-directory/src/cloud/analytics.ts` |
 | PostHog identify | `$identify` | desktop `productAnalyticsService.ts`, iOS `ProductAnalytics.swift`, hosted web `preConnectAnalytics.ts`, account directory `signupAnalytics.ts` |

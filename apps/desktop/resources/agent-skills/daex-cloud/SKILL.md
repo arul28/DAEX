@@ -194,8 +194,8 @@ restarts of the same phone; DAEX asks again only when the price goes up.
 - Read live credit rates and usage from `daex cloud status --text`
   (`pricing.iphone` for the phone and `pricing.computers` or `mac` for a Mac).
   Waking a sleeping computer bills for time awake. Check abilities and idle
-  stop timers with `daex apple status --machine cloud --text`. Free includes
-  SwiftUI builds, XCTest, Expo Go tunnels (within credits), plus no-Mac
+  stop timers with `daex apple status --machine cloud --text`. Every plan has
+  every cloud iPhone ability (within credits), plus no-Mac
   install links and TestFlight releases (default ASC team enabled for DAEX
   Cloud; shared monthly build limit, no credits).
 - For Cloud iPhone abilities, tunnels, and spend discipline, see **daex-apple**

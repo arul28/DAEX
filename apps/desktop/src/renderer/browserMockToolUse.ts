@@ -155,7 +155,7 @@ export function applyBrowserMockToolUse(api: AnyApi, deps: { sessions: any[] }):
     },
     ...(building ? { build: { tool: "app_run", seconds: 14, line: "Compiling Swift source files (18/24) — ContentView.swift", logLink: null } } : {}),
     abilities: ["tests", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "foldBook"],
-    toolchains: [{ xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: true, lacks: ["metal"] }],
+    toolchains: [{ xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: true, lacks: [] }],
     recent: [
       { id: "mock-phone-1", startedAt: now - 25 * 60_000, endedAt: null, minutes: 25, device: "iphone", ended: null },
       { id: "mock-phone-0", startedAt: now - 3 * 3_600_000, endedAt: now - 3 * 3_600_000 + 18 * 60_000, minutes: 18, device: "iphone-pro-max", ended: "idle" },

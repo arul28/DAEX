@@ -23,6 +23,7 @@ import {
   type CloudPhoneReleased,
   type CloudPhoneReleaseInput,
   type CloudPhoneRunInput,
+  type CloudPhoneRunnerRun,
   type CloudPhoneToolAnswer,
   type CloudPhoneUnsignedIpaBuilt,
 } from "./cloudPhoneDriver";
@@ -57,6 +58,10 @@ const BUILD_KEEP_AWAKE_MS = 60_000;
 const BUILD_WAIT_MS = CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS * 1000 + 15 * 60_000;
 const BUILD_POLL_RAMP_MS = [300, 750, 1_500] as const;
 const BUILD_POLL_PACKING_MS = 500;
+/** While a build runs with someone watching its progress, its newest log line is read this often. */
+const BUILD_LINE_READ_MS = 5_000;
+/** Lines read for it: enough to step over the runner's own. */
+const BUILD_LINE_READ_LINES = 20;
 
 function jitteredRetryMs(attempt: number, baseMs = 250, maxMs = 1_000): number {
   const raw = Math.min(maxMs, baseMs * Math.pow(2, attempt));
@@ -144,7 +149,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     account: string | null,
     action: string,
     body: Record<string, unknown>,
-    options: { query?: Record<string, string>; timeoutMs?: number; builds?: readonly CloudPhoneBuildNeed[]; slot?: string; phoneId?: string } = {},
+    options: { query?: Record<string, string>; timeoutMs?: number; builds?: readonly CloudPhoneBuildNeed[]; slot?: string; phoneId?: string; run?: CloudPhoneRunnerRun } = {},
   ): Promise<Raw> {
     const by = Date.now() + CONNECT_WAIT_MS;
     let retryAttempt = 0;
@@ -159,6 +164,12 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
         ...(options.slot && options.slot !== "default" ? { slot: options.slot } : {}),
         ...(options.query ? { query: options.query } : {}),
         ...(options.builds?.length ? { builds: [...options.builds] } : {}),
+        // Only a build that asked its person first may start: the server refuses one that doesn't say so.
+        ...(action === "build.start" ? {
+          buildCredits: true as const,
+          ...(options.run?.chatId ? { chatId: options.run.chatId } : {}),
+          ...(options.run?.dailyCapMinutes != null ? { dailyCapMinutes: options.run.dailyCapMinutes } : {}),
+        } : {}),
         providers: CLOUD_PHONE_PROVIDERS,
       }, { timeoutMs: options.timeoutMs });
       if (SAFE_TO_REPEAT.has(action) && (raw.status === 502 || raw.status === 503) && Date.now() < by) {
@@ -234,12 +245,46 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       || String(runStepOf(status)?.status ?? "").toLowerCase() === "skipped";
   };
 
-  /** Follows a build to its end: Revyl's last status and the seconds it took, or the failure's answer with its errors. `nearlyDone`: once, when the build step passed or was skipped via fingerprint match. */
-  async function waitForJob(account: string | null, job: string, doing: string, nearlyDone?: () => void): Promise<{ ok: true; status: Record<string, unknown>; seconds: number; reusedFingerprint: boolean } | { ok: false; answer: CloudPhoneToolAnswer }> {
+  /** The newest line of a running build's log that is the project's own, or null. Never fails: it only shows progress. */
+  async function newestLine(account: string | null, job: string): Promise<string | null> {
+    try {
+      const logs = await accountJson(account, "build.logs", { job }, { query: { limit: String(BUILD_LINE_READ_LINES) } });
+      const lines = (Array.isArray(logs.events) ? (logs.events as Array<Record<string, unknown>>) : [])
+        .map((event) => (typeof event.message === "string" ? event.message.trim() : ""))
+        .filter((line) => line && !line.includes("ade_xcodebuild"));
+      const line = lines.at(-1);
+      return line ? withoutPhoneProviderNames(line).slice(0, 200) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Stops a build whose command was stopped, so it uses no more credits. A server from before says it can't: the build then runs to its end. */
+  async function cancelBuild(account: string | null, job: string): Promise<void> {
+    const raw = await accountCall(account, "build.cancel", { job }).catch(() => null);
+    ctx.logger?.info?.("cloud_phone.build_cancelled", { job, status: raw?.status ?? null });
+  }
+
+  /** Follows a build to its end: Revyl's last status and the seconds it took, or the failure's answer with its errors. `nearlyDone`: once, when the build step passed or was skipped via fingerprint match. `onLine`: its newest log line, as it runs. `check`: throws when the command was stopped, which cancels the build. */
+  async function waitForJob(account: string | null, job: string, doing: string, nearlyDone?: () => void, watch: { check?: () => void; onLine?: (line: string) => void } = {}): Promise<{ ok: true; status: Record<string, unknown>; seconds: number; reusedFingerprint: boolean } | { ok: false; answer: CloudPhoneToolAnswer }> {
     const started = Date.now();
     let told = !nearlyDone;
     let pollIndex = 0;
+    let lineReadAt = started;
+    let done = false;
+    const readLine = (): void => {
+      if (!watch.onLine || Date.now() - lineReadAt < BUILD_LINE_READ_MS) return;
+      lineReadAt = Date.now();
+      void newestLine(account, job).then((line) => { if (line && !done) watch.onLine?.(line); });
+    };
+    try {
     for (;;) {
+      try {
+        watch.check?.();
+      } catch (error) {
+        await cancelBuild(account, job);
+        throw error;
+      }
       const status = await accountJson(account, "build.status", { job });
       const state = String(status.status ?? "").toLowerCase();
       if (state === "success" || state === "succeeded" || state === "completed") {
@@ -257,13 +302,21 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       const pollMs = runStatus === "success" || runStatus === "skipped"
         ? BUILD_POLL_PACKING_MS
         : BUILD_POLL_RAMP_MS[Math.min(pollIndex++, BUILD_POLL_RAMP_MS.length - 1)]!;
+      readLine();
       await sleep(pollMs);
+    }
+    } finally {
+      done = true;
     }
   }
 
   /** Follows a build to its end: the app it left (its version), or its errors. `nearlyDone`: once, when the build step passed and only packing the app is left. */
-  async function followBuild(account: string | null, job: string, doing: string, nearlyDone?: () => void): Promise<CloudPhoneBuilt> {
-    const ended = await waitForJob(account, job, doing, nearlyDone);
+  async function followBuild(account: string | null, started: Record<string, unknown> | null, doing: string, tool: "app_run" | "app_install", nearlyDone?: () => void, run?: CloudPhoneRunnerRun): Promise<CloudPhoneBuilt> {
+    const job = started?.build_job_id;
+    if (typeof job !== "string") throw new CloudPhoneError("The cloud iPhone didn't start the build.", "build_failed");
+    const id = typeof started?.ade_build_id === "string" ? { id: started.ade_build_id } : {};
+    run?.progress?.({ tool, line: tool === "app_run" ? "Building on the cloud Mac" : null, ...id });
+    const ended = await waitForJob(account, job, doing, nearlyDone, { check: run?.check, onLine: (line) => run?.progress?.({ tool, line, ...id }) });
     if (!ended.ok) return { ok: false, job, answer: ended.answer };
     const version = typeof ended.status.version_id === "string" ? ended.status.version_id : null;
     if (!version) return { ok: false, job, answer: textAnswer(`${doing}: the build finished but left no app.`, true) };
@@ -309,10 +362,8 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     const summary = summaryAt < 0 ? [] : lines.slice(summaryAt, summaryEnd < 0 ? summaryAt + 12 : summaryEnd + 1).map((line) => line.trimEnd());
     // The first compiler errors are the cause; without any, the lines that say error, then what stopped the build.
     const errors = [...new Set(lines.filter((line) => /error:|\berror\b|No (Xcode|scheme)/i.test(line) && !/^\s*builtin-/.test(line)))];
-    // The runner's own toolchain line rides along: the brain moves a Metal build on it (`missedMetal`).
-    const metal = compiler.length ? lines.filter((line) => /missing Metal Toolchain/i.test(line)).slice(-1) : [];
     const shown = compiler.length
-      ? [...compiler.slice(0, 40), ...metal]
+      ? compiler.slice(0, 40)
       : [...errors.slice(0, 20), ...(summary.length ? ["", ...summary] : []), ...(errors.length || summary.length ? [] : lines.slice(-40))];
     // Revyl's `error` repeats a failed step's whole command before "failed with exit code 65": only that part.
     const why = [status.error, status.suggested_fix]
@@ -324,7 +375,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     // Always named, so the whole log (warnings, the lines around an error) stays one command away.
     const more = ["", `The whole log: ${BRAND.CLI} apple build-log ${job} --out <file>.`];
     const said = String(status.status ?? "").toLowerCase() === "timeout"
-      ? "The build was stopped: it ran past 30 minutes, or past what was left of this month's build limit."
+      ? "The build was stopped: it reached its time limit: 30 minutes, or less when little was left of your credits, of today's cap or of this month's build allowance."
       : "The build failed.";
     return [said, ...why, ...(shown.length ? ["", ...shown] : []), ...more].join("\n");
   }
@@ -336,24 +387,26 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     nearlyDone?: () => void,
     awake?: CloudPhoneHeld,
     slot?: string,
+    runner?: CloudPhoneRunnerRun,
   ): Promise<CloudPhoneBuilt | "phone_builds"> {
     const target = { slot: awake?.slot ?? slot, phoneId: awake?.phoneId };
     const run = async (): Promise<CloudPhoneBuilt | "phone_builds"> => {
+      await runner?.approve?.();
+      runner?.progress?.({ tool: "app_run", line: "Uploading the project" });
       const packed = await resolvePackedProject(input.project);
       const key = await uploadSource(account, packed, input.builds, {}, target);
       if (key === "phone_builds") return key;
+      runner?.check?.();
       const raw = await accountCall(
         account,
         "build.start",
         { ...sourceBuildArgs(key, input), ...(input.prebuilt ? { prebuilt: true } : {}) },
-        { timeoutMs: SLOW_CALL_MS, builds: input.builds, ...target },
+        { timeoutMs: SLOW_CALL_MS, builds: input.builds, run: runner, ...target },
       );
       // Moved between the upload and the start (the route changed): the phone builds.
       if (buildsOnPhone(raw)) return "phone_builds";
       if (raw.status >= 400) throw refusedError(raw);
-      const job = parseJson(raw)?.build_job_id;
-      if (typeof job !== "string") throw new CloudPhoneError("The cloud iPhone didn't start the build.", "build_failed");
-      return followBuild(account, job, input.prebuilt ? "Installing the app" : "Building the app", nearlyDone);
+      return followBuild(account, parseJson(raw), input.prebuilt ? "Installing the app" : "Building the app", input.prebuilt ? "app_install" : "app_run", nearlyDone, runner);
     };
     return awake ? whileAwake(awake, run) : run();
   }
@@ -516,6 +569,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     nearlyDone?: () => void,
     awake?: CloudPhoneHeld,
     slot?: string,
+    runner?: CloudPhoneRunnerRun,
   ): Promise<CloudPhoneBuilt | "phone_builds"> {
     const target = { slot: awake?.slot ?? slot, phoneId: awake?.phoneId };
     const run = async (): Promise<CloudPhoneBuilt | "phone_builds"> => {
@@ -533,14 +587,14 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
         return null;
       });
       if (registered) return registered;
+      await runner?.approve?.();
       const key = await uploadSource(account, await app.pack(), undefined, {}, target);
       if (key === "phone_builds") return key;
-      const raw = await accountCall(account, "build.start", { source_key: key, prebuilt: true }, { timeoutMs: SLOW_CALL_MS, ...target });
+      runner?.check?.();
+      const raw = await accountCall(account, "build.start", { source_key: key, prebuilt: true }, { timeoutMs: SLOW_CALL_MS, run: runner, ...target });
       if (buildsOnPhone(raw)) return "phone_builds";
       if (raw.status >= 400) throw refusedError(raw);
-      const job = parseJson(raw)?.build_job_id;
-      if (typeof job !== "string") throw new CloudPhoneError("The cloud iPhone didn't start the build.", "build_failed");
-      return followBuild(account, job, "Installing the app", once);
+      return followBuild(account, parseJson(raw), "Installing the app", "app_install", once, runner);
     };
     return awake ? whileAwake(awake, run) : run();
   }
@@ -585,7 +639,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
 
   /**
    * An unsigned ARM64 device `.ipa` built on Revyl's remote macOS runner with
-   * ZERO Apple Developer account and ZERO Cloud iPhone minutes spent. Returns
+   * ZERO Apple Developer account and ZERO credits spent. Returns
    * the signed artifact download URL from `build.download_url`.
    */
   async function unsignedIpaOnRunner(account: string | null, input: CloudPhoneRunInput): Promise<CloudPhoneUnsignedIpaBuilt> {

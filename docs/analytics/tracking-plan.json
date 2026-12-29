@@ -1253,6 +1253,26 @@
       ]
     },
     {
+      "name": "cloud_build_allowance_hit",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "An install link or TestFlight build refused because the account's monthly standalone build allowance is used up, with the plan, the build's kind and the allowance, spend and holds in micro-dollars. One per account, kind and ten minutes. Never a project name, a path or a link.",
+      "properties": [
+        "client",
+        "is_internal",
+        "plan",
+        "kind",
+        "free",
+        "stage",
+        "allowance_micros",
+        "spent_micros",
+        "reserved_micros"
+      ]
+    },
+    {
       "name": "ade_scout_texts",
       "platforms": [
         "server"

@@ -120,7 +120,7 @@ iPhone.
   --machine cloud`, close with `daex expo stop --machine cloud`, and stop the
   phone with `daex apple stop --machine cloud` when done. Custom native code on
   the cloud iPhone needs `daex apple launch --machine cloud --configuration
-  Release` (paid; install links & TestFlight work on Free). See **daex-apple**
+  Release` (every plan; the build uses credits, then the phone does). See **daex-apple**
   (`references/cloud-iphone.md`).
 - **Another Mac:** `--machine "<Mac>"` syncs your code and runs Metro beside
   that Mac's simulator (add `--install` the first time). For the person's own

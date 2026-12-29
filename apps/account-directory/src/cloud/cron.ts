@@ -11,7 +11,7 @@ import { MAC_RECONCILED_DAY, reconcileDays, unexplainedMacMinutes } from "./cron
 import { cancelTimedWakes, type WakeBlock } from "./accountNotices";
 import { forgetDeletedAccountComputers } from "./accountDeletion";
 import { resolvePendingPhoneBeta } from "./phoneBeta";
-import { enforcePhoneAllowance, runPhoneChecks, stopPhonesDue } from "./phones";
+import { enforcePhoneAllowance, reconcileOpenBuilds, runPhoneChecks, stopPhonesDue } from "./phones";
 import { liveCreditPhonesRead, unsettledPhoneMilliByUser, unsettledPhoneMilliOfRead, upstreamCreditsRead, upstreamUsedMilliOfRead } from "./credits";
 import { sendCloudEmail } from "./email";
 import { hoursWarningDue, warnHours } from "./hoursWarnings";
@@ -149,6 +149,9 @@ export async function runCloudMinuteCron(env: CloudEnv, options: { now?: number;
     (async () => {
       await stopPhonesDue(env, now).catch((error: unknown) => {
         reportCloudFailure("cloud.phone_stops_failed", { message: error instanceof Error ? error.message : "unknown" });
+      });
+      await reconcileOpenBuilds(env, now, waitUntil).catch((error: unknown) => {
+        reportCloudFailure("cloud.phone_builds_failed", { message: error instanceof Error ? error.message : "unknown" });
       });
       // Pricing v3: each cloud iPhone on its price now, with or without computers (`adPrice.ts`). Never throws.
       await syncPhonePricesInTick(env as GravityEnv, now);

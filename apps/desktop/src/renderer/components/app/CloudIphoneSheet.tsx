@@ -446,7 +446,7 @@ function PhoneInspector({ status, now }: { status: CloudPhoneStatusView; now: nu
         title="Builds"
         rows={[
           toolchain ? { label: "Toolchain", value: `Xcode ${toolchain.xcode} · ${toolchain.sdk}` } : null,
-          toolchain ? { label: "Build mode", value: toolchain.buildsBeforePhone ? "Before the phone starts (compiles cost no phone time)" : "On the phone itself" } : null,
+          toolchain ? { label: "Build mode", value: toolchain.buildsBeforePhone ? "Before the phone starts (at the phone's price)" : "On the phone itself" } : null,
           toolchain?.lacks.length ? { label: "Not available now", value: toolchain.lacks.map((need) => (need === "metal" ? "Metal shaders" : need === "expo" ? "Expo app builds" : need)).join(", "), tone: "warn" } : null,
         ]}
       />

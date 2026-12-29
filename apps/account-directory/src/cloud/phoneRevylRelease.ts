@@ -26,7 +26,9 @@ import {
   shellQuote,
   startOnRunner,
   unclaimBuild,
+  REVYL_BUILD_MAX_SECONDS,
   xcodebuildWithMetalSteps,
+  type DeviceBuildGrant,
   type RevylBuildEnd,
   type RevylBuildInput,
 } from "./phoneRevylBuild";
@@ -284,10 +286,9 @@ export async function routeRevylRelease(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { timeoutSeconds, phoneStopAt, mayBuild, authorization, onEnded }: {
+  { timeoutSeconds, mayBuild, authorization, onEnded }: {
     timeoutSeconds?: number;
-    phoneStopAt?: number;
-    mayBuild?: () => Promise<{ refusal: Response; maxSeconds?: undefined; phoneStopAt?: undefined } | { refusal: null; maxSeconds: number; phoneStopAt?: number }>;
+    mayBuild?: () => Promise<DeviceBuildGrant>;
     authorization: string | null;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
   },
@@ -306,12 +307,12 @@ export async function routeRevylRelease(
     return fail("bad_request", "The folder, scheme or bundle id is too long for a cloud release build.", 400);
   }
   let resolvedTimeout = timeoutSeconds;
-  let resolvedPhoneStopAt = phoneStopAt;
+  let free = false;
   if (mayBuild) {
     const allowed = await mayBuild();
     if (allowed.refusal) return allowed.refusal;
     resolvedTimeout = allowed.maxSeconds;
-    resolvedPhoneStopAt = allowed.phoneStopAt;
+    free = allowed.free;
   }
   let workspace: WorkspaceRow;
   let app: string;
@@ -330,8 +331,9 @@ export async function routeRevylRelease(
   if (key instanceof Response) return key;
   const value = releaseSecretValue(key);
   if (!value) return fail("appstore_key_invalid", "The App Store Connect key on this account can't be read as one. Connect it again with daex integrations connect appstore.", 409);
-  const claim = await claimBuild(env, workspace, null, now, onEnded, resolvedTimeout, resolvedPhoneStopAt);
-  if (!claim) return buildRunning();
+  const claimed = await claimBuild(env, workspace, { kind: "release", reservedSeconds: resolvedTimeout ?? REVYL_BUILD_MAX_SECONDS, free }, now, onEnded);
+  if (typeof claimed === "string") return buildRunning();
+  const claim = claimed.id;
   await sweepReleaseSecrets(env, workspace);
   const secret = releaseSecretName(claim);
   const made = await workspaceJson(env, workspace, "POST", "/variables/org_launch_env", {
@@ -352,7 +354,7 @@ export async function routeRevylRelease(
     // Nothing runs, so the key leaves at once with the claim. A delete that failed ends the claim instead, so the
     // account's next build retries it (`dropEndedReleaseSecrets`).
     if (await deleteReleaseSecret(env, workspace, secretId)) await unclaimBuild(env, claim);
-    else await env.DB.prepare("update cloud_phone_builds set ended_at = ?, status = 'refused', seconds = 0 where id = ? and ended_at is null").bind(now, claim).run();
+    else await env.DB.prepare("update cloud_phone_builds set ended_at = ?, status = 'refused' where id = ? and ended_at is null").bind(now, claim).run();
   }
   logCloud("cloud.phone_revyl_release", { userId, status: answer.status, image: build.image, expo: build.expo });
   return json(answer.status < 300 ? { ...(answer.body ?? {}), build_number: choices.buildNumber } : (answer.body ?? {}), answer.status);

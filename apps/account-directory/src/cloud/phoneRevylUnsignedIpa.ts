@@ -24,7 +24,9 @@ import {
   revylBuildWorkspace,
   startOnRunner,
   unclaimBuild,
+  REVYL_BUILD_MAX_SECONDS,
   xcodebuildWithMetalSteps,
+  type DeviceBuildGrant,
   type RevylBuildEnd,
   type RevylBuildInput,
 } from "./phoneRevylBuild";
@@ -108,10 +110,9 @@ export async function routeRevylUnsignedIpa(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { timeoutSeconds, phoneStopAt, mayBuild, onEnded }: {
+  { timeoutSeconds, mayBuild, onEnded }: {
     timeoutSeconds?: number;
-    phoneStopAt?: number;
-    mayBuild?: () => Promise<{ refusal: Response; maxSeconds?: undefined; phoneStopAt?: undefined } | { refusal: null; maxSeconds: number; phoneStopAt?: number }>;
+    mayBuild?: () => Promise<DeviceBuildGrant>;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
   },
 ): Promise<Response> {
@@ -132,12 +133,12 @@ export async function routeRevylUnsignedIpa(
     return fail("bad_request", "The folder or scheme path is too long for a cloud unsigned .ipa build.", 400);
   }
   let resolvedTimeout = timeoutSeconds;
-  let resolvedPhoneStopAt = phoneStopAt;
+  let free = false;
   if (mayBuild) {
     const allowed = await mayBuild();
     if (allowed.refusal) return allowed.refusal;
     resolvedTimeout = allowed.maxSeconds;
-    resolvedPhoneStopAt = allowed.phoneStopAt;
+    free = allowed.free;
   }
   let workspace: WorkspaceRow;
   let app: string;
@@ -152,8 +153,9 @@ export async function routeRevylUnsignedIpa(
       return fail("bad_request", "source_key is the key build.upload_url answered.", 400);
     }
   }
-  const claim = await claimBuild(env, workspace, null, now, onEnded, resolvedTimeout, resolvedPhoneStopAt);
-  if (!claim) return buildRunning();
+  const claimed = await claimBuild(env, workspace, { kind: "unsigned_ipa", reservedSeconds: resolvedTimeout ?? REVYL_BUILD_MAX_SECONDS, free }, now, onEnded);
+  if (typeof claimed === "string") return buildRunning();
+  const claim = claimed.id;
   const started = await startOnRunner(env, workspace, claim, revylUnsignedIpaRecipe(app, input), build.sourceKey, {
     clean: build.clean,
     timeoutSeconds: resolvedTimeout,

@@ -180,7 +180,7 @@ export async function deleteCloudAccount(
       on conflict (user_id, day) do update set cost_micros = max(cloud_revyl_days.cost_micros, excluded.cost_micros), read_at = excluded.read_at
     `).bind(gone, userId),
     env.DB.prepare("delete from cloud_revyl_days where user_id = ?").bind(userId),
-    // Its builds (the one-at-a-time claim and the Revyl limit): their charges are in `cloud_revyl_days` above, so they go.
+    // Its builds (settled in `deleteAccountPhone`): what they cost is in `cloud_revyl_days` above, so they go.
     env.DB.prepare("delete from cloud_phone_builds where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_phone_app_uploads where user_id = ?").bind(userId),
     // Which chat drove which phone (`cloud_phone_chats`): the person's own, so it goes.

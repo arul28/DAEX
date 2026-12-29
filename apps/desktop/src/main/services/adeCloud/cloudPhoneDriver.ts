@@ -298,10 +298,28 @@ export type CloudPhoneDriverContext = {
    * shows it, so a long build reads as working, not stuck.
    */
   buildProgress?(phone: CloudPhoneHeld, progress: CloudPhoneBuildProgress | null): void;
+  /** A build on a runner may start for a command that drives this phone: its spending guard (`run.approve`) and progress, until `end`. */
+  runnerBuild?(phone: CloudPhoneHeld): { run: CloudPhoneRunnerRun; end: () => void };
 };
 
 /** What a running build last said (`CloudPhoneStatusView.build`). */
 export type CloudPhoneBuildProgress = { tool: string; startedAt: number; line: string | null; logLink: string | null };
+
+/** What a build on a runner last said. `id`: the server's id for it (`build:<id>`), from its start there. */
+export type CloudPhoneRunnerProgress = { tool: "app_run" | "app_install"; line?: string | null; id?: string };
+
+/** One simulator build on a build runner, which uses credits: whose it is, what holds it, and who hears of it. */
+export type CloudPhoneRunnerRun = {
+  /** The chat it runs for: its use and its ad price count there. */
+  chatId?: string;
+  /** The most minutes today (UTC) the person's cap allows. */
+  dailyCapMinutes?: number;
+  /** Asks the person before a build uses credits (it may refuse), and reads their daily cap into `dailyCapMinutes`. An app registered by its contents needs no build, so it never calls this. */
+  approve?: () => Promise<void>;
+  /** Throws when the command was stopped: the build is then cancelled, so it uses no more credits. */
+  check?: () => void;
+  progress?: (progress: CloudPhoneRunnerProgress) => void;
+};
 
 export type CloudPhoneNomacPrefetch = {
   gitRemote: () => Promise<{ url: string; ref: string } | null>;
@@ -327,7 +345,7 @@ export type CloudPhoneRunInput = {
   /** Env values for the app's launch: `KEY=VALUE`, several split by spaces, commas or lines. */
   env?: string;
   clean?: boolean;
-  /** Build tools the project needs (`metal`, `expo`): a build before any phone goes only where a new phone would. */
+  /** Build tools the project needs (`expo`): a build before any phone goes only where a new phone would. */
   builds?: readonly CloudPhoneBuildNeed[];
   /** `sub` is an Expo app: its packages are installed and its iOS project generated where it builds (`packProject`). */
   expo?: boolean;
@@ -428,22 +446,23 @@ export type CloudPhoneDriver = {
   deviceState?(phone: CloudPhoneHeld, input: { action: "list" | "snapshot" | "diff" | "userdefaults" | "sqlite"; snapshotId?: string; plistPath?: string; key?: string; dbPath?: string; sql?: string; params?: string[] }): Promise<CloudPhoneToolAnswer>;
   /**
    * Builds for the account on the provider's build runners, before any phone
-   * starts, so a failed build costs no phone minutes: `phone_builds` when this
+   * starts: it uses credits at the phone's price while it runs. `phone_builds` when this
    * account's builds run on the phone itself (the server says). `prebuilt`:
    * the upload is one Simulator `.app`, handed back as the build's app.
    * `nearlyDone` is called once, when only packing the built app is left, so
    * a phone can start alongside. `awake`: a phone already up, touched while
-   * the build runs so its idle stop doesn't come first.
+   * the build runs so its idle stop doesn't come first. `run`: its chat, cap
+   * and progress.
    */
-  buildOnRunner?(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld, slot?: string): Promise<CloudPhoneBuilt | "phone_builds">;
+  buildOnRunner?(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld, slot?: string, run?: CloudPhoneRunnerRun): Promise<CloudPhoneBuilt | "phone_builds">;
   /**
    * A Simulator `.app` built elsewhere as a build of the account's, before
    * any phone (where `buildOnRunner` is): the same app registered before (by
    * its `digest`) is used again with no upload, a new one goes up once, and
    * where that can't be done (an older server) a runner hands it back.
-   * `nearlyDone` and `awake` as `buildOnRunner`'s.
+   * `nearlyDone`, `awake` and `run` as `buildOnRunner`'s.
    */
-  buildApp?(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld, slot?: string): Promise<CloudPhoneBuilt | "phone_builds">;
+  buildApp?(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld, slot?: string, run?: CloudPhoneRunnerRun): Promise<CloudPhoneBuilt | "phone_builds">;
   /** Installs a build `buildOnRunner` made (`seconds` null: one made earlier, used again; `prebuilt`: an app built elsewhere) and, unless `launch` is false, launches it with `env`: the answer and its bundle id. */
   installBuilt?(phone: CloudPhoneHeld, built: { version: string; seconds: number | null; reusedFingerprint?: boolean }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /** A build's log by its job (`CloudPhoneBuilt.job`), for the account. */

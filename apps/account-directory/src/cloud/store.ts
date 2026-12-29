@@ -1,6 +1,6 @@
 import { runnerNotFencedSql } from "./runnerMoveFence";
 import * as Sentry from "@sentry/cloudflare";
-import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
+import { buildCreditMilliAtSql, phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
 import { cloudflareTransientKindOfText } from "../../../worker-common/src/cloudflareTransient";
 import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_REPO_SNAPSHOT_METADATA, CLOUD_SCOUT_TEXTS_PER_DAY, CLOUD_UPSTREAM_INCLUDED_MILLI, snapshotInfoFor, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId, type CloudUpstreamCredits } from "./contract";
@@ -2956,6 +2956,20 @@ async function startFreshPeriod(
     where user_id = ? and state = 'live' and credits = 1 and created_at >= ?
       and ${accountExistsSql}
   `).bind(...phonePeriod, ...accountGuardBinds));
+  // A running simulator build's time so far, by the same rule (`phoneBuildMeter.ts`). It isn't stopped: it ends within its granted time.
+  const buildMilliAt = buildCreditMilliAtSql(now);
+  statements.push(env.DB.prepare(`
+    update cloud_accounts set used_milli = used_milli + coalesce((
+      select sum(max(0, ${buildMilliAt} - credited_milli)) from cloud_phone_builds
+      where user_id = ? and ended_at is null and credits = 1 and started_at >= ?
+    ), 0)
+    where ${accountGuardSql}
+  `).bind(...phonePeriod, ...accountGuardBinds));
+  statements.push(env.DB.prepare(`
+    update cloud_phone_builds set credited_milli = max(credited_milli, ${buildMilliAt})
+    where user_id = ? and ended_at is null and credits = 1 and started_at >= ?
+      and ${accountExistsSql}
+  `).bind(...phonePeriod, ...accountGuardBinds));
   // Cross-period live phones stop billing once `period_start` advances; mark them due immediately
   // so the 1-minute tick (`stopPhonesDue`) and Revyl calls stop them instead of letting them run unbilled.
   statements.push(env.DB.prepare(`
@@ -2973,9 +2987,10 @@ async function startFreshPeriod(
   // Run immediately before the period reset while `accountGuardSql` still matches iff the reset will succeed.
   statements.push(env.DB.prepare(`
     delete from cloud_phone_chats where user_id = ?
-      and phone_id in (select phone_id from cloud_phones where user_id = ? and created_at < ?)
+      and (phone_id in (select phone_id from cloud_phones where user_id = ? and created_at < ?)
+        or phone_id in (select 'build:' || id from cloud_phone_builds where user_id = ? and started_at < ?))
       and ${accountExistsSql}
-  `).bind(account.user_id, account.user_id, next.start, ...accountGuardBinds));
+  `).bind(account.user_id, account.user_id, next.start, account.user_id, next.start, ...accountGuardBinds));
   const restored = account.warned_zero_at != null ? now : account.hours_restored_at;
   // A refusal written since `account` was read still holds: the free hours are read from the row.
   const included = next.included === "free" ? `case when free_refused_at is not null or free_github_hold is not null then 0 else ${FREE_INCLUDED_MILLI} end` : "?";

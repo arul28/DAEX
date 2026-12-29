@@ -97,7 +97,7 @@ describe("DAEX Cloud iPhone starts and cancellation", () => {
         packing.resolve();
         await resume.promise;
         fs.writeFileSync(file, "");
-        return { file, size: 0, count: 0, sub: undefined, expo: false, metal: false, lockfiles: [], fingerprint: "same", sha256: "" };
+        return { file, size: 0, count: 0, sub: undefined, expo: false, lockfiles: [], fingerprint: "same", sha256: "" };
       },
     });
     try {

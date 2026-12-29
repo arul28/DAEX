@@ -736,7 +736,7 @@ function cloudIphoneNeeds(cloud: MobilePlanFacts["cloudIphone"], eligibility?: C
 
 /** Why the cloud iPhone can't take this right now, in a word or two, and what to do. */
 function cloudIphoneUnavailable(
-  reason: "unavailable" | "out_of_credits" | "busy" | "human_hold" | "plan_required" | "unknown_plan",
+  reason: "unavailable" | "out_of_credits" | "busy" | "human_hold" | "unknown_plan",
 ): { unavailable: string; setup: string[] } {
   switch (reason) {
     case "out_of_credits":
@@ -744,8 +744,6 @@ function cloudIphoneUnavailable(
     case "busy":
     case "human_hold":
       return { unavailable: "In use", setup: ["Someone is using it right now.", "Try again when they’re done."] };
-    case "plan_required":
-      return { unavailable: "Needs a paid plan", setup: [`Needs a paid ${BRAND.CLOUD_NAME} plan.`, "Upgrade in Settings.", "Then ask me again."] };
     default:
       return { unavailable: "Not available right now", setup: [`Sign in to ${BRAND.CLOUD_NAME} in Settings.`, "Then ask me again."] };
   }
@@ -1424,7 +1422,6 @@ export function resolveMobilePlan(input: {
     if (!cannotApply) {
       const blocked = facts.cloudIphone.humanHoldActive ? "human_hold"
         : verdict && !verdict.eligible ? verdict.reason as Parameters<typeof cloudIphoneUnavailable>[0]
-        : !verdict && facts.app.stack === "native-expo" && intent !== "test" && facts.cloudIphone.kindB === "plan-refused" ? "plan_required"
         : facts.cloudIphone.kindA === "out-of-credits" ? "out_of_credits"
         : facts.cloudIphone.kindA === "busy" ? "busy"
         : !facts.cloudIphone.available || facts.cloudIphone.kindA !== "ok" ? "unavailable"
@@ -1531,10 +1528,6 @@ export function resolveMobilePlan(input: {
       } else if (intent === "test" && isExpoApp) {
         code = "cloud_expo_tests_unsupported";
         message = "Cloud XCTest requires a native Xcode project. Run this Expo project's tests on a Mac.";
-      } else if (facts.app.stack === "native-expo" && facts.cloudIphone.kindB === "plan-refused") {
-        code = "cloud_build_plan_required";
-        message = `Compiling a native Expo app in the cloud requires a paid ${BRAND.CLOUD_NAME} plan, and no ready Mac is online.`;
-        nextSteps.push("Connect a Mac on your DAEX network, or upgrade your DAEX Cloud plan.");
       } else if (facts.cloudIphone.kindA === "out-of-credits") {
         code = "cloud_out_of_credits";
         message = `Your ${BRAND.CLOUD_NAME} credits are depleted and no ready Mac is online.`;

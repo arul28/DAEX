@@ -453,7 +453,7 @@ struct CloudIphoneLiveViewer: View {
     } else if let status {
       if !status.isOn {
         stageCard(title: "Not available", message: cloudIphoneAccessFallback(status.access))
-      } else if status.isStarting || model.starting || (status.isReady && waitsForPage) {
+      } else if status.isStarting || model.starting || status.isBuildingBeforePhone || (status.isReady && waitsForPage) {
         // One branch, so its clock runs on from the boot into the video.
         CloudIphoneBootView(status: status)
           .padding(.vertical, 44)
@@ -835,7 +835,7 @@ struct CloudIphoneLiveViewer: View {
   }
 
   private var menuPanel: some View {
-    let canStop = status?.isReady == true || status?.isStarting == true
+    let canStop = status?.isReady == true || status?.isStarting == true || status?.isBuildingBeforePhone == true
     let canReturn = !controlling && hold.isHeld
     return LiveStageOrbMenu(
       title: cloudIphoneDeviceName(status?.phone?.device),
@@ -910,6 +910,8 @@ struct CloudIphoneLiveViewer: View {
       if let build = status?.build { parts.append(cloudIphoneJobLabel(build.tool)) }
     } else if status?.isStarting == true || model.starting {
       parts.append("Starting…")
+    } else if let build = status?.build {
+      parts.append(cloudIphoneJobLabel(build.tool))
     } else {
       parts.append("Off")
     }

@@ -1029,7 +1029,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(plan.chosen).toBeFalsy();
   });
 
-  it("enforces Free plan Kind A vs Kind B and iPhone/iPad platform restrictions", () => {
+  it("offers a Free plan custom-native Expo on the cloud iPhone, and enforces iPhone/iPad platform restrictions", () => {
     const winHost = {
       readiness: "windows" as const,
       platform: "win32" as const,
@@ -1048,7 +1048,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
       stale: false,
       available: true,
       kindA: "ok" as const,
-      kindB: "plan-refused" as const,
+      kindB: "ok" as const,
       ratePerMin: 5,
       rateLabel: "5 credits/min",
       creditsLeft: 20,
@@ -1071,7 +1071,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(expoGoPlan.options.some((o) => o.id === "cloud-iphone")).toBe(true);
     expect(expoGoPlan.fallbackOptionId).toBe("stop");
 
-    // Free plan + native-expo -> Kind B refused: a setup-only card, never a pick
+    // Free plan + native-expo -> Kind B allowed (with ask)
     const nativePlan = resolveMobilePlan({
       intent: "preview",
       facts: baseFacts({
@@ -1081,8 +1081,8 @@ describe("applePlanResolver topologies & safety contracts", () => {
       }),
     });
     expect(nativePlan.mode).toBe("ask");
-    expect(nativePlan.options.find((o) => o.id === "cloud-iphone")?.unavailable).toBe("Needs a paid plan");
-    expect(nativePlan.options.filter((o) => !o.unavailable).map((o) => o.id)).toEqual(["check-again"]);
+    const nativeCloud = nativePlan.options.find((o) => o.id === "cloud-iphone");
+    expect([nativeCloud?.unavailable, nativeCloud?.cost.requiresSpendConsent]).toEqual([undefined, true]);
 
     // Paid plan + watchOS-only app -> Cloud iPhone ineligible
     const watchPlan = resolveMobilePlan({

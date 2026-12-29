@@ -770,7 +770,8 @@ Medium-hour; the person sees credits.
   computer may come back at the one it had. A message that restores a kept
   lane without naming a size gets the lane's last one only when it is one of
   the four rows, else Small, as apps in use say. The DAEX Cloud iPhone draws one credit a minute,
-  charged by the second (`credits.ts`, `phones.ts`); the Mac stays by the whole minute. Pricing v3 changes the shown scale and these
+  charged by the second (`credits.ts`, `phones.ts`), and so does a simulator build on a build runner before
+  the phone (`phoneBuildMeter.ts`); the Mac stays by the whole minute. Pricing v3 changes the shown scale and these
   rates: [the ad price](#the-ad-price-pricing-v3-behind-a-switch).
 - **How apps show sizes** (`shared/cloudTiers.ts`): two kinds, **Standard**
   (container, `default`) and **Full** (`vm`: Docker, the Android emulator, a
@@ -824,7 +825,7 @@ Medium-hour; the person sees credits.
   Both via `POST /cloud/billing/checkout`. Extra credits are one Stripe metered
   price per plan, added when the person first turns them on.
 - **DAEX Cloud iPhone** access is behind `CLOUD_PHONE_ACCESS` (`beta`: only added
-  testers, including emails that sign up later).
+  testers, including emails that sign up later). Every plan has every ability of it, and only credits bound its use.
 - `past_due` follows Free's rules for credits and outside agents but keeps its
   computers and limit.
 - A deleted computer leaves the machine list and is signed out of DAEX
@@ -2464,9 +2465,13 @@ releases. Clients suppress the `no_github` prompt.
   a GitHub claim, card or exemption. Defaults are a $25 warning
   (`unverified_daily_warn_usd`) and a $50/day cap (`unverified_daily_cap_usd`)
   across all such accounts, measured in hourly buckets over a rolling 24 hours.
-  Costs include compute, Free Models, Artifacts, Revyl cloud iPhones and cloud
-  device builds ($0.06/min), and late-settling Free Models calls for deleted
-  accounts. Hitting the cap alerts the owner and flips `free_github_gate` from
+  Costs include compute, Free Models, Artifacts, Revyl cloud iPhones and every
+  build on Revyl's runners ($0.06/min: simulator, install link and TestFlight),
+  and late-settling Free Models calls for deleted
+  accounts. A build's cost counts while it runs, on the UTC day that it ran
+  (`workspace:<day>` in `spendStatements`). Revyl's own daily bill
+  (`recordRevylDayCosts`) raises the same meter only by what it lacks, so
+  nothing counts twice. Hitting the cap alerts the owner and flips `free_github_gate` from
   `open` to `on`. Closing the gate (manually or by backstop) stops new
   unverified hosted projects, cloud computers, cloud iPhones, cloud automations
   and cloud device builds without taking hours from already admitted accounts
@@ -2995,7 +3000,7 @@ containing edits is never a source for a new repository snapshot.
   a minute, 4 with ads), and never apply to outside DAEX MCP apps or to a Mac
   started from a terminal. With no credits an always-allowed start is refused;
   when DAEX can't read the credits it asks on a card. The DAEX Cloud iPhone asks
-  once when starting a new session and never per tap, screenshot, or follow-up
+  once when starting a new session or a simulator build before it (one yes covers both), and never per tap, screenshot, or follow-up
   action while that session is running. Every cloud approval card links directly
   to Settings > DAEX Cloud > Always allowed to start (`#cloud-agent-limits` on
   desktop/web, `CloudAlwaysAllowedScreen` on iPhone), where every saved rule can

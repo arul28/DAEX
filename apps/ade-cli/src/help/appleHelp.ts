@@ -1635,7 +1635,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Use daex expo preview --machine cloud to run Expo Go with Fast Refresh on
   the DAEX Cloud iPhone. Install dependencies first. If the app needs its
-  own iOS build, run daex apple launch --machine cloud --configuration Release.
+  own iOS build, run daex apple launch --machine cloud --configuration Release
+  (every plan; the build uses the phone's credits a minute, then the phone does).
   Use daex expo status --machine cloud to see the preview and its tunnel.
   Use daex expo stop --machine cloud to close Metro and the tunnel.
 

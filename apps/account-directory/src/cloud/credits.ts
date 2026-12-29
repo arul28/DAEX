@@ -14,6 +14,10 @@
  * into `used_milli` as its provider settles its billed seconds
  * (`phoneCreditStatements` in `phones.ts`), so every rule that reads hours
  * (the limits, extra hours, earned hours, the period's end) counts them.
+ *
+ * A simulator build on a runner (`cloud_phone_builds`, `phoneBuildMeter.ts`)
+ * charges as a phone does: the same rate, by the second it ran. The reads
+ * here count it beside the phones.
  */
 
 import { CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES } from "../../../desktop/src/shared/cloudPhone";
@@ -25,10 +29,39 @@ import { liveUsedMilli, upstreamCreditsOf, type AccountRow, type CloudEnv, type 
 export const PHONE_CREDIT_MILLI_PER_MINUTE = 1000;
 
 /** A credits phone's row, as the balance reads it. */
-type CreditPhone = Pick<PhoneRow, "user_id" | "billed_seconds" | "ready_at" | "ended_at" | "provider" | "credited_milli" | "created_at" | "state" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli" | "max_end_at">;
+type CreditPhone = Pick<PhoneRow, "user_id" | "billed_seconds" | "ready_at" | "ended_at" | "provider" | "credited_milli" | "created_at" | "state" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli" | "max_end_at" | "max_seconds">;
 
-/** The running credits phones (the partial index on live phones keeps this a short read). */
-const LIVE_CREDIT_PHONES_SQL = "select user_id, billed_seconds, ready_at, ended_at, provider, credited_milli, created_at, state, rate_milli, ad_saved_milli, ad_rate_milli, max_end_at from cloud_phones where state = 'live' and credits = 1";
+/**
+ * The running credits phones and simulator builds, as one kind of row (the
+ * partial index on live phones and the index on open builds keep this a short
+ * read). A build runs from when it was first seen running, and never past the
+ * time it was granted (`max_seconds`). Callers add their account filter.
+ */
+const LIVE_CREDIT_PHONES_SQL = `select * from (
+  select user_id, billed_seconds, ready_at, ended_at, provider, credited_milli, created_at, state, rate_milli, ad_saved_milli, ad_rate_milli, max_end_at, null as max_seconds
+    from cloud_phones where state = 'live' and credits = 1
+  union all
+  select user_id, metered_seconds, run_started_at, ended_at, 'revyl', credited_milli, started_at, 'live', rate_milli, ad_saved_milli, ad_rate_milli, null, reserved_seconds
+    from cloud_phone_builds where ended_at is null and credits = 1
+) where 1 = 1`;
+
+/** A simulator build's id where a phone's is expected (the ad price, its proofs, a chat's link). */
+const BUILD_ID_PREFIX = "build:";
+export const buildPhoneId = (buildId: string): string => `${BUILD_ID_PREFIX}${buildId}`;
+/** The build an id names (`buildPhoneId`), or null for a phone's. */
+export const buildIdOf = (phoneId: string): string | null => (phoneId.startsWith(BUILD_ID_PREFIX) ? phoneId.slice(BUILD_ID_PREFIX.length) : null);
+
+/**
+ * The account's phones and its simulator builds, as phones, for the rules of
+ * the ad price: either can hold a chat's ad card. `beside_phone_id`: the phone
+ * that was up when a build started.
+ */
+export const PHONES_AND_BUILDS_SQL = `(
+  select phone_id, user_id, state, created_at, ready_at, ended_at, credits, rate_milli, ad_mark_at, ad_paid_until, null as beside_phone_id from cloud_phones
+  union all
+  select '${BUILD_ID_PREFIX}' || id, user_id, case when ended_at is null then 'live' else 'ended' end, started_at, run_started_at, ended_at, credits, rate_milli, ad_mark_at, ad_paid_until, phone_id
+    from cloud_phone_builds where kind = 'simulator'
+)`;
 
 /**
  * A phone's full rate a minute: its row's (Pricing v3 phones, `adPrice.ts`:
@@ -62,7 +95,7 @@ const PHONE_MAX_SECONDS = CLOUD_PHONE_MAX_MINUTES * 60;
 const PHONE_EXTENDED_MAX_SECONDS = CLOUD_PHONE_EXTENDED_MAX_MINUTES * 60;
 
 /** A credits phone's row, as its charge reads it. */
-type ChargedPhone = Pick<PhoneRow, "billed_seconds" | "ready_at" | "state"> & Partial<Pick<PhoneRow, "provider" | "ended_at" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli" | "max_end_at">>;
+type ChargedPhone = Pick<PhoneRow, "billed_seconds" | "ready_at" | "state"> & Partial<Pick<PhoneRow, "provider" | "ended_at" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli" | "max_end_at" | "max_seconds">>;
 
 /** `now` as an integer for SQL text (a clock reading, never input). */
 function sqlMs(now: number): string {
@@ -94,10 +127,11 @@ export const phoneBilledSecondsSql = (now: number): string =>
 /**
  * A credits phone's seconds so far: its billed seconds (`phoneBilledSeconds`),
  * or while it runs its time so far (whole seconds, up; never past one phone's
- * longest), whichever is more. SQL twin: `phoneSecondsSql`.
+ * longest, nor a build's granted time), whichever is more. SQL twins:
+ * `phoneSecondsSql`, and `buildCreditMilliAtSql` for a build.
  */
 export function phoneSeconds(row: ChargedPhone, now: number): number {
-  const capSeconds = row.max_end_at != null && row.ready_at != null
+  const capSeconds = row.max_seconds != null ? row.max_seconds : row.max_end_at != null && row.ready_at != null
     ? Math.min(PHONE_EXTENDED_MAX_SECONDS, Math.max(PHONE_MAX_SECONDS, Math.ceil(Math.max(0, row.max_end_at - row.ready_at) / 1000)))
     : PHONE_MAX_SECONDS;
   const running = row.state === "live" && row.ready_at != null
@@ -270,3 +304,7 @@ export function unsettledPhoneMilliOfRead(read: D1Result | undefined, account: P
 
 /** `phoneCreditMilliOf` in SQL on a credits phone's row at `now`, for the period's turn (`startFreshPeriod`). */
 export const phoneCreditMilliAtSql = (now: number): string => phoneChargeSql(phoneSecondsSql(now));
+
+/** `phoneCreditMilliAtSql` for an open simulator build's row (`cloud_phone_builds`). */
+export const buildCreditMilliAtSql = (now: number): string => phoneChargeSql(`max(metered_seconds,
+  case when run_started_at is null then 0 else min(reserved_seconds, (max(0, ${sqlMs(now)} - run_started_at) + 999) / 1000) end)`);

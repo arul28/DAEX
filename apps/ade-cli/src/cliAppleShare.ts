@@ -236,7 +236,7 @@ export function formatAppleShareText(value: unknown): string {
   lines.push(`${updatedExisting ? "Updated" : "Created"} AppDrop share link for ${appName}${bundleId ? ` (${bundleId})` : ""} (rev ${revision}):`);
   if (shareUrl) lines.push(`  ${shareUrl}`);
   if (typeof rec.builtOn === "string" && rec.builtOn !== "prebuilt") {
-    const source = rec.builtOn === "local-mac" ? "local Mac (0 cloud credits)" : "DAEX Cloud unsigned .ipa runner (0 cloud iPhone minutes)";
+    const source = rec.builtOn === "local-mac" ? "local Mac (0 cloud credits)" : "DAEX Cloud unsigned .ipa runner (0 cloud credits)";
     lines.push(`Built on: ${source}`);
   }
   if (typeof rec.transparentNotice === "string" && rec.transparentNotice) {

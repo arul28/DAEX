@@ -8,7 +8,7 @@ vi.mock("@sentry/cloudflare", async (o) => ({ ...(await o<typeof import("@sentry
 import { handleAccountLanesRequest } from "../src/accountLanes/routes";
 import { handleCloudBillingPublicRequest, reportExtraHours } from "../src/cloud/billing";
 import { enforcePhoneAllowance, handleNomacWebhook, runPhoneChecks } from "../src/cloud/phones";
-import { revylSpentMicros } from "../src/cloud/phoneRoute";
+import { standaloneAllowance } from "../src/cloud/phoneBuildMeter";
 import { APP_MULTIPART_BYTES, APP_UPLOAD_SESSIONS_PER_APP, APP_UPLOADS_PER_DAY } from "../src/cloud/phoneRevylBuild";
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_BACKUP_MAX_BYTES, CLOUD_BACKUP_MAX_PART_BYTES, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_CHAT_MAX_ACCOUNT_BYTES, CLOUD_CHAT_MAX_PART_BYTES, CLOUD_CHAT_MESSAGE_TTL_MS, CLOUD_CHAT_PROOF_MAX_BYTES, CLOUD_CHAT_PROOF_MAX_PER_CHAT, CLOUD_LAUNCH_MAX_DRAFT_BYTES_PER_ACCOUNT, CLOUD_LAUNCH_MAX_FILE_BYTES, CLOUD_LAUNCH_MAX_OPEN_DRAFTS, CLOUD_SESSION_MAX_BYTES, CLOUD_OUTSIDE_AGENT_FREE_MESSAGE, CLOUD_MAC_SHAPE, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, CLOUD_FREE_MODELS_TERMS_VERSION, type CloudAccountState, type CloudPhoneState, type CloudCopyRecord, type CloudFreeRecord, type CloudMoveRecord, type CloudIdleHeldKind, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER, CLOUD_LAUNCH_ZEN_QUERY, CLOUD_LAUNCH_CLEANUP_DELETE_REASON, CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_FAILED_COMPUTER_KEPT, CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_REFUSED, CLOUD_SIGN_IN_MAX_CODES, CLOUD_SIGN_IN_TOO_MANY_CODES, CLOUD_LAUNCH_COMPUTER_STOPPED, CLOUD_LAUNCH_OUT_OF_CREDITS, CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT, CLOUD_MAC_START_FAILED_SENTENCES, CLOUD_PR_WAKE_MAX_AGE_MS, type CloudModelCatalog, CLOUD_MAC_VIEW_NOT_A_MAC_SENTENCE, CLOUD_MAC_VIEW_STARTING_SENTENCE, CLOUD_MAC_VIEW_STOPPED_SENTENCE } from "../src/cloud/contract";
@@ -8392,9 +8392,9 @@ describe("ADE Cloud iPhone", () => {
     { name: "a free plan NoMac refuses is told it is busy, never sent to Revyl", pick: "auto", free: true, revyl: "on", nomac: "refused", needs: undefined, status: 503, code: "phone_busy", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a free plan's lost NoMac answer is not called busy", pick: "auto", free: true, revyl: "on", nomac: "down", needs: undefined, status: 502, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a paid start that needs what only Revyl does goes straight to Revyl", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["perf"], status: 503, code: "phone_unavailable", asked: ["revyl"], phones: 0, revylSpentUsd: 0 },
-    { name: "a free start that needs what only a paid plan's iPhone does starts nothing and says what to try", pick: "auto", free: true, revyl: "on", nomac: "ok", needs: ["orientation"], status: 402, code: "phone_needs_paid", asked: [], phones: 0, revylSpentUsd: 0 },
-    { name: "a paid account the test tool has acting as Free routes as Free", pick: "auto", free: false, testFree: true, revyl: "on", nomac: "ok", needs: ["orientation"], status: 402, code: "phone_needs_paid", asked: [], phones: 0, revylSpentUsd: 0 },
-    { name: "a paid plan past its Revyl limit is busy for a need only Revyl does, never on NoMac that can't", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["orientation"], status: 503, code: "phone_busy", asked: [], phones: 1, revylSpentUsd: 20 },
+    { name: "a free start that needs what only Revyl does goes straight to Revyl, as a paid one", pick: "auto", free: true, revyl: "on", nomac: "ok", needs: ["orientation"], status: 503, code: "phone_unavailable", asked: ["revyl"], phones: 0, revylSpentUsd: 0 },
+    { name: "a paid account the test tool has acting as Free routes as Free", pick: "auto", free: false, testFree: true, revyl: "on", nomac: "refused", needs: undefined, status: 503, code: "phone_busy", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
+    { name: "a paid plan's past Revyl cost never closes a need only Revyl does", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["orientation"], status: 503, code: "phone_unavailable", asked: ["revyl"], phones: 1, revylSpentUsd: 20 },
     { name: "needs no one phone does start nothing", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["tests", "perf"], status: 409, code: "phone_lacks", asked: [], phones: 0, revylSpentUsd: 0 },
     { name: "a need both do stays on NoMac first", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["launchEnv"], status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
     { name: "a tester's soft preference falls back to the capable provider when its preferred provider lacks a need", pick: "revyl", free: false, revyl: "on", nomac: "ok", needs: ["tests"], status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
@@ -8403,13 +8403,12 @@ describe("ADE Cloud iPhone", () => {
     { name: "a tester's Revyl pick goes to Revyl, on a free plan too", pick: "revyl", free: true, revyl: "on", nomac: "ok", needs: undefined, status: 503, code: "phone_unavailable", asked: ["revyl"], phones: 0, revylSpentUsd: 0 },
     { name: "a tester's Revyl pick with Revyl switched off starts nothing", pick: "revyl", free: false, revyl: "off", nomac: "ok", needs: undefined, status: 503, code: "phone_unavailable", asked: [], phones: 0, revylSpentUsd: 0 },
     { name: "an account off the beta list starts nothing", pick: "none", free: false, revyl: "on", nomac: "ok", needs: undefined, status: 403, code: "phone_not_on_account", asked: [], phones: 0, revylSpentUsd: 0 },
-    { name: "a paid plan past its Revyl limit (its own price) is NoMac's alone, and busy with no upgrade line", pick: "auto", free: false, revyl: "on", nomac: "refused", needs: undefined, status: 503, code: "phone_busy", asked: ["nomac"], phones: 1, revylSpentUsd: 20 },
-    { name: "a paid plan under its Revyl limit still falls back to Revyl", pick: "auto", free: false, revyl: "on", nomac: "refused", needs: undefined, status: 503, code: "phone_unavailable", asked: ["nomac", "revyl"], phones: 1, revylSpentUsd: 19.9 },
+    { name: "a paid plan's past Revyl cost never closes the fallback", pick: "auto", free: false, revyl: "on", nomac: "refused", needs: undefined, status: 503, code: "phone_unavailable", asked: ["nomac", "revyl"], phones: 1, revylSpentUsd: 60 },
   ] as const)("which provider starts the phone: $name", async (row) => {
     const { pick, free, revyl, nomac, needs, status, code, asked, phones, revylSpentUsd } = row;
     seedPhoneTester(pick, revyl, { free });
     if ("testFree" in row) harness.exec("update cloud_accounts set test_plan = 'free', test_until = ? where user_id = ?", clock + 86_400_000, OWNER);
-    // What the account's Revyl phones already cost this period (Pro's limit is its $20).
+    // What the account's Revyl phones already cost DAEX this period: only credits bound a phone.
     if (revylSpentUsd > 0) seedPhone("ses_revyl_spent", 1, PERIOD + HOUR, "ended", false, { provider: "revyl", cost_micros: Math.round(revylSpentUsd * 1_000_000) });
     const calls = phoneStartNetwork(nomac);
     const response = await startPhone(needs ? [...needs] : undefined);
@@ -8417,7 +8416,7 @@ describe("ADE Cloud iPhone", () => {
     const error = code ? (await response.json() as { error: { code: string; message: string } }).error : null;
     if (code) expect(error?.code).toBe(code);
     // Only Free is told a paid plan gets priority; a paid plan's busy answer has no upgrade line.
-    if (code === "phone_busy") expect(error?.message.includes("paid plan")).toBe(free);
+    if (code === "phone_busy") expect(error?.message.includes("paid plan")).toBe(free || "testFree" in row);
     expect(calls).toEqual(asked);
     expect(harness.rows("select phone_id from cloud_phones where user_id = ?", OWNER)).toHaveLength(phones);
   });
@@ -8964,60 +8963,19 @@ describe("ADE Cloud iPhone", () => {
     return calls;
   }
 
-  const startForMetal = (missing?: { phoneId: string }) =>
-    harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac", "revyl"], builds: ["metal"], ...(missing ? { missing: { ...missing, need: "metal" } } : {}) });
-
-  it.each([
-    { name: "a paid plan's live phone is swapped for one whose Xcode has Metal", free: false, status: 503, code: "phone_unavailable", stopped: true, asked: ["revyl"] },
-    { name: "a free plan is told a paid plan's iPhone builds it, and keeps its phone", free: true, status: 402, code: "phone_needs_paid", stopped: false, asked: [] },
-  ] as const)("a build that failed for want of Metal: $name", async ({ free, status, code, stopped, asked }) => {
+  it.each([{ free: false }, { free: true }])("Metal builds on NoMac: an old brain's report and a gap kept from before move no phone (free: $free)", async ({ free }) => {
     seedPhoneTester("auto", "on", { free });
+    harness.insert("cloud_phone_build_gaps", { provider: "nomac", need: "metal", seen_at: clock - HOUR });
     seedPhone("ses_live", 5, clock - 5 * 60_000, "live");
-    // Revyl's start answers 503 here: what counts is that it was asked and NoMac wasn't asked for another phone.
     const starts = phoneStartNetwork("ok");
     const live = stoppableNomacPhone();
-    const response = await startForMetal({ phoneId: "ses_live" });
-    expect(response.status).toBe(status);
-    expect((await response.json() as { error: { code: string } }).error.code).toBe(code);
-    expect(starts).toEqual(asked);
-    expect(live.includes("DELETE")).toBe(stopped);
-    expect(harness.row("select state from cloud_phones where phone_id = 'ses_live'").state).toBe(stopped ? "ended" : "live");
-    // The gap is NoMac's (the phone row's provider), for every account, with no account in it.
-    expect(harness.rows("select provider, need from cloud_phone_build_gaps")).toEqual([{ provider: "nomac", need: "metal" }]);
-  });
-
-  it("a Metal build goes back to NoMac a day after the last report, and a report needs a phone of the reporter's own", async () => {
-    seedPhoneTester("auto", "on");
-    // Another account's phone: reporting it records nothing.
-    harness.insert("cloud_phones", { phone_id: "ses_other", user_id: OTHER, device: "iphone", state: "ended", created_at: clock - 60_000, updated_at: clock - 60_000, provider: "nomac" });
-    phoneStartNetwork("ok");
-    expect((await startForMetal({ phoneId: "ses_other" })).status).toBe(200);
-    expect(harness.rows("select provider from cloud_phone_build_gaps")).toEqual([]);
-    harness.exec("delete from cloud_phones where user_id = ?", OWNER);
-
-    // A gap from 23 hours ago: a Metal start skips NoMac; a plain one doesn't.
-    harness.insert("cloud_phone_build_gaps", { provider: "nomac", need: "metal", seen_at: clock - 23 * HOUR });
-    const skipped = phoneStartNetwork("ok");
-    await startForMetal();
-    expect(skipped).toEqual(["revyl"]);
-    const plain = phoneStartNetwork("ok");
-    expect((await startPhone()).status).toBe(200);
-    expect(plain).toEqual(["nomac"]);
-    harness.exec("delete from cloud_phones where user_id = ?", OWNER);
-
-    // Past a day, NoMac gets the Metal build back.
-    clock += 2 * HOUR;
-    const back = phoneStartNetwork("ok");
+    const startForMetal = (missing: object = {}) => harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac", "revyl"], builds: ["metal"], ...missing });
+    await startForMetal({ missing: { phoneId: "ses_live", need: "metal" } });
+    expect(live).not.toContain("DELETE");
+    expect(starts).not.toContain("revyl");
+    harness.exec("delete from cloud_phones");
     expect((await startForMetal()).status).toBe(200);
-    expect(back).toEqual(["nomac"]);
-  });
-
-  it("another account's report never refuses a free plan: only its own does", async () => {
-    seedPhoneTester("auto", "on", { free: true });
-    harness.insert("cloud_phone_build_gaps", { provider: "nomac", need: "metal", seen_at: clock - HOUR });
-    const asked = phoneStartNetwork("ok");
-    expect((await startForMetal()).status).toBe(200);
-    expect(asked).toEqual(["nomac"]);
+    expect(starts.at(-1)).toBe("nomac");
   });
 
   it("a second start while one runs for the account is told to try again, and then gets the same phone", async () => {
@@ -9109,12 +9067,11 @@ describe("ADE Cloud iPhone", () => {
     expect(harness.row("select state from cloud_phones where phone_id = 'ses_live'").state).toBe("ended");
   });
 
-  it("holds a paid plan's running Revyl phone to the plan's Revyl limit, then stops it", async () => {
-    // Pro ($20): $19 spent on an ended Revyl phone, and a live one 5 minutes ($0.30) in leaves 700 seconds.
+  it("a paid plan's running Revyl phone is bounded by its credits alone, however much Revyl cost before", async () => {
     seedPhoneAccount();
     harness.env.REVYL_PARTNER_API_KEY = "rvl_test";
     harness.insert("cloud_phone_revyl", { user_id: OWNER, external_id: `ade-${OWNER}`, app_id: null, created_at: PERIOD, updated_at: PERIOD });
-    seedPhone("ses_rv_old", 1, PERIOD + HOUR, "ended", false, { provider: "revyl", cost_micros: 19_000_000 });
+    seedPhone("ses_rv_old", 1, PERIOD + HOUR, "ended", false, { provider: "revyl", cost_micros: 60_000_000 });
     seedPhone("ses_rv", 5, clock - 5 * 60_000, "live", true, { provider: "revyl", cost_micros: 0 });
     const stops: string[] = [];
     const network = harness.net.fetchStub;
@@ -9128,11 +9085,8 @@ describe("ADE Cloud iPhone", () => {
     });
 
     expect(await enforcePhoneAllowance(harness.env, OWNER, clock)).toBe("running");
-    expect(Number(harness.row("select stop_at from cloud_phones where phone_id = 'ses_rv'").stop_at)).toBe(clock + 700_000);
-
-    clock += 12 * 60_000;
-    expect(await enforcePhoneAllowance(harness.env, OWNER, clock)).toBe("stopped");
-    expect(stops).toHaveLength(1);
+    expect(Number(harness.row("select stop_at from cloud_phones where phone_id = 'ses_rv'").stop_at)).toBeGreaterThan(clock + HOUR);
+    expect(stops).toHaveLength(0);
   });
 
   it("a stop that names a phone stops only that one: a phone another machine started since keeps running", async () => {
@@ -9198,6 +9152,8 @@ describe("ADE Cloud iPhone", () => {
         state.recipe = (JSON.parse(String(init?.body ?? "{}")) as { recipe?: unknown }).recipe;
         // Revyl refuses a build that names no artifact (seen 2026-12-26).
         if (!(state.recipe as { artifacts?: unknown[] } | undefined)?.artifacts?.length) return reply(400, { detail: "Sandbox builds require at least one artifact in the request or configuration" });
+        // Each start is a job of its own at Revyl: one that ended gives up the name.
+        harness.exec("update cloud_phone_builds set job = id where job = ? and ended_at is not null", BUILD_JOB);
         return reply(state.start, state.start < 300 ? { build_job_id: BUILD_JOB } : { detail: state.refusal ?? "no" });
       }
       if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null, error: state.error ?? null });
@@ -9209,13 +9165,15 @@ describe("ADE Cloud iPhone", () => {
     return calls;
   }
   const buildCall = (action: string, body: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
-    harness.send(OWNER, "POST", "/cloud/phone/call", { action, body, providers: ["nomac", "revyl"], ...extra });
+    harness.send(OWNER, "POST", "/cloud/phone/call", { action, body, buildCredits: true, providers: ["nomac", "revyl"], ...extra });
 
   it.each([
     { name: "a tester's Revyl pick builds with no phone up", pick: "revyl", free: false, creditsOut: false, metalGap: false, builds: [], status: 200, code: null, revyl: true },
     { name: "a paid plan whose next phone is NoMac's builds on the phone", pick: "auto", free: false, creditsOut: false, metalGap: false, builds: [], status: 409, code: "phone_builds_on_phone", revyl: false },
-    { name: "a paid plan's Metal app goes to Revyl's runners once NoMac lacks Metal", pick: "auto", free: false, creditsOut: false, metalGap: true, builds: ["metal"], status: 200, code: null, revyl: true },
-    { name: "a free plan never reaches Revyl's runners", pick: "auto", free: true, creditsOut: false, metalGap: false, builds: [], status: 409, code: "phone_builds_on_phone", revyl: false },
+    { name: "a paid plan's Metal app builds on the phone, whatever an old report said", pick: "auto", free: false, creditsOut: false, metalGap: true, builds: ["metal"], status: 409, code: "phone_builds_on_phone", revyl: false },
+    { name: "a paid plan's Expo app goes to Revyl's runners", pick: "auto", free: false, creditsOut: false, metalGap: false, builds: ["expo"], status: 200, code: null, revyl: true },
+    { name: "a free plan's Expo app goes to Revyl's runners too", pick: "auto", free: true, creditsOut: false, metalGap: false, builds: ["expo"], status: 200, code: null, revyl: true },
+    { name: "a free plan's plain app builds on the phone", pick: "auto", free: true, creditsOut: false, metalGap: false, builds: [], status: 409, code: "phone_builds_on_phone", revyl: false },
     { name: "an account out of credits is refused as its start would be", pick: "revyl", free: false, creditsOut: true, metalGap: false, builds: [], status: 402, code: "phone_credits_out", revyl: false },
   ] as const)("a build with no phone runs only where a new phone would build first: $name", async ({ pick, free, creditsOut, metalGap, builds, status, code, revyl }) => {
     seedPhoneTester(pick, "on", { free });
@@ -9363,7 +9321,7 @@ describe("ADE Cloud iPhone", () => {
     expect(secrets.size).toBe(0);
     expect(calls).toContain(`DELETE /variables/org_launch_env/${secretId}`);
     expect(harness.row("select secret_ref from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ secret_ref: null });
-    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(600 * 1_000);
+    expect(await deviceBuildSpent()).toBe(600 * 1_000);
 
     // An Expo app's packages install in a step of their own, which drops the key first: every step fits Revyl's limit.
     expect((await release({ expo: true, path: "apps/mobile" })).status).toBe(200);
@@ -9430,7 +9388,7 @@ describe("ADE Cloud iPhone", () => {
     appStoreVault(ASC_KEY);
     // 180 s of the month's 10,000 are left.
     for (const seconds of [1800, 1800, 1800, 1800, 1800, 820]) {
-      harness.insert("cloud_phone_builds", { id: crypto.randomUUID(), user_id: OWNER, provider: "revyl", started_at: clock - HOUR, ended_at: clock - MINUTE, seconds });
+      harness.insert("cloud_phone_builds", { id: crypto.randomUUID(), user_id: OWNER, provider: "revyl", started_at: clock - HOUR, ended_at: clock - MINUTE, seconds, kind: "release" });
     }
     const secrets = new Map<string, { key: string; value: string }>();
     revylBuildNetwork({ start: 502, job: "running", secrets });
@@ -9439,7 +9397,7 @@ describe("ADE Cloud iPhone", () => {
     clock += 46 * MINUTE;
     expect(await errorCode(await release())).toBe("phone_busy");
     expect(secrets.size).toBe(0);
-    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(10_000 * 1_000);
+    expect(await deviceBuildSpent()).toBe(10_000 * 1_000);
   });
 
   it("a release that ends with the app closed gives up its key at the next check, and a failed delete is tried again", async () => {
@@ -9467,7 +9425,7 @@ describe("ADE Cloud iPhone", () => {
     seedPhoneTester("auto", "on", { free: true });
     // 31 minutes left; the first build was granted 30 and ran one.
     for (const seconds of [1800, 1800, 1800, 1800, 940]) {
-      harness.insert("cloud_phone_builds", { id: crypto.randomUUID(), user_id: OWNER, provider: "revyl", started_at: clock - HOUR, ended_at: clock - MINUTE, seconds });
+      harness.insert("cloud_phone_builds", { id: crypto.randomUUID(), user_id: OWNER, provider: "revyl", started_at: clock - HOUR, ended_at: clock - MINUTE, seconds, kind: "release" });
     }
     const requests: Array<{ method: string; path: string; query: string; body: unknown }> = [];
     revylBuildNetwork({ start: 200, job: "success", durationMs: MINUTE, requests });
@@ -9489,6 +9447,8 @@ describe("ADE Cloud iPhone", () => {
     })]]);
   });
 
+  /** What the month's install links and releases cost (`standaloneAllowance`), in micro-dollars. */
+  const deviceBuildSpent = async () => (await standaloneAllowance(harness.env, OWNER, PERIOD, clock, 10_000_000)).spentMicros;
   const installLink = () => buildCall("build.unsigned_ipa", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1" });
 
   it("an unverified Free install link counts one start and its runner time reaches the daily safety totals once", async () => {
@@ -9500,16 +9460,19 @@ describe("ADE Cloud iPhone", () => {
     await buildCall("build.logs", { job: BUILD_JOB });
     expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
     expect(harness.rows("select count from cloud_unverified_ip_windows where kind = 'cloud_create'")).toEqual([{ count: 1 }]);
-    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(60_000);
+    expect(await deviceBuildSpent()).toBe(60_000);
+    // Its cost is on the unverified total as it ends, not a day later.
+    expect((await unverifiedSummary(harness.env, clock)).breakdown.revyl).toBe(60_000);
     // The daily import reads yesterday and retries the two previous days.
     harness.insert("cloud_settings", { key: "last_daily_day", value: "2026-11-09", updated_at: clock });
     clock = Date.UTC(2026, 10, 10, 1, 59);
     await harness.tick();
-    expect((await unverifiedSummary(harness.env, clock)).breakdown.revyl).toBe(0);
+    expect((await unverifiedSummary(harness.env, clock)).breakdown.revyl).toBe(60_000);
     for (const day of [10, 11]) {
       clock = Date.UTC(2026, 10, day, 2);
       await harness.tick();
-      expect((await unverifiedSummary(harness.env, clock)).breakdown.revyl).toBe(60_000);
+      // The daily bill of the same build adds nothing to it; past a day, the rolling total lets it go.
+      expect((await unverifiedSummary(harness.env, clock)).breakdown.revyl).toBe(day === 10 ? 60_000 : 0);
       expect(harness.row("select sum(micros) as total from cloud_unverified_account_spend where user_id = ?", OWNER)).toEqual({ total: 60_000 });
     }
   });
@@ -9527,7 +9490,7 @@ describe("ADE Cloud iPhone", () => {
     revylBuildNetwork(state);
     for (let left = limitSeconds - 180; left > 0; left -= 1800) {
       const seconds = Math.min(left, 1800);
-      harness.insert("cloud_phone_builds", { id: String(left), user_id: OWNER, provider: "revyl", started_at: clock - (left + 60) * 1000, ended_at: clock - (left + 60 - seconds) * 1000, seconds });
+      harness.insert("cloud_phone_builds", { id: String(left), user_id: OWNER, provider: "revyl", started_at: clock - (left + 60) * 1000, ended_at: clock - (left + 60 - seconds) * 1000, seconds, kind: "unsigned_ipa" });
     }
     expect((await installLink()).status).toBe(200);
     // The final poll was lost. The upload must recover the two unused minutes even after the reservation elapsed.
@@ -9536,12 +9499,12 @@ describe("ADE Cloud iPhone", () => {
     expect((await release()).status).toBe(200);
     const timeouts = requests.filter((r) => r.path === "/apps/remote").map((r) => (r.body as Row).timeout_seconds);
     expect(timeouts).toEqual([180, 120]);
-    expect(harness.row("select seconds from cloud_phone_builds where ended_at is null")).toEqual({ seconds: 120 });
+    expect(harness.row("select reserved_seconds, seconds from cloud_phone_builds where ended_at is null")).toEqual({ reserved_seconds: 120, seconds: 0 });
     state.durationMs = 2 * MINUTE;
     clock += state.durationMs;
     expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
     expect(state.secrets.size).toBe(0);
-    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(limitSeconds * 1000);
+    expect(await deviceBuildSpent()).toBe(limitSeconds * 1000);
     expect(harness.rows("select count from cloud_unverified_ip_windows where kind = 'cloud_create'")).toEqual(plan === "Free" ? [{ count: 2 }] : []);
     for (const attempt of [
       () => buildCall("build.upload_url", { file_size: 1000, release: true }),
@@ -9610,7 +9573,7 @@ describe("ADE Cloud iPhone", () => {
     expect([paidUpload.status, paidBuild.status]).toEqual([200, 200]);
   });
 
-  it("one build at a time per account, freed by its end, and its runner time counts in the plan's Revyl limit", async () => {
+  it("one build at a time per account, freed by its end, and its runner time never counts in the install link allowance", async () => {
     seedPhoneTester("revyl", "on");
     const state: { start: number; job: string; durationMs?: number; recipe?: unknown; statusCode?: number } = { start: 200, job: "running" };
     const calls = revylBuildNetwork(state);
@@ -9635,7 +9598,6 @@ describe("ADE Cloud iPhone", () => {
     state.durationMs = 600_000;
     expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
     expect(harness.row("select status, seconds from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ status: "success", seconds: 600 });
-    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(600 * 1_000);
 
     // A start Revyl refuses runs nothing: its claim goes, so a retry may start.
     state.start = 400;
@@ -9651,14 +9613,15 @@ describe("ADE Cloud iPhone", () => {
     state.start = 200;
     expect((await start()).status).toBe(409);
 
-    // Past the hold (the build cap, 1800 s, plus 15 minutes), that lost start lapses, counted as a build's longest
-    // (1800 s) in the limit, and a new one starts.
+    // Past the hold (the build cap, 1800 s, plus 15 minutes), that lost start lapses, its cost counted as a
+    // build's longest (1800 s), and a new one starts.
     clock += 44 * 60_000;
     state.job = "running";
     expect((await start()).status).toBe(409);
     clock += 2 * 60_000;
     expect((await start()).status).toBe(200);
-    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe((600 + 600 + 1800) * 1_000);
+    expect(harness.row("select sum(seconds) as seconds from cloud_phone_builds")).toEqual({ seconds: 600 + 600 + 1800 });
+    expect(await deviceBuildSpent()).toBe(0);
 
     // Revyl's "no such build" right after a start never frees the claim; on a claim two minutes old it does.
     state.statusCode = 404;

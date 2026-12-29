@@ -459,7 +459,6 @@ describe("packApp: what goes up runs on the phone", () => {
     const plan = await planProject(repo);
     const prepared = await plan.prepare!();
     const initialFingerprint = prepared.fingerprint;
-    expect(prepared.metal).toBe(false);
     expect(prepared.lockfiles).toEqual([]);
     expect(prepared.count).toBe(2);
 
@@ -479,7 +478,6 @@ describe("packApp: what goes up runs on the phone", () => {
     expect(packed.fingerprint).not.toBe(initialFingerprint);
     expect(prepared.fingerprint).toBe(packed.fingerprint);
     expect(prepared.count).toBe(4);
-    expect(prepared.metal).toBe(true);
     expect(prepared.lockfiles).toContain("Podfile.lock");
     expect(prepared.projectFiles.files).toContain("Shader.metal");
     const members = membersOf(packed.file);
@@ -496,14 +494,12 @@ describe("packApp: what goes up runs on the phone", () => {
     const prepared2 = await plan2.prepare!();
     const fp2 = prepared2.fingerprint;
     expect(prepared2.count).toBe(2);
-    expect(prepared2.metal).toBe(false);
     fs.writeFileSync(path.join(repo2, "Added.metal"), "kernel void added() {}\n");
     const packed2 = await prepared2.packTar();
     dirs.push(packed2.file);
     expect(packed2.fingerprint).not.toBe(fp2);
     expect(prepared2.fingerprint).toBe(packed2.fingerprint);
     expect(prepared2.count).toBe(3);
-    expect(prepared2.metal).toBe(true);
     expect(prepared2.projectFiles.files).toContain("Added.metal");
     expect(membersOf(packed2.file).get("Added.metal")?.data.toString("utf8")).toBe("kernel void added() {}\n");
   }, 30_000);
