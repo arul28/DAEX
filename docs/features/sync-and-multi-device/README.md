@@ -1092,8 +1092,9 @@ Both web routes can retry once after a lost connection or reply.
   client ends it, even when the same computer is back in time (`getLinkEpoch`).
 - The single save sends the image again under the same command id. The host
   answers from its command cache ("Command dedupe" below). If it no longer has
-  the answer, it saves again to the same file: `uploadId`, the owner and the
-  bytes name it.
+  the answer, it gives the same file: `uploadId`, the owner and the bytes name
+  it. A save writes its own `.part` and renames it, so a repeat that fails or
+  races never damages a stored image.
 - The chunked route repeats only `finish`, with the same upload id, once every
   chunk was confirmed. Otherwise it starts over. The lost try is
   aborted; when the link is down for that, its `.part` goes when an upload begins

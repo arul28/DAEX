@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -331,6 +331,49 @@ describe("single image save", () => {
     await save(undefined, png);
     expect(fs.readdirSync(dir)).toHaveLength(5);
     expect(fs.readFileSync(first)).toEqual(png);
+  });
+
+  it("never damages a stored image when a repeat fails or races, and leaves no partial file", async () => {
+    const dir = tempProjectRoot();
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]), Buffer.alloc(64 * 1024, 7)]);
+    const save = async (key: string) =>
+      (await saveImageTempAttachment(dir, { base64: png.toString("base64"), filename: "a.png" }, key)).path;
+    const realWrite = fs.promises.writeFile;
+    /** When set, the next write runs it, stores the start of the image, then finds the disk full. */
+    let beforeFailure: (() => Promise<void>) | null = null;
+    const write = vi.spyOn(fs.promises, "writeFile").mockImplementation(async (target, data, options) => {
+      const before = beforeFailure;
+      beforeFailure = null;
+      if (!before) return realWrite(target, data, options);
+      await before();
+      await realWrite(target, png.subarray(0, 100), options);
+      throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    });
+    try {
+      beforeFailure = async () => {};
+      await expect(save("never stored")).rejects.toMatchObject({ code: "ENOSPC" });
+      expect(fs.readdirSync(dir)).toEqual([]);
+
+      // Concurrent repeats agree on one whole file.
+      const paths = await Promise.all(Array.from({ length: 8 }, () => save("one")));
+      expect(new Set(paths).size).toBe(1);
+      expect(fs.readFileSync(paths[0]!)).toEqual(png);
+
+      // A repeat after the success, with a disk that no longer takes writes.
+      beforeFailure = async () => {};
+      await expect(save("one")).resolves.toBe(paths[0]);
+      expect(fs.readFileSync(paths[0]!)).toEqual(png);
+
+      // A repeat whose own write fails after another one stored the image.
+      let winner = "";
+      beforeFailure = async () => { winner = await save("two"); };
+      const loser = await save("two");
+      expect(loser).toBe(winner);
+      expect(fs.readFileSync(winner)).toEqual(png);
+      expect(fs.readdirSync(dir).sort()).toEqual([paths[0]!, winner].map((file) => path.basename(file)).sort());
+    } finally {
+      write.mockRestore();
+    }
   });
 });
 
