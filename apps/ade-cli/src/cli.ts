@@ -41628,6 +41628,7 @@ async function runServe(
   // Single-flight: the startup loop and a repair can both reach this, and two
   // concurrent calls would each build a tunnel before either set the gate.
   let projectlessRelayTunnelInFlight: Promise<void> | null = null;
+  const serveShutdown = new AbortController();
   const ensureProjectlessRelayTunnel = (): Promise<void> => {
     projectlessRelayTunnelInFlight ??= createProjectlessRelayTunnel().finally(() => {
       projectlessRelayTunnelInFlight = null;
@@ -41636,9 +41637,11 @@ async function runServe(
   };
   const createProjectlessRelayTunnel = async (): Promise<void> => {
     const listener = sharedSyncListener;
-    if (!listener || brainRelayTunnelGate) return;
+    const lease = brainSyncHostLease;
+    if (!listener || !lease || brainRelayTunnelGate || serveShutdown.signal.aborted) return;
     try {
       const { createMachineRelayTunnel } = await import("./services/sync/machineRelayTunnel");
+      if (serveShutdown.signal.aborted || brainSyncHostLease !== lease) return;
       const { tunnel, gate } = await createMachineRelayTunnel({
         logger: headlessProjectLogger,
         configStore: machineCloudRelayStore,
@@ -41655,6 +41658,10 @@ async function runServe(
           brainProductAnalytics.captureInternal(input);
         },
       });
+      if (serveShutdown.signal.aborted || brainSyncHostLease !== lease) {
+        gate.dispose();
+        return;
+      }
       brainRelayTunnelGate = gate;
       brainSyncTunnelClient = tunnel;
     } catch (error) {
@@ -41694,6 +41701,7 @@ async function runServe(
     brainSyncTunnelClient = null;
   };
   const startSyncHostOnce = async () => {
+    if (serveShutdown.signal.aborted) return null;
     let activeScope: Awaited<
       ReturnType<InstanceType<typeof ProjectScopeRegistry>["resolveActiveSyncHost"]>
     >;
@@ -41769,20 +41777,14 @@ async function runServe(
       // published nothing and dropped off the account until a restart chose
       // a different project (Mac Studio, 2026-11-26: the most recently
       // opened project followed another machine).
-      const { acquireSyncHostSingletonAsync, isSyncHostLeaseHeld, onSyncHostSingletonLeaseAcquired } = await import("./services/sync/syncHostSingleton");
+      const { acquireSyncHostSingletonAsync, hasOtherSyncHostLease, isSyncHostLeaseHeld, onSyncHostSingletonLeaseAcquired } = await import("./services/sync/syncHostSingleton");
+      if (serveShutdown.signal.aborted) return null;
       // The viewer scope can start hosting by itself later (it stops following
       // the other machine, or reclaims a stale draft) and takes its own lease.
       // Keeping this one then leaves two leases and two relay gates, and the
       // scope's later release deletes the lock file this one still counts on.
-      // Subscribed before the acquire below: on Windows its listener probes
-      // take seconds, and a scope that takes its lease meanwhile must count.
-      let scopeTookLeaseDuringAcquire = false;
       stopWatchingScopeHostLease ??= onSyncHostSingletonLeaseAcquired((ownerId) => {
-        if (!brainSyncHostLease) {
-          scopeTookLeaseDuringAcquire = true;
-          return;
-        }
-        if (ownerId === brainSyncHostLease.owner.id) return;
+        if (!brainSyncHostLease || ownerId === brainSyncHostLease.owner.id) return;
         // Released again before this ran (the notice comes a microtask later):
         // handing over now would leave this process with no lease at all. A
         // release after the hand-over drops authority, which the rehost watch
@@ -41791,8 +41793,17 @@ async function runServe(
         headlessProjectLogger.info("sync.projectless_lease_handed_to_scope", {});
         releaseProjectlessHostLease();
       });
-      brainSyncHostLease ??= await acquireSyncHostSingletonAsync({ projectRoot: null });
-      if (scopeTookLeaseDuringAcquire && activeScope?.runtime.syncService?.getHostService()) {
+      if (!brainSyncHostLease) {
+        const lease = await acquireSyncHostSingletonAsync({ projectRoot: null }, {}, { signal: serveShutdown.signal });
+        if (serveShutdown.signal.aborted) {
+          lease.dispose();
+          return null;
+        }
+        brainSyncHostLease = lease;
+      }
+      // A scope can acquire and even release its lease during the probes.
+      // Check current ownership on every attempt, including a projectless boot.
+      if (hasOtherSyncHostLease(brainSyncHostLease.owner.id)) {
         headlessProjectLogger.info("sync.projectless_lease_handed_to_scope", { duringAcquire: true });
         releaseProjectlessHostLease();
         return activeScope;
@@ -41805,7 +41816,7 @@ async function runServe(
       );
       // A scope may have taken its own lease while the port was bound, and this
       // one was handed to it: that scope hosts now.
-      if (!brainSyncHostLease) return activeScope ?? null;
+      if (serveShutdown.signal.aborted || !brainSyncHostLease) return activeScope ?? null;
       brainSyncHostLease.updatePort(listenerPort);
       await ensureProjectlessRelayTunnel();
       if (activeScope) {
@@ -41827,12 +41838,10 @@ async function runServe(
   // Stops the account project sync of the brain (set where that sync is built).
   let stopAccountProjectSync: (() => void) | null = null;
   let stopMcpOAuthRenewal: (() => Promise<void>) | null = null;
-  // Set first thing in shutdown: the projects-after-crash opens stop, so no
-  // project opens after `disposeAll` took its list of open scopes.
-  let serveShutdownStarted = false;
   let stopBrainOrphanSweeper: (() => void) | null = null;
   const disposeServeResources = async () => {
-    serveShutdownStarted = true;
+    // Cancel pending sync acquisition and project opens before disposing scopes.
+    serveShutdown.abort();
     stopBrainOrphanSweeper?.();
     stopBrainOrphanSweeper = null;
     // Notify connected desktops/phones/web synchronously over live `host_health`
@@ -42875,7 +42884,7 @@ async function runServe(
             projectIdAt: (root) => projectRegistry.list({ skipOrigins: true }).find((entry) => pathsEqual(entry.rootPath, root))?.projectId ?? null,
             openProject: (projectId) => scopeRegistry.get(projectId),
             botsScope,
-            stopping: () => serveShutdownStarted,
+            stopping: () => serveShutdown.signal.aborted,
             logger: headlessProjectLogger,
           });
           headlessProjectLogger.info("brain.projects_opened_after_crash", {
@@ -43018,7 +43027,7 @@ async function runServe(
     });
   void import("../../desktop/src/main/services/processes/brainOrphanSweeper")
     .then(({ startPeriodicBrainOrphanSweeper }) => {
-      if (serveShutdownStarted) return;
+      if (serveShutdown.signal.aborted) return;
       stopBrainOrphanSweeper = startPeriodicBrainOrphanSweeper({ logger: headlessProjectLogger });
     })
     .catch((error) => {
