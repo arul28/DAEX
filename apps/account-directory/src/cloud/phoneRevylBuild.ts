@@ -851,7 +851,8 @@ const withoutValues = (message: string): string =>
 /**
  * Starts a claimed build's recipe on Revyl's runner (`POST /apps/remote`,
  * hashed so an unchanged recipe may reuse Revyl's work). An answered start
- * names its job on the claim. `refused`: Revyl refused it, so nothing runs
+ * names its job on the claim. `reused`: that job ran before, so the claim ended
+ * with nothing charged. `refused`: Revyl refused it, so nothing runs
  * and the caller lets its claim go (`unclaimBuild`). A 5xx or a timeout may
  * hide a build Revyl took: the claim stays `unknown` a while, so a retry
  * can't bill a second one. A build that didn't start goes to Sentry: it is
@@ -864,7 +865,7 @@ export async function startOnRunner(
   recipe: Record<string, unknown>,
   sourceKey: string,
   options: { clean?: boolean; timeoutSeconds?: number } = {},
-): Promise<{ answer: RevylAnswer; refused: boolean }> {
+): Promise<{ answer: RevylAnswer; refused: boolean; reused: boolean }> {
   const timeoutSeconds = typeof options.timeoutSeconds === "number" && Number.isFinite(options.timeoutSeconds)
     ? Math.max(60, Math.min(REVYL_BUILD_MAX_SECONDS, Math.floor(options.timeoutSeconds)))
     : REVYL_BUILD_MAX_SECONDS;
@@ -879,6 +880,7 @@ export async function startOnRunner(
     },
     timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
   });
+  let reused = false;
   const buildJob = typeof answer.body?.build_job_id === "string" ? answer.body.build_job_id : null;
   if (answer.status < 300 && buildJob) {
     const [, seen, row] = await env.DB.batch([
@@ -887,13 +889,14 @@ export async function startOnRunner(
       env.DB.prepare("select * from cloud_phone_builds where id = ?").bind(claim),
     ]);
     // Revyl answered with a build this account ran before: its app is there already, so nothing runs and nothing is charged.
-    const reused = row?.results?.[0] as PhoneBuildRow | undefined;
-    if (seen?.results?.length && reused) await settleBuildAtEnd(env, reused, null, { outcome: "reused", costSeconds: 0 }, Date.now());
+    const claimed = row?.results?.[0] as PhoneBuildRow | undefined;
+    reused = Boolean(seen?.results?.length && claimed);
+    if (reused && claimed) await settleBuildAtEnd(env, claimed, null, { outcome: "reused", costSeconds: 0 }, Date.now());
   } else {
     const { code, message } = revylErrorOf(answer);
     reportCloudFailure("cloud.phone_build_start_failed", { userId: workspace.user_id, code, step: String(recipe.profile) }, "cloud-builds", { status: answer.status, detail: withoutValues(message) });
   }
-  return { answer, refused: answer.status >= 300 && answer.status < 500 };
+  return { answer, refused: answer.status >= 300 && answer.status < 500, reused };
 }
 
 /** A claim whose build never ran goes, with nothing charged, so the next build may start and the phones get their time back. */
@@ -950,15 +953,15 @@ export async function routeRevylBuild(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { phoneId, slot, mayBuild, mayUploadDeviceBuild, onEnded, onUnclaimed }: {
+  { phoneId, slot, mayBuild, mayUploadDeviceBuild, onEnded, onUnused }: {
     phoneId: string | null;
     slot: string;
     /** `again`: the account changed since the last answer, so its limits are counted once more. */
     mayBuild: (again?: boolean) => Promise<SimulatorBuildGrant>;
     mayUploadDeviceBuild: (kind: "release" | "unsigned_ipa") => Promise<Response | null>;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
-    /** Revyl refused the start: the time its claim held from the phones is free again. */
-    onUnclaimed?: () => Promise<void>;
+    /** Nothing ran (Revyl refused the start, or answered with an earlier build): the time its claim held from the phones is free again. */
+    onUnused?: () => Promise<void>;
   },
 ): Promise<Response> {
   const { action, args, query } = callParts(body);
@@ -1045,10 +1048,8 @@ export async function routeRevylBuild(
     clean: build.clean,
     timeoutSeconds: maxSeconds,
   });
-  if (started.refused) {
-    await unclaimBuild(env, claim);
-    await onUnclaimed?.();
-  }
+  if (started.refused) await unclaimBuild(env, claim);
+  if (started.refused || started.reused) await onUnused?.();
   const { answer } = started;
   logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image: build.image, expo: build.expo });
   // `ade_build_id`: the build where a phone's id is asked for (its chat's ad card), while no phone is up.

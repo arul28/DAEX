@@ -929,8 +929,9 @@ async function phoneContext(
   }
   const newestId = rows[0]?.phone_id ?? (newestRes?.results?.[0] as { phone_id: string } | undefined)?.phone_id ?? null;
   // When no phone is live in this slot and no phone or build across the account, use the batched computer list directly.
-  const anyLiveInPeriod = rows.some((row) => row.state === "live") || builds.some((row) => row.state === "live");
-  const credits: PhoneCredits = liveRow || anyLiveInPeriod
+  // A build may run on from the period before (a phone stops at the turn): its time since then is unsettled too.
+  const anyLive = rows.some((row) => row.state === "live") || allBuilds.some((row) => row.state === "live");
+  const credits: PhoneCredits = liveRow || anyLive
     ? await phoneCreditsFor(env, account, now, {
         reload: true,
         ...(liveRow && (live || unreadLiveRowId) ? { live: { rateMilli: liveRow.rate_milli ?? null } } : {}),
@@ -2630,7 +2631,7 @@ async function dispatchPhoneCall(
       }),
       mayUploadDeviceBuild: async (kind) => (await deviceBuildAllowance(env, userId, now, kind, onEnded, waitUntil)).refusal,
       onEnded,
-      onUnclaimed: () => giveBackPhoneTime(env, userId, now, waitUntil),
+      onUnused: () => giveBackPhoneTime(env, userId, now, waitUntil),
     });
   }
   if (!row || (body.slot !== undefined && (row.slot ?? CLOUD_PHONE_DEFAULT_SLOT) !== slot)) {

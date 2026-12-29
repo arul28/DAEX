@@ -196,6 +196,8 @@ describe("Simulator builds use credits by the second", () => {
     clock += MINUTE;
     // Its time since the turn counts in the balance before it is charged.
     expect(await liveUsedWithPhones(harness.env, await loadAccount(harness.env, OWNER, clock), clock)).toBe(500);
+    const seen = await (await harness.send(OWNER, "GET", "/cloud/phone?providers=nomac,revyl")).json() as { minutes: { left: number } };
+    expect(seen.minutes.left).toBe(Math.floor((account() as unknown as { included_milli: number }).included_milli / 500) - 1);
     ended(240);
     await status();
     await harness.tick();

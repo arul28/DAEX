@@ -486,6 +486,10 @@ describe("Credits of phones and builds together", () => {
     clock += 2 * 60_000;
     await buildCall("build.status", { job: BUILD_JOB });
     expect(stopAt()).toBe(createdAt + 38 * 60_000);
+    // Revyl answers the next start with that same job: nothing ran, so the phone keeps its time.
+    expect((await buildCall("build.start", source, capped)).status).toBe(200);
+    expect(harness.row("select count(*) as n from cloud_phone_builds where status = 'reused'")).toEqual({ n: 1 });
+    expect(stopAt()).toBe(createdAt + 38 * 60_000);
     clock = createdAt + 38 * 60_000;
     await stopPhonesDue(harness.env, clock);
     expect(harness.row("select state from cloud_phones")).toEqual({ state: "ended" });
