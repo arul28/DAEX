@@ -11,8 +11,8 @@ import { useMachineUpdatingVerdict } from "../remoteTargets/useMachineUpdatingSt
 let lastFailedFront: FailedFrontSummary | null = null;
 
 /**
- * The preload's failed front (desktop only; the hosted web client has no warm
- * open, so none). The bridge hands back a copy on every read: the same fields
+ * The runtime bridge's failed front (preload on desktop, `adapter/federated.ts`
+ * on DAEX Web). The bridge hands back a copy on every read: the same fields
  * keep the same object, as a snapshot must.
  */
 function readFailedFront(): FailedFrontSummary | null {

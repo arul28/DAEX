@@ -27,6 +27,8 @@ import type { TerminalRegistry } from "./infra/registries";
 
 export type AdapterEvents = {
   projectBoundary: { projectId: string };
+  /** In-place same-machine switch landed on this bound project after another project was active: mounted chat streams must resync. */
+  projectSwitchResync: { projectId: string };
   projectChanged: ProjectInfo | null;
   projectBindingChanged: OpenProjectBinding | null;
   projectMissing: { rootPath: string };

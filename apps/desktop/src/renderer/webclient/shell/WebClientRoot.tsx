@@ -146,7 +146,7 @@ async function loadAppRoot(
   if (options.standaloneSettings) useAppStore.getState().setStandaloneSettingsOpen(true);
   return {
     publishAccountStatus,
-    AppRoot: function MountedApp() {
+    AppRoot: React.memo(function MountedApp() {
       return (
         <RendererErrorBoundary>
           <WebOwnedLinkBanner />
@@ -154,7 +154,7 @@ async function loadAppRoot(
           <WebCloudPlanLink accountClient={accountClient} />
         </RendererErrorBoundary>
       );
-    },
+    }),
   };
 }
 
@@ -724,7 +724,7 @@ export function WebClientRoot({
     federatedAdapterRef.current = adapter;
     federatedAccountKeyRef.current = accountKey;
     federatedAdapterDisposeRef.current = adapter.subscribeActiveAdapter(() => {
-      setActiveAdapterGeneration((current) => current + 1);
+      React.startTransition(() => setActiveAdapterGeneration((current) => current + 1));
     });
     setFederatedAdapter(adapter);
     setWorkspaceGeneration((current) => current + 1);

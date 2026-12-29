@@ -529,6 +529,13 @@ function isOverlayRoutePath(pathname: string): boolean {
 }
 
 const WARM_PROJECT_SURFACE_LIMIT = 8;
+/**
+ * Bounded warm surface limit on DAEX Web: keeps the front project and the 2
+ * most recently visited projects mounted (parked via `content-visibility: hidden`)
+ * so B -> A -> B and 3-project switching is instant without unbounded hidden
+ * renderers in a browser tab.
+ */
+const WEB_WARM_PROJECT_SURFACE_LIMIT = 3;
 const EMPTY_PROJECT_TAB_ROOTS: string[] = [];
 const EMPTY_PROJECT_INFO_BY_ROOT: Record<string, ProjectInfo> = {};
 
@@ -681,6 +688,7 @@ function isKeptParkedPagePath(pagePath: string | null): boolean {
 
 /** The front project and the three shown most recently keep their page. */
 const KEPT_PAGE_SURFACE_LIMIT = 4;
+const WEB_KEPT_PAGE_SURFACE_LIMIT = 3;
 
 function ProjectRouteContent({ active, keepPage, route }: { active: boolean; keepPage: boolean; route: string }) {
   const bannerAnchorRef = useAppBannerAnchorRef(active);
@@ -1478,6 +1486,7 @@ function ProjectTabHost() {
 
   const mountedProjects = React.useMemo(() => {
     const lru = lruRef.current;
+    const warmLimit = webMode ? WEB_WARM_PROJECT_SURFACE_LIMIT : WARM_PROJECT_SURFACE_LIMIT;
     const openSet = new Set(projectEntries.map((entry) => entry.surfaceKey));
     const ordered = [...projectEntries].sort((left, right) => {
       const leftIndex = lru.indexOf(left.surfaceKey);
@@ -1485,7 +1494,7 @@ function ProjectTabHost() {
       return (leftIndex < 0 ? Number.MAX_SAFE_INTEGER : leftIndex)
         - (rightIndex < 0 ? Number.MAX_SAFE_INTEGER : rightIndex);
     });
-    const warm = ordered.slice(0, WARM_PROJECT_SURFACE_LIMIT);
+    const warm = ordered.slice(0, warmLimit);
     if (activeSurfaceKey && openSet.has(activeSurfaceKey) && !warm.some((entry) => entry.surfaceKey === activeSurfaceKey)) {
       warm.pop();
       const activeEntry = projectEntries.find((entry) => entry.surfaceKey === activeSurfaceKey);
@@ -1498,7 +1507,7 @@ function ProjectTabHost() {
     // back at the top. Tab order is stable across switches.
     const tabOrder = new Map(projectEntries.map((entry, index) => [entry.surfaceKey, index]));
     return warm.sort((left, right) => (tabOrder.get(left.surfaceKey) ?? 0) - (tabOrder.get(right.surfaceKey) ?? 0));
-  }, [activeSurfaceKey, projectEntries]);
+  }, [activeSurfaceKey, projectEntries, webMode]);
 
   // Of the warm surfaces, the ones that also keep their current page mounted
   // while parked: the front project and the ones shown most recently. A surface
@@ -1506,14 +1515,15 @@ function ProjectTabHost() {
   // `lruRef` names the previous front project first during the render that
   // switches, so the project being left is still in the set.
   const keptPageSurfaceKeys = React.useMemo(() => {
+    const pageLimit = webMode ? WEB_KEPT_PAGE_SURFACE_LIMIT : KEPT_PAGE_SURFACE_LIMIT;
     const mounted = new Set(mountedProjects.map((entry) => entry.surfaceKey));
     const kept = new Set<string>();
     for (const key of [activeSurfaceKey, ...lruRef.current]) {
-      if (kept.size >= KEPT_PAGE_SURFACE_LIMIT) break;
+      if (kept.size >= pageLimit) break;
       if (key && mounted.has(key)) kept.add(key);
     }
     return kept;
-  }, [activeSurfaceKey, mountedProjects]);
+  }, [activeSurfaceKey, mountedProjects, webMode]);
 
   // Inside a project, the account lives in Settings. `/account` (sign-in
   // banners, the Connections panel, old links) lands there. With no project
@@ -1563,6 +1573,27 @@ function ProjectTabHost() {
       }
     }
   }, [mountedProjects, projectEntries]);
+
+  React.useEffect(() => {
+    const stores = storesRef.current;
+    const bindings = bindingsRef.current;
+    const filesCacheKeys = filesCacheKeysRef.current;
+    return () => {
+      // Tear down every mounted project surface store and files cache when the
+      // host unmounts (sign-out, LaunchGate swap, or account switch remount) so
+      // module-level registries never retain another account's warm surfaces.
+      for (const [key, store] of stores.entries()) {
+        const binding = bindings.get(key);
+        if (binding) releaseProjectAppStore(store, binding);
+      }
+      stores.clear();
+      bindings.clear();
+      for (const cacheKey of filesCacheKeys.values()) {
+        releaseFilesProjectCaches(cacheKey);
+      }
+      filesCacheKeys.clear();
+    };
+  }, []);
 
   // Work / Welcome surfaces signal ready as soon as their interactive prompt or
   // welcome page mounts; recovery and non-Work initial routes reveal immediately
@@ -1662,9 +1693,6 @@ function ProjectTabHost() {
       ) : null}
       {mountedProjects.map((entry) => {
         const { binding: projectBinding, project, surfaceKey } = entry;
-        if (webMode && surfaceKey !== activeSurfaceKey) {
-          return null;
-        }
         const store = storesRef.current.get(surfaceKey);
         if (!store) return null;
         // Never another project's URL (`useProjectRouteOwnership`).

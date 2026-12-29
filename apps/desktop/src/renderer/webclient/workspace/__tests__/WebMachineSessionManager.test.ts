@@ -1214,5 +1214,45 @@ describe("WebMachineSessionManager", () => {
       // The next connect reads the projects that the failed read did not bring.
       expect((await manager.connectEnvironment("machine-2")).projects).toHaveLength(2);
     });
+
+    it("keeps connectedAt stable across live tab switches and reports isLiveProjectReady accurately", async () => {
+      const { manager, second } = await chatsRig();
+      await manager.connectEnvironment("machine-2");
+      const snap1 = manager.getConnectionSnapshot();
+      const m1ConnectedAt = snap1.connections.find((c) => c.target.id === "machine-1")?.connectedAt;
+      const m2ConnectedAt = snap1.connections.find((c) => c.target.id === "machine-2")?.connectedAt;
+      expect(typeof m1ConnectedAt).toBe("number");
+      expect(typeof m2ConnectedAt).toBe("number");
+      expect(manager.isLiveProjectReady("machine-2", "project-machine-2")?.id).toBe("project-machine-2");
+      expect(manager.isLiveProjectReady("machine-2", "alternate-machine-2")).toBeNull();
+
+      // Switching between already-live sessions touches lastUsedAt without changing connectedAt.
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue((m1ConnectedAt ?? 0) + 5_000);
+      try {
+        expect(manager.activateLiveSession("machine-2")).toBe(true);
+        nowSpy.mockReturnValue((m1ConnectedAt ?? 0) + 10_000);
+        expect(manager.activateLiveSession("machine-1")).toBe(true);
+      } finally {
+        nowSpy.mockRestore();
+      }
+      const snap2 = manager.getConnectionSnapshot();
+      expect(snap2.connections.find((c) => c.target.id === "machine-1")?.connectedAt).toBe(m1ConnectedAt);
+      expect(snap2.connections.find((c) => c.target.id === "machine-2")?.connectedAt).toBe(m2ConnectedAt);
+
+      // While a project switch is in flight on machine-2, isLiveProjectReady refuses the fast path.
+      const gate = deferred();
+      const origSwitch = second.switchProject.getMockImplementation()!;
+      second.switchProject.mockImplementationOnce(async (projectId: string) => {
+        await gate.promise;
+        return await origSwitch(projectId);
+      });
+      const switching = manager.openProject("machine-2", "alternate-machine-2");
+      await vi.waitFor(() => expect(second.switchProject).toHaveBeenCalledTimes(1));
+      expect(manager.isLiveProjectReady("machine-2", "project-machine-2")).toBeNull();
+      expect(manager.isLiveProjectReady("machine-2", "alternate-machine-2")).toBeNull();
+      gate.resolve();
+      await switching;
+      expect(manager.isLiveProjectReady("machine-2", "alternate-machine-2")?.id).toBe("alternate-machine-2");
+    });
   });
 });

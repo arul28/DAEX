@@ -98,6 +98,8 @@ type SessionRecord = {
   resting: boolean;
   /** The next look at a resting computer; null when none is left. */
   restTimer: ReturnType<typeof setTimeout> | null;
+  /** When this session's current live connection was established; stable across tab switches. */
+  connectedAt: number | null;
   /** When this session's last connection ended in this page; null while connected or never connected. */
   disconnectedAt: number | null;
   disposers: Array<() => void>;
@@ -559,7 +561,7 @@ export class WebMachineSessionManager {
         projects,
         lastError: status?.error ?? null,
         lastAttemptedAt: session?.lastUsedAt ?? null,
-        connectedAt: state === "live" ? session?.lastUsedAt ?? null : null,
+        connectedAt: state === "live" ? session?.connectedAt ?? null : null,
         // Same word as the desktop: the person disconnected it, so nothing
         // connects it again on its own.
         reconnectBlocked: userDisconnected ? "disconnected" : null,
@@ -639,6 +641,24 @@ export class WebMachineSessionManager {
   }
 
   /**
+   * Returns the project summary synchronously when `targetId` already holds a
+   * ready, live connection whose active project is `projectId` with no connect
+   * or project switch in flight. Used by the federated web adapter to complete
+   * warm cross-machine tab switches without extra async hops or network RTTs.
+   */
+  isLiveProjectReady(targetId: string, projectId: string): SyncMobileProjectSummary | null {
+    const session = this.sessions.get(targetId);
+    if (!session?.client || session.catalogUnread) return null;
+    if (connectionState(session) !== "live") return null;
+    if (this.environmentConnects.has(targetId) || this.projectSwitchTargets.has(targetId)) return null;
+    const status = session.client.getStatus();
+    if (status.state !== "connected" || status.readiness !== "ready" || status.activeProjectId !== projectId) {
+      return null;
+    }
+    return session.projects.find((entry) => entry.id === projectId) ?? null;
+  }
+
+  /**
    * Makes a machine that is connected now the active one, with no wait: not for
    * a connect of it that still reads its project catalog, and not for admission.
    * False when it is not connected; the caller connects it then.
@@ -679,7 +699,7 @@ export class WebMachineSessionManager {
     const state = connectionState(session);
     if (!session.picked || (state !== "live" && state !== "reconnecting")) return false;
     session.catalogUnread = true;
-    session.lastStatus = session.client?.getStatus() ?? session.lastStatus;
+    if (session.client) this.recordStatus(session, session.client.getStatus());
     this.emit();
     return true;
   }
@@ -760,7 +780,7 @@ export class WebMachineSessionManager {
       requireCurrent();
       session.projects = catalog.projects;
       session.catalogUnread = false;
-      session.lastStatus = sessionClient.getStatus();
+      this.recordStatus(session, sessionClient.getStatus());
       this.rememberCatalog(session);
       if (activates() && this.activeTargetId === targetId) this.markMachineActive(targetId);
     } catch (error) {
@@ -885,7 +905,7 @@ export class WebMachineSessionManager {
       releaseReservation();
       pairedSession = session;
       session.projects = (await client.getProjectCatalog()).projects;
-      session.lastStatus = client.getStatus();
+      this.recordStatus(session, client.getStatus());
       const activate = activates();
       if (activate) this.activeTargetId = environment.envId;
       this.bindRecoveryToActiveSession();
@@ -899,7 +919,7 @@ export class WebMachineSessionManager {
         throw error;
       }
       if (pairedSession) {
-        pairedSession.lastStatus = client.getStatus();
+        this.recordStatus(pairedSession, client.getStatus());
         this.releaseClient(pairedSession);
         pairedSession.parked = false;
         this.emit();
@@ -971,7 +991,7 @@ export class WebMachineSessionManager {
             : { ...entry, isOpen: false }
         ));
       }
-      record.lastStatus = recordClient.getStatus();
+      this.recordStatus(record, recordClient.getStatus());
       this.rememberCatalog(record);
       project = record.projects.find((entry) => entry.id === projectId) ?? project;
       this.touch(record);
@@ -1145,6 +1165,7 @@ export class WebMachineSessionManager {
       parked: false,
       resting: false,
       restTimer: null,
+      connectedAt: null,
       disconnectedAt: null,
       disposers: [],
     };
@@ -1155,7 +1176,7 @@ export class WebMachineSessionManager {
 
   private attachClient(session: SessionRecord, client: AdeSyncClient): void {
     session.client = client;
-    session.lastStatus = client.getStatus();
+    this.recordStatus(session, client.getStatus());
     session.lastProjectedSignature = this.sessionProjectedSignature(session);
     this.syncBackgroundReconnectFlags();
     const pairing = environmentPairing(session.environment);
@@ -1373,10 +1394,20 @@ export class WebMachineSessionManager {
     ].join("\u0000");
   }
 
-  /** Takes a new status, and notes when a connection ends ("Last seen"). */
+  /** Takes a new status, and notes when a connection starts or ends. */
   private recordStatus(session: SessionRecord, status: AdeSyncClientStatus): void {
-    if (status.state === "connected") session.disconnectedAt = null;
-    else if (session.lastStatus.state === "connected") session.disconnectedAt = Date.now();
+    if (status.state === "connected") {
+      session.disconnectedAt = null;
+      const parsedConnectedAt = status.connectedAt ? Date.parse(status.connectedAt) : Number.NaN;
+      if (Number.isFinite(parsedConnectedAt)) {
+        session.connectedAt = parsedConnectedAt;
+      } else if (session.connectedAt == null || session.lastStatus.state !== "connected") {
+        session.connectedAt = Date.now();
+      }
+    } else {
+      session.connectedAt = null;
+      if (session.lastStatus.state === "connected") session.disconnectedAt = Date.now();
+    }
     session.lastStatus = status;
   }
 

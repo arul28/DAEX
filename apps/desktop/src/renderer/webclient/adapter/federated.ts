@@ -6,6 +6,7 @@ import { canonicalAccountProjectOrigin, publishedOriginOf } from "../../state/pu
 import type {
   AdeAccountMachine,
   AdeAccountMachinePairResult,
+  FailedFrontSummary,
   OpenProjectBinding,
   PersonalChatCallArgs,
   PersonalChatMachineTarget,
@@ -99,6 +100,30 @@ const ACCOUNT_WIDE_MEMBERS: ReadonlySet<string> = new Set([
 const CLOUD_NAMESPACES: ReadonlySet<string> = new Set(["cloud", "cloudAccess"]);
 /** The account's one App Store Connect key: any computer reads it, checks it and saves it. */
 const APP_STORE_CONNECT = "appStoreConnect";
+
+/** Namespaces that belong to the browser/account session, never to the displayed project adapter. */
+const PROJECT_INDEPENDENT_NAMESPACES: ReadonlySet<string> = new Set([
+  "account",
+  "accountSettings",
+  "accountProjects",
+  "attention",
+  "analytics",
+  "diagnostics",
+  "cloud",
+  "cloudAccess",
+  "cloudLaunches",
+  "composioApps",
+  "githubDirect",
+  "laneShareGuest",
+  "zoom",
+  "layout",
+  "tilingTree",
+  "voice",
+]);
+
+function isProjectIndependentMember(path: readonly PropertyKey[]): boolean {
+  return PROJECT_INDEPENDENT_NAMESPACES.has(String(path[0] ?? "")) || isAccountWideMember(path);
+}
 
 function isAccountWideMember(path: readonly PropertyKey[]): boolean {
   return CLOUD_NAMESPACES.has(String(path[0] ?? ""))
@@ -264,7 +289,12 @@ export type FederatedWebAdapter = {
   captureNavigation(): () => boolean;
   getSelectedChatsTargetId(): string | null;
   /** `adeCloud`: the binding of a tab bound to ADE Cloud, for `targetId` = `ADE_CLOUD_MACHINE_ID`. */
-  openProject(targetId: string, projectId: string, adeCloud?: OpenProjectBinding | null): Promise<RemoteBinding>;
+  openProject(
+    targetId: string,
+    projectId: string,
+    adeCloud?: OpenProjectBinding | null,
+    options?: { frontOnFailure?: OpenProjectBinding | null },
+  ): Promise<RemoteBinding>;
   /**
    * Point the Chats surface at a machine: its target id, or the connect that
    * resolves it. Give that connect `choice`: it then moves nothing by itself,
@@ -496,12 +526,64 @@ export function createFederatedWebAdapter({
   };
 
   /**
+   * Warm tab switch currently in flight: the renderer already brought `binding`
+   * to the front without a veil while its machine switch/connect runs behind it.
+   * Project-scoped unpinned calls and same-machine pinned calls wait on
+   * `settled` so nothing leaks to the outgoing project or trips
+   * `advanceActiveProjectBoundary()` mid-switch.
+   */
+  type PendingFront = {
+    binding: RemoteBinding;
+    seq: number;
+    settled: Promise<void>;
+    resolveSettled: () => void;
+  };
+  let pendingFront: PendingFront | null = null;
+  let failedFront: FailedFrontSummary | null = null;
+  const failedFrontListeners = new Set<(front: FailedFrontSummary | null) => void>();
+
+  const setFailedFront = (next: FailedFrontSummary | null): void => {
+    if (failedFront === next) return;
+    if (failedFront && next && failedFront.bindingKey === next.bindingKey && failedFront.message === next.message) {
+      return;
+    }
+    failedFront = next;
+    for (const listener of [...failedFrontListeners]) {
+      try {
+        listener(failedFront);
+      } catch {
+        // Isolate listener failures from workspace transitions.
+      }
+    }
+  };
+
+  const finishPendingFront = (entry: PendingFront | null): void => {
+    if (!entry) return;
+    if (pendingFront === entry) pendingFront = null;
+    entry.resolveSettled();
+  };
+
+  const clearPendingFront = (): void => {
+    finishPendingFront(pendingFront);
+  };
+
+  const detachProjectDurableSubscriptions = (): void => {
+    for (const entry of durableSubscriptions) {
+      if (!isProjectIndependentMember(entry.path)) detachDurableSubscription(entry);
+    }
+  };
+
+  /**
    * Move one recorded subscription to the adapter that serves it now: the
    * displayed one, or for an account-wide member the computer that answers
    * those reads. Detach first: overlapping attachments would deliver both
    * adapters' events to the same listener.
    */
   const reattachDurableSubscription = (entry: DurableSubscription): void => {
+    if (!isProjectIndependentMember(entry.path) && (pendingFront != null || failedFront != null)) {
+      detachDurableSubscription(entry);
+      return;
+    }
     const adapter = adapterForUnpinnedCall(entry.path);
     if (entry.detach && entry.adapter === adapter) return;
     const shouldResync = entry.needsResyncOnAttach === true
@@ -632,10 +714,12 @@ export function createFederatedWebAdapter({
   };
 
   const setCurrentAdapter = (adapter: AdeWebAdapter) => {
-    if (currentAdapter === adapter) return;
+    const changed = currentAdapter !== adapter;
     currentAdapter = adapter;
     for (const entry of durableSubscriptions) reattachDurableSubscription(entry);
-    for (const listener of activeAdapterListeners) listener();
+    if (changed) {
+      for (const listener of activeAdapterListeners) listener();
+    }
   };
 
   // The account reader: what a tab bound to ADE Cloud, or a lane pin of a
@@ -872,9 +956,13 @@ export function createFederatedWebAdapter({
   };
   const cancelPendingOpen = (targetId?: string) => {
     if (!targetId || retry?.targetId === targetId) setRestoreRetry(null);
+    if (!targetId || failedFront?.bindingKey.startsWith(`remote:${targetId}:`)) {
+      setFailedFront(null);
+    }
     const current = pendingOpen?.seq === openSeq ? pendingOpen : null;
-    if (targetId && current?.targetId !== targetId) return;
+    if (targetId && current?.targetId !== targetId && pendingFront?.binding.targetId !== targetId) return;
     ++openSeq;
+    clearPendingFront();
     // Otherwise a later manager snapshot can rebind the saved foreground.
     if (current?.restoring) endRestoreAtHome();
   };
@@ -946,8 +1034,12 @@ export function createFederatedWebAdapter({
 
   /** Commits an account-answered resting binding (repository tab or machine-scoped resting folder) with no dial or wake. */
   const commitRestingBinding = (binding: RemoteBinding): RemoteBinding => {
+    setFailedFront(null);
+    const completedPending = pendingFront;
+    pendingFront = null;
     setCurrentAdapter(accountAnsweredAdapterFor(binding, { inheritActiveOrigin: false }));
     rememberBinding(binding);
+    completedPending?.resolveSettled();
     for (const listener of bindingListeners) listener(binding);
     for (const listener of projectListeners) listener(projectInfo(binding));
     return binding;
@@ -1019,16 +1111,63 @@ export function createFederatedWebAdapter({
     targetId: string,
     projectId: string,
     adeCloud?: OpenProjectBinding | null,
-    restoreAttempt?: PendingOpen,
+    options?: { frontOnFailure?: OpenProjectBinding | null; restoreAttempt?: PendingOpen },
   ): Promise<RemoteBinding> => {
+    const restoreAttempt = options?.restoreAttempt;
     const attempt = restoreAttempt ?? { targetId, bindingKey: bindingKey(targetId, projectId), seq: ++openSeq, restoring: false };
     const { seq } = attempt;
-    if (isAdeCloudTargetId(targetId)) return openAdeCloudProject(projectId, adeCloud);
-    if (savedChatsMachineKey(targetId) != null) return openRestingSavedMachineProject(targetId, projectId, adeCloud);
+    setFailedFront(null);
+    if (isAdeCloudTargetId(targetId)) {
+      clearPendingFront();
+      return openAdeCloudProject(projectId, adeCloud);
+    }
+    if (savedChatsMachineKey(targetId) != null) {
+      clearPendingFront();
+      return openRestingSavedMachineProject(targetId, projectId, adeCloud);
+    }
+    // Fast path for cross-machine / already-active warm switches: when the
+    // target machine is already live and ready on this exact project with no
+    // connect or switch in flight, commit synchronously with zero network RTTs
+    // and zero pending-front gating window.
+    const liveProject = !restoreAttempt
+      && typeof manager.isLiveProjectReady === "function"
+      && routableClientFor(targetId) != null
+      ? manager.isLiveProjectReady(targetId, projectId)
+      : null;
+    if (liveProject?.isAvailable && manager.activateLiveSession(targetId)) {
+      pendingOpen = null;
+      clearPendingFront();
+      const binding = bindingOfProject(targetId, liveProject);
+      const info = projectInfo(liveProject);
+      setCurrentAdapter(adapterForBinding(binding));
+      rememberBinding(binding);
+      for (const listener of bindingListeners) listener(binding);
+      for (const listener of projectListeners) listener(info);
+      return binding;
+    }
     // A switch to an existing tab can be cancelled by closing it, just like
     // a restore. A new project won't be in the strip until its first open.
     pendingOpen = attempt;
     const choice = newChoice(seq);
+    const warmFront = options?.frontOnFailure?.kind === "remote"
+      && options.frontOnFailure.targetId === targetId
+      && options.frontOnFailure.projectId === projectId
+      ? options.frontOnFailure
+      : null;
+    clearPendingFront();
+    let ownPendingFront: PendingFront | null = null;
+    if (warmFront) {
+      let resolveSettled = () => {};
+      const settled = new Promise<void>((resolve) => {
+        resolveSettled = resolve;
+      });
+      ownPendingFront = { binding: warmFront, seq, settled, resolveSettled };
+      pendingFront = ownPendingFront;
+      // Detach project-scoped durable subscriptions from the outgoing adapter
+      // immediately so outgoing project events never leak into the incoming
+      // warm surface while the host switch is in flight.
+      detachProjectDurableSubscriptions();
+    }
     activationsInFlight += 1;
     try {
       // Opening a project on a resting DAEX Cloud computer NEVER wakes it: open
@@ -1069,15 +1208,33 @@ export function createFederatedWebAdapter({
       const info = projectInfo(project);
       const binding = bindingOfProject(targetId, project);
       if (!choice.isCurrent()) return binding;
+      // Clear pendingFront before `setCurrentAdapter` so durable subscriptions
+      // re-attach to the newly bound adapter cleanly, and resolve waiters only
+      // after `currentAdapter` and `activeBinding` point at the target project.
+      if (pendingFront === ownPendingFront) pendingFront = null;
       // The guard has to span the commit, not just the await: binding the new
       // adapter can drive the client and the manager synchronously, and until
       // `rememberBinding` runs `activeBinding` still names the tab being left.
       setCurrentAdapter(adapterForBinding(binding));
       rememberBinding(binding);
+      ownPendingFront?.resolveSettled();
       for (const listener of bindingListeners) listener(binding);
       for (const listener of projectListeners) listener(info);
       return binding;
+    } catch (error) {
+      if (choice.isCurrent() && warmFront) {
+        if (pendingFront === ownPendingFront) pendingFront = null;
+        const message = error instanceof Error && error.message.trim()
+          ? error.message
+          : `Could not open ${warmFront.displayName}.`;
+        setFailedFront({ bindingKey: warmFront.key, message });
+        // Never leave `currentAdapter` pointed at the outgoing tab while the
+        // failed warm tab remains on screen with its "Can't reach" banner.
+        setCurrentAdapter(fallbackAdapter);
+      }
+      throw error;
     } finally {
+      finishPendingFront(ownPendingFront);
       if (!restoreAttempt && pendingOpen === attempt) pendingOpen = null;
       activationsInFlight -= 1;
       manager.endChoice(choice);
@@ -1163,6 +1320,9 @@ export function createFederatedWebAdapter({
       const openingKey = pendingOpen?.bindingKey ?? retry?.bindingKey;
       if (openingKey && workspace.openBindings.some((entry) => entry.key === openingKey)
         && !remoteBindings.some((entry) => entry.key === openingKey)) cancelPendingOpen();
+      if (failedFront && !remoteBindings.some((entry) => entry.key === failedFront?.bindingKey)) {
+        setFailedFront(null);
+      }
       workspace = {
         ...workspace,
         openBindings: remoteBindings,
@@ -1412,7 +1572,17 @@ export function createFederatedWebAdapter({
       await manager.connectEnvironment(targetId);
       return getConnectionSnapshot().connections.find((entry) => entry.target.id === targetId)?.projects ?? [];
     },
-    openProject,
+    openProject: (
+      targetId: string,
+      projectId: string,
+      adeCloud?: OpenProjectBinding | null,
+      options?: { frontOnFailure?: OpenProjectBinding | null },
+    ) => openProject(targetId, projectId, adeCloud, options),
+    failedFront: (): FailedFrontSummary | null => failedFront,
+    onFailedFrontChanged(listener: (front: FailedFrontSummary | null) => void): () => void {
+      failedFrontListeners.add(listener);
+      return () => failedFrontListeners.delete(listener);
+    },
     async disconnect(targetId: string) {
       // The person's Disconnect: a repository tab that opens later leaves it off.
       cancelPendingOpen(targetId);
@@ -2070,6 +2240,28 @@ export function createFederatedWebAdapter({
         const pinned = bindingFromArgs(args);
         let pinnedAdapter: AdeWebAdapter | null = null;
         if (pinned) {
+          if (!isAccountAnsweredPin(pinned) && !isSubscriptionMember(path) && !isProjectIndependentMember(path)) {
+            if (pendingFront != null && pinned.targetId === pendingFront.binding.targetId) {
+              // Wait for the in-flight warm switch on this machine so commands
+              // (including mid-switch chat sends) neither race the host handoff
+              // nor get aborted by `advanceActiveProjectBoundary()`.
+              const pf = pendingFront;
+              return pf.settled.then(() => {
+                if (pinned.key === pf.binding.key) {
+                  if (pf.seq !== openSeq) {
+                    return Promise.reject(markExpected(new Error("Project switch superseded."), "user"));
+                  }
+                  if (failedFront?.bindingKey === pf.binding.key) {
+                    return Promise.reject(markExpected(new Error(failedFront.message), "network"));
+                  }
+                }
+                return callDynamic(...args);
+              });
+            }
+            if (failedFront?.bindingKey === pinned.key) {
+              return Promise.reject(markExpected(new Error(failedFront.message), "network"));
+            }
+          }
           if (!isAccountAnsweredPin(pinned) && !routableClientFor(pinned.targetId)) {
             // A pin names the machine the call is for (S14): a machine that is
             // saved but not connected (parked at the session limit, or never
@@ -2115,6 +2307,35 @@ export function createFederatedWebAdapter({
         const noComputerForKey = () => path[0] === APP_STORE_CONNECT && needsAnotherComputer(path, args) && connectedComputerId() == null
           ? Promise.reject(markExpected(new Error("App Store Connect needs one of your computers online."), "network"))
           : null;
+        if (!pinnedAdapter && !isProjectIndependentMember(path)) {
+          if (isSubscriptionMember(path)) {
+            if (pendingFront != null || failedFront != null) {
+              // Keep project-scoped unpinned subscriptions detached while a warm
+              // switch is in flight or failed; they attach automatically once
+              // `setCurrentAdapter` commits the settled target adapter.
+              return registerDurableSubscription({
+                path,
+                args,
+                detach: null,
+                adapter: null,
+                needsResyncOnAttach: true,
+              });
+            }
+          } else if (pendingFront != null) {
+            const pf = pendingFront;
+            return pf.settled.then(() => {
+              if (pf.seq !== openSeq) {
+                return Promise.reject(markExpected(new Error("Project switch superseded."), "user"));
+              }
+              if (failedFront?.bindingKey === pf.binding.key) {
+                return Promise.reject(markExpected(new Error(failedFront.message), "network"));
+              }
+              return callDynamic(...args);
+            });
+          } else if (failedFront != null) {
+            return Promise.reject(markExpected(new Error(failedFront.message), "network"));
+          }
+        }
         if (!pinnedAdapter && !isSubscriptionMember(path) && accountWideReadWaitsForComputer(path, args)) {
           // Home reads these once as the page opens, which is before the
           // first computer has connected.
@@ -2329,10 +2550,12 @@ export function createFederatedWebAdapter({
       const seq = openSeq;
       return () => openSeq === seq;
     },
-    async openProject(targetId, projectId, adeCloud) {
-      return await openProject(targetId, projectId, adeCloud);
+    async openProject(targetId, projectId, adeCloud, options) {
+      return await openProject(targetId, projectId, adeCloud, options);
     },
     async activateChats(target) {
+      setFailedFront(null);
+      clearPendingFront();
       const choice = newChoice();
       activationsInFlight += 1;
       try {
@@ -2393,7 +2616,7 @@ export function createFederatedWebAdapter({
       pendingOpen = attempt;
       try {
         if (binding) {
-          await openProject(targetId, binding.projectId, binding, attempt);
+          await openProject(targetId, binding.projectId, binding, { restoreAttempt: attempt });
           return attempt.seq === openSeq ? "project" : null;
         }
         const choice = newChoice(attempt.seq);
@@ -2439,6 +2662,9 @@ export function createFederatedWebAdapter({
     dispose() {
       // A connect still on its way belongs to the account that is leaving.
       ++openSeq;
+      clearPendingFront();
+      setFailedFront(null);
+      failedFrontListeners.clear();
       stopFollowingPublishedOrigins();
       webBots.dispose();
       sessionClearDispose?.();

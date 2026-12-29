@@ -1349,9 +1349,24 @@ describe("Web instant sync architecture contracts", () => {
       expect(((await federated.ade.ai.getStatus({}, pin1)) as { version?: number }).version).toBe(1);
       const pin2 = await federated.openProject(env.envId, "project-2");
       let pinnedP1Prs = 0;
+      let pinnedP1ChatResyncs = 0;
+      const pinnedP1ChatEvents: string[] = [];
       let outgoingP2Lanes = 0;
       const stopPinned1 = federated.ade.prs.onEvent(() => { pinnedP1Prs += 1; }, pin1);
+      const stopPinned1Chat = federated.ade.agentChat.onEvent(
+        (event) => { pinnedP1ChatEvents.push(event.sessionId); },
+        pin1,
+        { onResync: () => { pinnedP1ChatResyncs += 1; } },
+      );
       const stopOutgoing2 = federated.ade.lanes.onLifecycleEvent(() => { outgoingP2Lanes += 1; }, pin2);
+      // While project-2 is active on the shared client, a foreign project-2 chat event never leaks into parked project-1.
+      sock!.serverSend({
+        type: "chat_event",
+        projectId: "project-2",
+        payload: { sessionId: "p2-chat", seq: 1, timestamp: new Date().toISOString(), event: { type: "text", text: "from p2" } },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pinnedP1ChatEvents).toEqual([]);
       aiVersion = 2;
       sent.length = 0;
 
@@ -1359,6 +1374,9 @@ describe("Web instant sync architecture contracts", () => {
       expect(outgoingP2Lanes).toBe(0);
       expect(sent).toEqual([{ action: "prs.list", projectId: "project-1" }]);
       expect(pinnedP1Prs).toBe(1);
+      // Returning to project-1 in-place triggers onResync on its mounted chat listener so retired streams converge.
+      expect(pinnedP1ChatResyncs).toBe(1);
+      stopPinned1Chat();
 
       // Post-switch mounted surface reads once (fresh ai.getStatus v2) with zero 250 ms duplicate wave.
       let postMountLanes = 0;

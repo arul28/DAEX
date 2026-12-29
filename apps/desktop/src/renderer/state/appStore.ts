@@ -4684,14 +4684,10 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     // A tab already open whose surface is still warm comes to the front at
     // once from what it last showed, as an open folder tab does; its open
     // runs behind it. Its view's calls carry the tab's pin, and calls without
-    // one wait in preload for the open. A first open, or a tab whose surface
-    // was let go (LRU), keeps the "Switching…" veil until its machine answers.
-    // The hosted web client keeps the veil: it mounts the front surface anew,
-    // and its unpinned subscriptions move to the tab's machine only when the
-    // open lands (`setCurrentAdapter`).
-    const openTab = isWebClientMode()
-      ? null
-      : get().openRemoteProjectTabs.find((entry) => entry.targetId === targetId && entry.projectId === projectId) ?? null;
+    // one wait in preload / federated web adapter for the open. A first open,
+    // or a tab whose surface was let go (LRU), keeps the "Switching…" veil
+    // until its machine answers.
+    const openTab = get().openRemoteProjectTabs.find((entry) => entry.targetId === targetId && entry.projectId === projectId) ?? null;
     const warmBinding = openTab && _projectSurfaceStores.has(normalizeProjectKey(projectStateKeyForBinding(openTab)))
       ? openTab
       : null;

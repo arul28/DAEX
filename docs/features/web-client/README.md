@@ -403,12 +403,20 @@ show first, but the machine is always asked behind it.
   the page reads its open chats again from their last row (`onResync`). A
   machine with no connection is dialed after ten seconds hidden, or at once
   when the network returns.
-- **A project switch shows only the front project.** The desktop keeps parked
-  project surfaces and their Lanes and PRs pages mounted; the web client
-  renders only the project in front (`App.tsx`), so a switch back mounts the
-  page again and paints from the in-memory caches. A switch starts at once
-  from the catalog the page already holds; an answer to an older switch binds
-  nothing (`adapter/project.ts`).
+- **Warm project switching keeps a bounded LRU of parked surfaces.** DAEX Web
+  keeps up to three recently visited project surfaces mounted (parked via
+  `content-visibility: hidden` in `App.tsx`, strictly bounded and torn down on
+  eviction, close, or sign-out). Switching back to a warm tab brings its
+  mounted surface to the front without a transition veil or React remount while
+  `adapter/federated.ts` runs the open behind it: cross-machine opens to an
+  already-live project commit synchronously, same-machine switches detach
+  outgoing unpinned subscriptions and gate unpinned and same-machine pinned
+  calls behind the in-place `project_switch_request` so nothing leaks or races
+  `advanceActiveProjectBoundary()`, and returning in-place triggers
+  `projectSwitchResync` so retired chat streams catch up. Failed warm opens
+  publish `failedFront` (`onFailedFrontChanged`) rather than falling back to
+  the outgoing project. A switch starts at once from the catalog the page
+  already holds; an answer to an older switch binds nothing (`adapter/project.ts`).
 - Sub-protocols: `command`, `file_request`, `chat_subscribe`,
   `terminal_subscribe`, `project_catalog` / `project_switch_request`, and
   personal chats with `chatScope: "personal"`.

@@ -155,12 +155,12 @@ export function createAdeWebAdapter(
   };
   invalidationScheduler = createInvalidationScheduler(
     (listener) => client.onTablesChanged((tables, meta) => {
+      const boundProjectId = state.getBoundProjectId();
       if (meta?.source === "in_place_project_switch") {
         // Only scope/flush the exact synthetic in-place switch emission when
         // this adapter has an explicit bound project identity and the client is
         // ready. Real wire broadcasts (`meta === undefined`), unbound adapters,
         // and non-ready states preserve prior behavior verbatim.
-        const boundProjectId = state.getBoundProjectId();
         if (boundProjectId !== null && client.getStatus().readiness === "ready") {
           if (boundProjectId !== meta.projectId) {
             invalidationScheduler?.clearPending();
@@ -173,6 +173,9 @@ export function createAdeWebAdapter(
           lastReconnectInvalidationAtMs = Number.NEGATIVE_INFINITY;
           commands.invalidateCache();
           emitFullInvalidation();
+          if (!meta.sameProject) {
+            events.emit("projectSwitchResync", { projectId: meta.projectId });
+          }
           return;
         }
       }

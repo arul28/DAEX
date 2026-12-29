@@ -304,6 +304,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     // mounted `agentChatEvent` listener (background/fallback adapters sharing
     // the same client) have nothing to deliver or deduplicate.
     if (!chatSubscriptions.has(payload.sessionId) && !events.hasListeners("agentChatEvent")) return;
+    // When multiple warm project surfaces share one machine's sync client,
+    // keep a parked sibling adapter isolated from the active project's events.
+    const boundProjectId = state.getBoundProjectId();
+    if (boundProjectId !== null && !chatSubscriptions.has(payload.sessionId)) {
+      const activeProjectId = client.getStatus().activeProjectId;
+      if (activeProjectId != null && activeProjectId !== boundProjectId) return;
+    }
     emitChatEvent(payload);
   }));
 
@@ -997,14 +1004,26 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       guardPin("onEvent", pin);
       const removeEvents = events.on("agentChatEvent", listener as never);
       if (!options?.onResync) return removeEvents;
+      const resyncIfProjectActive = () => {
+        const boundProjectId = state.getBoundProjectId();
+        if (boundProjectId !== null) {
+          const activeProjectId = client.getStatus().activeProjectId;
+          if (activeProjectId != null && activeProjectId !== boundProjectId) return;
+        }
+        options.onResync?.();
+      };
       // The snapshot a reconnect brings is bounded, so it can miss part of a
       // long gap; returning from a hibernated background tab can also miss
       // events if the socket stayed technically open while throttled.
-      const removeReconnect = whenReconnected(client, options.onResync);
+      // On a same-machine in-place project switch back to a parked warm surface,
+      // `projectSwitchResync` re-subscribes and catches up retired chat streams.
+      const removeReconnect = whenReconnected(client, resyncIfProjectActive);
       const removeForeground = typeof client.onForegroundResumed === "function"
-        ? client.onForegroundResumed(() => options.onResync?.())
+        ? client.onForegroundResumed(resyncIfProjectActive)
         : () => {};
+      const removeProjectSwitchResync = events.on("projectSwitchResync", () => options.onResync?.());
       return () => {
+        removeProjectSwitchResync();
         removeForeground();
         removeReconnect();
         removeEvents();
