@@ -62,6 +62,8 @@ You can also connect from a chat. If a chat's agent is signed out, the chat show
 
 Claude Code and Codex can hold several accounts on one computer. Choose the computer on the agent's page and click **Add account**.
 
+For Claude Code, Codex and Antigravity, open the provider's **API keys** panel to choose which computers can use your key. You can include DAEX Cloud. Test the key from a computer that has access. You can also choose whether new chats use the key automatically when you aren't signed in to the provider on that computer.
+
 ## Claude Code
 
 Anthropic's coding agent. Sign in with a Claude Pro or Max plan, or add an Anthropic API key. DAEX never copies your Claude login to your account or to DAEX Cloud — sign in separately on each computer. On DAEX Cloud, use a CLI session (run `claude auth login` in its private terminal) for a Claude subscription, add an Anthropic API key for cloud chats, or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
@@ -117,7 +119,7 @@ Google's coding agent. Open **Settings > Providers > Antigravity** and choose th
 - On the computer running the desktop app, click **Sign in** and approve in the browser. DAEX receives the result automatically.
 - For another computer, the web app, iPhone or DAEX Cloud, open the Google link and paste the code back into the sign-in sheet.
 
-You can also choose **Gemini API key** or **Agent Platform**, or **Gemini Enterprise** where available. For DAEX Cloud, you can save a separate Gemini API key. An existing Google sign-in on the cloud computer takes priority.
+You can also choose **Gemini API key** or **Agent Platform**, or **Gemini Enterprise** where available. To use a Gemini key in DAEX Cloud, include DAEX Cloud when choosing where the key works. A Google sign-in on that computer takes priority.
 
 ## Use a plan with a different agent
 

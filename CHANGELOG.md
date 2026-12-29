@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.159] - 2026-12-29
+
+DAEX 1.2.159 lets you choose which computers can use each provider key, speeds up Expo previews on DAEX Cloud iPhone and keeps chat drafts on the computer you picked.
+
+### New
+
+- Choose which computers can use your Claude Code, Codex and Antigravity API keys, test a key and decide whether new chats can use it when you aren't signed in to that provider (#4260).
+- Preview Expo apps with custom native code on DAEX Cloud iPhone and use Fast Refresh for JavaScript changes (#4236).
+
+### Improved
+
+- On desktop and web, open Chat Actions > Schedule to see which event a chat is waiting for (#4223).
+- DAEX Cloud iPhone reuses compatible builds and can upload just the app and its dependencies from a large repository (#4236, #4237).
+- The Cloud iPhone usage card stays clear of the phone screen (#4240).
+- DAEX Web loads the current chat first and avoids reloading the project as you switch chats (#4251, #4262).
+- Models and computer status appear sooner when you start a thread on the web (#4257).
+- Attachments upload faster on the web, and retrying after a lost response keeps just one copy of the file (#4249).
+- Chats stay more responsive while DAEX restores history and updates the search index (#4261).
+- Work shows the Scout’s avatar next to each chat it starts (#4253).
+
+### Fixed
+
+- Chats wake up when a Codex helper finishes and keep tracking resumed OpenCode helpers after reconnecting (#4268).
+- Drafts and attachments stay with the computer you chose when you switch computers or reconnect (#4258).
+- Opening a chat shows its saved reasoning effort, and loading older messages keeps Chat Actions closed (#4223).
+- Lane deletion runs in the background again and handles branches renamed outside DAEX (#4255).
+- DAEX Web keeps new messages on screen and honors Cancel for queued messages and active turns (#4256).
+- If a background download fails after a site update, your web workspace stays open (#4250).
+- Search in Files on the web reports failures and recovers after reconnecting (#4252).
+- CLI commands from agents that use ACP run in the correct chat (#4253).
+- The standalone CLI can load agent SDKs in background workers (#4259).
+
+### iOS
+
+- Choose which computers can use a provider key from Settings on iPhone (#4260).
+- Open Chat Info to check, cancel or resume a wait for an event (#4223).
+- Pinned lane headers distinguish taps from long presses, and takeover prompts disappear when the parent chat is gone (#4248).
+
+### Windows
+
+- OpenCode starts without the delay that could make a chat time out at launch (#4254).
+- Windows can prepare a Cloud iPhone build ahead of time again (#4247).
+
 ## [1.2.158] - 2026-12-29
 
 DAEX 1.2.158 brings per-computer sign-in for Antigravity and Codex across desktop, Web and iPhone, unlocks every DAEX Cloud iPhone capability on every plan, adds unified two-way workspace sync, and makes DAEX Web faster and sharper.
@@ -3432,7 +3475,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.158...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.159...HEAD
+[1.2.159]: https://github.com/arul28/DAEX/compare/v1.2.158...v1.2.159
 [1.2.158]: https://github.com/arul28/DAEX/compare/v1.2.157...v1.2.158
 [1.2.157]: https://github.com/arul28/DAEX/compare/v1.2.156...v1.2.157
 [1.2.156]: https://github.com/arul28/DAEX/compare/v1.2.155...v1.2.156
