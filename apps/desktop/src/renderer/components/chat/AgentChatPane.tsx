@@ -30866,7 +30866,7 @@ function AgentChatPaneContent({
             modelRuntimePin={activeComposerRuntimeBinding}
             attachmentPersistenceUnavailableReason={draftAttachmentUnavailableReason}
             attachmentTransferPaths={draftAttachmentPendingPaths}
-            draftAttachmentOwner={personalDraft || (showDraftLaunchControls && !adeCloudMode) ? currentComposerDraftSnapshotBase.attachmentOwnerBinding : null}
+            draftAttachmentOwner={personalDraft || (showDraftLaunchControls && !adeCloudMode) ? draftAttachmentOwnerBindingRef.current : undefined}
             onUseThisComputer={draftMachineRecoveryAvailable
               ? chooseThisComputerForDraft
               : undefined}
