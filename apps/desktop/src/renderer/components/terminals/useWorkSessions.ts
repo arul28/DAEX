@@ -3641,7 +3641,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     detachedSinceLoadRef.current = false;
     const isInitialLoad = !hasLoadedOnceRef.current;
     if (hasAuthoritativeSessionsRef.current) {
-      if (needsCatchUp) invalidateSessionListCache();
       const catchUpStateKey = projectStateKey;
       refresh({ showLoading: isInitialLoad, force: isInitialLoad || needsCatchUp }).catch(() => {
         if (needsCatchUp && mountedRef.current && projectStateKeyRef.current === catchUpStateKey) {
@@ -3680,7 +3679,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     }
     if (!needsCatchUp) return;
     const catchUpStateKey = projectStateKey;
-    invalidateSessionListCache();
     void refresh({ showLoading: false, force: true }).catch(() => {
       if (mountedRef.current && projectStateKeyRef.current === catchUpStateKey) {
         detachedSinceLoadRef.current = true;

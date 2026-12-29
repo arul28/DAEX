@@ -48,11 +48,24 @@ import {
   providerLabel,
   sameAttachment,
 } from "./draftsFormat";
-import { withChatPin } from "./chatMachinePin";
+import {
+  NO_CHAT_MACHINE_MESSAGE,
+  noChatMachineError,
+  withChatPin,
+} from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
 import { useProjectPageShown } from "../../lib/projectPageShown";
-import { isReadStillOwned, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
-import { accountReadStamp, sameReadStamp, type AccountReadStamp } from "../../state/accountScopedStorage";
+import {
+  isAccountOwnedCopyKey,
+  isReadStillOwned,
+  useAccountOwnedDropEpoch,
+  useAccountOwnedReadEpoch,
+} from "../../state/accountOwnedCaches";
+import {
+  accountReadStamp,
+  isAccountReadCurrent,
+  type AccountReadStamp,
+} from "../../state/accountScopedStorage";
 
 const DRAFTS_MENU_MAX_WIDTH = 380;
 const DRAFTS_MENU_VIEWPORT_MARGIN = 16;
@@ -80,7 +93,6 @@ export type ComposerDraftsExpectedOwner = {
   laneId?: string | null;
   bindingKey: string | null;
   accountStamp: AccountReadStamp;
-  accountEpoch?: number;
   contentEditRev?: number;
 };
 
@@ -90,8 +102,27 @@ type DraftsFullOwner = {
   laneId: string | null;
   bindingKey: string | null;
   accountStamp: AccountReadStamp;
-  accountEpoch: number;
 };
+
+/**
+ * Whether state or work bound to `bindingKey` under `stamp` is still owned by
+ * the current account. Remote and unpinned (`null`) keys require the account
+ * stamp to remain current (`isAccountReadCurrent`); this computer's own
+ * (`local:`) copies stay across sign-out and across `local <-> remote` switches.
+ */
+function isDraftBindingStillOwned(bindingKey: string | null, stamp: AccountReadStamp): boolean {
+  if (!bindingKey) return isAccountReadCurrent(stamp);
+  return isReadStillOwned(bindingKey, stamp);
+}
+
+function sameAttachmentRefs(a: readonly AgentChatFileRef[], b: readonly AgentChatFileRef[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
+}
 
 function draftsOwnerStorageKey(owner: Pick<DraftsFullOwner, "bindingKey" | "sessionId" | "draftScopeKey" | "laneId">): string {
   return `${owner.bindingKey ?? ""}\0${owner.sessionId ?? ""}\0${owner.draftScopeKey ?? ""}\0${owner.laneId ?? ""}`;
@@ -102,8 +133,8 @@ function sameDraftsFullOwner(a: DraftsFullOwner, b: DraftsFullOwner): boolean {
     && a.draftScopeKey === b.draftScopeKey
     && a.laneId === b.laneId
     && a.bindingKey === b.bindingKey
-    && a.accountEpoch === b.accountEpoch
-    && sameReadStamp(a.accountStamp, b.accountStamp);
+    && isDraftBindingStillOwned(a.bindingKey, a.accountStamp)
+    && isDraftBindingStillOwned(b.bindingKey, b.accountStamp);
 }
 
 function withBoundedErrorEntry<T>(
@@ -323,15 +354,20 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const latestGetContentEditRevRef = useRef(getContentEditRev);
   latestGetContentEditRevRef.current = getContentEditRev;
   // Local fallback edit counter for callers that don't supply `getContentEditRev`:
-  // bumps on every draft prop change, attachment array/entry change, or draftStore notification.
+  // bumps on every draft prop change (only when not driven by `subscribeDraftChange`),
+  // attachment entry change, or `subscribeDraftChange` notification.
   const localContentEditRevRef = useRef(0);
   const prevLocalDraftRef = useRef(draft);
   const prevLocalAttachmentsRef = useRef(attachments);
-  if (prevLocalDraftRef.current !== draft) {
+  if (!subscribeDraftChange) {
+    if (prevLocalDraftRef.current !== draft) {
+      prevLocalDraftRef.current = draft;
+      localContentEditRevRef.current += 1;
+    }
+  } else {
     prevLocalDraftRef.current = draft;
-    localContentEditRevRef.current += 1;
   }
-  if (prevLocalAttachmentsRef.current !== attachments) {
+  if (!sameAttachmentRefs(prevLocalAttachmentsRef.current, attachments)) {
     prevLocalAttachmentsRef.current = attachments;
     localContentEditRevRef.current += 1;
   }
@@ -359,44 +395,50 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const [draftSnapshot, setDraftSnapshot] = useState<{
     entries: DraftEntry[];
     ownerBinding: OpenProjectBinding | null;
-    accountEpoch: number;
-  }>({
+    accountStamp: AccountReadStamp;
+  }>(() => ({
     entries: [],
     ownerBinding: null,
-    accountEpoch: 0,
-  });
+    accountStamp: accountReadStamp(),
+  }));
   const [menuOpen, setMenuOpen] = useState(false);
   const menuOpenRef = useRef(menuOpen);
   menuOpenRef.current = menuOpen;
+  const updateMenuOpen = useCallback((next: boolean) => {
+    menuOpenRef.current = next;
+    setMenuOpen(next);
+  }, []);
   const [filter, setFilter] = useState<DraftFilter>("all");
   const [openEntryState, setOpenEntryState] = useState<{
     entry: DraftEntry;
     ownerBindingKey: string | null;
-    accountEpoch: number;
+    accountStamp: AccountReadStamp;
   } | null>(null);
   const [editTextState, setEditTextState] = useState<{
     entryId: string;
     ownerBindingKey: string | null;
-    accountEpoch: number;
+    accountStamp: AccountReadStamp;
     text: string;
   } | null>(null);
   const [highlightedState, setHighlightedState] = useState<{
     id: string | null;
     ownerBindingKey: string | null;
-    accountEpoch: number;
-  }>({ id: null, ownerBindingKey: null, accountEpoch: 0 });
+    accountStamp: AccountReadStamp;
+  }>(() => ({ id: null, ownerBindingKey: null, accountStamp: accountReadStamp() }));
   const [busy, setBusy] = useState(false);
   const currentBindingKey = composerMachineBinding?.key ?? null;
-  const accountReadEpoch = useAccountOwnedReadEpoch(currentBindingKey);
-  const accountReadEpochRef = useRef(accountReadEpoch);
-  accountReadEpochRef.current = accountReadEpoch;
+  // Global account-drop counter (identical for local & remote bindings, so
+  // switching local <-> remote on the same account never looks like a drop).
+  const globalAccountDropEpoch = useAccountOwnedDropEpoch(true);
+  // Per-copy read epoch used ONLY to trigger re-fetches for remote bindings
+  // after an account drop (stays 0 for local copies).
+  const remoteAccountReadEpoch = useAccountOwnedReadEpoch(currentBindingKey);
   const readCurrentOwner = useCallback((): DraftsFullOwner => ({
     sessionId: latestSessionIdRef.current ?? null,
     draftScopeKey: latestDraftScopeKeyRef.current ?? null,
     laneId: latestLaneIdRef.current ?? null,
     bindingKey: latestComposerMachineBindingRef.current?.key ?? null,
     accountStamp: accountReadStamp(),
-    accountEpoch: accountReadEpochRef.current,
   }), []);
   const currentOwnerKey = draftsOwnerStorageKey({
     bindingKey: currentBindingKey,
@@ -407,64 +449,62 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const isBindingOwnerCurrent = useCallback((
     bindingKey: string | null,
     stamp: AccountReadStamp,
-    epoch: number,
   ): boolean => (
-    isReadStillOwned(bindingKey, stamp)
-    && accountReadEpochRef.current === epoch
+    isDraftBindingStillOwned(bindingKey, stamp)
     && (latestComposerMachineBindingRef.current?.key ?? null) === bindingKey
   ), []);
   // Separate list-load errors (per binding) from mutation errors (per full
   // composer owner) so a list refresh never wipes a mutation error and errors
   // on one chat/project never overwrite or leak into another.
   const [listErrorsByBinding, setListErrorsByBinding] = useState<
-    Record<string, { accountEpoch: number; message: string }>
+    Record<string, { bindingKey: string | null; accountStamp: AccountReadStamp; message: string }>
   >({});
   const [mutationErrorsByOwner, setMutationErrorsByOwner] = useState<
-    Record<string, { accountEpoch: number; message: string }>
+    Record<string, { bindingKey: string | null; accountStamp: AccountReadStamp; message: string }>
   >({});
   const setListError = useCallback((
     bindingKey: string | null,
     message: string | null,
-    epoch: number = accountReadEpochRef.current,
+    stamp: AccountReadStamp = accountReadStamp(),
   ) => {
     const key = bindingKey ?? "";
     setListErrorsByBinding((prev) => withBoundedErrorEntry(
       prev,
       key,
-      message == null ? null : { accountEpoch: epoch, message },
+      message == null ? null : { bindingKey, accountStamp: stamp, message },
     ));
   }, []);
   const setMutationError = useCallback((
     owner: Pick<DraftsFullOwner, "bindingKey" | "sessionId" | "draftScopeKey" | "laneId">,
     message: string | null,
-    epoch: number = accountReadEpochRef.current,
+    stamp: AccountReadStamp = accountReadStamp(),
   ) => {
     const key = draftsOwnerStorageKey(owner);
     setMutationErrorsByOwner((prev) => withBoundedErrorEntry(
       prev,
       key,
-      message == null ? null : { accountEpoch: epoch, message },
+      message == null ? null : { bindingKey: owner.bindingKey, accountStamp: stamp, message },
     ));
   }, []);
   const listErrorEntry = listErrorsByBinding[currentBindingKey ?? ""];
-  const currentListError = listErrorEntry && listErrorEntry.accountEpoch === accountReadEpoch
+  const currentListError = listErrorEntry && isDraftBindingStillOwned(listErrorEntry.bindingKey, listErrorEntry.accountStamp)
     ? listErrorEntry.message
     : null;
   const mutationErrorEntry = mutationErrorsByOwner[currentOwnerKey];
-  const currentMutationError = mutationErrorEntry && mutationErrorEntry.accountEpoch === accountReadEpoch
+  const currentMutationError = mutationErrorEntry && isDraftBindingStillOwned(mutationErrorEntry.bindingKey, mutationErrorEntry.accountStamp)
     ? mutationErrorEntry.message
     : null;
   const error = currentMutationError ?? currentListError;
   const openEntry = openEntryState
     && openEntryState.ownerBindingKey === currentBindingKey
-    && openEntryState.accountEpoch === accountReadEpoch
+    && isDraftBindingStillOwned(openEntryState.ownerBindingKey, openEntryState.accountStamp)
     ? openEntryState.entry
     : null;
   const editText = openEntry
     && editTextState
     && editTextState.entryId === openEntry.id
     && editTextState.ownerBindingKey === currentBindingKey
-    && editTextState.accountEpoch === accountReadEpoch
+    && isDraftBindingStillOwned(editTextState.ownerBindingKey, editTextState.accountStamp)
     ? editTextState.text
     : openEntry?.text ?? "";
   const setEditText = useCallback((nextText: string) => {
@@ -472,44 +512,56 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     setEditTextState({
       entryId: openEntry.id,
       ownerBindingKey: currentBindingKey,
-      accountEpoch: accountReadEpoch,
+      accountStamp: accountReadStamp(),
       text: nextText,
     });
-  }, [accountReadEpoch, currentBindingKey, openEntry]);
+  }, [currentBindingKey, openEntry]);
   const highlightedId = highlightedState.ownerBindingKey === currentBindingKey
-    && highlightedState.accountEpoch === accountReadEpoch
+    && isDraftBindingStillOwned(highlightedState.ownerBindingKey, highlightedState.accountStamp)
     ? highlightedState.id
     : null;
   const setHighlightedIdForBinding = useCallback((
     bindingKey: string | null,
-    epoch: number,
+    stamp: AccountReadStamp,
     updater: string | null | ((current: string | null) => string | null),
   ) => {
     setHighlightedState((prev) => {
-      const current = prev.ownerBindingKey === bindingKey && prev.accountEpoch === epoch ? prev.id : null;
+      const current = prev.ownerBindingKey === bindingKey && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp)
+        ? prev.id
+        : null;
       const nextId = typeof updater === "function" ? updater(current) : updater;
-      if (prev.ownerBindingKey === bindingKey && prev.accountEpoch === epoch && prev.id === nextId) return prev;
-      return { id: nextId, ownerBindingKey: bindingKey, accountEpoch: epoch };
+      if (
+        prev.ownerBindingKey === bindingKey
+        && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp)
+        && prev.id === nextId
+      ) {
+        return prev;
+      }
+      return { id: nextId, ownerBindingKey: bindingKey, accountStamp: stamp };
     });
   }, []);
   const effectiveMenuOpen = draftsVisible && menuOpen;
   const [saveReceiptState, setSaveReceiptState] = useState<{
     ownerKey: string;
-    accountEpoch: number;
+    ownerBindingKey: string | null;
+    accountStamp: AccountReadStamp;
     seq: number;
   } | null>(null);
   const saveReceiptVisible = saveReceiptState != null
     && saveReceiptState.ownerKey === currentOwnerKey
-    && saveReceiptState.accountEpoch === accountReadEpoch;
+    && isDraftBindingStillOwned(saveReceiptState.ownerBindingKey, saveReceiptState.accountStamp);
   const saveReceiptKey = saveReceiptState?.seq ?? 0;
   const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 });
   const draftableComposerAttachments = useMemo(
     () => attachments.filter(isDraftableAttachment),
     [attachments],
   );
-  const entriesOwnerBinding = draftSnapshot.accountEpoch === accountReadEpoch ? draftSnapshot.ownerBinding : null;
+  const entriesOwnerBinding = draftSnapshot.ownerBinding
+    && isDraftBindingStillOwned(draftSnapshot.ownerBinding.key, draftSnapshot.accountStamp)
+    ? draftSnapshot.ownerBinding
+    : null;
   const entriesOwnerBindingKey = entriesOwnerBinding?.key ?? null;
-  const entries = draftSnapshot.accountEpoch === accountReadEpoch && entriesOwnerBindingKey === currentBindingKey
+  const entries = entriesOwnerBindingKey === currentBindingKey && entriesOwnerBinding != null
     ? draftSnapshot.entries
     : [];
   const hasDraft = hasDraftText !== undefined ? hasDraftText : (draft ?? "").trim().length > 0;
@@ -543,31 +595,30 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       : bindingOverride;
     const capturedKey = capturedBinding?.key ?? null;
     const readStamp = accountReadStamp();
-    const readEpoch = accountReadEpochRef.current;
     const sequence = ++refreshSequenceRef.current;
     try {
       const next = await withChatPin(capturedBinding, (chatPin) => window.ade.agentChat.drafts.list(chatPin));
       if (sequence !== refreshSequenceRef.current) return;
-      if (!isBindingOwnerCurrent(capturedKey, readStamp, readEpoch)) return;
+      if (!isBindingOwnerCurrent(capturedKey, readStamp)) return;
       setDraftSnapshot({
         entries: next,
         ownerBinding: capturedBinding,
-        accountEpoch: readEpoch,
+        accountStamp: readStamp,
       });
-      setHighlightedIdForBinding(capturedKey, readEpoch, (current) => (
+      setHighlightedIdForBinding(capturedKey, readStamp, (current) => (
         current && next.some((entry) => entry.id === current)
           ? current
           : next[0]?.id ?? null
       ));
-      setListError(capturedKey, null, readEpoch);
+      setListError(capturedKey, null, readStamp);
     } catch (refreshError) {
       if (sequence !== refreshSequenceRef.current) return;
-      if (!isReadStillOwned(capturedKey, readStamp) || accountReadEpochRef.current !== readEpoch) return;
+      if (!isDraftBindingStillOwned(capturedKey, readStamp)) return;
       if (await isStaleLocalDraftRequest(refreshError, capturedBinding)) {
         return;
       }
-      if (sequence !== refreshSequenceRef.current || !isReadStillOwned(capturedKey, readStamp) || accountReadEpochRef.current !== readEpoch) return;
-      setListError(capturedKey, draftErrorMessage(refreshError, "Could not load drafts."), readEpoch);
+      if (sequence !== refreshSequenceRef.current || !isDraftBindingStillOwned(capturedKey, readStamp)) return;
+      setListError(capturedKey, draftErrorMessage(refreshError, "Could not load drafts."), readStamp);
     }
   }, [isBindingOwnerCurrent, setHighlightedIdForBinding, setListError]);
 
@@ -575,34 +626,78 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   // changes so a hidden project or another chat never sees a stale detail sheet.
   useEffect(() => {
     if (draftsVisible) return;
-    setMenuOpen(false);
+    updateMenuOpen(false);
     setOpenEntryState(null);
     setEditTextState(null);
-  }, [draftsVisible]);
+  }, [draftsVisible, updateMenuOpen]);
 
   useEffect(() => {
-    setMenuOpen(false);
+    updateMenuOpen(false);
     setOpenEntryState(null);
     setEditTextState(null);
     setSaveReceiptState((prev) => (prev && prev.ownerKey === currentOwnerKey ? prev : null));
-  }, [currentOwnerKey]);
+  }, [currentOwnerKey, updateMenuOpen]);
 
-  // Drop account-owned drafts state on account switch or sign-out.
+  // Drop ONLY account-owned (remote/unpinned) drafts state on a real account
+  // switch or sign-out. Switching local <-> remote on the same account never
+  // bumps `globalAccountDropEpoch`, so local claims and errors stay intact.
+  const prevGlobalAccountDropEpochRef = useRef(globalAccountDropEpoch);
   useEffect(() => {
-    refreshSequenceRef.current += 1;
-    operationSeqRef.current += 1;
-    setDraftSnapshot({ entries: [], ownerBinding: null, accountEpoch: accountReadEpoch });
-    setListErrorsByBinding({});
-    setMutationErrorsByOwner({});
-    setSaveReceiptState(null);
-    setMenuOpen(false);
-    setOpenEntryState(null);
-    setEditTextState(null);
-  }, [accountReadEpoch]);
+    if (prevGlobalAccountDropEpochRef.current === globalAccountDropEpoch) return;
+    prevGlobalAccountDropEpochRef.current = globalAccountDropEpoch;
+    for (const [id, binding] of savedDraftBindingsRef.current) {
+      if (!binding || isAccountOwnedCopyKey(binding.key)) {
+        savedDraftBindingsRef.current.delete(id);
+      }
+    }
+    setDraftSnapshot((current) => (
+      isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+        ? current
+        : { entries: [], ownerBinding: null, accountStamp: accountReadStamp() }
+    ));
+    setListErrorsByBinding((prev) => {
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [key, entry] of Object.entries(prev)) {
+        if (isDraftBindingStillOwned(entry.bindingKey, entry.accountStamp)) next[key] = entry;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setMutationErrorsByOwner((prev) => {
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [key, entry] of Object.entries(prev)) {
+        if (isDraftBindingStillOwned(entry.bindingKey, entry.accountStamp)) next[key] = entry;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setSaveReceiptState((prev) => (
+      prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
+    ));
+    setOpenEntryState((prev) => (
+      prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
+    ));
+    setEditTextState((prev) => (
+      prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
+    ));
+    setHighlightedState((prev) => (
+      isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp)
+        ? prev
+        : { id: null, ownerBindingKey: null, accountStamp: accountReadStamp() }
+    ));
+    const liveBindingKey = latestComposerMachineBindingRef.current?.key ?? null;
+    if (!liveBindingKey || isAccountOwnedCopyKey(liveBindingKey)) {
+      refreshSequenceRef.current += 1;
+      operationSeqRef.current += 1;
+      updateMenuOpen(false);
+    }
+  }, [globalAccountDropEpoch, updateMenuOpen]);
 
   useEffect(() => {
     if (active && draftsVisible) void refresh();
-  }, [active, accountReadEpoch, currentBindingKey, draftsVisible, refresh]);
+  }, [active, remoteAccountReadEpoch, currentBindingKey, draftsVisible, refresh]);
 
   useEffect(() => {
     if (!saveReceiptVisible) return;
@@ -631,30 +726,36 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     return subscribeDraftChange(() => {
       localContentEditRevRef.current += 1;
       setMutationError(readCurrentOwner(), null);
+      if (menuOpenRef.current && readCurrentDraft().trim().length > 0) {
+        updateMenuOpen(false);
+      }
     });
-  }, [readCurrentOwner, setMutationError, subscribeDraftChange]);
+  }, [readCurrentOwner, setMutationError, subscribeDraftChange, updateMenuOpen]);
 
   useEffect(() => {
     if (!effectiveMenuOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       if (rootRef.current?.contains(event.target as Node) || menuRef.current?.contains(event.target as Node)) return;
-      setMenuOpen(false);
+      updateMenuOpen(false);
     };
     document.addEventListener("pointerdown", handlePointerDown, true);
     return () => document.removeEventListener("pointerdown", handlePointerDown, true);
-  }, [effectiveMenuOpen]);
+  }, [effectiveMenuOpen, updateMenuOpen]);
 
   useEffect(() => {
-    if (menuOpen && hasComposerContent && !error) {
-      setMenuOpen(false);
+    // Dismiss the drafts menu when the user types even if a `drafts.list` error
+    // is shown alongside older cached entries (so pressing Enter sends instead
+    // of opening a draft). Keep it open only for an active mutation error.
+    if (menuOpen && hasComposerContent && !currentMutationError) {
+      updateMenuOpen(false);
     }
-  }, [error, hasComposerContent, menuOpen]);
+  }, [currentMutationError, hasComposerContent, menuOpen, updateMenuOpen]);
 
   useEffect(() => {
     if (menuOpen && entries.length === 0 && !busy && !error) {
-      setMenuOpen(false);
+      updateMenuOpen(false);
     }
-  }, [busy, entries.length, error, menuOpen]);
+  }, [busy, entries.length, error, menuOpen, updateMenuOpen]);
 
   useLayoutEffect(() => {
     if (!effectiveMenuOpen) return;
@@ -713,21 +814,34 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   /**
    * Persist the composer as a draft. Shared by the plain save and the
    * scheduled save: the only difference is whether a schedule rides along.
+   *
+   * Once an explicit Save or Schedule begins on a pinned runtime, the captured
+   * text/attachments/config are immutable and finish on that original pinned
+   * runtime across same-account chat switches or newer typing — preserving
+   * newer composer input and skipping stale UI — while still enforcing real
+   * account checks between reads, uploads, create, and rollback.
    */
   const persistComposerDraft = useCallback(async (
     schedule: DraftScheduleInput | null,
     preserveDraft: boolean,
     expectedOwner?: ComposerDraftsExpectedOwner,
   ): Promise<DraftEntry | null> => {
-    if (disabled || operationInFlightRef.current) {
-      if (schedule !== null) throw new DraftOperationSupersededError();
+    if (disabled) {
+      if (schedule !== null) {
+        throw new Error(latestAttachBlockedReasonRef.current ?? "Finish attaching files before scheduling this send.");
+      }
+      return null;
+    }
+    if (operationInFlightRef.current) {
+      if (schedule !== null) {
+        throw new Error("Another draft action is already in progress. Try again in a moment.");
+      }
       return null;
     }
     const operationBinding = latestComposerMachineBindingRef.current;
     const opOwner = readCurrentOwner();
     const operationBindingKey = opOwner.bindingKey;
     const opAccountStamp = opOwner.accountStamp;
-    const opAccountEpoch = opOwner.accountEpoch;
     const savedContentRev = readContentEditRev();
     if (expectedOwner) {
       if (
@@ -735,10 +849,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         || expectedOwner.draftScopeKey !== opOwner.draftScopeKey
         || (expectedOwner.sessionId !== undefined && expectedOwner.sessionId !== opOwner.sessionId)
         || (expectedOwner.laneId !== undefined && expectedOwner.laneId !== opOwner.laneId)
-        || (expectedOwner.accountEpoch !== undefined && expectedOwner.accountEpoch !== opAccountEpoch)
         || (expectedOwner.contentEditRev !== undefined && expectedOwner.contentEditRev !== savedContentRev)
-        || !sameReadStamp(expectedOwner.accountStamp, opAccountStamp)
-        || !isReadStillOwned(operationBindingKey, expectedOwner.accountStamp)
+        || !isDraftBindingStillOwned(operationBindingKey, expectedOwner.accountStamp)
+        || !isDraftBindingStillOwned(operationBindingKey, opAccountStamp)
       ) {
         if (schedule !== null) throw new DraftOperationSupersededError();
         return null;
@@ -747,32 +860,43 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const savedText = readCurrentDraft();
     const savedComposerAttachments = [...latestAttachmentsRef.current];
     const savedAttachments = savedComposerAttachments.filter(isDraftableAttachment);
+    const savedProvider = provider;
+    const savedModelId = modelId;
     if (savedAttachments.length > MAX_DRAFT_ATTACHMENTS) {
       const msg = `A draft can hold up to ${MAX_DRAFT_ATTACHMENTS} images.`;
       if (schedule !== null) throw new Error(msg);
-      setMutationError(opOwner, msg, opAccountEpoch);
-      if (draftsVisibleRef.current && sameDraftsFullOwner(opOwner, readCurrentOwner())) setMenuOpen(true);
+      setMutationError(opOwner, msg, opAccountStamp);
+      if (draftsVisibleRef.current && sameDraftsFullOwner(opOwner, readCurrentOwner())) updateMenuOpen(true);
       return null;
     }
     if (!savedText.trim() && savedAttachments.length === 0) {
       if (schedule !== null) return null;
       if (!entries.length) {
-        if (error && draftsVisibleRef.current) setMenuOpen(true);
+        if (error && draftsVisibleRef.current) updateMenuOpen(true);
         return null;
       }
-      if (draftsVisibleRef.current) setMenuOpen(true);
+      if (draftsVisibleRef.current) updateMenuOpen(true);
       await refresh(operationBinding);
+      return null;
+    }
+    // Fail closed BEFORE any attachment read or upload if no explicit machine
+    // binding is available, so staging can never route through an ambiguous
+    // global `projectBinding`.
+    if (!operationBinding) {
+      const unavailable = noChatMachineError();
+      if (schedule !== null) throw unavailable;
+      setMutationError(opOwner, draftErrorMessage(unavailable, NO_CHAT_MACHINE_MESSAGE), opAccountStamp);
+      if (draftsVisibleRef.current && sameDraftsFullOwner(opOwner, readCurrentOwner())) updateMenuOpen(true);
       return null;
     }
 
     const opSeq = ++operationSeqRef.current;
-    const isAttemptStillValid = (): boolean => (
+    const isOperationStillAccountOwned = (): boolean => (
       operationSeqRef.current === opSeq
-      && isReadStillOwned(operationBindingKey, opAccountStamp)
-      && sameDraftsFullOwner(opOwner, readCurrentOwner())
+      && isDraftBindingStillOwned(operationBindingKey, opAccountStamp)
     );
-    const abortIfSuperseded = () => {
-      if (isAttemptStillValid()) return false;
+    const abortIfAccountDropped = () => {
+      if (isOperationStillAccountOwned()) return false;
       if (schedule !== null) throw new DraftOperationSupersededError();
       return true;
     };
@@ -780,43 +904,42 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     operationInFlightRef.current = true;
     refreshSequenceRef.current += 1;
     setBusy(true);
-    setMutationError(opOwner, null, opAccountEpoch);
+    setMutationError(opOwner, null, opAccountStamp);
     try {
       const storedAttachments: AgentChatFileRef[] = [];
       for (const attachment of savedAttachments) {
-        if (abortIfSuperseded()) return null;
+        if (abortIfAccountDropped()) return null;
         if (attachment.type === "image-url") {
           storedAttachments.push(attachment);
           continue;
         }
         const { dataUrl } = await readAttachmentImageDataUrl(attachment.path, operationBinding);
-        if (abortIfSuperseded()) return null;
+        if (abortIfAccountDropped()) return null;
         const saved = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.saveTempAttachment({
           data: base64FromDataUrl(dataUrl),
           filename: attachmentName(attachment.path),
         }, chatPin));
-        if (abortIfSuperseded()) return null;
+        if (abortIfAccountDropped()) return null;
         storedAttachments.push({ path: saved.path, type: "image" });
       }
-      if (abortIfSuperseded()) return null;
-      if (schedule !== null && readContentEditRev() !== savedContentRev) {
-        throw new DraftOperationSupersededError();
-      }
+      if (abortIfAccountDropped()) return null;
       const created = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create({
         text: savedText,
         ...(storedAttachments.length ? { attachments: storedAttachments } : {}),
-        provider,
-        modelId,
+        provider: savedProvider,
+        modelId: savedModelId,
         ...(schedule ? { schedule } : {}),
       }, chatPin));
-      savedDraftBindingsRef.current.set(created.id, operationBinding);
+      if (isDraftBindingStillOwned(operationBindingKey, opAccountStamp)) {
+        savedDraftBindingsRef.current.set(created.id, operationBinding);
+      }
       if (storedAttachments.length > 0) {
         const confirmedAttachments = draftAttachments(created);
         const runtimeConfirmedImages = storedAttachments.every((stored) => (
           confirmedAttachments.some((confirmed) => sameAttachment(confirmed, stored))
         ));
         if (!runtimeConfirmedImages) {
-          if (isReadStillOwned(operationBindingKey, opAccountStamp) && accountReadEpochRef.current === opAccountEpoch) {
+          if (isDraftBindingStillOwned(operationBindingKey, opAccountStamp)) {
             try {
               await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.delete({ id: created.id }, chatPin));
             } catch {
@@ -827,28 +950,30 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           throw new Error(`The connected ${BRAND.NAME} runtime could not preserve the attached images. They are still in your composer.`);
         }
       }
-      const stillSameBinding = isBindingOwnerCurrent(operationBindingKey, opAccountStamp, opAccountEpoch);
+      const stillSameBinding = isBindingOwnerCurrent(operationBindingKey, opAccountStamp);
       const stillSameFullOwner = stillSameBinding && sameDraftsFullOwner(opOwner, readCurrentOwner());
       if (stillSameBinding) {
         setDraftSnapshot((current) => ({
           entries: [
             created,
-            ...(current.accountEpoch === opAccountEpoch && (current.ownerBinding?.key ?? null) === operationBindingKey
+            ...(isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+              && (current.ownerBinding?.key ?? null) === operationBindingKey
               ? current.entries.filter((entry) => entry.id !== created.id)
               : []),
           ].slice(0, MAX_DRAFTS + MAX_SCHEDULED_DRAFTS),
           ownerBinding: operationBinding,
-          accountEpoch: opAccountEpoch,
+          accountStamp: opAccountStamp,
         }));
-        setHighlightedIdForBinding(operationBindingKey, opAccountEpoch, created.id);
+        setHighlightedIdForBinding(operationBindingKey, opAccountStamp, created.id);
       }
       if (stillSameFullOwner && draftsVisibleRef.current && operationSeqRef.current === opSeq) {
         setSaveReceiptState((current) => ({
           ownerKey: draftsOwnerStorageKey(opOwner),
-          accountEpoch: opAccountEpoch,
+          ownerBindingKey: operationBindingKey,
+          accountStamp: opAccountStamp,
           seq: (current?.seq ?? 0) + 1,
         }));
-        setMenuOpen(false);
+        updateMenuOpen(false);
       }
       // The runtime has durably accepted the draft. Only now is it safe to
       // clear the exact text/attachments that were saved — and only if this
@@ -882,15 +1007,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       }
       if (
         operationSeqRef.current === opSeq
-        && isReadStillOwned(operationBindingKey, opAccountStamp)
-        && accountReadEpochRef.current === opAccountEpoch
+        && isDraftBindingStillOwned(operationBindingKey, opAccountStamp)
       ) {
-        setMutationError(opOwner, draftErrorMessage(saveError, "Could not save this draft."), opAccountEpoch);
+        setMutationError(opOwner, draftErrorMessage(saveError, "Could not save this draft."), opAccountStamp);
         if (
           draftsVisibleRef.current
           && sameDraftsFullOwner(opOwner, readCurrentOwner())
         ) {
-          setMenuOpen(true);
+          updateMenuOpen(true);
         }
       }
       return null;
@@ -898,7 +1022,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       operationInFlightRef.current = false;
       setBusy(false);
     }
-  }, [disabled, entries.length, error, isBindingOwnerCurrent, modelId, onDraftChange, onRemoveAttachment, provider, readCurrentOwner, refresh, setHighlightedIdForBinding, setMutationError]);
+  }, [disabled, entries.length, error, isBindingOwnerCurrent, modelId, onDraftChange, onRemoveAttachment, provider, readCurrentOwner, refresh, setHighlightedIdForBinding, setMutationError, updateMenuOpen]);
 
   const save = useCallback(
     (preserveDraft = false) => persistComposerDraft(null, preserveDraft),
@@ -920,16 +1044,15 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const opSeq = ++operationSeqRef.current;
     operationInFlightRef.current = true;
     setBusy(true);
-    setMutationError(opOwner, null, opOwner.accountEpoch);
+    setMutationError(opOwner, null, opOwner.accountStamp);
     try {
       await operation({ opOwner, opSeq });
     } catch (operationError) {
       if (
         operationSeqRef.current === opSeq
-        && isReadStillOwned(opOwner.bindingKey, opOwner.accountStamp)
-        && accountReadEpochRef.current === opOwner.accountEpoch
+        && isDraftBindingStillOwned(opOwner.bindingKey, opOwner.accountStamp)
       ) {
-        setMutationError(opOwner, draftErrorMessage(operationError, fallback), opOwner.accountEpoch);
+        setMutationError(opOwner, draftErrorMessage(operationError, fallback), opOwner.accountStamp);
       }
     } finally {
       operationInFlightRef.current = false;
@@ -955,7 +1078,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       setMutationError(
         opOwnerAtClick,
         "These images live on the machine where this draft was made. Connect to that machine to use it.",
-        opOwnerAtClick.accountEpoch,
+        opOwnerAtClick.accountStamp,
       );
       return;
     }
@@ -963,7 +1086,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       setMutationError(
         opOwnerAtClick,
         latestAttachBlockedReasonRef.current ?? "Wait for attachments to finish copying before opening this draft.",
-        opOwnerAtClick.accountEpoch,
+        opOwnerAtClick.accountStamp,
       );
       return;
     }
@@ -973,7 +1096,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     await runDraftOperation("Could not attach this draft.", async ({ opOwner, opSeq }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
-        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)
+        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
         || !draftsVisibleRef.current
       ) {
         return;
@@ -982,26 +1105,27 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         setMutationError(
           opOwner,
           latestAttachBlockedReasonRef.current ?? "Wait for attachments to finish copying before opening this draft.",
-          opOwner.accountEpoch,
+          opOwner.accountStamp,
         );
         return;
       }
       refreshSequenceRef.current += 1;
       const claimed = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.claim({ id: entry.id }, chatPin));
-      if (!isReadStillOwned(operationBindingKey, opOwner.accountStamp) || accountReadEpochRef.current !== opOwner.accountEpoch) {
+      if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
         return;
       }
       if (!claimed) {
-        if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)) {
+        if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
           await refresh(operationBinding);
         }
         if (operationSeqRef.current === opSeq) {
-          setMutationError(opOwner, "That draft was taken on another machine.", opOwner.accountEpoch);
+          setMutationError(opOwner, "That draft was taken on another machine.", opOwner.accountStamp);
         }
         return;
       }
       setDraftSnapshot((current) => (
-        current.accountEpoch === opOwner.accountEpoch && (current.ownerBinding?.key ?? null) === operationBindingKey
+        isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+        && (current.ownerBinding?.key ?? null) === operationBindingKey
           ? { ...current, entries: current.entries.filter((candidate) => candidate.id !== claimed.id) }
           : current
       ));
@@ -1009,7 +1133,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       // Restore ONLY plain unscheduled content (never re-arm a schedule on a
       // sent/cancelled row, and never issue a duplicate retry on ambiguous error).
       const restorePlainClaimedDraft = async (reasonForUser?: string): Promise<void> => {
-        if (!isReadStillOwned(operationBindingKey, opOwner.accountStamp) || accountReadEpochRef.current !== opOwner.accountEpoch) {
+        if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
           return;
         }
         const restorePayload = {
@@ -1025,28 +1149,29 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             restorePayload,
             chatPin,
           ));
-          if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)) {
+          if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
             setDraftSnapshot((current) => ({
               entries: [
                 restored,
-                ...(current.accountEpoch === opOwner.accountEpoch && (current.ownerBinding?.key ?? null) === operationBindingKey
+                ...(isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+                  && (current.ownerBinding?.key ?? null) === operationBindingKey
                   ? current.entries.filter((candidate) => candidate.id !== restored.id)
                   : []),
               ].slice(0, MAX_DRAFTS + MAX_SCHEDULED_DRAFTS),
               ownerBinding: operationBinding,
-              accountEpoch: opOwner.accountEpoch,
+              accountStamp: opOwner.accountStamp,
             }));
           }
-          if (reasonForUser && isReadStillOwned(operationBindingKey, opOwner.accountStamp) && accountReadEpochRef.current === opOwner.accountEpoch) {
-            setMutationError(opOwner, reasonForUser, opOwner.accountEpoch);
+          if (reasonForUser && isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
+            setMutationError(opOwner, reasonForUser, opOwner.accountStamp);
           }
         } catch (restoreError) {
-          if (isReadStillOwned(operationBindingKey, opOwner.accountStamp) && accountReadEpochRef.current === opOwner.accountEpoch) {
+          if (isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
             const detail = draftErrorMessage(restoreError, "Could not put the draft back.");
             setMutationError(
               opOwner,
               `Your draft was opened while the composer changed and could not be restored: ${detail}`,
-              opOwner.accountEpoch,
+              opOwner.accountStamp,
             );
           }
         }
@@ -1090,17 +1215,20 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         );
         return;
       }
-      setHighlightedIdForBinding(operationBindingKey, opOwner.accountEpoch, null);
-      setMenuOpen(false);
+      setHighlightedIdForBinding(operationBindingKey, opOwner.accountStamp, null);
+      updateMenuOpen(false);
       setOpenEntryState((current) => (
-        current && current.entry.id === entry.id && current.ownerBindingKey === operationBindingKey && current.accountEpoch === opOwner.accountEpoch
+        current
+        && current.entry.id === entry.id
+        && current.ownerBindingKey === operationBindingKey
+        && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
           ? null
           : current
       ));
       setEditTextState(null);
       onDraftChange(claimed.text);
     });
-  }, [disabled, entriesOwnerBinding, isBindingOwnerCurrent, onAddAttachment, onDraftChange, onRemoveAttachment, readCurrentOwner, refresh, runDraftOperation, setHighlightedIdForBinding, setMutationError]);
+  }, [disabled, entriesOwnerBinding, isBindingOwnerCurrent, onAddAttachment, onDraftChange, onRemoveAttachment, readCurrentOwner, refresh, runDraftOperation, setHighlightedIdForBinding, setMutationError, updateMenuOpen]);
 
   const remove = useCallback(async (
     entry: DraftEntry,
@@ -1112,38 +1240,41 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const operationBindingKey = operationBinding?.key ?? null;
     const opOwner = readCurrentOwner();
     const opAccountStamp = opOwner.accountStamp;
-    const opAccountEpoch = opOwner.accountEpoch;
-    if (!isReadStillOwned(operationBindingKey, opAccountStamp) || accountReadEpochRef.current !== opAccountEpoch) {
+    if (!isDraftBindingStillOwned(operationBindingKey, opAccountStamp)) {
       return false;
     }
-    if (!allowDetachedConsume && !isBindingOwnerCurrent(operationBindingKey, opAccountStamp, opAccountEpoch)) {
+    if (!allowDetachedConsume && !isBindingOwnerCurrent(operationBindingKey, opAccountStamp)) {
       return false;
     }
     const opSeq = ++operationSeqRef.current;
     operationInFlightRef.current = true;
     refreshSequenceRef.current += 1;
     setBusy(true);
-    setMutationError(opOwner, null, opAccountEpoch);
+    setMutationError(opOwner, null, opAccountStamp);
     try {
       const deleted = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.delete({ id: entry.id }, chatPin));
-      if (!isReadStillOwned(operationBindingKey, opAccountStamp) || accountReadEpochRef.current !== opAccountEpoch) {
+      if (!isDraftBindingStillOwned(operationBindingKey, opAccountStamp)) {
         return false;
       }
       if (!deleted) {
-        if (isBindingOwnerCurrent(operationBindingKey, opAccountStamp, opAccountEpoch)) {
+        if (isBindingOwnerCurrent(operationBindingKey, opAccountStamp)) {
           await refresh(operationBinding);
         }
         return false;
       }
-      if (isBindingOwnerCurrent(operationBindingKey, opAccountStamp, opAccountEpoch)) {
+      if (isBindingOwnerCurrent(operationBindingKey, opAccountStamp)) {
         setDraftSnapshot((current) => (
-          current.accountEpoch === opAccountEpoch && (current.ownerBinding?.key ?? null) === operationBindingKey
+          isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+          && (current.ownerBinding?.key ?? null) === operationBindingKey
             ? { ...current, entries: current.entries.filter((candidate) => candidate.id !== entry.id) }
             : current
         ));
-        setHighlightedIdForBinding(operationBindingKey, opAccountEpoch, (current) => current === entry.id ? null : current);
+        setHighlightedIdForBinding(operationBindingKey, opAccountStamp, (current) => current === entry.id ? null : current);
         setOpenEntryState((current) => (
-          current && current.entry.id === entry.id && current.ownerBindingKey === operationBindingKey && current.accountEpoch === opAccountEpoch
+          current
+          && current.entry.id === entry.id
+          && current.ownerBindingKey === operationBindingKey
+          && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
             ? null
             : current
         ));
@@ -1152,10 +1283,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     } catch (deleteError) {
       if (
         operationSeqRef.current === opSeq
-        && isReadStillOwned(operationBindingKey, opAccountStamp)
-        && accountReadEpochRef.current === opAccountEpoch
+        && isDraftBindingStillOwned(operationBindingKey, opAccountStamp)
       ) {
-        setMutationError(opOwner, draftErrorMessage(deleteError, "Could not delete this draft."), opAccountEpoch);
+        setMutationError(opOwner, draftErrorMessage(deleteError, "Could not delete this draft."), opAccountStamp);
       }
       return false;
     } finally {
@@ -1170,31 +1300,35 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     await runDraftOperation("Could not save this draft.", async ({ opOwner, opSeq }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
-        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)
+        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
       ) {
         return;
       }
       const updated = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.update({ id: entry.id, text }, chatPin));
-      if (!isReadStillOwned(operationBindingKey, opOwner.accountStamp) || accountReadEpochRef.current !== opOwner.accountEpoch) {
+      if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
         return;
       }
       if (!updated) {
         if (operationSeqRef.current === opSeq) {
-          setMutationError(opOwner, "That draft was taken on another machine.", opOwner.accountEpoch);
+          setMutationError(opOwner, "That draft was taken on another machine.", opOwner.accountStamp);
         }
-        if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)) {
+        if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
           await refresh(operationBinding);
           setOpenEntryState((current) => (
-            current && current.entry.id === entry.id && current.ownerBindingKey === operationBindingKey && current.accountEpoch === opOwner.accountEpoch
+            current
+            && current.entry.id === entry.id
+            && current.ownerBindingKey === operationBindingKey
+            && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
               ? null
               : current
           ));
         }
         return;
       }
-      if (!isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)) return;
+      if (!isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) return;
       setDraftSnapshot((current) => (
-        current.accountEpoch === opOwner.accountEpoch && (current.ownerBinding?.key ?? null) === operationBindingKey
+        isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+        && (current.ownerBinding?.key ?? null) === operationBindingKey
           ? {
               ...current,
               entries: current.entries.map((candidate) => (
@@ -1204,12 +1338,18 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           : current
       ));
       setOpenEntryState((current) => (
-        current && current.entry.id === entry.id && current.ownerBindingKey === operationBindingKey && current.accountEpoch === opOwner.accountEpoch
-          ? { entry: updated, ownerBindingKey: operationBindingKey, accountEpoch: opOwner.accountEpoch }
+        current
+        && current.entry.id === entry.id
+        && current.ownerBindingKey === operationBindingKey
+        && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
+          ? { entry: updated, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp }
           : current
       ));
       setEditTextState((current) => (
-        current && current.entryId === entry.id && current.ownerBindingKey === operationBindingKey && current.accountEpoch === opOwner.accountEpoch
+        current
+        && current.entryId === entry.id
+        && current.ownerBindingKey === operationBindingKey
+        && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
           ? { ...current, text: updated.text }
           : current
       ));
@@ -1227,21 +1367,24 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     await runDraftOperation("Could not send this draft.", async ({ opOwner }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
-        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)
+        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
       ) {
         return;
       }
       const result = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.sendNow({ id: entry.id }, chatPin));
-      if (!isReadStillOwned(operationBindingKey, opOwner.accountStamp) || accountReadEpochRef.current !== opOwner.accountEpoch) {
+      if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
         return;
       }
       if (!result.ok) {
         throw new Error(result.error?.trim() || "Could not send this draft.");
       }
-      if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)) {
+      if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
         await refresh(operationBinding);
         setOpenEntryState((current) => (
-          current && current.entry.id === entry.id && current.ownerBindingKey === operationBindingKey && current.accountEpoch === opOwner.accountEpoch
+          current
+          && current.entry.id === entry.id
+          && current.ownerBindingKey === operationBindingKey
+          && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
             ? null
             : current
         ));
@@ -1256,7 +1399,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     await runDraftOperation("Could not duplicate this draft.", async ({ opOwner, opSeq }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
-        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)
+        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
       ) {
         return;
       }
@@ -1268,7 +1411,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         modelId: entry.modelId,
         originSessionId: entry.originSessionId ?? null,
       }, chatPin));
-      if (!isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)) {
+      if (!isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
         return;
       }
       await refresh(operationBinding);
@@ -1278,8 +1421,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         && menuOpenRef.current
         && sameDraftsFullOwner(opOwner, readCurrentOwner())
       ) {
-        setOpenEntryState({ entry: created, ownerBindingKey: operationBindingKey, accountEpoch: opOwner.accountEpoch });
-        setEditTextState({ entryId: created.id, ownerBindingKey: operationBindingKey, accountEpoch: opOwner.accountEpoch, text: created.text });
+        setOpenEntryState({ entry: created, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp });
+        setEditTextState({ entryId: created.id, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp, text: created.text });
       }
     });
   }, [entriesOwnerBinding, isBindingOwnerCurrent, readCurrentOwner, refresh, runDraftOperation]);
@@ -1289,14 +1432,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     metaKey: boolean;
     ctrlKey: boolean;
   }): boolean => {
-    if (!effectiveMenuOpen) return false;
+    if (!effectiveMenuOpen || !menuOpenRef.current) return false;
     if (event.key === "Escape") {
       if (openEntry) {
         setOpenEntryState(null);
         setEditTextState(null);
         return true;
       }
-      setMenuOpen(false);
+      updateMenuOpen(false);
       return true;
     }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -1305,12 +1448,13 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       const direction = event.key === "ArrowDown" ? 1 : -1;
       const base = currentIndex >= 0 ? currentIndex : direction > 0 ? -1 : 0;
       const nextIndex = (base + direction + visibleEntries.length) % visibleEntries.length;
-      setHighlightedIdForBinding(currentBindingKey, accountReadEpoch, visibleEntries[nextIndex]?.id ?? null);
+      setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), visibleEntries[nextIndex]?.id ?? null);
       return true;
     }
     if (event.key === "Enter" && highlightedEntry) {
-      setOpenEntryState({ entry: highlightedEntry, ownerBindingKey: currentBindingKey, accountEpoch: accountReadEpoch });
-      setEditTextState({ entryId: highlightedEntry.id, ownerBindingKey: currentBindingKey, accountEpoch: accountReadEpoch, text: highlightedEntry.text });
+      const stamp = accountReadStamp();
+      setOpenEntryState({ entry: highlightedEntry, ownerBindingKey: currentBindingKey, accountStamp: stamp });
+      setEditTextState({ entryId: highlightedEntry.id, ownerBindingKey: currentBindingKey, accountStamp: stamp, text: highlightedEntry.text });
       return true;
     }
     if (event.key === "Backspace" && (event.metaKey || event.ctrlKey) && highlightedEntry) {
@@ -1318,7 +1462,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       return true;
     }
     return false;
-  }, [accountReadEpoch, currentBindingKey, effectiveMenuOpen, highlightedEntry, openEntry, remove, setHighlightedIdForBinding, visibleEntries]);
+  }, [currentBindingKey, effectiveMenuOpen, highlightedEntry, openEntry, remove, setHighlightedIdForBinding, updateMenuOpen, visibleEntries]);
 
   useImperativeHandle(ref, () => ({
     activate: () => {
@@ -1341,10 +1485,11 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   }), [handleMenuKeyDown, persistComposerDraft, refresh, remove, save]);
 
   const openDetail = useCallback((entry: DraftEntry) => {
-    setHighlightedIdForBinding(currentBindingKey, accountReadEpoch, entry.id);
-    setOpenEntryState({ entry, ownerBindingKey: currentBindingKey, accountEpoch: accountReadEpoch });
-    setEditTextState({ entryId: entry.id, ownerBindingKey: currentBindingKey, accountEpoch: accountReadEpoch, text: entry.text });
-  }, [accountReadEpoch, currentBindingKey, setHighlightedIdForBinding]);
+    const stamp = accountReadStamp();
+    setHighlightedIdForBinding(currentBindingKey, stamp, entry.id);
+    setOpenEntryState({ entry, ownerBindingKey: currentBindingKey, accountStamp: stamp });
+    setEditTextState({ entryId: entry.id, ownerBindingKey: currentBindingKey, accountStamp: stamp, text: entry.text });
+  }, [currentBindingKey, setHighlightedIdForBinding]);
 
   // The button reads only facts about the draft (empty or not), so it skips
   // the keystrokes that do not change them.
@@ -1422,7 +1567,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
               busy={busy}
               composerMachineBinding={entriesOwnerBinding}
               onBack={() => { setOpenEntryState(null); setEditTextState(null); }}
-              onClose={() => { setOpenEntryState(null); setEditTextState(null); setMenuOpen(false); }}
+              onClose={() => { setOpenEntryState(null); setEditTextState(null); updateMenuOpen(false); }}
               onSaveEdit={(entry, text) => { void saveEdit(entry, text); }}
               onAttach={(entry) => { void attach(entry); }}
               onSendNow={(entry) => { void sendNow(entry); }}
@@ -1431,7 +1576,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
                 onRequestSchedule(entry);
                 setOpenEntryState(null);
                 setEditTextState(null);
-                setMenuOpen(false);
+                updateMenuOpen(false);
               } : undefined}
             />
           ) : (
@@ -1445,7 +1590,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
                   <button
                     type="button"
                     className="rounded-md px-1.5 py-1 font-sans text-[10px] text-muted-fg/45 transition-colors hover:bg-fg/[0.05] hover:text-fg/70"
-                    onClick={() => setMenuOpen(false)}
+                    onClick={() => updateMenuOpen(false)}
                   >
                     Close
                   </button>
@@ -1494,7 +1639,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
                         "group flex cursor-default items-center gap-2.5 rounded-xl px-2.5 py-2 transition-colors",
                         highlighted ? "bg-fg/[0.075]" : "hover:bg-fg/[0.04]",
                       )}
-                      onMouseMove={() => setHighlightedIdForBinding(currentBindingKey, accountReadEpoch, entry.id)}
+                      onMouseMove={() => setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), entry.id)}
                     >
                       {imageAttachment ? (
                         <DraftImageThumbnail
