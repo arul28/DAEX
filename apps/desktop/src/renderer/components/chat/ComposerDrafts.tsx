@@ -26,6 +26,7 @@ import {
   type OpenProjectBinding,
 } from "../../../shared/types";
 import { isRemoteCallNotSentError } from "../../../shared/runtimeErrors";
+import { useReadRetryOnReconnect } from "../../state/projectMachines";
 import { cn } from "../ui/cn";
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import { SmartTooltip } from "../ui/SmartTooltip";
@@ -91,7 +92,7 @@ type HeldDraftEdit = {
   base: DraftEntry;
   text: string;
   /** Why even the original text may no longer be saved. */
-  retainFor?: "write" | "missing" | "claim" | undefined;
+  retainFor?: "write" | "missing" | { claim: number } | undefined;
   /** The full composer owner (machine, chat, scope, lane) the edit belongs to. */
   ownerKey: string;
   ownerBindingKey: string | null;
@@ -121,6 +122,9 @@ function withHeldEdit(held: Record<string, HeldDraftEdit>, key: string, value: H
 // draft id. A returning pane also sees recoveries that arrive after remount.
 type HeldEdits = Record<string, HeldDraftEdit>;
 const useHeldEdits = create<HeldEdits>(() => ({}));
+// A replacement pane can have a list read in flight when a claim fails.
+// Only reads started after that failure can settle its outcome.
+let lastUnconfirmedClaim = 0;
 
 function setHeldEdits(update: (current: HeldEdits) => HeldEdits): void {
   useHeldEdits.setState(update, true);
@@ -753,11 +757,13 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const editMatchesSavedText = liveOpenEntry?.text === editText;
   const openLiveState: DraftLiveState = !openEntry
     ? "current"
-    : missingEntryId === openEntry.id || (!liveOpenEntry && !busy)
-      ? "gone"
-      : liveOpenEntry && liveOpenEntry.text !== openEntry.text && !editMatchesSavedText
-        ? "changed"
-        : "current";
+    : typeof openEntryState?.retainFor === "object"
+      ? "unconfirmed"
+      : missingEntryId === openEntry.id || (!liveOpenEntry && !busy)
+        ? "gone"
+        : liveOpenEntry && liveOpenEntry.text !== openEntry.text && !editMatchesSavedText
+          ? "changed"
+          : "current";
   // Once the host confirms a deletion, reverting an edit to its starting
   // text is still an edit. Keep it through Back, dismissal and unmount.
   useLayoutEffect(() => {
@@ -775,8 +781,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     if (!openEntry || !liveOpenEntry) return;
     // A pane can reopen before the previous pane's write settles. Its list
     // may still show the very version being claimed or overwritten.
-    if (openEntryState?.retainFor && (busy || !listLoadedForOwner
-      || (openEntryState.retainFor !== "claim" && sameDraftVersion(liveOpenEntry, openEntry)))) return;
+    if (typeof openEntryState?.retainFor === "object") return;
+    if (openEntryState?.retainFor && (busy || !listLoadedForOwner || sameDraftVersion(liveOpenEntry, openEntry))) return;
     if (liveOpenSignature === openEntrySignature && !openEntryState?.retainFor) return;
     if (openEditDirty && liveOpenEntry.text !== openEntry.text && !editMatchesSavedText) return;
     setOpenEntryState((current) => (
@@ -864,8 +870,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     if (busy || !listLoadedForOwner || !entries.length || !Object.keys(heldEdits).length) return;
     const matches = Object.entries(heldEdits).filter(([, held]) => (
       held.ownerKey === currentOwnerKey
+      && typeof held.retainFor !== "object"
       && entries.some((entry) => entry.id === held.base.id && entry.text === held.text
-        && !(held.retainFor && held.retainFor !== "claim" && sameDraftVersion(entry, held.base)))
+        && !(held.retainFor && sameDraftVersion(entry, held.base)))
     ));
     if (!matches.length) return;
     setHeldEdits((current) => {
@@ -918,6 +925,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       : current);
   }, [currentOwnerKey, effectiveMenuOpen, hasUnsavedEdit, highlightedEntry, mutationErrorEntry, openEntry, openEditDirty, heldEdits]);
 
+  const { begin: beginListRead, retryKey: listRetryKey } = useReadRetryOnReconnect(composerMachineBinding);
   const refresh = useCallback(async (
     bindingOverride?: OpenProjectBinding | null,
   ) => {
@@ -928,6 +936,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const readStamp = accountReadStamp();
     if (!isBindingOwnerCurrent(capturedKey, readStamp)) return;
     const sequence = ++refreshSequenceRef.current;
+    const claimsThrough = lastUnconfirmedClaim;
+    const retryOnReconnect = beginListRead();
     try {
       const next = await withChatPin(capturedBinding, (chatPin) => window.ade.agentChat.drafts.list(chatPin));
       if (sequence !== refreshSequenceRef.current) return;
@@ -937,6 +947,28 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         ownerBinding: capturedBinding,
         accountStamp: readStamp,
       });
+      if (claimsThrough) {
+        const ownerKey = latestOwnerKeyRef.current;
+        const confirms = (edit: Pick<HeldDraftEdit, "ownerKey" | "ownerBindingKey" | "accountStamp" | "retainFor">) =>
+          typeof edit.retainFor === "object" && edit.retainFor.claim <= claimsThrough
+          && edit.ownerKey === ownerKey && edit.ownerBindingKey === capturedKey
+          && isDraftBindingStillOwned(capturedKey, edit.accountStamp);
+        const savedRow = (id: string) => next.find((row) => row.id === id);
+        setOpenEntryState((open) => open && confirms(open)
+          ? { ...open, retainFor: savedRow(open.entry.id)?.text === open.entry.text ? undefined : "missing" }
+          : open);
+        setHeldEdits((current) => {
+          let result = current;
+          for (const [key, held] of Object.entries(current)) {
+            if (!confirms(held)) continue;
+            const saved = savedRow(held.base.id);
+            result = saved && held.text === saved.text
+              ? withoutHeldEdit(result, key)
+              : withHeldEdit(result, key, { ...held, retainFor: saved?.text === held.base.text ? undefined : "missing" });
+          }
+          return result;
+        });
+      }
       // No pick falls back to the first row on screen (`highlightedEntry`).
       setHighlightedIdForBinding(capturedKey, readStamp, (current) => (
         current && next.some((entry) => entry.id === current)
@@ -952,9 +984,10 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         return;
       }
       if (sequence !== refreshSequenceRef.current || !isDraftBindingStillOwned(capturedKey, readStamp)) return;
+      retryOnReconnect(refreshError);
       setListError(capturedKey, draftErrorMessage(refreshError, "Could not load drafts."), readStamp);
     }
-  }, [isBindingOwnerCurrent, setHighlightedIdForBinding, setListError]);
+  }, [beginListRead, isBindingOwnerCurrent, setHighlightedIdForBinding, setListError]);
 
   // Dismiss body-portaled Drafts menu when parked or when composer ownership
   // changes so a hidden project or another chat never sees a stale detail sheet.
@@ -1039,7 +1072,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
 
   useEffect(() => {
     if (active && draftsVisible) void refresh();
-  }, [active, remoteAccountReadEpoch, currentBindingKey, draftsVisible, refresh]);
+  }, [active, remoteAccountReadEpoch, currentBindingKey, draftsVisible, listRetryKey, refresh]);
 
   useEffect(() => {
     if (!saveReceiptVisible) return;
@@ -1507,7 +1540,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       // A claim deletes before replying. Capture the last visible version
       // under the initiating owner, even if this pane later unmounts.
       const ownerKey = draftsOwnerStorageKey(opOwner);
-      const keepRecovery = (base: DraftEntry, retainFor: "claim" | "missing") => {
+      const keepRecovery = (base: DraftEntry, retainFor: "missing" | { claim: number }) => {
         if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) return;
         const open = latestOpenEntryStateRef.current;
         if (open?.ownerKey === ownerKey && open.entry.id === base.id) {
@@ -1533,8 +1566,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       } catch (claimError) {
         if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) return;
         if (isRemoteCallNotSentError(claimError)) throw claimError;
-        // Remove the pre-claim snapshot before exposing recovery. Only a
-        // fresh read can confirm the row still exists. Never retry a delete.
+        // The request itself may never have arrived. Keep text accessible
+        // but withhold Save as new until a fresh list confirms deletion.
+        keepRecovery(entry, { claim: ++lastUnconfirmedClaim });
         const canRefresh = operationSeqRef.current === opSeq && isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp);
         if (canRefresh) {
           setDraftSnapshot((current) => (current.ownerBinding?.key ?? null) === operationBindingKey
@@ -1543,9 +1577,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             : current);
           void refresh(operationBinding);
         }
-        // A replacement pane can still be showing a pre-claim list.
-        keepRecovery(entry, canRefresh ? "claim" : "missing");
-        throw new Error("DAEX could not confirm whether the draft opened. Check Drafts before saving a new copy.");
+        throw new Error("Opening the draft was interrupted. Your text is still in Drafts.");
       }
       if (!canRunCompensatingDraftWrite(operationBindingKey, opOwner.accountStamp)) {
         return;
@@ -2522,6 +2554,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
               busy={busy}
               busyAction={busyAction}
               liveState={openLiveState}
+              onCheckDrafts={() => {
+                void runDraftOperation("Could not check Drafts.", "load", async () => { await refresh(); });
+              }}
               latestEntry={openLiveState === "changed" && liveOpenEntry ? liveOpenEntry : null}
               openBlockedReason={composerOccupied
                 ? COMPOSER_NOT_EMPTY_MESSAGE
@@ -2657,6 +2692,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
                       <DetachedEditRow
                         key={held.base.id}
                         id={held.base.id}
+                        unconfirmed={typeof held.retainFor === "object"}
                         text={held.text}
                         onPreview={() => openDetail(held.base)}
                         onDiscard={() => setHeldEdits((current) => withoutHeldEdit(current, heldEditKey(held.ownerKey, held.base.id)))}

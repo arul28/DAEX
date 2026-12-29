@@ -31,7 +31,7 @@ import {
 export type DraftBusyAction = "save-edit" | "attach" | "send" | "duplicate" | "delete" | "save-composer" | "load";
 
 /** How the opened copy compares to the list the runtime last sent. */
-export type DraftLiveState = "current" | "changed" | "gone";
+export type DraftLiveState = "current" | "changed" | "gone" | "unconfirmed";
 
 export type DraftDetailPanelProps = {
   entry: DraftEntry;
@@ -43,6 +43,7 @@ export type DraftDetailPanelProps = {
   busy: boolean;
   busyAction: DraftBusyAction | null;
   liveState: DraftLiveState;
+  onCheckDrafts: () => void;
   /**
    * The newer version when another device changed this row's text; null
    * otherwise. "Replace with mine" saves over exactly this version.
@@ -90,6 +91,7 @@ export function DraftDetailPanel({
   busy,
   busyAction,
   liveState,
+  onCheckDrafts,
   latestEntry,
   openBlockedReason,
   composerMachineBinding,
@@ -106,6 +108,7 @@ export function DraftDetailPanel({
   onSchedule,
 }: DraftDetailPanelProps) {
   const gone = liveState === "gone";
+  const unconfirmed = liveState === "unconfirmed";
   // Replace targets exactly the version shown, including its schedule.
   const saved = latestEntry ?? entry;
   const scheduled = !gone && isScheduledEntry(saved);
@@ -141,13 +144,13 @@ export function DraftDetailPanel({
   const openReason = !attachable
     ? null
     : savedOnlyReason ?? openBlockedReason;
-  const canSave = dirty && !gone && !busy;
+  const canSave = dirty && !gone && !unconfirmed && !busy;
   const copyBlockedReason = imagesElsewhere
     ? "These images are on the computer where this draft was made. Connect to it, or copy the text."
     : null;
   const offerCopy = gone || (dirty && latestEntry !== null);
   const canSaveAsNew = offerCopy && !busy && (text.trim().length > 0 || images.length > 0) && copyBlockedReason === null;
-  const canOpen = attachable && openReason === null && !busy;
+  const canOpen = attachable && !unconfirmed && openReason === null && !busy;
 
   // These buttons disable during the request. Return focus before they do
   // so the next keystroke still reaches the editor, including Escape.
@@ -192,7 +195,9 @@ export function DraftDetailPanel({
       // A held shortcut repeats: only the first press acts.
       if (event.repeat) return;
       // A second Save after a conflict must not silently mean Replace.
-      if (latestEntry && !gone) {
+      if (unconfirmed) {
+        if (!busy) onCheckDrafts();
+      } else if (latestEntry && !gone) {
         event.currentTarget.querySelector<HTMLElement>("[data-draft-latest-version]")?.focus();
       } else if (canSave) onSaveEdit(saved, text);
       else if (canSaveAsNew) onSaveAsNew(entry, text);
@@ -207,7 +212,7 @@ export function DraftDetailPanel({
   };
 
   const secondaryButton = "inline-flex h-7 items-center gap-1.5 rounded-lg px-2 font-sans text-[11px] text-fg/70 transition-colors hover:bg-fg/[0.06] hover:text-fg/85 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent";
-  const footerReason = offerCopy
+  const footerReason = unconfirmed ? null : offerCopy
     ? copyBlockedReason
     : attachable
       ? (canOpen || busy ? null : openReason)
@@ -265,7 +270,18 @@ export function DraftDetailPanel({
           )}
         />
 
-        {gone ? (
+        {unconfirmed ? (
+          <Banner
+            layout="inline"
+            style={{ marginTop: 6 }}
+            model={{
+              id: `draft-unconfirmed-${entry.id}`,
+              tone: "warning",
+              title: "The original draft may still be saved.",
+              detail: "Copy your text now or check Drafts when the computer reconnects.",
+            }}
+          />
+        ) : gone ? (
           <Banner
             layout="inline"
             style={{ marginTop: 6 }}
@@ -301,7 +317,7 @@ export function DraftDetailPanel({
 
         <div className="mt-1.5 flex min-h-6 flex-wrap items-center gap-1 font-sans text-[10px] text-muted-fg/50">
           {dirty && !gone ? <span className="mr-1 text-amber-200/75">Unsaved changes</span> : null}
-          {dirty && !gone ? (
+          {dirty && !gone && !unconfirmed ? (
             <button type="button" className="rounded-md px-1.5 py-0.5 hover:bg-fg/[0.05] hover:text-fg/75" onClick={onDiscardEdit}>
               Discard
             </button>
@@ -427,6 +443,11 @@ export function DraftDetailPanel({
           </div>
         ) : null}
         <div className="flex flex-wrap items-center gap-1">
+          {unconfirmed ? (
+            <button type="button" className={secondaryButton} disabled={busy} {...editorAction(onCheckDrafts)}>
+              {busyAction === "load" ? "Checking…" : "Check Drafts"}
+            </button>
+          ) : null}
           {offerCopy ? (
             <button
               type="button"
@@ -439,7 +460,7 @@ export function DraftDetailPanel({
               {busyAction === "duplicate" ? "Saving…" : "Save as new draft"}
             </button>
           ) : null}
-          {!gone && (dirty || busyAction === "save-edit") ? (
+          {!unconfirmed && !gone && (dirty || busyAction === "save-edit") ? (
             <button
               type="button"
               disabled={!canSave}
@@ -453,7 +474,7 @@ export function DraftDetailPanel({
               {busyAction === "save-edit" ? "Saving…" : latestEntry ? "Replace with mine" : "Save changes"}
             </button>
           ) : null}
-          {!offerCopy ? (
+          {!unconfirmed && !offerCopy ? (
             <button
               type="button"
               disabled={busy || savedOnlyReason !== null || copyBlockedReason !== null}
@@ -465,7 +486,7 @@ export function DraftDetailPanel({
               Duplicate
             </button>
           ) : null}
-          {onSchedule ? (
+          {!unconfirmed && onSchedule ? (
             <button
               type="button"
               disabled={busy || savedOnlyReason !== null || copyBlockedReason !== null}
@@ -489,7 +510,7 @@ export function DraftDetailPanel({
               {busyAction === "send" ? "Sending…" : "Send now"}
             </button>
           ) : null}
-          {attachable ? (
+          {!unconfirmed && attachable ? (
             <button
               type="button"
               // Stays clickable when blocked so a click explains why; the

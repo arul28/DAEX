@@ -223,11 +223,13 @@ export function DraftListRow({
  */
 export function DetachedEditRow({
   id,
+  unconfirmed,
   text,
   onPreview,
   onDiscard,
 }: {
   id: string;
+  unconfirmed: boolean;
   text: string;
   onPreview: () => void;
   onDiscard: () => void;
@@ -251,7 +253,7 @@ export function DetachedEditRow({
       >
         <div className="truncate font-sans text-[11.5px] leading-5 text-fg/82">{label}</div>
         <div className="truncate font-mono text-[9.5px] leading-4 text-amber-200/70">
-          Open to copy the text or save it as a new draft.
+          {unconfirmed ? "Open to check the original or copy the text." : "Open to copy the text or save it as a new draft."}
         </div>
       </button>
       <button
