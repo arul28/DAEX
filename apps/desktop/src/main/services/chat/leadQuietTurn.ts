@@ -1,6 +1,6 @@
 import type { AgentChatEvent, AgentChatEventMetadata, AgentChatProvider } from "../../../shared/types/chat";
 import { ctoTurnReadsNewMessage } from "./ctoQuietTurn";
-import { commandIsOnlyLeadStatus } from "./readOnlyShellCommand";
+import { commandEndsWithLeadNoReply, commandIsOnlyLeadStatus } from "./readOnlyShellCommand";
 
 /** What a Codex command event has as its text when Codex sent none: every piece of output, and an item with no command. */
 export const COMMAND_WITHOUT_TEXT = "command";
@@ -32,6 +32,10 @@ export type LeadWakeTurn = {
   held: { text: string; message: string } | null;
   /** Commands and helpers this turn started that still run: what comes of them can be news. */
   runningWork: Set<string>;
+  /** Commands whose own trailing `chat no-reply` ended this turn: their exit is not later work. */
+  noReplyInvokers: Set<string>;
+  /** Command keys seen running before any command text: a provider can send the text with a later event. */
+  unjudgedCommands: Set<string>;
   /** The Lead's own words to DAEX that still run. */
   housekeeping: Set<string>;
   /** The text each running command was last judged by: a provider can repeat it with every piece of output. */
@@ -50,6 +54,8 @@ export function newLeadWakeTurn(): LeadWakeTurn {
     lastMessageReply: "",
     held: null,
     runningWork: new Set(),
+    noReplyInvokers: new Set(),
+    unjudgedCommands: new Set(),
     housekeeping: new Set(),
     judged: new Map(),
   };
@@ -95,14 +101,54 @@ function asLeadInternalEvent(event: AgentChatEvent): AgentChatEvent {
  */
 function judgeLeadCommand(wake: LeadWakeTurn, key: string, text: string): void {
   if (!text.trim() || text === COMMAND_WITHOUT_TEXT) {
-    if (!wake.housekeeping.has(key)) wake.runningWork.add(key);
+    if (!wake.noReplyInvokers.has(key) && !wake.housekeeping.has(key)) {
+      wake.runningWork.add(key);
+      // Output deltas repeat a running command without its text (Codex sends `command`);
+      // only a command whose text was never seen is unjudged.
+      if (!wake.judged.has(key)) wake.unjudgedCommands.add(key);
+    }
     return;
   }
-  if (wake.judged.get(key) === text) return;
+  if (wake.judged.get(key) === text) {
+    wake.unjudgedCommands.delete(key);
+    return;
+  }
   wake.judged.set(key, text);
+  wake.unjudgedCommands.delete(key);
+  // A command that invoked this turn's trailing no-reply stays no news when its text repeats.
+  if (wake.noReplyInvokers.has(key) && commandEndsWithLeadNoReply(text)) {
+    wake.runningWork.delete(key);
+    wake.housekeeping.delete(key);
+    return;
+  }
+  wake.noReplyInvokers.delete(key);
   const isOwnWords = commandIsOnlyLeadStatus(text);
   (isOwnWords ? wake.housekeeping : wake.runningWork).add(key);
   (isOwnWords ? wake.runningWork : wake.housekeeping).delete(key);
+}
+
+/**
+ * The Lead's `daex chat no-reply` went through: a running command whose own
+ * last step is that no-reply (with only housekeeping after it) has nothing
+ * left to report when it exits, so its exit is not news. Only an unambiguous
+ * invoker is claimed: when a status-only command could be the caller or two
+ * running commands could be, nothing is claimed and the turn stays fail-safe.
+ */
+export function noteLeadNoReplyInvoked(wake: LeadWakeTurn): void {
+  const candidates = [...wake.runningWork].filter((key) => {
+    if (wake.unjudgedCommands.has(key)) return true;
+    const text = wake.judged.get(key);
+    return Boolean(text) && commandEndsWithLeadNoReply(text!);
+  });
+  const statusInvokerRunning = [...wake.housekeeping].some((key) => {
+    const text = wake.judged.get(key);
+    return Boolean(text) && commandEndsWithLeadNoReply(text!);
+  });
+  if (candidates.length !== 1 || statusInvokerRunning) return;
+  const [key] = candidates;
+  wake.runningWork.delete(key);
+  wake.unjudgedCommands.delete(key);
+  wake.noReplyInvokers.add(key);
 }
 
 /**
@@ -123,11 +169,15 @@ function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {
   if (event.type === "command") {
     const runs = event.status === "running";
     // One that this turn never saw run is no news when it ends.
-    if (runs || wake.housekeeping.has(key) || wake.runningWork.has(key)) judgeLeadCommand(wake, key, event.command);
+    if (runs || wake.housekeeping.has(key) || wake.runningWork.has(key) || wake.noReplyInvokers.has(key)) {
+      judgeLeadCommand(wake, key, event.command);
+    }
     if (runs) return false;
   }
   wake.judged.delete(key);
+  wake.unjudgedCommands.delete(key);
   if (wake.housekeeping.delete(key)) return false;
+  if (wake.noReplyInvokers.delete(key)) return false;
   return wake.runningWork.delete(key);
 }
 

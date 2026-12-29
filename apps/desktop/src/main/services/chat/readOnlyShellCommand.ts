@@ -24,7 +24,7 @@ import { argvAlwaysShowsHelp } from "../../../../../ade-cli/src/cliHelpFlag";
 import { looksLikeSocketPathOverride } from "../../../../../ade-cli/src/lib/cliGlobalArgs";
 import { isPathInside } from "../shared/pathCompare";
 import { DATA_FOLDER_NAMES, ShellFolders, TooManyPlacesError } from "./shellFolders";
-import { argumentsFromCmd, lineForGitBash, FOLDER_PROGRAMS, posixShellRunsCli, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment } from "./shellWords";
+import { argumentsFromCmd, lineForGitBash, FOLDER_PROGRAMS, posixShellRunsCli, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment, type Word } from "./shellWords";
 
 /**
  * `cwd` is the folder the command runs in. A link, a repository inside the
@@ -1144,37 +1144,243 @@ export function shellInvocationIsReadOnly(
     && (platform !== "win32" || cmdLineIsReadOnly(script, options));
 }
 
+/** A Lead's own report command: `chat no-reply`, or housekeeping (`chat note`, `chat lead-update`, a ledger record). */
+type LeadStatusCommand = "no-reply" | "other";
+
+/** Whether a command segment is one of the Lead's own reports to DAEX. */
+function leadStatusCommand(words: Segment, dialect: ReadOnlyShellDialect): LeadStatusCommand | null {
+  const [cli, group, verb] = words;
+  if (programName(cli) !== "ade") return null;
+  if (cli!.text.startsWith("$") && (dialect === "bash" ? !posixShellRunsCli(cli!) : powerShellMayRunOther(words))) return null;
+  if (group?.text === "chat") {
+    if (verb?.text === "no-reply") return "no-reply";
+    if (verb?.text === "note" || verb?.text === "lead-update") return "other";
+  }
+  if (group?.text === "ledger" && (verb?.text === "record" || verb?.text === "log" || verb?.text === "add" || verb?.text === "update")) {
+    return "other";
+  }
+  return null;
+}
+
+/** The script a shell wrapper runs and the dialect that runs it, or null when its flags or script cannot be trusted. */
+function shellRunScript(run: { shell: string; words: Word[] }): { script: string; dialect: ReadOnlyShellDialect } | null {
+  const flags = run.words.slice(0, -1).map((word) => word.text);
+  const inner = run.words.at(-1);
+  const posix = POSIX_SHELLS.has(run.shell);
+  if (!inner || inner.unsafe || !flags.length || !(posix ? posixShellRunsScript(flags) : powerShellRunsScript(flags))) return null;
+  return { script: inner.text, dialect: posix ? "bash" : "powershell" };
+}
+
+type LeadStatusReading =
+  | { script: string; dialect: ReadOnlyShellDialect }
+  | { cmd: Segment[] };
+
+/** The first word and the rest of a wrapper line, without Bash eating Windows path backslashes. */
+function wrapperStart(command: string): { word: string; rest: string } | null {
+  const line = command.trimStart();
+  const quote = line[0] === '"' || line[0] === "'" ? line[0] : null;
+  if (quote) {
+    const end = line.indexOf(quote, 1);
+    if (end < 0) return null;
+    const rest = line.slice(end + 1);
+    if (rest.trim() && !/^\s/.test(rest)) return null;
+    return { word: line.slice(1, end), rest: rest.trimStart() };
+  }
+  const match = /^(\S+)(\s[\s\S]*)$/.exec(line);
+  if (!match) return null;
+  return { word: match[1]!, rest: match[2]!.trimStart() };
+}
+
 /**
- * Whether a command, as a provider reports it, is nothing but a Lead's own
- * `chat no-reply`, `chat note` or `chat lead-update`: an optional `cd <path>` first, then one or
- * more of them, all joined by `&&`. A shell wrapper (`/bin/zsh -lc '…'`, which
- * Codex puts around every command) is opened. Any other operator, a
- * redirection, a substitution, another program or a line that can't be read is
- * a no. With no wrapper on Windows the shell is not known (Copilot runs
- * PowerShell, where the `\` of `C:\; npm test` escapes nothing), so the line
- * must be a yes in Bash and in PowerShell.
+ * A Windows wrapper that the PowerShell splitter above refuses because its
+ * script holds `"` (which Windows PowerShell passes to an inner program
+ * unescaped). Keep the wrapper's first word raw (Bash would eat Windows path
+ * backslashes) and read the rest as Bash keeps its quotes; callers check the
+ * script both as written and with every `"` taken out, so a quote that would
+ * become another command after PowerShell drops it is refused.
  */
-export function commandIsOnlyLeadStatus(command: string, platform: NodeJS.Platform = process.platform): boolean {
+function shellWrapperWithQuotes(command: string): { script: string; dialect: ReadOnlyShellDialect } | null {
+  const start = wrapperStart(command);
+  if (!start) return null;
+  const shell = programName({ text: start.word, unsafe: false }, TRUSTED_WINDOWS_SHELL);
+  if (!shell || (!POSIX_SHELLS.has(shell) && !POWERSHELLS.has(shell))) return null;
+  const segments = splitCommand(`${shell} ${start.rest}`, "bash");
+  const words = segments?.length === 1 ? segments[0]! : null;
+  if (!words || words.piped || words.joined !== undefined) return null;
+  return shellRunScript({ shell, words: words.slice(1) });
+}
+
+/** Commands a `cmd.exe` line runs for Lead-status checks: double quotes group, single quotes are letters, `^` escapes. */
+function splitForCmdStatus(command: string): Segment[] | null {
+  // `%NAME%` expands before cmd splits the line, so its value can inject a command after no-reply.
+  if (/%[^%\s:]+(:([~*][^%]*|[^%]*=[^%]*)?)?%/.test(command)) return null;
+  const segments: Segment[] = [];
+  let words: Segment = [];
+  let word = "";
+  let wordStarted = false;
+  let quoted = false;
+  const endWord = (): void => {
+    if (!wordStarted) return;
+    words.push({ text: word, unsafe: words.length === 0 && word.startsWith("$") });
+    word = "";
+    wordStarted = false;
+  };
+  const endSegment = (): void => {
+    endWord();
+    if (words.length > 0) segments.push(words);
+    words = [];
+  };
+  for (let i = 0; i < command.length; i += 1) {
+    const char = command[i]!;
+    if (char === '"') {
+      quoted = !quoted;
+      wordStarted = true;
+      continue;
+    }
+    if (quoted) {
+      word += char;
+      continue;
+    }
+    if (char === "^") {
+      const next = command[i + 1];
+      if (!next || next === "\n" || next === "\r") return null;
+      word += next;
+      wordStarted = true;
+      i += 1;
+      continue;
+    }
+    if (char === "\r" || char === "\n") {
+      if (char === "\r" && command[i + 1] === "\n") i += 1;
+      endSegment();
+      continue;
+    }
+    if (char === "&") {
+      const prev = command[i - 1] ?? "";
+      const digit = command[i + 1] ?? "";
+      const after = command[i + 2] ?? "";
+      // `2>&1` and `>&2` duplicate a stream; they are not command separators.
+      if (prev === ">" && (digit === "1" || digit === "2") && (!after || /[\s&|]/.test(after))) {
+        word += char;
+        wordStarted = true;
+        continue;
+      }
+      if (digit === "&") i += 1;
+      endSegment();
+      continue;
+    }
+    if (char === "|") {
+      if (command[i + 1] === "|") i += 1;
+      endSegment();
+      continue;
+    }
+    if (char === ">") {
+      // `2>&1` and `>&2` duplicate a stream; they are not command separators.
+      const stream = /^>&[12](?=[\s&|]|$)/.exec(command.slice(i));
+      if (stream) {
+        word += stream[0];
+        wordStarted = true;
+        i += stream[0].length - 1;
+        continue;
+      }
+      return null;
+    }
+    if (char === "<") return null;
+    if (char === " " || char === "\t") {
+      endWord();
+      continue;
+    }
+    word += char;
+    wordStarted = true;
+  }
+  if (quoted) return null;
+  endSegment();
+  return segments;
+}
+
+/** The scripts a command line runs, in the dialect that runs each, or null when a shell wrapper cannot be trusted. */
+function leadStatusScripts(command: string, platform: NodeJS.Platform): LeadStatusReading[] | null {
   const run = shellInvocation(command, platform === "win32" ? "powershell" : "bash", platform);
   if (run) {
-    const flags = run.words.slice(0, -1).map((word) => word.text);
-    const inner = run.words.at(-1);
-    const posix = POSIX_SHELLS.has(run.shell);
-    if (!inner || inner.unsafe || !flags.length || !(posix ? posixShellRunsScript(flags) : powerShellRunsScript(flags))) return false;
-    return scriptIsOnlyLeadStatus(inner.text, posix ? "bash" : "powershell");
+    const script = shellRunScript(run);
+    return script ? [script] : null;
   }
-  return scriptIsOnlyLeadStatus(command, "bash") && (platform !== "win32" || scriptIsOnlyLeadStatus(command, "powershell"));
+  if (platform === "win32") {
+    const wrapped = shellWrapperWithQuotes(command);
+    if (wrapped) {
+      const readings: LeadStatusReading[] = [wrapped];
+      if (wrapped.script.includes('"')) readings.push({ ...wrapped, script: wrapped.script.replace(/"/g, "") });
+      return readings;
+    }
+    const cmd = splitForCmdStatus(command);
+    if (!cmd) return null;
+    return [{ script: command, dialect: "bash" }, { script: command, dialect: "powershell" }, { cmd }];
+  }
+  return [{ script: command, dialect: "bash" }];
+}
+
+/** Whether every segment is one of the Lead's own reports, with an optional single leading `cd`. */
+function reportsAreOnlyLeadStatus(segments: Segment[], dialect: ReadOnlyShellDialect): boolean {
+  if (segments.length === 0) return false;
+  const reports = segments[0]?.[0]?.text === "cd" && segments[0].length === 2 ? segments.slice(1) : segments;
+  return reports.length > 0 && reports.every((words) => leadStatusCommand(words, dialect) !== null);
+}
+
+/**
+ * Whether a command, as a provider reports it, is nothing but a Lead's own
+ * reports (`chat no-reply`, `chat note`, `chat lead-update` or a `ledger`
+ * record): an optional `cd <path>` first, then one or more of them, joined by
+ * `&&`, `;` or a newline. A shell wrapper (`/bin/zsh -lc '…'`, which Codex puts
+ * around every command) is opened. Any other operator, a redirection, a
+ * substitution, another program or a line that can't be read is a no. With no
+ * wrapper on Windows the shell is not known (Copilot runs PowerShell, where the
+ * `\` of `C:\; npm test` escapes nothing), so the line must be a yes in Bash
+ * and in PowerShell.
+ */
+export function commandIsOnlyLeadStatus(command: string, platform: NodeJS.Platform = process.platform): boolean {
+  const scripts = leadStatusScripts(command, platform);
+  return scripts !== null && scripts.every((reading) => (
+    "cmd" in reading
+      ? reportsAreOnlyLeadStatus(reading.cmd, "bash")
+      : scriptIsOnlyLeadStatus(reading.script, reading.dialect)
+  ));
+}
+
+/**
+ * Whether a command's own last step is a Lead's `chat no-reply`, with only
+ * housekeeping reports after it (`chat note`, `chat lead-update`, a ledger
+ * record, another no-reply). Whatever came before it ran before the no-reply
+ * was called, and nothing is left after it that could be news: the command's
+ * own exit is not later work. A shell wrapper is opened the same way as
+ * `commandIsOnlyLeadStatus`.
+ */
+export function commandEndsWithLeadNoReply(command: string, platform: NodeJS.Platform = process.platform): boolean {
+  const scripts = leadStatusScripts(command, platform);
+  return scripts !== null && scripts.every((reading) => (
+    "cmd" in reading ? cmdEndsWithLeadNoReply(reading.cmd) : scriptEndsWithLeadNoReply(reading.script, reading.dialect)
+  ));
 }
 
 function scriptIsOnlyLeadStatus(script: string, dialect: ReadOnlyShellDialect): boolean {
   if (/[<>]/.test(script)) return false;
-  const segments = splitCommand(script, dialect) ?? [];
-  if (segments.some((words, index) => words.piped || words.joined !== (index ? "&&" : undefined))) return false;
-  const reports = segments[0]?.[0]?.text === "cd" && segments[0].length === 2 ? segments.slice(1) : segments;
-  return reports.length > 0 && reports.every((words) => {
-    const [cli, group, verb] = words;
-    if (programName(cli) !== "ade") return false;
-    if (cli!.text.startsWith("$") && (dialect === "bash" ? !posixShellRunsCli(cli!) : powerShellMayRunOther(words))) return false;
-    return group?.text === "chat" && (verb?.text === "no-reply" || verb?.text === "note" || verb?.text === "lead-update");
-  });
+  const segments = splitCommand(script, dialect);
+  if (!segments || segments.length === 0) return false;
+  // Sequential reports only: `&&`, `;` or a newline between them, never a pipe or `||`.
+  if (segments.some((words, index) => words.piped || words.joined === "||" || (index === 0 && words.joined !== undefined))) return false;
+  return reportsAreOnlyLeadStatus(segments, dialect);
+}
+
+function cmdEndsWithLeadNoReply(segments: Segment[]): boolean {
+  const noReply = segments.findIndex((words) => leadStatusCommand(words, "bash") === "no-reply");
+  if (noReply < 0) return false;
+  return segments.slice(noReply + 1).every((words) => leadStatusCommand(words, "bash") !== null);
+}
+
+function scriptEndsWithLeadNoReply(script: string, dialect: ReadOnlyShellDialect): boolean {
+  const segments = splitCommand(script, dialect);
+  if (!segments || segments.length === 0) return false;
+  // The first no-reply is the one that can silence the turn: real work or a
+  // non-housekeeping command after it (even before a later no-reply) is news.
+  const noReply = segments.findIndex((words) => leadStatusCommand(words, dialect) === "no-reply");
+  if (noReply < 0 || segments[noReply]!.piped) return false;
+  return segments.slice(noReply + 1).every((words) => !words.piped && leadStatusCommand(words, dialect) !== null);
 }

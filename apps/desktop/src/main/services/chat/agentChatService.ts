@@ -1547,7 +1547,7 @@ import {
   stepCtoQuietTurn,
   type CtoQuietTurnState,
 } from "./ctoQuietTurn";
-import { COMMAND_WITHOUT_TEXT, leadNoReplyRunningNote, leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn, type LeadWakeTurn } from "./leadQuietTurn";
+import { COMMAND_WITHOUT_TEXT, leadNoReplyRunningNote, leadWakeEndsQuiet, newLeadWakeTurn, noteLeadNoReplyInvoked, stepLeadWakeTurn, type LeadWakeTurn } from "./leadQuietTurn";
 import { createCtoReviewTurns, ctoLearnedEvent } from "./ctoLearningLoop";
 import {
   ctoReactableMessage,
@@ -71390,7 +71390,10 @@ export function createAgentChatService(args: {
     if (wake.hasQuestionMark) {
       return { silent: false, note: "Not done: this turn already asked the user a question, so it stays visible." };
     }
-    if (wake.silent) return { silent: true };
+    if (wake.silent) {
+      noteLeadNoReplyInvoked(wake);
+      return { silent: true };
+    }
     if (wake.replyChars >= LEAD_FINAL_REPLY_MIN_CHARS && countRunningCrew(sessionId) === 0) {
       return {
         silent: false,
@@ -71398,6 +71401,7 @@ export function createAgentChatService(args: {
       };
     }
     wake.silent = true;
+    noteLeadNoReplyInvoked(wake);
     const note = leadNoReplyRunningNote(wake);
     return { silent: true, ...(note ? { note } : {}) };
   };

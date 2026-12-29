@@ -7,10 +7,13 @@ import {
   waitForEvent,
 } from "./agentChatService.testHarness";
 import { createDefaultLeadConfig } from "../../../shared/lead";
+import type { AgentChatEvent } from "../../../shared/types/chat";
 import { ACTIVE_PR_WATCHES_READ_FAILED } from "../prs/prChatWatchStore";
 import { externalChatContext, readExternalParentWake, rememberExternalChat, setExternalParentRouter } from "./externalChats";
 import { CHILD_REPORT_MAX_CHARS, boundChildReport, childReportCutNote } from "./childReportText";
-import { leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn } from "./leadQuietTurn";
+import { leadNoReplyRunningNote, leadWakeEndsQuiet, newLeadWakeTurn, noteLeadNoReplyInvoked, stepLeadWakeTurn } from "./leadQuietTurn";
+import { collapseChatTranscriptEvents, filterVisibleTranscriptRows, groupChatTranscriptRows } from "../../../renderer/components/chat/chatTranscriptRows";
+import { leadTranscriptRows } from "../../../renderer/components/leads/leadTranscriptFolds";
 import { describe, expect, it, vi } from "vitest";
 
 function eventsOf(events: AgentChatEventEnvelope[], sessionId: string, type: string): Array<any> {
@@ -1120,5 +1123,270 @@ describe("bounded child reports and self-declared quiet Lead turns", () => {
     expect(reopened.reopened).toBe(true);
     step(reopened, { type: "text", text: "No reply needed — all green." });
     expect(leadWakeEndsQuiet(reopened, () => true)).toBe(false);
+  });
+
+  it("keeps a silent turn closed when the command whose trailing no-reply ran exits, and reopens for real later work", () => {
+    const step = (wake: ReturnType<typeof newLeadWakeTurn>, event: Record<string, unknown>) => stepLeadWakeTurn(wake, event as any, "claude") as any;
+    const command = (status: string, id: string, text = id) => ({ type: "command", itemId: id, command: text, status, output: "", cwd: "/" });
+    const compound = [
+      'ps -axo pid,pcpu,command | rg "lane" || echo "NO_LEFTOVER_LANE_PROCS"',
+      'daex ledger record "lane stuck" --key lane',
+      "daex chat no-reply --session chat-1",
+    ].join("\n");
+
+    // Exact production shape: work, a ledger record and the trailing no-reply in one command.
+    for (const text of [
+      compound,
+      'ps -axo pid,pcpu,command | rg "lane" && daex chat no-reply --session chat-1',
+      'ps -axo pid,pcpu,command | rg "lane"; daex chat no-reply --session chat-1',
+      `powershell -Command 'Get-Process; daex chat no-reply --session chat-1'`,
+      'ps -axo pid,pcpu,command; daex chat no-reply --session chat-1\ndaex ledger record "lane stuck"',
+      'ps -axo pid,pcpu,command; daex chat no-reply --session chat-1 && daex chat note "done"',
+      ...(process.platform === "win32" ? [] : ["/bin/zsh -lc 'ps -axo pid; daex chat no-reply --session chat-1'"]),
+    ]) {
+      const wake = newLeadWakeTurn();
+      step(wake, command("running", "invoker", text));
+      wake.silent = true;
+      noteLeadNoReplyInvoked(wake);
+      // Only the invoking command is running: nothing is still coming.
+      expect(leadNoReplyRunningNote(wake), text).toBeNull();
+      // A provider repeating the command's text or only its output changes nothing.
+      step(wake, command("running", "invoker", text));
+      step(wake, command("running", "invoker", "command"));
+      step(wake, command("completed", "invoker", text));
+      expect(wake.silent, text).toBe(true);
+      expect(wake.reopened, text).toBe(false);
+      expect(step(wake, { type: "text", text: "Nothing to add." }).metadata?.leadInternal, text).toBe(true);
+      expect(leadWakeEndsQuiet(wake, () => true), text).toBe(true);
+    }
+
+    // A provider whose later text shows work after the no-reply makes that work news.
+    const revised = newLeadWakeTurn();
+    step(revised, command("running", "parts", compound));
+    revised.silent = true;
+    noteLeadNoReplyInvoked(revised);
+    step(revised, command("running", "parts", "daex chat no-reply && npm test"));
+    step(revised, command("completed", "parts", "daex chat no-reply && npm test"));
+    expect(revised.silent).toBe(false);
+    expect(revised.reopened).toBe(true);
+    const lateText = newLeadWakeTurn();
+    step(lateText, command("running", "late", compound));
+    lateText.silent = true;
+    noteLeadNoReplyInvoked(lateText);
+    step(lateText, command("completed", "late", "daex chat no-reply && npm test"));
+    expect(lateText.silent).toBe(false);
+    expect(lateText.reopened).toBe(true);
+
+    // Output-only placeholder events on a known command do not make it unjudged.
+    const outputDeltas = newLeadWakeTurn();
+    step(outputDeltas, command("running", "npm test"));
+    step(outputDeltas, command("running", "npm test", "command"));
+    step(outputDeltas, command("running", "invoker", compound));
+    outputDeltas.silent = true;
+    noteLeadNoReplyInvoked(outputDeltas);
+    expect(outputDeltas.runningWork.has("npm test")).toBe(true);
+    expect(leadNoReplyRunningNote(outputDeltas)).not.toBeNull();
+    step(outputDeltas, command("completed", "invoker", compound));
+    expect(outputDeltas.silent).toBe(true);
+    step(outputDeltas, command("completed", "npm test"));
+    expect(outputDeltas.silent).toBe(false);
+    expect(outputDeltas.reopened).toBe(true);
+
+    // A status-only no-reply could be the caller: a parallel command ending in
+    // no-reply is not claimed, so its completion stays news instead of hiding work.
+    const ambiguousParallel = newLeadWakeTurn();
+    step(ambiguousParallel, command("running", "tests-then-quiet", "npm test && daex chat no-reply --session chat-1"));
+    step(ambiguousParallel, command("running", "status-no-reply", "daex chat no-reply --session chat-1"));
+    ambiguousParallel.silent = true;
+    noteLeadNoReplyInvoked(ambiguousParallel);
+    expect(ambiguousParallel.runningWork.has("tests-then-quiet")).toBe(true);
+    expect(leadNoReplyRunningNote(ambiguousParallel)).not.toBeNull();
+    step(ambiguousParallel, command("completed", "tests-then-quiet", "npm test && daex chat no-reply --session chat-1"));
+    expect(ambiguousParallel.silent).toBe(false);
+    expect(ambiguousParallel.reopened).toBe(true);
+
+    // Two running candidates are ambiguous too: nothing is swallowed.
+    const ambiguousPair = newLeadWakeTurn();
+    step(ambiguousPair, command("running", "quiet-a", "npm test && daex chat no-reply --session chat-1"));
+    step(ambiguousPair, command("running", "quiet-b", compound));
+    ambiguousPair.silent = true;
+    noteLeadNoReplyInvoked(ambiguousPair);
+    expect(ambiguousPair.runningWork.size).toBe(2);
+    step(ambiguousPair, command("completed", "quiet-a", "npm test && daex chat no-reply --session chat-1"));
+    expect(ambiguousPair.reopened).toBe(true);
+
+    // Work started after the turn went silent is never claimed: its exit is news.
+    const later = newLeadWakeTurn();
+    step(later, command("running", "invoker", compound));
+    later.silent = true;
+    noteLeadNoReplyInvoked(later);
+    step(later, command("completed", "invoker", compound));
+    expect(later.silent).toBe(true);
+    step(later, command("running", "later-work", "npm test && daex chat no-reply --session chat-1"));
+    step(later, command("completed", "later-work", "npm test && daex chat no-reply --session chat-1"));
+    expect(later.silent).toBe(false);
+    expect(later.reopened).toBe(true);
+
+    // A command whose running event had no text is still claimed when it is the
+    // only candidate; its late compound text suppresses its own exit, while real
+    // work from a textless command reopens.
+    const lateCommandText = newLeadWakeTurn();
+    step(lateCommandText, command("running", "unjudged", "command"));
+    lateCommandText.silent = true;
+    noteLeadNoReplyInvoked(lateCommandText);
+    expect(leadNoReplyRunningNote(lateCommandText)).toBeNull();
+    step(lateCommandText, command("completed", "unjudged", compound));
+    expect(lateCommandText.silent).toBe(true);
+    expect(lateCommandText.reopened).toBe(false);
+
+    const textlessRealWork = newLeadWakeTurn();
+    step(textlessRealWork, command("running", "unjudged", "command"));
+    textlessRealWork.silent = true;
+    noteLeadNoReplyInvoked(textlessRealWork);
+    step(textlessRealWork, command("completed", "unjudged", "npm test"));
+    expect(textlessRealWork.silent).toBe(false);
+    expect(textlessRealWork.reopened).toBe(true);
+
+    // A textless command alongside a trailing no-reply candidate is ambiguous:
+    // the candidate is not claimed and its completion reopens.
+    const textlessAmbiguity = newLeadWakeTurn();
+    step(textlessAmbiguity, command("running", "candidate", "npm test && daex chat no-reply --session chat-1"));
+    step(textlessAmbiguity, command("running", "unjudged", "command"));
+    textlessAmbiguity.silent = true;
+    noteLeadNoReplyInvoked(textlessAmbiguity);
+    expect(textlessAmbiguity.runningWork.has("candidate")).toBe(true);
+    step(textlessAmbiguity, command("completed", "candidate", "npm test && daex chat no-reply --session chat-1"));
+    expect(textlessAmbiguity.silent).toBe(false);
+    expect(textlessAmbiguity.reopened).toBe(true);
+
+    // A second no-reply invocation while already silent claims its own command.
+    const secondQuiet = newLeadWakeTurn();
+    step(secondQuiet, command("running", "second", compound));
+    secondQuiet.silent = true;
+    noteLeadNoReplyInvoked(secondQuiet);
+    expect(leadNoReplyRunningNote(secondQuiet)).toBeNull();
+    step(secondQuiet, command("completed", "second", compound));
+    expect(secondQuiet.silent).toBe(true);
+    expect(secondQuiet.reopened).toBe(false);
+
+    // Separate work already running when no-reply ran is news when it ends.
+    const parallel = newLeadWakeTurn();
+    step(parallel, command("running", "npm test"));
+    step(parallel, command("running", "invoker", compound));
+    parallel.silent = true;
+    noteLeadNoReplyInvoked(parallel);
+    expect(leadNoReplyRunningNote(parallel)).not.toBeNull();
+    step(parallel, command("completed", "invoker", compound));
+    expect(parallel.silent).toBe(true);
+    expect(parallel.reopened).toBe(false);
+    step(parallel, command("completed", "npm test"));
+    expect(parallel.silent).toBe(false);
+    expect(parallel.reopened).toBe(true);
+    expect(step(parallel, { type: "text", text: "Tests failed." }).metadata?.leadInternal).toBeUndefined();
+
+    // A running subagent stays work too.
+    const helper = newLeadWakeTurn();
+    step(helper, { type: "subagent_started", taskId: "task-1" });
+    step(helper, command("running", "invoker", compound));
+    helper.silent = true;
+    noteLeadNoReplyInvoked(helper);
+    expect(leadNoReplyRunningNote(helper)).not.toBeNull();
+    step(helper, command("completed", "invoker", compound));
+    expect(helper.silent).toBe(true);
+    step(helper, { type: "subagent_result", taskId: "task-1", status: "completed" });
+    expect(helper.silent).toBe(false);
+    expect(helper.reopened).toBe(true);
+
+    // Real work after the no-reply is not housekeeping, including another no-reply later.
+    for (const text of [
+      "daex chat no-reply && npm test",
+      "daex chat no-reply; npm test",
+      "daex chat no-reply\nnpm test",
+      "daex chat no-reply && npm test && daex chat no-reply",
+    ]) {
+      const after = newLeadWakeTurn();
+      step(after, command("running", "mixed", text));
+      after.silent = true;
+      noteLeadNoReplyInvoked(after);
+      expect(leadNoReplyRunningNote(after), text).not.toBeNull();
+      step(after, command("completed", "mixed", text));
+      expect(after.silent, text).toBe(false);
+      expect(after.reopened, text).toBe(true);
+    }
+  });
+
+  it("keeps a background wake quiet when a compound command ending in no-reply exits, through the transcript fold", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const lead = await service.createSession({
+      laneId: "lane-1",
+      provider: "codex",
+      model: "gpt-5.4",
+      title: "Codex lead",
+      lead: createDefaultLeadConfig({ seed: "codex-lead-quiet" }),
+    });
+    const compound = [
+      'ps -axo pid,pcpu,command | rg "lane" || echo "NO_LEFTOVER_LANE_PROCS"',
+      'daex ledger record "lane stuck" --key lane',
+      `daex chat no-reply --session ${lead.id}`,
+    ].join("\n");
+
+    await service.messageSession({
+      sessionId: lead.id,
+      kind: "wake",
+      text: "A background wake with nothing new.",
+      metadata: { scheduledWake: { scheduleId: "wake-quiet", kind: "wakeup", firedAt: new Date().toISOString(), reason: "Check" } },
+    });
+    const started = await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id
+      && env.event.type === "status"
+      && env.event.turnStatus === "started"
+      && typeof env.event.turnId === "string"
+      && env.event.turnId.length > 0);
+    const turnId = (started.event as Extract<AgentChatEvent, { type: "status" }>).turnId!;
+    const item = { id: "cmd-invoke", type: "commandExecution", command: compound, cwd: "/repo", status: "inProgress" };
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/started", params: { turnId, item } });
+    await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id && env.event.type === "command" && env.event.itemId === item.id);
+
+    expect(service.markLeadTurnSilent({ sessionId: lead.id })).toEqual({ silent: true });
+
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: { turnId, item: { ...item, status: "completed", exitCode: 0, aggregatedOutput: "NO_LEFTOVER_LANE_PROCS" } },
+    });
+    // A second quiet command while the turn is already silent also ends quietly.
+    const followUp = { ...item, id: "cmd-follow-up", command: 'ps -axo pid,command; daex chat no-reply --session chat-1' };
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/started", params: { turnId, item: { ...followUp, status: "inProgress" } } });
+    await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id && env.event.type === "command" && env.event.itemId === followUp.id);
+    expect(service.markLeadTurnSilent({ sessionId: lead.id })).toEqual({ silent: true });
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: { turnId, item: { ...followUp, status: "completed", exitCode: 0 } },
+    });
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0",
+      method: "item/agentMessage/delta",
+      params: { turnId, delta: "Checked the lane list; nothing to report." },
+    });
+    await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id && env.event.type === "text" && env.event.text.includes("nothing to report"));
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "completed" } } });
+    const done = await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id && env.event.type === "done");
+
+    expect((done.event as Extract<AgentChatEvent, { type: "done" }>).quiet).toBe(true);
+    const closing = eventsOf(events, lead.id, "text").find((event) => event.text.includes("nothing to report"));
+    expect(closing?.metadata?.leadInternal).toBe(true);
+
+    // The renderer's Lead transcript fold hides the whole quiet turn, closing text included.
+    const history = events.filter((env) => env.sessionId === lead.id);
+    const rows = groupChatTranscriptRows(filterVisibleTranscriptRows(collapseChatTranscriptEvents(history)), []);
+    const shown = leadTranscriptRows(rows);
+    expect(shown.some((row) => row.event.type === "text" && (row.event as { text?: string }).text?.includes("nothing to report"))).toBe(false);
+    expect(shown.some((row) => row.event.type === "done")).toBe(false);
   });
 });
