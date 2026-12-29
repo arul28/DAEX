@@ -224,7 +224,7 @@ type ListenerMap = {
   [K in keyof ClientEvents]: Set<(payload: ClientEvents[K]) => void>;
 };
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 65_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 65_000;
 /**
  * Commands that run long on the machine, with the budget the desktop app gives
  * the same action. On the 65 s default, a lane delete that removed a large

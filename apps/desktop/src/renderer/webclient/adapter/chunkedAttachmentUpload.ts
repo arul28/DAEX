@@ -1,4 +1,5 @@
 import { bytesToBase64 } from "../../lib/base64";
+import { DEFAULT_REQUEST_TIMEOUT_MS } from "../sync/client";
 
 /** Raw byte ceiling per append command (512 KiB). */
 export const CHUNKED_ATTACHMENT_BYTES = 524_288;
@@ -23,7 +24,7 @@ type UploadChunkedAttachmentPartsOptions = {
   filename: string;
   actions: { begin: string; append: string };
   check: () => void;
-  write: <T>(action: string, args: Record<string, unknown>) => Promise<T>;
+  write: <T>(action: string, args: Record<string, unknown>, opts?: { timeoutMs?: number }) => Promise<T>;
   abort: (uploadId: string) => void;
 };
 
@@ -61,6 +62,8 @@ async function uploadAttempt(
   // Pass explicit byte offsets only to hosts that advertised offset-checked pipelining.
   const sendOffset = hostWindow >= 2;
   const windowSize = forceSerial || file.size <= CHUNKED_ATTACHMENT_BYTES ? 1 : hostWindow;
+  // Chunks in flight share the uplink, so each may take as long as all of them.
+  const timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS * windowSize;
   if (windowSize > 1) onPipelined?.();
 
   try {
@@ -101,7 +104,7 @@ async function uploadAttempt(
       const args: Record<string, unknown> = sendOffset
         ? { uploadId, offset, base64 }
         : { uploadId, base64 };
-      const promise = write<ChunkedAttachmentAppendResult>(actions.append, args);
+      const promise = write<ChunkedAttachmentAppendResult>(actions.append, args, { timeoutMs });
       promise.catch((error) => {
         if (!hasError) {
           hasError = true;

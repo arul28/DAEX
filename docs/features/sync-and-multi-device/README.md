@@ -1073,8 +1073,9 @@ hosts and files named with only an extension (`.png`) keep the chunked route.
 Hosts that advertise `maxInFlightChunks: 2` in the begin response check each
 chunk's byte offset before writing. The host admits at most two outstanding
 appends per upload and decodes one at a time. The browser can send two chunks
-before waiting for an acknowledgement. A mismatch discards the partial file and
-the browser restarts once in order. Older hosts receive one chunk at a time.
+before waiting for an acknowledgement. The two share the uplink, so each waits
+twice the usual reply time (130 s). A mismatch discards the partial file and the
+browser restarts once in order. Older hosts receive one chunk at a time.
 
 Both web routes can retry once after a lost connection or reply.
 
