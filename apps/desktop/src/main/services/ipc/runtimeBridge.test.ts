@@ -8,7 +8,7 @@ import { ATTENTION_CONTRACT_VERSION, type AttentionItem } from "../../../shared/
 import { PushRelayRequestError } from "../../../../../ade-cli/src/services/push/pushRelayClient";
 import {
   LOCAL_RUNTIME_SYNC_STATUS_OVERALL_TIMEOUT_MS,
-  LOCAL_RUNTIME_SYNC_STATUS_READ_TIMEOUT_MS,
+  LOCAL_RUNTIME_SYNC_STATUS_READ_TIMEOUT_MS, localRuntimeActionIpcTimeoutMs,
 } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { ipcInvokeTimeoutMs } from "./ipcTimeouts";
 import { authorizeRecentProjectRuntimeRoot } from "../projects/recentProjectRuntimeAuthorization";
@@ -3806,7 +3806,7 @@ describe("registerIpc sync bridge", () => {
     expect(ipcInvokeTimeoutMs(IPC.remoteRuntimeGetLocalPairingInfo)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserSavedLogins)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserFillSavedLogin)).toBeGreaterThan(30_000);
-    expect(ipcInvokeTimeoutMs(IPC.botsAdoptChat)).toBeGreaterThan(30_000);
+    expect(ipcInvokeTimeoutMs(IPC.botsAdoptChat)).toBeGreaterThan(30_000); for (const action of ["allowKeychain", "setOnComputer", "signOutEverywhere"]) expect(ipcInvokeTimeoutMs(IPC.providerLoginsCall, [{ action, args: {} }])).toBe(localRuntimeActionIpcTimeoutMs("provider_logins", action));
     const life = (method: string) => ipcInvokeTimeoutMs(IPC.cloudLaneLifeCall, [{ method }]);
     const launch = (method: string) => ipcInvokeTimeoutMs(IPC.cloudLaneLaunchCall, [{ method }]);
     expect([life("listJobs"), launch("list"), launch("unknown")]).toEqual([30_000, 30_000, 30_000]);

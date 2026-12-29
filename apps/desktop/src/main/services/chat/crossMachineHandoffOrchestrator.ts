@@ -619,7 +619,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
 
   const getOptions = async (sourceSessionId: string): Promise<AgentChatCrossMachineHandoffOptionsResult> => {
     const source = deps.getSource(sourceSessionId);
-    if (!source) throw new Error("The source chat could not be loaded.");
+    if (!source) throw markExpected(new Error("The source chat could not be loaded."), "user");
     const inspection = await deps.inspectSource(sourceSessionId);
     const blockers = [...inspection.blockers];
     if (!source.isWorkChat) {
