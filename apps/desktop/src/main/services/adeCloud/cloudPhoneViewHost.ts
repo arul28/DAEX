@@ -62,10 +62,14 @@ type View = {
   releaseSender: () => void;
   /** The screen in points, which input arrives in. */
   points: Point;
+  /** True when showing NoMac's own control page, which scrolls via pointer drags rather than DOM wheel events. */
+  isNomac: boolean;
   /** Input goes through the page's own debugger (`Input.dispatch*`, CSS pixels) once it is attached. */
   debuggerAttached: boolean;
   /** A press is down: moves carry the left button. */
   pressed: boolean;
+  /** Active coalesced pointer-drag gesture synthesized from wheel events on NoMac's page. */
+  wheelDrag: { x: number; y: number; timer: NodeJS.Timeout } | null;
   /** Null until the page's canvas has been measured. */
   canvas: CanvasMeasure | null;
   /** When the canvas was first seen, and whether the page has drawn the phone in it. */
@@ -213,14 +217,16 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
   const clearTimers = (view: View): void => {
     for (const timer of view.timers) clearTimeout(timer);
     view.timers.clear();
+    view.wheelDrag = null;
   };
 
-  const schedule = (view: View, run: () => void, delayMs: number): void => {
+  const schedule = (view: View, run: () => void, delayMs: number): NodeJS.Timeout => {
     const timer = setTimeout(() => {
       view.timers.delete(timer);
       if (alive(view)) run();
     }, delayMs);
     view.timers.add(timer);
+    return timer;
   };
 
   const toSender = (view: View, channel: string, payload: unknown): void => {
@@ -394,8 +400,10 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
       sender,
       releaseSender: watchSender(sender, withView(dispose)),
       points,
+      isNomac: new URL(url).hostname === "nomac.app",
       debuggerAttached: false,
       pressed: false,
+      wheelDrag: null,
       canvas: null,
       canvasSince: null,
       drew: false,
@@ -476,16 +484,68 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
     }
   };
 
+  const endWheelDrag = (view: View): void => {
+    const drag = view.wheelDrag;
+    if (!drag) return;
+    clearTimeout(drag.timer);
+    view.timers.delete(drag.timer);
+    view.wheelDrag = null;
+    if (alive(view)) mouse(view, "end", { x: Math.round(drag.x), y: Math.round(drag.y) });
+  };
+
   const input = (inputArgs: CloudPhoneViewInputArgs): void => {
     const view = liveView(inputArgs.viewId);
     const point = view && mapPoint(view, inputArgs.x, inputArgs.y);
-    if (view && point) mouse(view, inputArgs.phase, point);
+    if (!view || !point) return;
+    endWheelDrag(view);
+    mouse(view, inputArgs.phase, point);
   };
 
   const scroll = (scrollArgs: CloudPhoneViewScrollArgs): void => {
     const view = liveView(scrollArgs.viewId);
     const point = view && mapPoint(view, scrollArgs.x, scrollArgs.y);
     if (!view || !point) return;
+    if (view.isNomac && view.canvas) {
+      // NoMac's control page ignores DOM wheel events and scrolls only on pointer drags.
+      if (view.pressed && !view.wheelDrag) return;
+      const { x: cx, y: cy, width: cw, height: ch } = view.canvas;
+      const margin = Math.min(24, Math.max(4, Math.floor(Math.min(cw, ch) * 0.08)));
+      const minX = cx + margin;
+      const maxX = Math.max(minX, cx + cw - margin);
+      const minY = cy + margin;
+      const maxY = Math.max(minY, cy + ch - margin);
+      const clampX = (v: number) => Math.max(minX, Math.min(maxX, v));
+      const clampY = (v: number) => Math.max(minY, Math.min(maxY, v));
+      let drag = view.wheelDrag;
+      if (!drag) {
+        const start = { x: clampX(point.x), y: clampY(point.y) };
+        mouse(view, "begin", { x: Math.round(start.x), y: Math.round(start.y) });
+        const timer = schedule(view, () => endWheelDrag(view), 80);
+        drag = { x: start.x, y: start.y, timer };
+        view.wheelDrag = drag;
+      } else {
+        clearTimeout(drag.timer);
+        view.timers.delete(drag.timer);
+      }
+      const nx = clampX(drag.x - scrollArgs.deltaX);
+      const ny = clampY(drag.y - scrollArgs.deltaY);
+      if (ny <= minY || ny >= maxY) {
+        mouse(view, "move", { x: Math.round(nx), y: Math.round(ny) });
+        mouse(view, "end", { x: Math.round(nx), y: Math.round(ny) });
+        const midY = cy + ch * 0.5;
+        const ay = ny <= minY ? clampY(Math.max(midY, point.y)) : clampY(Math.min(midY, point.y));
+        const ax = clampX(point.x);
+        drag.x = ax;
+        drag.y = ay;
+        mouse(view, "begin", { x: Math.round(ax), y: Math.round(ay) });
+      } else {
+        drag.x = nx;
+        drag.y = ny;
+        mouse(view, "move", { x: Math.round(nx), y: Math.round(ny) });
+      }
+      drag.timer = schedule(view, () => endWheelDrag(view), 80);
+      return;
+    }
     const deltaX = Math.round(scrollArgs.deltaX);
     const deltaY = Math.round(scrollArgs.deltaY);
     dispatch(view, "Input.dispatchMouseEvent", { type: "mouseWheel", ...point, deltaX, deltaY },

@@ -4,6 +4,7 @@
  * DAEX's own R2 bucket, for cloud iPhones (`src/cloud/phoneExpoGo.ts`).
  *
  *   node scripts/publish-expo-go.mjs --sdk 58 --bucket ade-expo-go-production
+ *   node scripts/publish-expo-go.mjs --sync-latest 5 --bucket ade-expo-go-production --if-missing
  *   node scripts/publish-expo-go.mjs --sdk 58 --dry-run
  *
  * Expo's archive is a `.tar.gz` with the app's files at its top. A phone takes
@@ -71,6 +72,34 @@ export function releaseOf(body, sdkMajor) {
   const version = typeof release?.iosClientVersion === "string" ? release.iosClientVersion : "";
   if (!url.startsWith("https://") || !VERSION.test(version)) throw new Error(`Expo names no iOS Simulator client for SDK ${sdkMajor}.`);
   return { sdkMajor, clientVersion: version, url };
+}
+
+/** The newest `count` Expo SDK major versions that publish an iOS Simulator client, newest first. */
+export function latestSdkMajors(body, count = 5) {
+  const versions = body?.data?.sdkVersions;
+  if (!versions || typeof versions !== "object") return [];
+  const majors = [];
+  for (const [key, release] of Object.entries(versions)) {
+    const match = /^(\d+)\.0\.0$/.exec(key);
+    if (!match) continue;
+    const sdkMajor = Number(match[1]);
+    if (!Number.isInteger(sdkMajor) || sdkMajor < 40) continue;
+    const url = typeof release?.iosClientUrl === "string" ? release.iosClientUrl : "";
+    const version = typeof release?.iosClientVersion === "string" ? release.iosClientVersion : "";
+    if (!url.startsWith("https://") || !VERSION.test(version)) continue;
+    majors.push(sdkMajor);
+  }
+  return majors.sort((a, b) => b - a).slice(0, Math.max(0, count));
+}
+
+/** True when the manifest already serves `release.clientVersion` as its latest published build. */
+export function isAlreadyPublished(manifest, release) {
+  return Boolean(
+    manifest
+    && manifest.latest === release.clientVersion
+    && typeof manifest.versions?.[release.clientVersion]?.sha256 === "string"
+    && manifest.versions[release.clientVersion].sha256.length === 64,
+  );
 }
 
 /** Every file, folder and link under `root`, sorted, as paths from it. Refuses what an app never has. */
@@ -191,20 +220,17 @@ async function readManifest(bucket, sdkMajor) {
   }
 }
 
-async function main(argv) {
-  if (process.platform === "win32") throw new Error("Run this on a Mac or Linux: Windows does not keep the app's executable bits.");
-  const value = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
-  const sdkMajor = Number(value("--sdk"));
-  const bucket = value("--bucket");
-  const dryRun = argv.includes("--dry-run");
-  if (!Number.isInteger(sdkMajor) || sdkMajor < 40 || (!dryRun && !/^[a-z0-9-]{3,63}$/.test(bucket ?? ""))) {
-    throw new Error("Usage: node scripts/publish-expo-go.mjs --sdk <major> (--bucket <name> | --dry-run)");
+async function publishOne({ versionsBody, sdkMajor, bucket, dryRun, ifMissing }) {
+  const release = releaseOf(versionsBody, sdkMajor);
+  if (!dryRun && ifMissing) {
+    const current = await readManifest(bucket, sdkMajor);
+    if (isAlreadyPublished(current, release)) {
+      console.log(`Expo Go ${release.clientVersion} for SDK ${sdkMajor} is already published in ${bucket}; skipping.`);
+      return;
+    }
   }
   const workDir = fs.mkdtempSync(path.join(process.env.EXPO_GO_WORK_DIR ?? os.tmpdir(), "ade-expo-go-"));
   try {
-    const versions = await fetch(VERSIONS_URL, { signal: AbortSignal.timeout(30_000) });
-    if (!versions.ok) throw new Error(`Expo's versions answered ${versions.status}.`);
-    const release = releaseOf(await versions.json(), sdkMajor);
     const archive = path.join(workDir, "expo-go.tar.gz");
     console.log(`Downloading Expo Go ${release.clientVersion} for SDK ${sdkMajor}.`);
     await download(release.url, archive);
@@ -224,6 +250,31 @@ async function main(argv) {
     console.log(`Published ${target}.`);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+async function main(argv) {
+  if (process.platform === "win32") throw new Error("Run this on a Mac or Linux: Windows does not keep the app's executable bits.");
+  const value = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
+  const rawSdk = value("--sdk");
+  const rawSyncLatest = value("--sync-latest");
+  const sdkMajor = rawSdk !== undefined ? Number(rawSdk) : NaN;
+  const syncLatest = rawSyncLatest !== undefined ? Number(rawSyncLatest) : NaN;
+  const bucket = value("--bucket");
+  const dryRun = argv.includes("--dry-run");
+  const ifMissing = argv.includes("--if-missing");
+  const hasSdk = Number.isInteger(sdkMajor) && sdkMajor >= 40;
+  const hasSync = Number.isInteger(syncLatest) && syncLatest >= 1 && syncLatest <= 20;
+  if (hasSdk === hasSync || (!dryRun && !/^[a-z0-9-]{3,63}$/.test(bucket ?? ""))) {
+    throw new Error("Usage: node scripts/publish-expo-go.mjs (--sdk <major> | --sync-latest <count>) (--bucket <name> | --dry-run) [--if-missing]");
+  }
+  const versions = await fetch(VERSIONS_URL, { signal: AbortSignal.timeout(30_000) });
+  if (!versions.ok) throw new Error(`Expo's versions answered ${versions.status}.`);
+  const versionsBody = await versions.json();
+  const sdks = hasSdk ? [sdkMajor] : latestSdkMajors(versionsBody, syncLatest);
+  if (sdks.length === 0) throw new Error("Expo's versions response listed no iOS Simulator clients.");
+  for (const sdk of sdks) {
+    await publishOne({ versionsBody, sdkMajor: sdk, bucket, dryRun, ifMissing });
   }
 }
 

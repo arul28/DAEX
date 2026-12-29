@@ -328,6 +328,7 @@ export type CloudPhoneRunnerRun = {
 export type CloudPhoneNomacPrefetch = {
   gitRemote: () => Promise<{ url: string; ref: string } | null>;
   deltaPlan: () => Promise<NomacProjectSyncPlan | null>;
+  cancel?: () => Promise<void>;
 };
 
 export type CloudPhoneRunInput = {

@@ -214,6 +214,23 @@ describe("a phone's page as GPU frames", () => {
     }));
   });
 
+  it("turns wheel scrolling on NoMac's page into a coalesced pointer drag", async () => {
+    const { host, open } = setup();
+    const { viewId, window } = await drawn(open);
+    window.webContents.debugger.sendCommand.mockClear();
+    host.scroll({ viewId, x: 201, y: 437, deltaX: 0, deltaY: 40 });
+    host.scroll({ viewId, x: 201, y: 437, deltaX: 0, deltaY: 30 });
+    await vi.advanceTimersByTimeAsync(100);
+    const events = window.webContents.debugger.sendCommand.mock.calls.map(
+      (call: unknown[]) => call[1] as { type?: string; x?: number; y?: number },
+    );
+    expect(events.map((e: { type?: string }) => e.type)).toEqual(["mousePressed", "mouseMoved", "mouseMoved", "mouseReleased"]);
+    expect(events[0]).toMatchObject({ x: 300, y: 500 });
+    expect(events[1]).toMatchObject({ x: 300, y: 460 });
+    expect(events[2]).toMatchObject({ x: 300, y: 430 });
+    expect(events[3]).toMatchObject({ x: 300, y: 430 });
+  });
+
   it("crops to what was painted, and to nothing when the canvas is off the page", () => {
     expect(canvasCrop({ ...CANVAS, y: 600 })).toEqual({ x: 0.125, y: 0.6, width: 0.5, height: 0.4 });
     expect(canvasCrop({ ...CANVAS, y: 1_200 })).toBeNull();
