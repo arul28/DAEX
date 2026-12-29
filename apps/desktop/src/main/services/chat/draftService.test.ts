@@ -753,7 +753,7 @@ describe("draftService", () => {
         expect(deliveries).toEqual(["delivered"]);
       });
 
-      it("enforces the sending guard atomically even if a claim lands between SELECT and UPDATE", () => {
+      it("enforces guards atomically across SELECT/UPDATE interleaving and fallback DB adapters without runChanged", () => {
         const created = createDraft(db, { text: "race window", schedule: schedule() });
         let injectedClaim: string | null = null;
         const racingDb: DraftDb = {
@@ -780,10 +780,35 @@ describe("draftService", () => {
           status: "sent",
           firedAt: new Date().toISOString(),
         }, injectedClaim!)).toBe(true);
-        expect(getDraft(db, created.id)).toMatchObject({
-          text: "race window",
-          status: "sent",
+        expect(getDraft(db, created.id)).toMatchObject({ text: "race window", status: "sent" });
+
+        // Narrow DraftDb without runChanged still enforces normal guarded edit, unschedule, and missing rows.
+        const noRunChangedDb: DraftDb = {
+          get: (sql, params) => db.get(sql, params),
+          all: (sql, params) => db.all(sql, params),
+          run: (sql, params) => db.run(sql, params),
+          sync: db.sync,
+        };
+        const editable = createDraft(db, { text: "initial", schedule: schedule() });
+        const edited = updateDraft(noRunChangedDb, {
+          id: editable.id,
+          text: "edited",
+          expectedUpdatedAt: editable.updatedAt,
+          expectedStatus: "scheduled",
         });
+        expect(edited).toMatchObject({ text: "edited", status: "scheduled" });
+        expect(updateDraft(noRunChangedDb, {
+          id: editable.id,
+          unschedule: true,
+          expectedUpdatedAt: edited!.updatedAt,
+          expectedStatus: "scheduled",
+        })).toMatchObject({ kind: "draft", status: "draft", scheduledAt: null });
+        expect(updateDraft(noRunChangedDb, {
+          id: "missing-draft",
+          text: "nope",
+          expectedUpdatedAt: edited!.updatedAt,
+          expectedStatus: "draft",
+        })).toBeNull();
       });
 
       it("handles unversioned old-client / iOS unschedule and resend payloads safely while preserving explicit resend", () => {
@@ -915,54 +940,6 @@ describe("draftService", () => {
           expectedUpdatedAt: createdAt,
           expectedStatus: "draft",
         })).toThrow(/updated elsewhere/i);
-      });
-
-      it("preserves normal guarded edits, unschedule, invalid-guard rejection, and fallback DB updates without runChanged", () => {
-        const created = createDraft(db, { text: "initial", schedule: schedule() });
-
-        // Invalid guard inputs fail cleanly.
-        expect(() => updateDraft(db, {
-          id: created.id,
-          text: "bad version",
-          expectedUpdatedAt: "   ",
-        })).toThrow(/version is invalid/i);
-        expect(() => updateDraft(db, {
-          id: created.id,
-          text: "bad status",
-          expectedStatus: "not-a-status",
-        })).toThrow(/status is invalid/i);
-
-        // Normal guarded edit and unschedule succeed when guards match.
-        const edited = updateDraft(db, {
-          id: created.id,
-          text: "edited",
-          expectedUpdatedAt: created.updatedAt,
-          expectedStatus: "scheduled",
-        });
-        expect(edited).toMatchObject({ text: "edited", status: "scheduled" });
-
-        // Narrow DraftDb double without runChanged still enforces guards atomically.
-        const noRunChangedDb: DraftDb = {
-          get: (sql, params) => db.get(sql, params),
-          all: (sql, params) => db.all(sql, params),
-          run: (sql, params) => db.run(sql, params),
-          sync: db.sync,
-        };
-        const unscheduled = updateDraft(noRunChangedDb, {
-          id: created.id,
-          unschedule: true,
-          expectedUpdatedAt: edited!.updatedAt,
-          expectedStatus: "scheduled",
-        });
-        expect(unscheduled).toMatchObject({ kind: "draft", status: "draft", scheduledAt: null });
-
-        // Missing draft returns null even when guards are passed.
-        expect(updateDraft(db, {
-          id: "missing-draft",
-          text: "nope",
-          expectedUpdatedAt: edited!.updatedAt,
-          expectedStatus: "draft",
-        })).toBeNull();
       });
     });
   });

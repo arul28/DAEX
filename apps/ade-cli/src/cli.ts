@@ -17801,17 +17801,72 @@ function buildDraftsCreatePlan(args: string[]): CliPlan {
   };
 }
 
-function buildDraftsSchedulePlan(args: string[]): CliPlan {
-  const id = requireValue(firstStandalonePositional(args), "a draft id");
-  const schedule = buildDraftScheduleInput(args, null);
+function draftUpdateVersionGuards(existing: JsonObject): JsonObject {
+  const expectedUpdatedAt = asString(existing.updatedAt) ?? asString(existing.createdAt);
+  const expectedStatus = asString(existing.status)
+    ?? (asString(existing.kind) === "scheduled" ? "scheduled" : "draft");
+  return {
+    ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
+    ...(expectedStatus ? { expectedStatus } : {}),
+  };
+}
+
+function buildGuardedDraftSchedulePlan(options: {
+  label: string;
+  id: string;
+  prompt?: string | null;
+  resolveSchedule: (existing: JsonObject) => JsonObject;
+}): CliPlan {
   return {
     kind: "execute",
-    label: "drafts schedule",
-    steps: [draftsActionStep("updateDraft", { id, schedule })],
+    label: options.label,
+    steps: [
+      // The list publishes under "existing" for the step after it: a step's
+      // result is stored under its own key only once its params have run, so a
+      // step reads the keys of the steps before it, never its own.
+      actionStep("existing", "chat", "listDrafts", {}),
+      {
+        key: "result",
+        method: "ade/actions/call",
+        calls: { name: "run_ade_action", domain: "chat", action: "updateDraft" },
+        params: (values) => {
+          const existing = findDraftById(draftEntriesFromResult(values.existing), options.id);
+          if (!existing) {
+            throw new CliUsageError(`No draft ${options.id} on this machine; it may have been sent or taken.`);
+          }
+          const schedule = options.resolveSchedule(existing);
+          return {
+            name: "run_ade_action",
+            arguments: {
+              domain: "chat",
+              action: "updateDraft",
+              args: {
+                id: options.id,
+                schedule,
+                ...(options.prompt != null ? { text: options.prompt } : {}),
+                ...draftUpdateVersionGuards(existing),
+              },
+            },
+          };
+        },
+        unwrapToolResult: true,
+      },
+    ],
     shapeResult: (values) => unwrapActionEnvelope(values.result),
     formatter: "drafts-entry",
     tableText: (result) => formatDraftDetail(result, { fullPrompt: false }),
   };
+}
+
+function buildDraftsSchedulePlan(args: string[]): CliPlan {
+  const id = requireValue(firstStandalonePositional(args), "a draft id");
+  // Validate time and explicit target up front before issuing any host call.
+  const schedule = buildDraftScheduleInput(args, null);
+  return buildGuardedDraftSchedulePlan({
+    label: "drafts schedule",
+    id,
+    resolveSchedule: () => schedule,
+  });
 }
 
 function buildDraftsUpdatePlan(args: string[]): CliPlan {
@@ -17845,48 +17900,12 @@ function buildDraftsUpdatePlan(args: string[]): CliPlan {
   // Retiming goes through two steps: read the row, then send it back with the
   // new fire time. The stored target carries forward (see buildDraftScheduleInput),
   // so the caller does not restate it just to move a send by an hour.
-  return {
-    kind: "execute",
+  return buildGuardedDraftSchedulePlan({
     label: "drafts update",
-    steps: [
-      // The list publishes under "existing" for the step after it: a step's
-      // result is stored under its own key only once its params have run, so a
-      // step reads the keys of the steps before it, never its own.
-      actionStep("existing", "chat", "listDrafts", {}),
-      {
-        key: "result",
-        method: "ade/actions/call",
-        calls: { name: "run_ade_action", domain: "chat", action: "updateDraft" },
-        params: (values) => {
-          const existing = findDraftById(draftEntriesFromResult(values.existing), id);
-          if (!existing) {
-            throw new CliUsageError(`No draft ${id} on this machine; it may have been sent or taken.`);
-          }
-          const schedule = buildDraftScheduleInput(args, existing);
-          const expectedUpdatedAt = asString(existing.updatedAt) ?? asString(existing.createdAt);
-          const expectedStatus = asString(existing.status);
-          return {
-            name: "run_ade_action",
-            arguments: {
-              domain: "chat",
-              action: "updateDraft",
-              args: {
-                id,
-                schedule,
-                ...(prompt !== null ? { text: prompt } : {}),
-                ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
-                ...(expectedStatus ? { expectedStatus } : {}),
-              },
-            },
-          };
-        },
-        unwrapToolResult: true,
-      },
-    ],
-    shapeResult: (values) => unwrapActionEnvelope(values.result),
-    formatter: "drafts-entry",
-    tableText: (result) => formatDraftDetail(result, { fullPrompt: false }),
-  };
+    id,
+    prompt,
+    resolveSchedule: (existing) => buildDraftScheduleInput(args, existing),
+  });
 }
 
 function buildDraftsDeletePlan(args: string[]): CliPlan {
