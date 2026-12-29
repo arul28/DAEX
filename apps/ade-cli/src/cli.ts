@@ -3486,7 +3486,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   runner-created files in both directions):
     $ daex shell start --machine <name> --wait -- npm test  Stream the output, exit with its code
     $ daex shell start --machine <name> --code as-is -- git status  Skip preparation and run on the existing copy as it is
-    $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first (legacy work copies; shared workspaces resolve conflicts instead)
+    $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first (older chat-owned copies; shared workspaces resolve conflicts instead)
     $ daex shell clean --machine <name>              Delete your code there and everything it held
     $ daex shell clean remote-work-<id> --machine <name>  Delete the code a chat you started left there.
                                                     Unpushed work stays (exit 1) unless --force. The id
@@ -3505,7 +3505,9 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   sessions may still edit it; on older legacy copies, it runs on whatever
   commit is there and warns on stderr when it differs from HEAD).
   If both sides edit the same file, ${BRAND.NAME} preserves both versions outside the
-  checkout and prints the conflict record path while other files keep syncing.
+  checkout and prints the conflicts directory while other files keep syncing
+  (match the JSON record's "path" to the conflicted file, set "resolve" to
+  "local" or "runner", and rerun).
   --no-code needs no checkout or push (pure screen/device calls also skip code setup).
   A sleeping ${BRAND.CLOUD_NAME} computer starts for a command that does work
   there and the command waits for it (a Mac takes a few minutes); a read never
@@ -3593,7 +3595,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex files pull --machine <name> build/out.log ./logs/         Copy a file back here
   Up to 256 MiB per file, sent in chunks and checked by sha256. Use these for
   ignored fixtures or build artifacts, not base64 in shell commands. Ordinary
-  workspace edits sync automatically in both directions (older legacy work
+  workspace edits sync automatically in both directions (older chat-owned
   copies still require --code as-is or --code fresh after overwriting a
   tracked file there).
 `,
@@ -5094,7 +5096,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   bundle is also filed in this chat's proof drawer. install and launch with
   --gradle or --apk, test and preview sync the shared workspace first
   (--code as-is skips preparation on an existing copy; --code fresh is for
-  legacy work copies only — shared workspaces preserve conflicts instead; an
+  older chat-owned copies only — shared workspaces preserve conflicts instead; an
   APK that git ignores does not travel: use --gradle). A Gradle build or a boot there waits as
   long as it would here and prints "still running" lines to stderr
   meanwhile. --clone sets this repo up there first. The emulator's lease is
@@ -5240,7 +5242,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   there. The app runs from this lane's shared workspace there, and this chat
   owns the session, as for a lane. launch syncs the workspace in both
   directions first, unpushed and dirty edits included (--code as-is skips
-  preparation on an existing copy; --code fresh is for legacy work copies only
+  preparation on an existing copy; --code fresh is for older chat-owned copies only
   — shared workspaces preserve conflicts instead) and runs in a terminal there; --cwd must be inside this checkout and
   is the same folder there. status and drivers put nothing there. --lane is
   refused. proof and a captioned recording are filed in this chat's proof

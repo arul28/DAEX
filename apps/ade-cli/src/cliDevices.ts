@@ -1091,7 +1091,7 @@ async function useDevice(
     const command = DEVICE_KIND_COMMAND[kind];
     const noun = DEVICE_KIND_NOUN[kind];
     const specLabel = os === "mac" ? "Mac" : (size ? `Linux (${size})` : "Linux (default size)");
-    const text = `This chat's ${noun} now runs on a borrowed ${BRAND.CLOUD_NAME} runner (${specLabel}, shared by this lane): later \`daex ${command}\` commands boot/wake it on demand, stream into this chat's Work tools pane, and spend ${BRAND.CLOUD_NAME} credits while awake. daex devices use ${kind}@here brings it back; daex cloud runner stop sleeps it.`;
+    const text = `This chat's ${noun} now runs on a borrowed ${BRAND.CLOUD_NAME} runner (${specLabel}; shared across chats in the same lane, or chat-owned in personal chats): later \`daex ${command}\` commands boot/wake it on demand, stream into this chat's Work tools pane, and spend ${BRAND.CLOUD_NAME} credits while awake. daex devices use ${kind}@here brings it back; daex cloud runner stop sleeps it.`;
     return { value: { ok: true, id, os, size: size ?? null, sources, note: text }, text };
   }
   let target: RosterMachine | null = null;
@@ -1111,7 +1111,7 @@ async function useDevice(
         throw new CliUsageError(
           isAdeCloudComputer()
             ? `${machine.name} is another ${BRAND.CLOUD_NAME} computer. A chat on ${BRAND.CLOUD_NAME} uses its own computer (daex devices use ${kind}@here) or one of your own machines.`
-            : `${machine.name} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane or personal chat. Pick one of your own machines, or daex devices use ${kind}@cloud to borrow a ${BRAND.CLOUD_NAME} runner for this lane.`,
+            : `${machine.name} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane or personal chat. Pick one of your own machines, or daex devices use ${kind}@cloud to borrow a ${BRAND.CLOUD_NAME} runner.`,
         );
       }
       target = machine;

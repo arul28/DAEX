@@ -40,14 +40,15 @@ daex shell clean remote-work-<id> --machine "Windows PC"   # delete what a chat 
 - The command uses that machine's shell (PowerShell on Windows).
 - **Bidirectional sync & conflicts:** Files created or modified on the runner
   sync back to your local lane automatically. If both sides edit the same file,
-  DAEX preserves both versions outside the checkout (the error prints the
-  conflict record path) while other files keep syncing; set `"resolve"` to
-  `"local"` or `"runner"` in that record and rerun. Sync pauses during local
-  Git index changes, merges, and rebases. `--code as-is` skips preparation on
-  an existing copy (live sync and other sessions can still touch it). Shared
-  workspaces refuse destructive `--code fresh` resets (legacy chat-owned copies
-  on older DAEX peers still support `--code fresh` and use the older 16 MiB
-  one-way Git bundle/patch path).
+  DAEX preserves both versions outside the checkout and prints the conflicts
+  directory while other files keep syncing; find the JSON record in that
+  directory whose `"path"` matches the conflicted file, set `"resolve"` to
+  `"local"` or `"runner"`, and rerun. Sync pauses during local Git index
+  changes, merges, and rebases. `--code as-is` skips preparation on an existing
+  copy (live sync and other sessions can still touch it). Shared workspaces
+  refuse destructive `--code fresh` resets (older chat-owned copies on older
+  DAEX peers still support `--code fresh` and use the older 16 MiB one-way Git
+  bundle/patch path).
 - **Private files & artifacts:** Sync skips `node_modules`/build trees, `.git`,
   ignored files, and private files like `.env`. To opt in for a specific lane
   and target machine, add a grant in `<ADE_HOME>/remote-work/grants.json`

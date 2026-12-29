@@ -69,9 +69,11 @@ emulator, by name; it does not take an id.)
 
 A device on another machine runs your code from a shared workspace DAEX keeps
 there for this lane (shared across Lead, subagents, and CLI sessions in the
-lane). With unified workspace sync, unpushed commits, dirty edits, non-Git
-folders, and large files sync automatically to the target (including
-`--machine cloud`), and edits created there sync back to your lane. A build
+lane). With unified workspace sync, unpushed commits, dirty edits, and large
+files sync automatically to the target (including `--machine cloud`), and edits
+created there sync back to your lane. Non-Git folders are supported for remote
+shells (`daex shell start`) and Apple/Expo folder transfers; Android Gradle
+builds and App Control launches require a Git checkout. A build
 (`daex apple launch`, `daex android install --gradle`, `daex app-control launch`)
 prepares and syncs the workspace first; pure screen actions, taps, screenshots,
 and status reads skip code setup automatically.
@@ -79,8 +81,8 @@ and status reads skip code setup automatically.
 | Flag | Means |
 |---|---|
 | (none) | `--code synced`: before a code task or build, syncs the shared workspace in both directions (device-only actions skip code setup) |
-| `--code as-is` | skip preparation on an existing copy (other sessions and live sync may still edit it; on older legacy copies, runs on whatever commit is there and warns when it differs from HEAD) |
-| `--code fresh` | legacy work copies only: discard remote changes first (shared workspaces refuse destructive resets and record conflicts instead) |
+| `--code as-is` | skip preparation on an existing copy (other sessions and live sync may still edit it; on older chat-owned copies, runs on whatever commit is there and warns when it differs from HEAD) |
+| `--code fresh` | older chat-owned copies only: discard remote changes first (shared workspaces refuse destructive resets and record conflicts instead) |
 | `--clone` | the repository is missing there: clone it first |
 | `--no-code` | `daex shell` only: an empty folder for a command that needs no code (`-- <command>`, or `-c "<line>"` for shell syntax) |
 
@@ -139,10 +141,11 @@ deletes unpushed work too.
 - **Concurrent edits to the same file record a conflict.** Runner edits (such
   as an install rewriting a lockfile) sync back to your lane automatically; if
   both sides modified the same file before syncing, DAEX preserves both
-  versions outside the checkout and prints the conflict record path (set
-  `"resolve"` to `"local"` or `"runner"` and rerun). Older peers using legacy
-  work copies still refuse tracked-file edits there until restored or run with
-  `--code as-is`.
+  versions outside the checkout and prints the conflicts directory (find the
+  JSON record in that directory whose `"path"` matches the conflicted file, set
+  `"resolve"` to `"local"` or `"runner"`, and rerun). Older peers using legacy
+  chat-owned copies still refuse tracked-file edits there until restored or run
+  with `--code as-is`.
 - **From PowerShell, quotes inside the command after `--` are lost.** `daex`
   on PowerShell's PATH is a `.cmd` shim, and PowerShell does not escape embedded
   quotes for one, so `-- sh -c 'echo "a b"'` arrives split. Run it from Git

@@ -1103,7 +1103,7 @@ export async function createMachineRemoteConnection(
         if ([...cloudCheck.keys].some((cloudKey) => cloudKey.toLowerCase() === key)) {
           const label = selected.name?.trim() || machine;
           throw new CliUsageError(
-            `${label} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane or personal chat. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (this lane's borrowed runner).`,
+            `${label} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane or personal chat. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (the borrowed runner for this lane or personal chat).`,
           );
         }
       })();
