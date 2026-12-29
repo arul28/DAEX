@@ -3637,16 +3637,23 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
   useEffect(() => {
     if (!projectRoot || !projectStateKey || !isWorkRoute) return;
+    const needsCatchUp = detachedSinceLoadRef.current;
     detachedSinceLoadRef.current = false;
     const isInitialLoad = !hasLoadedOnceRef.current;
     if (hasAuthoritativeSessionsRef.current) {
-      refresh({ showLoading: isInitialLoad, force: isInitialLoad }).catch(() => {});
+      if (needsCatchUp) invalidateSessionListCache();
+      const catchUpStateKey = projectStateKey;
+      refresh({ showLoading: isInitialLoad, force: isInitialLoad || needsCatchUp }).catch(() => {
+        if (needsCatchUp && mountedRef.current && projectStateKeyRef.current === catchUpStateKey) {
+          detachedSinceLoadRef.current = true;
+        }
+      });
       return;
     }
     return runFirstLoadWithRetry({
       surface: "sessions",
       targetId: remoteTargetId,
-      load: (attempt) => refresh({ showLoading: attempt === 1 && isInitialLoad, force: isInitialLoad || attempt > 1 }),
+      load: (attempt) => refresh({ showLoading: attempt === 1 && isInitialLoad, force: isInitialLoad || attempt > 1 || needsCatchUp }),
       onRetryingChange: setFirstLoadRetrying,
       onStatusChange: setFirstLoadFailure,
       onRetryReady: (retry) => { retryFirstLoadRef.current = retry; },
