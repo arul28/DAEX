@@ -193,11 +193,13 @@ Check the target chat before repeating the command.
 - An edit in the detail panel stays until Save. Duplicate, Schedule, Send now
   and Open wait for Save, and they say why. Duplicate and Schedule also refuse
   a draft whose images are on another computer.
-- An unsaved edit stays in memory when the person opens another draft, goes
-  back, hides the pane or goes to another chat. Each chat or scope holds its
-  own edit per machine, project and draft. Switching accounts clears remote
-  edits. Local Work edits stay with this computer's project, whether open
-  or in the list. These edits never go to disk.
+- Unsaved edits stay in memory in the current window. If a disconnect takes
+  you back to Home, reconnect and reopen the same project and chat to find
+  your edits in Drafts. This includes a draft the host could not put back
+  after Open. Each chat or scope holds its own edit per machine, project and
+  draft. Switching accounts clears remote edits. Local Work edits stay with
+  this computer's project. Reloading or closing the window clears unsaved
+  edits. DAEX never writes them to disk.
 - A save from one chat changes only that chat's edit. The edit of another
   chat keeps the version it started from, so it shows the conflict later.
 - If a draft comes back under a new id (an Open that the composer refused),
