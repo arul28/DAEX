@@ -1,5 +1,5 @@
 import { captureError } from "../../shared/sentry/capture";
-import { normalizeScenePreferences, type ScenePreferences } from "../scene/scenePreferences";
+import { isWebDefaultScene, normalizeScenePreferences, type ScenePreferences } from "../scene/scenePreferences";
 import {
   normalizeInterfacePreferences,
   type InterfaceMonoFont,
@@ -92,7 +92,9 @@ export function sameLook(a: ScheduledLook, b: ScheduledLook): boolean {
     sa.showImage === sb.showImage &&
     sa.texture === sb.texture &&
     sa.dim === sb.dim &&
-    sa.matchTheme === sb.matchTheme
+    sa.matchTheme === sb.matchTheme &&
+    // The web client's untouched default loads and veils itself its own way.
+    isWebDefaultScene(sa) === isWebDefaultScene(sb)
   );
 }
 

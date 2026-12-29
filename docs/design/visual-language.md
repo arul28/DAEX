@@ -203,13 +203,16 @@ composer lead the first paint.
 | First paint, Home | Static `.ade-twilight` CSS sky | None |
 | First paint, other pages | The theme's flat background | None |
 | Page idle and a gap in the typing (2.5 s at most) | Same | One low-priority fetch of `scenes/1920/twilight-sky.webp` (117 KB), decoded off the main thread |
-| Decoded, and a gap in the typing (1.5 s at most) | The picture fades in on every surface together | None |
+| Decoded, and a gap in the typing (however late) | The picture fades in on every surface together | None |
 | Under 640px, data saving, or reduced transparency | Stays on the first-paint backdrop | None |
 
 - The default keeps the theme's own colours: no palette sample, and the accent
   does not change after the first paint.
 - In a light theme the veil is 78%, because dark ink sits straight on the sky.
-  When the person changes another detail, 60% (the slider's end) is stored.
+  The web client's Veil slider goes to 80% for it (Desktop: 60%).
+- Only the window field draws the default picture. A box over it keeps a flat
+  tint (no `SceneFrost` slice, which measures itself when the composer grows),
+  and a panel with its own backdrop (the Work tools picker) starts no mesh.
 - The sign-in page has its own picture, so only a surface that draws the scene
   starts this load (`observeOnly` in `useActiveScene`).
 - The web client has no live blur over a picture (`html[data-scene-flat]`):

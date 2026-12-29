@@ -10,7 +10,7 @@
 
 import { scheduleAfterIdleAndTyping } from "../lib/composerTypingActivity";
 import { findBundledScene } from "./sceneLibrary";
-import { DEFAULT_SCENE_IMAGE_ID } from "./scenePreferences";
+import { DEFAULT_SCENE_IMAGE_ID, WEB_DEFAULT_SCENE_PREFERENCES } from "./scenePreferences";
 
 /**
  * `off`: this browser keeps the flat background (see `pictureWanted`), or the
@@ -24,16 +24,18 @@ const picture = findBundledScene(DEFAULT_SCENE_IMAGE_ID)!;
 export const WEB_DEFAULT_PICTURE_URL = picture.copies?.[0]?.src ?? picture.src;
 /** Keeps the horizon in frame in a wide browser window (docs/design/visual-language.md). */
 export const WEB_DEFAULT_PICTURE_POSITION = "50% 100%";
-/** The veil in a light theme: dark ink sits straight on this night sky, so only a faint dawn shows through. */
-export const WEB_DEFAULT_LIGHT_DIM = 78;
+/** The veil: in a light theme, dark ink sits straight on this night sky, so only a faint dawn shows through. */
+export function webDefaultDim(theme: "dark" | "light"): number {
+  return theme === "light" ? 78 : WEB_DEFAULT_SCENE_PREFERENCES.dim;
+}
 
 /** Phones keep the flat background: a decoded picture costs them 8 MB for a narrow strip of sky. */
 const WIDE_QUERY = "(min-width: 640px)";
 const REDUCED_TRANSPARENCY_QUERY = "(prefers-reduced-transparency: reduce)";
 /** The page's own code and first reads go first; continuous typing cannot hold the picture back for good. */
 const FETCH_AFTER = { minDelayMs: 500, idleTimeoutMs: 1_000, maxWaitMs: 2_500 };
-/** Showing it restyles the page once, so that also waits for a gap in the typing. */
-const SHOW_AFTER = { minDelayMs: 0, maxWaitMs: 1_500 };
+/** Showing it restyles the page once, so it always waits for a gap in the typing, however late that comes. */
+const SHOW_AFTER = { minDelayMs: 0, maxWaitMs: Number.POSITIVE_INFINITY };
 
 type Connection = EventTarget & { saveData?: boolean };
 
@@ -67,10 +69,12 @@ function setState(next: WebDefaultPictureState): void {
 function startLoad(): () => void {
   let live = true;
   let cancelStep: (() => void) | null = null;
+  let loading: HTMLImageElement | null = null;
   // A tab opened in the background runs timers before it has painted a frame.
   const frame = requestAnimationFrame(() => {
     cancelStep = scheduleAfterIdleAndTyping(() => {
       const image = new Image();
+      loading = image;
       image.fetchPriority = "low";
       image.decoding = "async";
       image.src = WEB_DEFAULT_PICTURE_URL;
@@ -79,6 +83,7 @@ function startLoad(): () => void {
           if (!live) return;
           cancelStep = scheduleAfterIdleAndTyping(() => {
             decoded = image;
+            loading = null;
             cancelWork = null;
             setState("shown");
           }, SHOW_AFTER);
@@ -95,6 +100,8 @@ function startLoad(): () => void {
     live = false;
     cancelAnimationFrame(frame);
     cancelStep?.();
+    // Ends a download in progress (the person turned on data saving, say).
+    loading?.removeAttribute("src");
   };
 }
 

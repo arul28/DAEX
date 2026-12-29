@@ -163,7 +163,7 @@ export function SceneImageLayer({ scene, variant = "page" }: { scene: ImageScene
             const box = host.getBoundingClientRect();
             return { left: toLayoutPx(box.left), top: toLayoutPx(box.top) };
           })();
-      const next = { left: rect.left, top: rect.top, width: window.innerWidth, height: window.innerHeight };
+      const next = { left: rect.left, top: rect.top, width: toLayoutPx(window.innerWidth), height: toLayoutPx(window.innerHeight) };
       if (frost) {
         // Called from the resize observer, after layout and before paint:
         // place the frame now so the move and the slice land in one frame.

@@ -18,7 +18,7 @@ import { DEFAULT_SCENE_PREFERENCES, isWebDefaultScene, type ScenePreferences, ty
 import { BUNDLED_SCENES, findBundledScene, isUserSceneId, readScreenPixels, sceneFitsScreen, sceneSrcForScreen, type BundledScene, type ScreenPixels } from "./sceneLibrary";
 import { extractScenePalette, type ScenePalette } from "./scenePalette";
 import { listUserScenes, subscribeUserScenes, userSceneUrl, type UserSceneSummary } from "./userScenes";
-import { observeWebDefaultPicture, readWebDefaultPicture, subscribeWebDefaultPicture, WEB_DEFAULT_LIGHT_DIM, WEB_DEFAULT_PICTURE_POSITION, WEB_DEFAULT_PICTURE_URL } from "./webDefaultScene";
+import { observeWebDefaultPicture, readWebDefaultPicture, subscribeWebDefaultPicture, webDefaultDim, WEB_DEFAULT_PICTURE_POSITION, WEB_DEFAULT_PICTURE_URL } from "./webDefaultScene";
 
 export type ActiveScene =
   /**
@@ -44,6 +44,12 @@ export type ActiveScene =
       dim: number;
       matchTheme: boolean;
       palette: ScenePalette | null;
+      /**
+       * The web client's own default, not a pick: only the window field draws
+       * the picture. The small extras (a frosted slice inside a box, a mesh in
+       * a panel) stay as flat as they are without it.
+       */
+      webDefault?: true;
     };
 
 type Entry = { url: string | null; palette: ScenePalette | null; done: boolean };
@@ -394,9 +400,10 @@ export function useActiveScene(options: { untouched?: ScenePreferences; observeO
       position: WEB_DEFAULT_PICTURE_POSITION,
       showImage: true,
       texture: prefs.texture,
-      dim: lightTheme ? WEB_DEFAULT_LIGHT_DIM : prefs.dim,
+      dim: webDefaultDim(lightTheme ? "light" : "dark"),
       matchTheme: false,
       palette: null,
+      webDefault: true,
     };
   }
   if (!id) {
@@ -461,8 +468,8 @@ export function useSetScene(): (next: Partial<ScenePreferences>) => void {
       const { theme, interfacePreferences } = getAppearanceState();
       const current = interfacePreferences.scene ?? DEFAULT_SCENE_PREFERENCES;
       const chosen = { ...current, ...next };
-      // A changed detail (a texture, say) keeps the light veil the web default had, up to the slider's end.
-      if (isWebDefaultScene(current) && isWebDefaultScene(chosen) && theme === "light" && next.dim === undefined) chosen.dim = WEB_DEFAULT_LIGHT_DIM;
+      // A changed detail (a texture, say) keeps the light veil the web default had.
+      if (isWebDefaultScene(current) && isWebDefaultScene(chosen) && theme === "light" && next.dim === undefined) chosen.dim = webDefaultDim(theme);
       setInterfacePreferences({ scene: { ...chosen, choiceMade: true } });
     },
     [setInterfacePreferences],

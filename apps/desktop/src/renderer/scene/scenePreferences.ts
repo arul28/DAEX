@@ -97,6 +97,11 @@ export const WEB_DEFAULT_SCENE_PREFERENCES: ScenePreferences = {
   matchTheme: false,
 };
 
+/** The strongest veil the slider gives. The web client's reaches its default's veil in a light theme. */
+export function maxSceneDim(): number {
+  return isWebClientMode() ? 80 : 60;
+}
+
 /** Whether the web client shows its own default, not a scene the person picked. */
 export function isWebDefaultScene(prefs: Pick<ScenePreferences, "choiceMade" | "mode" | "imageId">): boolean {
   return isWebClientMode() && !prefs.choiceMade && prefs.mode === "image" && prefs.imageId === DEFAULT_SCENE_IMAGE_ID;
@@ -156,7 +161,7 @@ export function normalizeScenePreferences(value: unknown): ScenePreferences {
     imageId,
     showImage: raw.showImage !== false,
     texture,
-    dim: Math.round(Math.min(60, Math.max(0, dimRaw))),
+    dim: Math.round(Math.min(maxSceneDim(), Math.max(0, dimRaw))),
     matchTheme: raw.matchTheme !== false,
     shuffleEvery,
     shuffleExclude,

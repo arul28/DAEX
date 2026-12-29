@@ -1097,7 +1097,13 @@ html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
   cursor: pointer;
   transition: color 120ms ease;
 }
-.ade-home-install-link:hover {
+/* Small print cannot sit straight on a picture. */
+html[data-scene="image"] .ade-home-install-link {
+  background: var(--kit-card-bg);
+  color: var(--kit-text-2);
+}
+.ade-home-install-link:hover,
+html[data-scene="image"] .ade-home-install-link:hover {
   color: var(--color-fg);
 }
 .ade-home-install-link:focus-visible {
