@@ -565,6 +565,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   by that chat. It keeps its transcript and videos local. The server checks
   machine registration and rejects a stale upload if the copy changed.
   Project startup and sign-in revisit up to 50 recent helpers with proof.
+  While the first Cloud copy is pending, the helper checks again after 15
+  seconds and then every 45 seconds for up to 80 minutes after the transcript
+  changed. Restarting the helper resumes the remaining window.
   Desktop, web and iPhone read the pictures from the parent without a wake.
 - **A helper's proof in a Lead's answer** (`renderer/state/savedChatHelpers.ts`;
   Swift `AccountCloudStore.helperSavedProof`): when the chat's saved copy and its

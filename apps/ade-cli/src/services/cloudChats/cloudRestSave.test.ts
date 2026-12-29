@@ -1343,7 +1343,7 @@ describe("createCloudRestSave PR wakes", () => {
         db.run("insert into lanes(id, project_id, name, base_ref, branch_ref, worktree_path, status, created_at) values ('lane', 'project-1', 'L', 'main', 'main', ?, 'active', '2026-01-01')", [dir]);
         db.run("insert into terminal_sessions(id, lane_id, title, status, started_at, transcript_path) values ('helper', 'lane', 'Helper', 'completed', '2026-01-01', ?)", [transcript]);
         db.run("insert into session_spawn_lineage(session_id, orchestration_parent_session_id, spawn_kind) values ('helper', ?, 'subagent')", [foreign]);
-        const lookup = vi.fn(async () => null);
+        const lookup = vi.fn(async () => ({ machineKey: "cloud", copy: null, artifactIds: [] }));
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
         const saver = createHelperProofSaver({
           db, projectId: "project-1", transcripts, broker, logger: quiet, cacheDir: dir,
@@ -1352,15 +1352,23 @@ describe("createCloudRestSave PR wakes", () => {
         });
         try {
           saver.backfill();
-          await vi.advanceTimersByTimeAsync(1);
+          // After a restart we only know about this turn from the saved transcript.
+          await vi.advanceTimersByTimeAsync(70_000);
           expect(lookup).toHaveBeenCalledWith("cloud", "parent");
+          expect(lookup).toHaveBeenCalledTimes(3);
           lookup.mockClear();
           saver.noteTurnEnded("helper");
-          await vi.advanceTimersByTimeAsync(150_000);
+          await vi.advanceTimersByTimeAsync(4_000);
+          saver.backfill();
+          await vi.advanceTimersByTimeAsync(66_000);
           expect(lookup).toHaveBeenCalledTimes(3);
           saver.noteChatDeleted("helper");
           await vi.advanceTimersByTimeAsync(3_600_000);
           expect(lookup).toHaveBeenCalledTimes(3);
+          await vi.advanceTimersByTimeAsync(30 * 60_000);
+          saver.backfill();
+          await vi.advanceTimersByTimeAsync(150_000);
+          expect(lookup).toHaveBeenCalledTimes(4);
         } finally {
           saver.dispose();
           vi.useRealTimers();

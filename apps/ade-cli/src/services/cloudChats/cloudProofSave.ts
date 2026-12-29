@@ -150,11 +150,12 @@ async function looksLikeProofMedia(filePath: string, source: CloudChatProofSourc
 }
 
 /** A transcript's size and time, which change with every new line; null when it is missing. */
-export function transcriptMark(transcriptPath: string): string | null {
+export function transcriptStamp(transcriptPath: string): { mark: string; modifiedAt: number } | null {
   for (const file of [transcriptPath, `${transcriptPath}.gz`]) {
     try {
       const stat = fs.statSync(file);
-      return `${stat.size}|${Math.floor(stat.mtimeMs)}`;
+      const modifiedAt = Math.floor(stat.mtimeMs);
+      return { mark: `${stat.size}|${modifiedAt}`, modifiedAt };
     } catch {
       // Try the packed one.
     }
@@ -431,7 +432,7 @@ export function buildChatProofTasks(input: {
         if (!idle() || accountFull) return;
         try {
           const transcriptPath = path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`);
-          const transcript = transcriptMark(transcriptPath);
+        const transcript = transcriptStamp(transcriptPath)?.mark;
           // A new saved copy is read again even with no new line: its proof went with the old copy.
           const published = publishedByChat.get(row.id) ?? [];
           const scanMark = transcript ? `g${generation}|${transcript}${published.length ? `|p${published.length}:${published.at(-1)}` : ""}` : null;

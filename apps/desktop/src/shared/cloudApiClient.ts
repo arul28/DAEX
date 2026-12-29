@@ -874,7 +874,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     editSavedSessions: (machineKey: string, sessionIds: string[], edit: CloudSessionEdit) =>
       request<CloudSessionEditResponse>("POST", cloudSavedSessionEditsUrl("", machineKey), { body: { sessionIds, edit } }),
     savedChatProofList: (machineKey: string, chatId: string) =>
-      orNullOn404(() => request<{ machineKey: string; copy: string; artifactIds: string[] }>("GET", cloudChatProofListPath(machineKey, chatId))),
+      orNullOn404(() => request<{ machineKey: string; copy: string | null; artifactIds: string[] }>("GET", cloudChatProofListPath(machineKey, chatId))),
     putHelperProof: (machineKey: string, chatId: string, artifactId: string, copy: string, bytes: Uint8Array, contentType: string) =>
       request<{ ok: true; bytes: number }>("PUT", cloudChatProofPath(machineKey, chatId, artifactId), {
         raw: { bytes: bytes as BodyInit, contentType },

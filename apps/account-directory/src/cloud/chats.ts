@@ -1601,7 +1601,13 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
     const bucket = bucketFor(env);
     if (!bucket) return unavailable();
     const row = await copyRow(env, userId, machineKey, second) ?? await movedRow(env, userId, machineKey, second);
-    if (!row) return notFound();
+    if (!row) {
+      // A first turn can still be running. Never poll a personal or deleted
+      // computer for a copy it won't create.
+      const parent = await env.DB.prepare("select 1 from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null")
+        .bind(userId, machineKey).first();
+      return parent ? json({ machineKey, copy: null, artifactIds: [] }) : notFound();
+    }
     const keys = await userKeys(env, userId, now);
     if (!keys) return unavailable();
     const prefix = proofPrefix(row.r2_key);

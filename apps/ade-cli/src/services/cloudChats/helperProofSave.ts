@@ -28,7 +28,7 @@ type Dependencies = {
  * Nothing here opens a connection to the parent or starts its computer.
  */
 export async function saveHelperProof(deps: Dependencies, id: string, active: () => boolean,
-  tools?: () => Promise<ProofFfmpeg | null>): Promise<"done" | "retry" | "absent"> {
+  tools?: () => Promise<ProofFfmpeg | null>): Promise<"done" | "retry" | "absent" | "waiting"> {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) return "done";
   const parent = deps.parentOf(id);
   const chatId = parseForeignCallerSessionId(parent)?.chatSessionId;
@@ -48,6 +48,7 @@ export async function saveHelperProof(deps: Dependencies, id: string, active: ()
   const destination = await api.savedChatProofList(machineKey, chatId);
   // A personal parent has no saved copy. A new Cloud chat may still be saving its first part.
   if (!destination) return "absent";
+  if (!destination.copy) return "waiting";
   if (!current()) return "retry";
   const ids = await chatCitedProofIds(path.join(deps.transcripts, `${id}.jsonl`));
   if (!ids || !current()) return "retry";
@@ -117,13 +118,15 @@ export function createHelperProofSaver(deps: Dependencies & { cacheDir: string; 
         if (!account || !/^[a-zA-Z0-9_-]+$/.test(id)) continue;
         const active = () => !disposed && generation === epoch && inFlight === id && !queue.has(id) && deps.account() === account;
         let retry = false;
+        let waiting = false;
         try {
           const parent = deps.parentOf(id);
           if (!parent || !parseForeignCallerSessionId(parent)?.chatSessionId) continue;
-          if (fresh) await deps.flush();
-          const { transcriptMark } = await import("./cloudProofSave");
+          if (fresh && !attempt) await deps.flush();
+          const { transcriptStamp } = await import("./cloudProofSave");
           if (!active()) continue;
-          const mark = transcriptMark(path.join(deps.transcripts, `${id}.jsonl`));
+          const stamp = transcriptStamp(path.join(deps.transcripts, `${id}.jsonl`));
+          const mark = stamp?.mark;
           const key = createHash("sha256").update(JSON.stringify([account, id, parent, mark])).digest("hex");
           if (!scans) {
             try {
@@ -133,9 +136,10 @@ export function createHelperProofSaver(deps: Dependencies & { cacheDir: string; 
           }
           if (!fresh && mark && scans.includes(key)) continue;
           const outcome = await saveHelperProof(deps, id, active, tools);
-          // A parent's first turn may run for minutes after its helper reports.
-          // Give it the full retry window. Old personal chats get one lookup.
-          retry = outcome === "retry" || (outcome === "absent" && fresh);
+          // The transcript timestamp survives restarts. Keep checking a recent
+          // Cloud parent inside the clients' 75s window, even on startup.
+          waiting = outcome === "waiting" && !!stamp && Date.now() - stamp.modifiedAt < 80 * 60_000;
+          retry = outcome === "retry" || waiting || (outcome === "waiting" && !stamp);
           if (active() && mark && outcome === "done" && !scans.includes(key)) {
             scans = [...scans.slice(-255), key];
             writeFileAtomic(cache, JSON.stringify(scans));
@@ -147,8 +151,8 @@ export function createHelperProofSaver(deps: Dependencies & { cacheDir: string; 
           if (code === "account_full") { queue.clear(); break; }
           retry = code !== "proof_limit";
         }
-        const delay = [15_000, 120_000, 900_000, 3_600_000][attempt];
-        if (retry && delay && active()) queue.set(id, { due: Date.now() + delay, attempt: attempt + 1, fresh });
+        const delay = waiting ? (attempt ? 45_000 : 15_000) : [15_000, 120_000, 900_000, 3_600_000][attempt];
+        if (retry && delay && active()) queue.set(id, { due: Date.now() + delay, attempt: waiting ? 1 : attempt + 1, fresh });
       }
     } finally {
       inFlight = null;

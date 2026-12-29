@@ -7268,7 +7268,10 @@ describe("ADE Cloud without a computer", () => {
       try {
         const target = await client.savedChatProofList("key-a", "c1");
         expect(target).toEqual({ machineKey: "key-a", copy, artifactIds: [] });
-        await client.putHelperProof(target!.machineKey, "c1", "shot-1", target!.copy, PNG, "image/png");
+        if (!target?.copy) throw new Error("Expected a saved copy");
+        await client.putHelperProof(target.machineKey, "c1", "shot-1", target.copy, PNG, "image/png");
+        expect(await client.savedChatProofList("key-a", "still-running")).toEqual({ machineKey: "key-a", copy: null, artifactIds: [] });
+        expect(await client.savedChatProofList("studio", "personal")).toBeNull();
       } finally {
         setCloudApiMachineIdentity(null);
       }
