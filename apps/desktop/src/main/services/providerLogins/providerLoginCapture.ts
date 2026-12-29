@@ -419,23 +419,28 @@ export function createCapture(s: SyncShared) {
       }
       const legacy = state?.applied.codex;
       if (state && legacy && !isSavedKeySource(legacy.source)) {
-        const { kept, unreadable } = await removeWholeLogin(legacy);
-        if (!unreadable) {
-          if (kept > 0) deps.logger.info("provider_login.retired_copy_kept", { provider: "codex", place: "codex", kept });
-          delete state.applied.codex;
-          s.saveApplied(state);
+        try {
+          const { kept, unreadable } = await removeWholeLogin(legacy);
+          if (!unreadable) {
+            if (kept > 0) deps.logger.info("provider_login.retired_copy_kept", { provider: "codex", place: "codex", kept });
+            delete state.applied.codex;
+            s.saveApplied(state);
+          }
+        } catch (error) {
+          // Retain the mark for retry if the CLI has the file locked, without blocking proxy cleanup.
+          deps.logger.warn("provider_login.remove_failed", { provider: "codex", code: (error as NodeJS.ErrnoException)?.code ?? null });
         }
       }
       if (state?.applied.proxy && !isSavedKeySource(state.applied.proxy.source)) {
         try {
-          const { kept } = await removeApplied(state.applied.proxy, ctx.homeDir);
+          const { kept } = await removeApplied(state.applied.proxy, ctx.homeDir, deps.adeDir);
           if (kept > 0) deps.logger.info("provider_login.retired_copy_kept", { provider: "proxy", place: "proxy", kept });
           delete state.applied.proxy;
           if (state.chosen) delete state.chosen.proxy;
           s.saveApplied(state);
         } catch (error) {
           // Retain the mark for retry if the proxy has the file locked.
-          deps.logger.warn("provider_login.remove_failed", { provider: "proxy", code: (error as NodeJS.ErrnoException).code });
+          deps.logger.warn("provider_login.remove_failed", { provider: "proxy", code: (error as NodeJS.ErrnoException)?.code ?? null });
         }
       }
     }

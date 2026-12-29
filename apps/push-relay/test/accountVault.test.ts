@@ -451,12 +451,15 @@ describe("account vault", () => {
     expect(missing).toEqual({ status: 200, body: { ok: true, item: null } });
   });
 
-  it.each(["antigravity", "codex", "proxy", "claude-pass"])("redacts retired %s logins without telling released desktops to sign out", async (provider) => {
-    const key = provider === "claude-pass" ? "claude-pass/0123456789ab" : `${provider}/0123456789ab.base`;
+  it.each(["antigravity", "codex"])("redacts retired %s logins without telling released desktops to sign out", async (provider) => {
+    const key = `${provider}/0123456789ab.base`;
     const ref = { scope: "all", kind: "provider_login", key };
-    await put([sealed({ ...ref, key: "grok/a", value: "login-blob" })]);
-    // Simulate a legacy row. The relay must never try to open the ciphertext.
-    raw.prepare("update account_vault_items set item_key = ? where item_key = 'grok/a'").run(key);
+    // Simulate a post-0019 row (live tombstone-safe record with empty ciphertext).
+    raw.prepare(`
+      insert into account_vault_items(
+        user_id, scope_key, item_kind, item_key, ciphertext, updated_at, writer_device_id, refresh_owner, deleted
+      ) values (?, 'all', 'provider_login', ?, '', ?, 'dev-1', null, 0)
+    `).run(USER, key, new Date().toISOString());
     const read = async (machine: string) => (await call("GET", "/attention/account/vault", undefined, USER,
       { "x-ade-machine-key": machine, "x-ade-vault-where": "1" })).body.items;
     const named = await call("GET", `/attention/account/vault/item?scope=all&kind=provider_login&key=${encodeURIComponent(key)}`);
@@ -751,11 +754,39 @@ describe("account vault", () => {
       insertRow.run(USER, kind, key, `v2.sealed.${key}`, priorStamp, "dev-1", '{"mode":"only","machines":["mac-1"]}', priorStamp);
     }
 
+    // Even before 0019 runs, the new Worker must redact unpurged retired rows without decrypting ciphertext.
+    const unpurgedEnv = { DB: d1Over(pre0019Db).DB, VAULT_ENCRYPTION_KEY: TEST_KEY } as never;
+    for (const key of ["proxy/0123456789ab.base", "claude-pass/0123456789ab", "codex/0123456789ab.base", "antigravity/0123456789ab.personal"]) {
+      const preUrl = new URL(`https://relay.test/attention/account/vault/item?scope=all&kind=provider_login&key=${encodeURIComponent(key)}`);
+      const preRes = await handleAccountVaultRoute(new Request(preUrl), unpurgedEnv, preUrl, USER, ["vault", "item"]);
+      expect(preRes?.status).toBe(200);
+      expect(await preRes?.json()).toMatchObject({ ok: true, item: { key, value: null } });
+    }
+
     pre0019Db.exec(fs.readFileSync(purgeSqlPath!, "utf8"));
+
+    // Simulate an old Worker writing a fresh proxy row in the rollout gap between 0019 and trigger install.
+    insertRow.run(USER, "provider_login", "proxy/gap999999999.base", "v2.sealed.gap", "2026-10-02T00:00:00.000Z", "dev-1", null, null);
+    const triggersPath = path.join(__dirname, "../schema/attention_triggers.sql");
+    pre0019Db.exec(fs.readFileSync(triggersPath, "utf8"));
 
     const selectRow = pre0019Db.prepare(
       "select ciphertext, deleted, refresh_owner, where_scope, where_at, updated_at from account_vault_items where user_id = ? and item_kind = ? and item_key = ?",
     );
+    expect(selectRow.get(USER, "provider_login", "proxy/gap999999999.base")).toMatchObject({
+      deleted: 1,
+      ciphertext: "",
+      refresh_owner: null,
+    });
+    // Once triggers are installed, neither an old Worker INSERT nor a same-device UPDATE can restore retired ciphertext.
+    expect(() =>
+      insertRow.run(USER, "provider_login", "proxy/post-trigger.base", "v2.sealed.late", "2026-10-03T00:00:00.000Z", "dev-1", null, null),
+    ).toThrow(/retired provider login rejected/);
+    expect(() =>
+      pre0019Db
+        .prepare("update account_vault_items set deleted = 0, ciphertext = 'v2.sealed.revived' where user_id = ? and item_key = ?")
+        .run(USER, "proxy/0123456789ab.base"),
+    ).toThrow(/retired provider login rejected/);
     for (const [kind, key] of retiredTombstoned) {
       const row = selectRow.get(USER, kind, key) as Record<string, unknown>;
       expect(row).toMatchObject({ deleted: 1, ciphertext: "", refresh_owner: null, where_scope: null, where_at: null });

@@ -41,9 +41,11 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { ProviderLoginProvider } from "../../../shared/types/providerLogins";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, probeAntigravityKeyringStatus } from "../ai/antigravityAuth";
 import { writeFileAtomic } from "../state/durableFile";
 import { captureError } from "../../../shared/sentry/capture";
+import { pathsEqual } from "../shared/pathCompare";
 import { isRecord } from "../shared/utils";
 import { isDetachedOpenCodeCredential, readOpenCodeCarryMark, readOpenCodeCredentialValue, type OpenCodeCarryCredential } from "../opencode/openCodeCredentials";
 import {
@@ -971,12 +973,78 @@ export function applyQwenKey(source: string, token: string, ctx: CarryContext, p
   };
 }
 
+const PROXY_RETIRED_AUTH_FILE = /^[A-Za-z0-9._-]+\.json$/;
+const PROXY_RETIRED_BORROWED_PREFIX = "ade-borrow-";
+
+function directRetiredProxyFileName(resolvedDir: string, realDir: string, fileAbs: string): string | null {
+  const resolvedFile = path.resolve(fileAbs);
+  const dir = path.dirname(resolvedFile);
+  const name = path.basename(resolvedFile);
+  if (
+    !name
+    || !PROXY_RETIRED_AUTH_FILE.test(name)
+    || name.toLowerCase().startsWith(PROXY_RETIRED_BORROWED_PREFIX)
+  ) {
+    return null;
+  }
+  if (pathsEqual(dir, resolvedDir) || pathsEqual(dir, realDir)) return name;
+  // Legacy entries recorded before the ~/.ade -> ~/.daex home rename point
+  // through the .ade link to the same verified proxy/auth folder.
+  try {
+    if (pathsEqual(fs.realpathSync.native(dir), realDir)) return name;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * Take one applied sign-in away: each file only while it is still the one
  * ADE wrote; Pi's entry only while it is unchanged; Kimi's section only when
  * ADE wrote it; Qwen's auth part only while it is unchanged.
  */
-export async function removeApplied(entry: AppliedEntry, homeDir?: string): Promise<{ kept: number }> {
+export async function removeApplied(entry: AppliedEntry, homeDir?: string, adeDir?: string): Promise<{ kept: number }> {
+  if (entry.provider === "proxy") {
+    if (!adeDir || !entry.source.startsWith("proxy/") || !entry.files.length) return { kept: 0 };
+    const proxyDir = path.join(adeDir, "proxy");
+    const proxyAuthDir = path.join(proxyDir, "auth");
+    for (const part of [proxyDir, proxyAuthDir]) {
+      const stat = fs.lstatSync(part, { throwIfNoEntry: false });
+      if (!stat) return { kept: 0 };
+      if (!stat.isDirectory()) return { kept: entry.files.length };
+    }
+    if (!isAtOwnPlace(adeDir, proxyAuthDir)) return { kept: entry.files.length };
+    const resolvedDir = path.resolve(proxyAuthDir);
+    const realDir = fs.realpathSync.native(proxyAuthDir);
+    let kept = 0;
+    const taken: Array<{ abs: string; bytes: Buffer }> = [];
+    try {
+      for (const file of entry.files) {
+        const name = directRetiredProxyFileName(resolvedDir, realDir, file.abs);
+        if (!name) {
+          kept += 1;
+          continue;
+        }
+        const target = path.join(realDir, name);
+        const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (!stat.isFile()) {
+          kept += 1;
+          continue;
+        }
+        const bytes = readBytesChecked(target);
+        if (bytes === "missing") continue;
+        if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
+        const result = removeIfOurs({ abs: target, hash: file.hash }, bytes);
+        if (result === "changed") kept += 1;
+        if (result === "removed") taken.push({ abs: target, bytes });
+      }
+    } catch (error) {
+      for (const { abs, bytes } of taken) writePrivateFileAtomic(abs, bytes);
+      throw error;
+    }
+    return { kept };
+  }
   if (entry.provider === "antigravity") {
     if (entry.source === "key:antigravity") {
       const mark = entry.antigravity;
