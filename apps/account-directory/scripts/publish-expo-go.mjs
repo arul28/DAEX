@@ -92,13 +92,17 @@ export function latestSdkMajors(body, count = 5) {
   return majors.sort((a, b) => b - a).slice(0, Math.max(0, count));
 }
 
-/** True when the manifest already serves `release.clientVersion` as its latest published build. */
+/** True when the manifest already serves `release.clientVersion` as its latest published build with valid hex SHA-256 and positive size. */
 export function isAlreadyPublished(manifest, release) {
+  const entry = manifest?.versions?.[release.clientVersion];
   return Boolean(
     manifest
     && manifest.latest === release.clientVersion
-    && typeof manifest.versions?.[release.clientVersion]?.sha256 === "string"
-    && manifest.versions[release.clientVersion].sha256.length === 64,
+    && typeof entry?.sha256 === "string"
+    && /^[0-9a-f]{64}$/i.test(entry.sha256)
+    && typeof entry?.size === "number"
+    && Number.isInteger(entry.size)
+    && entry.size > 0,
   );
 }
 
@@ -220,13 +224,38 @@ async function readManifest(bucket, sdkMajor) {
   }
 }
 
+/** Checks whether an object exists in R2 without downloading it (uses Cloudflare REST API HEAD when credentials are in env). */
+async function r2ObjectExists(bucket, key) {
+  const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  if (!token || !accountId) return true;
+  const encodedKey = key.split("/").map(encodeURIComponent).join("/");
+  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/r2/buckets/${encodeURIComponent(bucket)}/objects/${encodedKey}`;
+  try {
+    const res = await fetch(url, {
+      method: "HEAD",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.ok) return true;
+    if (res.status === 404) return false;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function publishOne({ versionsBody, sdkMajor, bucket, dryRun, ifMissing }) {
   const release = releaseOf(versionsBody, sdkMajor);
   if (!dryRun && ifMissing) {
     const current = await readManifest(bucket, sdkMajor);
     if (isAlreadyPublished(current, release)) {
-      console.log(`Expo Go ${release.clientVersion} for SDK ${sdkMajor} is already published in ${bucket}; skipping.`);
-      return;
+      const key = objectKey(sdkMajor, release.clientVersion, current.versions[release.clientVersion].sha256);
+      if (await r2ObjectExists(bucket, key)) {
+        console.log(`Expo Go ${release.clientVersion} for SDK ${sdkMajor} is already published in ${bucket}; skipping.`);
+        return;
+      }
+      console.log(`Manifest for SDK ${sdkMajor} (${release.clientVersion}) points to a missing R2 object; re-publishing.`);
     }
   }
   const workDir = fs.mkdtempSync(path.join(process.env.EXPO_GO_WORK_DIR ?? os.tmpdir(), "ade-expo-go-"));
@@ -273,8 +302,18 @@ async function main(argv) {
   const versionsBody = await versions.json();
   const sdks = hasSdk ? [sdkMajor] : latestSdkMajors(versionsBody, syncLatest);
   if (sdks.length === 0) throw new Error("Expo's versions response listed no iOS Simulator clients.");
+  const failures = [];
   for (const sdk of sdks) {
-    await publishOne({ versionsBody, sdkMajor: sdk, bucket, dryRun, ifMissing });
+    try {
+      await publishOne({ versionsBody, sdkMajor: sdk, bucket, dryRun, ifMissing });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`Failed to publish Expo Go for SDK ${sdk}: ${message}`);
+      failures.push({ sdk, message });
+    }
+  }
+  if (failures.length > 0) {
+    throw new Error(`Failed to publish ${failures.length} of ${sdks.length} Expo Go SDK(s): ${failures.map((f) => `SDK ${f.sdk}`).join(", ")}.`);
   }
 }
 

@@ -415,7 +415,7 @@
     {
       "binding": "CLOUD_CHATS",
       "bucket_name": "ade-cloud-chats"
-    }
+    },
     // Expo Go for cloud iPhones (src/cloud/phoneExpoGo.ts). Populated by
     // `scripts/publish-expo-go.mjs` (and `.github/workflows/sync-expo-go-r2.yml`).
     {

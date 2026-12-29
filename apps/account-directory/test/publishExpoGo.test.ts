@@ -68,6 +68,8 @@ describe("publish-expo-go", () => {
     expect(Object.keys(withVersion(manifest, { sdkMajor: 58, clientVersion: "58.0.10" }, file, "later").versions)).toEqual(["58.0.9", "58.0.10"]);
     expect(() => withVersion(manifest, release, { sha256: "b".repeat(64), size: 7 }, "later")).toThrow("other content");
     expect(isAlreadyPublished(manifest, release)).toBe(true);
+    expect(isAlreadyPublished({ ...manifest, versions: { [release.clientVersion]: { sha256: "z".repeat(64), size: 7, publishedAt: "t" } } }, release)).toBe(false);
+    expect(isAlreadyPublished({ ...manifest, versions: { [release.clientVersion]: { sha256: file.sha256, size: 0, publishedAt: "t" } } }, release)).toBe(false);
     expect(isAlreadyPublished(manifest, { sdkMajor: 58, clientVersion: "58.0.10" })).toBe(false);
     expect(isAlreadyPublished(null, release)).toBe(false);
   });

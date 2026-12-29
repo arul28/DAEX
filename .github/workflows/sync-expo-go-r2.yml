@@ -1,10 +1,10 @@
 # Keeps DAEX's Cloudflare R2 bucket (`ade-expo-go-production`) current with
 # Expo's official iOS Simulator Expo Go builds for the latest active SDKs.
 #
-# Runs daily (and on manual dispatch) with `--if-missing`: unchanged SDKs finish
-# in ~1 second by checking `manifest.json`; new Expo SDKs or patch releases are
-# repacked deterministically, SHA-256 verified on read-back, and published one at
-# a time without any PR churn.
+# Runs daily (and on manual dispatch from `main` only) with `--if-missing`:
+# unchanged SDKs finish in ~1 second by checking `manifest.json`; new Expo SDKs
+# or patch releases are repacked deterministically, SHA-256 verified on
+# read-back, and published one at a time without any PR churn.
 name: Sync Expo Go R2
 
 on:
@@ -32,11 +32,10 @@ concurrency:
 jobs:
   sync:
     name: Sync Expo Go to R2
+    # Never allow manual workflow_dispatch from non-main branches to use production secrets.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -54,6 +53,8 @@ jobs:
       - name: Publish missing Expo Go builds
         working-directory: apps/account-directory
         env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           INPUT_SDK: ${{ inputs.sdk }}
           INPUT_BUCKET: ${{ inputs.bucket || 'ade-expo-go-production' }}
         run: |

@@ -214,10 +214,12 @@ describe("a phone's page as GPU frames", () => {
     }));
   });
 
-  it("turns wheel scrolling on NoMac's page into a coalesced pointer drag", async () => {
+  it("turns wheel scrolling on NoMac's page into a coalesced pointer drag and ignores zero deltas", async () => {
     const { host, open } = setup();
     const { viewId, window } = await drawn(open);
     window.webContents.debugger.sendCommand.mockClear();
+    host.scroll({ viewId, x: 201, y: 437, deltaX: 0, deltaY: 0 });
+    expect(window.webContents.debugger.sendCommand).not.toHaveBeenCalled();
     host.scroll({ viewId, x: 201, y: 437, deltaX: 0, deltaY: 40 });
     host.scroll({ viewId, x: 201, y: 437, deltaX: 0, deltaY: 30 });
     await vi.advanceTimersByTimeAsync(100);

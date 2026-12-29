@@ -506,6 +506,8 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
     const point = view && mapPoint(view, scrollArgs.x, scrollArgs.y);
     if (!view || !point) return;
     if (view.isNomac && view.canvas) {
+      // Ignore zero-delta wheel events so they never synthesize a phantom tap.
+      if (scrollArgs.deltaX === 0 && scrollArgs.deltaY === 0) return;
       // NoMac's control page ignores DOM wheel events and scrolls only on pointer drags.
       if (view.pressed && !view.wheelDrag) return;
       const { x: cx, y: cy, width: cw, height: ch } = view.canvas;
@@ -529,12 +531,19 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
       }
       const nx = clampX(drag.x - scrollArgs.deltaX);
       const ny = clampY(drag.y - scrollArgs.deltaY);
-      if (ny <= minY || ny >= maxY) {
+      const hitX = scrollArgs.deltaX !== 0 && (nx <= minX || nx >= maxX);
+      const hitY = scrollArgs.deltaY !== 0 && (ny <= minY || ny >= maxY);
+      if (hitX || hitY) {
         mouse(view, "move", { x: Math.round(nx), y: Math.round(ny) });
         mouse(view, "end", { x: Math.round(nx), y: Math.round(ny) });
+        const midX = cx + cw * 0.5;
         const midY = cy + ch * 0.5;
-        const ay = ny <= minY ? clampY(Math.max(midY, point.y)) : clampY(Math.min(midY, point.y));
-        const ax = clampX(point.x);
+        const ax = hitX
+          ? (nx <= minX ? clampX(Math.max(midX, point.x)) : clampX(Math.min(midX, point.x)))
+          : clampX(point.x);
+        const ay = hitY
+          ? (ny <= minY ? clampY(Math.max(midY, point.y)) : clampY(Math.min(midY, point.y)))
+          : clampY(point.y);
         drag.x = ax;
         drag.y = ay;
         mouse(view, "begin", { x: Math.round(ax), y: Math.round(ay) });
