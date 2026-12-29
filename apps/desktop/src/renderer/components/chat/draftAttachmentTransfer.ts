@@ -344,6 +344,9 @@ export function useDraftAttachmentTransfer(args: {
 
   useLayoutEffect(() => {
     const copies = copiesRef.current;
+    // A new draft scope (including an owner-scoped personal draft returning
+    // after A -> B -> A) starts without stale interruption marks from another scope.
+    setInterruptedIds(null);
     return () => copies.clear();
   }, [scopeKey]);
 

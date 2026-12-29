@@ -334,3 +334,368 @@ describe("persisted lane cache of another machine's copy", () => {
     await run();
   });
 });
+
+describe("unsent personal New Chat and Browser dock draft isolation", () => {
+  const FAKE_LEGACY_KEYS = [
+    "ade.chat.composerDraft.v1:personal:personal%3Adraft:standard:work-start",
+    "ade.chat.composerDraft.v1:personal:personal%3Adraft:standard:chat",
+    "ade.chat.composerDraft.v1:personal:personal%3Adraft:standard:cli",
+    "ade.chat.composerDraft.v1:personal:personal%3Abrowser-dock-draft:standard:work-start",
+    "ade.chat.composerDraft.v1:personal:personal%3Abrowser-dock-draft:standard:chat",
+    "ade.chat.composerDraft.v1:personal:personal%3Abrowser-dock-draft:standard:cli",
+  ] as const;
+  const LEGACY_DRAFT_MACHINE_KEY = "ade.chats.draftMachine.v1";
+
+  function seedLegacyUnownedData(): Map<string, string> {
+    const expected = new Map<string, string>();
+    for (const key of FAKE_LEGACY_KEYS) {
+      const payload = JSON.stringify({
+        version: 1,
+        text: `legacy secret for ${key}`,
+        attachments: [{ path: "/tmp/legacy-shot.png", type: "image" }],
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      });
+      window.localStorage.setItem(key, payload);
+      expected.set(key, payload);
+    }
+    window.localStorage.setItem(LEGACY_DRAFT_MACHINE_KEY, "legacy-remote-target");
+    expected.set(LEGACY_DRAFT_MACHINE_KEY, "legacy-remote-target");
+    return expected;
+  }
+
+  function assertLegacyUntouched(expected: Map<string, string>): void {
+    for (const [key, value] of expected) {
+      expect(window.localStorage.getItem(key)).toBe(value);
+    }
+  }
+
+  async function bootIsolation(options: { web?: boolean } = {}) {
+    vi.resetModules();
+    (window as unknown as { __adeWebClient?: boolean }).__adeWebClient = options.web === true;
+    const account = await import("../lib/account");
+    const scoped = await import("./accountScopedStorage");
+    scoped.accountScope();
+    const isolation = await import("../components/chat/personalDraftIsolation");
+    const presence = await import("./composerDraftPresenceStore");
+    return {
+      publish: account.publishAccountStatus,
+      scope: scoped.accountScope,
+      onScope: scoped.onAccountScope,
+      readStamp: scoped.accountReadStamp,
+      isCurrent: scoped.isAccountReadCurrent,
+      ...isolation,
+      ...presence,
+    };
+  }
+
+  it("keeps unowned legacy personal and browser-dock keys intact, never adopts them, and leaves Work drafts untouched", async () => {
+    const legacy = seedLegacyUnownedData();
+    const workDraftKey = "ade.chat.composerDraft.v1:%2Ffake%2Frepo:draft%3Awork-start:standard:work-start";
+    const workSessionKey = "ade.chat.composerDraft.v1:session:work-session-1:standard:work-start";
+    window.localStorage.setItem(workSessionKey, JSON.stringify({ version: 1, text: "work note", updatedAt: "2026-12-28T00:00:00.000Z" }));
+
+    const env = await bootIsolation({ web: false });
+    // Unknown/loading startup cannot read or write legacy or any owned keys.
+    expect(env.resolvePersonalDraftOwner(env.scope())).toBeNull();
+    expect(env.personalDraftStorageKey({ owner: null, companionStateKey: env.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" })).toBe("");
+    expect(env.personalDraftStorageKey({ owner: null, companionStateKey: env.BROWSER_DOCK_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" })).toBe("");
+    expect(env.personalDraftMachineStorageKey(env.scope())).toBeNull();
+
+    // Every legacy key is rejected for read, write, restore, and cross-window events.
+    for (const key of FAKE_LEGACY_KEYS) {
+      expect(env.isLegacyUnownedPersonalDraftStorageKey(key)).toBe(true);
+      expect(env.canReadComposerDraftStorageKey(key)).toBe(false);
+      expect(env.prepareComposerDraftWrite(key)).toEqual({ allowed: false });
+      expect(env.canRestoreUnsentPersonalDraftToKey(key)).toBe(false);
+      expect(env.canAcceptPersonalDraftWindowEvent(key, new Set([key]))).toBe(false);
+    }
+
+    // Presence store skips personal draft keys (owned & legacy) while preserving Work session presence.
+    expect(env.composerDraftPresence("personal:draft")).toBe(false);
+    expect(env.composerDraftPresence("personal:browser-dock-draft")).toBe(false);
+    expect(env.composerDraftPresence("work-session-1")).toBe(true);
+
+    // Work drafts are untouched.
+    expect(env.canReadComposerDraftStorageKey(workDraftKey)).toBe(true);
+    expect(env.prepareComposerDraftWrite(workDraftKey)).toEqual({ allowed: true });
+    expect(env.canReadComposerDraftStorageKey(workSessionKey)).toBe(true);
+    expect(env.prepareComposerDraftWrite(workSessionKey)).toEqual({ allowed: true });
+
+    // Signed-in users and signed-out desktop resolve distinct keys and never touch legacy entries.
+    env.publish(status("user-a"));
+    const keyA = env.personalDraftStorageKey({
+      owner: env.resolvePersonalDraftOwner(env.scope()),
+      companionStateKey: env.PERSONAL_DRAFT_COMPANION_STATE_KEY,
+      surfaceProfile: "standard",
+    });
+    const dockA = env.personalDraftStorageKey({
+      owner: env.resolvePersonalDraftOwner(env.scope()),
+      companionStateKey: env.BROWSER_DOCK_DRAFT_COMPANION_STATE_KEY,
+      surfaceProfile: "standard",
+    });
+    expect(FAKE_LEGACY_KEYS).not.toContain(keyA);
+    expect(FAKE_LEGACY_KEYS).not.toContain(dockA);
+    expect(keyA).not.toBe(dockA);
+
+    env.publish(status(null));
+    const keySignedOut = env.personalDraftStorageKey({
+      owner: env.resolvePersonalDraftOwner(env.scope()),
+      companionStateKey: env.PERSONAL_DRAFT_COMPANION_STATE_KEY,
+      surfaceProfile: "standard",
+    });
+    expect(keySignedOut).not.toBe(keyA);
+    expect(FAKE_LEGACY_KEYS).not.toContain(keySignedOut);
+    assertLegacyUntouched(legacy);
+  });
+
+  it("isolates sign-out just after typing, cold restore, A/B/A, and local vs remote owners on desktop and web", async () => {
+    const legacy = seedLegacyUnownedData();
+    const { personalAttachmentBinding } = await import("../components/personalChats/personalAttachmentMachine");
+    const { THIS_MACHINE_ID } = await import("../../shared/machineIdentity");
+
+    // 1. Desktop: User A types into New Chat & Browser Dock with local + remote attachment owners,
+    //    then signs out BEFORE the 350ms debounce fires.
+    const first = await bootIsolation({ web: false });
+    first.publish(status("user-a"));
+    const ownerA = first.resolvePersonalDraftOwner(first.scope())!;
+    const keyA = first.personalDraftStorageKey({ owner: ownerA, companionStateKey: first.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    const dockA = first.personalDraftStorageKey({ owner: ownerA, companionStateKey: first.BROWSER_DOCK_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    const machineKeyA = first.personalDraftMachineStorageKey(first.scope())!;
+    window.localStorage.setItem(machineKeyA, "remote-mac-a");
+
+    const stampA = first.readStamp();
+    let pendingWrite: { storageKey: string; owner: typeof ownerA; stamp: typeof stampA; text: string } | null = {
+      storageKey: keyA,
+      owner: ownerA,
+      stamp: stampA,
+      text: "unsent secret from user A",
+    };
+    const flushSnapshots: string[] = [];
+    first.onScope((_next, previous) => {
+      const pending = pendingWrite;
+      pendingWrite = null;
+      if (pending && first.shouldFlushPendingPersonalDraftForOutgoingScope({
+        storageKey: pending.storageKey,
+        pendingOwner: pending.owner,
+        pendingAccountScope: pending.stamp.scope,
+        previousScope: previous,
+      })) {
+        const plan = first.prepareComposerDraftWrite(pending.storageKey, pending.owner);
+        if (plan.allowed) {
+          const payload = JSON.stringify({
+            version: 1,
+            text: pending.text,
+            attachments: [{ path: "/remote/a-diagram.png", type: "image" }],
+            attachmentDraftIds: ["att-a-1"],
+            attachmentOwnerBinding: personalAttachmentBinding("remote-mac-a"),
+            draftOwner: plan.draftOwner,
+            updatedAt: "2026-12-29T10:00:00.000Z",
+          });
+          window.localStorage.setItem(pending.storageKey, payload);
+          flushSnapshots.push(pending.storageKey);
+        }
+      }
+    });
+    // Also save Browser dock draft on local owner.
+    const dockWriteA = first.prepareComposerDraftWrite(dockA, ownerA);
+    expect(dockWriteA).toEqual({ allowed: true, draftOwner: ownerA });
+    window.localStorage.setItem(dockA, JSON.stringify({
+      version: 1,
+      text: "browser dock draft A",
+      attachments: [{ path: "/local/a-page.png", type: "image" }],
+      attachmentOwnerBinding: personalAttachmentBinding(THIS_MACHINE_ID),
+      draftOwner: ownerA,
+      updatedAt: "2026-12-29T10:00:01.000Z",
+    }));
+
+    // Sign out immediately after typing: flushes ONLY to A's key, never to signed-out or B.
+    first.publish(status(null));
+    expect(flushSnapshots).toEqual([keyA]);
+    expect(first.personalDraftStorageKeyMatchesCurrentAccount(keyA)).toBe(false);
+    expect(first.isCurrent(stampA)).toBe(false);
+    // A late timer from A cannot flush after sign-out.
+    expect(first.shouldFlushPendingPersonalDraftForOutgoingScope({
+      storageKey: keyA,
+      pendingOwner: ownerA,
+      pendingAccountScope: "user-a",
+      previousScope: null,
+    })).toBe(false);
+
+    // Signed-out desktop has its own clean bucket and cannot read A's keys.
+    const signedOutOwner = first.resolvePersonalDraftOwner(first.scope())!;
+    const keySignedOut = first.personalDraftStorageKey({ owner: signedOutOwner, companionStateKey: first.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    expect(window.localStorage.getItem(keySignedOut)).toBeNull();
+    expect(first.personalDraftStorageKeyMatchesOwner(keyA, signedOutOwner)).toBe(false);
+
+    // 2. User B signs in (A -> B): sees clean drafts and default machine, cannot adopt A's data.
+    first.publish(status("user-b"));
+    const ownerB = first.resolvePersonalDraftOwner(first.scope())!;
+    const keyB = first.personalDraftStorageKey({ owner: ownerB, companionStateKey: first.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    const dockB = first.personalDraftStorageKey({ owner: ownerB, companionStateKey: first.BROWSER_DOCK_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    const machineKeyB = first.personalDraftMachineStorageKey(first.scope())!;
+    expect(window.localStorage.getItem(keyB)).toBeNull();
+    expect(window.localStorage.getItem(dockB)).toBeNull();
+    expect(window.localStorage.getItem(machineKeyB)).toBeNull();
+    // Mismatched draftOwner payload is rejected on both read and write.
+    expect(first.prepareComposerDraftWrite(keyB, ownerA)).toEqual({ allowed: false });
+    expect(first.canReadComposerDraftStorageKey(keyB, ownerA)).toBe(false);
+
+    window.localStorage.setItem(keyB, JSON.stringify({ version: 1, text: "draft B", draftOwner: ownerB, updatedAt: "2026-12-29T10:05:00.000Z" }));
+    window.localStorage.setItem(machineKeyB, "remote-mac-b");
+
+    // 3. Cold restart + startup timing -> A returns (A/B/A): unknown/loading reads nothing, then A restores everything.
+    const restarted = await bootIsolation({ web: false });
+    expect(restarted.scope()).toBeUndefined();
+    expect(restarted.resolvePersonalDraftOwner(restarted.scope())).toBeNull();
+    expect(restarted.personalDraftMachineStorageKey(restarted.scope())).toBeNull();
+    expect(restarted.personalDraftStorageKeyMatchesCurrentAccount(keyA)).toBe(false);
+    expect(restarted.personalDraftStorageKeyMatchesCurrentAccount(keyB)).toBe(false);
+
+    restarted.publish(status("user-a"));
+    const restoredOwnerA = restarted.resolvePersonalDraftOwner(restarted.scope())!;
+    const restoredKeyA = restarted.personalDraftStorageKey({ owner: restoredOwnerA, companionStateKey: restarted.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    const restoredDockA = restarted.personalDraftStorageKey({ owner: restoredOwnerA, companionStateKey: restarted.BROWSER_DOCK_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    expect(restoredKeyA).toBe(keyA);
+    expect(restoredDockA).toBe(dockA);
+    expect(restarted.canReadComposerDraftStorageKey(restoredKeyA, restoredOwnerA)).toBe(true);
+    expect(JSON.parse(window.localStorage.getItem(restoredKeyA)!).text).toBe("unsent secret from user A");
+    expect(JSON.parse(window.localStorage.getItem(restoredKeyA)!).attachmentOwnerBinding.key).toBe("personal-chat-files:remote-mac-a");
+    expect(JSON.parse(window.localStorage.getItem(restoredDockA)!).text).toBe("browser dock draft A");
+    expect(window.localStorage.getItem(restarted.personalDraftMachineStorageKey(restarted.scope())!)).toBe("remote-mac-a");
+    // B's draft remains intact in B's isolated key.
+    expect(JSON.parse(window.localStorage.getItem(keyB)!).text).toBe("draft B");
+
+    // 4. Web client: signed-in A isolates by account, while signed-out web has NO persistent storage key.
+    const web = await bootIsolation({ web: true });
+    expect(web.resolvePersonalDraftOwner(web.scope(), true)).toBeNull();
+    web.publish(status("user-a"));
+    expect(web.resolvePersonalDraftOwner(web.scope(), true)).toBe(ownerA);
+    web.publish(status(null));
+    expect(web.resolvePersonalDraftOwner(web.scope(), true)).toBeNull();
+    expect(web.personalDraftStorageKey({ owner: web.resolvePersonalDraftOwner(web.scope(), true), companionStateKey: web.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" })).toBe("");
+    expect(web.personalDraftMachineStorageKey(web.scope(), true)).toBeNull();
+    assertLegacyUntouched(legacy);
+  });
+
+  it("blocks cross-account window storage events, pending-send restores, and retires only the submitting owner's exact record on late ACK", async () => {
+    const legacy = seedLegacyUnownedData();
+    const env = await bootIsolation({ web: false });
+    env.publish(status("user-a"));
+    const ownerA = env.resolvePersonalDraftOwner(env.scope())!;
+    const keyA = env.personalDraftStorageKey({ owner: ownerA, companionStateKey: env.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    const rawA = JSON.stringify({ version: 1, text: "hello from A", draftOwner: ownerA, updatedAt: "2026-12-29T10:10:00.000Z" });
+    window.localStorage.setItem(keyA, rawA);
+
+    // Same-account second window accepts storage updates for A's key.
+    const window2ExpectedKeysBeforeRerender = new Set([keyA]);
+    expect(env.canAcceptPersonalDraftWindowEvent(keyA, window2ExpectedKeysBeforeRerender)).toBe(true);
+
+    // First-send dispatch captures A's exact saved record.
+    const savedAtDispatch = new Map<string, string | null>([[keyA, rawA]]);
+    const sendStamp = env.readStamp();
+
+    // Account switches to B while Window 2 has not yet re-rendered its expected key set.
+    env.publish(status("user-b"));
+    const ownerB = env.resolvePersonalDraftOwner(env.scope())!;
+    const keyB = env.personalDraftStorageKey({ owner: ownerB, companionStateKey: env.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    const rawB = JSON.stringify({ version: 1, text: "hello from B", draftOwner: ownerB, updatedAt: "2026-12-29T10:11:00.000Z" });
+    window.localStorage.setItem(keyB, rawB);
+
+    // Cross-account storage event is rejected immediately even with stale expectedKeys.
+    expect(env.canAcceptPersonalDraftWindowEvent(keyA, window2ExpectedKeysBeforeRerender)).toBe(false);
+    // Failed send from A cannot restore into A's key (or legacy key) while B is active.
+    expect(env.canRestoreUnsentPersonalDraftToKey(keyA)).toBe(false);
+    expect(env.canRestoreUnsentPersonalDraftToKey(FAKE_LEGACY_KEYS[0])).toBe(false);
+    expect(env.canRestoreUnsentPersonalDraftToKey(keyB)).toBe(true);
+    // And A's unretired draft stays intact if A's send failed instead of ACKing.
+    expect(window.localStorage.getItem(keyA)).toBe(rawA);
+
+    // Late ACK for A after switching to B retires ONLY A's exact tracked record; B and legacy stay intact.
+    expect(env.isCurrent(sendStamp)).toBe(false);
+    const retired = env.retirePersonalFirstSendStorage({
+      storageKey: keyA,
+      saved: savedAtDispatch,
+      primaryTimeAtDispatch: Date.parse("2026-12-29T10:10:00.000Z"),
+      accountChanged: !env.isCurrent(sendStamp),
+      storage: window.localStorage,
+      inspect: (raw) => {
+        const parsed = JSON.parse(raw) as { text: string; updatedAt: string };
+        return { updatedAtMs: Date.parse(parsed.updatedAt), matchesSent: parsed.text === "hello from A" };
+      },
+    });
+    expect(retired.removedKeys).toEqual([keyA]);
+    expect(window.localStorage.getItem(keyA)).toBeNull();
+    expect(window.localStorage.getItem(keyB)).toBe(rawB);
+
+    // Same-account two-window ACK removes a reopened identical draft on B's own key.
+    const reopenedRawB = JSON.stringify({ version: 1, text: "hello from B", draftOwner: ownerB, updatedAt: "2026-12-29T10:12:00.000Z" });
+    window.localStorage.setItem(keyB, reopenedRawB);
+    const retiredB = env.retirePersonalFirstSendStorage({
+      storageKey: keyB,
+      saved: new Map([[keyB, rawB]]),
+      primaryTimeAtDispatch: Date.parse("2026-12-29T10:11:00.000Z"),
+      accountChanged: false,
+      storage: window.localStorage,
+      inspect: (raw) => {
+        const parsed = JSON.parse(raw) as { text: string; updatedAt: string };
+        return { updatedAtMs: Date.parse(parsed.updatedAt), matchesSent: parsed.text === "hello from B" };
+      },
+    });
+    expect(retiredB.removedKeys).toEqual([keyB]);
+    expect(window.localStorage.getItem(keyB)).toBeNull();
+    assertLegacyUntouched(legacy);
+  });
+
+  it("transfers attachments for the same owner and cancels mid-transfer copies plus caches on account switch", async () => {
+    const env = await bootIsolation({ web: false });
+    const sources = await import("../components/chat/draftAttachmentSources");
+    const transfer = await import("../components/chat/draftAttachmentTransfer");
+    const { personalAttachmentBinding } = await import("../components/personalChats/personalAttachmentMachine");
+    const { THIS_MACHINE_ID } = await import("../../shared/machineIdentity");
+
+    env.publish(status("user-a"));
+    const sourceBinding = personalAttachmentBinding(THIS_MACHINE_ID);
+    const targetBinding = personalAttachmentBinding("remote-mac-a");
+    sources.rememberDraftAttachmentSource("/local/diagram.png", { kind: "bytes", data: "AAAA", filename: "diagram.png" });
+    sources.rememberAttachmentMachine("/local/diagram.png", sourceBinding);
+
+    // Same-owner transfer succeeds and moves machine ownership.
+    const moved = await transfer.copyDraftAttachmentsToMachine({
+      attachments: [{ path: "/local/diagram.png", type: "image" }],
+      sourceBinding,
+      targetBinding,
+      api: {
+        saveTempAttachment: vi.fn().mockResolvedValue({ path: "/remote/diagram.png" }),
+        stageFileAttachment: vi.fn(),
+        getAttachmentStagingMode: vi.fn(),
+      },
+    });
+    expect(moved).toEqual([{ path: "/remote/diagram.png", type: "image" }]);
+    expect(sources.attachmentMachine("/remote/diagram.png")?.key).toBe(targetBinding.key);
+
+    // Mid-transfer account switch cancels in-flight copy and clears draft attachment caches.
+    const stampBeforeSwitch = env.readStamp();
+    let resolveSave!: (value: { path: string }) => void;
+    const savePromise = new Promise<{ path: string }>((resolve) => { resolveSave = resolve; });
+    const inFlight = transfer.copyDraftAttachmentsToMachine({
+      attachments: [{ path: "/remote/diagram.png", type: "image" }],
+      sourceBinding: targetBinding,
+      targetBinding: personalAttachmentBinding("remote-mac-2"),
+      cancelled: () => !env.isCurrent(stampBeforeSwitch),
+      api: {
+        saveTempAttachment: vi.fn().mockReturnValue(savePromise),
+        stageFileAttachment: vi.fn(),
+        getAttachmentStagingMode: vi.fn(),
+      },
+    });
+
+    env.publish(status("user-b"));
+    // Caches cleared immediately on account switch.
+    expect(sources.draftAttachmentSource("/remote/diagram.png")).toBeNull();
+    expect(sources.attachmentMachine("/remote/diagram.png")).toBeNull();
+
+    resolveSave({ path: "/remote-2/diagram.png" });
+    await expect(inFlight).rejects.toThrow("Attachment transfer cancelled.");
+    expect(sources.attachmentMachine("/remote-2/diagram.png")).toBeNull();
+  });
+});

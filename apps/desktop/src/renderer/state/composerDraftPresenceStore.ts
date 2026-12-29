@@ -1,4 +1,5 @@
 import { COMPOSER_DRAFT_STORAGE_KEY_PREFIX, storedDraftHasContent } from "../lib/storedComposerDraft";
+import { isPersonalDraftPresenceStorageKey } from "../components/chat/personalDraftIsolation";
 import { useSyncExternalStore } from "react";
 
 /**
@@ -47,7 +48,7 @@ function seedFromStorage(): void {
     const prefix = `${COMPOSER_DRAFT_STORAGE_KEY_PREFIX}:`;
     for (let index = 0; index < storage.length; index += 1) {
       const key = storage.key(index);
-      if (!key || !key.startsWith(prefix)) continue;
+      if (!key || !key.startsWith(prefix) || isPersonalDraftPresenceStorageKey(key)) continue;
       const sessionId = decodeURIComponent(key.split(":")[2] ?? "");
       if (!sessionId || draftPresence.has(sessionId)) continue;
       if (storedDraftHasContent(storage.getItem(key))) draftPresence.add(sessionId);
