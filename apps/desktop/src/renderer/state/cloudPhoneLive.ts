@@ -104,11 +104,13 @@ export function useCloudPhoneHeldBy(sessionId: string | null, priced: boolean): 
   return useSyncExternalStore(subscribe, heldBy, heldBy);
 }
 
-/** `useCloudPhoneHeldBy` read once, outside a render: the phone's id when this chat holds it, as last read. */
+/** `useCloudPhoneHeldBy` read once, outside a render: the phone's id (or its running build's, `build:<id>`, before any phone) when this chat holds it, as last read. */
 export function cloudPhoneHeldBy(sessionId: string | null): string | null {
-  const phone = live.status?.phone;
-  if (!sessionId || !phone?.id || phone.state === "ended") return null;
-  return live.status?.chatSessionId === sessionId ? phone.id : null;
+  if (!sessionId || live.status?.chatSessionId !== sessionId) return null;
+  const phone = live.status.phone;
+  if (phone?.id && phone.state !== "ended") return phone.id;
+  // Before any phone: the build this chat runs has the phone's price, so its ad card counts there.
+  return live.status.build?.id ?? null;
 }
 
 /**

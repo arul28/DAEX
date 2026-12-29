@@ -906,13 +906,10 @@ start's `needs`; a failed start moves on). Revyl starts phones only with the
 owner's switch `CLOUD_PHONE_REVYL=on`. Each phone row keeps the provider it
 started on, and a Revyl phone is still read and stopped with the switch off.
 No answer names a provider; what differs is `abilities`. Without a tester's
-pick, a free plan's phone is NoMac's alone (a refusal answers 503 `phone_busy`
-with the paid plans' line) and a paid plan's falls back to Revyl, up to what
-the plan itself costs each period at Revyl's rate (`revylLimitMicros`: about
-80 minutes on Plus, 330 on Pro, 830 on Max; the phone's `stop_at` stops at
-it). Past that, a paid plan's phone is NoMac's alone and a refusal is the same
-`phone_busy` without the upgrade line. The limit is internal: no answer names
-it. The daily cost report lists paid iPhone minutes and Revyl's share. Who may use it is the
+pick, a start that needs what only Revyl does goes to Revyl on every plan.
+When NoMac has no phone free, a paid plan's start falls back to Revyl and a
+free plan's answers 503 `phone_busy` with the paid plans' line. Only credits
+bound the phones: no plan has a limit of its own on Revyl. The daily cost report lists paid iPhone minutes and Revyl's share. Who may use it is the
 var `CLOUD_PHONE_ACCESS`: `beta` (the default: only accounts the owner adds;
 everyone else reads `off`, and a start answers 403 `phone_not_on_account`),
 `all`, or `off`. `CLOUD_PHONES_PAUSED=1` refuses
@@ -942,7 +939,7 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
 - `POST /cloud/phone/call` `{ action, body?, query? }` (Revyl phones only, which
   have no per-phone token): one call to the account's live phone, Revyl's answer
   passed back as it is. `proxy.<name>` is an allowlisted device call;
-  `build.upload_url|start|status|logs|install` build the brain's packed source
+  `build.upload_url|start|status|logs|cancel|install` build the brain's packed source
   (an Xcode project or an Expo app, `expo: true`; or a prebuilt `.app`) on
   Revyl's runners into the workspace's app; `build.app_version|app_upload|app_register`
   register a prebuilt `.app` by its content digest with no runner. A new
@@ -950,6 +947,14 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   (`cloud_phone_app_uploads`, 429 `app_upload_limit`); the same app again
   that day counts once (up to 3 upload sessions), a session registers only
   its own digest, and a digest lookup never counts.
+- A simulator build on Revyl's runners (`build.start`) uses credits at the
+  phone's price, by the second it ran (`src/cloud/phoneBuildMeter.ts`,
+  migration `0170_cloud_phone_build_metering.sql`). Deploy the migration before the
+  Worker. The start needs `buildCredits: true`, else 409 `phone_needs_update`.
+  Install links and TestFlight builds (`build.unsigned_ipa`, `build.release`)
+  use no credits. They have a monthly allowance of their own
+  (`deviceBuildLimitMicros`); past it, 503 `phone_busy` with `reason:
+  "cloud_build_allowance"` and one `cloud_build_allowance_hit` in Sentry and PostHog.
 - The phone draws from the account's credits at one a minute (`credits.ts`):
   the plan's, then earned ones, then any minute while extra credits (the
   extra-hours switch) are on. Each phone is a `cloud_phones` row (label

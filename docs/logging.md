@@ -811,6 +811,12 @@ never starts or cannot reach the server. The Stable publication workflow
 reports missing Linux promotion or Mac build confirmation to Sentry as
 `cloud.stable_image_update_failed`, with the release tag and run link.
 
+**Standalone build allowance.** When the month's allowance refuses an install
+link or a TestFlight build, the server sends one Sentry warning and one PostHog
+event, both named `cloud_build_allowance_hit`. They carry the plan, the build's
+kind, `free`, the stage and three micro-dollar amounts. A wait for the
+account's own open build sends nothing.
+
 **Gifted plans and owner bonus credits.** Server-side plan-bearing PostHog
 events (`ade_cloud_action`, `ade_cloud_day`, `ade_cloud_phone`,
 `ade_cloud_idle_cleanup`, `ade_free_models_refused`, `ade_free_models_bar`,

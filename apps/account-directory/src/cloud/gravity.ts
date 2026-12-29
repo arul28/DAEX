@@ -54,6 +54,7 @@ import { noFillStatement, noteRealFill, readFreeModelMeter, throttleOf } from ".
 import type { CloudWaitUntil } from "./analytics";
 import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
 import { AD_COPIES_SQL, adCopyPlace, adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
+import { PHONES_AND_BUILDS_SQL } from "./credits";
 import { handleSent, handleStarted } from "./adProof";
 import { borrowedComputerAdPlace } from "./runnerComputers";
 import { sendOwnerAlert } from "./blocks";
@@ -668,11 +669,11 @@ const STOPPED_SEND_SKEW_MS = 10_000;
 /** How long a brand-new cloud launch links its first chat before its copy is saved. */
 const RECENT_LAUNCH_CHAT_MS = 24 * 60 * 60_000;
 
-/** The account's live cloud iPhone by its id, or null (Pricing v3: a chat that holds it proves it). */
+/** The account's live cloud iPhone, or its running simulator build (`build:<id>`), by its id, or null (Pricing v3: a chat that holds it proves it). */
 export async function ownLivePhone(env: GravityEnv, userId: string, value: unknown): Promise<string | null> {
   const phoneId = shortString(value, 160);
   if (!phoneId || !ROW_ID.test(phoneId)) return null;
-  const row = await env.DB.prepare("select phone_id from cloud_phones where user_id = ? and phone_id = ? and state = 'live' and credits = 1")
+  const row = await env.DB.prepare(`select phone_id from ${PHONES_AND_BUILDS_SQL} where user_id = ? and phone_id = ? and state = 'live' and credits = 1`)
     .bind(userId, phoneId).first<{ phone_id: string }>();
   return row?.phone_id ?? null;
 }
@@ -712,7 +713,9 @@ async function turnBeganAt(env: GravityEnv, userId: string, chatId: string, turn
 
 /**
  * The account's Cloud iPhone eligible for a chat's ad card:
- * - A live v3 credit phone named by `value` (exact `ownLivePhone` rule).
+ * - A live v3 credit phone named by `value` (exact `ownLivePhone` rule). A
+ *   simulator build that runs with no phone up counts as one throughout: its
+ *   start links it to its chat (`cloud_phone_chats`), as a phone's does.
  * - When `recentEnded` names the turn (reply-end / prefetch), also a v3 credit
  *   phone linked to `chatId` in `cloud_phone_chats` that is still live OR ended
  *   within `RECENT_PHONE_END_MS` — even if the client missed polling it before
@@ -737,7 +740,7 @@ async function ownEligiblePhone(
   type Row = { phone_id: string; state: string; ended_at: number | null };
   const row = explicitId && ROW_ID.test(explicitId)
     ? await env.DB.prepare(`
-      select p.phone_id, p.state, p.ended_at from cloud_phones p
+      select p.phone_id, p.state, p.ended_at from ${PHONES_AND_BUILDS_SQL} p
       join cloud_phone_chats c on c.phone_id = p.phone_id and c.user_id = p.user_id
       where p.user_id = ? and p.phone_id = ? and c.chat_id = ? and p.credits = 1
         and (p.state = 'live' or (p.ended_at is not null and p.ended_at >= ?))
@@ -745,7 +748,7 @@ async function ownEligiblePhone(
     `).bind(userId, explicitId, chatId, since).first<Row>()
     : await env.DB.prepare(`
       select p.phone_id, p.state, p.ended_at from cloud_phone_chats c
-      join cloud_phones p on p.phone_id = c.phone_id and p.user_id = c.user_id
+      join ${PHONES_AND_BUILDS_SQL} p on p.phone_id = c.phone_id and p.user_id = c.user_id
       where c.user_id = ? and c.chat_id = ? and p.credits = 1
         and (p.state = 'live' or (p.ended_at is not null and p.ended_at >= ?))
       order by p.created_at desc limit 1
@@ -809,7 +812,7 @@ async function stoppedTurnCheck(
 
   if (targets.phoneId) {
     const phone = await env.DB.prepare(`
-      select state, ended_at from cloud_phones where user_id = ? and phone_id = ? limit 1
+      select state, ended_at from ${PHONES_AND_BUILDS_SQL} where user_id = ? and phone_id = ? limit 1
     `).bind(userId, targets.phoneId).first<{ state: string; ended_at: number | null }>();
     if (!phone) return "no_turn";
     if (phone.ended_at != null) {

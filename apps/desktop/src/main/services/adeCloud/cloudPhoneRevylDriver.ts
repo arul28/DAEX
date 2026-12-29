@@ -780,7 +780,8 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
     async run(phone, input) {
       // A build belongs to the account: with this phone up it runs as one with none, then goes on it.
-      const built = await buildOnRunner(phone.account, input, undefined, phone, phone.slot);
+      const guard = ctx.runnerBuild?.(phone);
+      const built = await buildOnRunner(phone.account, input, undefined, phone, phone.slot, guard?.run).finally(() => guard?.end());
       if (built === "phone_builds") throw new CloudPhoneError("This cloud iPhone couldn't start the build. Try again.", "build_failed");
       if (!built.ok) return built.answer;
       return (await installBuilt(phone, built, { ...(input.env ? { env: input.env } : {}), launch: true })).answer;
@@ -788,7 +789,8 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
     async install(phone, input) {
       // A build belongs to the account: with this phone up the app becomes one (by its contents, else through a runner), then goes on it.
-      const built = await buildApp(phone.account, input.app, undefined, phone, phone.slot);
+      const guard = ctx.runnerBuild?.(phone);
+      const built = await buildApp(phone.account, input.app, undefined, phone, phone.slot, guard?.run).finally(() => guard?.end());
       if (built === "phone_builds") throw new CloudPhoneError("This cloud iPhone couldn't take the app. Try again.", "build_failed");
       if (!built.ok) return { answer: built.answer, bundleId: null };
       // A call stopped meanwhile (an Expo preview closed) installs nothing.

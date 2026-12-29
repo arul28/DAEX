@@ -26,6 +26,7 @@ import {
 } from "./contract";
 import { fail, json } from "./http";
 import { LIVE_STATES, TOKEN_MINUTES, VIEW_MINUTES, stopRefused, type PhoneProviderServer, type PhoneRead, type PhoneStarted, type PhoneWhere } from "./phoneProvider";
+import { REVYL_MICROS_PER_SECOND } from "./phoneBuildMeter";
 import { reportRevylFailure, revylDefaultImage, revylToolchainOf } from "./phoneRevylBuild";
 import {
   SLOW_REQUEST_TIMEOUT_MS,
@@ -46,8 +47,6 @@ import {
 } from "./phoneRevylWorkspace";
 import { accountRules, spendStatements, logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
-/** What Revyl bills ADE: the second, at $3.60 an hour, which is 1,000 micro-dollars a second. */
-export const REVYL_MICROS_PER_SECOND = 1_000;
 /** Revyl's idle stop takes 300 to 900 seconds. */
 const MIN_IDLE_SECONDS = CLOUD_PHONE_PROVIDER_IDLE_SECONDS.revyl;
 
@@ -513,8 +512,8 @@ async function revylPrices(env: RevylCostEnv): Promise<Map<string, number> | nul
  * Each workspace's charges on each of `days` (UTC) beyond its phones' time,
  * written to `cloud_revyl_days` (a day read again gets the new amount and
  * keeps its first `free`, so a later plan change never moves past use). `free`
- * is the plan the account's Revyl phones that day started on, or its plan at
- * the first read on a day it ran none (a build with no phone). Answers how many
+ * is the plan the account's Revyl phones and builds that day started on, or its
+ * plan at the first read on a day with neither on record. Answers how many
  * workspace-days could not be read.
  */
 async function writeWorkspaceDays(env: RevylCostEnv, prices: Map<string, number>, workspaces: CostWorkspace[], days: string[], now: number): Promise<number> {
@@ -523,7 +522,10 @@ async function writeWorkspaceDays(env: RevylCostEnv, prices: Map<string, number>
   for (const day of days) {
     const from = Date.parse(`${day}T00:00:00Z`);
     const phoneFree = new Map(((await env.DB.prepare(`
-      select user_id, max(free) as free from cloud_phones where provider = 'revyl' and created_at >= ? and created_at < ? group by user_id
+      select user_id, max(free) as free from (
+        select user_id, free from cloud_phones where provider = 'revyl' and created_at >= ?1 and created_at < ?2
+        union all select user_id, free from cloud_phone_builds where kind is not null and free is not null and started_at >= ?1 and started_at < ?2
+      ) group by user_id
     `).bind(from, from + 86_400_000).all<{ user_id: string; free: number }>()).results ?? []).map((row) => [row.user_id, row.free]));
     const range = new URLSearchParams({ from: `${day}T00:00:00Z`, to: new Date(from + 86_400_000).toISOString().replace(".000Z", "Z") });
     for (const workspace of workspaces) {

@@ -4398,6 +4398,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple launch --watch-on-phone         Also post a card that streams this simulator to DAEX Mobile
 
   Cloud iPhone tools (check apple status --machine cloud, repeat --slot <name> when used)
+    $ daex apple build --machine cloud         Check a compile with no phone (uses the phone's credits a minute)
     $ daex apple extend --minutes 5 --machine cloud
     $ daex apple network --limit 20 --machine cloud
     $ daex apple a11y-audit --machine cloud
@@ -27197,8 +27198,8 @@ function formatCloudPhoneProviderRead(value: unknown): string {
 ${change}`;
   }
   // The usual order, never a promise: the server decides each start (an overdue plan gets Free's rules, and Revyl
-  // can be off or past the plan's allowance), so the plan read here can't say where the next phone lands.
-  return `Cloud iPhone provider: Auto. A new cloud iPhone usually starts on NoMac; paid plans can go to Revyl when NoMac is busy or a command needs what only Revyl does (perf, shake, rotate, pinch), while Revyl can start and the monthly allowance lasts. ${BRAND.CLI} apple status names the provider of each phone this period.
+  // can be off), so the plan read here can't say where the next phone lands.
+  return `Cloud iPhone provider: Auto. A new cloud iPhone usually starts on NoMac; a command that needs what only Revyl does (perf, shake, rotate, pinch) starts on Revyl, and paid plans can also go to Revyl when NoMac is busy. ${BRAND.CLI} apple status names the provider of each phone this period.
 ${change}`;
 }
 

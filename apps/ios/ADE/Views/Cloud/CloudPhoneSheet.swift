@@ -121,7 +121,7 @@ struct CloudIphoneSheet: View {
         accessContent(status)
       } else if status.isReady {
         readyContent(status)
-      } else if status.isStarting || model.starting {
+      } else if status.isStarting || model.starting || status.isBuildingBeforePhone {
         startingContent(status)
       } else {
         offContent(status)
@@ -930,6 +930,7 @@ func cloudIphoneJobLabel(_ tool: String) -> String {
   switch tool {
   case "tests_run": return "Running tests"
   case "app_control": return "Opening the app"
+  case "app_install": return "Installing the app"
   default: return "Building the app"
   }
 }

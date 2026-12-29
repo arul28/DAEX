@@ -5809,6 +5809,7 @@ type CloudPhoneStartApprover = (args: {
   check?: () => void;
   approval: CloudApproval;
   device?: CloudPhoneDevice | null;
+  build?: boolean;
   projectOrigin?: string | null;
 }) => Promise<void>;
 
@@ -5938,11 +5939,9 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     },
     screenshot: guarded((args) => service.screenshot(args, proof)),
     record: guarded((args) => service.record(args, proof)),
-    // No credits (`CLOUD_PHONE_BUILD_ACTIONS`): a build with no phone, held back only in plan mode, and its log.
-    build: async (args) => {
-      planGuard(args);
-      return await service.build(args);
-    },
+    // Uses credits as a phone does, so its person is asked as for a phone's start.
+    build: guarded(service.build),
+    // No credits (`CLOUD_PHONE_BUILD_ACTIONS`): held back only in plan mode, and a build's log.
     release: async (args) => {
       planGuard(args);
       return await service.release(args);
@@ -5959,7 +5958,7 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
 const planModeRefusal = (): CloudPhoneError => new CloudPhoneError(`This chat is in plan mode, so it doesn't use the ${BRAND.CLOUD_NAME} iPhone.`, "declined");
 
 /**
- * A build with no phone (`build`) spends no credits, so it skips the
+ * An install link's or a TestFlight build spends no credits, so it skips the
  * spending guard; a chat in plan mode still doesn't upload its project to
  * build. The chat is the one the RPC server stamped, never the caller's word.
  */
@@ -5981,6 +5980,9 @@ function cloudPhonePlanGuard(runtime: AccountDomainRuntime): (args: unknown) => 
  *   "Where should iPhone work run?" when there is none (`devicePicks`), in
  *   full-auto chats too. A saved always-allow rule under kind `"iphone"` counts
  *   as their yes. An automation starts one with no card.
+ * - A simulator build on a build runner uses credits before any phone runs, so
+ *   it asks as a start does. One yes covers it and the phone its command
+ *   starts next, never a later one.
  */
 async function resolveCloudPhoneSpendCapScope(
   runtime: AccountDomainRuntime,
@@ -6145,7 +6147,10 @@ function cloudPhoneStartGateFor(
     ...(stamp.viaAdeMcp === true ? { viaAdeMcp: true } : {}),
     ...(stamp.automation === true ? { automation: true } : {}),
   };
-  return async ({ device: startDevice, slot: startSlot, attach, check, generation }) => {
+  // One yes covers a command's build and its phone, in either order: the first of the two asks, the other doesn't.
+  let yesForItsPhone = false;
+  let yesForItsBuild = false;
+  return async ({ device: startDevice, slot: startSlot, attach, build, check, generation }) => {
     const level = chatSessionId ? chats?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null : null;
     if (level === "plan") throw planModeRefusal();
     const device = startDevice ?? requestedDevice;
@@ -6158,8 +6163,13 @@ function cloudPhoneStartGateFor(
     }
     const hasSpendCap = hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger);
     // Already running with no spend cap: never ask on taps, screenshots, launches, or follow-up calls. Nor for a
-    // command that only uses a running phone: with none, the server refuses it and starts nothing.
-    if (!hasSpendCap && (attach || await service.isSessionActive(device, phoneSlot ?? undefined))) return null;
+    // command that only uses a running phone: with none, the server refuses it and starts nothing. A build is charged
+    // beside the phone, so a running phone is no yes to it.
+    if (build && !hasSpendCap && yesForItsBuild) {
+      yesForItsBuild = false;
+      return null;
+    }
+    if (!build && !hasSpendCap && (attach || await service.isSessionActive(device, phoneSlot ?? undefined))) return null;
     check();
     // A card left open before Stop must not hold up the next intentional start.
     const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}:${phoneSlot ?? "default"}:${generation}`;
@@ -6190,7 +6200,7 @@ function cloudPhoneStartGateFor(
     };
     try {
       const active = attach || await service.isSessionActive(device, phoneSlot ?? undefined);
-      if (active && !hasSpendCap) {
+      if (active && !hasSpendCap && !build) {
         releaseAll();
         return null;
       }
@@ -6199,7 +6209,13 @@ function cloudPhoneStartGateFor(
         await enforceCloudPhoneDailySpendCap(runtime, service, args, { slot: phoneSlot, reusingLiveSlot: false });
       }
       check();
-      if (!active) await approvePhoneStart({ approval, device, check });
+      if (build ? !yesForItsBuild : !active && !yesForItsPhone) {
+        await approvePhoneStart({ approval, device, check, ...(build ? { build: true } : {}) });
+        if (build) yesForItsPhone = true;
+        else yesForItsBuild = true;
+      } else if (build) {
+        yesForItsBuild = false;
+      }
       check();
       // Re-check spend-cap presence after approval in case the person saved a cap while the card was open.
       const hasSpendCapNow = hasSpendCap || hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger);
@@ -6225,7 +6241,10 @@ function cloudPhoneStartGateFor(
       // Keep the lock held while `ensure()` boots the phone so a queued
       // sibling sees `isSessionActive(device) === true` when released.
       return {
-        started: () => { releaseCapLock?.(); },
+        started: () => {
+          if (!build) yesForItsPhone = false;
+          releaseCapLock?.();
+        },
         release: releaseAll,
         ...(cap.enforced && cap.maxSessionMinutes !== null ? { maxMinutes: cap.maxSessionMinutes } : {}),
         ...(cap.enforced && cap.capMinutesPerDay !== null ? { dailyCapMinutes: cap.capMinutesPerDay } : {}),

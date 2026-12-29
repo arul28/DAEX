@@ -999,13 +999,12 @@ async function packProjectFiles(root: string, project: ProjectFiles, signal?: Ab
   }
 }
 
-export type PackedProject = Packed & { count: number; sub: string | undefined; expo: boolean; metal: boolean; lockfiles: string[]; fingerprint: string; scheme?: string };
+export type PackedProject = Packed & { count: number; sub: string | undefined; expo: boolean; lockfiles: string[]; fingerprint: string; scheme?: string };
 
 export type PreparedProject = {
   count: number;
   sub: string | undefined;
   expo: boolean;
-  metal: boolean;
   lockfiles: string[];
   fingerprint: string;
   scheme?: string;
@@ -1098,10 +1097,8 @@ export function detectUnambiguousScheme(
   return runnableApps.length === 1 ? runnableApps[0] : undefined;
 }
 
-function projectMetadata(root: string, files: readonly string[], sub: string | undefined, expo: boolean): { metal: boolean; lockfiles: string[]; scheme: string | undefined } {
-  // The project's own shaders (a Swift package's show only when it builds: `metalProjects` keeps those).
+function projectMetadata(root: string, files: readonly string[], sub: string | undefined, expo: boolean): { lockfiles: string[]; scheme: string | undefined } {
   const inside = sub ? `${sub.replace(/\\/g, "/").replace(/\/+$/, "").replace(/\/[^/]+\.(xcodeproj|xcworkspace)$/i, "")}/` : "";
-  const metal = files.some((file) => file.startsWith(inside) && /\.metal$/i.test(file));
   // Its dependency lockfiles: the build's dependency caches are saved again only when one changes. An Expo app's
   // first: its packages' (in its folder and each folder above, as a workspace's app installs: the build takes the
   // nearest) and its `ios/Podfile.lock`.
@@ -1112,7 +1109,7 @@ function projectMetadata(root: string, files: readonly string[], sub: string | u
     : [];
   const lockfiles = [...new Set([...expoLocks, ...files.filter((file) => file.startsWith(inside) && (/(^|\/)Package\.resolved$/.test(file) || file === `${inside}Podfile.lock`))])].slice(0, 20);
   const scheme = detectUnambiguousScheme(root, files, sub, expo);
-  return { metal, lockfiles, scheme };
+  return { lockfiles, scheme };
 }
 
 /**
@@ -1847,7 +1844,6 @@ async function preparePlanned(
     count: initialProject.files.length,
     sub,
     expo,
-    metal: initialMeta.metal,
     lockfiles: initialMeta.lockfiles,
     fingerprint: pre.fingerprint,
     ...(initialMeta.scheme ? { scheme: initialMeta.scheme } : {}),
@@ -1893,7 +1889,6 @@ async function preparePlanned(
                 if (currentProject !== initialProject) {
                   const refreshedMeta = projectMetadata(root, currentProject.files, sub, expo);
                   prepared.count = currentProject.files.length;
-                  prepared.metal = refreshedMeta.metal;
                   prepared.lockfiles = refreshedMeta.lockfiles;
                   prepared.scheme = refreshedMeta.scheme;
                   prepared.projectFiles = currentProject;
@@ -1943,7 +1938,6 @@ async function packPlanned(
     count: prepared.count,
     sub: prepared.sub,
     expo: prepared.expo,
-    metal: prepared.metal,
     lockfiles: prepared.lockfiles,
     fingerprint: packed.fingerprint,
     ...(prepared.scheme ? { scheme: prepared.scheme } : {}),

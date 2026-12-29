@@ -5297,10 +5297,10 @@ const CLOUD_PHONE_SPEND_ACTIONS: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND
 /**
  * Cloud iPhone actions that spend no credits but read the calling chat: what
  * its phones used (`getStatus`, `stop`), and plan mode's refusal of a build
- * (`build`). Stamped with the caller's chat, never taken from the arguments,
+ * (`release`, `buildUnsignedIpa`). Stamped with the caller's chat, never taken from the arguments,
  * with no person-or-agent decision.
  */
-const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "build", "release", "extend", "buildUnsignedIpa"]);
+const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "release", "extend", "buildUnsignedIpa"]);
 
 /**
  * Domains whose calls can take or let go of a tool a session holds (a device
@@ -8857,8 +8857,8 @@ async function runTool(args: {
         ?? asOptionalTrimmedString(trustedChatSessionId)
         ?? null;
       const callerIsPerson = mayUseUserOnlyActions(session) && !chatSessionId;
-      // Enforce the authenticated caller's permission ceiling directly for state-mutating chat actions (`extend`, `build`, `release`).
-      if (!callerIsPerson && (action === "extend" || action === "build" || action === "release")) {
+      // Enforce the authenticated caller's permission ceiling directly for state-mutating chat actions (`extend`, `release`).
+      if (!callerIsPerson && (action === "extend" || action === "release")) {
         const ceiling = chatSessionId
           ? runtime.agentChatService?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null
           : null;

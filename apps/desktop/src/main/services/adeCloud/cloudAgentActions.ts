@@ -2051,6 +2051,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     check?: () => void;
     approval: CloudApproval;
     device?: CloudPhoneDevice | null;
+    /** A Simulator build on a cloud Mac: it uses credits of its own, also beside a phone that runs. */
+    build?: boolean;
     projectOrigin?: string | null;
     why?: string | null;
   }): Promise<void> => {
@@ -2066,9 +2068,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const projectOrigin = args.projectOrigin ?? deps.projectOriginUrl?.() ?? null;
     await approve(args.approval, {
       action: "spend",
-      title: `Start the ${BRAND.CLOUD_NAME} iPhone`,
-      body: `${BRAND.NAME} starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}). It uses ${rateText}, billed by the second, and stops by itself after ${CLOUD_PHONE_IDLE_MINUTES} minutes with no input (5 on some phones); those minutes count.`,
-      confirm: "Start the iPhone",
+      title: args.build ? `Build on ${BRAND.CLOUD_NAME}` : `Start the ${BRAND.CLOUD_NAME} iPhone`,
+      body: args.build ? `${BRAND.NAME} builds the app on a cloud Mac, then starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}) if this command needs one. The build and the iPhone each use ${rateText}, billed by the second.` : `${BRAND.NAME} starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}). It uses ${rateText}, billed by the second, and stops by itself after ${CLOUD_PHONE_IDLE_MINUTES} minutes with no input (5 on some phones); those minutes count. If the app builds on a cloud Mac first, the build uses the same price.`,
+      confirm: args.build ? "Build the app" : "Start the iPhone",
       newMachine: true,
       phoneStart: true,
       deviceWork: { kind: "ios", place: DEVICE_PLACE_CLOUD_IPHONE, why: args.why ?? null },

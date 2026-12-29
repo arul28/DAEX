@@ -388,7 +388,7 @@ it("keeps Revyl fallbacks and refusals quiet, reports broken installs and repeat
     const call = (action: string) => REVYL_PHONE.call!(h.env, OWNER, { id: "private-phone", ref: "private-device" },
       { action, body: { version_id: version, async: true } }, Date.now());
     const upload = () => routeRevylBuild(h.env, OWNER, { action: "build.upload_url", body: { file_size: 100 } }, Date.now(),
-      { phoneId: null, mayBuild: async () => ({ refusal: null }), mayUploadDeviceBuild: async () => null, onEnded: async () => {} });
+      { phoneId: null, slot: "default", mayBuild: async () => ({ refusal: null, maxSeconds: 1800, rateMilli: 500, allowanceGen: 0, free: false }), mayUploadDeviceBuild: async () => null, onEnded: async () => {} });
     const capture = vi.spyOn(Sentry.getClient()!, "captureMessage");
     expect((await call("build.install")).status).toBe(200);
     for (let i = 0; i < 10; i++) {

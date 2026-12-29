@@ -5938,8 +5938,8 @@ export type CloudPhoneProviderChoiceAnswer = { ok: true; provider: CloudPhonePro
  * Duo's fold closed or open). Each provider has some of these; people and
  * agents see only these names and never the provider's. A start that needs
  * one goes to a provider that has it (`routeForNeeds`): NoMac first when it
- * can, Revyl when only it can, which a paid plan may use and Free may not;
- * the brain refuses a command the live phone can't do.
+ * can, Revyl when only it can, on every plan; the brain refuses a command the
+ * live phone can't do.
  */
 export const CLOUD_PHONE_ABILITIES = [
   "tests", "perf", "uninstall", "storekit", "locale", "timezone", "statusBar",
@@ -6020,17 +6020,12 @@ export const cloudPhoneAbilitiesOf = (value: unknown): CloudPhoneAbility[] =>
   Array.isArray(value) ? [...new Set(value.filter(isCloudPhoneAbility))] : [];
 
 /**
- * Build tools a project needs that a provider's build hosts may lack. `metal`
- * is Apple's Metal Toolchain, a separate download since Xcode 26, for any
- * `.metal` file in the app or a Swift package: hosts may lack it for a while.
- * A start names the ones its project needs (`builds` on `POST /cloud/phone`);
- * a brain whose build failed for want of one reports it (`missing`). The
- * server then keeps that provider out of such starts for
- * `CLOUD_PHONE_BUILD_GAP_MS`, after which one start tries it again, so a
- * provider that added the tool gets the work back by itself. `expo` is an
- * Expo app's build (its packages installed, its iOS project generated, then
- * Xcode): a provider whose build only runs Xcode never does it
- * (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`), so such a start always goes elsewhere.
+ * What a project's build needs beyond plain Xcode. A start names it (`builds`
+ * on `POST /cloud/phone`). `expo` is an Expo app's build (its packages
+ * installed, its iOS project generated, then Xcode): a provider whose build
+ * only runs Xcode never does it (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`), so such
+ * a start always goes elsewhere. `metal` (Apple's Metal Toolchain) moves no
+ * start: every provider's hosts have it. It stays because older brains send it.
  */
 export const CLOUD_PHONE_BUILD_NEEDS = ["metal", "expo"] as const;
 export type CloudPhoneBuildNeed = (typeof CLOUD_PHONE_BUILD_NEEDS)[number];
@@ -6043,7 +6038,7 @@ export const CLOUD_PHONE_BUILD_NEED_WORDS: Readonly<Record<CloudPhoneBuildNeed, 
   metal: "build apps with Metal shaders",
   expo: "build Expo apps",
 };
-/** Build needs a provider's builds never meet (they run Xcode on the source as it went up): always a gap, never reported. */
+/** Build needs a provider's builds never meet (they run Xcode on the source as it went up). */
 export const CLOUD_PHONE_PROVIDER_BUILD_LACKS: Readonly<Record<CloudPhoneProvider, readonly CloudPhoneBuildNeed[]>> = {
   nomac: ["expo"],
   revyl: [],
@@ -6061,7 +6056,7 @@ export const CLOUD_PHONE_NODE_LOCKFILES = ["bun.lock", "bun.lockb", "pnpm-lock.y
 export const CLOUD_PHONE_NATIVE_LOCKFILES = ["Package.resolved", "Podfile.lock"] as const;
 /**
  * The longest one build on build runners runs (Revyl's `timeout_seconds`) and
- * counts toward a plan's limit there: a cold Expo build (packages, `expo
+ * is charged or counted for: a cold Expo build (packages, `expo
  * prebuild`, `pod install`, React Native's compile) or a Metal Toolchain fetch
  * before a large compile outran 15 minutes. Revyl allows 4 hours.
  */
@@ -6078,8 +6073,6 @@ export const CLOUD_RELEASE_ARGS = {
   team: { pattern: /^[A-Z0-9]{10}$/, words: "The team is the Apple team id: ten capital letters and digits (App Store Connect › Membership)." },
   bundleId: { pattern: /^[A-Za-z0-9.-]{1,155}$/, words: "The bundle id is the app's bundle id, such as com.example.app." },
 } as const;
-/** How long a reported missing build tool keeps that provider out of the starts that need it. */
-export const CLOUD_PHONE_BUILD_GAP_MS = 24 * 60 * 60_000;
 
 /** The phone models a cloud iPhone can be (ADE's names; each provider maps them to its own). */
 export const CLOUD_PHONE_DEVICES = ["iphone", "iphone-pro-max", "iphone-duo", "ipad"] as const;
@@ -6181,16 +6174,16 @@ export type CloudPhoneState = {
    * server, and for a tester's pick (which never moves).
    */
   onRequest?: CloudPhoneAbility[];
-  /** With no phone running: what only a paid plan's phone can do (Free's start that needs one is refused). Absent as `onRequest`. */
+  /** Always empty: every plan's phone can do everything. Older apps read it. Absent as `onRequest`. */
   paidOnly?: CloudPhoneAbility[];
   /**
-   * What builds use: the live phone's, or each stop of the route a new phone
-   * would take, first one first (a project with Metal shaders moves past one
-   * that `lacks` it, on a paid plan). Absent from an older server.
+   * What builds use: the live phone's, or each place a new phone or build may
+   * go, first one first (an Expo app's build moves past one that `lacks` it).
+   * Absent from an older server.
    */
   toolchains?: CloudPhoneToolchain[];
   /**
-   * With `?chat=<chat id>`: what the phones that chat drove used this period
+   * With `?chat=<chat id>`: what the phones and builds of that chat used this period
    * (their minutes, as `recent` counts them), every one of them, from the
    * account's own links (`CLOUD_PATHS.phoneChat`). Absent without `chat`, or
    * from an older server.
@@ -6233,12 +6226,12 @@ export type CloudPhoneToolchain = {
   /** The iOS SDK it builds against (`iOS 27.2`). */
   sdk: string;
   /**
-   * True: a build runs on build runners before any phone starts, so a failed
-   * build costs no phone minutes and `ade apple build` checks a compile with
-   * no phone. False: the build runs on the phone itself, with the phone up.
+   * True: a build runs on build runners before any phone starts, at the
+   * phone's price for the time it runs, and `ade apple build` checks a compile
+   * with no phone. False: the build runs on the phone itself, with the phone up.
    */
   buildsBeforePhone: boolean;
-  /** Build tools its hosts were found without in the last day (`metal`). */
+  /** What its builds never do (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`). */
   lacks: CloudPhoneBuildNeed[];
 };
 
@@ -6307,6 +6300,15 @@ export type CloudPhoneCallRequest = {
   phoneId?: string;
   /** Multi-slot override for testers (`default` when omitted). */
   slot?: string;
+  /**
+   * On `build.start`: this brain knows that a build uses credits and asked its
+   * person first. Without it the start is refused (409 `phone_needs_update`).
+   */
+  buildCredits?: true;
+  /** On `build.start`: the chat it runs for, so its use and its ad card count there. */
+  chatId?: string;
+  /** On `build.start`: the most minutes today (UTC) the person's cap allows, as on a phone's start. */
+  dailyCapMinutes?: number;
   /**
    * For a build's calls (`build.upload_url`, `build.start`) with no phone of
    * the provider's up: the build tools the project needs and the providers
