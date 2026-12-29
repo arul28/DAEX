@@ -4,6 +4,7 @@
  * DAEX's own R2 bucket, for cloud iPhones (`src/cloud/phoneExpoGo.ts`).
  *
  *   node scripts/publish-expo-go.mjs --sdk 58 --bucket ade-expo-go-production
+ *   node scripts/publish-expo-go.mjs --sync-latest 5 --bucket ade-expo-go-production --if-missing
  *   node scripts/publish-expo-go.mjs --sdk 58 --dry-run
  *
  * Expo's archive is a `.tar.gz` with the app's files at its top. A phone takes
@@ -71,6 +72,38 @@ export function releaseOf(body, sdkMajor) {
   const version = typeof release?.iosClientVersion === "string" ? release.iosClientVersion : "";
   if (!url.startsWith("https://") || !VERSION.test(version)) throw new Error(`Expo names no iOS Simulator client for SDK ${sdkMajor}.`);
   return { sdkMajor, clientVersion: version, url };
+}
+
+/** The newest `count` Expo SDK major versions that publish an iOS Simulator client, newest first. */
+export function latestSdkMajors(body, count = 5) {
+  const versions = body?.data?.sdkVersions;
+  if (!versions || typeof versions !== "object") return [];
+  const majors = [];
+  for (const [key, release] of Object.entries(versions)) {
+    const match = /^(\d+)\.0\.0$/.exec(key);
+    if (!match) continue;
+    const sdkMajor = Number(match[1]);
+    if (!Number.isInteger(sdkMajor) || sdkMajor < 40) continue;
+    const url = typeof release?.iosClientUrl === "string" ? release.iosClientUrl : "";
+    const version = typeof release?.iosClientVersion === "string" ? release.iosClientVersion : "";
+    if (!url.startsWith("https://") || !VERSION.test(version)) continue;
+    majors.push(sdkMajor);
+  }
+  return majors.sort((a, b) => b - a).slice(0, Math.max(0, count));
+}
+
+/** True when the manifest already serves `release.clientVersion` as its latest published build with valid hex SHA-256 and positive size. */
+export function isAlreadyPublished(manifest, release) {
+  const entry = manifest?.versions?.[release.clientVersion];
+  return Boolean(
+    manifest
+    && manifest.latest === release.clientVersion
+    && typeof entry?.sha256 === "string"
+    && /^[0-9a-f]{64}$/i.test(entry.sha256)
+    && typeof entry?.size === "number"
+    && Number.isInteger(entry.size)
+    && entry.size > 0,
+  );
 }
 
 /** Every file, folder and link under `root`, sorted, as paths from it. Refuses what an app never has. */
@@ -191,20 +224,48 @@ async function readManifest(bucket, sdkMajor) {
   }
 }
 
-async function main(argv) {
-  if (process.platform === "win32") throw new Error("Run this on a Mac or Linux: Windows does not keep the app's executable bits.");
-  const value = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
-  const sdkMajor = Number(value("--sdk"));
-  const bucket = value("--bucket");
-  const dryRun = argv.includes("--dry-run");
-  if (!Number.isInteger(sdkMajor) || sdkMajor < 40 || (!dryRun && !/^[a-z0-9-]{3,63}$/.test(bucket ?? ""))) {
-    throw new Error("Usage: node scripts/publish-expo-go.mjs --sdk <major> (--bucket <name> | --dry-run)");
+/**
+ * Checks whether `key` exists in R2 with `expectedSize` without downloading it,
+ * via Cloudflare's R2 objects list API (`GET /objects?prefix=...`).
+ * Throws on missing credentials, non-200 responses, or network failures so
+ * `--if-missing` neither skips a broken manifest nor republishes on transient errors.
+ */
+async function r2ObjectExists(bucket, key, expectedSize) {
+  const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  if (!token || !accountId) {
+    throw new Error("CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are required for --if-missing object verification (omit --if-missing to force publish with a signed-in wrangler session).");
+  }
+  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/r2/buckets/${encodeURIComponent(bucket)}/objects?prefix=${encodeURIComponent(key)}&per_page=10`;
+  const res = await fetch(url, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`R2 object existence check failed (${res.status}).`);
+  const body = await res.json();
+  if (!body || body.success !== true || !Array.isArray(body.result)) {
+    throw new Error("R2 object existence check returned an unexpected response.");
+  }
+  return body.result.some((entry) => entry && entry.key === key && Number(entry.size) === expectedSize);
+}
+
+async function publishOne({ versionsBody, sdkMajor, bucket, dryRun, ifMissing }) {
+  const release = releaseOf(versionsBody, sdkMajor);
+  if (!dryRun && ifMissing) {
+    const current = await readManifest(bucket, sdkMajor);
+    if (isAlreadyPublished(current, release)) {
+      const entry = current.versions[release.clientVersion];
+      const key = objectKey(sdkMajor, release.clientVersion, entry.sha256);
+      if (await r2ObjectExists(bucket, key, entry.size)) {
+        console.log(`Expo Go ${release.clientVersion} for SDK ${sdkMajor} is already published in ${bucket}; skipping.`);
+        return;
+      }
+      console.log(`Manifest for SDK ${sdkMajor} (${release.clientVersion}) points to a missing R2 object; re-publishing.`);
+    }
   }
   const workDir = fs.mkdtempSync(path.join(process.env.EXPO_GO_WORK_DIR ?? os.tmpdir(), "ade-expo-go-"));
   try {
-    const versions = await fetch(VERSIONS_URL, { signal: AbortSignal.timeout(30_000) });
-    if (!versions.ok) throw new Error(`Expo's versions answered ${versions.status}.`);
-    const release = releaseOf(await versions.json(), sdkMajor);
     const archive = path.join(workDir, "expo-go.tar.gz");
     console.log(`Downloading Expo Go ${release.clientVersion} for SDK ${sdkMajor}.`);
     await download(release.url, archive);
@@ -224,6 +285,41 @@ async function main(argv) {
     console.log(`Published ${target}.`);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+async function main(argv) {
+  if (process.platform === "win32") throw new Error("Run this on a Mac or Linux: Windows does not keep the app's executable bits.");
+  const value = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
+  const rawSdk = value("--sdk");
+  const rawSyncLatest = value("--sync-latest");
+  const sdkMajor = rawSdk !== undefined ? Number(rawSdk) : NaN;
+  const syncLatest = rawSyncLatest !== undefined ? Number(rawSyncLatest) : NaN;
+  const bucket = value("--bucket");
+  const dryRun = argv.includes("--dry-run");
+  const ifMissing = argv.includes("--if-missing");
+  const hasSdk = Number.isInteger(sdkMajor) && sdkMajor >= 40;
+  const hasSync = Number.isInteger(syncLatest) && syncLatest >= 1 && syncLatest <= 20;
+  if (hasSdk === hasSync || (!dryRun && !/^[a-z0-9-]{3,63}$/.test(bucket ?? ""))) {
+    throw new Error("Usage: node scripts/publish-expo-go.mjs (--sdk <major> | --sync-latest <count>) (--bucket <name> | --dry-run) [--if-missing]");
+  }
+  const versions = await fetch(VERSIONS_URL, { signal: AbortSignal.timeout(30_000) });
+  if (!versions.ok) throw new Error(`Expo's versions answered ${versions.status}.`);
+  const versionsBody = await versions.json();
+  const sdks = hasSdk ? [sdkMajor] : latestSdkMajors(versionsBody, syncLatest);
+  if (sdks.length === 0) throw new Error("Expo's versions response listed no iOS Simulator clients.");
+  const failures = [];
+  for (const sdk of sdks) {
+    try {
+      await publishOne({ versionsBody, sdkMajor: sdk, bucket, dryRun, ifMissing });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`Failed to publish Expo Go for SDK ${sdk}: ${message}`);
+      failures.push({ sdk, message });
+    }
+  }
+  if (failures.length > 0) {
+    throw new Error(`Failed to publish ${failures.length} of ${sdks.length} Expo Go SDK(s): ${failures.map((f) => `SDK ${f.sdk}`).join(", ")}.`);
   }
 }
 

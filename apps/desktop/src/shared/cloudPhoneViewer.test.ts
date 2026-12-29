@@ -4,6 +4,7 @@ import { CLOUD_PHONE_CONNECT_SOURCES, isCloudPhonePage, readCloudPhoneDirectLink
 
 const VIEWER = `${new URL(DEFAULT_ADE_ACCOUNT_DIRECTORY_URL).origin}/cloud/phone/viewer`;
 const WHEP = "https://customer-1.cloudflarestream.com/abc/webRTC/play";
+const REVYL_BRIDGE_WHEP = "https://revyl-realtime-bridge.revyl.workers.dev/session-1/whep";
 const WS = "wss://worker-7.revyl.ai/control?token=t";
 
 function viewer(fields: Record<string, string>, page = VIEWER): string {
@@ -41,6 +42,8 @@ describe("a phone link the desktop plays itself", () => {
     ["a stream on another host", { whep: "https://evil.example/play", ws: WS }],
     ["a lookalike host", { whep: "https://cloudflarestream.com.evil.example/play", ws: WS }],
     ["a host that only ends alike", { whep: "https://notrevyl.ai/play", ws: WS }],
+    ["an unrelated workers.dev host", { whep: "https://evil.workers.dev/play", ws: WS }],
+    ["a subdomain of the exact bridge host", { whep: "https://sub.revyl-realtime-bridge.revyl.workers.dev/play", ws: WS }],
     ["a sign-in in the address", { whep: "https://a:b@x.revyl.ai/play", ws: WS }],
     ["another port", { whep: "https://x.revyl.ai:8443/play", ws: WS }],
     ["plain http", { whep: "http://x.revyl.ai/play", ws: WS }],
@@ -51,15 +54,23 @@ describe("a phone link the desktop plays itself", () => {
     expect(direct(viewer(fields as Record<string, string>))).toBeNull();
   });
 
-  it("never connects anywhere the page policy does not name", () => {
+  it("accepts Revyl's exact Cloudflare Workers WHEP bridge and never connects anywhere the page policy does not name", () => {
     const allowed = (raw: string) => CLOUD_PHONE_CONNECT_SOURCES.some((source) => {
-      const [scheme, host] = source.split("//*");
       const url = new URL(raw);
-      return url.protocol === scheme && url.hostname.endsWith(host!);
+      if (source.includes("//*")) {
+        const [scheme, host] = source.split("//*");
+        return url.protocol === scheme && url.hostname.endsWith(host!);
+      }
+      const exact = new URL(source);
+      return url.protocol === exact.protocol && url.hostname === exact.hostname && !url.port;
     });
     const link = direct(viewer({ whep: WHEP, ws: WS }))!;
     expect(allowed(link.whep)).toBe(true);
     expect(allowed(link.control!)).toBe(true);
+    const bridge = direct(viewer({ whep: REVYL_BRIDGE_WHEP, ws: WS }))!;
+    expect(bridge.whep).toBe(REVYL_BRIDGE_WHEP);
+    expect(allowed(bridge.whep)).toBe(true);
+    expect(allowed("https://evil.workers.dev/play")).toBe(false);
   });
 
   it("takes a link from DAEX's viewer page only, and a local one only in a development build", () => {
