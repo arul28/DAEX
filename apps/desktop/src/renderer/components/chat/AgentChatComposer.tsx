@@ -2648,6 +2648,7 @@ function AgentChatComposerImpl({
   onOpenHarnessSettings,
   reasoningEffort,
   effectiveReasoningEffort,
+  reasoningEffortLoading = false,
   fastMode = false,
   fastTier = null,
   codexDaybreak = false,
@@ -2935,6 +2936,8 @@ function AgentChatComposerImpl({
    * `reasoningEffort`.
    */
   effectiveReasoningEffort?: string | null;
+  /** The open chat's own effort is not known yet, so the control names no level. */
+  reasoningEffortLoading?: boolean;
   fastMode?: boolean;
   /**
    * Whether this ADE account allows Fast at all. False never turns Fast on:
@@ -10269,6 +10272,7 @@ function AgentChatComposerImpl({
             reasoningEffort={reasoningEffort}
             // An open chat shows its own level: the family's memory is another chat's pick (B14-34).
             showFamilyDefault={!sessionId}
+            effortLoading={reasoningEffortLoading}
             squeezed={modelHintVisible}
             onChange={handleReasoningEffortPickerChange}
             disabled={effortSelectionLocked ?? modelSelectionLocked}
@@ -10308,7 +10312,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudCodexKeySaved, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudCodexKeySaved, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial

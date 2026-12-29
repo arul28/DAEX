@@ -1099,14 +1099,24 @@ Schedule in one scroller.
   `filedSubagentsOf` (`chatSubagentRoster.ts`) adds chats filed under this one;
   a waiting child reads **needs you**.
 - Schedule rows from `deriveScheduledWorkSnapshots()`; pause/play calls
-  `agentChat.setScheduledWorkPaused`. A parent turn ending never marks a
-  background row stopped.
+  `agentChat.setScheduledWorkPaused`. The chat's event waits
+  (`useChatEventWaits`, `ChatEventWaitRow.tsx`) are rows of the same section,
+  which shows for waits alone too; a pause holds their
+  wakes too, so Resume shows while paused. A failed wait
+  stays for a day (on an older host, a day past its deadline). A parent turn
+  ending never marks a background row stopped.
 - Caps: Subagents 12 active, Background 8, Schedule 10, with **Show all** and a
   `Completed (N)` fold.
 - Claude Workflow runs show a **Workflow activity** card; Codex parallel agents
   map their statuses into completed/failed/stopped.
 - The actions badge shows proof count, else running subagents, else task
-  progress; the drawer opens once per chat when content first appears.
+  progress. The drawer opens by itself once per chat, and only for a first
+  action that started while the chat was on screen in a visible window
+  (`chatActionsAutoOpen.ts`): past work read from history never opens it. It
+  waits until the chat's history is read, then takes the first event held of an
+  action as its start (a schedule: its start in the chat's own list). For a chat on another
+  computer the times are compared on that computer's clock (`hostClock.ts`).
+  Closing the drawer by hand also spends the one auto-open.
 
 ## Chat Actions and Sources
 
