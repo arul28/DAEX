@@ -288,7 +288,10 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
           <span className="flex min-w-0 flex-col gap-0.5">
             <span className="flex min-w-0 items-baseline gap-1.5 text-[length:calc(var(--chat-font-size)*13/14)] leading-tight">
               <span className="min-w-[4em] truncate font-medium text-fg/80 transition-colors group-hover:text-fg">{waitingThread.title}</span>
-              <span className={cn("shrink-0 whitespace-nowrap font-medium", SESSION_TONE_TEXT_CLASS.amber)}>{needs}</span>
+              <span className={cn("shrink-0 whitespace-nowrap font-medium", SESSION_TONE_TEXT_CLASS.amber)}>
+                <span className="underline decoration-current/50 decoration-1 underline-offset-[3px] transition-colors group-hover:decoration-current">needs you</span>
+                {others > 0 ? `, and ${others} more` : null}
+              </span>
               {tallies ? (
                 // In a narrow pane these give way before the name does.
                 <span className="min-w-0 shrink-[999] truncate text-fg/45">

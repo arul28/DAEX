@@ -465,8 +465,10 @@ tools pane (CloudIphonePanel)   CLI (daex apple …)   any provider's agent
 - **DAEX Web** has no main process, so its pane is an iframe of the provider's
   view (no rail, no 3D). Desktop reaches `cloud_phone` by its runtime pin; web
   through `cloudPhone.*` sync commands on the chat's machine.
-- **Running strip and top bar** share `renderer/state/cloudPhoneLive.ts`: model,
-  time on, credits left, idle countdown (Keep on in the last 90 s). The pane
+- **Status card and top bar** share `renderer/state/cloudPhoneLive.ts`. The card
+  (`CloudPhoneStatusCard.tsx`) has the model and time on beside Stop, then the
+  credits left, the price and the idle stop. In the last 90 s the countdown is
+  its title, beside Keep on. The pane
   reads every 30 s while running; the top bar on focus, every 30 s while
   running, every 2 minutes otherwise, never while hidden. The countdown is the
   earliest stop, since another machine may use the phone.
