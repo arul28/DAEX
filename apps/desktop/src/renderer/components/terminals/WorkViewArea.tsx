@@ -2,7 +2,7 @@ import { DEFAULT_ATTACHMENT_ONLY_PROMPT } from "../../../shared/types/chat";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { draftWithPutBack } from "../chat/CloudQueuedMessages";
 import { CliSponsoredOverlay } from "../chat/sponsored/CliSponsoredOverlay";
-import { lazy, memo, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject } from "react";
+import { lazy, memo, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject, type SyntheticEvent } from "react";
 import { useLocation } from "react-router-dom";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
@@ -39,7 +39,7 @@ const NEW_CHAT_PAGE_MENU: ContextMenuEntry[] = [
   { kind: "item", key: "edit-page", label: "Edit page", icon: SlidersHorizontal, onSelect: () => useProjectDashboardStore.getState().setEditing(true) },
 ];
 import { isWebClientMode } from "../../lib/webClientMode";
-import { noteWorkDraftVisible } from "../../webclient/adapter/infra/bootPriority";
+import { noteLeftWorkSurface, noteWorkDraftVisible } from "../../webclient/adapter/infra/bootPriority";
 import { useStableBinding } from "../../state/laneMachineRouting";
 // xterm loads with the first terminal, not with the Work page (LazyTerminalView).
 import { scheduleTerminalViewPreload, TerminalView } from "./LazyTerminalView";
@@ -1287,7 +1287,7 @@ type ParkedDraftLayerProps = {
   draftBoxRef: RefObject<AgentChatPaneComposerHandle>;
   draftBackgroundMenuOnContextMenu: MouseEventHandler<HTMLDivElement>;
   draftBackgroundMenuNode: ReactNode;
-  claimDraftWhileChatLoads: (() => void) | undefined;
+  claimDraftWhileChatLoads: ((event: SyntheticEvent) => void) | undefined;
   lanes: LaneSummary[];
   theme: ReturnType<typeof useAppStore.getState>["theme"];
   draftKind: WorkDraftKind;
@@ -1651,7 +1651,21 @@ function WorkViewAreaUnmemoized({
   // mid-word (an open IME composition is lost, and the keyboard with it) and
   // the text turns up in the draft on the next launch.
   const claimDraftWhileChatLoads = (activeItemId != null && !activeSession) || (isWebClientMode() && hasPendingSessionLink)
-    ? () => onShowDraftKind(draftKind)
+    ? (event: SyntheticEvent) => {
+        if (isWebClientMode()) {
+          // Only real prompt editor input/IME (including rich-text descendants)
+          // should claim the draft and supersede a pending session link; model
+          // search, dropdowns, and portaled inputs must not.
+          const target = event.target;
+          const el = target instanceof Element
+            ? target
+            : target instanceof Node
+              ? target.parentElement
+              : null;
+          if (!el?.closest("[data-chat-composer-text]")) return;
+        }
+        onShowDraftKind(draftKind);
+      }
     : undefined;
   const workAreaMode: "grid" | "single" | "empty" = activeGridSet
     ? "grid"
@@ -1686,7 +1700,10 @@ function WorkViewAreaUnmemoized({
   // and lazy saved terminal copies signal when loaded; a launch restored onto a
   // live terminal session or grid reveals immediately here.
   useEffect(() => {
-    if (!pageActive) return;
+    if (!pageActive) {
+      if (isWebClientMode()) noteLeftWorkSurface();
+      return;
+    }
     if (projectKey && showingDraft && workAreaMode === "empty" && !hasRememberedSelection && !hasPendingSessionLink && isWebClientMode()) {
       noteWorkDraftVisible();
     }
@@ -1701,6 +1718,9 @@ function WorkViewAreaUnmemoized({
     ) {
       notifyDesktopWindowReady();
     }
+    return () => {
+      if (isWebClientMode()) noteLeftWorkSurface();
+    };
   }, [activeSession, hasPendingSessionLink, hasRememberedSelection, pageActive, projectKey, showingDraft, workAreaMode]);
 
   // Drop focus synchronously from whichever persistent layer just parked before

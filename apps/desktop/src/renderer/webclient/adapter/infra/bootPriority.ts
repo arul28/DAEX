@@ -102,7 +102,6 @@ type Gate = {
   draftReadsOpen: boolean;
   waiters: GateWaiter[];
   historyStarted: boolean;
-  historySettled: boolean;
   noChatTimer: ReturnType<typeof setTimeout> | null;
   hardCapTimer: ReturnType<typeof setTimeout> | null;
   openingKind: "none" | "no_chat" | "history_settled";
@@ -118,7 +117,6 @@ function getGate(): Gate {
     draftReadsOpen: !active,
     waiters: [],
     historyStarted: false,
-    historySettled: false,
     noChatTimer: null,
     hardCapTimer: null,
     openingKind: "none",
@@ -163,13 +161,10 @@ function openWhenSettled(kind: "no_chat" | "history_settled"): void {
     current.openingKind = "no_chat";
     afterPaintThenIdle(() => {
       if (current.open) return;
-      // If a chat started loading its history between the no-chat timeout and
-      // this idle callback, defer opening until that history actually settles
-      // (while `hardCapTimer` still bounds total wait at HARD_CAP_MS).
-      if (current.historyStarted && !current.historySettled) {
-        if (current.openingKind === "no_chat") current.openingKind = "none";
-        return;
-      }
+      // Reject the stale no-chat idle callback once history starts or
+      // openingKind changes — even if history already settled before this
+      // callback runs — so history's own two-frame paint sequence owns opening.
+      if (current.openingKind !== "no_chat" || current.historyStarted) return;
       openNow();
     });
     return;
@@ -240,8 +235,6 @@ export function noteChatHistoryStarted(): void {
 
 /** A chat's history read settled (with an answer or not): open after it paints. */
 export function noteChatHistorySettled(): void {
-  const current = getGate();
-  current.historySettled = true;
   openWhenSettled("history_settled");
 }
 
@@ -276,6 +269,17 @@ export function noteWorkDraftVisible(options?: { deliberate?: boolean }): void {
   }
   current.waiters = remaining;
   for (const waiter of released) waiter.resolve();
+}
+
+/**
+ * Called when the Work view deactivates or unmounts. If the browser has left
+ * chat routes (`!opensOnChat()`), opens the full gate immediately so queued or
+ * coalesced heavy waiters (`prs.*`, `github.*`, `usage.*`, `whenBootPriorityOpen`)
+ * unblock even if the destination route makes no new deferred read.
+ */
+export function noteLeftWorkSurface(): void {
+  const current = getGate();
+  if (!current.open && !opensOnChat()) openNow();
 }
 
 /** Test-only reset for unit tests covering the boot priority state machine. */

@@ -3,6 +3,7 @@ import {
   noteBootCriticalRead,
   noteChatHistorySettled,
   noteChatHistoryStarted,
+  noteLeftWorkSurface,
   noteWorkDraftVisible,
   resetBootPriorityForTests,
   waitForBootPriority,
@@ -164,11 +165,44 @@ describe("webclient bootPriority gate", () => {
     await Promise.resolve();
     expect(resolved.has("prs.list")).toBe(true);
     expect(resolved.has("whenBootPriorityOpen")).toBe(true);
+
+    // Leaving Work after partial release opens heavy waiters via noteLeftWorkSurface()
+    // even when the destination route makes zero deferred or ai.getStatus calls.
+    resetBootPriorityForTests();
+    setWindowLocation("/work", "");
+    const prs3 = waitForBootPriority("prs.list");
+    const bg3 = whenBootPriorityOpen();
+    const resolved3 = new Set<string>();
+    void prs3!.then(() => resolved3.add("prs.list"));
+    void bg3.then(() => resolved3.add("whenBootPriorityOpen"));
+
+    noteWorkDraftVisible();
+    await Promise.resolve();
+    // Still on /work: noteLeftWorkSurface() is a no-op while opensOnChat() is true.
+    noteLeftWorkSurface();
+    await Promise.resolve();
+    expect(resolved3.size).toBe(0);
+
+    setWindowLocation("/files", "");
+    noteLeftWorkSurface();
+    await Promise.resolve();
+    expect(resolved3.has("prs.list")).toBe(true);
+    expect(resolved3.has("whenBootPriorityOpen")).toBe(true);
   });
 
-  it("defers opening to actual settlement when history starts between no-chat timeout and idle callback, while preserving the 12s hard cap", async () => {
+  it("rejects stale no-chat idle callback once history starts or settles before it runs, observes two paint frames, and preserves the 12s hard cap", async () => {
     vi.useFakeTimers();
+    const originalRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    const rafQueue: Array<() => void> = [];
     const idleQueue: Array<() => void> = [];
+    Object.defineProperty(globalThis, "requestAnimationFrame", {
+      value: (cb: () => void) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      },
+      configurable: true,
+      writable: true,
+    });
     Object.defineProperty(globalThis, "window", {
       value: {
         location: { pathname: "/work", search: "" },
@@ -181,52 +215,82 @@ describe("webclient bootPriority gate", () => {
       writable: true,
     });
 
-    const endListSessions = noteBootCriticalRead("work.listSessions");
-    const deferredPrs = waitForBootPriority("prs.list");
-    const bgOpen = whenBootPriorityOpen();
-    const resolved = new Set<string>();
-    void deferredPrs!.then(() => resolved.add("prs.list"));
-    void bgOpen.then(() => resolved.add("whenBootPriorityOpen"));
+    try {
+      const endListSessions = noteBootCriticalRead("work.listSessions");
+      const deferredPrs = waitForBootPriority("prs.list");
+      const bgOpen = whenBootPriorityOpen();
+      const resolved = new Set<string>();
+      void deferredPrs!.then(() => resolved.add("prs.list"));
+      void bgOpen.then(() => resolved.add("whenBootPriorityOpen"));
 
-    // No-chat timeout fires at 4 s and schedules an idle callback.
-    endListSessions();
-    await vi.advanceTimersByTimeAsync(4_000);
-    expect(idleQueue.length).toBeGreaterThan(0);
+      // No-chat timeout fires at 4 s and advances through its two rAF frames to queue its idle callback.
+      endListSessions();
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(rafQueue.length).toBe(1);
+      rafQueue.shift()!();
+      expect(rafQueue.length).toBe(1);
+      rafQueue.shift()!();
+      expect(idleQueue.length).toBe(1);
+      const staleNoChatIdle = idleQueue.shift()!;
 
-    // Chat history starts before the idle callback runs: stale no-chat idle must not open the gate.
-    noteChatHistoryStarted();
-    while (idleQueue.length) idleQueue.shift()!();
-    await Promise.resolve();
-    expect(resolved.has("prs.list")).toBe(false);
-    expect(resolved.has("whenBootPriorityOpen")).toBe(false);
+      // History starts AND settles BEFORE the stale no-chat idle callback executes.
+      noteChatHistoryStarted();
+      noteChatHistorySettled();
+      expect(rafQueue.length).toBe(1);
 
-    // Settling history opens the gate on the next idle callback.
-    noteChatHistorySettled();
-    expect(idleQueue.length).toBeGreaterThan(0);
-    while (idleQueue.length) idleQueue.shift()!();
-    await Promise.resolve();
-    expect(resolved.has("prs.list")).toBe(true);
-    expect(resolved.has("whenBootPriorityOpen")).toBe(true);
+      // Running the stale no-chat idle callback MUST NOT bypass history's two-frame paint sequence.
+      staleNoChatIdle();
+      await Promise.resolve();
+      expect(resolved.has("prs.list")).toBe(false);
+      expect(resolved.has("whenBootPriorityOpen")).toBe(false);
 
-    // Hard cap (12 s) still opens the gate if history never settles.
-    resetBootPriorityForTests();
-    idleQueue.length = 0;
-    const endList2 = noteBootCriticalRead("work.listSessions");
-    const prs2 = waitForBootPriority("prs.list");
-    const bg2 = whenBootPriorityOpen();
-    const resolved2 = new Set<string>();
-    void prs2!.then(() => resolved2.add("prs.list"));
-    void bg2.then(() => resolved2.add("whenBootPriorityOpen"));
+      // Frame 1 of history paint: still closed.
+      rafQueue.shift()!();
+      await Promise.resolve();
+      expect(resolved.size).toBe(0);
+      expect(rafQueue.length).toBe(1);
 
-    endList2();
-    await vi.advanceTimersByTimeAsync(4_000);
-    noteChatHistoryStarted();
-    while (idleQueue.length) idleQueue.shift()!();
-    await Promise.resolve();
-    expect(resolved2.size).toBe(0);
+      // Frame 2 of history paint queues history's idle callback: still closed until idle fires.
+      rafQueue.shift()!();
+      await Promise.resolve();
+      expect(resolved.size).toBe(0);
+      expect(idleQueue.length).toBe(1);
 
-    await vi.advanceTimersByTimeAsync(8_050);
-    expect(resolved2.has("prs.list")).toBe(true);
-    expect(resolved2.has("whenBootPriorityOpen")).toBe(true);
+      // History's own idle callback opens the gate.
+      idleQueue.shift()!();
+      await Promise.resolve();
+      expect(resolved.has("prs.list")).toBe(true);
+      expect(resolved.has("whenBootPriorityOpen")).toBe(true);
+
+      // Hard cap (12 s) still opens the gate if history starts and never settles.
+      resetBootPriorityForTests();
+      rafQueue.length = 0;
+      idleQueue.length = 0;
+      const endList2 = noteBootCriticalRead("work.listSessions");
+      const prs2 = waitForBootPriority("prs.list");
+      const bg2 = whenBootPriorityOpen();
+      const resolved2 = new Set<string>();
+      void prs2!.then(() => resolved2.add("prs.list"));
+      void bg2.then(() => resolved2.add("whenBootPriorityOpen"));
+
+      endList2();
+      await vi.advanceTimersByTimeAsync(4_000);
+      rafQueue.shift()!();
+      rafQueue.shift()!();
+      noteChatHistoryStarted();
+      while (idleQueue.length) idleQueue.shift()!();
+      await Promise.resolve();
+      expect(resolved2.size).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(8_050);
+      expect(resolved2.has("prs.list")).toBe(true);
+      expect(resolved2.has("whenBootPriorityOpen")).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, "requestAnimationFrame", {
+        value: originalRaf,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 });

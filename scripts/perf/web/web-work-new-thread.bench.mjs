@@ -192,7 +192,7 @@ function resolveChromeBinary() {
 }
 
 function createIsolatedProfileDir() {
-  const scratchParent = fs.existsSync("/Volumes/Dev") ? "/Volumes/Dev/scratch" : os.tmpdir();
+  const scratchParent = path.join(repoRoot, ".ade", "tmp");
   fs.mkdirSync(scratchParent, { recursive: true });
   return fs.mkdtempSync(path.join(scratchParent, "web-work-new-thread-bench-"));
 }
@@ -280,6 +280,7 @@ async function startSyntheticSyncHost({ rttMs }) {
 
   const state = {
     rttMs,
+    activeProjectId: FIXTURE_PROJECT_ID,
     arrivalLog: [],
     commandLog: [],
     subscribeLog: [],
@@ -310,6 +311,7 @@ async function startSyntheticSyncHost({ rttMs }) {
   function resetSessions({ emptyWork = false, rttMs: nextRtt = rttMs } = {}) {
     clearPendingTimers();
     state.rttMs = nextRtt;
+    state.activeProjectId = FIXTURE_PROJECT_ID;
     state.workSessions.clear();
     state.workEvents.clear();
     state.extraDelayByAction.clear();
@@ -874,7 +876,44 @@ async function startSyntheticSyncHost({ rttMs }) {
         sendEnvelope(ws, {
           type: "project_catalog",
           requestId: env.requestId,
-          payload: { projects: projectsList, activeProjectId: FIXTURE_PROJECT_ID },
+          payload: { projects: projectsList, activeProjectId: state.activeProjectId },
+        });
+        return;
+      }
+
+      if (env.type === "project_switch_request") {
+        const targetId = env.payload?.projectId ?? FIXTURE_PROJECT_2_ID;
+        const proj = projectsList.find((p) => p.id === targetId) ?? projectsList[0];
+        state.activeProjectId = proj.id;
+        if (halfRtt > 0) await sleep(halfRtt);
+        sendEnvelope(ws, {
+          type: "project_switch_result",
+          requestId: env.requestId,
+          projectId: proj.id,
+          payload: { ok: true, project: proj },
+        });
+        sendEnvelope(ws, {
+          type: "project_host_changed",
+          requestId: env.requestId,
+          projectId: proj.id,
+          payload: {
+            projectId: proj.id,
+            rootPath: proj.rootPath,
+            serverDbSiteId: `host-site-${proj.id}`,
+            serverDbVersion: 2,
+            features: {
+              fileAccess: true,
+              terminalStreaming: true,
+              chatStreaming: { enabled: true },
+              invalidationOnlyV1: { enabled: true },
+              compactInvalidationV1: { enabled: true },
+              projectSwitchInPlaceV1: { enabled: true },
+              commandRouting: {
+                supportedActions: actions,
+                actions: actions.map((action) => ({ action, scope: "project", policy: { viewerAllowed: true } })),
+              },
+            },
+          },
         });
         return;
       }
@@ -1310,6 +1349,23 @@ async function waitForCondition(cdp, expr, timeoutMs = 20_000, pollMs = 15) {
   return { ok: false, elapsedMs: performance.now() - start, value: null };
 }
 
+async function dismissFloatingToastsForButton(cdp, selectorExpr) {
+  await evalJs(cdp, `(() => {
+    for (const toast of document.querySelectorAll('[role="status"][data-ade-floats-over-browser]')) {
+      const close = toast.querySelector('button[aria-label*="Close"], button[aria-label*="Dismiss"], button');
+      if (close) close.click();
+    }
+  })()`);
+  await waitForCondition(cdp, `(() => {
+    const btn = ${selectorExpr};
+    if (!btn) return false;
+    const r = btn.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return Boolean(hit && (hit === btn || btn.contains(hit)));
+  })()`, 8_000, 50);
+}
+
 async function cdpClickElement(cdp, selectorExpr) {
   const box = await evalJs(cdp, `(() => {
     const el = ${selectorExpr};
@@ -1497,21 +1553,34 @@ function tallyByAction(entries) {
 }
 
 /**
- * Strict arrival-order chat-first assertion:
+ * Strict arrival-order + settlement chat-first assertion:
  * - Compares request arrival timestamps (`receivedAtMs`, logged before queue/work).
  * - Requires BOTH history (`chat.openBundle` / `chat.getChatEventHistory`) AND
  *   `ai.getStatus` to have arrived AND completed successfully (`ok: true`).
- * - Verifies NO deferred read (status/catalog/slash/heavy) arrived before history.
+ * - Verifies NO deferred read (status/catalog/slash/heavy) arrived before history
+ *   completed and was sent back to the browser (`deferredWaitedForHistoryReceipt`).
  */
 function evaluateChatFirstArrival(arrivalLog, completionLog, navStartMs) {
   const firstHistory = arrivalLog.find((e) => e.action === "chat.openBundle" || e.action === "chat.getChatEventHistory");
   const firstAi = arrivalLog.find((e) => e.action === "ai.getStatus");
   const firstDeferred = arrivalLog.find((e) => isDeferredBootReadAction(e.action));
+  const historyCompletion = firstHistory
+    ? completionLog.find((c) => c.commandId === firstHistory.commandId && c.ok)
+    : null;
   const deferredBeforeHistory = firstHistory
     ? arrivalLog.filter((e) => isDeferredBootReadAction(e.action) && e.receivedAtMs < firstHistory.receivedAtMs).map((e) => e.action)
     : arrivalLog.filter((e) => isDeferredBootReadAction(e.action)).map((e) => e.action);
-  const historySucceeded = Boolean(firstHistory && completionLog.some((c) => c.commandId === firstHistory.commandId && c.ok));
+  const deferredBeforeHistorySent = historyCompletion
+    ? arrivalLog.filter((e) => isDeferredBootReadAction(e.action) && e.receivedAtMs < historyCompletion.sentAtMs).map((e) => e.action)
+    : arrivalLog.filter((e) => isDeferredBootReadAction(e.action)).map((e) => e.action);
+  const historySucceeded = Boolean(historyCompletion);
   const aiSucceeded = Boolean(firstAi && completionLog.some((c) => c.commandId === firstAi.commandId && c.ok));
+  const deferredWaitedForHistoryReceipt = Boolean(
+    firstDeferred
+    && historyCompletion
+    && deferredBeforeHistorySent.length === 0
+    && firstDeferred.receivedAtMs >= historyCompletion.sentAtMs,
+  );
   const chatFirstPreserved = Boolean(
     firstHistory
     && firstAi
@@ -1519,6 +1588,7 @@ function evaluateChatFirstArrival(arrivalLog, completionLog, navStartMs) {
     && historySucceeded
     && aiSucceeded
     && deferredBeforeHistory.length === 0
+    && deferredWaitedForHistoryReceipt
     && firstHistory.receivedAtMs < firstAi.receivedAtMs
     && firstHistory.receivedAtMs < firstDeferred.receivedAtMs,
   );
@@ -1526,10 +1596,13 @@ function evaluateChatFirstArrival(arrivalLog, completionLog, navStartMs) {
     chatFirstPreserved,
     historyAction: firstHistory?.action ?? null,
     historyArrivalMs: firstHistory ? round(firstHistory.receivedAtMs - navStartMs) : null,
+    historySentMs: historyCompletion ? round(historyCompletion.sentAtMs - navStartMs) : null,
     historySucceeded,
+    deferredWaitedForHistoryReceipt,
     firstDeferredAction: firstDeferred?.action ?? null,
     firstDeferredArrivalMs: firstDeferred ? round(firstDeferred.receivedAtMs - navStartMs) : null,
     deferredArrivedBeforeHistory: deferredBeforeHistory,
+    deferredArrivedBeforeHistorySent: deferredBeforeHistorySent,
     aiArrivalMs: firstAi ? round(firstAi.receivedAtMs - navStartMs) : null,
     aiSucceeded,
   };
@@ -1567,6 +1640,7 @@ async function runBench() {
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("Network.enable");
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
     const intercept = await setupInterception(cdp, staticSrv.port, HTTP_RTT_MS);
     receipts = createBrowserReceiptTracker(cdp, syncHost);
 
@@ -1693,6 +1767,7 @@ async function runBench() {
           }
           perRunChatFirst.push(runPriority);
           await sleep(120);
+          await dismissFloatingToastsForButton(cdp, `document.querySelector('button[aria-label="Start a new chat"], [data-tour="work.newSession"]')`);
           const t0 = performance.now();
           await cdpClickElement(cdp, `document.querySelector('button[aria-label="Start a new chat"], [data-tour="work.newSession"]')`);
           const coldReady = await waitForCondition(cdp, `(() => {
@@ -1748,7 +1823,10 @@ async function runBench() {
         await cdp.send("Page.navigate", { url: `${origin}/work` });
         const draftShownEarly = await waitForCondition(cdp, `(() => {
           const root = document.querySelector('[data-work-draft-surface]');
-          return Boolean(root && !root.closest('[data-ade-surface-hidden]') && root.querySelector('[data-chat-composer-text]'));
+          const el = root && !root.closest('[data-ade-surface-hidden]') ? root.querySelector('[data-chat-composer-text]') : null;
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
         })()`, 2600, 15);
         const earlyPrompt = "Typed before remembered session S loaded";
         let valueRightAfterType = "";
@@ -1831,7 +1909,7 @@ async function runBench() {
           throw new Error(`Audit 4A: /work?sessionId chat-first arrival priority failed: ${JSON.stringify(linkPriority)}`);
         }
 
-        // 4B: Delayed ordinary `/work?sessionId=` deep link superseded by explicit typing before list resolves
+        // 4B: Delayed ordinary `/work?sessionId=` superseded by prompt typing -> reopening SAME S in-page (same & different anchor) MUST open!
         syncHost.resetSessions({ emptyWork: false });
         await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: null });
         syncHost.clearMetrics();
@@ -1842,8 +1920,12 @@ async function runBench() {
         await cdp.send("Page.navigate", { url: `${origin}/work?sessionId=${encodeURIComponent(FIXTURE_EXISTING_CHAT_ID)}` });
         const draftReadyBeforeLink = await waitForCondition(cdp, `(() => {
           const root = document.querySelector('[data-work-draft-surface]');
-          return Boolean(root && !root.closest('[data-ade-surface-hidden]') && root.querySelector('[data-chat-composer-text]'));
+          const el = root && !root.closest('[data-ade-surface-hidden]') ? root.querySelector('[data-chat-composer-text]') : null;
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
         })()`, 2600, 15);
+        await evalJs(cdp, `window.__inPageReopenMarker = "alive"`);
         const linkTypedPrompt = "Explicit typing supersedes pending ordinary sessionId URL";
         if (draftReadyBeforeLink.ok) {
           await cdpClickElement(cdp, `document.querySelector('[data-work-draft-surface] [data-chat-composer-text]')`);
@@ -1858,14 +1940,86 @@ async function runBench() {
           const stayedOnDraft = Boolean(root && !root.closest('[data-ade-surface-hidden]'));
           const el = root?.querySelector('[data-chat-composer-text]');
           const val = el ? (el.value ?? el.textContent ?? '') : '';
+          const focused = Boolean(el && (document.activeElement === el || el.contains(document.activeElement)));
           return {
             stayedOnDraft,
+            focusedAfterList: focused,
             exactTextRetained: val.includes(${JSON.stringify(linkTypedPrompt)}),
             urlSearch: window.location.search,
             urlSessionParamCleared: !new URLSearchParams(window.location.search).get('sessionId'),
             existingTranscriptVisible: (document.body.textContent || '').includes('Summarize the project'),
           };
         })()`);
+        // Clear artificial delays now that initial load settled, then test real in-page reopening of SAME S (same anchor & different anchor)
+        syncHost.state.extraDelayByAction.clear();
+        await evalJs(cdp, `(() => {
+          window.history.pushState({}, "", ${JSON.stringify(`/work?sessionId=${encodeURIComponent(FIXTURE_EXISTING_CHAT_ID)}`)});
+          window.dispatchEvent(new PopStateEvent("popstate"));
+        })()`);
+        const reopenSameAnchor = await waitForCondition(cdp, `(() => {
+          const draft = document.querySelector('[data-work-draft-surface]');
+          const parked = !draft || Boolean(draft.closest('[data-ade-surface-hidden]'));
+          return parked && (document.body.textContent || '').includes('Summarize the project');
+        })()`, 4_000, 15);
+        // Click + New back to draft, then reopen SAME S with a DIFFERENT anchor (&event=1) in-page
+        if (reopenSameAnchor.ok) {
+          const newBtnExpr4B = `document.querySelector('button[aria-label="Start a new chat"], [data-tour="work.newSession"]')`;
+          await dismissFloatingToastsForButton(cdp, newBtnExpr4B);
+          await cdpClickElement(cdp, newBtnExpr4B);
+          await waitForCondition(cdp, `(() => {
+            const root = document.querySelector('[data-work-draft-surface]');
+            return Boolean(root && !root.closest('[data-ade-surface-hidden]'));
+          })()`, 4_000, 15);
+          await sleep(100);
+          await evalJs(cdp, `(() => {
+            window.history.pushState({}, "", ${JSON.stringify(`/work?sessionId=${encodeURIComponent(FIXTURE_EXISTING_CHAT_ID)}&event=1`)});
+            window.dispatchEvent(new PopStateEvent("popstate"));
+          })()`);
+        }
+        const reopenDifferentAnchor = reopenSameAnchor.ok
+          ? await waitForCondition(cdp, `(() => {
+              const draft = document.querySelector('[data-work-draft-surface]');
+              const parked = !draft || Boolean(draft.closest('[data-ade-surface-hidden]'));
+              return parked && (document.body.textContent || '').includes('Summarize the project');
+            })()`, 4_000, 15)
+          : { ok: false };
+        const stayedInPage = await evalJs(cdp, `window.__inPageReopenMarker === "alive"`);
+
+        // 4C: Non-prompt input (ModelPicker search) while `/work?sessionId=` is pending MUST NOT supersede the deep link!
+        syncHost.resetSessions({ emptyWork: false });
+        await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: null });
+        syncHost.clearMetrics();
+        receipts.clear();
+        for (const action of ["work.listSessions", "chat.listSessions", "chat.openBundle", "chat.getSummary"]) {
+          syncHost.state.extraDelayByAction.set(action, 3000);
+        }
+        await cdp.send("Page.navigate", { url: `${origin}/work?sessionId=${encodeURIComponent(FIXTURE_EXISTING_CHAT_ID)}` });
+        const modelBtnReady4C = await waitForCondition(cdp, `(() => {
+          const root = document.querySelector('[data-work-draft-surface]');
+          if (!root || root.closest('[data-ade-surface-hidden]')) return false;
+          const btn = root.querySelector('[data-model-picker-trigger="true"]');
+          return Boolean(btn && btn.getBoundingClientRect().width > 20);
+        })()`, 2400, 15);
+        let typedInModelSearch = false;
+        if (modelBtnReady4C.ok) {
+          await cdpClickElement(cdp, `document.querySelector('[data-work-draft-surface] [data-model-picker-trigger="true"]')`);
+          const searchReady = await waitForCondition(cdp, `Boolean(document.querySelector('input[aria-label="Search models"], input[placeholder*="Search models"]'))`, 2000, 15);
+          if (searchReady.ok) {
+            await evalJs(cdp, `document.querySelector('input[aria-label="Search models"], input[placeholder*="Search models"]')?.focus()`);
+            await cdp.send("Input.insertText", { text: "sonnet" });
+            await sleep(50);
+            typedInModelSearch = await evalJs(cdp, `(() => {
+              const el = document.querySelector('input[aria-label="Search models"], input[placeholder*="Search models"]');
+              return Boolean(el && (el.value || '').includes('sonnet'));
+            })()`);
+          }
+        }
+        const linkOpenedAfterModelSearch = await waitForCondition(cdp, `(() => {
+          const draft = document.querySelector('[data-work-draft-surface]');
+          const parked = !draft || Boolean(draft.closest('[data-ade-surface-hidden]'));
+          return parked && (document.body.textContent || '').includes('Summarize the project');
+        })()`, 12_000, 20);
+
         report.scenarios.audit_work_pending_session_link_boot_priority = {
           normal_deep_link: {
             linkedOpened: linkedOpened.ok,
@@ -1874,13 +2028,22 @@ async function runBench() {
           delayed_deep_link_superseded_by_typing: {
             draftReadyBeforeLink: draftReadyBeforeLink.ok,
             ...delayedLinkAfter,
+            stayedInPage,
+            reopenSameSessionSameAnchorOk: reopenSameAnchor.ok,
+            reopenSameSessionDifferentAnchorOk: reopenDifferentAnchor.ok,
+          },
+          non_prompt_model_search_does_not_supersede_link: {
+            modelBtnReady: modelBtnReady4C.ok,
+            typedInModelSearch,
+            linkedChatOpenedDespiteModelSearch: linkOpenedAfterModelSearch.ok,
           },
         };
       }
 
       /* AUDIT 5: Explicit `+ New` clicked while remembered chat's slow history read (5 s) is still pending.
-         Waiters are armed BEFORE click with strict post-click + non-old-session matching, and verify
-         visible focused draft composer + applied model + /review slash menu while old history is STILL pending. */
+         Waiters are armed BEFORE click with strict post-click host dispatch + browser receipt + non-old-session
+         matching, and verify visible focused draft composer + applied model + /review slash menu while old
+         history is STILL pending. */
       {
         syncHost.resetSessions({ emptyWork: false });
         await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: FIXTURE_EXISTING_CHAT_ID });
@@ -1895,13 +2058,17 @@ async function runBench() {
         await histStartedP;
         const newBtnReady = await waitForCondition(cdp, `Boolean(document.querySelector('button[aria-label="Start a new chat"], [data-tour="work.newSession"]'))`, 5_000, 15);
         if (!newBtnReady.ok) throw new Error("Audit 5: + New button did not appear");
+        await dismissFloatingToastsForButton(cdp, `document.querySelector('button[aria-label="Start a new chat"], [data-tour="work.newSession"]')`);
 
-        // Record click boundary and arm waiters BEFORE clicking, strictly excluding any prior-chat or pre-click receipts
+        // Record click boundary and arm waiters BEFORE clicking, requiring BOTH host dispatch AFTER click
+        // (not already sent to host pre-click) AND browser receipt AFTER click, excluding old-session slash reads
         const clickStart = performance.now();
+        const preClickHostCommandIds = new Set(syncHost.state.arrivalLog.map((e) => e.commandId));
         const preClickReceiptIds = new Set(receipts.receipts.map((r) => r.commandId));
         const isPostClickDraftReceipt = (action) => (r) => {
           if (r.action !== action || !r.ok) return false;
-          if (preClickReceiptIds.has(r.commandId)) return false;
+          if (preClickHostCommandIds.has(r.commandId) || preClickReceiptIds.has(r.commandId)) return false;
+          if (r.hostReceivedAtMs == null || r.hostReceivedAtMs < clickStart) return false;
           if (r.browserReceivedAtMs < clickStart) return false;
           if (action === "chat.getSlashCommands" && r.args?.sessionId === FIXTURE_EXISTING_CHAT_ID) return false;
           return true;
@@ -1921,14 +2088,17 @@ async function runBench() {
           const input = root.querySelector('[data-chat-composer-text]');
           if (!input) return false;
           const focused = document.activeElement === input || input.contains(document.activeElement);
-          const text = root.textContent || "";
-          return focused && !text.includes("Loading models") && /Claude|Sonnet|Opus|GPT|Codex/i.test(text);
+          const modelTrigger = root.querySelector('[data-model-picker-trigger="true"]');
+          const modelLabel = modelTrigger ? (modelTrigger.getAttribute('aria-label') || modelTrigger.textContent || '') : '';
+          return focused && Boolean(modelTrigger) && !/Loading models/i.test(modelLabel) && /Claude|Sonnet|Opus|GPT|Codex/i.test(modelLabel) && !(root.textContent || "").includes("Loading models");
         })()`, 15_000, 15);
         if (!draftApplied.ok) throw new Error("Audit 5: visible focused draft with applied model did not render");
         const clickToAppliedReadyMs = round(performance.now() - clickStart);
 
         await cdp.send("Input.insertText", { text: "/" });
-        const slashApplied = await waitForCondition(cdp, `(document.body.textContent || '').includes('/review')`, 5_000, 15);
+        const slashApplied = await waitForCondition(cdp, `(() => {
+          return [...document.querySelectorAll('[data-menu-index]')].some((el) => (el.textContent || '').includes('/review'));
+        })()`, 5_000, 15);
         if (!slashApplied.ok) throw new Error("Audit 5: /review slash command did not render in draft composer");
         const clickToSlashMenuAppliedMs = round(performance.now() - clickStart);
 
@@ -1942,14 +2112,18 @@ async function runBench() {
           clickToDraftReadsBrowserReceivedMs,
           clickToAppliedReadyMs,
           clickToSlashMenuAppliedMs,
+          hostDispatchedAfterClick: aiRx.hostReceivedAtMs >= clickStart && catalogRx.hostReceivedAtMs >= clickStart && slashRx.hostReceivedAtMs >= clickStart,
           visibleFocusedDraftWithModels: draftApplied.ok,
           slashMenuApplied: slashApplied.ok,
           historyStillPendingAtDraftReady,
           heavyDeferredArrivedWhileHistoryPending: heavyDuringPendingHistory,
           matchedCommandIds: {
             aiStatus: aiRx.commandId,
+            aiStatusHostArrivalAfterClickMs: round(aiRx.hostReceivedAtMs - clickStart),
             modelCatalog: catalogRx.commandId,
+            modelCatalogHostArrivalAfterClickMs: round(catalogRx.hostReceivedAtMs - clickStart),
             slashCommands: slashRx.commandId,
+            slashCommandsHostArrivalAfterClickMs: round(slashRx.hostReceivedAtMs - clickStart),
             slashCommandsSessionIdArg: slashRx.args?.sessionId ?? null,
           },
         };
@@ -1992,7 +2166,7 @@ async function runBench() {
           };
         }
 
-        // 6B: Partial draft release on /work, then navigate away via real sidebar click (PRs / Scouts) -> heavy reads unblock immediately
+        // 6B: Partial draft release on /work, seed Project 1 draft text, then navigate away via real sidebar click (PRs / Scouts)
         syncHost.resetSessions({ emptyWork: true });
         await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: null, includeSecondProject: true });
         syncHost.clearMetrics();
@@ -2002,6 +2176,13 @@ async function runBench() {
         const heavyAfterLeaveP = syncHost.waitForArrival((e) => isHeavyNonDraftDeferred(e.action), 10_000, "Audit 6B heavy deferred after leaving /work");
         await cdp.send("Page.navigate", { url: `${origin}/work` });
         await aiDraftP;
+        const proj1DraftMarker = "Project 1 exclusive draft marker";
+        const p1EditorReady = await waitForCondition(cdp, `Boolean(document.querySelector('[data-work-draft-surface] [data-chat-composer-text]'))`, 5_000, 15);
+        if (p1EditorReady.ok) {
+          await evalJs(cdp, `document.querySelector('[data-work-draft-surface] [data-chat-composer-text]')?.focus()`);
+          await cdp.send("Input.insertText", { text: proj1DraftMarker });
+          await sleep(40);
+        }
         const heavyBeforeLeave = syncHost.state.arrivalLog.filter((e) => isHeavyNonDraftDeferred(e.action)).map((e) => e.action);
         const leaveAt = performance.now();
         const navBtnExpr = `(() => {
@@ -2018,30 +2199,60 @@ async function runBench() {
         const firstHeavyAfterLeave = await heavyAfterLeaveP;
         const heavyUnblockedAfterLeaveMs = round(firstHeavyAfterLeave.receivedAtMs - leaveAt);
 
-        // 6C: Project switch from Project 1 to Project 2 keeps Work draft clean with no cross-project bleed
-        await evalJs(cdp, `(() => {
-          const projBtn = [...document.querySelectorAll('button, a, [role="tab"]')].find((el) => (el.textContent || '').includes('Second App'));
-          if (projBtn) { projBtn.click(); return true; }
-          return false;
-        })()`);
-        await sleep(300);
-        await evalJs(cdp, `(() => {
+        // 6C: Project switch from Project 1 to Project 2 MUST actually switch binding and show a clean distinct Project 2 editor (no bleed!)
+        const expectedBinding2Key = `remote:${FIXTURE_ENV_ID}:${FIXTURE_PROJECT_2_ID}`;
+        const proj2TabExpr = `(() => {
+          const tabs = [...document.querySelectorAll('[data-project-tab-key], button, a, [role="tab"], [role="button"]')];
+          return tabs.find((el) => (el.textContent || '').includes('Second App')) || null;
+        })()`;
+        const hasProj2Tab = await evalJs(cdp, `Boolean(${proj2TabExpr})`);
+        let secondProjectClicked = false;
+        if (hasProj2Tab) {
+          await cdpClickElement(cdp, proj2TabExpr);
+          secondProjectClicked = true;
+        }
+        const bindingSwitched = secondProjectClicked
+          ? await waitForCondition(cdp, `(() => {
+              const ws = JSON.parse(localStorage.getItem(${JSON.stringify(`ade-web:workspace:v1:${FIXTURE_USER_ID}`)}) || '{}');
+              return ws.activeBindingKey === ${JSON.stringify(expectedBinding2Key)};
+            })()`, 5_000, 20)
+          : { ok: false };
+        const workTabExpr = `(() => {
           const btns = [...document.querySelectorAll('button, a')];
-          const workBtn = btns.find((el) => (el.textContent || '').trim() === 'Work' || el.getAttribute('title') === 'Work');
-          if (workBtn) { workBtn.click(); return true; }
-          return false;
-        })()`);
+          return btns.find((el) => (el.textContent || '').trim() === 'Work' || el.getAttribute('title') === 'Work') || null;
+        })()`;
+        const hasWorkBtn = await evalJs(cdp, `Boolean(${workTabExpr})`);
+        let workClicked = false;
+        if (hasWorkBtn) {
+          await cdpClickElement(cdp, workTabExpr);
+          workClicked = true;
+        }
         const proj2Ready = await waitForCondition(cdp, `(() => {
           const root = document.querySelector('[data-work-draft-surface]');
           return Boolean(root && !root.closest('[data-ade-surface-hidden]') && root.querySelector('[data-chat-composer-text]'));
         })()`, 10_000, 15);
+        const proj2Check = await evalJs(cdp, `(() => {
+          const ws = JSON.parse(localStorage.getItem(${JSON.stringify(`ade-web:workspace:v1:${FIXTURE_USER_ID}`)}) || '{}');
+          const el = document.querySelector('[data-work-draft-surface] [data-chat-composer-text]');
+          const val = el ? (el.value ?? el.textContent ?? '') : '';
+          return {
+            activeBindingKey: ws.activeBindingKey ?? null,
+            proj2DraftValue: val,
+            project1DraftTextBledIntoProject2: val.includes(${JSON.stringify(proj1DraftMarker)}),
+          };
+        })()`);
         matched.leave_work_and_project_switch = {
           heavyBeforeLeave,
           leftToPath: leftPath,
           firstHeavyAfterLeaveAction: firstHeavyAfterLeave.action,
           heavyUnblockedAfterLeaveMs,
           totalElapsedFromNavMs: round(firstHeavyAfterLeave.receivedAtMs - leaveNavStart),
+          secondProjectClicked,
+          bindingSwitchedToProject2: bindingSwitched.ok,
+          workClicked,
+          activeBindingKey: proj2Check.activeBindingKey,
           project2WorkDraftReady: proj2Ready.ok,
+          project1DraftTextBledIntoProject2: proj2Check.project1DraftTextBledIntoProject2,
         };
         report.scenarios.audit_matched_window_traffic = matched;
       }
@@ -2155,6 +2366,16 @@ async function runBench() {
         const hist8BTimedOut = hist8BRes.status === "rejected";
         const restoredOk8B = rememberedRestored8B.status === "fulfilled" && rememberedRestored8B.value.ok;
         const priority8B = evaluateChatFirstArrival(syncHost.state.arrivalLog, syncHost.state.commandLog, navStart8B);
+        const autoFallbackState8B = await evalJs(cdp, `(() => {
+          const stored = JSON.parse(localStorage.getItem('ade.workViewState.v1') || '{}');
+          const view = Object.values(stored.workViewByProject || {})[0] || {};
+          return {
+            storedDraftKind: view.draftKind ?? null,
+            storedActiveItemId: view.activeItemId ?? null,
+            storedSelectedItemId: view.selectedItemId ?? null,
+          };
+        })()`);
+        const automaticCliFallbackExecuted = autoFallbackState8B.storedDraftKind === "cli";
 
         report.scenarios.audit_board_keyboard_new_and_auto_cli_fallback = {
           board_keyboard_new: {
@@ -2163,6 +2384,11 @@ async function runBench() {
             elapsedMs: boardKeyElapsedMs,
           },
           automatic_cli_fallback_remembered_chat: {
+            automaticCliFallbackExecuted,
+            status: automaticCliFallbackExecuted ? "exercised" : "unverified",
+            storedDraftKind: autoFallbackState8B.storedDraftKind,
+            storedActiveItemId: autoFallbackState8B.storedActiveItemId,
+            storedSelectedItemId: autoFallbackState8B.storedSelectedItemId,
             rememberedChatRestored: restoredOk8B,
             historyTimedOutBecauseHijacked: hist8BTimedOut,
             ...priority8B,
@@ -2176,19 +2402,50 @@ async function runBench() {
           throw new Error(`--assert-fixes Audit 1: heavy deferred reads arrived before draft ready: ${JSON.stringify(a1.heavyDeferredArrivedBeforeDraftReady)}`);
         }
         const a4b = report.scenarios.audit_work_pending_session_link_boot_priority.delayed_deep_link_superseded_by_typing;
-        if (!a4b.stayedOnDraft || !a4b.exactTextRetained || !a4b.urlSessionParamCleared || a4b.existingTranscriptVisible) {
+        if (
+          !a4b.stayedOnDraft
+          || !a4b.exactTextRetained
+          || !a4b.urlSessionParamCleared
+          || a4b.existingTranscriptVisible
+          || !a4b.stayedInPage
+          || !a4b.reopenSameSessionSameAnchorOk
+          || !a4b.reopenSameSessionDifferentAnchorOk
+        ) {
           throw new Error(`--assert-fixes Audit 4B failed: ${JSON.stringify(a4b)}`);
         }
+        const a4c = report.scenarios.audit_work_pending_session_link_boot_priority.non_prompt_model_search_does_not_supersede_link;
+        if (!a4c.typedInModelSearch || !a4c.linkedChatOpenedDespiteModelSearch) {
+          throw new Error(`--assert-fixes Audit 4C failed: ${JSON.stringify(a4c)}`);
+        }
         const a5 = report.scenarios.audit_deliberate_new_during_slow_history;
-        if (!a5.visibleFocusedDraftWithModels || !a5.slashMenuApplied || !a5.historyStillPendingAtDraftReady || a5.heavyDeferredArrivedWhileHistoryPending.length > 0) {
+        if (
+          !a5.hostDispatchedAfterClick
+          || !a5.visibleFocusedDraftWithModels
+          || !a5.slashMenuApplied
+          || !a5.historyStillPendingAtDraftReady
+          || a5.heavyDeferredArrivedWhileHistoryPending.length > 0
+        ) {
           throw new Error(`--assert-fixes Audit 5 failed: ${JSON.stringify(a5)}`);
         }
         const a6b = report.scenarios.audit_matched_window_traffic.leave_work_and_project_switch;
-        if (a6b.heavyBeforeLeave.length > 0 || a6b.totalElapsedFromNavMs >= 3500 || !a6b.project2WorkDraftReady) {
+        if (
+          a6b.heavyBeforeLeave.length > 0
+          || a6b.totalElapsedFromNavMs >= 3500
+          || !a6b.secondProjectClicked
+          || !a6b.bindingSwitchedToProject2
+          || !a6b.workClicked
+          || !a6b.project2WorkDraftReady
+          || a6b.project1DraftTextBledIntoProject2
+        ) {
           throw new Error(`--assert-fixes Audit 6B/6C failed: ${JSON.stringify(a6b)}`);
         }
         const a8 = report.scenarios.audit_board_keyboard_new_and_auto_cli_fallback;
-        if (!a8.board_keyboard_new.exitedBoardAndFocusedDraftWithModels || !a8.automatic_cli_fallback_remembered_chat.rememberedChatRestored || !a8.automatic_cli_fallback_remembered_chat.chatFirstPreserved) {
+        if (
+          !a8.board_keyboard_new.exitedBoardAndFocusedDraftWithModels
+          || !a8.automatic_cli_fallback_remembered_chat.automaticCliFallbackExecuted
+          || !a8.automatic_cli_fallback_remembered_chat.rememberedChatRestored
+          || !a8.automatic_cli_fallback_remembered_chat.chatFirstPreserved
+        ) {
           throw new Error(`--assert-fixes Audit 8 failed: ${JSON.stringify(a8)}`);
         }
       }
@@ -2202,6 +2459,7 @@ async function runBench() {
       const coldBootToComposer = [];
       const coldBootToBrowserReceipt = [];
       const coldBootToAppliedReady = [];
+      const coldBootToSlashMenuReady = [];
       const composerToBrowserReceipt = [];
       const composerToAppliedReady = [];
       const firstHeavyArrivals = [];
@@ -2240,8 +2498,8 @@ async function runBench() {
             const input = root.querySelector('[data-chat-composer-text]');
             if (!input) return false;
             const focused = document.activeElement === input || input.contains(document.activeElement);
-            const text = root.textContent || "";
-            return focused && !text.includes("Loading models") && /Claude|Sonnet|Opus|GPT|Codex/i.test(text);
+            const modelBtn = [...root.querySelectorAll('button')].some((b) => /Claude|Sonnet|Opus|GPT|Codex/i.test(b.textContent || '') && !/Loading models/i.test(b.textContent || ''));
+            return focused && modelBtn && !(root.textContent || "").includes("Loading models");
           })()`, 20_000, 15);
           if (!usable.ok) throw new Error(`Scenario 1 sample ${i}: draft composer did not reach focused visible model state`);
           const appliedReadyAt = Math.max(performance.now(), browserReceiptAt);
@@ -2268,15 +2526,28 @@ async function runBench() {
             };
           }
 
-          // Verify slash commands are actually applied in the composer DOM on EVERY sample (after snapshotting counts)
-          await cdp.send("Input.insertText", { text: "/" });
-          const slashMenuOk = await waitForCondition(cdp, `(document.body.textContent || '').includes('/review')`, 5_000, 15);
-          if (!slashMenuOk.ok) throw new Error(`Scenario 1 sample ${i}: /review slash command did not render in composer`);
+          // Verify composer-scoped /review slash command menu item on EVERY sample (measured separately AFTER snapshotting counts)
+          await evalJs(cdp, `document.querySelector('[data-work-draft-surface] [data-chat-composer-text]')?.focus()`);
+          await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "/", code: "Slash", text: "/", unmodifiedText: "/", windowsVirtualKeyCode: 191, nativeVirtualKeyCode: 191 });
+          await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "/", code: "Slash", windowsVirtualKeyCode: 191, nativeVirtualKeyCode: 191 });
+          const slashMenuOk = await waitForCondition(cdp, `(() => {
+            return [...document.querySelectorAll('[data-menu-index]')].some((el) => (el.textContent || '').includes('/review'));
+          })()`, 5_000, 15);
+          if (!slashMenuOk.ok) {
+            const dbg = await evalJs(cdp, `(() => {
+              const items = [...document.querySelectorAll('[data-menu-index]')].map((el) => (el.textContent || '').slice(0, 60));
+              const el = document.querySelector('[data-work-draft-surface] [data-chat-composer-text]');
+              return { menuCount: items.length, items: items.slice(0, 5), inputVal: el ? (el.value ?? el.textContent ?? '') : null, hasBodyReview: (document.body.textContent || '').includes('/review') };
+            })()`);
+            throw new Error(`Scenario 1 sample ${i}: /review slash command did not render in composer: ${JSON.stringify(dbg)}`);
+          }
+          const slashMenuReadyAt = performance.now();
           slashMenuVerifiedCount += 1;
 
           coldBootToComposer.push(composerMountedAt - navStart);
           coldBootToBrowserReceipt.push(browserReceiptAt - navStart);
           coldBootToAppliedReady.push(appliedReadyAt - navStart);
+          coldBootToSlashMenuReady.push(slashMenuReadyAt - navStart);
           composerToBrowserReceipt.push(browserReceiptAt - composerMountedAt);
           composerToAppliedReady.push(appliedReadyAt - composerMountedAt);
         } catch (err) {
@@ -2296,6 +2567,7 @@ async function runBench() {
         bootToComposerMountedMs: summarize(coldBootToComposer),
         bootToBrowserReceiptMs: summarize(coldBootToBrowserReceipt),
         bootToAppliedReadyMs: summarize(coldBootToAppliedReady),
+        bootToSlashMenuReadyMs: summarize(coldBootToSlashMenuReady),
         composerVisibleToBrowserReceiptMs: summarize(composerToBrowserReceipt),
         composerVisibleToAppliedReadyMs: summarize(composerToAppliedReady),
         firstRunReadinessSnapshot,
@@ -2328,6 +2600,20 @@ async function runBench() {
         throw new Error(`Scenario 2: chat-first arrival priority failed: ${JSON.stringify(chatFirstReport)}`);
       }
       await sleep(300);
+      await evalJs(cdp, `(() => {
+        for (const toast of document.querySelectorAll('[role="status"][data-ade-floats-over-browser]')) {
+          const close = toast.querySelector('button[aria-label*="Close"], button[aria-label*="Dismiss"], button');
+          if (close) close.click();
+        }
+      })()`);
+      await waitForCondition(cdp, `(() => {
+        const btn = document.querySelector('button[aria-label="Start a new chat"], [data-tour="work.newSession"]');
+        if (!btn) return false;
+        const r = btn.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return Boolean(hit && (hit === btn || btn.contains(hit)));
+      })()`, 8_000, 50);
 
       const clickSamples = [];
       let coldWorkCounts = null;

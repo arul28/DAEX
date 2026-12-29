@@ -1403,8 +1403,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const backgroundRefreshTimerRef = useRef<number | null>(null);
   const pendingHiddenSessionRefreshRef = useRef(false);
   const appliedQuerySessionIdRef = useRef<string | null>(null);
-  /** Web-only: pending `?sessionId=` URL superseded by an explicit New / typing action. */
-  const supersededUrlSessionKeyRef = useRef<string | null>(null);
+  /** Web-only: exact query string of a pending `?sessionId=` URL superseded by explicit New/prompt typing; cleared as soon as the URL changes or clears. */
+  const supersededUrlSearchRef = useRef<string | null>(null);
   const appliedUrlFilterKeyRef = useRef<string | null>(null);
   const partiallyAppliedUrlFilterKeyRef = useRef<string | null>(null);
   const hasLoadedOnceRef = useRef(false);
@@ -1829,13 +1829,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       if (isWebClientMode()) {
         const pendingSessionParam = isWorkRoute ? (searchParams.get("sessionId") ?? "").trim() : "";
         if (pendingSessionParam) {
-          supersededUrlSessionKeyRef.current = `${location.key}|${pendingSessionParam}`;
+          const currentSearch = searchParams.toString();
+          supersededUrlSearchRef.current = currentSearch;
           const nextParams = new URLSearchParams(searchParams);
           for (const key of ["laneId", "lane", "status", "sessionId", "event", "offset", "call", LAUNCH_URL_OPEN_PARAM]) {
             nextParams.delete(key);
           }
           const nextSearch = nextParams.toString();
-          if (searchParams.toString() !== nextSearch) {
+          if (currentSearch !== nextSearch) {
             navigate(
               `${location.pathname}${nextSearch ? `?${nextSearch}` : ""}${location.hash ?? ""}`,
               { replace: true },
@@ -1856,7 +1857,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         workSidebarOpen: false,
       }));
     },
-    [isWorkRoute, location.hash, location.key, location.pathname, navigate, projectStateKey, scoutOpen, searchParams, setProjectViewState],
+    [isWorkRoute, location.hash, location.pathname, navigate, projectStateKey, scoutOpen, searchParams, setProjectViewState],
   );
 
   const setDraftLaneId = useCallback(
@@ -3524,7 +3525,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hasRunningSessionsRef.current = (cachedSessions ?? []).some(sessionKeepsBackstopRefresh);
     laneRecoveryRefreshKeyRef.current = null;
     appliedQuerySessionIdRef.current = null;
-    supersededUrlSessionKeyRef.current = null;
+    supersededUrlSearchRef.current = null;
     appliedUrlFilterKeyRef.current = null;
     partiallyAppliedUrlFilterKeyRef.current = null;
     pendingOptimisticSessionsRef.current.clear();
@@ -3701,12 +3702,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     if (!sessionParam) {
       attemptedUrlHydrationKeyRef.current = null;
       redirectedUrlSessionIdRef.current = null;
+      supersededUrlSearchRef.current = null;
     }
     if (!isWorkRoute) return;
     // A render from before the new page has the old address: tidying it up here
     // would come back to Work over the page that is opening.
     if (sessionParam && redirectedUrlSessionIdRef.current === sessionParam) return;
-    if (isWebClientMode() && sessionParam && supersededUrlSessionKeyRef.current === `${location.key}|${sessionParam}`) return;
+    if (isWebClientMode() && sessionParam && supersededUrlSearchRef.current !== null) {
+      if (searchParams.toString() === supersededUrlSearchRef.current) return;
+      supersededUrlSearchRef.current = null;
+    }
     const laneParam = (searchParams.get("laneId") ?? searchParams.get("lane") ?? "").trim();
     const statusParam = (searchParams.get("status") ?? "").trim();
     if (pendingProjectSwitchRef.current != null) return;
@@ -3783,7 +3788,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         : prev?.expandSectionId ?? null,
     }));
     if (laneDeterminable) stripUrlFilterParams();
-  }, [ensureSessionLoaded, hydratingSessionIds, isWorkRoute, lanes, location.key, machineRouter, projectStateKey, searchParams, sessionsById, setProjectViewState, stripUrlFilterParams]);
+  }, [ensureSessionLoaded, hydratingSessionIds, isWorkRoute, lanes, machineRouter, projectStateKey, searchParams, sessionsById, setProjectViewState, stripUrlFilterParams]);
 
   // Migrate legacy org modes to supported modes
   useEffect(() => {
@@ -3809,9 +3814,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const sessionParam = (searchParams.get("sessionId") ?? "").trim();
     if (!sessionParam) {
       appliedQuerySessionIdRef.current = null;
+      supersededUrlSearchRef.current = null;
       return;
     }
-    if (isWebClientMode() && supersededUrlSessionKeyRef.current === `${location.key}|${sessionParam}`) return;
+    if (isWebClientMode() && supersededUrlSearchRef.current !== null) {
+      if (searchParams.toString() === supersededUrlSearchRef.current) return;
+      supersededUrlSearchRef.current = null;
+    }
     // Key the apply-once guard by session AND anchor: re-opening the same
     // session at a different event/offset must set a fresh pending anchor.
     const eventRaw = (searchParams.get("event") ?? "").trim();
