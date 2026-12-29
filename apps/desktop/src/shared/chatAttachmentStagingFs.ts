@@ -103,12 +103,13 @@ function assertContainedAttachmentPath(baseDir: string, destPath: string): strin
  *
  * `extension` must already be a validated safe extension (see
  * {@link safeAttachmentExtension}); anything else is dropped rather than
- * trusted.
+ * trusted. `name` replaces the random part and must never come from a caller's
+ * own text.
  */
-export function stagedAttachmentDestPath(attachmentsDir: string, extension: string): string {
+export function stagedAttachmentDestPath(attachmentsDir: string, extension: string, name: string = randomUUID()): string {
   const baseDir = path.resolve(attachmentsDir);
   const ext = SAFE_ATTACHMENT_EXTENSION_PATTERN.test(extension) ? extension : "";
-  const destPath = path.resolve(path.join(baseDir, `${randomUUID()}${ext}`));
+  const destPath = path.resolve(path.join(baseDir, `${name}${ext}`));
   return assertContainedAttachmentPath(baseDir, destPath);
 }
 
