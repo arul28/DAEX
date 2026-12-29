@@ -3691,6 +3691,7 @@ async function uploadAttachmentBytesToRemote(
   return (await ipcRenderer.invoke(IPC.remoteRuntimeUploadChatAttachment, {
     id: binding.targetId,
     projectId: binding.projectId,
+    projectRootPath: binding.rootPath || null,
     data: args.data,
     filename: args.filename,
     maxBytes: mode.maxBytes,
@@ -11492,6 +11493,7 @@ const adeBridge = {
         return (await ipcRenderer.invoke(IPC.remoteRuntimeUploadChatAttachment, {
           id: binding.targetId,
           projectId: binding.projectId,
+          projectRootPath: binding.rootPath || null,
           sourcePath: args.sourcePath,
           filename: args.filename,
         })) as { path: string };

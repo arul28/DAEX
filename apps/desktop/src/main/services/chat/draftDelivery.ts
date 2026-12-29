@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { AdeMessageAuthor, AgentChatFileRef, DraftEntry } from "../../../shared/types/chat";
 import { isHeldForChatMove } from "../../../shared/crossMachineMoveLock";
 import type { Logger } from "../logging/logger";
@@ -54,6 +55,7 @@ export class DraftDeliveryUnsupportedError extends Error {}
 
 export type DraftDeliveryDeps = {
   now: () => number;
+  projectRoot?: string;
   /** Whether the chat a schedule points at still exists and can receive a turn. */
   targetChatExists: (sessionId: string) => boolean;
   /** A moved-away target stays armed until the person chooses to work here. */
@@ -158,14 +160,20 @@ export async function deliverDraft(
   const late = isLate(latenessMs, draft);
   if (late) return late;
 
-  if (!deps.attachmentsReady(draft)) {
+  // A draft belongs to the project. A chat can run in a different worktree,
+  // so give the readiness check and both send paths the same absolute names.
+  const { projectRoot } = deps;
+  const attachments = (draft.attachments ?? []).map((file) =>
+    projectRoot && file.type === "image" && !path.isAbsolute(file.path)
+      ? { ...file, path: path.resolve(projectRoot, file.path.replace(/\\/g, "/")) }
+      : file);
+  if (!deps.attachmentsReady({ ...draft, attachments })) {
     return withResumeSchedule({
       status: "retry",
       error: "Waiting for this send's images to reach this machine.",
     });
   }
 
-  const attachments = draft.attachments ?? [];
   try {
     if (draft.targetKind === "new") {
       if (!draft.targetLaneId) {

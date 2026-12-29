@@ -551,12 +551,12 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       },
       update: async (args: DraftUpdateArgs, pin?: RuntimePinArg) => {
         guardPin("drafts.update", pin);
-        const result = await call<unknown>("chat.updateDraft", args, null);
+        const result = await callRequiredMutation<DraftEntry | null>("chat.updateDraft", args);
         return (result ?? null) as DraftEntry | null;
       },
       claim: async (args: DraftClaimArgs, pin?: RuntimePinArg) => {
         guardPin("drafts.claim", pin);
-        const result = await call<unknown>("chat.claimDraft", args, null);
+        const result = await callRequiredMutation<DraftEntry | null>("chat.claimDraft", args);
         return (result ?? null) as DraftEntry | null;
       },
       sendNow: async (args: DraftDeleteArgs, pin?: RuntimePinArg) => {
