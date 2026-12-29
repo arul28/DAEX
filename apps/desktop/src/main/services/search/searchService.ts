@@ -1357,7 +1357,7 @@ export function createSearchService(deps: SearchServiceDeps) {
 
   // Scope the zero timeout to synchronous work, including a cold open.
   // Other users of this connection keep their usual timeout across awaits.
-  const tryPrIndex = (work: () => void): void => {
+  const tryIndexWithoutWaiting = (work: () => void): void => {
     const db = ensureDb(0).db;
     db.exec("PRAGMA busy_timeout = 0");
     try {
@@ -1385,7 +1385,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       const link = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
       const metaFields = sessionMetaFields(session, "chat", link);
       const sourceId = `chat:${session.id}`;
-      tryPrIndex(() => {
+      tryIndexWithoutWaiting(() => {
         const source = getSource(sourceId);
         const priorState = parseSessionSourceState(source.state);
         const nextState = serializeSessionSourceState({
@@ -1457,7 +1457,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       if (disposed) return;
       const summaries = await prSummariesForPass(prs);
       try {
-        tryPrIndex(() => indexRows(summaries));
+        tryIndexWithoutWaiting(() => indexRows(summaries));
       } catch (error) {
         prSummariesPass = null;
         throw error;
@@ -1654,23 +1654,54 @@ export function createSearchService(deps: SearchServiceDeps) {
   // Backfill
   // ---------------------------------------------------------------------
 
+  const retryBackfillStep = (work: () => void): Promise<void> =>
+    retrySqliteBusy(() => {
+      if (!disposed) tryIndexWithoutWaiting(work);
+    });
+
+  const reconcileSessions = async (sessions: TerminalSessionSummary[]): Promise<void> => {
+    const liveIds = new Set(sessions.map((session) => session.id));
+    // DISTINCT visits every transcript chunk, even with a covering index.
+    // Seek past each session in docs_session_idx and yield between batches.
+    let cursor: string | null = null;
+    let done = false;
+    while (!disposed && !done) {
+      await retryBackfillStep(() => {
+        for (let i = 0; i < 64; i++) {
+          const row: { session_id: string } | null = cursor === null
+            ? getRow("SELECT session_id FROM docs WHERE session_id IS NOT NULL ORDER BY session_id LIMIT 1")
+            : getRow("SELECT session_id FROM docs WHERE session_id > ? ORDER BY session_id LIMIT 1", [cursor]);
+          if (!row) {
+            done = true;
+            return;
+          }
+          const stale = !liveIds.has(row.session_id);
+          if (stale) removeSessionDocs(row.session_id);
+          // Advance only after a successful delete so a busy retry cannot skip it.
+          cursor = row.session_id;
+          if (stale) return;
+        }
+      });
+      if (!done && !disposed) await yieldLoop();
+    }
+  };
+
   const startBackfill = (): void => {
     if (backfillStarted || disposed) return;
     backfillStarted = true;
-    void (async () => {
+    // Serialize the snapshot and cleanup with ingestion and rebuilds. A new
+    // session indexed during a yield would otherwise look like a deletion.
+    workChain = workChain.then(async () => {
       try {
+        if (disposed) return;
         const sessions = await deps.sessions.list();
-        const liveIds = new Set(sessions.map((session) => session.id));
-        // Reconcile deletions that happened while we were not running.
-        const staleSessions = all<{ session_id: string }>(
-          "SELECT DISTINCT session_id FROM docs WHERE session_id IS NOT NULL"
-        );
-        for (const row of staleSessions) {
-          if (!liveIds.has(row.session_id)) removeSessionDocs(row.session_id);
-        }
+        if (disposed) return;
+        await reconcileSessions(sessions);
         for (const session of sessions) {
+          if (disposed) return;
           if (session.archivedAt) {
-            removeSessionDocs(session.id);
+            await retryBackfillStep(() => removeSessionDocs(session.id));
+            await yieldLoop();
             continue;
           }
           if (isChatSession(session)) enqueue("chat-session", session.id, 0);
@@ -1684,10 +1715,13 @@ export function createSearchService(deps: SearchServiceDeps) {
             if (!lane.archivedAt) enqueue("lane-git", lane.id, 0);
           }
         }
-        await processQueue();
-        backfillComplete = true;
-        run("INSERT OR REPLACE INTO meta (key, value) VALUES ('backfillComplete', '1')");
-        logger?.info("search.backfill_complete", { docCount: countDocs() });
+        // Already on workChain. Queuing another drain here would wait on ourselves.
+        await drainDueEntries();
+        await retryBackfillStep(() => {
+          run("INSERT OR REPLACE INTO meta (key, value) VALUES ('backfillComplete', '1')");
+          backfillComplete = true;
+          logger?.info("search.backfill_complete", { docCount: countDocs() });
+        });
       } catch (error) {
         logger?.warn("search.backfill_failed", {
           error: error instanceof Error ? error.message : String(error)
@@ -1700,7 +1734,7 @@ export function createSearchService(deps: SearchServiceDeps) {
           retry.unref?.();
         }
       }
-    })();
+    });
   };
 
   const countDocs = (): number => {

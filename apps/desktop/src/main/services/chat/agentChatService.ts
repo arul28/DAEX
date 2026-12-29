@@ -68301,11 +68301,11 @@ export function createAgentChatService(args: {
    * turn needs its own, because a later end report for that turn is allowed
    * through only when one exists.
    */
-  const childHasDeliveryFailureNotice = (child: ManagedChatSession, childTurnId: string): boolean =>
-    mergeEnvelopeStreams(
-      readTranscriptEnvelopes(child),
-      eventHistoryBySession.get(child.session.id) ?? [],
-    ).some((envelope) => spawnDeliveryFailedChildTurnId(envelope.event) === childTurnId.trim());
+  const childHasDeliveryFailureNotice = (
+    child: ManagedChatSession,
+    childTurnId: string,
+    history = mergeEnvelopeStreams(readTranscriptEnvelopes(child), eventHistoryBySession.get(child.session.id) ?? []),
+  ): boolean => history.some((envelope) => spawnDeliveryFailedChildTurnId(envelope.event) === childTurnId.trim());
 
   const noteUnreachableParent = (
     child: ManagedChatSession,
@@ -68687,7 +68687,10 @@ export function createAgentChatService(args: {
    * relinks the child itself (`reportChildSpawnEnded`), so one still pointing
    * at the gone parent reported its last turn while the parent was here.
    */
-  const orphanRestsReported = (managed: ManagedChatSession): boolean => {
+  const orphanRestsReported = (
+    managed: ManagedChatSession,
+    transcript?: AgentChatEventEnvelope[],
+  ): boolean => {
     const { id, status } = managed.session;
     if (status !== "idle" || runtimeMidTurn(managed)) return false;
     // Not `hasLivePendingInput`: an async question outlives its turn and still needs the person.
@@ -68696,13 +68699,13 @@ export function createAgentChatService(args: {
     if (managed.usageLimitResume || managed.fallbackChainHeldReportTurnId || reportContinuation(id)) return false;
     const row = sessionService.get(id);
     if (!row || row.attentionRequestedAt || row.lastTurnFailedAt) return false;
-    const history = mergeEnvelopeStreams(readTranscriptEnvelopes(managed), eventHistoryBySession.get(id) ?? []);
+    const history = mergeEnvelopeStreams(transcript ?? readTranscriptEnvelopes(managed), eventHistoryBySession.get(id) ?? []);
     for (let index = history.length - 1; index >= 0; index -= 1) {
       const event = history[index]!.event;
       // A message no turn answered yet.
       if (event.type === "user_message") return false;
       if (event.type === "done") {
-        return event.status === "completed" && !childHasDeliveryFailureNotice(managed, event.turnId);
+        return event.status === "completed" && !childHasDeliveryFailureNotice(managed, event.turnId, history);
       }
     }
     return false;
@@ -68736,7 +68739,7 @@ export function createAgentChatService(args: {
 
   const reconcileOrphanedSubagent = (
     managed: ManagedChatSession,
-    options: { lastReportUndelivered?: boolean } = {},
+    options: { lastReportUndelivered?: boolean; transcript?: AgentChatEventEnvelope[] } = {},
   ): void => {
     // A listing can resume while deleteSession is still draining the chat.
     if (managed.deleted) return;
@@ -68750,7 +68753,7 @@ export function createAgentChatService(args: {
     // On its way out with the parent, or filed away already.
     if (deleteCascade.isGoingWithParent(managed.session.id)) return;
     if (sessionService.get(managed.session.id)?.settledAt) return;
-    const reported = !options.lastReportUndelivered && orphanRestsReported(managed);
+    const reported = !options.lastReportUndelivered && orphanRestsReported(managed, options.transcript);
     if (reported && settleReportedOrphan(managed, parentSessionId)) return;
     // The nearest live chat above the gone parent (or the project's CTO)
     // takes its reports; only a child with nobody left above it stops
@@ -99308,12 +99311,21 @@ export function createAgentChatService(args: {
     if (serviceDisposed) throw new Error("Chat listing was interrupted by shutdown.");
   };
 
+  const repairColdOrphan = async (sessionId: string, orphanParentId: string): Promise<ManagedChatSession | null> => {
+    try {
+      return await hydrateForHistory(sessionId, restartRecoveryAbort.signal, { orphanParentId });
+    } catch {
+      // Listing must not fail because an orphaned child cannot be loaded.
+      return null;
+    }
+  };
+
   const summarizeSessionRow = async (
     row: ReturnType<ReturnType<typeof createSessionService>["list"]>[number],
     scope: SummaryCallScope = createSummaryCallScope(),
     readOnly = false,
   ): Promise<AgentChatSessionSummary> => {
-    const persisted = readPersistedStateReadOnly(row.id, scope);
+    let persisted = readPersistedStateReadOnly(row.id, scope);
     const liveManagedInitial = managedSessions.get(row.id) ?? null;
     if (!readOnly && liveManagedInitial) {
       reconcileOrphanedSubagent(liveManagedInitial);
@@ -99326,11 +99338,17 @@ export function createAgentChatService(args: {
         && !row.settledAt
         && !scope.parentChatExists(persistedParent)
       ) {
-        try {
-          reconcileOrphanedSubagent(ensureManagedSession(row.id));
-        } catch {
-          // Listing must not fail because an orphaned child cannot be loaded.
-        }
+        const repaired = await repairColdOrphan(row.id, persistedParent);
+        assertChatSummaryActive();
+        // The row, owner and parent cache may all have changed during I/O.
+        const current = sessionService.get(row.id);
+        scope = createSummaryCallScope();
+        persisted = readPersistedStateReadOnly(row.id, scope);
+        const sameChat = current && current.startedAt === row.startedAt && isChatToolType(current.toolType);
+        if (sameChat) row = current;
+        readOnly = !sameChat || !repaired || repaired !== managedSessions.get(row.id)
+          || !!repaired.deleted || !!repaired.closing || deleteCascade.isGoingWithParent(row.id)
+          || !!liveForeignChatRuntimeOwner(row.id, persisted);
       }
     }
     const liveManaged = managedSessions.get(row.id) ?? liveManagedInitial;
@@ -99918,11 +99936,8 @@ export function createAgentChatService(args: {
       }
       const { parentId, spawnKind } = lineage;
       if (spawnKind !== "subagent" || !parentId || parentId === row.id || parentSessionReachableHere(parentId)) continue;
-      try {
-        reconcileOrphanedSubagent(ensureManagedSession(row.id));
-      } catch {
-        // Listing must not fail because an orphaned child cannot be loaded.
-      }
+      await repairColdOrphan(row.id, parentId);
+      assertChatSummaryActive();
     }
   };
 
@@ -110115,10 +110130,18 @@ export function createAgentChatService(args: {
   const hydrateForHistory = async (
     sessionId: string,
     signal: AbortSignal | undefined,
-    reason: "transcript" | "detached" | "quiet",
+    reason: "transcript" | "detached" | "quiet" | { orphanParentId: string },
   ): Promise<ManagedChatSession | null> => {
     if (!sessionId.trim()) throw new AdeExpectedError("sessionId is required.", "user");
     const eligible = (row: TerminalSessionSummary) => {
+      if (typeof reason === "object") {
+        const parentId = reason.orphanParentId;
+        if (row.settledAt || deleteCascade.isGoingWithParent(sessionId) || chatMoveLock(sessionId)
+          || parentSessionReachableHere(parentId) || externalParentReachable(parentId)) return false;
+        const state = readPersistedStateReadOnly(sessionId);
+        return state?.spawnKind === "subagent" && state.orchestrationParentSessionId?.trim() === parentId
+          && chatAutoAdoptable(sessionId, state, { quiet: true });
+      }
       if (reason === "detached") return row.status === "detached";
       if (reason === "quiet") return !chatMoveLock(sessionId)
         && chatAutoAdoptable(sessionId, readPersistedStateReadOnly(sessionId), { quiet: true });
@@ -110150,8 +110173,9 @@ export function createAgentChatService(args: {
       signal?.throwIfAborted();
       if (serviceDisposed) break;
       const loaded = managedSessions.get(sessionId);
-      if (loaded) return loaded;
+      if (loaded) return typeof reason === "object" ? null : loaded;
       const current = sessionService.get(sessionId);
+      if (typeof reason === "object" && current?.startedAt !== startedAt) return null;
       if (!current || current.toolType !== toolType || current.startedAt !== startedAt || current.endedAt !== endedAt
         || current.status !== status || current.archivedAt !== archivedAt || current.transcriptPath !== transcriptPath
         || current.ownerPid !== ownerPid || current.ownerProcessStartedAt !== ownerProcessStartedAt) continue;
@@ -110162,7 +110186,17 @@ export function createAgentChatService(args: {
         }
         continue;
       }
-      return ensureManagedSession(sessionId, { preloaded: result.preloaded });
+      const { preloaded } = result;
+      const managed = ensureManagedSession(sessionId, { preloaded });
+      // Only the caller that committed this snapshot can use it for repair.
+      // Never apply it to a chat opened independently while the read yielded.
+      if (typeof reason === "object" && !serviceDisposed && !signal?.aborted
+        && managedSessions.get(sessionId) === managed && !managed.deleted && !managed.closing
+        && managed.session.orchestrationParentSessionId?.trim() === reason.orphanParentId) {
+        const transcript = "file" in preloaded ? preloaded.file?.envelopes.filter(isParentVisibleTranscriptEnvelope) : undefined;
+        reconcileOrphanedSubagent(managed, { transcript: transcript ?? [] });
+      }
+      return managed;
     }
     if (reason !== "transcript") return null;
     if (serviceDisposed) throw new Error(`Chat session '${sessionId}' was closed during shutdown.`);

@@ -493,6 +493,32 @@ describe("searchService", () => {
     expect(lane!.deepLink).toContain("lane");
   });
 
+  it("indexes cursor-chat sessions (toolType 'cursor') as chat", async () => {
+    sessions.push(makeSession({ id: "cursor-1", title: "Cursor chat", toolType: "cursor" }));
+    writeChatLine("cursor-1", { type: "user_message", text: "cursor quimby message" }, "2026-07-05T10:00:00.000Z");
+    service.notifyChatEvent("cursor-1");
+    await service.processPendingNow();
+
+    const result = await service.query({ query: "quimby" });
+    expect(result.results.some((item) => item.kind === "chat" && item.sessionId === "cursor-1")).toBe(true);
+  });
+
+  it("retries offline session cleanup when a writer releases the index next turn", async () => {
+    sessions.push(makeSession({ id: "gone", title: "Quasar" }));
+    writeChatLine("gone", { type: "user_message", text: "offline deletion" }, "2026-07-05T10:00:00.000Z");
+    service.notifyChatEvent("gone");
+    await service.processPendingNow();
+    expect(service.indexStatus().docCount).toBeGreaterThan(0);
+    sessions = [];
+
+    const writer = openSearchIndexDb(path.join(root, "cache"));
+    writer.db.exec("BEGIN IMMEDIATE");
+    setImmediate(() => writer.close());
+    service.startBackfill();
+    await service.processPendingNow();
+    expect(service.indexStatus()).toMatchObject({ backfillComplete: true, docCount: 0 });
+  });
+
   it("rebuilds the index from scratch", async () => {
     sessions.push(makeSession({ id: "chat-7", title: "Rebuild me" }));
     writeChatLine("chat-7", { type: "user_message", text: "xylophone contents" }, "2026-07-05T10:00:00.000Z");
@@ -525,45 +551,13 @@ describe("searchService", () => {
 
 describe("searchService classification and lane-git dedup", () => {
   let root: string;
-  let sessions: TerminalSessionSummary[];
 
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-search-test2-"));
-    sessions = [];
   });
 
   afterEach(() => {
     fs.rmSync(root, { recursive: true, force: true });
-  });
-
-  const writeChatLine = (sessionId: string, event: Record<string, unknown>, timestamp: string) => {
-    const dir = path.join(root, "transcripts", "chat");
-    fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(
-      path.join(dir, `${sessionId}.jsonl`),
-      `${JSON.stringify({ sessionId, timestamp, event })}\n`
-    );
-  };
-
-  it("indexes cursor-chat sessions (toolType 'cursor') as chat", async () => {
-    const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
-      sessions: {
-        list: async () => sessions,
-        get: async (id) => sessions.find((s) => s.id === id) ?? null
-      },
-      now: () => NOW
-    });
-    sessions.push(makeSession({ id: "cursor-1", title: "Cursor chat", toolType: "cursor" }));
-    writeChatLine("cursor-1", { type: "user_message", text: "cursor quimby message" }, "2026-07-05T10:00:00.000Z");
-    service.notifyChatEvent("cursor-1");
-    await service.processPendingNow();
-
-    const result = await service.query({ query: "quimby" });
-    expect(result.results.some((item) => item.kind === "chat" && item.sessionId === "cursor-1")).toBe(true);
-    service.dispose();
   });
 
   it("indexes branches only from the primary lane", async () => {

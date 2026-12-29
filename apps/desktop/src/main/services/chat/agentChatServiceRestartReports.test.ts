@@ -421,6 +421,38 @@ describe("a restart that cuts off a managed subagent", () => {
   }
 
   describe("opening a cold chat before the startup pass", () => {
+    it("repairs cold orphans inside and outside a named list without reopening history synchronously", async () => {
+      const { service } = createService();
+      const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      const createChild = () => service.createSession({
+        laneId: "lane-1", provider: "claude", model: "sonnet",
+        orchestrationParentSessionId: parent.id, spawnKind: "subagent",
+      });
+      const named = await createChild();
+      const other = await createChild();
+      await flushAllQueuedTranscriptWrites();
+      service.forceDisposeAll();
+      mockState.sessions.delete(parent.id);
+      installRealTranscriptParser();
+      for (const child of [named, other]) {
+        writeTestTranscriptEnvelopes(child.id, [{
+          sessionId: child.id, timestamp: new Date().toISOString(), sequence: 1,
+          event: { type: "done", status: "completed", turnId: "reported" },
+        }]);
+      }
+      const restarted = createService();
+      const syncReads = vi.spyOn(transcript, "readTranscriptFileSync");
+      try {
+        const rows = await restarted.service.listSessions(undefined, { sessionIds: [named.id] });
+        expect(rows).toMatchObject([{ sessionId: named.id, spawnKind: "peer" }]);
+        expect(readPersistedChatState(other.id).spawnKind).toBe("peer");
+        expect(syncReads.mock.calls.filter(([, id]) => id === named.id || id === other.id)).toEqual([]);
+      } finally {
+        syncReads.mockRestore();
+        restarted.service.forceDisposeAll();
+      }
+    });
+
     it("repairs a detached turn exactly once for concurrent history readers", async () => {
       const run = await cutOff();
       await run.stop(run.before);
