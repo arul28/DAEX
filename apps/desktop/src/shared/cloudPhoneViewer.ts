@@ -32,11 +32,14 @@ const DAEX_VIEWER_ORIGINS = new Set(
  * isolated viewer page instead (`cloudPhoneViewHost.ts`).
  */
 const STREAM_HOST_SUFFIXES = [".revyl.ai", ".cloudflarestream.com"] as const;
+/** Revyl's static Cloudflare Workers WHEP bridge (exact host only — never wildcard `*.workers.dev`). */
+const STREAM_EXACT_HOSTS = ["revyl-realtime-bridge.revyl.workers.dev"] as const;
 const CONTROL_HOST_SUFFIXES = [".revyl.ai"] as const;
 
 /** The same hosts as `connect-src` sources for the desktop's page policy. */
 export const CLOUD_PHONE_CONNECT_SOURCES: readonly string[] = [
   ...STREAM_HOST_SUFFIXES.map((suffix) => `https://*${suffix}`),
+  ...STREAM_EXACT_HOSTS.map((host) => `https://${host}`),
   ...CONTROL_HOST_SUFFIXES.map((suffix) => `wss://*${suffix}`),
 ];
 
@@ -90,11 +93,13 @@ function connectUrl(
   secure: "https:" | "wss:",
   suffixes: readonly string[],
   allowLoopback: boolean,
+  exactHosts: readonly string[] = [],
 ): string | null {
   const url = parseUrl(raw);
   if (!url || url.username || url.password) return null;
   if (url.protocol === secure) {
-    return !url.port && suffixes.some((suffix) => url.hostname.endsWith(suffix)) ? url.toString() : null;
+    const allowed = exactHosts.includes(url.hostname) || suffixes.some((suffix) => url.hostname.endsWith(suffix));
+    return !url.port && allowed ? url.toString() : null;
   }
   const plain = secure === "https:" ? "http:" : "ws:";
   return allowLoopback && url.protocol === plain && isLoopbackHost(url.hostname) ? url.toString() : null;
@@ -141,7 +146,7 @@ export function readCloudPhoneDirectLink(raw: string, options: { allowLoopback: 
   const url = parseUrl(raw);
   if (!url || !isDaexPhoneViewerPage(url, options)) return null;
   const params = new URLSearchParams(url.hash.slice(1));
-  const whep = connectUrl(params.get("whep"), "https:", STREAM_HOST_SUFFIXES, options.allowLoopback);
+  const whep = connectUrl(params.get("whep"), "https:", STREAM_HOST_SUFFIXES, options.allowLoopback, STREAM_EXACT_HOSTS);
   if (!whep) return null;
   const rawControl = params.get("ws");
   const control = connectUrl(rawControl, "wss:", CONTROL_HOST_SUFFIXES, options.allowLoopback);

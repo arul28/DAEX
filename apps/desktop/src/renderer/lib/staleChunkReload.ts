@@ -34,6 +34,8 @@ const MAX_TRACKED_CHUNKS = 16;
 const CHUNK_LOAD_FAILURE =
   /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Unable to preload CSS for|is not a valid JavaScript MIME type|Expected a JavaScript(?:-or-Wasm)? module script/i;
 
+const CSS_PRELOAD_FAILURE = /Unable to preload CSS for/i;
+
 const CHUNK_URL_RE = /(?:https?:\/\/[^\s"'()]+|\/assets\/[^\s"'()]+)/i;
 
 type ReloadGuardRecord = {
@@ -46,8 +48,14 @@ let resetTimer: ReturnType<typeof setTimeout> | null = null;
 let delayedReloadTimer: ReturnType<typeof setTimeout> | null = null;
 let offlineWatcher: (() => void) | null = null;
 let onlineReloadWatcher: (() => void) | null = null;
-let optionalImportSuppressDepth = 0;
+let recordedCssPreloadFailure: Error | null = null;
+let preloadErrorListener: ((event: Event) => void) | null = null;
 const reloadingListeners = new Set<(reloading: boolean) => void>();
+
+/** First Vite CSS preload failure recorded on this document, if any. */
+export function getRecordedCssPreloadFailure(): Error | null {
+  return recordedCssPreloadFailure;
+}
 
 function setReloading(next: boolean): void {
   if (reloading === next) return;
@@ -115,18 +123,13 @@ export function triggerManualChunkReload(): void {
 }
 
 /**
- * Suppress `vite:preloadError` automatic reloads while an optional background
- * chunk (such as PostHog session replay or silent shell helpers) is being
- * dynamically imported. Uses a ref-counted flag rather than URL matching
- * because Safari omits the failing module URL from its error message.
+ * Semantic marker for optional background dynamic imports (such as PostHog
+ * session replay, speculative route warmups, or silent shell helpers). Global
+ * `vite:preloadError` listeners never trigger page reloads, so callers simply
+ * handle or drop any rejection locally without disrupting an active workspace.
  */
 export async function withOptionalChunkImport<T>(load: () => Promise<T>): Promise<T> {
-  optionalImportSuppressDepth += 1;
-  try {
-    return await load();
-  } finally {
-    optionalImportSuppressDepth = Math.max(0, optionalImportSuppressDepth - 1);
-  }
+  return await load();
 }
 
 /** A lazy screen's file failed to load: only a page reload fetches it again. */
@@ -382,7 +385,11 @@ export function reloadForStaleChunk(
 export function resetStaleChunkReloadForTest(): void {
   clearPendingDelayedTimers();
   reloading = false;
-  optionalImportSuppressDepth = 0;
+  recordedCssPreloadFailure = null;
+  if (preloadErrorListener && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+    window.removeEventListener("vite:preloadError", preloadErrorListener);
+  }
+  preloadErrorListener = null;
   reloadingListeners.clear();
   if (resetTimer !== null) {
     clearTimeout(resetTimer);
@@ -391,13 +398,30 @@ export function resetStaleChunkReloadForTest(): void {
 }
 
 /**
- * Vite's dynamic-import helper raises `vite:preloadError` for a failed chunk
- * or preload. The event is not cancelled: the import still rejects, and the
- * error boundary skips its report while the reload is pending.
+ * Vite's dynamic-import helper raises `vite:preloadError` before the import
+ * promise rejects. We intentionally do NOT trigger an immediate full-page
+ * reload from this global event: doing so resets an active workspace on any
+ * hover preload, streaming syntax grammar, transient fetch hiccup, or
+ * background helper import after a Cloudflare Pages deploy.
+ *
+ * We only record CSS preload failures here because Vite's preload helper marks
+ * a stylesheet URL as seen on its first attempt, causing a subsequent import of
+ * the same stylesheet during boot (`loadAppRoot`) to resolve without styles.
+ * Leaving `event.defaultPrevented` false lets Vite rethrow every error so
+ * foreground recovery boundaries (`WebClientBoot`, `WebClientRoot`,
+ * `RendererErrorBoundary`, active `PageErrorBoundary`, and
+ * `ContainedRenderBoundary`) own reloads when a required screen cannot render.
  */
 export function installStaleChunkReload(): void {
-  window.addEventListener("vite:preloadError", (event) => {
-    if (optionalImportSuppressDepth > 0) return;
-    reloadForStaleChunk((event as Event & { payload?: unknown }).payload);
-  });
+  if (preloadErrorListener || typeof window === "undefined" || typeof window.addEventListener !== "function") {
+    return;
+  }
+  preloadErrorListener = (event) => {
+    const payload = (event as Event & { payload?: unknown }).payload;
+    const message = payload instanceof Error ? payload.message : typeof payload === "string" ? payload : "";
+    if (CSS_PRELOAD_FAILURE.test(message) && recordedCssPreloadFailure === null) {
+      recordedCssPreloadFailure = payload instanceof Error ? payload : new Error(message);
+    }
+  };
+  window.addEventListener("vite:preloadError", preloadErrorListener);
 }

@@ -108,8 +108,7 @@ type ApplyPolicy = {
 
 const CLOUD_COMPUTER_POLICY: ApplyPolicy = { down: false, takes: () => true, savedKeysAndEnv: true, ownCopy: true, renewal: true, copilot: true };
 /**
- * Never down: Claude, Antigravity and Codex (they sign in on each computer), Copilot (a GitHub credential) and the proxy's logins (each
- * computer's proxy has its own; only ADE Cloud computers get copies).
+ * Never down: Claude, Antigravity, Codex and legacy proxy logins (never carried), and Copilot (a GitHub credential).
  */
 const NEVER_DOWN: ReadonlySet<ProviderLoginProvider> = new Set(["claude", "codex", "antigravity", "copilot", "proxy"]);
 const OWN_COMPUTER_POLICY: ApplyPolicy = {
@@ -209,7 +208,7 @@ export function createApplyPass(s: SyncShared) {
   };
 
   async function removeCopy(entry: AppliedEntry, place: string, reason: string): Promise<void> {
-    const { kept } = await removeApplied(entry, ctx.homeDir);
+    const { kept } = await removeApplied(entry, ctx.homeDir, deps.adeDir);
     const { provider } = entry;
     if (kept > 0 && isRetiredLoginCopy(PROVIDER_LOGIN_VAULT_KIND, entry.source)) {
       deps.logger.info("provider_login.retired_copy_kept", { provider, place, kept });
@@ -513,8 +512,8 @@ export function createApplyPass(s: SyncShared) {
   ): Promise<void> {
     for (const [place, have] of Object.entries(state.applied)) {
       if (providers && !providers.has(have.provider)) continue;
-      // Retired Antigravity files are checked only by removeApplied, at the known CLI path.
-      if (have.provider === "antigravity" || !hasAppliedTargets(have)) continue;
+      // Retired Antigravity and proxy files are checked only by removeApplied, at their own paths.
+      if (have.provider === "antigravity" || have.provider === "proxy" || !hasAppliedTargets(have)) continue;
       const slots = [...localSlotsAt(have.provider, place)];
       if (slots.some((local) => local.state === "settling" || local.state === "unreadable")) continue;
       const diskState = appliedEntryState(have);
@@ -536,7 +535,7 @@ export function createApplyPass(s: SyncShared) {
         || (Boolean(have.openCode) && (diskChanged || otherLocal));
       if (needsCleanup) {
         try {
-          const result = await removeApplied(have, ctx.homeDir);
+          const result = await removeApplied(have, ctx.homeDir, deps.adeDir);
           // For shadowed files, `kept > 0` means the file couldn't be removed cleanly.
           // For OpenCode, `removeApplied` removes only DAEX's unchanged row id and leaves
           // the user's new active row untouched; `kept` only increments if DAEX's row itself changed.
@@ -766,6 +765,7 @@ export function createApplyPass(s: SyncShared) {
     if (policy.down && captureRan) await pruneSupersededApplied(state, providers, changed);
     if (state.chosen?.codex) delete state.chosen.codex;
     if (state.chosen?.antigravity) delete state.chosen.antigravity;
+    if (state.chosen?.proxy) delete state.chosen.proxy;
     const wants = desiredPlaces(vault, setting, origin12, deviceId, state, marks);
     // ADE Cloud's pick changed for a provider (not a renewal, not the first pick here): its open chats say so (step 3d).
     const switches = new Map<string, NonNullable<ProviderLoginRestartOptions["switched"]>>();
@@ -782,7 +782,7 @@ export function createApplyPass(s: SyncShared) {
       let want = wants.get(place) ?? null;
       let have: AppliedEntry | null = state.applied[place] ?? null;
       const source = have ? rows.get(have.source) : undefined;
-      const retired = provider === "codex" || provider === "antigravity";
+      const retired = provider === "codex" || provider === "antigravity" || provider === "proxy";
       if (have && !retired && isOffHere(source)) {
         // Turned off on this computer: the copy leaves, after the account has the newest of it.
         if (have.owned && pending.has(have.source)) continue;
@@ -792,7 +792,7 @@ export function createApplyPass(s: SyncShared) {
         const loginsHere = () => readBackLogins(provider, have?.pi?.slot ?? null, ctx);
         const leaving = loginsHere().find((login) => loginHashes.includes(loginContentHash(login)));
         try {
-          if ((await removeApplied(have)).kept) {
+          if ((await removeApplied(have, ctx.homeDir, deps.adeDir)).kept) {
             // The same login, written again: it leaves too. One renewed here a moment ago goes to the account first.
             const isOurs = (login: ParsedLogin) => loginHashes.includes(loginContentHash(login));
             const same = loginsHere().find((login) => isOurs(login) || (owned && whose === accountHash(login.account)));
@@ -980,7 +980,7 @@ export function createApplyPass(s: SyncShared) {
       }
       if (result.ok && signedOutSince()) {
         // Written while the sign-out ran: the old account's copy leaves again.
-        await removeApplied(result.entry, ctx.homeDir).catch((error: unknown) => {
+        await removeApplied(result.entry, ctx.homeDir, deps.adeDir).catch((error: unknown) => {
           deps.logger.warn("provider_login.remove_failed", { provider, place, code: (error as NodeJS.ErrnoException)?.code ?? null });
         });
         return;

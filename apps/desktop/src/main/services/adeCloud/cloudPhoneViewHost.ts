@@ -62,10 +62,16 @@ type View = {
   releaseSender: () => void;
   /** The screen in points, which input arrives in. */
   points: Point;
+  /** True when showing NoMac's own control page, which scrolls via pointer drags rather than DOM wheel events. */
+  isNomac: boolean;
   /** Input goes through the page's own debugger (`Input.dispatch*`, CSS pixels) once it is attached. */
   debuggerAttached: boolean;
   /** A press is down: moves carry the left button. */
   pressed: boolean;
+  /** Active coalesced pointer-drag gesture synthesized from wheel events on NoMac's page. */
+  wheelDrag: { x: number; y: number; timer: NodeJS.Timeout | null } | null;
+  /** Sub-pixel wheel deltas accumulated before reaching 1 px of movement (avoids phantom taps without dropping slow trackpad scrolls). */
+  wheelPending: { dx: number; dy: number; timer: NodeJS.Timeout | null } | null;
   /** Null until the page's canvas has been measured. */
   canvas: CanvasMeasure | null;
   /** When the canvas was first seen, and whether the page has drawn the phone in it. */
@@ -213,14 +219,17 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
   const clearTimers = (view: View): void => {
     for (const timer of view.timers) clearTimeout(timer);
     view.timers.clear();
+    view.wheelDrag = null;
+    view.wheelPending = null;
   };
 
-  const schedule = (view: View, run: () => void, delayMs: number): void => {
+  const schedule = (view: View, run: () => void, delayMs: number): NodeJS.Timeout => {
     const timer = setTimeout(() => {
       view.timers.delete(timer);
       if (alive(view)) run();
     }, delayMs);
     view.timers.add(timer);
+    return timer;
   };
 
   const toSender = (view: View, channel: string, payload: unknown): void => {
@@ -394,8 +403,11 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
       sender,
       releaseSender: watchSender(sender, withView(dispose)),
       points,
+      isNomac: new URL(url).hostname === "nomac.app",
       debuggerAttached: false,
       pressed: false,
+      wheelDrag: null,
+      wheelPending: null,
       canvas: null,
       canvasSince: null,
       drew: false,
@@ -476,16 +488,104 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
     }
   };
 
+  const clearWheelPending = (view: View): void => {
+    const pending = view.wheelPending;
+    if (!pending) return;
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+      view.timers.delete(pending.timer);
+    }
+    view.wheelPending = null;
+  };
+
+  const endWheelDrag = (view: View): void => {
+    clearWheelPending(view);
+    const drag = view.wheelDrag;
+    if (!drag) return;
+    if (drag.timer) {
+      clearTimeout(drag.timer);
+      view.timers.delete(drag.timer);
+    }
+    view.wheelDrag = null;
+    if (alive(view)) mouse(view, "end", { x: Math.round(drag.x), y: Math.round(drag.y) });
+  };
+
   const input = (inputArgs: CloudPhoneViewInputArgs): void => {
     const view = liveView(inputArgs.viewId);
     const point = view && mapPoint(view, inputArgs.x, inputArgs.y);
-    if (view && point) mouse(view, inputArgs.phase, point);
+    if (!view || !point) return;
+    endWheelDrag(view);
+    mouse(view, inputArgs.phase, point);
   };
 
   const scroll = (scrollArgs: CloudPhoneViewScrollArgs): void => {
     const view = liveView(scrollArgs.viewId);
     const point = view && mapPoint(view, scrollArgs.x, scrollArgs.y);
     if (!view || !point) return;
+    if (view.isNomac && view.canvas) {
+      // Ignore zero-delta wheel events so they never synthesize a phantom tap.
+      if (scrollArgs.deltaX === 0 && scrollArgs.deltaY === 0) return;
+      // NoMac's control page ignores DOM wheel events and scrolls only on pointer drags.
+      if (view.pressed && !view.wheelDrag) return;
+      const { x: cx, y: cy, width: cw, height: ch } = view.canvas;
+      const margin = Math.min(24, Math.max(4, Math.floor(Math.min(cw, ch) * 0.08)));
+      const minX = cx + margin;
+      const maxX = Math.max(minX, cx + cw - margin);
+      const minY = cy + margin;
+      const maxY = Math.max(minY, cy + ch - margin);
+      const clampX = (v: number) => Math.max(minX, Math.min(maxX, v));
+      const clampY = (v: number) => Math.max(minY, Math.min(maxY, v));
+      let drag = view.wheelDrag;
+      let deltaX = scrollArgs.deltaX;
+      let deltaY = scrollArgs.deltaY;
+      if (!drag) {
+        const start = { x: clampX(point.x), y: clampY(point.y) };
+        const accX = (view.wheelPending?.dx ?? 0) + deltaX;
+        const accY = (view.wheelPending?.dy ?? 0) + deltaY;
+        const nextX = clampX(start.x - accX);
+        const nextY = clampY(start.y - accY);
+        // Never begin a press until accumulated movement changes at least 1 rounded pixel
+        // (preserves slow fractional trackpad scrolls while preventing stationary edge/sub-pixel taps).
+        if (Math.round(nextX) === Math.round(start.x) && Math.round(nextY) === Math.round(start.y)) {
+          clearWheelPending(view);
+          // Only retain sub-pixel remainder along axes not already clamped against an edge.
+          const keepX = (nextX > minX && nextX < maxX) ? accX : 0;
+          const keepY = (nextY > minY && nextY < maxY) ? accY : 0;
+          if (keepX !== 0 || keepY !== 0) {
+            const timer = schedule(view, () => { view.wheelPending = null; }, 80);
+            view.wheelPending = { dx: keepX, dy: keepY, timer };
+          }
+          return;
+        }
+        clearWheelPending(view);
+        deltaX = accX;
+        deltaY = accY;
+        mouse(view, "begin", { x: Math.round(start.x), y: Math.round(start.y) });
+        drag = { x: start.x, y: start.y, timer: null };
+        view.wheelDrag = drag;
+      } else if (drag.timer) {
+        clearTimeout(drag.timer);
+        view.timers.delete(drag.timer);
+        drag.timer = null;
+      }
+      const nx = clampX(drag.x - deltaX);
+      const ny = clampY(drag.y - deltaY);
+      const hitX = deltaX !== 0 && (nx <= minX || nx >= maxX);
+      const hitY = deltaY !== 0 && (ny <= minY || ny >= maxY);
+      if (hitX || hitY) {
+        // Release cleanly at the edge and defer starting any new drag until the next wheel event
+        // so an edge-reaching final event never leaves a stationary press that turns into a tap.
+        mouse(view, "move", { x: Math.round(nx), y: Math.round(ny) });
+        mouse(view, "end", { x: Math.round(nx), y: Math.round(ny) });
+        view.wheelDrag = null;
+      } else {
+        drag.x = nx;
+        drag.y = ny;
+        mouse(view, "move", { x: Math.round(nx), y: Math.round(ny) });
+        drag.timer = schedule(view, () => endWheelDrag(view), 80);
+      }
+      return;
+    }
     const deltaX = Math.round(scrollArgs.deltaX);
     const deltaY = Math.round(scrollArgs.deltaY);
     dispatch(view, "Input.dispatchMouseEvent", { type: "mouseWheel", ...point, deltaX, deltaY },

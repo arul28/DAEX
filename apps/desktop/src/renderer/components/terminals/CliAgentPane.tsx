@@ -31,6 +31,9 @@ import { CloudCliSendStatus, putBackCliMessage, usePendingCliSend } from "./Clou
 import { setCliInputMode } from "./cliInputBoxState";
 import { useAppStore } from "../../state/appStore";
 import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
+import { useNavigate } from "react-router-dom";
+import { useBot } from "../../state/botsStore";
+import { scoutParentRoute } from "../bots/useMainScout";
 import { ChatReportingMenu } from "../chat/ChatReportingMenu";
 import { navigateToSpawnedChat } from "../chat/spawnNavigation";
 import { PublishProjectCard } from "../chat/PublishProjectCard";
@@ -299,7 +302,11 @@ function CliActionsStateProvider({
   const parentId = session.orchestrationParentSessionId ?? session.resumeMetadata?.orchestrationParentSessionId;
   const spawnKind = session.spawnKind ?? session.resumeMetadata?.spawnKind;
   const parent = parentId ? machineSessions?.find((entry) => entry.id === parentId) : null;
-  const parentName = parent?.title?.trim() || "parent chat";
+  const navigate = useNavigate();
+  const parentBotId = session.parentBotId;
+  const parentRoute = scoutParentRoute(parentBotId, session.parentIdentityKey);
+  const parentBot = useBot(parentBotId);
+  const parentName = parentBotId ? parentBot?.name ?? BRAND.BOT_NOUN : parent?.title?.trim() || "parent chat";
   const reportingPending = useRef(false);
   const reporting = useMemo(() => {
     if (!parentId || parentId === sessionId || !spawnKind) return null;
@@ -319,15 +326,18 @@ function CliActionsStateProvider({
     return (
       <ChatReportingMenu
         parentName={parentName}
+        parentLook={parentBot?.look}
         chatName={session.title}
         reporting={active}
         label={`${active ? "Reporting to" : "Started by"} ${parentName}`}
         title={`Open ${parentName}`}
-        onOpen={() => navigateToSpawnedChat(parentId, parent?.laneId ?? null, pinRef.current)}
+        onOpen={() => parentRoute
+          ? navigate(parentRoute)
+          : navigateToSpawnedChat(parentId, parent?.laneId ?? null, pinRef.current)}
         onChange={() => void changeReporting()}
       />
     );
-  }, [parent?.laneId, parentId, parentName, session.title, sessionId, spawnKind]);
+  }, [navigate, parentRoute, parentBot?.look, parent?.laneId, parentId, parentName, session.title, sessionId, spawnKind]);
   const stopChild = useCallback((childSessionId: string) => {
     const child = machineSessions?.find((entry) => entry.id === childSessionId);
     const pin = pinRef.current;

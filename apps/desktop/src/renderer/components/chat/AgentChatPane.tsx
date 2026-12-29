@@ -46,7 +46,7 @@ import {
   type RenderCache,
 } from "../../lib/stableIdentity";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowBendUpLeft, ArrowBendUpRight, ArrowLeft, ArrowUpRight, CircleNotch, CloudArrowUp, Desktop, DeviceMobile, DownloadSimple, GitDiff, GitFork, Hourglass, Lightning, Plus, Terminal, Trash, TreeStructure, Warning, X } from "@phosphor-icons/react";
+import { ArrowBendUpRight, ArrowLeft, ArrowUpRight, CircleNotch, CloudArrowUp, Desktop, DeviceMobile, DownloadSimple, GitDiff, GitFork, Hourglass, Lightning, Plus, Terminal, Trash, TreeStructure, Warning, X } from "@phosphor-icons/react";
 import { proofDrawerFocus, type ProofDrawerFocus } from "../../../shared/proofDrawerModel";
 import { providerSupportsPerTaskStop, stopModeClearsQueue } from "../../../shared/chatStopModes";
 import {
@@ -284,7 +284,7 @@ import {
   type AgentChatPromptHistoryEntry,
 } from "./chatPromptHistory";
 import { ChatLifecyclePill } from "./ChatLifecyclePill";
-import { ChatReportingMenu } from "./ChatReportingMenu";
+import { ChatReportingMenu, ReportingParentIcon } from "./ChatReportingMenu";
 import { ChatSubagentTakeoverCard } from "./ChatSubagentTakeoverCard";
 import { resolveModelDescriptorWithRuntimeCatalog, resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import { latestContextUsageInput, toUsageViewModel, type ContextUsageViewModel } from "./usage/contextUsageModel";
@@ -999,7 +999,7 @@ import { BRAND } from "../../../shared/brand";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { useBot } from "../../state/botsStore";
 import { useIsUpstreamChat, useLaneCatalogMachines } from "../../state/upstreamLanes";
-import { scoutRoute } from "../bots/useMainScout";
+import { scoutParentRoute } from "../bots/useMainScout";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
 // Card answer timing breadcrumbs (click → closed → host accepted → first provider event) go to the debug log.
@@ -10897,11 +10897,7 @@ function AgentChatPaneContent({
       || null;
     return { parentId, parentTitle };
   }, [effectiveSelectedSession?.orchestrationParentSessionId, effectiveSelectedSession?.sessionId, sessions, sessionTitleById]);
-  // Where a chat that reports back reports: its parent chat, or the CTO (or a
-  // scout), which lives on its own page. A peer keeps its link for handback.
-  const reportingParentBotId = effectiveSelectedSession?.parentIdentityKey === "cto"
-    ? effectiveSelectedSession.parentBotId ?? null
-    : null;
+  const reportingParentBotId = effectiveSelectedSession?.parentBotId;
   const reportingParentBot = useBot(reportingParentBotId);
   const reportingTo = useMemo((): {
     name: string;
@@ -10913,15 +10909,14 @@ function AgentChatPaneContent({
     if (!spawnLineage || (effectiveSelectedSession?.spawnKind !== "subagent" && effectiveSelectedSession?.spawnKind !== "peer")) return null;
     const reporting = effectiveSelectedSession.spawnKind === "subagent";
     const prefix = reporting ? "Reporting to" : "Started by";
-    if (effectiveSelectedSession.parentIdentityKey === "cto") {
-      const name = reportingParentBotId
-        ? reportingParentBot?.name ?? `the ${BRAND.BOT_NOUN}`
-        : "the CTO";
+    const parentRoute = scoutParentRoute(reportingParentBotId, effectiveSelectedSession.parentIdentityKey);
+    if (parentRoute) {
+      const name = reportingParentBotId ? reportingParentBot?.name ?? BRAND.BOT_NOUN : spawnLineage.parentTitle ?? "its parent chat";
       return {
         name,
         label: `${prefix} ${name}`,
         title: `Open ${name}`,
-        target: { kind: "page", route: reportingParentBotId ? scoutRoute(reportingParentBotId) : "/cto" },
+        target: { kind: "page", route: parentRoute },
         unavailableReason: null,
       };
     }
@@ -29027,7 +29022,7 @@ function AgentChatPaneContent({
   ) : null;
   // Open what this chat reports to. A parent chat opens in Work, and an open
   // actions pane stays open there, the way it does when a runtime subagent's
-  // view closes. The CTO and scouts open their own page.
+  // view closes. Scouts open their own page.
   const openReportingParent = reportingTo && !reportingTo.unavailableReason
     ? () => {
       const target = reportingTo.target;
@@ -29051,7 +29046,7 @@ function AgentChatPaneContent({
         className="flex w-full min-w-0 items-center gap-1.5 rounded-md px-2 py-1 text-left font-sans text-[11.5px] font-medium text-fg/75 transition-colors enabled:hover:bg-fg/[0.035] enabled:hover:text-fg disabled:cursor-not-allowed disabled:text-fg/35"
         title={reportingTo.title}
       >
-        <ArrowBendUpLeft size={12} weight="bold" aria-hidden className="shrink-0" />
+        <ReportingParentIcon look={reportingParentBot?.look} />
         <span className="min-w-0 truncate">{reportingTo.label}</span>
       </button>
     </div>
@@ -29527,6 +29522,7 @@ function AgentChatPaneContent({
     subagentView,
     teamBoard.open,
     reportingTo,
+    reportingParentBot?.look,
     composerSessionId,
     selectedSession?.title,
     freeModelChat,
@@ -29537,6 +29533,7 @@ function AgentChatPaneContent({
     <ChatReportingMenu
       key={composerSessionId}
       parentName={reportingTo.name}
+      parentLook={reportingParentBot?.look}
       handBackBlocked={freeModelChat ? ADE_FREE_MODELS_REPORTING_CHANGE_SHORT : null}
       chatName={selectedSession.title?.trim() || "Untitled chat"}
       reporting={selectedSession.spawnKind === "subagent"}
@@ -29556,7 +29553,7 @@ function AgentChatPaneContent({
       title={headerBack.title}
     >
       {headerBack.reporting
-        ? <ArrowBendUpLeft size={12} weight="bold" aria-hidden className="shrink-0" />
+        ? <ReportingParentIcon look={reportingParentBot?.look} />
         : <ArrowLeft size={12} weight="bold" aria-hidden className="shrink-0" />}
       <span className="min-w-0 truncate">{headerBack.label}</span>
     </button>
@@ -29833,7 +29830,8 @@ function AgentChatPaneContent({
     && !selectedSession.subagentTakeoverPromptShownAt
     ? (
       <ChatSubagentTakeoverCard
-        parentTitle={spawnLineage?.parentTitle ?? null}
+        parentTitle={reportingParentBotId ? reportingParentBot?.name ?? BRAND.BOT_NOUN : spawnLineage?.parentTitle ?? null}
+        parentLook={reportingParentBot?.look}
         // Matches the composer's own width rule exactly so the card and the
         // prompt box share an edge: its 12px side inset (`mx-3`) and capped
         // column when standard, full bleed inside a grid tile.

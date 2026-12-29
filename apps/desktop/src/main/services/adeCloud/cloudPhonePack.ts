@@ -55,21 +55,53 @@ function run(command: string, args: string[], options: { cwd: string; input?: Bu
     const out: Buffer[] = [];
     let err = "";
     let settled = false;
+    let aborted = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
       options.signal?.removeEventListener("abort", onAbort);
       fn();
     };
     const onAbort = () => {
+      aborted = true;
       try { child.kill(); } catch { /* already exited */ }
-      finish(() => reject(abortError(options.signal!)));
+      // Wait for the child to actually exit before settling so Windows
+      // never sees a still-terminating `git` process holding `cwd` locked.
+      if (child.exitCode !== null || child.signalCode !== null) {
+        finish(() => reject(abortError(options.signal!)));
+        return;
+      }
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        try { child.kill("SIGKILL"); } catch { /* already exited */ }
+        // Keep waiting for `close` after SIGKILL so the OS finishes reaping the
+        // process before callers delete `cwd`, with a bounded safety fallback.
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          finish(() => reject(abortError(options.signal!)));
+        }, 2_000);
+        settleTimer.unref?.();
+      }, 500);
+      killTimer.unref?.();
     };
     options.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
     child.stderr.on("data", (chunk: Buffer) => { err += chunk.toString("utf8"); });
-    child.on("error", (error) => finish(() => reject(error)));
-    child.on("close", (code) => finish(() => resolve({ code: code ?? 1, stdout: Buffer.concat(out), stderr: err.slice(-2000) })));
+    child.on("error", (error) => finish(() => reject(aborted && options.signal ? abortError(options.signal) : error)));
+    child.on("close", (code) => finish(() => {
+      if (aborted && options.signal) reject(abortError(options.signal));
+      else resolve({ code: code ?? 1, stdout: Buffer.concat(out), stderr: err.slice(-2000) });
+    }));
     child.stdin.on("error", () => undefined);
     child.stdin.end(options.input ?? undefined);
   });

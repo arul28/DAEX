@@ -1,6 +1,8 @@
 import type { CSSProperties } from "react";
 import { HandGrabbing } from "@phosphor-icons/react";
 
+import type { BotAvatarLook } from "../bots/avatar/BotAvatar";
+import { ReportingParentIcon } from "./ChatReportingMenu";
 import { PromptCardFact, PromptCardReceiptMark } from "./PromptCard";
 
 /**
@@ -13,11 +15,13 @@ import { PromptCardFact, PromptCardReceiptMark } from "./PromptCard";
  */
 export function ChatSubagentTakeoverCard({
   parentTitle,
+  parentLook,
   onTakeOver,
   onKeepReporting,
   style,
 }: {
   parentTitle: string | null;
+  parentLook?: BotAvatarLook;
   onTakeOver: () => void;
   onKeepReporting: () => void;
   /** Outer spacing and width only (the caller lines it up with the composer). */
@@ -35,7 +39,11 @@ export function ChatSubagentTakeoverCard({
       style={{ marginBottom: 8, ...style }}
     >
       <div className="ade-pc-bar">
-        <PromptCardReceiptMark size={38}><HandGrabbing size={20} weight="fill" /></PromptCardReceiptMark>
+        {parentLook ? (
+          <ReportingParentIcon look={parentLook} />
+        ) : (
+          <PromptCardReceiptMark size={38}><HandGrabbing size={20} weight="fill" /></PromptCardReceiptMark>
+        )}
         <div className="ade-pc-bar-words" role="status">
           <h3 className="ade-pc-question">Take over this chat?</h3>
           <PromptCardFact title={detail}>{detail}</PromptCardFact>

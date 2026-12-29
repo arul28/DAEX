@@ -128,8 +128,10 @@ groups on 2026-12-11. Re-verify when the pin moves.
   `agent-platform`. Unauthenticated `session/new` → `-32000`.
 - `loadSession`; session `resume`, `close`, `load`, `list`,
   `additionalDirectories`, and `fork` (1.5.23+; wired into `chatProviderFork.ts`,
-  `HANDOFF_FORK_PROVIDERS`, and side chats on desktop and iOS). With close,
-  chats in one lane share a process.
+  `HANDOFF_FORK_PROVIDERS`, and side chats on desktop and iOS). Antigravity
+  supports multiple sessions, but ACP shells inherit the process environment.
+  DAEX reserves each chat’s process for that chat so CLI calls keep the
+  correct session ID. Only the same chat can reuse a warm process.
 - Rejoin: DAEX resumes a chat's session with `session/resume`. A session agy
   cannot read answers -32603 "Failed to read session …; retry, or load it with
   session/load" (1.5.19, 1.5.20), so DAEX tries `session/load` once; its

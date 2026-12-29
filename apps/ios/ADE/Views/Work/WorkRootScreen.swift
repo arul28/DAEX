@@ -1875,6 +1875,14 @@ struct WorkRootListScreen: View, Equatable {
     return groups.filter { !$0.inWorkingShelf }
   }
 
+  /// True when any visible Work row was started by a real Scout, so cold-launch
+  /// into Work fetches `BotsStore.shared` automatically to hydrate mini avatars.
+  private var hasVisibleScoutParentRow: Bool {
+    visibleSessionGroups.contains { group in
+      group.sessions.contains { nonEmptyTrimmed($0.parentBotId) != nil }
+    }
+  }
+
   /// The first shelf (Working, else Snoozed or Settled) draws the quiet zone's
   /// one rule, so all three sit together below it, as on desktop.
   var quietZoneStartGroupId: String? {
@@ -3756,6 +3764,12 @@ struct WorkRootListScreen: View, Equatable {
       .task(id: workRemoteSearchPageTaskKey) {
         await loadOlderRemoteChatsForSearch()
       }
+      // Cold-launching straight into Work can display Scout-started rows before
+      // the Scouts tab or cloud refresh has populated `BotsStore.shared`.
+      .task(id: hasVisibleScoutParentRow) {
+        guard hasVisibleScoutParentRow, !BotsStore.shared.loaded, !BotsStore.shared.loading else { return }
+        await BotsStore.shared.loadOnce()
+      }
       .workTabTask(synced: { syncService.workProjectionRevision }, cover: cover) { key in
         guard let revision = key else { return }
         guard lastWorkProjectionReloadRevision != revision || sessions.isEmpty || awaitsFirstSummaries else { return }
@@ -4819,7 +4833,8 @@ struct WorkRootListScreen: View, Equatable {
     if offers.fallbackChain, isChatSession(session), summary?.sideChatParentSessionId == nil {
       rowMoreMenu.onFallbackChain = { menuQuestion = .fallbackChain(WorkSessionTarget(session: $0, place: place)) }
     }
-    if let parentReference, workParentChatRowId(parentReference) != nil {
+    let isLegacyCtoWithoutScout = session.isCtoChild && nonEmptyTrimmed(session.parentBotId) == nil
+    if !isLegacyCtoWithoutScout, let parentReference, workParentChatRowId(parentReference) != nil {
       rowMoreMenu.onOpenParent = { [syncService] row in syncService.openParentChat(of: row, sessionId: row.id, reportingTo: parentReference) }
     }
     // A chat that waits to be sent is the phone's own: it opens and is discarded here.
@@ -4876,7 +4891,9 @@ struct WorkRootListScreen: View, Equatable {
       onWake: wakeSession,
       onDemoteToPeer: demoteSessionToPeer,
       onPromoteToSubagent: promoteSessionToSubagent,
-      parentChatTitle: workParentChatRowId(parentReference).flatMap { parentId in
+      parentChatTitle: nonEmptyTrimmed(session.parentBotId).map {
+        workResolveParentScoutDisplay(botId: $0).displayName
+      } ?? workParentChatRowId(parentReference).flatMap { parentId in
         effectiveChatSummaries[parentId]?.title
           ?? syncService.chatSummaryCache[parentId]?.title
           ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title

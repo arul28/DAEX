@@ -970,13 +970,16 @@ private struct TerminalCliLineage: View {
 
   var body: some View {
     let sync = target.sync
-    let title = workParentChatRowId(parent).flatMap { id in
+    let parentBotId = nonEmptyTrimmed(session.parentBotId)
+    let title: String? = parentBotId.map {
+      workResolveParentScoutDisplay(botId: $0).displayName
+    } ?? workParentChatRowId(parent).flatMap { id in
       sync.chatSummaryCache[id]?.title ?? sync.remoteMachineRosterChat(sessionId: id)?.title
     }
     let reporting = kind == .subagent
     let enabled = !changing && target.live && target.ownsRoute
     HStack {
-      WorkSubagentLineageBreadcrumb(reporting: reporting, parentTitle: title) {
+      WorkSubagentLineageBreadcrumb(reporting: reporting, parentTitle: title, parentBotId: parentBotId) {
         sync.openParentChat(of: session, sessionId: session.id, reportingTo: parent)
       }
       if sync.supportsChatRemoteAction("chat.setSpawnKind", sessionId: session.id) {
@@ -988,7 +991,7 @@ private struct TerminalCliLineage: View {
         .disabled(!enabled)
         .popover(isPresented: $showingTakeover) {
           WorkSubagentTakeoverBanner(
-            subject: "session", parentTitle: title, takeOverEnabled: enabled, keepReportingEnabled: !changing,
+            subject: "session", parentTitle: title, parentBotId: parentBotId, takeOverEnabled: enabled, keepReportingEnabled: !changing,
             onTakeOver: { await setReporting(false) }, onKeepReporting: { showingTakeover = false }
           )
           .padding(10)

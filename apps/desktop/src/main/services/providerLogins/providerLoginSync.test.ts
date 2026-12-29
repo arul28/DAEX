@@ -612,27 +612,25 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const cloud = await makeComputer("cloud", { relay, device: "device-cloud", machineKey: "machine-cloud", cloud: true });
     // An older sync installed these files. Only the unchanged copies may be removed.
     const legacy = codexLogin("legacy", Date.now() + 90 * HOUR, "refresh-legacy");
+    const legacyProxy = JSON.stringify({ access_token: "legacy-proxy-tok", email: "base@example.test" });
+    const proxyFile = (c: typeof b) => path.join(c.adeDir, "proxy", "auth", "legacy-claude.json");
     for (const computer of [b, cloud]) {
       if (computer === cloud) computer.writeCodex(legacy);
+      computer.writeCodex(legacyProxy, proxyFile(computer));
       const state = emptyAppliedState(USER);
-      state.applied.codex = {
-        provider: "codex", source: "codex/123456789abc.base", contentHash: "legacy",
-        accessOnly: true, renewalSafe: true, appliedAt: Date.now(), loginHashes: ["legacy"],
-        files: [{ abs: computer.codexPath, hash: shortHash(legacy) }],
-      };
+      state.applied.codex = { provider: "codex", source: "codex/123456789abc.base", contentHash: "legacy", accessOnly: true, renewalSafe: true, appliedAt: Date.now(), loginHashes: ["legacy"], files: [{ abs: computer.codexPath, hash: shortHash(legacy) }] };
+      state.applied.proxy = { provider: "proxy", source: "proxy/123456789abc.base", contentHash: "legacy-proxy", accessOnly: true, renewalSafe: true, appliedAt: Date.now(), loginHashes: ["legacy-proxy"], files: [{ abs: proxyFile(computer), hash: shortHash(legacyProxy) }] };
       writeAppliedState(computer.adeDir, state);
       computer.writeCodex(legacy, computer.extraPath);
       const localContent = loginContentHash({ files: [{ root: "codexHome", rel: "auth.json", enc: "utf8", data: legacy }] });
-      const legacyMark = {
-        key: "codex/123456789abc/x.work", copy: true, owned: false, off: false,
-        absentSince: null, account: null, accountContent: "legacy", localContent, expiresAt: null,
-      };
+      const legacyMark = { key: "codex/123456789abc/x.work", copy: true, owned: false, off: false, absentSince: null, account: null, accountContent: "legacy", localContent, expiresAt: null };
       writeProviderLoginState(computer.adeDir, { ...emptyState(USER), codexAccounts: { [computer.extra.id]: legacyMark } });
     }
-    // A directory in place of auth.json gives a read failure even as root.
     fs.mkdirSync(b.codexPath, { recursive: true });
     await b.sync.pass();
     expect(readAppliedState(b.adeDir)?.applied.codex?.files[0]?.hash).toBe(shortHash(legacy));
+    expect(fs.existsSync(proxyFile(b))).toBe(false);
+    expect(readAppliedState(b.adeDir)?.applied.proxy).toBeUndefined();
     fs.rmdirSync(b.codexPath);
     b.writeCodex(legacy);
     await b.sync.pass();
@@ -640,11 +638,13 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     offline = false;
     a.writeCodex(codexLogin("base", Date.now() + 90 * HOUR, "refresh-base", "base@example.test"));
     a.writeCodex(codexLogin("second", Date.now() + 90 * HOUR, "refresh-second", "second@example.test"), a.extraPath);
+    a.writeCodex(legacyProxy, proxyFile(a));
     await syncPasses([a, b, cloud], 2);
-    expect([...relay.rows.values()].some((row) => row.key.startsWith("codex/"))).toBe(false);
+    expect([...relay.rows.values()].some((row) => row.key.startsWith("codex/") || row.key.startsWith("proxy/"))).toBe(false);
     for (const computer of [b, cloud]) {
-      expect([computer.codexPath, computer.extraPath].filter(fs.existsSync)).toEqual([]);
+      expect([computer.codexPath, computer.extraPath, proxyFile(computer)].filter(fs.existsSync)).toEqual([]);
       expect(readAppliedState(computer.adeDir)?.applied.codex).toBeUndefined();
+      expect(readAppliedState(computer.adeDir)?.applied.proxy).toBeUndefined();
     }
 
     // Legacy vault rows from older clients are never applied to own or Cloud computers.

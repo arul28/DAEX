@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRouteChunkLoader } from "./routePreload";
 import {
   cancelPendingStaleChunkReload,
+  getRecordedCssPreloadFailure,
   installStaleChunkReload,
   isStaleChunkReloading,
   reloadForStaleChunk,
@@ -115,7 +116,7 @@ describe("staleChunkReload", () => {
     expect(reloadMock).toHaveBeenCalledTimes(2);
   });
 
-  it("suppresses vite:preloadError reload during optional chunk imports even without a URL in the message", async () => {
+  it("does not auto-reload on global vite:preloadError so background, hover, and fallback imports never reset an active workspace", async () => {
     installStaleChunkReload();
     const safariNoUrlErr = new TypeError("Importing a module script failed.");
     await expect(withOptionalChunkImport(async () => {
@@ -124,13 +125,26 @@ describe("staleChunkReload", () => {
     })).rejects.toThrow("Importing a module script failed.");
     expect(reloadMock).not.toHaveBeenCalled();
 
-    // Outside optional import, vite:preloadError reloads normally on first miss.
+    // Outside optional import, vite:preloadError still does not reload directly:
+    // foreground boundaries (`PageErrorBoundary`, `RendererErrorBoundary`, boot) own recovery.
     dispatchWindowEvent("vite:preloadError", { payload: safariNoUrlErr });
+    expect(reloadMock).not.toHaveBeenCalled();
+    expect(getRecordedCssPreloadFailure()).toBeNull();
+
+    // CSS preload failures are recorded without reloading so boot (`loadAppRoot`)
+    // can refuse to mount an unstyled workspace even after Vite marks the URL seen.
+    const cssErr = new Error("Unable to preload CSS for /assets/index-oldhash.css");
+    dispatchWindowEvent("vite:preloadError", { payload: cssErr });
+    expect(reloadMock).not.toHaveBeenCalled();
+    expect(getRecordedCssPreloadFailure()).toBe(cssErr);
+
+    // Explicit foreground boundary recovery still reloads once immediately.
+    expect(reloadForStaleChunk(safariNoUrlErr, { allowDelayed: true })).toBe(true);
     expect(reloadMock).toHaveBeenCalledTimes(1);
   });
 
   it.each(["transient", "persistent", "joined", "css"])(
-    "protects drafts during route warmup and bounds recovery on open (%s)",
+    "protects drafts during route warmup and lets explicit route open retry or delegate to boundary recovery (%s)",
     async (failure) => {
       installStaleChunkReload();
       const error = failure === "css"
@@ -151,12 +165,17 @@ describe("staleChunkReload", () => {
       expect(reloadMock).not.toHaveBeenCalled();
 
       const opened = route.load();
-      if (failure === "transient") await expect(opened).resolves.toBe("ready");
-      else await expect(opened).rejects.toBe(error);
+      if (failure === "transient") {
+        await expect(opened).resolves.toBe("ready");
+      } else {
+        await expect(opened).rejects.toBe(error);
+        // On persistent foreground route failure, PageErrorBoundary catches the rejected lazy import and triggers recovery.
+        expect(reloadForStaleChunk(error, { allowDelayed: true })).toBe(true);
+      }
       expect(route.load()).toBe(opened);
       expect(route.preload()).toBe(opened);
       expect(attempts).toBe(failure === "joined" || failure === "css" ? 1 : 2);
-      expect(reloadMock).toHaveBeenCalledTimes(failure === "persistent" ? 1 : 0);
+      expect(reloadMock).toHaveBeenCalledTimes(failure === "transient" ? 0 : 1);
     },
   );
 

@@ -78,13 +78,14 @@ extension SyncService {
 
   /// Opens the chat that started `sessionId` (`row`), on that chat's own computer.
   func openParentChat(of row: TerminalSessionSummary?, sessionId: String, reportingTo reference: String?) {
-    // A chat the CTO or a scout started reports to that page, not to another
-    // chat in Work: the same page desktop's link opens. The project CTO has no
-    // `parentBotId` (only scouts do), so its own id comes from the project.
-    if let row, row.isCtoChild {
+    // A chat a scout started reports to that scout's page, not to another chat
+    // in Work: the same page desktop's link opens.
+    let parentBotId = nonEmptyTrimmed(row?.parentBotId)
+    if let row, parentBotId != nil || row.isCtoChild {
       // A chat view can stay open from another project without switching the
-      // active one. Its project CTO is not this project's CTO, so the link
-      // opens the Hub's Scout list instead of naming the wrong CTO.
+      // active one. A legacy row without a `parentBotId` belongs to its own
+      // project, so when another project is active open the Hub's Scout list
+      // instead of naming the wrong project's scout.
       let activeProjectId = activeProjectId
       let inActiveProject = relatedChatLocation(row.id, of: row.id)
         .map { isActiveProject(id: $0.projectId, rootPath: $0.rootPath) } ?? true
@@ -92,9 +93,9 @@ extension SyncService {
       // A project page needs an open project: with none, the link goes to the
       // Hub's Scouts list (as `daex://bot/<id>` does) instead of a page the
       // root cannot open.
-      let scoutInProject = row.parentBotId != nil || sameProject
+      let scoutInProject = parentBotId != nil || sameProject
       let target: BotsStore.OpenTarget = activeProjectId != nil && scoutInProject ? .projectTab : .hub
-      let botId = row.parentBotId ?? (sameProject ? activeProjectCtoBotId : nil)
+      let botId = parentBotId ?? (sameProject ? activeProjectCtoBotId : nil)
       BotsStore.shared.requestOpen(botId: botId, target: target)
       return
     }
