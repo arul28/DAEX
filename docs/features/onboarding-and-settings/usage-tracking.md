@@ -130,11 +130,19 @@ Antigravity is read on demand only: a read starts agy twice, so it runs while
 a usage surface is on screen (the poll context's `onScreen`, from the demand
 lease) or on a Refresh, at most once per 5 min (1 min for a Refresh), one at a
 time, and never on the timer or at launch. Other polls keep the snapshot's
-reading and its age. With no reading the popover shows a line and links to
+reading and its age. Account attribution resolves from `agy login --status`
+(or the local token file's email claim on headless hosts) without reading OS
+Keychain secrets. With no reading the popover shows a line and links to
 Google's page (`USAGE_READ_ELSEWHERE`), never an error. agy meters model
 families separately: "Gemini Models" and "Claude and GPT models" each report
 their own weekly and 5-hour buckets, so each becomes its own labelled window
-("Weekly · Gemini", "5-hour · Claude & GPT") rather than one merged bar.
+("Weekly · Gemini", "5-hour · Claude & GPT") rather than one merged bar. When
+only one model family reaches 0% while another family still has headroom,
+summary tiles, header rings, Home limits, account headers (Desktop, Web, and
+iOS) and burn-rate pacing stay anchored on the available family and show an
+amber `<Pool> at limit` status pill instead of painting the whole provider red
+at `0%` / `Limit hit`; spend-cap checks also match an Antigravity chat or
+automation's model to its own family bucket.
 
 Grok is read in the background only when this computer uses it: a chat, a
 terminal, a one-shot task or a sign-in made in DAEX, or another agent launched

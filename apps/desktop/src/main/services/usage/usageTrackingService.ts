@@ -2842,8 +2842,32 @@ function defaultWindowDurationMs(windowType: UsageWindow["windowType"]): number 
 }
 
 function selectPacingWindow(windows: UsageWindow[]): UsageWindow | null {
+  const weeklies = windows.filter((w) => w.windowType === "weekly");
+  if (weeklies.length > 1) {
+    // Independent split pools (Antigravity Gemini vs Claude & GPT): any pool
+    // whose 5-hour or weekly window hit 100% is exhausted; prefer a usable
+    // pool's weekly window so one exhausted pool does not mask another.
+    const poolOf = (label?: string | null): string | null => {
+      const trimmed = label?.trim();
+      if (!trimmed) return null;
+      const sep = trimmed.indexOf(" · ");
+      return sep >= 0 ? (trimmed.slice(sep + 3).trim() || null) : null;
+    };
+    const exhaustedPools = new Set<string>();
+    for (const w of windows) {
+      const pool = poolOf(w.label);
+      if (pool && w.percentUsed >= 100) exhaustedPools.add(pool);
+    }
+    const usable = weeklies.filter((w) => {
+      if (w.percentUsed >= 100) return false;
+      const pool = poolOf(w.label);
+      return !pool || !exhaustedPools.has(pool);
+    });
+    const candidates = usable.length > 0 ? usable : weeklies;
+    return candidates.reduce((tightest, w) => (w.percentUsed > tightest.percentUsed ? w : tightest));
+  }
   return (
-    windows.find((w) => w.windowType === "weekly") ??
+    weeklies[0] ??
     windows.find((w) => w.windowType === "monthly") ??
     windows.find((w) => w.windowType === "five_hour") ??
     windows.find((w) => w.resetsInMs > 0) ??
@@ -4536,8 +4560,10 @@ export function createUsageTrackingService({
     provider: string,
     accountId: string,
     windowType: "weekly" | "five_hour",
+    label?: string | null,
   ): string {
-    return `${provider}|${accountId}|${windowType}`;
+    const trimmed = label?.trim();
+    return trimmed ? `${provider}|${accountId}|${windowType}|${trimmed}` : `${provider}|${accountId}|${windowType}`;
   }
 
   /**
@@ -4551,7 +4577,7 @@ export function createUsageTrackingService({
     for (const window of snapshot.windows) {
       if (!window.accountId) continue;
       if (window.windowType !== "weekly" && window.windowType !== "five_hour") continue;
-      const key = burnKey(window.provider, window.accountId, window.windowType);
+      const key = burnKey(window.provider, window.accountId, window.windowType, window.label);
       const previous = burnReadings.get(key);
       if (!previous || !sameBurnWindow(previous, window) || window.percentUsed < previous.percentUsed) {
         burnReadings.set(key, {
@@ -5940,10 +5966,10 @@ export function createUsageTrackingService({
       // ran before `requestRead()`), follow it with one automatic poll if
       // Antigravity still wants its read.
       void task.finally(() => {
-        if (!antigravityPollsDisabled() && !antigravityQuota.isReading?.() && antigravityQuota.wantsRead()) {
+        if (!disposed && !antigravityPollsDisabled() && !antigravityQuota.isReading?.() && antigravityQuota.wantsRead()) {
           void poll({ reason: "automatic" }).catch(() => {});
         }
-      });
+      }).catch(() => {});
     } else {
       void task.catch(() => {});
     }

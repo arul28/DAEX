@@ -34,7 +34,7 @@ import { providerColor } from "./providerColors";
 import { PacePill } from "./UsagePaceBar";
 import { ResetCreditsPanel, ResetCreditsRow, ResetOutcomeLine, resetGroupsOf, useResetSpend } from "./UsageResetCredits";
 import type { AccountLimitRow, AccountWindowCell } from "./usageLimitModel";
-import { accountNoticeLine, accountTightestCell } from "./usageLimitModel";
+import { accountNoticeLine, partialPoolLimitLabel, summarizeAccountLimit } from "./usageLimitModel";
 import { useUsageMachineName } from "./usageMachineNames";
 import {
   USAGE_OVERLAY_CLASS,
@@ -220,20 +220,24 @@ export function UsageAccountRow({
   const resetSpend = useResetSpend(account?.id ?? null, pin);
 
   /**
-   * The pacing pill, read off the window with the LEAST headroom.
+   * The pacing pill, read with independent model pools in mind.
    *
-   * It describes the account, so it has to describe the window that will run
-   * out first — the one that decides when this login stops working. Reading
-   * `cells[0]` put the 5-hour window's pacing next to a weekly bar that was
-   * nowhere near it.
+   * When every pool on the account is at 0% left, the account is out ("Limit
+   * hit" in red). When only one independent pool (e.g. Antigravity's Claude &
+   * GPT) hit 0% while another pool (Gemini) still has room, surface an amber
+   * partial-limit pill instead of claiming the entire account is stopped.
    */
-  const tightest = accountTightestCell(row.cells);
-  // At 0% left the account is already out; "Runs out early" would be a
-  // forecast of something that has happened.
-  const atLimit = tightest != null && tightest.segment.percentLeft <= 0;
-  const pace: PaceVisual | null = atLimit
-    ? { label: "Limit hit", tone: "hot", detail: `${tightest.card.label} limit used up` }
-    : paceVisual(tightest?.segment.window.pacing);
+  const limitSummary = summarizeAccountLimit(row.cells);
+  const atLimit = limitSummary.allAtLimit;
+  const pace: PaceVisual | null = limitSummary.allAtLimit && limitSummary.effectiveCell
+    ? { label: "Limit hit", tone: "hot", detail: `${limitSummary.effectiveCell.card.label} limit used up` }
+    : limitSummary.partialAtLimit
+      ? {
+          label: partialPoolLimitLabel(limitSummary.exhaustedPools, limitSummary.poolCount),
+          tone: "warm",
+          detail: `${limitSummary.exhaustedPools.join(", ")} limit used up · other models still available`,
+        }
+      : paceVisual(limitSummary.effectiveCell?.segment.window.pacing);
   const resetReady = atLimit && resetGroups.some((group) => !group.blocked);
   const signIn = accountSignInState(row);
   const readingFromName = account?.readingFrom

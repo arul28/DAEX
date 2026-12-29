@@ -282,6 +282,98 @@ export function orderLimitCards<T extends { label: string }>(cards: T[]): T[] {
 /** One window of one account: the card it belongs to, and this account's slice. */
 export type AccountWindowCell = { card: LimitCard; segment: LimitSegment };
 
+/**
+ * The independent model-family pool named by a split window's label
+ * ("Gemini" or "Claude & GPT" from "Weekly · Gemini"), or null for an
+ * account-wide window.
+ */
+export function windowPoolName(window: { label?: string | null }): string | null {
+  const label = window.label?.trim();
+  if (!label) return null;
+  const separator = label.indexOf(" · ");
+  if (separator < 0) return null;
+  return label.slice(separator + 3).trim() || null;
+}
+
+/**
+ * Secondary / add-on allowances (Claude's OAuth apps, Cowork, Extra usage)
+ * whose exhaustion does not stop the account's core chat allowance.
+ */
+export function isSideLimitWindow(window: { windowType?: string | null; label?: string | null }): boolean {
+  if (window.windowType === "weekly_oauth_apps" || window.windowType === "weekly_cowork") return true;
+  return window.label?.trim().toLowerCase() === "extra usage";
+}
+
+export type AccountLimitSummary = {
+  /** Core windows excluding side allowances (falls back to all cells if only side windows exist). */
+  coreCells: AccountWindowCell[];
+  /** Number of independent model pools on this account (1 for single-pool, 2+ for Antigravity). */
+  poolCount: number;
+  /** Pool names currently at 0% left (e.g. ["Claude & GPT"]). */
+  exhaustedPools: string[];
+  /** Pool names that still have headroom left (e.g. ["Gemini"]). */
+  usablePools: string[];
+  /** True only when EVERY independent pool in this account is at 0% left. */
+  allAtLimit: boolean;
+  /** True when at least one pool is at 0% left while another pool still has room. */
+  partialAtLimit: boolean;
+  /** Tightest cell among usable pools (percentLeft > 0), else overall tightest core cell. */
+  effectiveCell: AccountWindowCell | null;
+};
+
+/**
+ * Summarize an account's windows with pool awareness.
+ *
+ * Within one pool (e.g. Claude's 5-hour + Weekly, or Antigravity's 5-hour +
+ * Weekly Gemini), hitting 0% on either window stops that pool. Across
+ * independent pools (Antigravity's Gemini vs Claude & GPT), exhausting one
+ * pool leaves the other pool usable, so the account is only partially at limit.
+ */
+export function summarizeAccountLimit(cells: readonly AccountWindowCell[]): AccountLimitSummary {
+  const main = cells.filter((cell) => !isSideLimitWindow(cell.segment.window));
+  const coreCells = main.length > 0 ? main : [...cells];
+  if (coreCells.length === 0) {
+    return { coreCells: [], poolCount: 0, exhaustedPools: [], usablePools: [], allAtLimit: false, partialAtLimit: false, effectiveCell: null };
+  }
+  const byPool = new Map<string, AccountWindowCell[]>();
+  for (const cell of coreCells) {
+    const pool = windowPoolName(cell.segment.window) ?? "";
+    const list = byPool.get(pool);
+    if (list) list.push(cell);
+    else byPool.set(pool, [cell]);
+  }
+  const exhaustedPools: string[] = [];
+  const usablePools: string[] = [];
+  const usableTightests: AccountWindowCell[] = [];
+  let overallTightest: AccountWindowCell | null = null;
+  for (const [pool, poolCells] of byPool) {
+    const tightest = accountTightestCell(poolCells)!;
+    const poolName = pool || "Model pool";
+    if (!overallTightest || tightest.segment.percentLeft < overallTightest.segment.percentLeft) {
+      overallTightest = tightest;
+    }
+    if (tightest.segment.percentLeft <= 0) {
+      exhaustedPools.push(poolName);
+    } else {
+      usablePools.push(poolName);
+      usableTightests.push(tightest);
+    }
+  }
+  const poolCount = byPool.size;
+  const allAtLimit = poolCount > 0 && usableTightests.length === 0;
+  const partialAtLimit = exhaustedPools.length > 0 && usableTightests.length > 0;
+  const effectiveCell = usableTightests.length > 0
+    ? accountTightestCell(usableTightests)
+    : overallTightest;
+  return { coreCells, poolCount, exhaustedPools, usablePools, allAtLimit, partialAtLimit, effectiveCell };
+}
+
+/** Short label when only a subset of independent model pools hit 0% left. */
+export function partialPoolLimitLabel(exhaustedPools: readonly string[], poolCount: number): string {
+  if (exhaustedPools.length === 1 && exhaustedPools[0]) return `${exhaustedPools[0]} at limit`;
+  return `${exhaustedPools.length} of ${Math.max(poolCount, exhaustedPools.length)} pools at limit`;
+}
+
 /** The window with the least headroom for an account row, or null when empty. */
 export function accountTightestCell(cells: readonly AccountWindowCell[]): AccountWindowCell | null {
   return cells.reduce<AccountWindowCell | null>(
@@ -293,10 +385,12 @@ export function accountTightestCell(cells: readonly AccountWindowCell[]): Accoun
 /**
  * Pick the primary plan card and one secondary card.
  *
- * A provider with one weekly window keeps it. A provider that splits its
- * weekly quota into named buckets (Antigravity's Gemini and Claude & GPT) has
- * no bare "Weekly", so the tile shows the tightest weekly bucket — the one
- * that stops a chat first.
+ * A provider with one bare "Weekly" window keeps it. A provider that splits
+ * its quota into independent named pools (Antigravity's Gemini vs Claude & GPT)
+ * prefers the tightest weekly bucket among pools that still have headroom
+ * (neither 5-hour nor weekly at 0%), falling back to the tightest weekly only
+ * when every pool is exhausted. That way exhausting Claude & GPT does not paint
+ * the entire Antigravity card as 0% / red while Gemini still has room.
  */
 export function selectPrimaryAndSecondaryCards(cards: readonly LimitCard[]): {
   primary: LimitCard | null;
@@ -304,13 +398,31 @@ export function selectPrimaryAndSecondaryCards(cards: readonly LimitCard[]): {
 } {
   if (cards.length === 0) return { primary: null, secondary: null };
   const weekly = cards.filter((card) => card.label === "Weekly" || card.label.startsWith("Weekly ·"));
-  const tightestWeekly = weekly.reduce<LimitCard | null>(
-    (tightest, card) => (!tightest || card.percentUsed > tightest.percentUsed ? card : tightest),
-    null,
-  );
-  const primary = weekly.find((card) => card.label === "Weekly")
-    ?? tightestWeekly
+  const bareWeekly = weekly.find((card) => card.label === "Weekly");
+  let chosenWeekly: LimitCard | null = bareWeekly ?? null;
+  if (!chosenWeekly && weekly.length > 0) {
+    // Any pool with a 0% card (5-hour or weekly) is exhausted; prefer usable pools first.
+    const exhaustedPools = new Set<string>();
+    for (const card of cards) {
+      const pool = windowPoolName({ label: card.label });
+      if (pool && card.percentLeft <= 0) exhaustedPools.add(pool);
+    }
+    const usableWeekly = weekly.filter((card) => {
+      const pool = windowPoolName({ label: card.label });
+      return !pool || !exhaustedPools.has(pool);
+    });
+    const weeklyCandidates = usableWeekly.length > 0 ? usableWeekly : weekly;
+    chosenWeekly = weeklyCandidates.reduce<LimitCard | null>(
+      (tightest, card) => (!tightest || card.percentUsed > tightest.percentUsed ? card : tightest),
+      null,
+    );
+  }
+  const primary = chosenWeekly
     ?? cards.find((card) => card.label === "Monthly")
+    ?? cards.find((card) => !isSideLimitWindow({
+      windowType: card.segments[0]?.window.windowType,
+      label: card.segments[0]?.window.label,
+    }))
     ?? cards[0]!;
   const secondary = cards.find((card) => card !== primary) ?? null;
   return { primary, secondary };

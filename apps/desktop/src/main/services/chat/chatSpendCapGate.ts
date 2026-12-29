@@ -52,6 +52,7 @@ export function isUnattendedSession(session: Lineage, lookup?: (id: string) => L
 export type ChatSpendCapCheck = (args: {
   surface: "chat" | "automation";
   provider: string;
+  modelId?: string | null;
   billing: SpendCapBilling;
 }) => Promise<SpendCapDecision>;
 
@@ -193,6 +194,7 @@ export function createChatSpendCapGate<M extends { session: GateSession; laneWor
         decision = await deps.check({
           surface: managed.session.surface === "automation" ? "automation" : "chat",
           provider: managed.session.provider ?? "any",
+          modelId: managed.session.modelId ?? managed.session.model ?? null,
           billing,
         });
       } catch (error) {

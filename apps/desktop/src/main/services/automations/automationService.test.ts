@@ -789,11 +789,7 @@ describe("automationService integration", () => {
 
     try {
       await expect(service.triggerManually({ id: "agent-budget" })).rejects.toThrow("Budget exceeded");
-      expect(budgetCapService.checkSpendCap).toHaveBeenCalledWith({
-        surface: "automation",
-        provider: expect.any(String),
-        automationRuleId: "agent-budget",
-      });
+      expect(budgetCapService.checkSpendCap).toHaveBeenCalledWith({ surface: "automation", provider: expect.any(String), modelId: expect.any(String), automationRuleId: "agent-budget" });
       expect(createSession).not.toHaveBeenCalled();
     } finally {
       fs.rmSync(projectRoot, { recursive: true, force: true });
@@ -860,7 +856,7 @@ describe("automationService integration", () => {
 
     try {
       await expect(service.triggerManually({ id: "agent-budget-provider" })).rejects.toThrow("Budget exceeded");
-      expect(checkSpendCap).toHaveBeenCalledWith({ surface: "automation", provider: "codex", automationRuleId: "agent-budget-provider" });
+      expect(checkSpendCap).toHaveBeenCalledWith({ surface: "automation", provider: "codex", modelId: expect.any(String), automationRuleId: "agent-budget-provider" });
       expect(createSession).not.toHaveBeenCalled();
     } finally {
       fs.rmSync(projectRoot, { recursive: true, force: true });

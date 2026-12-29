@@ -10,7 +10,7 @@ export type UsageMeterProps = {
 export function UsageMeter({ usage, label = "Usage", className }: UsageMeterProps) {
   return (
     <div className={["adechat-usage-meter", className].filter(Boolean).join(" ")} aria-label={label}>
-      {usage.windows.map((window) => <UsageWindow key={window.type} window={window} />)}
+      {usage.windows.map((window) => <UsageWindow key={`${window.type}:${window.label}`} window={window} />)}
       {usage.state !== "ok" && usage.note ? <small className="adechat-usage-meter-reset">{usage.note}</small> : null}
     </div>
   );

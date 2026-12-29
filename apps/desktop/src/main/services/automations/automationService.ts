@@ -5233,9 +5233,11 @@ export function createAutomationService({
     // counts as paid.
     const spendCapRefusal = async (): Promise<string | null> => {
       let capModel: { authTypes: readonly string[] } | undefined = modelDescriptor;
+      let capModelId: string | null = resolvedChat?.model ?? modelDescriptor?.id ?? modelId ?? null;
       let capProvider: string = resolvedChat?.provider ?? budgetProvider;
       if (boundChatId) {
         capModel = undefined;
+        capModelId = null;
         // An unreadable route must still match provider-specific caps.
         capProvider = "any";
         try {
@@ -5243,6 +5245,7 @@ export function createAutomationService({
           const cli = chat ? null : (await chatService.getTurnStatus(boundChatId))?.cliSession;
           const model = chat?.modelId ?? chat?.model ?? cli?.model;
           capModel = model ? getModelDescriptorForPermissionMode(model) : undefined;
+          capModelId = model ?? null;
           capProvider = chat?.provider || cli?.provider || "any";
         } catch (error) {
           logger.warn("automations.spend_cap_chat_read_failed", {
@@ -5255,6 +5258,7 @@ export function createAutomationService({
       const decision = await budgetCapServiceRef?.checkSpendCap({
         surface: "automation",
         provider: capProvider,
+        modelId: capModelId,
         automationRuleId: args.rule.id,
       });
       return decision?.action === "block"
