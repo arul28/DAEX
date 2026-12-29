@@ -383,6 +383,12 @@ function timeout<T>(pending: PendingRequest<T>, requests: Map<string, PendingReq
   pending.reject(new AdeSyncError(`Timed out waiting for ${BRAND.NAME} machine response.`, "timeout"));
 }
 
+/**
+ * The project this page moved each environment to, until the saved environment
+ * names it. Shared by the clients: a parked machine can come back on another one.
+ */
+const unsavedProjects = new Map<string, { projectId: string }>();
+
 export class AdeSyncClient {
   private readonly envStore: WebClientEnvStore;
   private readonly connection: SyncConnection;
@@ -442,8 +448,6 @@ export class AdeSyncClient {
   private streamSubscriptionsPaused = false;
   private disposed = false;
   private projectSwitchTail: Promise<void> = Promise.resolve();
-  /** The project this browser moved to, until the saved environment names it. */
-  private unsavedProject: { envId: string; projectId: string } | null = null;
   /** Switches sent over the live socket whose new project is not applied here yet. */
   private inPlaceProjectSwitchesInProgress = 0;
   private readonly inPlaceProjectSwitchWaiters = new Map<string, {
@@ -1002,7 +1006,7 @@ export class AdeSyncClient {
     this.relayAccess = relayAccess;
     this.selectedEnvId = envId;
     // The saved environment can still name the project left a moment ago.
-    this.activeProjectId = (this.unsavedProject?.envId === envId ? this.unsavedProject.projectId : null)
+    this.activeProjectId = unsavedProjects.get(envId)?.projectId
       ?? environment.activeProjectId
       ?? null;
     this.currentCatalog = null;
@@ -2756,7 +2760,7 @@ export class AdeSyncClient {
   }
 
   private noteUnsavedProject(projectId: string): void {
-    this.unsavedProject = this.selectedEnvId ? { envId: this.selectedEnvId, projectId } : null;
+    if (this.selectedEnvId) unsavedProjects.set(this.selectedEnvId, { projectId });
   }
 
   private async persistCurrentEnvironment(
@@ -2764,6 +2768,7 @@ export class AdeSyncClient {
     envId = this.selectedEnvId,
   ): Promise<void> {
     if (!envId) return;
+    const unsaved = unsavedProjects.get(envId);
     const persistence = this.environmentPersistenceTail
       .catch(() => undefined)
       .then(async () => {
@@ -2772,8 +2777,9 @@ export class AdeSyncClient {
         const next = update(current);
         if (next === current) return;
         await this.envStore.saveEnvironment(next);
-        if (this.unsavedProject?.envId === envId && this.unsavedProject.projectId === next.activeProjectId) {
-          this.unsavedProject = null;
+        // Only this save's own choice: a later one has its own save on the way.
+        if (unsaved && unsavedProjects.get(envId) === unsaved && next.activeProjectId === unsaved.projectId) {
+          unsavedProjects.delete(envId);
         }
       });
     this.environmentPersistenceTail = persistence;

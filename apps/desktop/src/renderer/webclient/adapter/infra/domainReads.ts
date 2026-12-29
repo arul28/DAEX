@@ -46,6 +46,7 @@ export function sameJson(left: unknown, right: unknown): boolean {
 
 const HELD_LISTS_MAX_KEYS = 8;
 const CONDITIONAL_READ_TTL_MS = 3_000;
+const OUTDATED_READ_RETRIES = 3;
 
 /** `verified` false: rows from the saved copy that the host has not confirmed yet. */
 type HeldList<T> = { rows: T[]; signature: string | null; verified: boolean };
@@ -189,15 +190,17 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
           return seed.rows;
         }
       }
-      const answer = await ask(args, key, subKey, known, read);
-      // The rows changed while the host answered: ask once more, so an older
-      // reply never replaces a newer one on screen. Once only, or steady
+      let before = known;
+      let answer = await ask(args, key, subKey, before, read);
+      // The rows changed while the host answered: ask again, so an older reply
+      // never replaces a newer one on screen. A few times only, or steady
       // changes would keep the caller waiting.
-      if (answer.outdated && !disposed && (state.getProjectId() ?? "") === projectId) {
-        const before = held.get(key) ?? null;
-        const retry = await ask(args, key, subKey, before, read);
-        const newest = held.get(key);
-        return retry.outdated && newest?.verified && newest !== before ? newest.rows : retry.rows;
+      for (let retry = 0; retry < OUTDATED_READ_RETRIES && answer.outdated; retry += 1) {
+        if (disposed || (state.getProjectId() ?? "") !== projectId) return answer.rows;
+        const newest = held.get(key) ?? null;
+        if (newest?.verified && newest !== before && !dirty.has(key)) return newest.rows;
+        before = newest;
+        answer = await ask(args, key, subKey, before, read);
       }
       return answer.rows;
     },
