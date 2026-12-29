@@ -1019,6 +1019,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     if (!client.phoneCall || accountOf(client) !== phone.account) {
       throw new CloudPhoneError("Account client changed during install.", "unavailable");
     }
+    let tempDir: string | null = null;
+    let lazy: ReturnType<typeof createLazyCloudPhoneApp> | null = null;
     const controller = new AbortController();
     const forwardAbort = () => controller.abort(signal?.reason);
     if (signal?.aborted) controller.abort(signal.reason);
@@ -1031,10 +1033,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       }
     }, 250);
     checkPoll.unref?.();
-
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-tar-fallback-"));
-    let lazy: ReturnType<typeof createLazyCloudPhoneApp> | null = null;
     try {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-tar-fallback-"));
       const raw = await client.phoneCall({ action: "build.download_url", body: { version_id: version } }, { timeoutMs: 30_000, signal: controller.signal });
       const parsed = raw.status < 300 ? (() => { try { return JSON.parse(raw.body.toString("utf8")) as Record<string, unknown>; } catch { return null; } })() : null;
       const downloadUrl = typeof parsed?.download_url === "string" ? parsed.download_url : null;
@@ -1098,8 +1098,52 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       fs.mkdirSync(rawExtractDir, { recursive: true });
       // Canonicalize extractDir up front so macOS `/var` -> `/private/var` TMPDIR symlinks never mismatch.
       const extractDir = fs.realpathSync(rawExtractDir);
-      // `-o` never prompts on overwrite, `-P ""` fails immediately on encrypted entries, stdin is ignored.
-      await runUnzip(["-q", "-o", "-P", "", zipPath, "-d", extractDir], { stopSignal: controller.signal, timeoutMs: FALLBACK_UNZIP_TIMEOUT_MS, maxStdoutBytes: 1024 * 1024 });
+      // Monitor actual on-disk extracted size during unzip so forged ZIP header totals cannot bypass the cap.
+      const extractController = new AbortController();
+      const forwardExtractStop = () => extractController.abort(controller.signal.reason);
+      if (controller.signal.aborted) extractController.abort(controller.signal.reason);
+      else controller.signal.addEventListener("abort", forwardExtractStop, { once: true });
+      let extractSizeExceeded = false;
+      const dirBytes = (dir: string, budget: { left: number }): number => {
+        let total = 0;
+        let items: fs.Dirent[];
+        try { items = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
+        for (const item of items) {
+          if (budget.left <= 0) return total;
+          budget.left -= 1;
+          const full = path.join(dir, item.name);
+          if (item.isDirectory()) total += dirBytes(full, budget);
+          else if (item.isFile()) {
+            try { total += fs.lstatSync(full).size; } catch { /* raced */ }
+          }
+          if (total > MAX_FALLBACK_UNCOMPRESSED_BYTES) return total;
+        }
+        return total;
+      };
+      const extractMonitor = setInterval(() => {
+        if (dirBytes(extractDir, { left: MAX_FALLBACK_ENTRIES + 1024 }) > MAX_FALLBACK_UNCOMPRESSED_BYTES) {
+          extractSizeExceeded = true;
+          extractController.abort();
+        }
+      }, 250);
+      extractMonitor.unref?.();
+      try {
+        // `-o` never prompts on overwrite, `-P ""` fails immediately on encrypted entries, stdin is ignored.
+        await runUnzip(["-q", "-o", "-P", "", zipPath, "-d", extractDir], {
+          stopSignal: extractController.signal,
+          timeoutMs: FALLBACK_UNZIP_TIMEOUT_MS,
+          maxStdoutBytes: 1024 * 1024,
+        });
+      } catch (extractErr) {
+        if (extractSizeExceeded) throw new CloudPhoneError("Build archive extracted size exceeds limit.", "app_install_failed");
+        throw extractErr;
+      } finally {
+        clearInterval(extractMonitor);
+        controller.signal.removeEventListener("abort", forwardExtractStop);
+      }
+      if (dirBytes(extractDir, { left: MAX_FALLBACK_ENTRIES + 1024 }) > MAX_FALLBACK_UNCOMPRESSED_BYTES) {
+        throw new CloudPhoneError("Build archive extracted size exceeds limit.", "app_install_failed");
+      }
       check();
       const topBundles = fs.readdirSync(extractDir)
         .filter((name) => name !== "__MACOSX" && name.endsWith(".app") && fs.lstatSync(path.join(extractDir, name)).isDirectory());
@@ -1128,11 +1172,21 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         }
       };
       verifyLinks(appPath);
-      // Re-verify account ownership right before driving the phone so an account switch mid-download cannot touch the old account's phone.
+      // Re-verify account ownership right before driving the phone and at every driver step so an
+      // account switch mid-download, mid-pack, or mid-upload cannot touch the old account's phone.
+      const slot = slotOf(phone);
+      const stillOwned = () => {
+        check();
+        const heldNow = heldFor(slot);
+        if (!heldNow || heldNow.phoneId !== phone.phoneId || heldNow.account !== phone.account) {
+          throw new CloudPhoneError("Account client changed during install.", "unavailable");
+        }
+      };
       if (accountOf(await provider()) !== phone.account) {
         throw new CloudPhoneError("Account client changed during install.", "unavailable");
       }
-      lazy = createLazyCloudPhoneApp(appPath, { bundleId: expectedBundleId, logger: deps.logger, stillWanted: check });
+      stillOwned();
+      lazy = createLazyCloudPhoneApp(appPath, { bundleId: expectedBundleId, logger: deps.logger, stillWanted: stillOwned });
       const installed = await driver.install(phone, { app: lazy.app });
       if (installed.answer.failed) {
         throw new CloudPhoneError(stripUrls(installed.answer.text || "The cloud iPhone could not install the app."), "app_install_failed");
@@ -1143,7 +1197,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       clearInterval(checkPoll);
       signal?.removeEventListener("abort", forwardAbort);
       if (lazy) await lazy.cleanup();
-      fs.rmSync(tempDir, { recursive: true, force: true });
+      if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
     }
   }
 

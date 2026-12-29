@@ -523,6 +523,10 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
       let drag = view.wheelDrag;
       if (!drag) {
         const start = { x: clampX(point.x), y: clampY(point.y) };
+        const nextX = clampX(start.x - scrollArgs.deltaX);
+        const nextY = clampY(start.y - scrollArgs.deltaY);
+        // Never begin a press when clamped/fractional deltas produce zero pixel movement (prevents phantom taps).
+        if (Math.round(nextX) === Math.round(start.x) && Math.round(nextY) === Math.round(start.y)) return;
         mouse(view, "begin", { x: Math.round(start.x), y: Math.round(start.y) });
         drag = { x: start.x, y: start.y, timer: null };
         view.wheelDrag = drag;
