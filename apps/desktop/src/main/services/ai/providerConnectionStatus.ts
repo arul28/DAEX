@@ -236,9 +236,9 @@ export async function probeSavedCodexLogin(
 }
 
 /** Only a confirmed absence permits automatic pay-as-you-go billing. */
-export async function probeSavedClaudeLogin(): Promise<"absent" | "present" | "unreadable"> {
-  const home = baseClaudeLoginHome();
-  if (process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || claudeCredentialsFileHasLogin(claudeCredentialsFile(home))) return "present";
+export async function probeSavedClaudeLogin(env: NodeJS.ProcessEnv = process.env): Promise<"absent" | "present" | "unreadable"> {
+  const home = baseClaudeLoginHome(env);
+  if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || claudeCredentialsFileHasLogin(claudeCredentialsFile(home))) return "present";
   return process.platform === "darwin" ? probeClaudeKeychainLogin(home) : "absent";
 }
 

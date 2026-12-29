@@ -2612,7 +2612,6 @@ import { providerKeyEligible } from "../../../shared/types/apiCredentials";
 import { apiKeyGeneration, getApiCredentialSummary, getApiKey } from "../ai/apiKeyStore";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
 import { probeSavedCodexLogin, probeSavedClaudeLogin } from "../ai/providerConnectionStatus";
-import { readNativeCodexAccount } from "../usage/providerAccountIdentity";
 import {
   CALLER_MCP_CAPABLE_PROVIDERS,
   callerMcpServersToCodexConfig,
@@ -17535,6 +17534,15 @@ export function createAgentChatService(args: {
       ? `ChatGPT and Codex subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Codex CLI session or switch this chat to another model.`
       : `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
 
+  const newChatKeySummary = (vendor: string) => {
+    try {
+      return getApiCredentialSummary(vendor, DEFAULT_API_CREDENTIAL_ID);
+    } catch {
+      // Embedded runtimes can run without a machine key store.
+      return null;
+    }
+  };
+
   // Choose once at creation. A stored key gets its own launch home and is
   // persisted as a credential route, so a missing key cannot resume on OAuth.
   const newChatKey = async (provider: ProviderInstanceProvider): Promise<string> => {
@@ -17543,12 +17551,7 @@ export function createAgentChatService(args: {
     if (settings.smartBalance) return "";
     const explicit = settings.preferApiKey === true;
     const vendor = provider === "claude" ? "anthropic" : "openai";
-    let key: ReturnType<typeof getApiCredentialSummary> = null;
-    try {
-      key = getApiCredentialSummary(vendor, DEFAULT_API_CREDENTIAL_ID);
-    } catch {
-      // Embedded runtimes can run without a machine key store.
-    }
+    const key = newChatKeySummary(vendor);
     if (key?.source !== "store" || key.baseUrl) {
       if (explicit) throw new AdeExpectedError("The selected API key is unavailable on this computer.", "user");
       return "";
@@ -17562,41 +17565,10 @@ export function createAgentChatService(args: {
     if (accounts.some(row => row.signedIn || row.environmentLogin || row.loginBroken)) return "";
     const target = store.getDefault(provider);
     if (target?.id !== defaultProviderInstanceId(provider)) return "";
-    if (provider === "codex" && isAdeCloudComputer()) return (await resolveCloudStoredOpenAiCredential()) ?? "";
     const login = provider === "claude"
       ? await probeSavedClaudeLogin()
       : await probeSavedCodexLogin({ CODEX_HOME: target.configHome });
     return login === "absent" ? DEFAULT_API_CREDENTIAL_ID : "";
-  };
-
-  const resolveCloudStoredOpenAiCredential = async (instanceId?: string | null): Promise<string | null> => {
-    if (!isAdeCloudComputer()) return null;
-    const store = getMachineProviderInstanceStore();
-    const trimmedInstance = instanceId?.trim();
-    const target = trimmedInstance ? store.get(trimmedInstance) : store.getDefault("codex");
-    if (!target || target.provider !== "codex" || (trimmedInstance && target.id !== trimmedInstance)) return null;
-    if (target.id !== defaultProviderInstanceId("codex")) return null;
-    let savedKey: ReturnType<typeof getApiCredentialSummary>;
-    try {
-      savedKey = getApiCredentialSummary("openai", DEFAULT_API_CREDENTIAL_ID);
-    } catch {
-      return null;
-    }
-    if (savedKey?.source !== "store" || !providerKeyEligible(savedKey)) return null;
-    // A saved ChatGPT subscription on this Codex home takes precedence over the default key.
-    const probe = await probeSavedCodexLogin({ CODEX_HOME: target.configHome }).catch(() => "unreadable" as const);
-    if (probe !== "absent") {
-      const nativeAccount = await readNativeCodexAccount(target.configHome).catch(() => undefined);
-      if (nativeAccount === undefined || nativeAccount?.type === "chatgpt") return null;
-    }
-    const keyPlan = resolveLaunchBrain(
-      { provider: "codex", credentialId: DEFAULT_API_CREDENTIAL_ID },
-      { writeConfig: false },
-    );
-    if (keyPlan?.status === "ready" && keyPlan.provider === "codex" && !keyPlan.instanceId) {
-      return DEFAULT_API_CREDENTIAL_ID;
-    }
-    return null;
   };
 
   const cloudSubscriptionRefusalSync = (provider: string, presetId: string, credentialId: string, instanceId?: string | null): string | null => {
@@ -73319,10 +73291,6 @@ export function createAgentChatService(args: {
       effectiveCredentialId = await newChatKey(effectiveProvider);
     }
     if (isAdeCloudComputer() && (effectiveProvider === "claude" || effectiveProvider === "codex")) {
-      if (mayPickKey && !trimmedPresetId && !effectiveCredentialId && requestedInstanceId?.trim() && effectiveProvider === "codex") {
-        const storedCredentialId = await resolveCloudStoredOpenAiCredential(requestedInstanceId);
-        if (storedCredentialId) effectiveCredentialId = storedCredentialId;
-      }
       if (effectiveCredentialId && !trimmedPresetId
         && getApiCredentialSummary(effectiveProvider === "claude" ? "anthropic" : "openai", effectiveCredentialId)?.rejectedAt) {
         throw new AdeExpectedError("Test or replace the rejected API key before using it.", "user");
@@ -73729,11 +73697,11 @@ export function createAgentChatService(args: {
       && (effectiveCredentialId || (mayPickKey && !isAdeCloudComputer()))) {
       const { prepareAntigravityNewChat } = await import("../providerLogins/providerLoginApply");
       const explicit = Boolean(effectiveCredentialId);
-      const key = getApiCredentialSummary("antigravity-gemini");
+      const key = newChatKeySummary("antigravity-gemini");
       if (explicit && (effectiveCredentialId !== DEFAULT_API_CREDENTIAL_ID || key?.source !== "store" || key.rejectedAt)) {
         throw new AdeExpectedError("The selected Gemini API key is unavailable. Test or replace it first.", "user");
       }
-      await prepareAntigravityNewChat(explicit);
+      if (key) await prepareAntigravityNewChat(explicit);
       // agy has a machine-wide selector. Never run an explicit key request
       // on a different login or overwrite a Google sign-in to satisfy it.
       const { readAntigravitySettings } = await import("../ai/antigravityAuth");

@@ -137,7 +137,7 @@ it.each(["claude", "codex"] as const)("pins the %s key only for new chats that s
   }
 });
 
-it("does not bind the base stored OpenAI key onto a secondary default Codex account on DAEX Cloud when instanceId is omitted", async () => {
+it("keeps a secondary default and explicit base Codex account off the stored key on DAEX Cloud", async () => {
   const { service } = createService();
   const adeHome = fs.mkdtempSync(path.join(tmpRoot, "ade-codex-cloud-default-"));
   const codexHome = path.join(adeHome, ".codex");
@@ -175,9 +175,9 @@ it("does not bind the base stored OpenAI key onto a secondary default Codex acco
     await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" }))
       .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
 
-    // Explicit base instanceId: "codex" still binds the base stored OpenAI key.
-    const baseSession = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", instanceId: "codex" });
-    expect(baseSession.credentialId).toBe("default");
+    // The base id is also an explicit account choice, even if its login is missing.
+    await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", instanceId: "codex" }))
+      .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
 
     // Explicitly selected credential route still works regardless of default Codex account.
     const explicitCredSession = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", credentialId: "default" });

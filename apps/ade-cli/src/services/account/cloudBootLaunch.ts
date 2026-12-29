@@ -821,7 +821,7 @@ function beginLaunchSignIn(
   const target = request.chat ?? request.cli;
   const controller = new AbortController();
   let progress = startStages;
-  const allowNewKey = !request.disableAutomaticApiKey && !request.continueChat && (!request.madeBy || request.madeBy.kind === "person");
+  const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
   let storedKey: string | undefined;
   let waiting: CloudLaunchStagesUpdate | null = existing && target && !isNativeSdkChat && deps.providerReady ? {
     state: "waiting_for_sign_in", signIn: existing,
@@ -854,6 +854,8 @@ function beginLaunchSignIn(
     const deadline = Math.min(expiresAt ?? Infinity, Date.now() + cloudSignInWaitMsFor(request));
     const signal = AbortSignal.any([controller.signal, current.signal]);
     if (!target) return;
+    const allowNewKey = !request.disableAutomaticApiKey && !launch?.chat?.create?.disableAutomaticApiKey
+      && !request.continueChat && (!request.madeBy || request.madeBy.kind === "person");
     const checkCancelledAfterSync = async (): Promise<boolean> => {
       if (signal.aborted) return true;
       const api = deps.api();
@@ -885,7 +887,6 @@ function beginLaunchSignIn(
       return signal.aborted || cancelled === true;
     };
     if (isNativeSdkChat) {
-      const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
       const controls = target.switchedFrom ? undefined : launch?.chat?.create;
       const route = {
         cli: false,
@@ -932,7 +933,6 @@ function beginLaunchSignIn(
     const run = async () => {
       // Every provider choice shares the original wait deadline.
       for (let switches = 0; switches <= 6; switches++) {
-        const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
         const controls = target.switchedFrom ? undefined : request.cli ? launch?.cli : launch?.chat?.create;
         storedKey = undefined;
         const outcome: SignInWait = await waitForProviderSignIn(deps, target.provider, signInReport,
@@ -1018,6 +1018,9 @@ function beginLaunchSignIn(
     ready: async (signal: AbortSignal) => {
       if (signal.aborted || controller.signal.aborted) throw new Error(STOPPED_ON_COMPUTER);
       if (attempt.signal.aborted) {
+        // A setup retry rechecks the original route. A key that arrived
+        // after the failure cannot become a new billing choice.
+        request.disableAutomaticApiKey = true;
         attempt = new AbortController();
         checking = true;
         signIn = start();

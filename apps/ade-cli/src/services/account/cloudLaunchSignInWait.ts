@@ -184,10 +184,15 @@ export function createProviderReady(
       catch { return null; }
     }) : null;
     let explicit = Boolean(selected || options?.preferApiKey);
+    let automaticKeyAllowed = false;
     if (!explicit && options?.useStoredKey && !instanceId && (provider === "claude" || provider === "codex")) {
       const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
-      const settings = getMachineProviderInstanceStore(env).getProviderSettings(provider);
+      const store = getMachineProviderInstanceStore(env);
+      const settings = store.getProviderSettings(provider);
       explicit = settings.preferApiKey === true && !settings.smartBalance;
+      automaticKeyAllowed = !explicit && !options.presetId && key?.source === "store" && !settings.smartBalance
+        && store.getDefault(provider).id === defaultProviderInstanceId(provider)
+        && !store.list(provider).some(account => account.signedIn || account.environmentLogin || account.loginBroken);
     }
     const blocked = key?.source === "store" && !providerKeyEligible(key, explicit);
     const refusal = { kind: "failed" as const, error: key?.rejectedAt
@@ -244,7 +249,7 @@ export function createProviderReady(
       : (!instanceId || instanceId === provider);
     const tryStoredKey = async (): Promise<boolean> => {
       if (blocked || !options?.useStoredKey || options.presetId || options.credentialId
-        || !isBaseTarget || !isHarnessPresetBody(provider)) {
+        || (!explicit && !isBaseTarget) || !isHarnessPresetBody(provider)) {
         return false;
       }
       const { getApiCredentialSummary } = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
@@ -261,14 +266,15 @@ export function createProviderReady(
       }
       return false;
     };
-    // Cloud SDK chats cannot run on subscriptions. Bind the native key
-    // before checking CLI logins, which remain subscription-first.
-    if ((provider === "codex" || provider === "claude") && (options?.cli === false || explicit)) {
+    // Only a deliberate key choice can take precedence over an account.
+    if ((provider === "codex" || provider === "claude") && explicit) {
       if (await tryStoredKey()) return "ready";
-      if (explicit) return { kind: "failed", error: "The selected API key is unavailable on this computer." };
+      return { kind: "failed", error: "The selected API key is unavailable on this computer." };
     }
     if (provider === "claude" || provider === "codex") {
-      const { savedSignInPresent } = await import("../../../../desktop/src/main/services/ai/providerConnectionStatus");
+      const { savedSignInPresent, probeSavedClaudeLogin, probeSavedCodexLogin } = await import(
+        "../../../../desktop/src/main/services/ai/providerConnectionStatus"
+      );
       let loginEnv = env;
       if (provider === "claude") {
         if (instanceId && instanceId !== "claude") {
@@ -282,18 +288,19 @@ export function createProviderReady(
       } else {
         loginEnv = { ...env, CODEX_HOME: codexTarget!.configHome };
       }
-      if (provider === "codex" && options?.cli === false) {
-        // Codex SDK Chat on DAEX Cloud cannot use a ChatGPT subscription; only
-        // accept a non-subscription route (API key / non-OpenAI endpoint).
+      const signedIn = await savedSignInPresent(provider, loginEnv);
+      if (options?.cli === false && (provider === "codex" || signedIn)) {
+        // A subscription that cannot run in SDK Chat is still a login. Never
+        // substitute a paid key for it. Existing non-subscription routes work.
         const { unattendedSubscriptionTurnRefusal } = await import("../../../../desktop/src/main/services/bots/unattendedClaude");
         const checkEnv: NodeJS.ProcessEnv = { ...loginEnv };
         if (!isBaseTarget) {
           delete checkEnv.OPENAI_API_KEY;
           delete checkEnv.CODEX_API_KEY;
         }
-        if (!(await unattendedSubscriptionTurnRefusal("codex", checkEnv))) return "ready";
-        return "missing";
-      } else if (await savedSignInPresent(provider, loginEnv)) {
+        if (!(await unattendedSubscriptionTurnRefusal(provider, checkEnv))) return "ready";
+        if (signedIn) return "missing";
+      } else if (signedIn) {
         return "ready";
       } else if (provider === "codex") {
         const { codexCustomProviderRouteConfigured } = await import("../../../../desktop/src/main/services/ai/codexCustomProviderRoute");
@@ -304,13 +311,22 @@ export function createProviderReady(
         }
         if (await codexCustomProviderRouteConfigured(routeEnv)) return "ready";
       }
+      if (blocked) return refusal;
+      if (automaticKeyAllowed) {
+        // A locked keyring or broken login is not proof of sign-out.
+        const login = provider === "claude"
+          ? await probeSavedClaudeLogin(loginEnv)
+          : await probeSavedCodexLogin(loginEnv, { fresh: options?.fresh });
+        if (login === "absent" && await tryStoredKey()) return "ready";
+      }
+      if (options?.cli === false) return "missing";
+      return spec && isBaseTarget && env[spec.env]?.trim() ? "ready" : "missing";
     }
     if (blocked) return refusal;
     if (await tryStoredKey()) return "ready";
     if (spec && isBaseTarget && env[spec.env]?.trim()) {
       return "ready";
     }
-    if (provider === "claude" || provider === "codex") return "missing";
     // An agent CLI not downloaded yet: its sign-in on disk (a shared one, a saved key) still reads.
     // Signed in, a guess is `unknown` (the chat goes on); nothing at all is `missing` (the step shows).
     if (readCliSignIns && CLI_SIGN_IN_PROVIDERS.has(provider)) {
