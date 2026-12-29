@@ -11583,6 +11583,8 @@ function AgentChatComposerImpl({
             buttonVisible={draftsButtonEnabled && !parallelChatMode}
             shortcutLabel={`${modifierKeyLabel}+S`}
             disabled={hasPendingAttachments}
+            canAcceptAttachments={canAttach}
+            attachBlockedReason={attachBlockedReason}
             onDraftChange={stableOnDraftChange}
             onAddAttachment={stableOnAddAttachment}
             onRemoveAttachment={stableHandleRemoveAttachment}

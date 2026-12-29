@@ -128,29 +128,6 @@ function withBoundedErrorEntry<T>(
   return next;
 }
 
-function buildRestoreScheduleInput(entry: DraftEntry): DraftScheduleInput | undefined {
-  if (entry.kind !== "scheduled" || !entry.scheduledAt || !entry.targetKind) return undefined;
-  const fireAtMs = Date.parse(entry.scheduledAt);
-  if (!Number.isFinite(fireAtMs) || fireAtMs <= Date.now()) return undefined;
-  return {
-    scheduledAt: entry.scheduledAt,
-    targetKind: entry.targetKind,
-    ...(entry.targetKind === "existing"
-      ? { targetSessionId: entry.targetSessionId ?? null }
-      : { targetLaneId: entry.targetLaneId ?? null }),
-    ...(entry.targetMachineKey ? { targetMachineKey: entry.targetMachineKey } : {}),
-    ...(entry.deliveryPolicy ? { deliveryPolicy: entry.deliveryPolicy } : {}),
-    ...(entry.graceSeconds != null ? { graceSeconds: entry.graceSeconds } : {}),
-    provider: entry.provider,
-    modelId: entry.modelId,
-    ...(entry.model !== undefined ? { model: entry.model } : {}),
-    ...(entry.permissionMode !== undefined ? { permissionMode: entry.permissionMode } : {}),
-    ...(entry.thinking !== undefined ? { thinking: entry.thinking } : {}),
-    ...(entry.scheduledBy ? { scheduledBy: entry.scheduledBy } : {}),
-    ...(entry.scheduledBySessionId !== undefined ? { scheduledBySessionId: entry.scheduledBySessionId } : {}),
-  };
-}
-
 export type ComposerDraftsHandle = {
   activate: () => void;
   /** Save without clearing the active draft; used by keyboard history recall. */
@@ -295,8 +272,12 @@ export type ComposerDraftsProps = {
   buttonVisible: boolean;
   shortcutLabel: string;
   disabled?: boolean;
+  /** False while the composer cannot accept new attachments (e.g. machine transfer in flight). */
+  canAcceptAttachments?: boolean;
+  /** Human-readable reason shown when attachments cannot be accepted right now. */
+  attachBlockedReason?: string | null;
   onDraftChange: (value: string) => void;
-  onAddAttachment: (attachment: AgentChatFileRef) => void;
+  onAddAttachment: (attachment: AgentChatFileRef) => boolean | void;
   onRemoveAttachment: (path: string) => void;
   /** Opens the schedule form for a draft the user picked out of the list. */
   onRequestSchedule?: ((entry: DraftEntry) => void) | undefined;
@@ -320,6 +301,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   buttonVisible,
   shortcutLabel,
   disabled = false,
+  canAcceptAttachments = true,
+  attachBlockedReason = null,
   onDraftChange,
   onAddAttachment,
   onRemoveAttachment,
@@ -365,6 +348,10 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   latestDraftScopeKeyRef.current = draftScopeKey;
   const latestLaneIdRef = useRef(laneId);
   latestLaneIdRef.current = laneId;
+  const latestCanAcceptAttachmentsRef = useRef(canAcceptAttachments);
+  latestCanAcceptAttachmentsRef.current = canAcceptAttachments;
+  const latestAttachBlockedReasonRef = useRef(attachBlockedReason);
+  latestAttachBlockedReasonRef.current = attachBlockedReason;
   const latestComposerMachineBindingRef = useRef(composerMachineBinding);
   latestComposerMachineBindingRef.current = composerMachineBinding;
   /** The machine each draft saved here went to, for `consume`. */
@@ -963,10 +950,19 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const operationBinding = entriesOwnerBinding;
     const operationBindingKey = operationBinding?.key ?? null;
     const opOwnerAtClick = readCurrentOwner();
+    const entryAttachments = draftAttachments(entry);
     if (draftAttachmentsUnavailable(entry)) {
       setMutationError(
         opOwnerAtClick,
         "These images live on the machine where this draft was made. Connect to that machine to use it.",
+        opOwnerAtClick.accountEpoch,
+      );
+      return;
+    }
+    if (entryAttachments.length > 0 && (disabled || !latestCanAcceptAttachmentsRef.current)) {
+      setMutationError(
+        opOwnerAtClick,
+        latestAttachBlockedReasonRef.current ?? "Wait for attachments to finish copying before opening this draft.",
         opOwnerAtClick.accountEpoch,
       );
       return;
@@ -980,6 +976,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)
         || !draftsVisibleRef.current
       ) {
+        return;
+      }
+      if (entryAttachments.length > 0 && (disabled || !latestCanAcceptAttachmentsRef.current)) {
+        setMutationError(
+          opOwner,
+          latestAttachBlockedReasonRef.current ?? "Wait for attachments to finish copying before opening this draft.",
+          opOwner.accountEpoch,
+        );
         return;
       }
       refreshSequenceRef.current += 1;
@@ -1001,26 +1005,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           ? { ...current, entries: current.entries.filter((candidate) => candidate.id !== claimed.id) }
           : current
       ));
-      const safeToApplyToComposer = operationSeqRef.current === opSeq
-        && draftsVisibleRef.current
-        && sameDraftsFullOwner(opOwner, readCurrentOwner())
-        && readContentEditRev() === editRevAtStart
-        && readCurrentDraft() === textAtStart
-        && latestAttachmentsRef.current.length === attachmentsAtStart.length
-        && latestAttachmentsRef.current.every((current, index) => (
-          Boolean(attachmentsAtStart[index] && sameAttachment(current, attachmentsAtStart[index]!))
-        ));
-      if (!safeToApplyToComposer) {
-        // Composer moved (A -> B / park / lane / binding) OR received newer
-        // same-chat edits while `claim` was in flight. Preserve the claimed
-        // draft for the originating owner by putting it back on its runtime
-        // instead of overwriting or leaking into the current composer.
+      const claimedAttachments = draftAttachments(claimed);
+      // Restore ONLY plain unscheduled content (never re-arm a schedule on a
+      // sent/cancelled row, and never issue a duplicate retry on ambiguous error).
+      const restorePlainClaimedDraft = async (reasonForUser?: string): Promise<void> => {
         if (!isReadStillOwned(operationBindingKey, opOwner.accountStamp) || accountReadEpochRef.current !== opOwner.accountEpoch) {
           return;
         }
-        const claimedAttachments = draftAttachments(claimed);
-        const restoreSchedule = buildRestoreScheduleInput(claimed);
-        const restoreBase = {
+        const restorePayload = {
           text: claimed.text,
           ...(claimedAttachments.length ? { attachments: claimedAttachments } : {}),
           provider: claimed.provider,
@@ -1028,39 +1020,74 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           ...(claimed.model !== undefined ? { model: claimed.model } : {}),
           originSessionId: claimed.originSessionId ?? null,
         };
-        let restored: DraftEntry | null = null;
         try {
-          restored = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create(
-            restoreSchedule ? { ...restoreBase, schedule: restoreSchedule } : restoreBase,
+          const restored = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create(
+            restorePayload,
             chatPin,
           ));
-        } catch {
-          if (
-            restoreSchedule
-            && isReadStillOwned(operationBindingKey, opOwner.accountStamp)
-            && accountReadEpochRef.current === opOwner.accountEpoch
-          ) {
-            try {
-              restored = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create(restoreBase, chatPin));
-            } catch {
-              restored = null;
-            }
+          if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)) {
+            setDraftSnapshot((current) => ({
+              entries: [
+                restored,
+                ...(current.accountEpoch === opOwner.accountEpoch && (current.ownerBinding?.key ?? null) === operationBindingKey
+                  ? current.entries.filter((candidate) => candidate.id !== restored.id)
+                  : []),
+              ].slice(0, MAX_DRAFTS + MAX_SCHEDULED_DRAFTS),
+              ownerBinding: operationBinding,
+              accountEpoch: opOwner.accountEpoch,
+            }));
+          }
+          if (reasonForUser && isReadStillOwned(operationBindingKey, opOwner.accountStamp) && accountReadEpochRef.current === opOwner.accountEpoch) {
+            setMutationError(opOwner, reasonForUser, opOwner.accountEpoch);
+          }
+        } catch (restoreError) {
+          if (isReadStillOwned(operationBindingKey, opOwner.accountStamp) && accountReadEpochRef.current === opOwner.accountEpoch) {
+            const detail = draftErrorMessage(restoreError, "Could not put the draft back.");
+            setMutationError(
+              opOwner,
+              `Your draft was opened while the composer changed and could not be restored: ${detail}`,
+              opOwner.accountEpoch,
+            );
           }
         }
-        if (restored && isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp, opOwner.accountEpoch)) {
-          setDraftSnapshot((current) => ({
-            entries: [
-              restored!,
-              ...(current.accountEpoch === opOwner.accountEpoch && (current.ownerBinding?.key ?? null) === operationBindingKey
-                ? current.entries.filter((candidate) => candidate.id !== restored!.id)
-                : []),
-            ].slice(0, MAX_DRAFTS + MAX_SCHEDULED_DRAFTS),
-            ownerBinding: operationBinding,
-            accountEpoch: opOwner.accountEpoch,
-          }));
-        } else if (!restored && isReadStillOwned(operationBindingKey, opOwner.accountStamp) && accountReadEpochRef.current === opOwner.accountEpoch) {
-          setMutationError(opOwner, "Your composer changed while opening that draft, and it could not be restored.", opOwner.accountEpoch);
+      };
+      const safeToApplyToComposer = operationSeqRef.current === opSeq
+        && draftsVisibleRef.current
+        && sameDraftsFullOwner(opOwner, readCurrentOwner())
+        && (claimedAttachments.length === 0 || (!disabled && latestCanAcceptAttachmentsRef.current))
+        && readContentEditRev() === editRevAtStart
+        && readCurrentDraft() === textAtStart
+        && latestAttachmentsRef.current.length === attachmentsAtStart.length
+        && latestAttachmentsRef.current.every((current, index) => (
+          Boolean(attachmentsAtStart[index] && sameAttachment(current, attachmentsAtStart[index]!))
+        ));
+      if (!safeToApplyToComposer) {
+        await restorePlainClaimedDraft(
+          claimedAttachments.length > 0 && !latestCanAcceptAttachmentsRef.current
+            ? (latestAttachBlockedReasonRef.current ?? "Wait for attachments to finish copying before opening this draft.")
+            : undefined,
+        );
+        return;
+      }
+      // Attach images BEFORE replacing text so an `onAddAttachment` refusal
+      // (e.g. machine transfer started mid-claim) rolls back cleanly without
+      // overwriting composer text or dropping the claimed draft.
+      const acceptedAttachments: AgentChatFileRef[] = [];
+      let attachmentRefused = false;
+      for (const attachment of claimedAttachments) {
+        if (onAddAttachment(attachment) === false) {
+          attachmentRefused = true;
+          break;
         }
+        acceptedAttachments.push(attachment);
+      }
+      if (attachmentRefused) {
+        for (const accepted of acceptedAttachments) {
+          onRemoveAttachment(accepted.path);
+        }
+        await restorePlainClaimedDraft(
+          latestAttachBlockedReasonRef.current ?? "Could not add the draft's attachments right now; the draft was returned to Drafts.",
+        );
         return;
       }
       setHighlightedIdForBinding(operationBindingKey, opOwner.accountEpoch, null);
@@ -1072,11 +1099,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       ));
       setEditTextState(null);
       onDraftChange(claimed.text);
-      for (const attachment of draftAttachments(claimed)) {
-        onAddAttachment(attachment);
-      }
     });
-  }, [entriesOwnerBinding, isBindingOwnerCurrent, onAddAttachment, onDraftChange, readCurrentOwner, refresh, runDraftOperation, setHighlightedIdForBinding, setMutationError]);
+  }, [disabled, entriesOwnerBinding, isBindingOwnerCurrent, onAddAttachment, onDraftChange, onRemoveAttachment, readCurrentOwner, refresh, runDraftOperation, setHighlightedIdForBinding, setMutationError]);
 
   const remove = useCallback(async (
     entry: DraftEntry,
