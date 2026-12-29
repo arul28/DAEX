@@ -247,6 +247,7 @@ import {
   restoreCopiedComposerAttachments,
 } from "./composerAttachmentClipboard";
 import { ChatComposerShell } from "./ChatComposerShell";
+import { COMPOSER_EDITOR_CAP_VAR } from "./DraftComposerFit";
 import { ComposerSmartLinkMenu } from "./ComposerSmartLinkMenu";
 import { smartLinkChipMarkSvg } from "./smartLinkChipMark";
 import {
@@ -456,6 +457,11 @@ const MAX_PLAIN_ULTRATHINK_OVERLAY_CHARS = 2_048;
 // leg the bytes take, which depends on the machine that owns the chat. See
 // `chatAttachmentStaging.ts` and `shared/chatAttachmentLimits.ts`.
 const CLIPBOARD_IMAGE_PASTE_FALLBACK_DELAY_MS = 80;
+/** Scrolls the textarea only when its text is taller than the box it got (one pixel of rounding aside). */
+function syncFallbackOverflow(el: HTMLTextAreaElement): void {
+  el.style.overflowY = el.scrollHeight > el.clientHeight + 1 ? "auto" : "hidden";
+}
+
 /** The plain composer sizes itself with CSS; older web-client browsers measure instead. */
 const TEXTAREA_FIELD_SIZING_SUPPORTED =
   typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
@@ -3818,6 +3824,13 @@ function AgentChatComposerImpl({
   const attachmentMachineBinding = composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
   const latestComposerMachineBindingRef = useRef(attachmentMachineBinding);
   latestComposerMachineBindingRef.current = attachmentMachineBinding;
+  // No machine at all is a link that dropped, not a move: the upload goes on to
+  // the machine it started for, and fails with Retry if that one is gone. Read
+  // as a move, a short reconnect took the picture out of the box.
+  const attachmentMachineMoved = (startedOn: OpenProjectBinding | null | undefined) => {
+    const current = latestComposerMachineBindingRef.current;
+    return current != null && current.key !== startedOn?.key;
+  };
   // Read when an attachment fails: "<machine> is updating" instead of "the
   // connection dropped" while that machine installs an update.
   const composerMachineLabelRef = useRef(composerMachineLabel);
@@ -4349,6 +4362,7 @@ function AgentChatComposerImpl({
     };
   }, [sessionId, voiceBotId]);
 
+  // A new chat in a short window lowers this (`DraftComposerFit`).
   const textareaMaxHeightPx = layoutVariant === "grid-tile" ? (composerMaxHeightPx ?? 200) : 200;
   const resizeTextarea = useCallback(() => {
     // Where `field-sizing: content` works (Electron's Chromium) the textarea
@@ -4361,8 +4375,16 @@ function AgentChatComposerImpl({
     el.style.height = "0px";
     const next = Math.min(Math.max(el.scrollHeight, 28), textareaMaxHeightPx);
     el.style.height = `${next}px`;
-    el.style.overflowY = el.scrollHeight > textareaMaxHeightPx ? "auto" : "hidden";
+    syncFallbackOverflow(el);
   }, [textareaMaxHeightPx, useRichComposer]);
+  // The cap also moves with the window, with no key pressed.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (useRichComposer || TEXTAREA_FIELD_SIZING_SUPPORTED || !el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => syncFallbackOverflow(el));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [useRichComposer]);
   useEffect(() => {
     resizeTextarea();
     if (!shouldAutofocus) return;
@@ -4723,7 +4745,7 @@ function AgentChatComposerImpl({
 
   const plainOverlayShown = plainOverlayContent != null;
   const plainTextareaStyle = useMemo<React.CSSProperties>(
-    () => ({ maxHeight: textareaMaxHeightPx, ...(plainOverlayShown ? { caretColor: "var(--color-fg)" } : {}) }),
+    () => ({ maxHeight: `min(${textareaMaxHeightPx}px, var(${COMPOSER_EDITOR_CAP_VAR}, ${textareaMaxHeightPx}px))`, ...(plainOverlayShown ? { caretColor: "var(--color-fg)" } : {}) }),
     [plainOverlayShown, textareaMaxHeightPx],
   );
 
@@ -5087,6 +5109,8 @@ function AgentChatComposerImpl({
     const retryable: File[] = [];
     let chipPlacement: AttachmentChipPlacement = options.chipPlacement ?? { kind: "end" };
     const attachmentOwnerBinding = attachmentMachineBinding;
+    // A file kept on this device goes with the draft to any machine.
+    const uploadMachineMoved = () => !holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding);
     const attachmentApi = agentChatApiRef.current;
     // A personal pane's adapter knows its computer; it has no binding when no project is open.
     const attachmentApiPin = chatApiPin(attachmentOwnerBinding, !projectChatPane);
@@ -5102,7 +5126,7 @@ function AgentChatComposerImpl({
         : await readAttachmentStagingMode(attachmentApiPin, attachmentApi);
       for (const file of pickedFiles) {
         if (sessionSwitched()) break;
-        if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+        if (uploadMachineMoved()) {
           noteAttachmentMachineChange();
           if (retryPending) dropPendingImageAttachment(retryPending.id);
           break;
@@ -5155,7 +5179,7 @@ function AgentChatComposerImpl({
             requiresHeicConversion: isHeicUpload,
             canRetry,
             cancelled: () => sessionSwitched()
-              || latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key
+              || uploadMachineMoved()
               || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
             holdOnDevice: holdWritesOnDevice,
           });
@@ -5169,7 +5193,8 @@ function AgentChatComposerImpl({
             notAttached();
             break;
           }
-          if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+          // No room to hold it: it went to the machine after all.
+          if (!isHeldAttachmentPath(staged.path) && attachmentMachineMoved(attachmentOwnerBinding)) {
             notAttached();
             if (pendingImage) dropPendingImageAttachment(pendingImage.id);
             noteAttachmentMachineChange();
@@ -5210,7 +5235,7 @@ function AgentChatComposerImpl({
           addedInBatch += 1;
         } catch (error) {
           if (sessionSwitched()) break;
-          if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+          if (uploadMachineMoved()) {
             if (pendingImage) dropPendingImageAttachment(pendingImage.id);
             noteAttachmentMachineChange();
             break;
@@ -5239,7 +5264,7 @@ function AgentChatComposerImpl({
     } catch (error) {
       // Only a retry has a tile to mark; a batch's probe failing reads as before.
       if (sessionSwitched()) return;
-      if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+      if (uploadMachineMoved()) {
         if (retryPending) dropPendingImageAttachment(retryPending.id);
         noteAttachmentMachineChange();
         return;
@@ -5295,7 +5320,7 @@ function AgentChatComposerImpl({
     try {
       const image = await window.ade.app.readClipboardImage();
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
-      if (latestComposerMachineBindingRef.current?.key !== attachmentMachineBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentMachineBinding)) {
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
         return;
@@ -5318,7 +5343,7 @@ function AgentChatComposerImpl({
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
       // Reading this computer's clipboard failed: nothing to retry with.
       dropPendingImageAttachment(pendingImage.id);
-      if (latestComposerMachineBindingRef.current?.key !== attachmentMachineBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentMachineBinding)) {
         noteAttachmentMachineChange();
         return;
       }
@@ -5388,7 +5413,7 @@ function AgentChatComposerImpl({
         if (heldPath) releaseHeldAttachments([heldPath]);
       };
       if (attachmentSessionEpochRef.current !== ownerEpoch) return notAttached();
-      if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding)) {
         notAttached();
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
@@ -5413,7 +5438,7 @@ function AgentChatComposerImpl({
         cancelledPendingImageAttachmentsRef.current.delete(pendingImage.id);
         return;
       }
-      if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding)) {
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
         return;
@@ -11371,7 +11396,7 @@ function AgentChatComposerImpl({
                     // editor) makes the whole prompt box render and type centered.
                     // Start, not left, so a Hebrew or Arabic line (dir="auto",
                     // per-line `plaintext` direction) lines up on the right.
-                    "block max-h-[200px] min-h-[2.6rem] w-full overflow-auto whitespace-pre-wrap break-words bg-transparent px-4 py-2.5 text-start [unicode-bidi:plaintext] font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-fg/88 outline-none transition-colors",
+                    "block max-h-[min(200px,var(--composer-editor-cap,200px))] min-h-[2.6rem] w-full overflow-auto whitespace-pre-wrap break-words bg-transparent px-4 py-2.5 text-start [unicode-bidi:plaintext] font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-fg/88 outline-none transition-colors",
                     dragActive ? "opacity-30" : "",
                     parallelLaunchBusy || composerInputLocked ? "cursor-not-allowed opacity-50" : "",
                     // Re-homed inside the question card, the editor drops the

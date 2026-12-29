@@ -3,6 +3,7 @@ import { HELD_ATTACHMENT_PATH_PREFIX, heldAttachmentGoneMessage } from "../../..
 import { captureError } from "../../../shared/sentry/capture";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountScope, onAccountScope, whenAccountScopeKnown, type AccountScope } from "../../state/accountScopedStorage";
 
 /**
  * Files attached to a chat while its ADE Cloud computer rests, kept on this
@@ -20,17 +21,17 @@ import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
  *
  * In this window's memory, and only while something needs the bytes: a file
  * taken out of the box gives them up at once, and so does a sent one once its
- * bubble stops showing it (the message and its put-back name the copy). The
- * desktop also keeps a copy in IndexedDB (best effort, the same budget), so a
- * saved draft's held files survive a reload: a preview or a send that finds
- * no bytes in memory reads them back (`hydrateHeldAttachment`). The hosted web
- * client keeps no such copy (it saves no account data on the browser), so
- * there, as when the stored copy was evicted, the preview and the send say to
- * attach the file again. One exception: the web's same-tab GitHub connect
- * carries a Home draft's held files through the reload in that tab's session
- * storage, for that account and minutes only (`heldAttachmentsToCarry`). The bytes belong to the account: a sign-out or a
- * change of account drops both copies. Bounded: when the files held fill
- * `MAX_HELD_CHARS`, the next one is copied to the computer at once, as before.
+ * bubble stops showing it (the message and its put-back name the copy). A copy
+ * also goes to IndexedDB (best effort, the same budget), so a saved draft's
+ * held files survive a reload: a preview or a send that finds no bytes in
+ * memory reads them back (`hydrateHeldAttachment`). DAEX Web needs it most: the
+ * browser discards an idle tab, and a deploy reloads one. There each stored
+ * file names its account, and only that account reads it back; another
+ * account's files go at the first open. When the stored copy was evicted, the
+ * preview and the send say to attach the file again. The bytes belong to the
+ * account: a sign-out or a change of account drops both copies. Bounded: when
+ * the files held fill `MAX_HELD_CHARS`, the next one is copied to the computer
+ * at once, as before.
  */
 
 /** Base64 characters kept for all held files: the same budget the draft sources keep. */
@@ -62,11 +63,18 @@ const DB_NAME = "daex-held-chat-attachments";
 const DB_VERSION = 1;
 const BYTES_STORE = "bytes";
 const META_STORE = "meta";
+/**
+ * When this page loaded, not this module: the page's account is from then. A
+ * file stored after it came from a tab that may know a newer account, so this
+ * page never drops it as another account's.
+ */
+const LOADED_AT = performance.timeOrigin;
 /** A stored file nobody sent or removed in this long is dropped at the next open. */
 const STORED_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
-type StoredHeldBytes = { path: string; data: string; filename: string; mimeType: string | null };
-type StoredHeldMeta = { path: string; size: number; savedAt: number };
+/** `owner`: the account the file belongs to. Set on DAEX Web only. */
+type StoredHeldBytes = { path: string; data: string; filename: string; mimeType: string | null; owner?: string };
+type StoredHeldMeta = { path: string; size: number; savedAt: number; owner?: string };
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -92,7 +100,57 @@ function warnStoredCopy(what: string, error: unknown): void {
 const hydrating = new Map<string, Set<{ released: boolean }>>();
 
 function storedCopyAvailable(): boolean {
-  return typeof indexedDB !== "undefined" && typeof window !== "undefined" && !isWebClientMode();
+  return typeof indexedDB !== "undefined" && typeof window !== "undefined";
+}
+
+/**
+ * The last account any tab of this browser saw sign in (null after a sign-out),
+ * and when that tab learned it. Every tab shares the stored files, and each
+ * learns the account when it loads, so a tab left open under the last account
+ * still names that one after another tab changed it. DAEX Web only.
+ */
+const BROWSER_ACCOUNT_KEY = "ade.heldChatAttachments.account.v1";
+type BrowserAccount = { account: string | null; at: number };
+
+function readBrowserAccount(): BrowserAccount | null {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(BROWSER_ACCOUNT_KEY) ?? "null") as BrowserAccount | null;
+    return typeof parsed?.at === "number" ? parsed : null;
+  } catch (error) {
+    warnStoredCopy("read of the browser's account", error);
+    return null;
+  }
+}
+
+function noteBrowserAccount(next: AccountScope, previous: AccountScope): void {
+  if (next === undefined) return;
+  const known = readBrowserAccount();
+  // A sign-out this tab learns late must not sign the next account out for the other tabs.
+  if (next === null && previous && known?.account !== previous) return;
+  // The first account a page knows is as old as the page, however late this module loads.
+  const at = previous === undefined ? LOADED_AT : Date.now();
+  if (known && known.at > at) return;
+  try {
+    window.localStorage.setItem(BROWSER_ACCOUNT_KEY, JSON.stringify({ account: next, at } satisfies BrowserAccount));
+  } catch (error) {
+    // Storage blocked: the stored copy is left alone, and memory holds the only one.
+    warnStoredCopy("write of the browser's account", error);
+  }
+}
+
+/**
+ * Whose stored files this window may use. The desktop's are this computer's
+ * own (`owner` undefined). A browser can be shared, and an account can change
+ * while no tab is open to drop the copy, so DAEX Web uses only the files of
+ * the account signed in. `known` false: no account to name, or another tab has
+ * changed the browser's account since this one loaded, so no file is stored,
+ * read or dropped.
+ */
+async function storedCopyAccess(): Promise<{ known: boolean; signedOut: boolean; owner: string | undefined }> {
+  if (!isWebClientMode()) return { known: true, signedOut: false, owner: undefined };
+  const scope = await whenAccountScopeKnown();
+  if (scope !== undefined && readBrowserAccount()?.account !== scope) return { known: false, signedOut: false, owner: undefined };
+  return { known: typeof scope === "string", signedOut: scope === null, owner: scope ?? undefined };
 }
 
 function requestResult<T>(request: IDBRequest<T>): Promise<T> {
@@ -150,9 +208,10 @@ function openStoredCopy(): Promise<IDBDatabase | null> {
   return dbPromise;
 }
 
-/** Deletes old entries, then the oldest ones until the stored files fit the budget. */
+/** Deletes old entries and (DAEX Web) other accounts', then the oldest ones until the stored files fit the budget. */
 async function pruneStoredCopy(db: IDBDatabase, keepPath: string | null): Promise<void> {
   try {
+    const access = await storedCopyAccess();
     const metas = await requestResult(db.transaction(META_STORE, "readonly").objectStore(META_STORE).getAll()) as StoredHeldMeta[];
     const now = Date.now();
     metas.sort((a, b) => a.savedAt - b.savedAt);
@@ -161,7 +220,9 @@ async function pruneStoredCopy(db: IDBDatabase, keepPath: string | null): Promis
     for (const meta of metas) {
       if (meta.path === keepPath) continue;
       const tooOld = now - meta.savedAt > STORED_MAX_AGE_MS;
-      if (!tooOld && total <= MAX_HELD_CHARS) continue;
+      const foreign = meta.savedAt <= LOADED_AT
+        && (access.signedOut || (access.owner !== undefined && meta.owner !== access.owner));
+      if (!tooOld && !foreign && total <= MAX_HELD_CHARS) continue;
       doomed.push(meta.path);
       total -= meta.size;
     }
@@ -183,16 +244,23 @@ async function deleteStored(db: IDBDatabase, paths: readonly string[]): Promise<
 }
 
 function storeHeldCopy(path: string, entry: HeldAttachment): void {
+  // No account to name yet: stored when it is known (`onAccountScope` below).
+  if (isWebClientMode() && accountScope() === undefined) return;
   void openStoredCopy().then(async (db) => {
-    if (!db || !held.has(path)) return;
+    if (!db) return;
+    const access = await storedCopyAccess();
+    // `entry`, not just its path: an account change drops it, and its owner with it.
+    if (!access.known || held.get(path) !== entry) return;
+    const owner = access.owner === undefined ? {} : { owner: access.owner };
     const transaction = db.transaction([BYTES_STORE, META_STORE], "readwrite");
     transaction.objectStore(BYTES_STORE).put({
       path,
       data: entry.data,
       filename: entry.filename,
       mimeType: entry.mimeType,
+      ...owner,
     } satisfies StoredHeldBytes);
-    transaction.objectStore(META_STORE).put({ path, size: entry.data.length, savedAt: Date.now() } satisfies StoredHeldMeta);
+    transaction.objectStore(META_STORE).put({ path, size: entry.data.length, savedAt: Date.now(), ...owner } satisfies StoredHeldMeta);
     await transactionDone(transaction);
     // Released (or the account changed) while the write ran: the copy goes too.
     if (!held.has(path)) await deleteStored(db, [path]);
@@ -208,6 +276,17 @@ function dropStoredCopies(paths: readonly string[]): void {
   void openStoredCopy()
     .then((db) => (db ? deleteStored(db, paths) : undefined))
     .catch((error) => warnStoredCopy("delete", error));
+}
+
+/** Deletes one account's stored files: it signed out, or another account took its place. */
+function dropStoredCopiesOf(owner: string): void {
+  if (!storedCopyAvailable()) return;
+  void openStoredCopy().then(async (db) => {
+    if (!db) return;
+    const metas = await requestResult(db.transaction(META_STORE, "readonly").objectStore(META_STORE).getAll()) as StoredHeldMeta[];
+    const paths = metas.filter((meta) => meta.owner === owner).map((meta) => meta.path);
+    if (paths.length) await deleteStored(db, paths);
+  }).catch((error) => warnStoredCopy("clear on account change", error));
 }
 
 /**
@@ -229,7 +308,10 @@ export async function hydrateHeldAttachment(path: string): Promise<HeldAttachmen
   try {
     const db = await openStoredCopy();
     if (!db) return null;
+    const access = await storedCopyAccess();
+    if (!access.known) return null;
     stored = await requestResult(db.transaction(BYTES_STORE, "readonly").objectStore(BYTES_STORE).get(path)) as StoredHeldBytes | undefined;
+    if (access.owner !== undefined && stored?.owner !== access.owner) stored = undefined;
   } catch (error) {
     warnStoredCopy("read", error);
     return null;
@@ -256,6 +338,13 @@ export async function hydrateHeldAttachment(path: string): Promise<HeldAttachmen
   return entry;
 }
 
+/** Reads the held files among `attachments` back into memory, so a check that can't wait sees what is really here. */
+export async function hydrateHeldAttachments(attachments: readonly AgentChatFileRef[]): Promise<void> {
+  await Promise.all(attachments.map((attachment) => (
+    attachment.type === "image-url" ? null : hydrateHeldAttachment(attachment.path)
+  )));
+}
+
 function markReadsReleased(path: string): void {
   for (const read of hydrating.get(path) ?? []) read.released = true;
 }
@@ -264,7 +353,8 @@ registerAccountOwnedCache("heldChatAttachments", () => {
   held.clear();
   heldChars = 0;
   for (const path of hydrating.keys()) markReadsReleased(path);
-  if (!storedCopyAvailable()) return;
+  // DAEX Web: other tabs share the store, so only the last account's files go (`onAccountScope` below).
+  if (!storedCopyAvailable() || isWebClientMode()) return;
   void openStoredCopy().then(async (db) => {
     if (!db) return;
     const transaction = db.transaction([BYTES_STORE, META_STORE], "readwrite");
@@ -273,6 +363,26 @@ registerAccountOwnedCache("heldChatAttachments", () => {
     await transactionDone(transaction);
   }).catch((error) => warnStoredCopy("clear on account change", error));
 });
+
+// The first account DAEX Web knows. Files held before it are stored now. A
+// browser whose last account signed out with no tab open still has its files:
+// opening the store drops them (`pruneStoredCopy`).
+if (isWebClientMode()) noteBrowserAccount(accountScope(), undefined);
+onAccountScope((next, previous) => {
+  if (!isWebClientMode()) return;
+  noteBrowserAccount(next, previous);
+  if (previous) {
+    dropStoredCopiesOf(previous);
+    return;
+  }
+  void openStoredCopy();
+  for (const [path, entry] of held) storeHeldCopy(path, entry);
+});
+
+/** Whether a held file with no bytes here may still be read later: the account that owns it is not known yet. */
+export function heldAttachmentMayComeBack(): boolean {
+  return isWebClientMode() && storedCopyAvailable() && accountScope() === undefined;
+}
 
 function newId(): string {
   const random = globalThis.crypto?.randomUUID?.();
@@ -284,7 +394,7 @@ export function isHeldAttachmentPath(path: string): boolean {
   return path.startsWith(HELD_ATTACHMENT_PATH_PREFIX);
 }
 
-/** Whether a held file's bytes are currently loaded in this window's memory (used by DAEX Web, which has no IndexedDB store). */
+/** Whether a held file's bytes are in this window's memory. After a reload, ask `hydrateHeldAttachments` first. */
 export function hasHeldAttachmentBytesInMemory(path: string): boolean {
   return isHeldAttachmentPath(path) && held.has(path);
 }
@@ -321,7 +431,7 @@ export async function heldAttachmentImageDataUrl(path: string): Promise<{ dataUr
   return { dataUrl: `data:${entry.mimeType || "image/png"};base64,${entry.data}` };
 }
 
-/** A held file's bytes, carried across a same-tab redirect (the web keeps no stored copy). */
+/** A held file's bytes, carried across a same-tab redirect in case the stored copy is not available. */
 export type CarriedHeldAttachment = { path: string; data: string; filename: string; mimeType: string | null };
 
 /** The held files among `paths` with bytes in memory, up to `maxChars` in all; the rest are left out. */

@@ -336,10 +336,25 @@ The iPhone draws the waiting effort / fast-mode change with the same X
   this device under `ade-held:<id>/<name>` (`heldChatAttachments.ts`, ≤ 64 MB in
   memory). The send copies them first (`prepareDeviceHeldForSend`); a failed
   copy sends nothing and restores text and files. A send with files always goes
-  direct, never through the account queue. On desktop, held files persist in
-  IndexedDB so a reload keeps them; an account change clears them
-  (`registerAccountOwnedCache`). The hosted web client keeps them in memory
-  only.
+  direct, never through the account queue. Held files also go to IndexedDB, so
+  a reload keeps them; an account change clears them
+  (`registerAccountOwnedCache`). On DAEX Web each stored file names its
+  account, and only that account reads it back. A check that can't wait calls
+  `hydrateHeldAttachments` first.
+- **A draft's pictures outlive the page and the link (DAEX Web).** A browser
+  discards idle tabs, and a deploy reloads them. Home keeps its unsent draft in
+  the tab's session storage on `pagehide` (`homeLayout.ts`, 7 days, this
+  account only), with its project and computer: a destination that is gone is
+  picked again, never replaced. A sent prompt no chat took in 60 s goes back to
+  Home the same way (`homePromptHandoff.ts`). A picture this window attached is drawn from the window's own
+  bytes before the machine is asked (`attachmentImage.ts`), and a preview that
+  failed on the link reads again (`useImagePreviewRetry.ts`). A machine binding
+  that goes away for a moment is a dropped link, not a move: the upload stays,
+  or fails with Retry. An upload still running at a reload is lost.
+- **The toolbar stays on screen.** The prompt box grows to 200 px, or to
+  `--composer-editor-cap` when that is lower, then its text scrolls. A new chat
+  sets the cap from the room its other rows leave (`DraftComposerFit.tsx`; the
+  logo goes first), Home sets it in `ProjectWelcomePage.css`.
 - **A send stays with its chat.** One pane shows many chats, and a send that
   wakes a cloud computer can take minutes. `submit` reads the chat's machine,
   model picks and ad target at Enter and uses them to the end; never read an

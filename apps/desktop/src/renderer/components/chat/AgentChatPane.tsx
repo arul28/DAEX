@@ -737,7 +737,8 @@ import { chatNoticeReducer, noticeForChat, shownChatNotice, type ChatNotice } fr
 import { chatQueueMachineKey, isCloudChatPin, isCloudPin, isSavedChatsPin, isSavedCopySummary, noteQueuedChatPicksSent, queuedSendSettings, savedChatComputerGone, savedChatLocation } from "../../state/cloudSavedChats";
 import { isCloudMacInstanceId, type CloudComputerOs } from "../../../shared/cloudMac";
 import { wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
-import { hasHeldAttachmentBytesInMemory, holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
+import { DraftComposerFit } from "./DraftComposerFit";
+import { hasHeldAttachmentBytesInMemory, holdAttachmentBytes, hydrateHeldAttachments, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
 import {
   buildAttachmentOrdinalIds,
   normalizeAttachmentOrdinalIds,
@@ -19832,7 +19833,14 @@ function AgentChatPaneContent({
           return;
         }
         if (isWebClientMode()) {
-          const refusal = webCloudDraftRefusal(prepareDraftLaunch(snapshot).selectedAttachments);
+          const { selectedAttachments } = prepareDraftLaunch(snapshot);
+          // After a reload the files are in the stored copy, not in memory yet.
+          await hydrateHeldAttachments(selectedAttachments);
+          if (!paneMountedRef.current) {
+            draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
+            return;
+          }
+          const refusal = webCloudDraftRefusal(selectedAttachments);
           if (refusal) {
             draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
             setError({ message: refusal, kind: "status" });
@@ -31287,7 +31295,7 @@ function AgentChatPaneContent({
                     style={splitChatColStyle}
                     className={cn("flex min-w-0 min-h-0 flex-1 basis-0 flex-col", inlineDraftLayout ? null : "overflow-hidden")}
                   >
-                    <div className={cn(
+                    <DraftComposerFit active={!inlineDraftLayout && !popupDraftLayout && !appPanelOpen} className={cn(
                       "flex min-h-0 flex-1 justify-center",
                       // Optical lift: 100px keeps the stack slightly below the
                       // old 136px rest, so the prompt and usage sit a little lower.
@@ -31311,7 +31319,9 @@ function AgentChatPaneContent({
                         >
                           {emptyStateHero ?? <AdeWordmark
                             alt={BRAND.NAME}
-                            className="relative z-10 h-full w-full object-contain"
+                            // Out of flow: a percentage height does not resolve in a
+                            // shrunk row, and the logo then ran under the composer.
+                            className="absolute inset-0 z-10 h-full w-full object-contain"
                           />}
                         </motion.div>}
 
@@ -31543,7 +31553,7 @@ function AgentChatPaneContent({
                           />
                         ) : null}
                       </div>
-                    </div>
+                    </DraftComposerFit>
                     {appPanelOpen ? (
                       <div className="shrink-0 border-t border-fg/[0.06]">
                         {composerWithTypographyRoot}

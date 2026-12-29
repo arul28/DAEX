@@ -3,7 +3,8 @@ import { ArrowClockwise, Check, CircleNotch, Clipboard, Copy, DownloadSimple, Gi
 import type { AgentChatContextAttachment, AgentChatFileRef, ChatSurfaceMode } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { chatContextAttachmentKey } from "../../../shared/chatContextAttachments";
-import { peekAttachmentImageDataUrl, readAttachmentImageDataUrl } from "../../lib/attachmentImage";
+import { isFinalImageReadError, peekAttachmentImageDataUrl, readAttachmentImageDataUrl } from "../../lib/attachmentImage";
+import { useImagePreviewRetry } from "./useImagePreviewRetry";
 import { attachmentMachine } from "./draftAttachmentSources";
 import { useChatImageReader } from "./agentChatApi";
 import { attachmentMedia } from "../../../shared/attachmentMedia";
@@ -344,7 +345,10 @@ function ImageAttachmentPreview({
     initialPreviewUrl
     ?? peekAttachmentImageDataUrl(attachment.path, machinePin, { reader: personalReader })
   ));
-  const [previewFailed, setPreviewFailed] = useState(false);
+  // `unreachable`: the read may work later. `final`: the file itself can't be shown.
+  const [previewFailure, setPreviewFailure] = useState<"unreachable" | "final" | null>(null);
+  const previewFailed = previewFailure !== null;
+  const previewAttempt = useImagePreviewRetry(previewFailure === "unreachable");
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const name = attachmentName(attachment.path);
   const preview = useAttachmentPreview({
@@ -365,7 +369,7 @@ function ImageAttachmentPreview({
     const cached = initialPreviewUrl
       ?? peekAttachmentImageDataUrl(attachment.path, machinePinRef.current, { reader });
     setDataUrl(cached);
-    setPreviewFailed(false);
+    setPreviewFailure(null);
     if (cached) {
       return () => {
         cancelled = true;
@@ -375,13 +379,13 @@ function ImageAttachmentPreview({
       .then((result) => {
         if (!cancelled) setDataUrl(result.dataUrl);
       })
-      .catch(() => {
-        if (!cancelled) setPreviewFailed(true);
+      .catch((error: unknown) => {
+        if (!cancelled) setPreviewFailure(isFinalImageReadError(attachment.path, error) ? "final" : "unreachable");
       });
     return () => {
       cancelled = true;
     };
-  }, [attachment.path, initialPreviewUrl, machinePin?.key]);
+  }, [attachment.path, initialPreviewUrl, machinePin?.key, previewAttempt]);
 
   useEffect(() => {
     if (copyState === "idle") return;
@@ -448,7 +452,7 @@ function ImageAttachmentPreview({
               // which this renderer cannot draw: fall back to the placeholder.
               onError={() => {
                 setDataUrl(null);
-                setPreviewFailed(true);
+                setPreviewFailure("final");
               }}
             />
           ) : (

@@ -5,8 +5,12 @@ import type { AgentChatFileRef } from "../../../shared/types";
 
 type HeldModule = typeof import("./heldChatAttachments");
 
+let lastPageLoad = 0;
+
 /** A fresh copy of the module: what a window reload leaves (memory gone; no stored copy here). */
-async function freshHeldModule(): Promise<HeldModule> {
+async function freshHeldModule(pageLoadedAt = Math.max(lastPageLoad + 1, Date.now())): Promise<HeldModule> {
+  lastPageLoad = Math.max(lastPageLoad, pageLoadedAt);
+  Object.defineProperty(performance, "timeOrigin", { configurable: true, value: pageLoadedAt });
   vi.resetModules();
   return import("./heldChatAttachments");
 }
@@ -92,6 +96,65 @@ describe("files held on this device for a resting DAEX Cloud chat", () => {
     await expect(preview).rejects.toThrow(gone);
     await vi.waitFor(() => expect(fake.stores.bytes.has(path)).toBe(false));
     await expect(afterReload.heldAttachmentImageDataUrl(path)).rejects.toThrow(gone);
+  });
+
+  it("on DAEX Web, a held file survives a reload for its own account, and never comes back for another or after a sign-out", async () => {
+    const fake = fakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    let userId: string | null = "user_a";
+    const web = window as unknown as { __adeWebClient?: boolean; ade?: unknown };
+    const previousAde = web.ade;
+    web.__adeWebClient = true;
+    web.ade = { account: { status: async () => ({ signedIn: userId !== null, userId }) } };
+    try {
+      const before = await freshHeldModule();
+      const path = before.holdAttachmentBytes({ data: "UElDVFVSRQ==", filename: "screen.png", mimeType: "image/png" })!;
+      await vi.waitFor(() => expect(fake.stores.bytes.has(path)).toBe(true));
+
+      const afterReload = await freshHeldModule();
+      await afterReload.hydrateHeldAttachments([{ path, type: "image" }]);
+      expect(afterReload.hasHeldAttachmentBytesInMemory(path)).toBe(true);
+
+      // The account changed while no tab was open to drop the copy.
+      const stored = { bytes: new Map(fake.stores.bytes), meta: new Map(fake.stores.meta) };
+      for (const next of ["user_b", null]) {
+        for (const store of ["bytes", "meta"] as const) stored[store].forEach((row, key) => fake.stores[store]!.set(key, row));
+        userId = next;
+        const other = await freshHeldModule();
+        await expect(other.heldAttachmentImageDataUrl(path)).rejects.toThrow(/kept on this device/);
+        await vi.waitFor(() => expect(fake.stores.bytes.has(path)).toBe(false));
+      }
+
+      // Another tab signs in while this one still shows the last account.
+      userId = "user_a";
+      const staleTab = await freshHeldModule();
+      const staleLoadedAt = lastPageLoad;
+      await staleTab.hydrateHeldAttachments([{ path, type: "image" }]);
+      userId = "user_b";
+      const otherTab = await freshHeldModule();
+      const theirs = otherTab.holdAttachmentBytes({ data: "VEhFSVJT", filename: "theirs.png", mimeType: "image/png" })!;
+      await vi.waitFor(() => expect(fake.stores.bytes.has(theirs)).toBe(true));
+      const late = staleTab.holdAttachmentBytes({ data: "TEFURQ==", filename: "late.png", mimeType: "image/png" })!;
+      await expect(staleTab.heldAttachmentImageDataUrl(theirs)).rejects.toThrow(/kept on this device/);
+      // That read ran after the late file's write had its turn.
+      expect(fake.stores.bytes.has(late)).toBe(false);
+      expect(fake.stores.bytes.has(theirs)).toBe(true);
+
+      // An old tab, of the last account or signed out, loads this code only now.
+      for (const old of ["user_a", null]) {
+        userId = old;
+        const lateModule = await freshHeldModule(staleLoadedAt);
+        await expect(lateModule.heldAttachmentImageDataUrl(theirs)).rejects.toThrow(/kept on this device/);
+        expect(fake.stores.bytes.has(theirs)).toBe(true);
+        await expect(otherTab.heldAttachmentImageDataUrl(theirs)).resolves.toBeTruthy();
+        const more = otherTab.holdAttachmentBytes({ data: "TU9SRQ==", filename: "more.png", mimeType: "image/png" })!;
+        await vi.waitFor(() => expect(fake.stores.bytes.has(more)).toBe(true));
+      }
+    } finally {
+      window.localStorage.clear();
+      web.ade = previousAde;
+      delete web.__adeWebClient;
+    }
   });
 
   it("previews the held bytes, copies each to the chat's machine once per machine, and sends the machine path in its place", async () => {

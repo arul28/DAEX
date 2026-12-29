@@ -573,6 +573,20 @@ export default function HomeComposer({
   }, [personal, requestedKey, requestedModelId, selected?.id]);
   const executionDestination: "local" | "cloud" = isCloudTarget ? "cloud" : "local";
   const pickKey = pick ? homePickKey(pick) : null;
+  // A draft kept for a reload keeps where it was going. Its computer comes back
+  // as a choice, so one that left the project is picked again, never replaced.
+  const restoredMachine = useHomeComposerDraftStore((state) => state.restoredDestination?.machine ?? null);
+  useEffect(() => {
+    if (restoredMachine) setMachine(restoredMachine);
+  }, [restoredMachine]);
+  useEffect(() => {
+    if (!selected) return;
+    const chosen = machine?.project === selected.id ? machine : null;
+    useHomeComposerDraftStore.getState().noteDestination({
+      target: selected.kind === "project" ? { kind: "project", id: selected.id } : selected,
+      machine: chosen ?? (pickKey ? { project: selected.id, key: pickKey } : null),
+    });
+  }, [machine, pickKey, selected]);
   useEffect(() => {
     if (selected) setSendHint(null);
   }, [selected, pickKey]);
@@ -1346,13 +1360,14 @@ export default function HomeComposer({
               onChange={setLaneChoice}
             />
           ) : null}
-          {selected && (personal || pick || syntheticCloudChosen || isNewProject) ? (
+          {selected && (personal || pick || syntheticCloudChosen || isNewProject || picks.length > 0) ? (
             <DraftMachinePicker
               machines={machineOptions}
               selectedMachineId={selectedMachineOptionId}
               onChange={(key) => {
                 if (personal || key === HOME_PERSONAL_OPTION_ID) return;
                 useHomeComposerDraftStore.getState().requestModel(null);
+                useHomeComposerDraftStore.getState().dropRestoredDestination();
                 setMachine({ project: selected.id, key });
                 // Lanes belong to one computer's copy.
                 if (typeof laneChoice === "object") setLaneChoice(isNewProject ? "primary" : "new-lane");
@@ -1360,7 +1375,8 @@ export default function HomeComposer({
               disabled={locked}
               side="bottom"
               menuLabel="Run on"
-              showWhenSingle={isNewProject || isCloudTarget}
+              // No pick: the computer a kept draft named is gone, and this is where another is chosen.
+              showWhenSingle={isNewProject || isCloudTarget || (!personal && !pick)}
             />
           ) : null}
           {selected && isCloudTarget && availableCloudTiers.length > 0 ? (
