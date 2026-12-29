@@ -135,5 +135,18 @@ describe("antigravityStatusEmail", () => {
     await vi.advanceTimersByTimeAsync(0);
     mockState.calls[2].resolve(noAnswer);
     expect(await third).toBeNull();
+
+    // Fresh lookup must not reuse an older in-flight call started before an external switch.
+    await vi.advanceTimersByTimeAsync(61_000);
+    const older = antigravityStatusEmail();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mockState.calls).toHaveLength(4);
+    const fourth = antigravityStatusEmail({ fresh: true });
+    mockState.calls[3].resolve(signedInAs("stale@example.com"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await older).toBe("new@example.com");
+    expect(mockState.calls).toHaveLength(5);
+    mockState.calls[4].resolve(signedInAs("switched@example.com"));
+    expect(await fourth).toBe("switched@example.com");
   });
 });

@@ -136,6 +136,34 @@ export async function antigravityStatusEmail(options?: { fresh?: boolean }): Pro
   const login = currentLogin();
   const last = cache && sameLogin(cache, login) ? cache : null;
   if (last && Date.now() - last.at < last.ttlMs && (!fresh || login.itemAt !== null)) return last.email;
+  if (fresh && login.itemAt === null) {
+    // Outside macOS (`itemAt === null`), an external CLI switch does not bump
+    // `generation`. Do not reuse an older in-flight lookup that may have started
+    // under the previous account: wait for it to settle so its cache write cannot
+    // race, then start a new lookup within the same `WAIT_MS` budget.
+    const deadline = Date.now() + WAIT_MS;
+    const prior = inFlight;
+    if (prior) {
+      const settled = await withTimeout(prior.call, Math.max(0, deadline - Date.now()));
+      if (!settled) return null;
+    }
+    const nextLogin = currentLogin();
+    const nextLast = cache && sameLogin(cache, nextLogin) ? cache : null;
+    const freshLookup = inFlight && sameLogin(inFlight, nextLogin)
+      ? inFlight
+      : lookUp(nextLogin, nextLast?.email ?? null);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      freshLookup.announce = true;
+      return null;
+    }
+    const answer = await withTimeout(freshLookup.call, remaining);
+    if (!answer) {
+      freshLookup.announce = true;
+      return null;
+    }
+    return answer.answered ? answer.email : null;
+  }
   // A lookup started before a sign-in or sign-out here is about the old login.
   const lookup = inFlight && sameLogin(inFlight, login) ? inFlight : lookUp(login, last?.email ?? null);
   if (fresh) {
