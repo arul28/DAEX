@@ -12,6 +12,13 @@ describe("a queued message's picked settings on its computer", () => {
   const SAME = { controls: { claudePermissionMode: "bypassPermissions" } };
   const refuses = async () => { throw new Error("no such mode"); };
 
+  it("propagates a refused model change before a continue sends on the wrong route", async () => {
+    await expect(applyPickedChatSettings({
+      apply: refuses, projectId: "p1", sessionId: "c1", settings: undefined,
+      modelId: "openai/gpt-5.4", requireRoute: true, logger: { warn: () => {} }, logEvent: "test",
+    })).rejects.toThrow("no such mode");
+  });
+
   it.each([
     { label: "a lowered level the chat applies", settings: LOWERED, apply: async () => {}, sent: true },
     { label: "a lowered level the chat refuses", settings: LOWERED, apply: refuses, sent: false },

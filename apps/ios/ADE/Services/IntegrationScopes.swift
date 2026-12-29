@@ -170,6 +170,39 @@ struct IntegrationWhereScope: Codable, Equatable, Hashable {
     }
   }
 
+  /// Adds one computer (or `DAEX Cloud` via `cloudKey`) to this scope without
+  /// widening any other restrictions.
+  func addingMachine(_ key: String) -> IntegrationWhereScope {
+    let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return self }
+    switch whereMode {
+    case .everywhere:
+      return self
+    case .only:
+      return IntegrationWhereScope(whereMode: .only, machines: machines + [trimmed])
+    case .except:
+      let remaining = machines.filter { $0 != trimmed }
+      return IntegrationWhereScope(whereMode: remaining.isEmpty ? .everywhere : .except, machines: remaining)
+    }
+  }
+
+  /// Concise summary for provider API key cards (e.g. "All computers",
+  /// "MacBook + DAEX Cloud", "Only MacBook").
+  func providerKeyWhereSummary(machines options: [IntegrationMachineOption]) -> String {
+    if isEverywhere { return "All computers" }
+    let namesByKey = Dictionary(uniqueKeysWithValues: options.map { ($0.key, $0.name) })
+    func resolveName(_ key: String) -> String {
+      if let known = namesByKey[key] { return known }
+      if key == Self.cloudKey { return Brand.cloudName }
+      return "Removed computer"
+    }
+    let keys = realMachineKeys
+    if whereMode == .only, keys.count == 2 {
+      return "\(resolveName(keys[0])) + \(resolveName(keys[1]))"
+    }
+    return summary(machines: options)
+  }
+
   private static func dedupe(_ list: [String]) -> [String] {
     var seen = Set<String>()
     var out: [String] = []

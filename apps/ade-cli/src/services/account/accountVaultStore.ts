@@ -32,6 +32,7 @@ import {
   type AccountVaultWriteOptions,
 } from "../../../../desktop/src/shared/types/accountVault";
 import { isRetiredClaudeSignIn, isRetiredLoginCopy } from "../../../../desktop/src/shared/cloudSignIns";
+import { whereAllowsLocalMachine } from "../../../../desktop/src/main/services/account/localMachineIdentity";
 import type { WhereScope } from "../../../../desktop/src/shared/whereScope";
 
 /**
@@ -259,6 +260,8 @@ export function createAccountVaultStore(args: {
   logger?: AccountVaultLogger;
   now?: () => number;
 }) {
+  const excludedKey = (kind: string, where?: WhereScope | null) =>
+    kind === "provider_api_key" && !whereAllowsLocalMachine(where);
   const now = args.now ?? Date.now;
   const logger = args.logger ?? { info: () => {}, warn: () => {} };
   const cachePath = path.join(args.adeDir, CACHE_FILE);
@@ -653,7 +656,7 @@ export function createAccountVaultStore(args: {
     },
     // A switch of computers that landed just before this machine's own write has that write's stamp.
     changedAtSameStamp: (item, cached) =>
-      (item.withheld ?? false) !== (cached.withheld ?? false)
+      Boolean(item.withheld || (!item.deleted && excludedKey(item.kind, item.where))) !== Boolean(cached.withheld)
       || JSON.stringify(item.where ?? null) !== JSON.stringify(cached.where ?? null),
     toRow: (item, cached, context) => {
       const where = item.where && item.whereAt ? { where: item.where, whereAt: item.whereAt } : {};
@@ -676,7 +679,7 @@ export function createAccountVaultStore(args: {
           refreshOwner: item.refreshOwner, ...(item.withheld ? { withheld: true as const } : {}), ...where,
         };
       }
-      if (item.withheld) {
+      if (item.withheld || excludedKey(item.kind, item.where)) {
         return {
           // Only provider_login keeps the cached value until its own reconciler calls
           // `forgetWithheld`. Other kinds (like MCP secrets) drop it immediately so
@@ -810,8 +813,12 @@ export function createAccountVaultStore(args: {
       // A queued write that this one replaces may have named the where the account has not heard yet.
       const queuedWhere = pendingFor(current, composite)?.where;
       const where = options?.where !== undefined ? options.where : queuedWhere;
+      // A scoped write can originate outside its destination. Keep the upload
+      // in the encrypted queue only until the relay acknowledges it.
+      const withheld = (kind === "provider_api_key" && kept.withheld) || excludedKey(kind, kept.where);
       current.rows[composite] = {
-        value,
+        value: withheld ? null : value,
+        ...(withheld ? { withheld: true as const } : {}),
         updatedAt: new Date(now()).toISOString(),
         writerDeviceId: args.getDeviceId?.() ?? null,
         refreshOwner,
@@ -888,15 +895,16 @@ export function createAccountVaultStore(args: {
         const item = current.rows[composite];
         if (!item) continue;
         const seq = queuedSeq.get(composite);
+        const excluded = !item.deleted && excludedKey(split.kind, item.where);
         rows.push({
           ...split,
           updatedAt: item.updatedAt,
-          readable: item.value !== null,
+          readable: !excluded && item.value !== null,
           refreshOwner: item.refreshOwner,
           ...(item.deleted === true ? { deleted: true } : {}),
           // Same rule as `revisionOf`, without a scan of the queue per row.
           revision: seq !== undefined ? `${ACCOUNT_VAULT_LOCAL_REVISION_PREFIX}${seq}` : item.updatedAt,
-          ...(item.withheld ? { withheld: true as const, ...(item.account ? { account: item.account } : {}) } : {}),
+          ...(item.withheld || excluded ? { withheld: true as const, ...(item.account ? { account: item.account } : {}) } : {}),
           ...(item.where && item.whereAt ? { where: item.where, whereAt: item.whereAt } : {}),
         });
       }
@@ -906,7 +914,8 @@ export function createAccountVaultStore(args: {
 
     /** The credential itself. Callers are the services that use it, not the UI. */
     get(scope: string, kind: AccountVaultItemKind, key: string): string | null {
-      return cache.readCache().rows[cacheKey(scope, kind, key)]?.value ?? null;
+      const row = cache.readCache().rows[cacheKey(scope, kind, key)];
+      return row && !excludedKey(kind, row.where) ? row.value : null;
     },
 
     /** Queue a write. False when it was refused, or (with `expectedRevision`) stale. */

@@ -1,4 +1,4 @@
-import { guardPinnedMembers, type RuntimePinScope } from "./runtimePinGuard";
+import { guardPinnedMembers, resolveWebPinScope, type RuntimePinScope } from "./runtimePinGuard";
 
 /**
  * The members that took a trailing runtime pin in the desktop preload pass,
@@ -321,6 +321,6 @@ export function guardPreloadPassPinnedMembers(
   for (const [namespace, pinArgIndex] of Object.entries(PRELOAD_PASS_PINNED_MEMBERS)) {
     const members = surface[namespace];
     if (!members || typeof members !== "object") continue;
-    guardPinnedMembers(members, namespace, pinArgIndex, scope);
+    guardPinnedMembers(members, namespace, pinArgIndex, scope, namespace === "providerLogins" ? resolveWebPinScope : undefined);
   }
 }

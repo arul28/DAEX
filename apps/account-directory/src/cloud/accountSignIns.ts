@@ -1,4 +1,7 @@
 import {
+  nativeKeyProvider, providerKeyEligible, providerKeyMetadataKey, readProviderKeySettings,
+} from "../../../desktop/src/shared/types/apiCredentials";
+import {
   CLAUDE_PASS_VAULT_KIND,
   CLOUD_KEY_API_STORE_KIND,
   CLOUD_SIGN_INS,
@@ -63,7 +66,7 @@ const VAULT_PAGES = 25;
 
 const unavailable = () => fail("unavailable", "DAEX can't reach your account's sign-ins right now. Try again soon.", 503);
 
-type VaultItem = { kind?: unknown; key?: unknown; value?: unknown; deleted?: unknown };
+type VaultItem = { kind?: unknown; key?: unknown; value?: unknown; deleted?: unknown; withheld?: unknown };
 
 /** Every live item of the account-wide vault, or null when the vault didn't answer (or had more pages than `VAULT_PAGES`). */
 async function readItems(env: RelayEnv, authorization: string, options?: { forCloud?: boolean }): Promise<VaultItem[] | null> {
@@ -161,7 +164,8 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
   if (!listed.ok && listed.reason === "failed") return { items: null, carried: null };
   if (listed.ok) {
     const signInKeys = new Set(CLOUD_SIGN_INS.map((spec) => cloudSignInVaultKey(spec.id)));
-    const apiStoreKeys = new Set<string>();
+    const apiStoreKeys = new Set<string>(["anthropic"]);
+    for (const provider of ["anthropic", "openai", "antigravity-gemini"]) signInKeys.add(providerKeyMetadataKey(provider));
     for (const spec of CLOUD_SIGN_INS) {
       const rows = cloudKeyApiStoreRows(spec.id);
       if (rows) {
@@ -174,15 +178,15 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
       || (row.kind === CLOUD_KEY_API_STORE_KIND && apiStoreKeys.has(row.key)),
     );
     const carried = carriedKeysOf(listed.value);
-    const reads = await Promise.all(wanted.map((row) => readVaultItem(env, authorization, row)));
+    const reads = await Promise.all(wanted.map((row) => readVaultItem(env, authorization, row, { forCloud: true })));
     if (reads.every((read) => read.ok)) {
       return { items: reads.flatMap((read) => (read.ok && read.value ? [read.value] : [])), carried };
     }
     if (reads.some((read) => !read.ok && read.reason === "failed")) return { items: null, carried };
-    const items = await readItems(env, authorization);
+    const items = await readItems(env, authorization, { forCloud: true });
     return { items, carried };
   }
-  const items = await readItems(env, authorization);
+  const items = await readItems(env, authorization, { forCloud: true });
   return { items, carried: items ? carriedKeysOf(items) : null };
 }
 
@@ -195,19 +199,40 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
   const carriedOn = carriedKeys && setting ? carriedOnOf(carriedKeys, setting) : null;
   const found = new Map<string, number | null>();
   const apiStoreFound = new Set<string>();
+  const withheld = new Set<string>();
   for (const item of items ?? []) {
     if (typeof item.key !== "string") continue;
-    if (item.kind === KEY_KIND && item.key !== LEGACY_CLAUDE_SIGN_IN_KEY) {
+    if (item.kind === CLOUD_KEY_API_STORE_KIND && item.withheld === true) {
+      withheld.add(item.key);
+    } else if (item.kind === KEY_KIND && item.key !== LEGACY_CLAUDE_SIGN_IN_KEY) {
       const stored = parseCloudSignIn(item.value, (token) => token.trim().length > 0);
       if (stored) found.set(item.key, stored.savedAt);
     } else if (item.kind === CLOUD_KEY_API_STORE_KIND && typeof item.value === "string" && item.value.trim().length > 0) {
       apiStoreFound.add(item.key);
     }
   }
+  let unreadable = false;
+  function eligibility(provider: string, saved: boolean) {
+    const native = nativeKeyProvider(provider);
+    if (!native) return {};
+    const meta = items?.find(item => item.kind === KEY_KIND && item.key === providerKeyMetadataKey(native));
+    try {
+      const settings = readProviderKeySettings(typeof meta?.value === "string" ? meta.value : null);
+      return {
+        ...settings,
+        eligibleForAutomaticUse: saved && providerKeyEligible(settings),
+        eligibleForExplicitUse: saved && providerKeyEligible(settings, true),
+      };
+    } catch {
+      unreadable = true;
+      return { eligibleForAutomaticUse: false, eligibleForExplicitUse: false };
+    }
+  }
   const signIns: CloudAccountSignIn[] = CLOUD_SIGN_INS.map((spec) => {
     const id: CloudAccountSignInId = spec.id;
     const keyOf = cloudSignInVaultKey(id);
     const rows = cloudKeyApiStoreRows(id);
+    const excluded = (id === "codex" || id === "antigravity") && rows && withheld.has(rows.own);
     const hasApiStoreRow = rows ? (apiStoreFound.has(rows.cloud) || apiStoreFound.has(rows.own)) : false;
     return {
       id,
@@ -216,11 +241,16 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
       method: spec.method,
       keyName: spec.keyName,
       keyUrl: spec.keyUrl,
-      saved: found.has(keyOf) || hasApiStoreRow,
-      savedAt: found.get(keyOf) ?? null,
+      saved: !excluded && (found.has(keyOf) || hasApiStoreRow),
+      ...eligibility(id, !excluded && (found.has(keyOf) || hasApiStoreRow)),
+      savedAt: excluded ? null : found.get(keyOf) ?? null,
     };
   });
-  return { signIns, unknown: items === null, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
+  if (apiStoreFound.has("anthropic")) signIns.push({
+    id: "claude", label: "Claude Code", providers: ["claude"], method: "key", keyName: "Anthropic API key",
+    keyUrl: null, saved: true, savedAt: null, ...eligibility("claude", true),
+  });
+  return { signIns, unknown: items === null || unreadable, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
 }
 
 /** One write of one item through the relay. True when it landed. */
@@ -305,12 +335,32 @@ async function heldKeyOf(
 }
 
 /** Whether the account currently has a saved Cloud sign-in API key readable by DAEX Cloud computers for `id`. */
-export async function hasSavedCloudSignInKey(env: RelayEnv, authorization: string | null, id: CloudSignInId): Promise<boolean> {
+export async function hasSavedCloudSignInKey(env: RelayEnv, authorization: string | null, id: CloudSignInId | "claude", explicit = false): Promise<boolean> {
   if (!authorization) return false;
   const forCloud = { forCloud: true };
+  const native = nativeKeyProvider(id);
+  if (native) {
+    const meta = await readOneValue(env, authorization, KEY_KIND, providerKeyMetadataKey(native), forCloud);
+    try {
+      if (meta === undefined || !providerKeyEligible(readProviderKeySettings(meta), explicit)) return false;
+    } catch {
+      return false;
+    }
+  }
+  // Claude subscriptions never travel. Only the native pay-as-you-go key
+  // delivered by the relay to a Cloud reader can authorize a chat.
+  if (id === "claude") return Boolean(await apiStoreOf(env, authorization, forCloud).read("anthropic"));
+  const rows = cloudKeyApiStoreRows(id);
+  if (rows && (id === "codex" || id === "antigravity")) {
+    // A scoped native key is authoritative on current brains. A withheld
+    // default must not be advertised through a legacy Cloud mirror.
+    const primary = await readVaultItem(env, authorization,
+      { scope: SCOPE, kind: CLOUD_KEY_API_STORE_KIND, key: rows.own }, forCloud);
+    if ((!primary.ok && primary.reason === "failed") || (primary.ok && primary.value?.withheld)) return false;
+    if (primary.ok && primary.value?.value?.trim()) return true;
+  }
   const key = await heldKeyOf(env, authorization, id, forCloud);
   if (typeof key === "string" && key.trim().length > 0) return true;
-  const rows = cloudKeyApiStoreRows(id);
   if (!rows) return false;
   const store = apiStoreOf(env, authorization, forCloud);
   const cloudCopy = await store.read(rows.cloud);

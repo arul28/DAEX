@@ -214,6 +214,15 @@ struct SettingsProviderComputer: Identifiable, Equatable {
   var identityColorKey: String { colorKey ?? fleetKey ?? id }
 }
 
+/// Default target computer on a per-computer provider page: prefer own
+/// computers (live first, then offline) before falling back to `DAEX Cloud`.
+func defaultSelectedProviderComputer(from choices: [SettingsProviderComputer]) -> SettingsProviderComputer? {
+  choices.first(where: { $0.kind != .cloud && $0.isLive })
+    ?? choices.first(where: { $0.kind != .cloud })
+    ?? choices.first(where: { $0.kind == .cloud })
+    ?? choices.first
+}
+
 /// A computer's glyph, with Windows getting its own. `machineDeviceSymbol`
 /// answers by device type first, where a Windows desktop reads as a Mac.
 func settingsProviderComputerSymbol(deviceType: String?, platform: String?) -> String {
@@ -1459,6 +1468,7 @@ struct SettingsProviderDetailPage: View {
   @State private var modelsExpanded = false
   @State private var modelQuery = ""
   @State private var savingProject = false
+  @State private var cloudAwakeSubscriptions: [String: Bool] = [:]
   @State private var toast: ADEToastMessage?
 
   private var brand: SettingsProviderBrand { .of(provider.id) }
@@ -1499,6 +1509,14 @@ struct SettingsProviderDetailPage: View {
         computerStatus
         projectSection
         modelsSection(models: provider.models.isEmpty ? catalogModels : provider.models)
+        if let projectLink, syncService.connectionState == .connected {
+          SettingsProviderStartingContextSection(
+            providerId: provider.id,
+            providerLabel: provider.label,
+            computerId: projectLink.id,
+            host: syncService
+          )
+        }
         if projectLink != nil {
           ProviderMachineSignIns(
             model: logins, provider: provider.id, machineName: workspaceOwnerName,
@@ -1510,6 +1528,7 @@ struct SettingsProviderDetailPage: View {
     .tint(brand.accent)
     .adeToast($toast)
     .task(id: provider.id) {
+      cloudAwakeSubscriptions = [:]
       if projectLink != nil && !machineFirst { await loadUsage() }
     }
     .sheet(isPresented: $signingIn) {
@@ -1977,7 +1996,7 @@ struct SettingsProviderDetailPage: View {
 
   private var selectedComputer: SettingsProviderComputer? {
     guard let pinned = accountsComputer else {
-      return choices.first(where: \.isLive) ?? choices.first(where: { $0.kind == .cloud }) ?? choices.first
+      return defaultSelectedProviderComputer(from: choices)
     }
     if let match = choices.first(where: { $0.id == pinned.id }) { return match }
     if let key = pinned.colorKey, let match = choices.first(where: { $0.colorKey == key }) { return match }
@@ -1987,6 +2006,24 @@ struct SettingsProviderDetailPage: View {
   }
 
   private var selectedId: String? { selectedComputer?.id }
+
+  private var accountApiKeyHost: ProviderAccountsHost? {
+    if syncService.providerAccountsConnected,
+       syncService.supportsRemoteAction("ai.listAccountProviderApiKeys") {
+      return syncService
+    }
+    for computer in choices where computer.kind != .cloud && computer.isLive {
+      if let host = accountHost(for: computer),
+         host.supportsProviderAccountsAction("ai.listAccountProviderApiKeys") {
+        return host
+      }
+    }
+    return nil
+  }
+
+  private var apiKeyMachineOptions: [IntegrationMachineOption] {
+    integrationMachineOptions(account: AccountService.shared, syncService: syncService)
+  }
 
   private func accountHost(for computer: SettingsProviderComputer) -> ProviderAccountsHost? {
     guard computer.isLive else { return nil }
@@ -2003,6 +2040,7 @@ struct SettingsProviderDetailPage: View {
   @ViewBuilder
   private func machineDetails(_ account: ProviderAccountProvider?) -> some View {
     let selected = selectedComputer
+    let scopeMachines = apiKeyMachineOptions
     SettingsProviderHeroBanner(
       providerId: provider.id, title: provider.label, subtitle: selected?.name ?? "Choose a computer"
     )
@@ -2014,12 +2052,31 @@ struct SettingsProviderDetailPage: View {
       machineBar
     }
     if let selected, selected.kind == .cloud {
-      SettingsProviderCloudComputers(
-        syncService: syncService, provider: account, antigravityRoute: $antigravityRoute, onChanged: onChanged
+      let awakeCloudCount = syncService.cloudServerInstances
+        .filter { !$0.isGone && !$0.isBorrowed && $0.botId == nil && isCloudComputerAvailable($0) }
+        .count
+      // Cloud API key section sits ABOVE the cloud computers list for all
+      // three upgraded providers (claude, codex, antigravity), independent of catalog load.
+      SettingsCloudNativeApiKeySection(
+        syncService: syncService,
+        providerId: provider.id,
+        catalogProvider: provider.catalog,
+        accountKeyHost: accountApiKeyHost,
+        machineOptions: scopeMachines,
+        awakeCloudCount: awakeCloudCount,
+        awakeSubscriptionSignedIn: cloudAwakeSubscriptions,
+        onChanged: onChanged
       )
-      if let item = provider.catalog, item.provider == "codex" || item.provider == "antigravity" {
-        SettingsCloudProviderAccess(syncService: syncService, provider: item)
-      }
+      SettingsProviderCloudComputers(
+        syncService: syncService,
+        provider: account,
+        antigravityRoute: $antigravityRoute,
+        machineOptions: scopeMachines,
+        onAwakeSubscriptionChange: { instanceId, hasSub in
+          cloudAwakeSubscriptions[instanceId] = hasSub
+        },
+        onChanged: onChanged
+      )
       modelsSection(models: catalogModels)
     } else if let selected {
       let host = accountHost(for: selected)
@@ -2030,32 +2087,55 @@ struct SettingsProviderDetailPage: View {
       let identity = accountsComputer?.identityColorKey ?? selected.identityColorKey
       let known = live.map { directory.machine(id: identity, name: selected.name, host: $0) }
         ?? directory.lastKnown(id: identity)
+      let targetMachineKey = selected.colorKey ?? selected.fleetKey
       if account == nil {
         if known != nil {
-          AntigravityComputerSection(machineName: selected.name, host: live, route: $antigravityRoute, onChanged: onChanged)
-            .id(identity)
+          AntigravityComputerSection(
+            machineName: selected.name,
+            machineKey: targetMachineKey,
+            isCloudComputer: false,
+            host: live,
+            machineOptions: scopeMachines,
+            route: $antigravityRoute,
+            onChanged: onChanged
+          )
+          .id(identity)
         }
       } else if let account, let machine = known {
         ProviderAccountsInlineSection(
-          provider: account, machine: machine, store: machine.store(for: account),
-          machineName: selected.name, canChange: live?.canChangeProviderAccounts == true
+          provider: account,
+          machine: machine,
+          store: machine.store(for: account),
+          machineName: selected.name,
+          machineKey: targetMachineKey,
+          isCloudComputer: false,
+          machineOptions: scopeMachines,
+          canChange: live?.canChangeProviderAccounts == true
         )
         .id(identity)
         .disabled(live == nil)
       }
-      if !selected.isLive {
+      if !selected.isLive, !(account == nil && known != nil) {
         ADESettingsNotice(message: account == nil
           ? "\(selected.name) is offline. You can sign in when it reconnects."
           : "\(selected.name) is offline. Accounts will be available when it reconnects.", tone: .neutral)
       } else if host != nil, live == nil {
         ADESettingsNotice(message: SettingsPageCopy.updateADE(on: selected.name), tone: .neutral)
-      } else if live == nil {
+      } else if selected.isLive, live == nil {
         ADESettingsNotice(message: account == nil
           ? "Connecting to \(selected.name)…" : "Checking accounts on \(selected.name)…", tone: .neutral)
       }
       if selected.kind == .projectLink { projectSection }
       if selected.isLive, let status = model.read(for: selected.id)?.status {
         modelsSection(models: status.models?[provider.id] ?? [])
+      }
+      if selected.isLive, let host {
+        SettingsProviderStartingContextSection(
+          providerId: provider.id,
+          providerLabel: provider.label,
+          computerId: selected.id,
+          host: host
+        )
       }
     } else {
       ADESettingsNotice(message: choices.isEmpty
@@ -2139,6 +2219,301 @@ func settingsProviderVersionLabel(_ raw: String) -> String {
   let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
   let last = value.split(separator: " ").last.map(String.init) ?? value
   return last.lowercased().hasPrefix("v") ? last : "v\(last)"
+}
+
+// MARK: - Starting context card (Desktop `ProviderContextPanel` parity)
+
+struct ProviderContextMeasurementDTO: Decodable, Equatable {
+  let firstTurnTokens: Int
+  let sampleCount: Int
+  let since: String?
+  let scope: String?
+}
+
+struct ProviderContextItemDTO: Decodable, Equatable, Identifiable {
+  let id: String
+  let owner: String
+  let kind: String
+  let label: String
+  let source: String?
+  let path: String?
+  let setIn: String?
+  let tokens: Int?
+  let sizeKind: String
+  let timing: String
+  let detail: String?
+  let children: [ProviderContextItemDTO]?
+
+  var startingTokens: Int {
+    timing == "on-demand" ? 0 : (tokens ?? 0)
+  }
+
+  var formattedTokens: String {
+    guard let tokens, sizeKind != "unknown" else { return "—" }
+    let formatted = adeUsageCompact(tokens)
+    return sizeKind == "measured" ? formatted : "≈\(formatted)"
+  }
+
+  var timingLabel: String? {
+    switch timing {
+    case "chat-start": return "Chat start"
+    case "on-demand": return "When used"
+    default: return nil
+    }
+  }
+}
+
+struct ProviderContextInventoryDTO: Decodable, Equatable {
+  let provider: String
+  let generatedAt: String?
+  let cwd: String?
+  let coverage: String
+  let coverageNote: String?
+  let items: [ProviderContextItemDTO]
+  let listedTokens: Int
+  let measured: ProviderContextMeasurementDTO?
+
+  var totalTokens: Int {
+    measured?.firstTurnTokens ?? listedTokens
+  }
+
+  var formattedTotalTokens: String {
+    let value = adeUsageCompact(totalTokens)
+    return measured != nil ? value : "≈\(value)"
+  }
+
+  /// Counts distinct files contributing to starting context (mirrors Desktop `contextFileCount`).
+  var fileCount: Int {
+    var paths = Set<String>()
+    func visit(_ item: ProviderContextItemDTO) {
+      let hasChildren = !(item.children ?? []).isEmpty
+      let isDirectory = item.kind == "skills"
+        || (provider == "claude" && item.kind == "plugin")
+        || (item.kind != "instructions" && hasChildren)
+      if let path = item.path, !path.isEmpty, !isDirectory {
+        paths.insert(path)
+      }
+      for child in item.children ?? [] { visit(child) }
+    }
+    for item in items { visit(item) }
+    return paths.count
+  }
+
+  static func ownerLabel(_ owner: String, providerLabel: String) -> String {
+    switch owner {
+    case "harness": return "\(providerLabel) itself"
+    case "ade": return Brand.name
+    case "user": return "Your setup"
+    case "project": return "This project"
+    default: return owner.capitalized
+    }
+  }
+
+  static let ownerOrder = ["harness", "ade", "user", "project"]
+}
+
+/// Fetches and caches `ai.getProviderContextInventory` for one `(computerId, providerId)` pair.
+/// Suppresses cleanly on unsupported or legacy-refusal (`"Choose Claude Code."`) hosts.
+@MainActor
+final class ProviderContextInventoryStore: ObservableObject {
+  enum State: Equatable {
+    case idle
+    case loading
+    case loaded(ProviderContextInventoryDTO)
+    case unsupported
+    case failed(String)
+  }
+
+  private static var cache: [String: ProviderContextInventoryDTO] = [:]
+  @Published private(set) var state: State = .idle
+
+  func load(providerId: String, computerId: String, host: ProviderAccountsHost?, force: Bool = false) async {
+    let cacheKey = "\(computerId)|\(providerId)"
+    guard let host, host.providerAccountsConnected else {
+      if let cached = Self.cache[cacheKey] {
+        state = .loaded(cached)
+      } else {
+        state = .unsupported
+      }
+      return
+    }
+    guard host.supportsProviderAccountsAction("ai.getProviderContextInventory") else {
+      state = .unsupported
+      return
+    }
+    if !force, let cached = Self.cache[cacheKey] {
+      state = .loaded(cached)
+      return
+    }
+    state = .loading
+    do {
+      let raw = try await host.runProviderAccountsCommand("ai.getProviderContextInventory", args: ["provider": providerId])
+      if raw is NSNull {
+        state = .unsupported
+        return
+      }
+      let data = try JSONSerialization.data(withJSONObject: raw)
+      let decoded = try JSONDecoder().decode(ProviderContextInventoryDTO.self, from: data)
+      Self.cache[cacheKey] = decoded
+      state = .loaded(decoded)
+    } catch {
+      if isUnsupportedProviderActionError(error) {
+        state = .unsupported
+      } else {
+        state = .failed(signInFailureMessage(error))
+      }
+    }
+  }
+}
+
+/// Read-only collapsible "Starting context" card (Desktop `ProviderContextPanel` parity).
+/// Hidden automatically on unsupported hosts and legacy `<= v1.2.157` refusals.
+struct SettingsProviderStartingContextSection: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  let providerId: String
+  let providerLabel: String
+  let computerId: String
+  let host: ProviderAccountsHost
+  @StateObject private var store = ProviderContextInventoryStore()
+  @State private var expanded = false
+
+  private var taskToken: String {
+    "\(computerId)|\(providerId)|\(ObjectIdentifier(host))|\(host.providerAccountsConnected)"
+  }
+
+  var body: some View {
+    Group {
+      switch store.state {
+      case .idle, .unsupported:
+        EmptyView()
+      case .loading:
+        ADESettingsRows {
+          ADESettingsLoadingRow(title: "Checking starting context…")
+        }
+      case .failed(let message):
+        ADESettingsSection("Starting context", symbol: "square.stack.3d.up", tint: .slate) {
+          ADESettingsNotice(
+            message: "Couldn't read starting context. \(message)",
+            tone: .warn,
+            actionTitle: "Try again",
+            action: {
+              Task { await store.load(providerId: providerId, computerId: computerId, host: host, force: true) }
+            }
+          )
+        }
+      case .loaded(let inventory):
+        loadedCard(inventory)
+      }
+    }
+    .task(id: taskToken) {
+      await store.load(providerId: providerId, computerId: computerId, host: host)
+    }
+  }
+
+  private func loadedCard(_ inventory: ProviderContextInventoryDTO) -> some View {
+    let files = inventory.fileCount
+    let summary = "\(files) \(files == 1 ? "file" : "files") · \(inventory.formattedTotalTokens) tokens"
+    return ADESettingsRows {
+      DisclosureGroup(isExpanded: $expanded) {
+        VStack(alignment: .leading, spacing: 12) {
+          HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("\(inventory.formattedTotalTokens) tokens")
+                .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                .foregroundStyle(ADEColor.textPrimary)
+              if let note = inventory.coverageNote, !note.isEmpty {
+                Text(note)
+                  .font(.system(size: 12))
+                  .foregroundStyle(ADEColor.textSecondary)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+            }
+            Spacer(minLength: 8)
+            Button {
+              Task { await store.load(providerId: providerId, computerId: computerId, host: host, force: true) }
+            } label: {
+              Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(ADEKitButtonStyle())
+            .accessibilityLabel("Refresh starting context")
+          }
+
+          ForEach(ProviderContextInventoryDTO.ownerOrder, id: \.self) { owner in
+            let ownerItems = inventory.items.filter { $0.owner == owner }
+            if !ownerItems.isEmpty {
+              VStack(alignment: .leading, spacing: 6) {
+                Text(ProviderContextInventoryDTO.ownerLabel(owner, providerLabel: providerLabel))
+                  .font(.system(size: 12, weight: .semibold))
+                  .foregroundStyle(ADEColor.textMuted)
+                ForEach(ownerItems) { item in
+                  contextItemRow(item)
+                }
+              }
+            }
+          }
+        }
+        .padding(.top, 8)
+      } label: {
+        HStack(spacing: 10) {
+          ADESettingsIconTile(symbol: "square.stack.3d.up", tint: .slate, size: 28)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Starting context")
+              .font(.system(size: 15, weight: .medium))
+              .foregroundStyle(ADEColor.textPrimary)
+            Text(summary)
+              .font(.system(size: 12.5))
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+        }
+      }
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 10)
+    }
+  }
+
+  private func contextItemRow(_ item: ProviderContextItemDTO) -> some View {
+    HStack(alignment: .top, spacing: 8) {
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 6) {
+          Text(item.label)
+            .font(.system(size: 13.5, weight: .medium))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(2)
+          if let count = item.children?.count, count > 0 {
+            Text("\(count)")
+              .font(.adeMono(10.5, weight: .medium))
+              .foregroundStyle(ADEColor.textMuted)
+          }
+        }
+        if let source = item.source, !source.isEmpty {
+          Text(streamerMode ? StreamerMode.homePath(source) : source)
+            .font(.adeMono(11))
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+        if let detail = item.detail, !detail.isEmpty {
+          Text(detail)
+            .font(.system(size: 11.5))
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+
+      VStack(alignment: .trailing, spacing: 2) {
+        Text(item.formattedTokens)
+          .font(.adeMono(11.5, weight: .medium))
+          .foregroundStyle(ADEColor.textSecondary)
+        if let timing = item.timingLabel {
+          Text(timing)
+            .font(.system(size: 10.5))
+            .foregroundStyle(ADEColor.textMuted)
+        }
+      }
+    }
+    .padding(.vertical, 2)
+  }
 }
 
 // MARK: - The maker's banner (desktop `providerBrand.tsx`, `ProviderHero.tsx`)

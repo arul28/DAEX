@@ -45,7 +45,8 @@ describe("Antigravity sign-in", () => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-login-"));
     vi.spyOn(os, "homedir").mockReturnValue(home);
     vi.spyOn(os, "tmpdir").mockReturnValue(home);
-    vi.spyOn(auth, "inspectAntigravityCredentials").mockResolvedValue({ method: null, authenticated: false, verified: false, authUnknown: true });
+    vi.spyOn(auth, "probeAntigravityKeyringStatus").mockResolvedValue("absent");
+    vi.spyOn(auth, "inspectAntigravityCredentials").mockResolvedValue({ method: null, effectiveMethod: null, authenticated: false, verified: false, authUnknown: true });
     fs.mkdirSync(auth.antigravityCliDir(), { recursive: true });
     settings = path.join(auth.antigravityCliDir(), "settings.json");
     child = childProcess();
@@ -70,6 +71,40 @@ describe("Antigravity sign-in", () => {
     return { flowId: state.flowId!, args: fake.spawn.mock.calls[0]![1], env: fake.spawn.mock.calls[0]![2].env as NodeJS.ProcessEnv };
   }
 
+  it("reports a locked key store as unknown, retries on unlock, and keeps Google labels off key logins", async () => {
+    vi.mocked(auth.inspectAntigravityCredentials).mockRestore();
+    vi.stubEnv("GEMINI_API_KEY", "");
+    vi.stubEnv("ADE_API_KEY_STORE_DISABLE_KEYCHAIN", "1");
+    vi.stubEnv("ADE_HOME", home);
+    let locked = true;
+    const getSync = vi.fn((key: string) => {
+      if (locked && key.includes("antigravity-gemini")) throw new Error("locked");
+      return null;
+    });
+    initApiKeyStore(home, { credentialStore: {
+      getSync, setSync() {}, deleteSync() {},
+      async get(key) { return getSync(key); }, async set() {}, async delete() {},
+    } });
+    fs.writeFileSync(path.join(auth.antigravityCliDir(), auth.ANTIGRAVITY_TOKEN_FILE), JSON.stringify({ id_token_email: "old@example.test" }));
+    const writeMethod = (type: string) => {
+      fs.writeFileSync(settings, JSON.stringify({ auth: { type } }));
+      fs.utimesSync(settings, 100, 100);
+    };
+    writeMethod("oauth-personal");
+    expect(await getAntigravitySignInState()).toMatchObject({ signedIn: true, accountEmail: "old@example.test", accountEmailPending: false });
+    writeMethod("gemini-api-key");
+    expect(await auth.inspectAntigravityCredentials({}, { cachedKeysOnly: true })).toMatchObject({ authUnknown: true });
+    expect(getSync).not.toHaveBeenCalled();
+    expect(await getAntigravitySignInState()).toMatchObject({
+      signedIn: false, authUnknown: true, effectiveMethod: "gemini-api-key", accountEmail: null, accountEmailPending: false,
+    });
+    locked = false;
+    const missing = await getAntigravitySignInState();
+    expect(missing.authUnknown).toBeUndefined();
+    expect(missing.signedIn).toBe(false);
+    expect(fake.spawn).not.toHaveBeenCalled();
+  });
+
   it("reads back the latest Agent Platform key after saving and replacing it", async () => {
     vi.stubEnv("ADE_HOME", home);
     vi.stubEnv("ADE_API_KEY_STORE_DISABLE_KEYCHAIN", "1");
@@ -90,6 +125,57 @@ describe("Antigravity sign-in", () => {
       expect(auth.storedAntigravityAgentPlatformKey()).toBe(apiKey);
     }
     expect(listApiCredentials(auth.ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL)).toHaveLength(1);
+  });
+
+  it("selects a saved Gemini key at new-chat launch only after ruling out a Google login", async () => {
+    vi.mocked(auth.inspectAntigravityCredentials).mockRestore();
+    const spawn = await import("../shared/offThreadSpawn");
+    vi.spyOn(spawn, "execFileAuto").mockResolvedValue({ exitCode: process.platform === "win32" ? 0 : 44,
+      timedOut: false, stdout: "", stderr: "", error: null });
+    vi.stubEnv("ADE_HOME", home);
+    vi.stubEnv("GEMINI_API_KEY", "");
+    const keys = await import("./apiKeyStore");
+    vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("saved-gemini");
+    const { prepareAntigravityNewChat } = await import("../providerLogins/providerLoginApply");
+    auth.invalidateAntigravityAuthCache();
+    const token = path.join(auth.antigravityCliDir(), auth.ANTIGRAVITY_TOKEN_FILE);
+    fs.writeFileSync(token, "google");
+    await prepareAntigravityNewChat();
+    expect(fs.existsSync(settings)).toBe(false);
+    fs.unlinkSync(token);
+    const summary = vi.spyOn(keys, "getApiCredentialSummary");
+    const row = { provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store" as const,
+      createdAt: "", updatedAt: "" };
+    summary.mockReturnValue({ ...row, useWhenSignedOut: false });
+    await prepareAntigravityNewChat();
+    expect(fs.existsSync(settings)).toBe(false);
+    summary.mockReturnValue({ ...row, rejectedAt: new Date().toISOString() });
+    await prepareAntigravityNewChat();
+    expect(fs.existsSync(settings)).toBe(false);
+    await prepareAntigravityNewChat(true);
+    expect(fs.existsSync(settings)).toBe(false);
+    summary.mockReturnValue({ ...row, useWhenSignedOut: false });
+    await prepareAntigravityNewChat(true);
+    expect(auth.readAntigravitySettings().method).toBe("gemini-api-key");
+    fs.unlinkSync(settings);
+    summary.mockReturnValue(row);
+    await prepareAntigravityNewChat();
+    expect(auth.readAntigravitySettings().method).toBe("gemini-api-key");
+    expect(auth.antigravityCredentialEnv({}, "gemini-api-key")).toEqual({ GEMINI_API_KEY: "saved-gemini" });
+    expect(fs.readFileSync(settings, "utf8")).not.toContain("saved-gemini");
+    auth.invalidateAntigravityAuthCache();
+  });
+
+  it("switches back from a saved Gemini key to existing Google credentials without opening a login", async () => {
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "gemini-api-key" } }));
+    const credentials = await import("./providerCredentialSources");
+    vi.spyOn(credentials, "probeMacosLoginKeychainUnlockState").mockResolvedValue("unlocked");
+    vi.mocked(auth.probeAntigravityKeyringStatus).mockResolvedValue("present");
+    await startAntigravitySignIn({ method: "oauth-personal", transport: "paste" });
+    await vi.waitFor(async () => expect((await getAntigravitySignInState()).phase).toBe("succeeded"));
+    expect(fake.spawn).not.toHaveBeenCalled();
+    expect(fake.probe).toHaveBeenCalledOnce();
+    expect(auth.readAntigravitySettings().method).toBe("oauth-personal");
   });
 
   it("lets agy own loopback and verifies on exit without a paste, switching only auth.type", async () => {

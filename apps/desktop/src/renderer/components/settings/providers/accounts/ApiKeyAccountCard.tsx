@@ -1,0 +1,304 @@
+/**
+ * An API key in the Accounts box, drawn like an account: the key new chats can
+ * use, a key that is on the account but not on this computer yet, and a key
+ * the computer's environment supplies.
+ */
+import { useId, useState, type ReactNode } from "react";
+import { Key, Plus, X } from "@phosphor-icons/react";
+import { BRAND } from "../../../../../shared/brand";
+import { providerKeyEligible } from "../../../../../shared/types/apiCredentials";
+import { confirmDialog } from "../../../ui/dialog";
+import { Banner } from "../../../ui/notice/Banner";
+import { NoticeBadge } from "../../../ui/notice/NoticeParts";
+import type { NoticeTone } from "../../../ui/notice/noticeTones";
+import { useIntegrationScopes } from "../../integrations/useIntegrationScopes";
+import { AddApiKeySheet, type ApiKeyDraft } from "../keys/AddApiKeySheet";
+import { KeyTestStatus, TestConnectionButton, useKeyConnectionTest } from "../keys/KeyConnectionTest";
+import { ApiKeySheetView } from "../keys/ProviderApiKeySheet";
+import { endpointHost, providerKeySpec, resolveKeyEnvVar } from "../keys/providerKeySpecs";
+import { keyWhereLabel, rejectionText, savedKeyIsHere, useKeySuggestionDismissed, whereWith, type ProviderKeyState } from "../keys/useAccountProviderKeys";
+import { providerActionMessage } from "../providerErrorMessage";
+import type { MachineFirstSettingsProvider } from "../providerPageModel";
+
+/** The shared frame of a card that stands for a way to sign in rather than one of the registry's accounts. */
+export function SignInCard({ name, mask = false, tail, inUse = false, badge, badgeTone = "accent", tags, muted = false, icon, onSelect, blockedReason, busy = false, actions, children }: {
+  name: ReactNode;
+  /** The name is an email. */
+  mask?: boolean;
+  tail?: string | null;
+  inUse?: boolean;
+  /** "New chats" when new chats start here. */
+  badge?: string | null;
+  badgeTone?: NoticeTone;
+  tags?: ReactNode;
+  muted?: boolean;
+  icon?: ReactNode;
+  /** The card is a choice: a click anywhere on it, or its Use button. */
+  onSelect?: (() => void) | null;
+  /** Why it can't be chosen now. The card stays, dimmed. */
+  blockedReason?: string | null;
+  busy?: boolean;
+  actions?: ReactNode;
+  children?: ReactNode;
+}) {
+  const reasonId = useId();
+  const choose = onSelect && !blockedReason && !busy ? onSelect : null;
+  return (
+    <div
+      role="group"
+      className="ade-pv-signcard"
+      data-in-use={inUse || undefined}
+      data-muted={muted || undefined}
+      data-blocked={blockedReason ? "true" : undefined}
+      data-tone={badge && badgeTone === "warning" ? "warning" : undefined}
+      data-choice={choose ? "true" : undefined}
+      aria-describedby={blockedReason ? reasonId : undefined}
+      title={blockedReason ?? undefined}
+      onClick={choose ? (event) => {
+        if (!(event.target as HTMLElement).closest("button, input, a, [role='menu']")) choose();
+      } : undefined}
+    >
+      <div className="ade-pv-signcard-head">
+        <span className="ade-pv-signcard-id">
+          {icon}
+          <strong data-ph-mask={mask ? "" : undefined}>{name}</strong>
+          {tail ? <code data-ph-mask="" data-streamer-private="">{tail}</code> : null}
+          {badge ? <NoticeBadge tone={badgeTone}>{badge}</NoticeBadge> : null}
+        </span>
+        {onSelect ? (
+          <button type="button" className="kit-btn" data-size="sm" aria-disabled={choose ? undefined : true}
+            aria-describedby={blockedReason ? reasonId : undefined} title={blockedReason ?? undefined}
+            onClick={() => choose?.()}>
+            {busy ? "Switching…" : "Use"}
+          </button>
+        ) : null}
+        {actions}
+      </div>
+      {tags ? <div className="ade-pv-signcard-tags">{tags}</div> : null}
+      {children}
+      {blockedReason ? <span id={reasonId} className="ade-pv-signcard-reason">{blockedReason}</span> : null}
+    </div>
+  );
+}
+
+/**
+ * Opens the key sheet from a header, a card or a sign-in. `placeName`: the
+ * place in a sentence. `onSaved`: whether the place has the key now, and
+ * whether new chats start on it without a person picking it.
+ */
+export function useApiKeySheet(keys: ProviderKeyState | null, placeName: string, onSaved?: (here: boolean, automatic: boolean) => void) {
+  const [open, setOpen] = useState<"key" | "replace" | "endpoint" | null>(null);
+  if (!keys) return { open: () => undefined, replace: () => undefined, element: null };
+  const spec = providerKeySpec(keys.provider);
+  // A gateway key belongs to one computer; the account's key has no endpoint.
+  const endpoints = spec.endpoint !== null && keys.place.kind !== "cloud";
+  const saveEndpointKey = async (draft: ApiKeyDraft) => {
+    const envVar = resolveKeyEnvVar(spec, draft.baseUrl);
+    await window.ade.apiCredentials.store({
+      provider: spec.credentialProvider, label: draft.label, key: draft.key,
+      ...(envVar ? { envVar } : {}),
+      ...(draft.baseUrl ? { baseUrl: draft.baseUrl } : {}),
+      ...(draft.models.length ? { models: draft.models } : {}),
+    }, keys.pin);
+    await keys.reload();
+    onSaved?.(keys.saved?.here === true, keys.saved !== null && providerKeyEligible(keys.saved));
+    setOpen(null);
+  };
+  return {
+    open: () => setOpen("key"),
+    /** Opens on the field for a new key. */
+    replace: () => setOpen("replace"),
+    element: open === "key" || open === "replace" ? (
+      <ApiKeySheetView keys={keys} placeName={placeName} startReplacing={open === "replace"} onClose={() => setOpen(null)}
+        onSaved={(saved) => onSaved?.(savedKeyIsHere(keys.place, saved), providerKeyEligible(saved))}
+        onDeleted={() => onSaved?.(false, false)}
+        onCustomEndpoint={endpoints ? () => setOpen("endpoint") : undefined} />
+    ) : open === "endpoint" ? (
+      <AddApiKeySheet spec={spec} providerLabel={keys.spec.name.replace(/ API key$/, "")} modelListPin={keys.pin} onSave={saveEndpointKey} onClose={() => setOpen(null)} />
+    ) : null,
+  };
+}
+
+/** "Add API key" in the header. Gone once the place has the key: its card has Manage. */
+export function AddApiKeyButton({ keys, onOpen }: { keys: ProviderKeyState; onOpen: () => void }) {
+  if (keys.loading || keys.saved?.here) return null;
+  return (
+    <button type="button" className="kit-btn" data-size="sm" onClick={onOpen}>
+      <Plus size={11} weight="bold" /> Add API key
+    </button>
+  );
+}
+
+/** The key the place has: whether new chats use it, where else it is, and Manage. A key the provider refused is never the one in use. */
+export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = false, onSelect, onManage, onReplace, note = "Billed per use" }: {
+  keys: ProviderKeyState;
+  inUse: boolean;
+  blockedReason?: string | null;
+  busy?: boolean;
+  /** Null where there is nothing to choose (DAEX Cloud as a whole, or the key is in use). */
+  onSelect: (() => void) | null;
+  onManage: () => void;
+  onReplace: () => void;
+  note?: string;
+}) {
+  const { machines } = useIntegrationScopes({ enabled: keys.saved?.where != null });
+  const test = useKeyConnectionTest(keys);
+  const { saved, place } = keys;
+  if (!saved?.here) return null;
+  const rejected = saved.rejectedAt !== null;
+  const active = inUse && !rejected;
+  const manual = !rejected && !active && !saved.useWhenSignedOut && !saved.endpoint;
+  return (
+    <SignInCard
+      name={saved.label}
+      tail={saved.maskedTail}
+      icon={<Key size={14} aria-hidden />}
+      inUse={active}
+      badge={rejected ? "Key rejected" : active ? "New chats" : manual ? "Manual only" : null}
+      badgeTone={rejected ? "warning" : active ? "accent" : "neutral"}
+      busy={busy}
+      onSelect={active ? null : onSelect}
+      blockedReason={!onSelect || active ? null
+        : rejected ? "Test or replace this key before you use it for new chats."
+          : saved.endpoint ? "A key with its own endpoint can't be the one new chats use." : blockedReason}
+      tags={(
+        <>
+          <span className="kit-tag" data-ph-mask="">{saved.where ? keyWhereLabel(saved.where, machines) : place.kind === "cloud-computer" ? "Only this cloud computer" : "Only this computer"}</span>
+          {saved.endpoint ? <span className="kit-tag">{endpointHost(saved.endpoint)}</span> : null}
+          <span className="ade-pv-signcard-note">{rejected ? "New chats don't use it" : manual ? "Used only when you choose it" : note}</span>
+          {saved.otherKeyWhere ? <span className="ade-pv-signcard-note">Your account has a different key.</span> : null}
+        </>
+      )}
+      actions={<button type="button" className="kit-btn" data-size="sm" aria-label={`Manage ${saved.label}`} onClick={onManage}>Manage</button>}
+    >
+      {rejected ? (
+        <div className="ade-pv-signcard-rejected">
+          {test.result ? null : <span className="ade-pv-signcard-note">{rejectionText(saved.rejectedReason)}</span>}
+          <TestConnectionButton test={test} blockedReason={saved.testable ? null : "Only a computer that uses this key can test it."} />
+          <button type="button" className="kit-btn" data-size="sm" onClick={onReplace}>Replace key</button>
+        </div>
+      ) : null}
+      <KeyTestStatus result={test.result} />
+    </SignInCard>
+  );
+}
+
+/** Whether a place offers the account's key: it doesn't have it, and nobody hid the offer. `placeId`: a machine id, or the cloud. */
+export function useKeySuggestion(keys: ProviderKeyState | null, provider: MachineFirstSettingsProvider, placeId: string) {
+  const { dismissed, dismiss } = useKeySuggestionDismissed(provider, placeId);
+  const saved = keys?.saved;
+  return { shown: Boolean(saved && !saved.here && saved.where) && !dismissed && keys?.place.kind !== "cloud-computer", dismiss };
+}
+
+/** A key on the account that this place does not have: one click adds the place, × hides the offer here. */
+export function ApiKeySuggestionCard({ keys, onDismiss, placeName, onManage, onAdded }: {
+  keys: ProviderKeyState;
+  onDismiss: () => void;
+  placeName: string;
+  onManage: () => void;
+  onAdded?: () => void;
+}) {
+  const { machines } = useIntegrationScopes({ enabled: keys.saved?.where != null });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const { saved, place } = keys;
+  if (!saved?.where) return null;
+  const rejected = saved.rejectedAt !== null;
+  // "All computers" never reaches a computer that is kept separate; the list has to name it.
+  const byNameOnly = saved.where.mode !== "only" && machines.some((entry) => entry.key === place.whereKey && entry.keptSeparate);
+  const addHere = async () => {
+    // With no name for this computer yet, the list of computers is the way to add it.
+    if (!place.whereKey) return onManage();
+    setBusy(true);
+    setError(null);
+    try {
+      await keys.setWhere(whereWith(saved.where!, place.whereKey));
+      onAdded?.();
+    } catch (err) {
+      setError(providerActionMessage(err, `The key could not be added to ${placeName}.`));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <SignInCard
+      muted
+      name={saved.label}
+      tail={saved.maskedTail}
+      icon={<Key size={14} aria-hidden />}
+      badge={rejected ? "Key rejected" : null}
+      badgeTone="warning"
+      tags={<span className="ade-pv-signcard-note" data-ph-mask="">Saved for: {keyWhereLabel(saved.where, machines)}</span>}
+      actions={(
+        <>
+          {byNameOnly || rejected
+            ? <button type="button" className="kit-btn" data-size="sm" onClick={onManage}>Manage</button>
+            : <button type="button" className="kit-btn" data-size="sm" disabled={busy} onClick={() => void addHere()}>{busy ? "Adding…" : "Use here"}</button>}
+          <button type="button" className="kit-icon-btn" aria-label={`Hide ${saved.label} on ${placeName}`} title="Hide" onClick={onDismiss}><X size={12} weight="bold" /></button>
+        </>
+      )}
+    >
+      {rejected ? <span className="ade-pv-signcard-note">{rejectionText(saved.rejectedReason)} Replace it before you use it here.</span> : byNameOnly ? <span className="ade-pv-signcard-note">{`You keep ${placeName} separate. To use the key here, set it to Only and pick this computer.`}</span> : null}
+      {error ? <Banner layout="inline" model={{ id: "provider-key-use-here", tone: "error", title: error }} /> : null}
+    </SignInCard>
+  );
+}
+
+/** A key or token the computer's environment supplies. DAEX shows it and can't change it. */
+export function EnvironmentKeyCard({ name, envVar, tail, inUse, onSelect = null, blockedReason = null }: {
+  name: string;
+  envVar?: string | null;
+  tail?: string | null;
+  inUse: boolean;
+  onSelect?: (() => void) | null;
+  blockedReason?: string | null;
+}) {
+  return (
+    <SignInCard name={name} tail={tail} icon={<Key size={14} aria-hidden />} inUse={inUse} badge={inUse ? "New chats" : null}
+      onSelect={inUse ? null : onSelect} blockedReason={inUse ? null : blockedReason}
+      tags={(
+        <>
+          <span className="kit-tag">Set outside {BRAND.NAME}</span>
+          {envVar ? <code className="ade-pv-signcard-note">{envVar}</code> : null}
+        </>
+      )}
+    />
+  );
+}
+
+/** Another key this computer holds: one with its own endpoint, or a second key from an earlier version. */
+export function ExtraKeyCards({ keys, placeName, onChanged }: { keys: ProviderKeyState; placeName: string; onChanged?: () => void }) {
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <>
+      {keys.extra.map((entry) => (
+        <SignInCard key={entry.credentialId} name={entry.label} tail={entry.maskedTail} icon={<Key size={14} aria-hidden />}
+          badge={entry.rejectedAt ? "Key rejected" : null} badgeTone="warning"
+          tags={(
+            <>
+              <span className="kit-tag">Extra key</span>
+              {entry.baseUrl ? <span className="kit-tag">{endpointHost(entry.baseUrl)}</span> : null}
+            </>
+          )}
+          actions={(
+            <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" data-tone="crit" aria-label={`Delete ${entry.label}`}
+              onClick={() => void confirmDialog({
+                title: "Delete this key?",
+                message: `${entry.label} is deleted from ${placeName}. Chats that use it stop until you choose another account or key.`,
+                confirmLabel: "Delete key",
+                destructive: true,
+              }).then(async (ok) => {
+                if (!ok) return;
+                setError(null);
+                await keys.removeExtra(entry);
+                onChanged?.();
+              }).catch((err: unknown) => setError(providerActionMessage(err, "That key could not be deleted.")))}>
+              Delete
+            </button>
+          )}
+        />
+      ))}
+      {error ? <Banner layout="inline" model={{ id: "provider-extra-key-error", tone: "error", title: error }} /> : null}
+    </>
+  );
+}

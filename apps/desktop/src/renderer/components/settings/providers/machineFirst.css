@@ -146,3 +146,66 @@ button.ade-pv-lane-row:hover,
   .ade-pv-cloud-lanes .ade-pv-lane-row { flex-wrap: wrap; gap: 6px; }
   .ade-pv-lane-auth { order: 2; width: 100%; max-width: none; padding-left: 23px; }
 }
+
+/* The Accounts box: a card for each way to sign in that is not a registry account (an API key, Antigravity's login). */
+.ade-pv-signcards { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); }
+.ade-pv-signcards:empty { display: none; }
+.ade-pv-signcard {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--kit-card-edge);
+  border-radius: 12px;
+  background: var(--kit-card-bg);
+}
+.ade-pv-signcard[data-in-use] {
+  border-color: color-mix(in srgb, var(--color-accent) 38%, transparent);
+  background: color-mix(in srgb, var(--color-accent) 5%, transparent);
+}
+.ade-pv-signcard[data-muted] { border-style: dashed; background: none; }
+.ade-pv-signcard[data-muted] .ade-pv-signcard-id { color: var(--kit-text-2); }
+/* The reason and Manage stay readable; only the choice is dimmed. */
+.ade-pv-signcard[data-blocked] .ade-pv-signcard-id,
+.ade-pv-signcard button[aria-disabled="true"],
+.ade-pv-cloud-lanes button[aria-disabled="true"] { opacity: .55; }
+.ade-pv-signcard button[aria-disabled="true"],
+.ade-pv-cloud-lanes button[aria-disabled="true"] { cursor: not-allowed; }
+/* A refused key: the warning is not dimmed with the choice. */
+.ade-pv-signcard[data-tone="warning"] { border-color: color-mix(in srgb, var(--color-warning) 34%, transparent); }
+.ade-pv-signcard[data-tone="warning"] .ade-pv-signcard-id { opacity: 1; }
+.ade-pv-signcard-rejected { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ade-pv-signcard-rejected > span { flex: 1 1 180px; }
+.ade-pv-signcard[data-choice] { cursor: pointer; }
+.ade-pv-signcard[data-choice]:hover { background: color-mix(in srgb, var(--color-fg) 5%, transparent); }
+.ade-pv-signcard-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 26px; }
+.ade-pv-signcard-id { display: flex; flex: 1 1 150px; align-items: center; gap: 7px; min-width: 0; color: var(--color-fg); }
+.ade-pv-signcard-id > svg { flex: none; color: var(--kit-text-2); }
+.ade-pv-signcard-id strong { overflow: hidden; font-size: 13px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.ade-pv-signcard-id code { flex: none; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--kit-text-2); }
+.ade-pv-signcard-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.ade-pv-signcard-note, .ade-pv-signcard-reason { min-width: 0; font-size: 12px; line-height: 1.45; color: var(--kit-text-2); overflow-wrap: anywhere; }
+.ade-pv-signin-line { display: inline-flex; align-items: center; gap: 6px; }
+.ade-pv-signin-more { display: grid; gap: 10px; justify-items: start; }
+.ade-pv-signin-more > form, .ade-pv-signin-more > div { width: 100%; }
+.ade-pv-signin-more [aria-expanded="true"] svg { transform: rotate(180deg); }
+
+/* DAEX Cloud: rows that are not awake are folded into a group. */
+.ade-pv-lane-group { display: grid; gap: 8px; }
+.ade-pv-lane-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 4px;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  color: var(--kit-text-2);
+  border-radius: var(--radius-md);
+}
+.ade-pv-lane-group-head:hover { color: var(--color-fg); }
+.ade-pv-lane-group-head[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.ade-pv-cloud-lanes .kit-card p { margin: 0; font-size: 12px; }

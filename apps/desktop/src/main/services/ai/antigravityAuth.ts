@@ -36,7 +36,7 @@ import {
 } from "../../../shared/types/config";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
-import { getApiCredentialKey } from "./apiKeyStore";
+import { getApiCredentialKey, getApiKeyStoreStatus, peekDefaultApiCredentialPresent } from "./apiKeyStore";
 import { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, ANTIGRAVITY_GEMINI_KEY_CREDENTIAL } from "../../../shared/types/apiCredentials";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { windowsPowerShellCommand } from "../shared/processExecution";
@@ -115,26 +115,11 @@ function parseSettingsJson(raw: string): unknown {
 }
 
 type SettingsRead = { method: AntigravityAuthMethod | null; gcpProject: string | null; gcpLocation: string | null };
-let settingsCache: { file: string; mtimeMs: number; size: number; value: SettingsRead } | null = null;
 
-/**
- * `auth.type` and the `gcp` block from the agent's settings.json. Synchronous
- * and cached on the file's mtime, because spawn plans read it: one `stat` per
- * call, one read per change.
- */
-export function readAntigravitySettings(_env: NodeJS.ProcessEnv = process.env): SettingsRead {
-  const file = path.join(antigravityCliDir(), "settings.json");
+/** Read the current bytes even when an editor preserved the size and timestamp. */
+export function readAntigravitySettings(_env: NodeJS.ProcessEnv = process.env, homeDir?: string): SettingsRead {
+  const file = path.join(antigravityCliDir(homeDir), "settings.json");
   const empty: SettingsRead = { method: null, gcpProject: null, gcpLocation: null };
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(file);
-  } catch {
-    return empty;
-  }
-  if (settingsCache && settingsCache.file === file && settingsCache.mtimeMs === stat.mtimeMs && settingsCache.size === stat.size) {
-    return settingsCache.value;
-  }
-  let value = empty;
   try {
     const parsed = parseSettingsJson(fs.readFileSync(file, "utf8")) as {
       auth?: { type?: unknown };
@@ -146,16 +131,14 @@ export function readAntigravitySettings(_env: NodeJS.ProcessEnv = process.env): 
     // `auth.type` says (verified 1.5.6). The agent still accepts the legacy
     // `vertex-ai` spelling of Agent Platform.
     const method = settingsUseGeminiProvider(parsed) ? "gemini-api-key" : rawType === "vertex-ai" ? "agent-platform" : rawType;
-    value = {
+    return {
       method: isAntigravityAuthMethod(method) ? method : null,
       gcpProject: typeof parsed?.gcp?.project === "string" && parsed.gcp.project.trim() ? parsed.gcp.project.trim() : null,
       gcpLocation: typeof parsed?.gcp?.location === "string" && parsed.gcp.location.trim() ? parsed.gcp.location.trim() : null,
     };
   } catch {
-    value = empty;
+    return empty;
   }
-  settingsCache = { file, mtimeMs: stat.mtimeMs, size: stat.size, value };
-  return value;
 }
 
 // ── ADE-owned settings (never the agent's file) ─────────────────────────────
@@ -388,7 +371,7 @@ export function hasAntigravityKeyringProbe(
 export function probeAntigravityKeyringStatus(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-  { freshAbsence = false }: { freshAbsence?: boolean } = {},
+  { freshAbsence = false, fresh = false }: { freshAbsence?: boolean; fresh?: boolean } = {},
 ): Promise<AntigravityKeyringStatus> {
   const probe = keyringPresenceProbe(platform, env);
   const key = platform === "linux" ? `linux:${env.DBUS_SESSION_BUS_ADDRESS?.trim() || env.XDG_RUNTIME_DIR}` : platform;
@@ -396,7 +379,7 @@ export function probeAntigravityKeyringStatus(
     keyringCache = null;
     return Promise.resolve("unavailable");
   }
-  if (keyringCache?.key === key && Date.now() < keyringCache.until && !(freshAbsence && keyringCache.status === "absent")) return Promise.resolve(keyringCache.status);
+  if (!fresh && keyringCache?.key === key && Date.now() < keyringCache.until && !(freshAbsence && keyringCache.status === "absent")) return Promise.resolve(keyringCache.status);
   if (keyringInFlight?.key === key) return keyringInFlight.result;
   const generation = keyringGeneration;
   const result: Promise<AntigravityKeyringStatus> = execFileAuto(probe.command, probe.args, { timeoutMs: 2_000, maxBuffer: 512 * 1024, env })
@@ -542,14 +525,9 @@ export function peekAntigravityKeyringPresent(): boolean | null {
   return keyringCache?.status === "present" ? true : keyringCache?.status === "absent" ? false : null;
 }
 
-/**
- * agy reads its own login on macOS and Windows. DAEX checks only whether
- * the item exists. On Linux, "present" also requires an unlocked item, so
- * recheck the lock immediately before asking agy for its account.
- */
+/** Presence only. macOS callers must also check the login keychain lock before starting agy. */
 export async function antigravityKeyringReadsQuietly({ fresh = false }: { fresh?: boolean } = {}): Promise<boolean> {
-  if (fresh && process.platform === "linux" && keyringCache && !keyringInFlight) keyringCache.until = 0;
-  return antigravityKeyringItemExists();
+  return (await probeAntigravityKeyringStatus(process.env, process.platform, { fresh })) === "present";
 }
 
 /** The settings value of a key method, as agy or a user may have written it. */
@@ -585,7 +563,6 @@ export function pointAntigravitySettingsAtGoogle(
   } catch {
     // agy ignores a file it cannot parse, and so does this check.
   }
-  settingsCache = null;
   const method = readAntigravitySettings().method;
   if (method !== "gemini-api-key" && method !== "agent-platform") return "unchanged";
   if (!KEY_METHOD_SETTING.test(raw)) return "failed";
@@ -602,60 +579,78 @@ export function pointAntigravitySettingsAtGoogle(
       if (!current?.isFile() || current.ino !== written.ino || current.mtimeNs !== written.mtimeNs
         || fs.readFileSync(file, "utf8") !== next) return;
       writeFileAtomic(file, raw, { mode, renameOnly: true });
-      settingsCache = null;
     });
   } catch {
     fs.rmSync(temp, { force: true });
     return "failed";
   }
-  settingsCache = null;
   return "switched";
 }
 
-/** The email in the CLI's token file, kept per (mtime, size); never the token itself. */
-let tokenFileEmailCache: { file: string; mtimeMs: number; size: number; email: string | null } | null = null;
+const MAX_TOKEN_BYTES = 256 * 1024;
+let tokenFileEmailCache: { fingerprint: string; email: string | null } | null = null;
 
-/** The `email` claim of a JWT's payload, without checking its signature (a label, not a credential). */
+const EMAIL = /^[a-z0-9!#$%&'*+/=?^_{}|~-]+(?:\.[a-z0-9!#$%&'*+/=?^_{}|~-]+)*@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+/** These are untrusted display labels, never evidence of account ownership. */
+export function normalizeAntigravityEmail(value: unknown): string | null {
+  const email = typeof value === "string" ? value.trim() : "";
+  return email.length <= 254 && email.indexOf("@") <= 64 && EMAIL.test(email) ? email : null;
+}
+
 function jwtEmail(token: unknown): string | null {
   const payload = typeof token === "string" ? token.split(".")[1] : undefined;
   if (!payload) return null;
-  try {
-    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { email?: unknown } | null;
-    return typeof claims?.email === "string" && claims.email.trim() ? claims.email.trim() : null;
-  } catch {
-    return null;
-  }
+  const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { email?: unknown } | null;
+  return normalizeAntigravityEmail(claims?.email);
 }
 
-/**
- * The Google address of the CLI's file-store sign-in (`{ exists, email }`):
- * `id_token_email` (agy on Windows), else the `email` claim of its `id_token`
- * (macOS and Linux). A single plain file stat/read, never the keyring. Only
- * the address is kept, cached on the file's mtime and size; the parsed token
- * goes out of scope here and is never logged.
- */
-export function readAntigravityTokenFileEmail(): { exists: boolean; email: string | null } {
-  const file = path.join(antigravityCliDir(), ANTIGRAVITY_TOKEN_FILE);
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(file);
-  } catch {
+/** agy can leave the old file behind when moving to the unified store. */
+function currentTokenFile(homeDir?: string) {
+  const files = ANTIGRAVITY_TOKEN_FILES.flatMap((name) => {
+    const file = path.join(antigravityCliDir(homeDir), name);
+    try {
+      const stat = fs.statSync(file, { bigint: true });
+      return stat.isFile() ? [{ file, stat }] : [];
+    } catch {
+      return [];
+    }
+  });
+  const latest = files.sort((a, b) => Number(b.stat.mtimeNs - a.stat.mtimeNs))[0];
+  if (!latest) return null;
+  const { file, stat } = latest;
+  return { file, size: stat.size, fingerprint: [file, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].join(":") };
+}
+
+export function antigravityTokenFileFingerprint(): string | null {
+  return currentTokenFile()?.fingerprint ?? null;
+}
+
+/** Read only a bounded file, retaining just the account label. */
+export function readAntigravityTokenFileEmail(homeDir?: string): { exists: boolean; email: string | null } {
+  const token = currentTokenFile(homeDir);
+  if (!token) {
     tokenFileEmailCache = null;
     return { exists: false, email: null };
   }
-  if (tokenFileEmailCache && tokenFileEmailCache.file === file
-    && tokenFileEmailCache.mtimeMs === stat.mtimeMs && tokenFileEmailCache.size === stat.size) {
-    return { exists: true, email: tokenFileEmailCache.email };
-  }
+  const { file, fingerprint, size } = token;
+  if (tokenFileEmailCache?.fingerprint === fingerprint) return { exists: true, email: tokenFileEmailCache.email };
+  if (size > MAX_TOKEN_BYTES) return { exists: true, email: null };
   let email: string | null = null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { id_token_email?: unknown; id_token?: unknown } | null;
-    const direct = typeof parsed?.id_token_email === "string" ? parsed.id_token_email.trim() : "";
-    email = direct || jwtEmail(parsed?.id_token);
+    const fd = fs.openSync(file, "r");
+    try {
+      const buffer = Buffer.alloc(Number(size));
+      const count = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      const parsed = JSON.parse(buffer.toString("utf8", 0, count)) as { id_token_email?: unknown; id_token?: unknown } | null;
+      email = normalizeAntigravityEmail(parsed?.id_token_email) ?? jwtEmail(parsed?.id_token);
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
-    email = null;
+    return { exists: true, email: null };
   }
-  tokenFileEmailCache = { file, mtimeMs: stat.mtimeMs, size: stat.size, email };
+  tokenFileEmailCache = { fingerprint, email };
   return { exists: true, email };
 }
 
@@ -669,7 +664,6 @@ export function invalidateAntigravityAuthCache(): void {
   keyringCache = null;
   keyringInFlight = null;
   keyringGeneration += 1;
-  settingsCache = null;
   tokenFileEmailCache = null;
 }
 
@@ -679,7 +673,12 @@ export type AntigravityCredentialState = {
   verified: false;
   /** The method the CLI recorded, or null when it records none. */
   method: AntigravityAuthMethod | null;
+  effectiveMethod: AntigravityAuthMethod | null;
 };
+
+export function effectiveAntigravityMethod(state: Pick<AntigravityCredentialState, "method" | "authenticated">): AntigravityAuthMethod | null {
+  return state.method ?? (state.authenticated ? "oauth-personal" : null);
+}
 
 /**
  * Whether this machine has an Antigravity sign-in, from disk and the OS
@@ -687,23 +686,47 @@ export type AntigravityCredentialState = {
  */
 export async function inspectAntigravityCredentials(
   env: NodeJS.ProcessEnv = process.env,
+  { cachedKeysOnly = false, homeDir, platform }: { cachedKeysOnly?: boolean; homeDir?: string; platform?: NodeJS.Platform } = {},
 ): Promise<AntigravityCredentialState> {
-  const settings = readAntigravitySettings(env);
+  const settings = readAntigravitySettings(env, homeDir);
   const method = settings.method;
-  const result = (authenticated: boolean): AntigravityCredentialState => ({ authenticated, verified: false, method });
+  const result = (authenticated: boolean): AntigravityCredentialState => ({
+    authenticated, verified: false, method, effectiveMethod: effectiveAntigravityMethod({ method, authenticated }),
+  });
+  const unknown = () => ({ ...result(false), authUnknown: true });
+  const keyStatus = (provider: string) => {
+    try {
+      if (cachedKeysOnly) {
+        const present = peekDefaultApiCredentialPresent(provider);
+        return present === null ? unknown() : result(present);
+      }
+      if (getApiCredentialKey(provider)?.trim()) return result(true);
+      const status = getApiKeyStoreStatus();
+      return status.decryptionFailed || status.macosKeychainError || status.secureStorageChecking ? unknown() : result(false);
+    } catch {
+      return unknown();
+    }
+  };
   if (method === "gemini-api-key") {
     const ambient = Object.entries(env).some(([key, value]) => key.toUpperCase() === "GEMINI_API_KEY" && Boolean(value?.trim()));
-    return result(Boolean(storedAntigravityGeminiKey()) || ambient);
+    return ambient ? result(true) : keyStatus(ANTIGRAVITY_GEMINI_KEY_CREDENTIAL);
   }
   if (method === "agent-platform") {
     const has = (key: string) => Object.entries(env).some(([name, value]) => name.toUpperCase() === key && Boolean(value?.trim()));
     const saved = readAdeAntigravityAgentPlatformConfig(env);
     const project = has("GOOGLE_CLOUD_PROJECT") || Boolean(saved.project) || Boolean(settings.gcpProject);
     const location = has("GOOGLE_CLOUD_LOCATION") || Boolean(saved.location) || Boolean(settings.gcpLocation);
-    return result(Boolean(storedAntigravityAgentPlatformKey()) || has("GOOGLE_API_KEY") || (project && location));
+    return has("GOOGLE_API_KEY") || (project && location) ? result(true) : keyStatus(ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL);
   }
   // A Google-account or Gemini Enterprise sign-in: the CLI's file store, else its keyring item.
-  if (ANTIGRAVITY_TOKEN_FILES.some((name) => fs.existsSync(path.join(antigravityCliDir(), name)))) return result(true);
-  const status = await probeAntigravityKeyringStatus(env);
-  return status === "unreadable" ? { ...result(false), authUnknown: true } : result(status === "present");
+  if (currentTokenFile(homeDir)) return result(true);
+  const status = await probeAntigravityKeyringStatus(env, platform);
+  if (status === "unreadable") return unknown();
+  if (status === "present") return result(true);
+  if (method === null && (!homeDir || homeDir === os.homedir()) && (cachedKeysOnly
+    ? peekDefaultApiCredentialPresent(ANTIGRAVITY_GEMINI_KEY_CREDENTIAL) === true
+    : storedAntigravityGeminiKey())) {
+    return { ...result(true), effectiveMethod: "gemini-api-key" };
+  }
+  return result(false);
 }

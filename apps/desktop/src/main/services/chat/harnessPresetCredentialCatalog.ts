@@ -3,6 +3,7 @@ import {
 } from "../../../shared/harnessCredentialProviders";
 import { isSafeIdentifier } from "../../../shared/safeIdentifier";
 import type { ModelDescriptor } from "../../../shared/modelRegistry";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import type { ApiCredentialSummary } from "../../../shared/types/apiCredentials";
 import type { HarnessPresetBody } from "../../../shared/harnessPresets";
 import {
@@ -89,6 +90,10 @@ export function resolveCredentialForLaunch(
       unsupported: "That API key is not on this machine.",
     };
   }
+  if (credential.rejectedAt && isAdeCloudComputer()) {
+    return { status: "unsupported", presetId: null, provider: harness,
+      unsupported: "Test or replace the rejected API key before using it." };
+  }
   const getKey = deps.getCredentialKey ?? getApiCredentialKey;
   const key = getKey(storeProvider, id)?.trim();
   if (!key) {
@@ -124,7 +129,11 @@ export function resolveCredentialForLaunch(
     status: "ready",
     presetId: null,
     provider: harness,
-    env: keySource.env,
+    env: id === "default" && !credential.baseUrl && harness === "claude"
+      ? { ...keySource.env, ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: key }
+      : id === "default" && !credential.baseUrl && harness === "codex"
+        ? { ...keySource.env, OPENAI_API_KEY: key }
+        : keySource.env,
     model: "",
     passthroughModelId: true,
     ...(keySource.codexConfigHome ? { codexConfigHome: keySource.codexConfigHome } : {}),

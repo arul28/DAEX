@@ -42,7 +42,7 @@ import path from "node:path";
 
 import type { ProviderLoginProvider } from "../../../shared/types/providerLogins";
 import { isAtOwnPlace } from "../../../shared/adeDirNames";
-import { ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, probeAntigravityKeyringStatus } from "../ai/antigravityAuth";
+import { ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, inspectAntigravityCredentials, probeAntigravityKeyringStatus, storedAntigravityGeminiKey } from "../ai/antigravityAuth";
 import { writeFileAtomic } from "../state/durableFile";
 import { captureError } from "../../../shared/sentry/capture";
 import { pathsEqual } from "../shared/pathCompare";
@@ -840,6 +840,31 @@ function safeAntigravitySettings(dir: string): string | null {
     if (stat && !(part === file ? stat.isFile() : stat.isDirectory())) return null;
   }
   return file;
+}
+
+/**
+ * On an own computer agy needs a selector as well as GEMINI_API_KEY. Only
+ * install a missing selector at actual chat creation, after ruling out a
+ * Google login. Passive status and draft prewarming never modify settings.
+ */
+export async function prepareAntigravityNewChat(explicit = false): Promise<void> {
+  if (!storedAntigravityGeminiKey()) return;
+  const { getApiCredentialSummary } = await import("../ai/apiKeyStore");
+  const key = getApiCredentialSummary("antigravity-gemini");
+  if (key?.rejectedAt || (!explicit && key?.useWhenSignedOut === false)) return;
+  const state = await inspectAntigravityCredentials();
+  if (state.method !== null || state.effectiveMethod !== "gemini-api-key") return;
+  const dir = antigravityCliDir();
+  const file = safeAntigravitySettings(dir);
+  if (!file || ANTIGRAVITY_TOKEN_FILES.some(name => fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false }))) return;
+  const current = readJsonObject(file);
+  if (current === "unreadable") return;
+  const settings = current === "missing" ? {} : current;
+  if (settings.modelProvider || (settings.auth !== undefined && !isRecord(settings.auth))) return;
+  const auth = settings.auth ?? {};
+  const { type, ...rest } = auth;
+  if (type != null) return;
+  writePrivateFileAtomic(file, encodeJson({ ...settings, auth: { type: "gemini-api-key", ...rest } }));
 }
 
 /**

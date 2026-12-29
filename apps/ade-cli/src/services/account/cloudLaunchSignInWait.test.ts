@@ -136,6 +136,17 @@ describe("Cloud boot sign-in wait contracts", () => {
     expect(await ready("antigravity")).toBe("missing");
     fs.writeFileSync(path.join(auth.antigravityCliDir(), auth.ANTIGRAVITY_TOKEN_FILE), "native");
     expect(await ready("antigravity")).toBe("ready");
+    const keys = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
+    const row = { provider: "antigravity-gemini", credentialId: "default", label: "Gemini",
+      source: "store" as const, createdAt: "", updatedAt: "", useWhenSignedOut: false };
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(row);
+    const selected = { cli: false, credentialId: "default" };
+    expect(await ready("antigravity", selected)).toMatchObject({ kind: "failed" });
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "gemini-api-key" } }));
+    expect(await ready("antigravity", { cli: false })).toMatchObject({ kind: "failed" });
+    expect(await ready("antigravity", selected)).toBe("ready");
+    summary.mockReturnValue({ ...row, rejectedAt: new Date().toISOString() });
+    expect(await ready("antigravity", selected)).toMatchObject({ kind: "failed" });
     auth.invalidateAntigravityAuthCache();
   });
 
@@ -282,6 +293,25 @@ describe("Cloud boot sign-in wait contracts", () => {
     expect(await readyDefaultSecondary("codex", { instanceId: "codex", cli: false })).toBe("ready");
   });
 
+  it.each(["claude", "codex"])("requires explicit selection for an opted-out %s key and refuses a rejected one", async provider => {
+    const apiKeys = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
+    const harness = await import("../../../../desktop/src/main/services/chat/harnessPresetLaunch");
+    const row = { provider: provider === "claude" ? "anthropic" : "openai", credentialId: "default",
+      label: "Key", source: "store" as const, createdAt: "", updatedAt: "", useWhenSignedOut: false };
+    const summary = vi.spyOn(apiKeys, "getApiCredentialSummary").mockReturnValue(row);
+    vi.spyOn(harness, "resolveLaunchBrain").mockReturnValue({ status: "ready", provider, instanceId: null, env: {} } as never);
+    const ready = createProviderReady(async () => [], { HOME: dir, ADE_HOME: dir });
+    const route = { cli: false, useStoredKey: vi.fn() };
+    expect(await ready(provider, route)).toMatchObject({ kind: "failed" });
+    expect(route.useStoredKey).not.toHaveBeenCalled();
+    expect(await ready(provider, { ...route, preferApiKey: true })).toBe("ready");
+    expect(route.useStoredKey).toHaveBeenCalledWith("default");
+    expect(await ready(provider, { ...route, credentialId: "default" })).toBe("ready");
+    summary.mockReturnValue({ ...row, rejectedAt: new Date().toISOString() });
+    expect(await ready(provider, { ...route, credentialId: "default" })).toMatchObject({ kind: "failed" });
+    expect(await ready(provider, { ...route, preferApiKey: true })).toMatchObject({ kind: "failed" });
+  });
+
   it("prefers stored OPENAI_API_KEY over a ChatGPT login for Codex SDK chat while keeping CLI subscription-first", async () => {
     const adeHome = path.join(dir, ".ade");
     const codexHome = path.join(dir, ".codex");
@@ -330,7 +360,7 @@ describe("Cloud boot sign-in wait contracts", () => {
     expect(secondaryUsedKey).not.toHaveBeenCalled();
   });
 
-  it("awaits waitForProviderLoginSync('codex') on Codex SDK chat launches and passes synced storedKey", async () => {
+  it.each(["claude", "codex"])("awaits the %s SDK chat key on Cloud startup and pins the synced key", async provider => {
     let synced = false;
     const syncCalls: string[] = [];
     const started: Array<Record<string, any>> = [];
@@ -341,7 +371,7 @@ describe("Cloud boot sign-in wait contracts", () => {
       sizeId: "small",
       project: { origin: "https://github.com/acme/app" },
       lane: { id: "lane-codex-1", name: "Fix" },
-      chat: { provider: "codex", modelId: "openai/gpt-5.4", permissions: "default", prompt: "Fix it", messageId: "msg_1" },
+      chat: { provider, modelId: provider === "codex" ? "openai/gpt-5.4" : "anthropic/claude-sonnet-5", permissions: "default", prompt: "Fix it", messageId: "msg_1" },
       launch: { kind: "chat", chat: { create: {}, message: { text: "Fix it" } } },
     };
     const api = {
@@ -383,12 +413,12 @@ describe("Cloud boot sign-in wait contracts", () => {
       sleep: async () => {},
     });
 
-    expect(syncCalls).toEqual(["codex"]);
+    expect(syncCalls).toEqual([provider]);
     expect(reports.some((entry) => entry.state === "waiting_for_sign_in")).toBe(false);
     expect(started[0]?.chat?.create?.credentialId).toBe("default");
   });
 
-  it("refuses an unready mid-wait switch to Codex chat without reporting joined", async () => {
+  it.each([false, true])("propagates a mid-wait Codex refusal before reporting joined (explicit %s)", async explicit => {
     const reports: Array<Record<string, any>> = [];
     let pollCount = 0;
     const baseRequest = {
@@ -410,7 +440,7 @@ describe("Cloud boot sign-in wait contracts", () => {
           kind: "chat",
           state: pollCount === 1 ? "joined" : "waiting_for_sign_in",
           request: pollCount >= 3
-            ? { ...baseRequest, chat: { ...baseRequest.chat, provider: "codex", modelId: "openai/gpt-5.4" } }
+            ? { ...baseRequest, chat: { ...baseRequest.chat, provider: "codex", modelId: "openai/gpt-5.4", ...(explicit ? { credentialId: "default" } : {}) } }
             : baseRequest,
           stages: [],
         };
@@ -439,14 +469,17 @@ describe("Cloud boot sign-in wait contracts", () => {
         get: async () => null,
         subscribe: () => () => {},
       }),
-      providerReady: async () => "missing",
+      providerReady: async (provider, route) => {
+        if (provider === "codex" && route?.credentialId === "default") throw new Error("Selected key was rejected.");
+        return "missing";
+      },
       sleep: async (ms) => { currentClock += Math.max(ms, 31_000); },
     });
 
     const waitIndex = reports.findIndex((entry) => entry.state === "waiting_for_sign_in");
     expect(waitIndex).toBeGreaterThanOrEqual(0);
     expect(reports.slice(waitIndex + 1).some((entry) => entry.state === "joined")).toBe(false);
-    expect(reports.some((entry) => entry.state === "failed" && /CLI session/i.test(String(entry.error ?? "")))).toBe(true);
+    expect(reports.some((entry) => entry.state === "failed" && (explicit ? /Selected key was rejected/ : /CLI session/i).test(String(entry.error ?? "")))).toBe(true);
   });
 
   it("surfaces invalid-route errors immediately and respects cancellation after Codex SDK login sync", async () => {

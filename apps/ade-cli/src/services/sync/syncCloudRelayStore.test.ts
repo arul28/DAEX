@@ -9,6 +9,7 @@ import {
   defaultRelayUrl,
   deriveRelayWssConnectUrl,
   httpToWsUrl,
+  readRelayMachineScope,
   signRelayHmacHex,
 } from "./syncCloudRelayStore";
 
@@ -47,6 +48,13 @@ describe("syncCloudRelayStore", () => {
       machineKey: expect.stringMatching(/^[a-f0-9]{32}$/),
       secret: expect.stringMatching(/^[a-f0-9]{48}$/),
     });
+  });
+
+  it("retains the separate-computer flag across relay configuration writes", () => {
+    const machineKey = "a".repeat(32);
+    fs.writeFileSync(filePath, JSON.stringify({ machineKey, secret: "b".repeat(48), keptSeparate: true }));
+    createSyncCloudRelayStore({ filePath }).setRelayUrl("https://relay.example.com");
+    expect(readRelayMachineScope(dir)).toEqual({ machineKey, keptSeparate: true });
   });
 
   it("preserves a legacy identity without kill-switch fields", () => {

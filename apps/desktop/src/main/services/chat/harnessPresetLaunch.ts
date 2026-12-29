@@ -119,6 +119,7 @@ import {
 } from "../../../shared/harnessRoutes";
 
 import { resolveCredentialForLaunch } from "./harnessPresetCredentialCatalog";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 // The owner-only directory/file primitives live in the CLI's trusted-tools
 // module, which is also where `harnessPresetConfigHomes` takes them from.
 // Aliased so every call site in this file keeps the harness-facing spelling.
@@ -731,6 +732,15 @@ export function resolveHarnessPresetPlan(
       route: { kind: "native" },
       ...(notes.length ? { notes } : {}),
     };
+  }
+
+  if (preset.source.kind === "key" && isAdeCloudComputer()) {
+    const provider = preset.source.provider.trim() || credentialStoreProviderForHarness(harness);
+    const summary = (deps.getCredentialSummary ?? getApiCredentialSummary)(provider, preset.source.credentialId.trim());
+    if (summary?.rejectedAt) {
+      return { status: "unsupported", provider: harness, presetId: preset.id,
+        unsupported: "Test or replace the rejected API key before using this preset." };
+    }
   }
 
   // A key that only signs its own tool in (a Copilot or Cursor key) keeps the

@@ -19,6 +19,7 @@ import { createSessionsPtyNamespaces } from "../sessionsPty";
 import { createComputerUseNamespace } from "../computerUse";
 import { createMachineStatsNamespace } from "../machineStats";
 import { createMiscNamespaces } from "../misc";
+import { guardPreloadPassPinnedMembers } from "../preloadPassPins";
 import { createWebProviderLoginsNamespace } from "../providerLogins";
 
 const OWN_ENV = "env-1";
@@ -151,7 +152,7 @@ describe("provider settings pin routing", () => {
     await ai.verifyProviderSignIn!(claude, machine);
     await ai.pinnedToolStatus!(claude, machine);
     await ai.pinnedToolDownload!(claude, machine);
-    await expect(ai.getProviderContextInventory!(claude, machine)).resolves.toBeNull();
+    await expect(ai.getProviderContextInventory!(claude, machine)).rejects.toMatchObject({ code: "unsupported_action" });
     expect(call.mock.calls.map(([action, args]) => [action, args])).toEqual([
       ["providerLogins.status", {}],
       ["ai.getMachineStatus", { force: true }],
@@ -162,6 +163,74 @@ describe("provider settings pin routing", () => {
       ["ai.pinnedToolStatus", claude],
       ["ai.pinnedToolDownload", claude],
     ]);
+  });
+
+  it("writes and subscribes through an awake Cloud VM's machine pin", async () => {
+    const targetId = "awake-cloud-vm";
+    const pin = machineScopePin({ kind: "remote", targetId, name: "DAEX Cloud" });
+    const { infra, call } = namespaceFixture(targetId, "cloud-project");
+    const off = vi.fn();
+    const changed = vi.fn();
+    const onProviderLoginsChanged = vi.fn(() => off);
+    Object.assign(infra.client, { subscribe: () => vi.fn(), onProviderLoginsChanged });
+    const surface = { providerLogins: createWebProviderLoginsNamespace(infra) };
+    guardPreloadPassPinnedMembers(surface, infra);
+    const unsubscribe = surface.providerLogins.onChanged(changed, pin);
+    expect(onProviderLoginsChanged).toHaveBeenCalledWith(changed);
+    const args = { provider: "codex" as const, on: true };
+    await surface.providerLogins.setOnComputer(args, pin);
+    expect(call).toHaveBeenCalledWith("providerLogins.setOnComputer", args, { idempotent: false });
+    unsubscribe();
+    expect(off).toHaveBeenCalledOnce();
+    expect(() => surface.providerLogins.onChanged(changed, machine)).toThrow(WebRuntimePinUnroutableError);
+    await expect(surface.providerLogins.setOnComputer(args, machine)).rejects.toThrow(WebRuntimePinUnroutableError);
+    expect(call).toHaveBeenCalledOnce();
+  });
+
+  it("saves an Antigravity key on a legacy host without listing it", async () => {
+    const { infra } = namespaceFixture();
+    const sendCommand = vi.fn(async (action: string) => {
+      if (action === "ai.listProviderApiKeys") throw new Error("Choose Anthropic or OpenAI.");
+      return { saved: true };
+    });
+    const client = {
+      getCommandDescriptors: () => ["ai.addProviderApiKey", "ai.listProviderApiKeys"].map(action => ({ action, scope: "runtime" })),
+      sendCommand,
+    } as unknown as AdeSyncClient;
+    const { apiCredentials } = createMiscNamespaces({ ...infra, commands: new CommandCaller(client, infra.state) });
+    const provider = "antigravity-gemini";
+    await expect(apiCredentials.store({ provider, label: "Key", credentialId: "default", key: "example" }, machine)).resolves.toBeNull();
+    expect(sendCommand.mock.calls.map(([action]) => action)).toEqual(["ai.addProviderApiKey"]);
+    await expect(apiCredentials.list({ provider }, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+  });
+
+  it("routes key changes to the selected machine only and distinguishes missing actions from empty replies", async () => {
+    const { infra, call } = namespaceFixture();
+    const { apiCredentials, ai } = createMiscNamespaces(infra);
+    const foreign = remotePin("other", OWN_PROJECT);
+    const args = { provider: "antigravity-gemini", credentialId: "default" };
+    const change = { provider: "anthropic" as const, where: { mode: "only" as const, machines: ["__ade_cloud__"] } };
+    await expect(apiCredentials.testConnection({ provider: "anthropic" }, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(apiCredentials.listAccount(foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(apiCredentials.saveAccount({ ...change, key: "test-key" }, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(apiCredentials.setWhere(change, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(apiCredentials.remove(args, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    await expect(apiCredentials.store({ ...args, label: "Key", key: "test" }, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
+    expect(call).not.toHaveBeenCalled();
+    await expect(ai.antigravitySignInStatus!(machine)).rejects.toMatchObject({ code: "host_unavailable" });
+    const sendCommand = vi.fn(async (action: string) => {
+      if (action === "ai.listProviderApiKeys") return [{ ...args, source: "store" }];
+      throw new Error("Unexpected write");
+    });
+    const client = { getCommandDescriptors: () => [{ action: "ai.listProviderApiKeys", scope: "runtime" }], sendCommand } as unknown as AdeSyncClient;
+    const older = createMiscNamespaces({ ...infra, commands: new CommandCaller(client, infra.state) });
+    await expect(older.ai.antigravitySignInStatus!(machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    await expect(older.apiCredentials.testConnection({ provider: "openai" }, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    await expect(older.apiCredentials.saveAccount({ ...change, key: "test-key" }, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    await expect(older.apiCredentials.setWhere(change, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    await expect(older.apiCredentials.remove(args, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    await expect(older.apiCredentials.store({ ...args, provider: "openai", label: "Key", key: "test" }, machine)).rejects.toMatchObject({ code: "unsupported_action" });
+    expect(sendCommand.mock.calls.map(([action]) => action)).toEqual(["ai.listProviderApiKeys"]);
   });
 
   it("rejects unreachable computers and mismatched project reads before dispatch", async () => {
@@ -180,7 +249,7 @@ describe("provider settings pin routing", () => {
 
     const project = remotePin(OWN_ENV, OWN_PROJECT);
     await ai.getStatus!({}, project);
-    await ai.getProviderContextInventory!(claude, project);
+    await expect(ai.getProviderContextInventory!(claude, project)).rejects.toMatchObject({ code: "host_unavailable" });
     expect(call.mock.calls.map(([action]) => action)).toEqual(["ai.getStatus", "ai.getProviderContextInventory"]);
   });
 });

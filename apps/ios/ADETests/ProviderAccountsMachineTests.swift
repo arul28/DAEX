@@ -460,4 +460,559 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertTrue(botUnattendedSubscriptionNotice(modelId: "anthropic/claude-sonnet-4-6")?.contains("Claude subscription") == true)
     XCTAssertTrue(botUnattendedSubscriptionNotice(modelId: "openai/gpt-5.3-codex")?.contains("ChatGPT or Codex subscription") == true)
   }
+
+  // MARK: - Provider settings parity contracts (Stream P3)
+
+  func testAntigravityComputerStateDecodesEffectiveMethodEmailAndLegacyEnterprise() throws {
+    // Google OAuth with missing recordedMethod normalizes to oauth-personal.
+    let missingRecorded = try XCTUnwrap(AntigravityComputerState([
+      "signedIn": true,
+      "recordedMethod": NSNull(),
+      "effectiveMethod": "oauth-personal",
+      "accountEmail": "ada@example.com",
+      "accountEmailPending": false,
+    ]))
+    XCTAssertEqual(missingRecorded.method, "oauth-personal")
+    XCTAssertEqual(missingRecorded.methodLabel, "Google account")
+    XCTAssertEqual(missingRecorded.accountEmail, "ada@example.com")
+    XCTAssertFalse(missingRecorded.usesKey)
+    XCTAssertTrue(missingRecorded.canSignOutGoogle)
+
+    // Legacy host without effectiveMethod still normalizes signed-in Google login.
+    let legacySignedIn = try XCTUnwrap(AntigravityComputerState([
+      "signedIn": true,
+      "accountEmailPending": true,
+    ]))
+    XCTAssertEqual(legacySignedIn.effectiveMethod, "oauth-personal")
+    XCTAssertEqual(legacySignedIn.methodLabel, "Google account")
+    XCTAssertTrue(legacySignedIn.accountEmailPending)
+
+    // Legacy Gemini Enterprise gets distinct label (not mislabeled as personal Google).
+    let enterprise = try XCTUnwrap(AntigravityComputerState([
+      "signedIn": true,
+      "recordedMethod": "oauth-business",
+      "effectiveMethod": "oauth-business",
+      "accountEmail": "corp@company.com",
+    ]))
+    XCTAssertTrue(enterprise.isLegacyEnterprise)
+    XCTAssertEqual(enterprise.methodLabel, "Gemini Enterprise (legacy)")
+    XCTAssertTrue(enterprise.canSignOutGoogle)
+
+    // Key methods are not Google-sign-outable and carry distinct labels.
+    let geminiKey = try XCTUnwrap(AntigravityComputerState([
+      "signedIn": true,
+      "recordedMethod": "gemini-api-key",
+      "effectiveMethod": "gemini-api-key",
+    ]))
+    XCTAssertTrue(geminiKey.usesKey)
+    XCTAssertFalse(geminiKey.canSignOutGoogle)
+    XCTAssertEqual(geminiKey.methodLabel, "Gemini API key")
+
+    let agentPlatform = try XCTUnwrap(AntigravityComputerState([
+      "signedIn": true,
+      "recordedMethod": "agent-platform",
+      "effectiveMethod": "agent-platform",
+      "agentPlatform": ["project": "proj-1", "location": "us-central1"],
+    ]))
+    XCTAssertTrue(agentPlatform.usesKey)
+    XCTAssertEqual(agentPlatform.methodLabel, "Agent Platform")
+    XCTAssertEqual(agentPlatform.project, "proj-1")
+    XCTAssertEqual(agentPlatform.location, "us-central1")
+  }
+
+  func testDefaultSelectedProviderComputerPrefersOwnComputersOverCloud() {
+    let liveOwn = SettingsProviderComputer(id: "m-live", name: "Studio", symbol: "desktopcomputer", kind: .live)
+    let offlineOwn = SettingsProviderComputer(id: "m-off", name: "Laptop", symbol: "laptopcomputer", kind: .offline)
+    let cloud = SettingsProviderComputer(id: SettingsProvidersPage.cloudScopeId, name: Brand.cloudName, symbol: "cloud.fill", kind: .cloud)
+
+    // Offline own computer MUST win over Cloud (H8).
+    XCTAssertEqual(defaultSelectedProviderComputer(from: [offlineOwn, cloud])?.id, "m-off")
+    XCTAssertEqual(defaultSelectedProviderComputer(from: [cloud, offlineOwn])?.id, "m-off")
+    // Live own computer wins over offline own and Cloud.
+    XCTAssertEqual(defaultSelectedProviderComputer(from: [cloud, offlineOwn, liveOwn])?.id, "m-live")
+    // Cloud is chosen when there are no own computers.
+    XCTAssertEqual(defaultSelectedProviderComputer(from: [cloud])?.id, SettingsProvidersPage.cloudScopeId)
+  }
+
+  func testCloudComputerGroupingAndSleepingDefaultCollapse() throws {
+    func instance(_ id: String, status: String, machineKey: String? = "m-1") throws -> CloudServerInstance {
+      var payload: [String: Any] = ["id": id, "name": id, "status": status, "pastDue": false]
+      if let machineKey {
+        payload["metadata"] = ["ade_machine_key": machineKey]
+      }
+      let data = try JSONSerialization.data(withJSONObject: payload)
+      return try JSONDecoder().decode(CloudServerInstance.self, from: data)
+    }
+
+    let awake1 = try instance("a1", status: "running", machineKey: "m-a1")
+    let sleep1 = try instance("s1", status: "sleeping", machineKey: "m-s1")
+    let sleep2 = try instance("s2", status: "sleeping", machineKey: "m-s2")
+    let sleep3 = try instance("s3", status: "sleeping", machineKey: "m-s3")
+    let sleep4 = try instance("s4", status: "sleeping", machineKey: "m-s4")
+    let starting = try instance("st1", status: "starting", machineKey: "m-st1")
+
+    // Awake present -> sleeping collapsed by default.
+    let mixed = groupCloudComputers([sleep1, awake1, starting])
+    XCTAssertEqual(mixed.awake.map(\.id), ["a1"])
+    XCTAssertEqual(mixed.sleeping.map(\.id), ["s1"])
+    XCTAssertEqual(mixed.other.map(\.id), ["st1"])
+    XCTAssertTrue(mixed.sleepingCollapsedByDefault)
+
+    // <= 3 sleeping and 0 awake -> expanded by default.
+    let fewSleeping = groupCloudComputers([sleep1, sleep2, sleep3])
+    XCTAssertFalse(fewSleeping.sleepingCollapsedByDefault)
+
+    // > 3 sleeping and 0 awake -> collapsed by default.
+    let manySleeping = groupCloudComputers([sleep1, sleep2, sleep3, sleep4])
+    XCTAssertTrue(manySleeping.sleepingCollapsedByDefault)
+  }
+
+  func testApiKeyOnlyLoginsPreferApiKeyAndAccountKeyStoreContracts() async throws {
+    // H5: API-key-only and environment logins never read as "Not signed in".
+    let apiKeyAccount = ProviderAccount(
+      id: "codex", provider: "codex", label: "Codex", configHome: "/home/codex",
+      isDefault: true, createdAt: "2026-01-01T00:00:00Z", account: nil,
+      signedIn: false, apiKeyLogin: true
+    )
+    XCTAssertEqual(apiKeyAccount.displayName, "API key")
+    XCTAssertEqual(providerAccountDetailLine(apiKeyAccount), "Signed in with API key")
+
+    let envAccount = ProviderAccount(
+      id: "claude", provider: "claude", label: "Claude", configHome: "/home/claude",
+      isDefault: true, createdAt: "2026-01-01T00:00:00Z", account: nil,
+      signedIn: false, environmentLogin: true
+    )
+    XCTAssertEqual(envAccount.displayName, "Environment login")
+    XCTAssertEqual(providerAccountDetailLine(envAccount), "Signed in via environment")
+
+    // Routing badge suppresses subscription "New chats" when preferApiKey is active,
+    // while Smart Balance overrides preferApiKey.
+    let sub = ProviderAccount(
+      id: "claude", provider: "claude", label: "Claude", configHome: "/home/claude",
+      isDefault: true, createdAt: "2026-01-01T00:00:00Z", account: .init(email: "a@example.com"),
+      signedIn: true
+    )
+    XCTAssertEqual(providerAccountRoutingBadge(sub, smartBalance: false, preferApiKey: false, isNext: false), "New chats")
+    XCTAssertNil(providerAccountRoutingBadge(sub, smartBalance: false, preferApiKey: true, isNext: false))
+    XCTAssertEqual(providerAccountRoutingBadge(sub, smartBalance: true, preferApiKey: true, isNext: true), "Next chat")
+
+    // Store setPreferApiKey(true) -> useForNewChats(id:) calls setDefault and clears preferApiKey.
+    let subHost = FakeHost(responses: [
+      "providerAccounts.list": ["instances": [account("claude", email: "a@example.com", isDefault: true)]],
+      "providerAccounts.getSettings": ["settings": ["smartBalance": false, "autoStartWindows": false]],
+      "providerAccounts.setSettings": ["settings": ["smartBalance": false, "autoStartWindows": false, "preferApiKey": true]],
+      "providerAccounts.setDefault": ["instance": account("claude", email: "a@example.com", isDefault: true)],
+    ])
+    let subStore = ProviderAccountsMachine(id: "m1", name: "Mac", host: subHost).claude
+    await subStore.load()
+    let setPrefer = await subStore.setPreferApiKey(true)
+    XCTAssertTrue(setPrefer)
+    XCTAssertEqual(subStore.settings?.prefersApiKey, true)
+    let switchedBack = await subStore.useForNewChats(id: "claude")
+    XCTAssertTrue(switchedBack)
+    XCTAssertEqual(subStore.settings?.prefersApiKey, false)
+    XCTAssertTrue(subHost.actions.contains("providerAccounts.setDefault"))
+
+    // AccountProviderKeysStore + WhereScope addingMachine with DAEX Cloud ("__ade_cloud__").
+    let host = FakeHost(responses: [
+      "ai.listAccountProviderApiKeys": [[
+        "provider": "openai",
+        "credentialId": "default",
+        "label": "Codex",
+        "maskedTail": "••••1234",
+        "where": ["mode": "only", "machines": ["mac-1"]],
+        "availableHere": true,
+        "availableOnCloud": false,
+      ]],
+      "ai.setProviderApiKeyWhere": [
+        "provider": "openai",
+        "credentialId": "default",
+        "label": "Codex",
+        "maskedTail": "••••1234",
+        "where": ["mode": "only", "machines": ["mac-1", IntegrationWhereScope.cloudKey]],
+        "availableHere": true,
+        "availableOnCloud": true,
+      ],
+      "ai.removeProviderApiKey": ["removed": true, "credentialId": "default"],
+    ])
+    let keysStore = AccountProviderKeysStore()
+    await keysStore.load(using: host)
+    let loaded = try XCTUnwrap(keysStore.summary(for: .openai))
+    XCTAssertTrue(loaded.availableHere)
+    XCTAssertFalse(loaded.availableOnCloud)
+
+    let withCloud = loaded.whereScope.addingMachine(IntegrationWhereScope.cloudKey)
+    XCTAssertEqual(withCloud, IntegrationWhereScope(whereMode: .only, machines: ["mac-1", "__ade_cloud__"]))
+    let options = [
+      IntegrationMachineOption(key: "mac-1", name: "MacBook", subtitle: "Mac", symbol: "laptopcomputer", isCloud: false, online: true),
+      IntegrationMachineOption(key: IntegrationWhereScope.cloudKey, name: Brand.cloudName, subtitle: "Cloud computers", symbol: "cloud.fill", isCloud: true, online: true),
+    ]
+    XCTAssertEqual(withCloud.providerKeyWhereSummary(machines: options), "MacBook + \(Brand.cloudName)")
+
+    let updated = await keysStore.setWhere(provider: .openai, whereScope: withCloud, using: host)
+    XCTAssertEqual(updated?.availableOnCloud, true)
+    let removed = await keysStore.remove(provider: .openai, using: host)
+    XCTAssertTrue(removed)
+    XCTAssertNil(keysStore.summary(for: .openai))
+  }
+
+  func testLegacyProviderRefusalAndAntigravityKeyOutcome() async throws {
+    let legacyError = NSError(domain: "ADE", code: 17, userInfo: [NSLocalizedDescriptionKey: "Choose Claude Code."])
+    XCTAssertTrue(isLegacyProviderRefusalError(legacyError))
+    XCTAssertEqual(signInFailureMessage(legacyError, machineName: "Mac Studio"), SettingsPageCopy.updateADE(on: "Mac Studio"))
+
+    let missingIdHost = FakeHost(responses: ["ai.addProviderApiKey": ["saved": true]])
+    let outcome = try await missingIdHost.replaceAntigravityKeyOutcome(["provider": "antigravity-gemini", "label": "Key", "key": "fake"])
+    XCTAssertEqual(outcome, .legacyMissingId)
+  }
+
+  func testAutomaticApiKeyChoiceMissingKeyWarningAndCloudBadgeState() {
+    let signedOutSlot = ProviderAccount(
+      id: "claude", provider: "claude", label: "Claude", configHome: "/home/claude",
+      isDefault: true, createdAt: "2026-01-01T00:00:00Z", account: nil, signedIn: false
+    )
+    let signedInSlot = ProviderAccount(
+      id: "claude", provider: "claude", label: "Claude", configHome: "/home/claude",
+      isDefault: true, createdAt: "2026-01-01T00:00:00Z", account: .init(email: "a@example.com"), signedIn: true
+    )
+
+    // M1: No signed-in subscription + saved key in scope -> automatically in use.
+    let autoChoice = providerApiKeyChoice(
+      provider: .claude,
+      accounts: [signedOutSlot],
+      settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false),
+      keyAvailableHere: true,
+      keysLoading: false,
+      keysError: nil
+    )
+    XCTAssertTrue(autoChoice.inUse)
+    XCTAssertFalse(autoChoice.missing)
+
+    // Subscription signed in without preferApiKey -> subscription wins.
+    let subWins = providerApiKeyChoice(
+      provider: .claude,
+      accounts: [signedInSlot],
+      settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false),
+      keyAvailableHere: true,
+      keysLoading: false,
+      keysError: nil
+    )
+    XCTAssertFalse(subWins.inUse)
+    XCTAssertFalse(subWins.missing)
+
+    // preferApiKey == true when no key is available on this computer -> missing warning.
+    let missingChoice = providerApiKeyChoice(
+      provider: .claude,
+      accounts: [signedInSlot],
+      settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false, preferApiKey: true),
+      keyAvailableHere: false,
+      keysLoading: false,
+      keysError: nil
+    )
+    XCTAssertFalse(missingChoice.inUse)
+    XCTAssertTrue(missingChoice.missing)
+
+    // Smart Balance overrides preferApiKey on Claude.
+    let smartBlocks = providerApiKeyChoice(
+      provider: .claude,
+      accounts: [signedInSlot],
+      settings: ProviderAccountSettings(smartBalance: true, autoStartWindows: false, preferApiKey: true),
+      keyAvailableHere: true,
+      keysLoading: false,
+      keysError: nil
+    )
+    XCTAssertTrue(smartBlocks.smartBalance)
+    XCTAssertFalse(smartBlocks.inUse)
+    XCTAssertFalse(smartBlocks.missing)
+
+    // Cloud tab badge accuracy: never unconditionally "In use".
+    let noneAwake = cloudApiKeyCardState(availableOnCloud: true, awakeCount: 0, awakeSubscriptionSignedIn: [:], isAntigravity: false)
+    XCTAssertNil(noneAwake.activeBadge)
+    let allHaveSub = cloudApiKeyCardState(availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": true], isAntigravity: false)
+    XCTAssertNil(allHaveSub.activeBadge)
+    let missingSub = cloudApiKeyCardState(availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": false], isAntigravity: true)
+    XCTAssertEqual(missingSub.activeBadge, "New chats")
+  }
+
+  func testSetPreferApiKeyCatchesLegacyDroppedSetting() async {
+    // M8: <= v1.2.157 host accepts setSettings and drops preferApiKey.
+    let legacyHost = FakeHost(responses: [
+      "providerAccounts.list": ["instances": [account("claude", email: "a@example.com", isDefault: true)]],
+      "providerAccounts.getSettings": ["settings": ["smartBalance": false, "autoStartWindows": false]],
+      "providerAccounts.setSettings": ["settings": ["smartBalance": false, "autoStartWindows": false]],
+    ])
+    let store = ProviderAccountsMachine(id: "m1", name: "Mac Studio", host: legacyHost).claude
+    await store.load()
+    let saved = await store.setPreferApiKey(true, machineName: "Mac Studio")
+    XCTAssertFalse(saved)
+    XCTAssertEqual(store.settings?.prefersApiKey, false)
+    XCTAssertTrue(store.errorMessage?.contains("Update \(Brand.name) on Mac Studio") == true)
+  }
+
+  func testRemoveKeyRequiresRemovedConfirmationAndHostSwapResetsUnsupported() async {
+    // H3 iOS: remove returns false when host returns { removed: false } and keeps key visible.
+    let refusingRemoveHost = FakeHost(responses: [
+      "ai.listAccountProviderApiKeys": [[
+        "provider": "anthropic",
+        "credentialId": "default",
+        "label": "Claude Code",
+        "maskedTail": "••••9999",
+        "where": ["mode": "everywhere", "machines": []],
+        "availableHere": true,
+        "availableOnCloud": true,
+      ]],
+      "ai.removeProviderApiKey": ["removed": false, "credentialId": "default"],
+    ])
+    let store = AccountProviderKeysStore()
+    await store.load(using: refusingRemoveHost)
+    XCTAssertNotNil(store.summary(for: .anthropic))
+    let removed = await store.remove(provider: .anthropic, using: refusingRemoveHost)
+    XCTAssertFalse(removed)
+    XCTAssertNotNil(store.summary(for: .anthropic), "Key must stay visible when host did not confirm removal.")
+    XCTAssertNotNil(store.errorMessage)
+
+    // M6: Switching from an unsupported host to a live supporting host resets unsupported.
+    let unsupportedHost = SignInTestHost { _, _ in
+      throw NSError(domain: "ADE", code: 15, userInfo: [
+        NSLocalizedDescriptionKey: "Unsupported",
+        "ADEErrorCode": "unsupported_action",
+      ])
+    }
+    await store.load(using: unsupportedHost)
+    XCTAssertTrue(store.unsupported)
+
+    await store.load(using: refusingRemoveHost)
+    XCTAssertFalse(store.unsupported)
+    XCTAssertEqual(store.summary(for: .anthropic)?.maskedTail, "••••9999")
+  }
+
+  func testHasSavedDefaultApiKeyRejectsEnvOnlyKeys() async {
+    // L2: source == "env" must NOT count as a saved default store key.
+    let envOnlyHost = FakeHost(responses: [
+      "ai.listAccountProviderApiKeys": [],
+      "ai.listProviderApiKeys": [[
+        "provider": "antigravity-gemini",
+        "credentialId": "default",
+        "source": "env",
+      ]],
+    ])
+    let envResult = await envOnlyHost.hasSavedDefaultApiKey(for: .antigravityGemini)
+    XCTAssertEqual(envResult, false)
+
+    let storedDefaultHost = FakeHost(responses: [
+      "ai.listAccountProviderApiKeys": [],
+      "ai.listProviderApiKeys": [[
+        "provider": "antigravity-gemini",
+        "credentialId": "default",
+        "source": "store",
+      ]],
+    ])
+    let storedResult = await storedDefaultHost.hasSavedDefaultApiKey(for: .antigravityGemini)
+    XCTAssertEqual(storedResult, true)
+  }
+
+  func testStartingContextStoreDecodesAndSuppressesLegacyRefusals() async {
+    // M9: Legacy "Choose Claude Code." refusal hides cleanly as unsupported.
+    let legacyHost = SignInTestHost { _, _ in
+      throw NSError(domain: "ADE", code: 17, userInfo: [NSLocalizedDescriptionKey: "Choose Claude Code."])
+    }
+    let contextStore = ProviderContextInventoryStore()
+    await contextStore.load(providerId: "codex", computerId: "m-legacy", host: legacyHost, force: true)
+    XCTAssertEqual(contextStore.state, .unsupported)
+
+    // Valid inventory decodes file count and token totals.
+    let liveHost = FakeHost(responses: [
+      "ai.getProviderContextInventory": [
+        "provider": "codex",
+        "coverage": "good",
+        "coverageNote": "Includes project instructions.",
+        "listedTokens": 1200,
+        "items": [[
+          "id": "i1",
+          "owner": "project",
+          "kind": "instructions",
+          "label": "AGENTS.md",
+          "source": "~/repo/AGENTS.md",
+          "path": "/Users/test/repo/AGENTS.md",
+          "tokens": 1200,
+          "sizeKind": "estimated",
+          "timing": "every-request",
+        ]],
+      ],
+    ])
+    await contextStore.load(providerId: "codex", computerId: "m-live", host: liveHost, force: true)
+    if case .loaded(let inventory) = contextStore.state {
+      XCTAssertEqual(inventory.fileCount, 1)
+      XCTAssertEqual(inventory.totalTokens, 1200)
+    } else {
+      XCTFail("Expected loaded inventory, got \(contextStore.state)")
+    }
+  }
+
+  func testSharedProviderKeyUseWhenSignedOutRejectionAndTestConnectionContracts() async throws {
+    // Decode useWhenSignedOut, keyVersion, rejectedAt, rejectedReason — and default true when omitted.
+    let legacyData = try JSONSerialization.data(withJSONObject: [
+      "provider": "anthropic",
+      "credentialId": "default",
+      "label": "Claude Code",
+      "maskedTail": "••••1111",
+      "where": ["mode": "everywhere", "machines": []],
+      "availableHere": true,
+      "availableOnCloud": true,
+    ])
+    let legacySummary = try JSONDecoder().decode(AccountProviderKeySummary.self, from: legacyData)
+    XCTAssertTrue(legacySummary.useWhenSignedOut)
+    XCTAssertFalse(legacySummary.isRejected)
+
+    let rejectedData = try JSONSerialization.data(withJSONObject: [
+      "provider": "openai",
+      "credentialId": "default",
+      "label": "Codex",
+      "maskedTail": "••••2222",
+      "where": ["mode": "everywhere", "machines": []],
+      "availableHere": true,
+      "availableOnCloud": true,
+      "useWhenSignedOut": false,
+      "keyVersion": "v-2",
+      "rejectedAt": "2026-12-29T04:00:00Z",
+      "rejectedReason": "Incorrect API key provided.",
+    ])
+    let rejectedSummary = try JSONDecoder().decode(AccountProviderKeySummary.self, from: rejectedData)
+    XCTAssertFalse(rejectedSummary.useWhenSignedOut)
+    XCTAssertEqual(rejectedSummary.keyVersion, "v-2")
+    XCTAssertTrue(rejectedSummary.isRejected)
+    XCTAssertEqual(rejectedSummary.effectiveRejectedReason, "Incorrect API key provided.")
+
+    // providerApiKeyChoice: useWhenSignedOut == false blocks automatic fallback,
+    // while explicit preferApiKey == true still works; rejected blocks both!
+    let signedOutSlot = ProviderAccount(
+      id: "codex", provider: "codex", label: "Codex", configHome: "/home/codex",
+      isDefault: true, createdAt: "2026-01-01T00:00:00Z", account: nil, signedIn: false
+    )
+    let manualOnlyAuto = providerApiKeyChoice(
+      provider: .codex,
+      accounts: [signedOutSlot],
+      settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false),
+      keyAvailableHere: true,
+      keysLoading: false,
+      keysError: nil,
+      useWhenSignedOut: false,
+      isRejected: false
+    )
+    XCTAssertFalse(manualOnlyAuto.inUse)
+    XCTAssertTrue(manualOnlyAuto.manualOnly)
+    XCTAssertFalse(manualOnlyAuto.rejected)
+
+    let manualOnlyExplicit = providerApiKeyChoice(
+      provider: .codex,
+      accounts: [signedOutSlot],
+      settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false, preferApiKey: true),
+      keyAvailableHere: true,
+      keysLoading: false,
+      keysError: nil,
+      useWhenSignedOut: false,
+      isRejected: false
+    )
+    XCTAssertTrue(manualOnlyExplicit.inUse)
+    XCTAssertFalse(manualOnlyExplicit.manualOnly)
+
+    let rejectedExplicit = providerApiKeyChoice(
+      provider: .codex,
+      accounts: [signedOutSlot],
+      settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false, preferApiKey: true),
+      keyAvailableHere: true,
+      keysLoading: false,
+      keysError: nil,
+      useWhenSignedOut: true,
+      isRejected: true
+    )
+    XCTAssertFalse(rejectedExplicit.inUse)
+    XCTAssertTrue(rejectedExplicit.rejected)
+    XCTAssertFalse(rejectedExplicit.missing)
+
+    // Cloud badge: rejected and manual-only keys never show "New chats".
+    let cloudRejected = cloudApiKeyCardState(
+      availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": false],
+      isAntigravity: false, useWhenSignedOut: true, isRejected: true
+    )
+    XCTAssertNil(cloudRejected.activeBadge)
+    let cloudManual = cloudApiKeyCardState(
+      availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": false],
+      isAntigravity: false, useWhenSignedOut: false, isRejected: false
+    )
+    XCTAssertNil(cloudManual.activeBadge)
+
+    // saveAccountProviderApiKey & setProviderApiKeyWhere forward useWhenSignedOut,
+    // and testProviderApiKey decodes result and refreshes persisted rejection live.
+    var listResponse: [[String: Any]] = [[
+      "provider": "anthropic",
+      "credentialId": "default",
+      "label": "Claude Code",
+      "maskedTail": "••••1234",
+      "where": ["mode": "everywhere", "machines": []],
+      "availableHere": true,
+      "availableOnCloud": true,
+      "useWhenSignedOut": false,
+      "keyVersion": "v-1",
+    ]]
+    let host = SignInTestHost { action, args in
+      switch action {
+      case "ai.saveAccountProviderApiKey":
+        XCTAssertEqual(args["useWhenSignedOut"] as? Bool, false)
+        return listResponse[0]
+      case "ai.setProviderApiKeyWhere":
+        XCTAssertEqual(args["useWhenSignedOut"] as? Bool, true)
+        listResponse[0]["useWhenSignedOut"] = true
+        return listResponse[0]
+      case "ai.testProviderApiKey":
+        listResponse[0]["rejectedAt"] = "2026-12-29T04:10:00Z"
+        listResponse[0]["rejectedReason"] = "Invalid x-api-key"
+        return [
+          "ok": false,
+          "kind": "invalid",
+          "message": "Invalid x-api-key",
+          "keyVersion": "v-1",
+        ]
+      case "ai.listAccountProviderApiKeys":
+        return listResponse
+      default:
+        return [:]
+      }
+    }
+
+    let store = AccountProviderKeysStore()
+    let saved = await store.save(
+      provider: .anthropic, key: "sk-ant-test-1234", label: "Claude Code",
+      whereScope: .everywhere, useWhenSignedOut: false, using: host
+    )
+    XCTAssertEqual(saved?.useWhenSignedOut, false)
+
+    let updated = await store.setWhere(
+      provider: .anthropic, whereScope: .everywhere, useWhenSignedOut: true, using: host
+    )
+    XCTAssertEqual(updated?.useWhenSignedOut, true)
+
+    let testResult = await store.testProviderApiKey(provider: .anthropic, using: host)
+    XCTAssertEqual(testResult, ProviderKeyTestResult(ok: false, kind: .invalid, message: "Invalid x-api-key", keyVersion: "v-1"))
+    XCTAssertEqual(testResult?.displayTone, .crit)
+    XCTAssertTrue(store.summary(for: .anthropic)?.isRejected == true)
+    XCTAssertEqual(store.summary(for: .anthropic)?.effectiveRejectedReason, "Invalid x-api-key")
+
+    // Quota and network results decode cleanly with warn tone (non-rejection).
+    let quotaData = try JSONSerialization.data(withJSONObject: [
+      "ok": false, "kind": "quota", "message": "Credit balance too low",
+    ])
+    let quotaResult = try JSONDecoder().decode(ProviderKeyTestResult.self, from: quotaData)
+    XCTAssertEqual(quotaResult.kind, .quota)
+    XCTAssertEqual(quotaResult.displayTone, .warn)
+
+    let okData = try JSONSerialization.data(withJSONObject: [
+      "ok": true, "kind": "ok", "keyVersion": "v-3",
+    ])
+    let okResult = try JSONDecoder().decode(ProviderKeyTestResult.self, from: okData)
+    XCTAssertTrue(okResult.ok)
+    XCTAssertEqual(okResult.kind, .ok)
+    XCTAssertEqual(okResult.displayTone, .ok)
+    XCTAssertEqual(okResult.keyVersion, "v-3")
+  }
 }

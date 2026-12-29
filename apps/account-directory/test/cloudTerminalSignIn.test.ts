@@ -318,6 +318,9 @@ describe("Claude CLI launch sign-in", () => {
           if (url.pathname === "/attention/account/vault/item") {
             const kind = url.searchParams.get("kind") ?? "";
             const key = url.searchParams.get("key") ?? "";
+            if (kind === "provider_api_key" && key === "anthropic") {
+              return Response.json({ ok: true, item: { scope: "all", kind, key, value: "pay-as-you-go" } });
+            }
             if (kind === "provider_api_key" && key === "openai") {
               return new Response(JSON.stringify({
                 ok: true,
@@ -332,11 +335,12 @@ describe("Claude CLI launch sign-in", () => {
     });
     const saved = await hasSavedCloudSignInKey(harness.env, "Bearer test-token", "codex");
     expect(saved).toBe(false);
-    expect(seenHeaders.length).toBeGreaterThanOrEqual(3);
+    expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", "claude")).toBe(true);
+    expect(seenHeaders.length).toBeGreaterThanOrEqual(2);
     expect(seenHeaders.every((entry) => entry.machineKind === "cloud" && entry.vaultWhere === "1")).toBe(true);
   });
 
-  it("refuses switching a non-CLI chat launch to codex unless a Cloud OpenAI API key is saved", async () => {
+  it.each(["claude", "codex"] as const)("checks the %s key and preserves explicit billing on a waiting chat switch", async provider => {
     const chatId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
     const chatPath = "/cloud/launches/" + chatId;
     const made = { id: "chatbox0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
@@ -355,9 +359,31 @@ describe("Claude CLI launch sign-in", () => {
       stages: [{ id: "sign_in", status: "running", detail: "Cursor" }],
     });
     expect(waiting.status).toBe(200);
-    const refused = await harness.send(OWNER, "POST", chatPath + "/model", { provider: "codex", modelId: "gpt-5.4" });
-    expect(refused.status).toBe(400);
-    expect(await refused.json()).toMatchObject({ error: { code: "invalid_model" } });
+    const choice = { provider, modelId: provider === "codex" ? "gpt-5.4" : "claude-opus-5" };
+    const change = (explicit = false) => harness.send(OWNER, "POST", chatPath + "/model",
+      { ...choice, ...(explicit ? { credentialId: "default" } : {}) });
+    expect((await change()).status).toBe(400);
+    const vendor = provider === "codex" ? "openai" : "anthropic";
+    let rejectedAt: string | null = "2026-11-01T00:00:00.000Z";
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: {
+        fetch: async (input: RequestInfo | URL) => {
+          const url = new URL(String(input));
+          const kind = url.searchParams.get("kind");
+          const key = url.searchParams.get("key");
+          const value = key === vendor ? "test-key" : key === "native-key-summary-" + vendor
+            ? JSON.stringify({ useWhenSignedOut: false, rejectedAt }) : null;
+          return Response.json({ ok: true, item: value ? { scope: "all", kind, key, value } : null });
+        },
+      },
+    });
+    expect((await change(true)).status).toBe(400);
+    rejectedAt = null;
+    expect((await change()).status).toBe(400);
+    const switched = await change(true);
+    expect(switched.status).toBe(200);
+    expect(await switched.json()).toMatchObject({ request: { chat: { ...choice, credentialId: "default" } } });
   });
 
   it("switches Claude models on a lane CLI without ending its terminal wait", async () => {

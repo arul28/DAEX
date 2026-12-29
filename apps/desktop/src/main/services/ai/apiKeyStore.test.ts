@@ -908,6 +908,234 @@ describe("apiKeyStore", () => {
     await expect(unavailable.hydrateApiKeysFromVault()).resolves.toEqual({ collisions: [] });
   });
 
+  it.each(["anthropic", "openai", "antigravity-gemini"] as const)("scopes %s without exposing, re-pasting or retaining an excluded key", async provider => {
+    const store = await loadStoreModule();
+    const keys = await import("./accountProviderKeys");
+    const cloud = { mode: "only", machines: ["__ade_cloud__"] };
+    const everywhere = { mode: "everywhere", machines: [] };
+    const values = new Map<string, string>();
+    let where = cloud;
+    const vault = {
+      ...createVaultMock(),
+      sync: async () => ({ ok: true, value: "ready" }),
+      list: async () => ({ ok: true, value: [{
+        scope: "all", kind: "provider_api_key", key: provider, where,
+        withheld: where.mode === "only", readable: where.mode !== "only", updatedAt: "now",
+      }] }),
+      set: vi.fn(async (_scope, _kind, key, value, options) => {
+        values.set(key, value);
+        if (options.where) where = options.where;
+        return { ok: true };
+      }),
+      get: vi.fn(async (_scope, kind, key) => {
+        if (where.mode === "only" && kind === "provider_api_key") throw new Error("withheld");
+        return { ok: true, value: values.get(key) };
+      }),
+      setWhere: vi.fn(async (_items, change) => {
+        where = change.where.mode === "only" ? cloud : everywhere;
+        return { ok: true, value: "ok" };
+      }),
+    };
+    store.initApiKeyStore(tempRoot, {
+      credentialStore: new MemoryCredentialStore(), getAccountVault: () => vault as never, getAccountUserId: () => "owner",
+    });
+    const key = "test-private-value-1234";
+    await expect(keys.saveAccountProviderApiKey({ provider, where: { mode: "bad" }, key })).rejects.toMatchObject({ code: "invalid_where" });
+    expect(vault.set).not.toHaveBeenCalled();
+    const saved = await keys.saveAccountProviderApiKey({ provider, label: "Studio", key, where: cloud });
+    expect(saved).toEqual({ useWhenSignedOut: true, keyVersion: expect.any(String), rejectedAt: null, rejectedReason: null, provider, credentialId: "default", label: "Studio", maskedTail: "••••1234",
+      where: cloud, availableHere: false, availableOnCloud: true });
+    expect(store.getApiKey(provider)).toBeNull();
+    expect(vault.get.mock.calls.some(call => call[1] === "provider_api_key")).toBe(false);
+    expect(JSON.stringify(await keys.listAccountProviderApiKeys())).not.toContain(key);
+    const managed = await keys.setProviderApiKeyWhere({ provider, where: everywhere, useWhenSignedOut: false });
+    expect(managed).toMatchObject({ availableHere: true, useWhenSignedOut: false, keyVersion: saved.keyVersion });
+    expect(store.getApiCredentialSummary(provider)?.useWhenSignedOut).toBe(false);
+    const guard = { provider, expectedKeyVersion: managed.keyVersion! };
+    expect(await keys.markProviderApiKeyRejected({ ...guard, reason: "invalid" })).toBe(true);
+    expect((await keys.listAccountProviderApiKeys())[0].rejectedAt).toBeTruthy();
+    expect(await keys.clearProviderApiKeyRejection(guard)).toBe(true);
+    const replacement = await keys.saveAccountProviderApiKey({ provider, where: everywhere, key, useWhenSignedOut: false });
+    expect(replacement).toMatchObject({ rejectedAt: null, useWhenSignedOut: false });
+    expect(replacement.keyVersion).not.toBe(saved.keyVersion);
+    expect(await keys.markProviderApiKeyRejected({ ...guard, reason: "late" })).toBe(false);
+    expect(store.getApiKey(provider)).toBe(key);
+    values.set(provider, "rotated-key");
+    await store.hydrateApiKeysFromVault();
+    expect(store.getApiKey(provider)).toBe("rotated-key");
+    await keys.setProviderApiKeyWhere({ provider, where: cloud });
+    expect(store.getApiKey(provider)).toBeNull();
+    expect(vault.set).toHaveBeenCalledTimes(7);
+    expect(vault.remove).not.toHaveBeenCalled();
+  });
+
+  it.each(["anthropic", "openai", "antigravity-gemini"] as const)("persists only confirmed %s failures and fences a late probe", async provider => {
+    const store = await loadStoreModule();
+    const { testProviderApiKey } = await import("./testProviderApiKey");
+    const credentialStore = new MemoryCredentialStore();
+    store.initApiKeyStore(tempRoot, { credentialStore });
+    const save = (key: string) => store.storeApiCredential({ provider, credentialId: "default", key, label: "Test", deviceOnly: true });
+    const secret = "sample-native-key";
+    save(secret);
+    const summary = () => store.getApiCredentialSummary(provider)!;
+    const keyVersion = summary().keyVersion;
+    const send = vi.spyOn(globalThis, "fetch");
+    try {
+      for (const [status, kind] of [[429, "quota"], [403, "error"], [503, "network"]] as const) {
+        send.mockResolvedValueOnce(Response.json({ error: { message: secret } }, { status }));
+        const result = await testProviderApiKey({ provider });
+        expect(result).toMatchObject({ ok: false, kind });
+        expect(JSON.stringify(result)).not.toContain(secret);
+        expect(summary().rejectedAt).toBeNull();
+      }
+      send.mockRejectedValueOnce(new Error(secret));
+      expect(await testProviderApiKey({ provider })).toMatchObject({ kind: "network" });
+      expect(summary().rejectedAt).toBeNull();
+      send.mockResolvedValueOnce(Response.json({ error: { code: "invalid_api_key", message: secret } }, { status: 403 }));
+      expect(await testProviderApiKey({ provider })).toMatchObject({ ok: false, kind: "invalid", keyVersion });
+      store.initApiKeyStore(tempRoot, { credentialStore });
+      expect(summary().rejectedAt).toBeTruthy();
+      expect(JSON.stringify(summary())).not.toContain(secret);
+      send.mockResolvedValueOnce(Response.json({ data: [] }));
+      expect(await testProviderApiKey({ provider })).toEqual({ ok: true, kind: "ok", keyVersion });
+      expect(summary().rejectedAt).toBeNull();
+      let finish!: (response: Response) => void;
+      send.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+      const stale = testProviderApiKey({ provider });
+      save("different-native-key");
+      finish(Response.json({}, { status: 401 }));
+      expect(await stale).toMatchObject({ kind: "error" });
+      expect(summary().keyVersion).not.toBe(keyVersion);
+      expect(summary().rejectedAt).toBeNull();
+    } finally {
+      send.mockRestore();
+    }
+  });
+
+  it("keeps an everywhere key out of hydration and summaries on a separate computer", async () => {
+    const store = await loadStoreModule();
+    const machine = await import("../../../../../ade-cli/src/services/sync/syncCloudRelayStore");
+    const keys = await import("./accountProviderKeys");
+    const scope = vi.spyOn(machine, "readRelayMachineScope").mockReturnValue({ machineKey: "this-machine", keptSeparate: true });
+    try {
+      const vault = {
+        ...createVaultMock(),
+        sync: async () => ({ ok: true, value: "ready" }),
+        list: async () => ({ ok: true, value: [{
+          scope: "all", kind: "provider_api_key", key: "openai", readable: true,
+          where: { mode: "everywhere", machines: [] },
+        }] }),
+      };
+      store.initApiKeyStore(tempRoot, {
+        credentialStore: new MemoryCredentialStore(), getAccountVault: () => vault as never, getAccountUserId: () => "owner",
+      });
+      await store.hydrateApiKeysFromVault();
+      expect(store.getApiKey("openai")).toBeNull();
+      expect(await keys.listAccountProviderApiKeys()).toMatchObject([{ availableHere: false, availableOnCloud: true }]);
+      expect(vault.get).not.toHaveBeenCalledWith("all", "provider_api_key", "openai");
+    } finally {
+      scope.mockRestore();
+    }
+  });
+
+  it("distinguishes a retained device key even when its tail matches the account key", async () => {
+    const store = await loadStoreModule();
+    const keys = await import("./accountProviderKeys");
+    const vault = {
+      ...createVaultMock(),
+      sync: async () => ({ ok: true, value: "ready" }),
+      list: async () => ({ ok: true, value: [{
+        scope: "all", kind: "provider_api_key", key: "anthropic", value: "account-1234",
+      }] }),
+    };
+    store.initApiKeyStore(tempRoot, {
+      credentialStore: new MemoryCredentialStore(), getAccountVault: () => vault as never, getAccountUserId: () => "owner",
+    });
+    store.storeApiCredential({ provider: "anthropic", credentialId: "default", key: "device-1234", label: "Local", deviceOnly: true });
+    await store.hydrateApiKeysFromVault();
+    expect(store.getApiKey("anthropic")).toBe("device-1234");
+    const rows = await keys.listAccountProviderApiKeys();
+    expect(rows).toMatchObject([{ availableHere: true, localDiffers: true, localKeyHint: "••••1234", maskedTail: "••••1234" }]);
+    expect(JSON.stringify(rows)).not.toMatch(/device-1234|account-1234/);
+  });
+
+  it.each(["anthropic", "openai", "antigravity-gemini"])("removes a Cloud-only %s default without a local copy", async provider => {
+    const store = await loadStoreModule();
+    const keys = await import("./accountProviderKeys");
+    const where = { mode: "only", machines: ["__ade_cloud__"] };
+    const legacy = provider + "#ade-cloud";
+    const values = new Map<string, string>([[legacy, "old-cloud"]]);
+    const integration = provider === "openai" ? "cloud-key-codex" : provider === "antigravity-gemini" ? "cloud-key-antigravity" : null;
+    if (integration) values.set(integration, "old-integration");
+    const vault = {
+      ...createVaultMock(),
+      sync: async () => ({ ok: true, value: "ready" }),
+      list: async () => ({ ok: true, value: [...values.keys()].map(key => ({
+        scope: "all", kind: key === provider || key === legacy ? "provider_api_key" : "integration", key,
+        where, withheld: true,
+      })) }),
+      get: vi.fn(async (_scope, kind, key) => {
+        if (kind === "provider_api_key") throw new Error("Excluded key");
+        return { ok: true, value: values.get(key) };
+      }),
+      set: vi.fn(async (_scope, _kind, key, value) => {
+        values.set(key, value);
+        return { ok: true };
+      }),
+      remove: vi.fn(async (_scope, _kind, key, options) => {
+        expect(options.expectedAccountUserId).toBe("owner");
+        return { ok: values.delete(key) };
+      }),
+    };
+    store.initApiKeyStore(tempRoot, {
+      credentialStore: new MemoryCredentialStore(), getAccountVault: () => vault as never, getAccountUserId: () => "owner",
+    });
+    await keys.saveAccountProviderApiKey({ provider, where, key: "cloud-only" });
+    expect(values.has(legacy)).toBe(false);
+    if (integration) expect(values.has(integration)).toBe(false);
+    expect(store.getApiKey(provider)).toBeNull();
+    values.set(legacy, "legacy-again");
+    vault.remove.mockResolvedValueOnce({ ok: false });
+    expect(await keys.removeProviderApiKey(provider)).toEqual({ removed: false, credentialId: "default" });
+    expect(await keys.removeProviderApiKey(provider)).toEqual({ removed: true, credentialId: "default" });
+    expect(values.size).toBe(0);
+    expect(await keys.removeProviderApiKey(provider)).toEqual({ removed: false, credentialId: "default" });
+  });
+
+  it("does not confirm a pending tombstone or delete a different owner's device key", async () => {
+    const store = await loadStoreModule();
+    const keys = await import("./accountProviderKeys");
+    let owner = "original";
+    let pending = false;
+    const vault = {
+      ...createVaultMock(),
+      sync: vi.fn(async () => ({ ok: true, value: "ready" })),
+      list: async () => ({ ok: true, value: [{
+        scope: "all", kind: "provider_api_key", key: "openai", withheld: true,
+        ...(pending ? { deleted: true, revision: "local:1" } : {}),
+      }] }),
+      remove: vi.fn(async () => {
+        pending = true;
+        return { ok: true };
+      }),
+    };
+    store.initApiKeyStore(tempRoot, {
+      credentialStore: new MemoryCredentialStore(), getAccountVault: () => vault as never, getAccountUserId: () => owner,
+    });
+    store.storeApiCredential({ provider: "openai", credentialId: "default", key: "device-only", label: "Local", deviceOnly: true });
+    const failed = { removed: false, credentialId: "default" };
+    expect(await keys.removeProviderApiKey("openai")).toEqual(failed);
+    expect(store.getApiKey("openai")).toBe("device-only");
+    pending = false;
+    vault.sync.mockImplementationOnce(async () => {
+      owner = "different";
+      return { ok: true, value: "ready" };
+    });
+    expect(await keys.removeProviderApiKey("openai")).toEqual(failed);
+    expect(vault.remove).toHaveBeenCalledOnce();
+    expect(store.getApiKey("openai")).toBe("device-only");
+  });
+
   it("drops a key deleted on another machine, without asking the vault to forget it again", async () => {
     const captured: Array<Record<string, unknown>> = [];
     const analytics = { captureInternal: (input: unknown) => { captured.push(input as Record<string, unknown>); } };
@@ -1064,7 +1292,7 @@ describe("apiKeyStore credential launch homes", () => {
     store.initApiKeyStore(tempRoot, { credentialStore, getAccountVault: () => vault as never, getAccountUserId: () => accountUserId, launchHomeAdeDir: tempRoot });
     store.storeApiKey("openai", "sk-default");
     store.storeApiCredential({ provider: "openai", credentialId: "secondary", label: "Secondary", key: "sk-secondary" });
-    await vi.waitFor(() => expect(vault.set).toHaveBeenCalledWith("all", "provider_api_key", "openai", "sk-default"));
+    await vi.waitFor(() => expect(vault.set).toHaveBeenCalledWith("all", "provider_api_key", "openai", "sk-default", { expectedAccountUserId: accountUserId }));
     await vi.waitFor(() => expect(vault.set).toHaveBeenCalledWith("all", "provider_api_key", "openai#secondary", "sk-secondary"));
 
     vault.list.mockResolvedValue({ ok: true, value: [{ scope: "all", kind: "provider_api_key", key: "openai#hydrated", value: null, updatedAt: "now" }] } as never);

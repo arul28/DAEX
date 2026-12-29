@@ -76,6 +76,10 @@ export type ProviderInstance = {
    * the usage poller has not found its saved login broken.
    */
   signedIn: boolean;
+  /** Key-only access on this computer. Independent of signedIn (an OAuth account usable for routing). */
+  apiKeyLogin?: true;
+  /** Non-key environment access without a named account, e.g. CLAUDE_CODE_OAUTH_TOKEN. */
+  environmentLogin?: true;
   /** A secondary Claude account whose login was cleared. Keep its card distinct from an unused config home. */
   previouslySignedIn?: true;
   /**
@@ -208,6 +212,8 @@ export type ProviderInstanceSettings = {
   compaction?: ProviderCompactionSettings;
   /** Spread new Claude chats across signed-in accounts. Always false for Codex. */
   smartBalance: boolean;
+  /** Machine-only default for new chats. Claude Smart Balance takes precedence. */
+  preferApiKey?: boolean;
   /** Retired. Kept false for older clients. */
   autoStartWindows: boolean;
   /**

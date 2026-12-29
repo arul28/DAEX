@@ -34,7 +34,7 @@ import {
 import type { AccountVaultItemKind } from "../push/accountRelayRows";
 import { createPushRegistrationStore } from "../push/pushRegistrationStore";
 import { createPushRelayClient } from "../push/pushRelayClient";
-import { purgeAccountApiKeys } from "../../../../desktop/src/main/services/ai/apiKeyStore";
+import { hydrateApiKeysFromVault, purgeAccountApiKeys } from "../../../../desktop/src/main/services/ai/apiKeyStore";
 import {
   purgeOpenCodeApiConnections,
   syncOpenCodeApiConnections,
@@ -363,6 +363,11 @@ export function createAccountRuntimeLifecycle(options: AccountRuntimeLifecycleOp
             error: error instanceof Error ? error.message : String(error),
           });
         }
+      }
+      try {
+        await hydrateApiKeysFromVault();
+      } catch {
+        options.logger.warn("account.vault_hydrate_failed", { source: "provider_api_keys" });
       }
     })().finally(() => {
       hydrationInFlight = null;

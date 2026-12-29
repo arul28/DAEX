@@ -49,6 +49,10 @@ struct ProviderAccount: Codable, Equatable, Identifiable {
   var createdAt: String
   var account: Identity?
   var signedIn: Bool
+  /// Key-only access on this computer (independent of OAuth `signedIn`).
+  var apiKeyLogin: Bool? = nil
+  /// Non-key environment access without a named account (e.g. `CLAUDE_CODE_OAUTH_TOKEN`).
+  var environmentLogin: Bool? = nil
   var loginBroken: Bool?
   var sameLoginAs: String?
   var replacedAccount: ReplacedLogin?
@@ -62,11 +66,20 @@ struct ProviderAccount: Codable, Equatable, Identifiable {
   var onExtraUsage: String?
 
   var email: String? { nonEmpty(account?.email) }
+  /// Key-only or environment-only login on this computer (no OAuth email).
+  var isApiKeyOrEnvLogin: Bool { apiKeyLogin == true || environmentLogin == true }
+  /// Authenticated via API key or environment variable rather than OAuth.
+  var isApiKeyOnlyLogin: Bool { !signedIn && loginBroken != true && isApiKeyOrEnvLogin }
   /// What an account is called: its login's email, never its id (a storage key
   /// that two machines can give one email differently). Without an email, a
   /// working login still reads as signed in. Desktop `AccountCard`'s name, with
   /// the strings of `PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL` / `_NOT_SIGNED_IN`.
-  var displayName: String { email ?? (hasLogin ? "Signed in, no email" : "Not signed in") }
+  var displayName: String {
+    if let email { return email }
+    if apiKeyLogin == true { return "API key" }
+    if environmentLogin == true { return "Environment login" }
+    return hasLogin ? "Signed in, no email" : "Not signed in"
+  }
   /// `displayName` for a menu row: an email's name as the title and its
   /// `@domain` as the second line, so a long address does not wrap mid-word.
   var menuNameParts: (title: String, domain: String?) {
@@ -130,9 +143,13 @@ extension ProviderAccount.Compaction {
 struct ProviderAccountSettings: Codable, Equatable {
   var smartBalance: Bool
   var autoStartWindows: Bool
+  /// Machine-only default for new chats. Claude Smart Balance takes precedence.
+  var preferApiKey: Bool? = nil
   /// The machine's own login is one the person removed from DAEX
   /// there ("Remove login"); the page offers "Use again". Read only.
   var ownLoginRemoved: Bool? = nil
+
+  var prefersApiKey: Bool { preferApiKey == true }
 }
 
 /// One account setting the phone changes. Nil restores the default.
@@ -184,6 +201,220 @@ enum ProviderAccountProvider: String, CaseIterable, Identifiable {
 
   var id: String { rawValue }
   var title: String { self == .claude ? "Claude" : "Codex" }
+  var nativeApiKeyProvider: NativeApiKeyProvider { self == .claude ? .anthropic : .openai }
+}
+
+/// The three upgraded native providers that share the unified account-scoped
+/// default API key contract (`ai.listAccountProviderApiKeys`,
+/// `ai.saveAccountProviderApiKey`, `ai.setProviderApiKeyWhere`,
+/// `ai.removeProviderApiKey`).
+enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, Identifiable {
+  case anthropic = "anthropic"
+  case openai = "openai"
+  case antigravityGemini = "antigravity-gemini"
+
+  var id: String { rawValue }
+
+  init?(settingsProviderId: String) {
+    switch settingsProviderId.lowercased() {
+    case "claude": self = .anthropic
+    case "codex": self = .openai
+    case "antigravity": self = .antigravityGemini
+    default: return nil
+    }
+  }
+
+  var settingsProviderId: String {
+    switch self {
+    case .anthropic: return "claude"
+    case .openai: return "codex"
+    case .antigravityGemini: return "antigravity"
+    }
+  }
+
+  var defaultLabel: String {
+    switch self {
+    case .anthropic: return "Claude Code"
+    case .openai: return "Codex"
+    case .antigravityGemini: return "Antigravity"
+    }
+  }
+
+  var keyName: String {
+    switch self {
+    case .anthropic: return "Anthropic API key"
+    case .openai: return "OpenAI API key"
+    case .antigravityGemini: return "Gemini API key"
+    }
+  }
+
+  var envVar: String {
+    switch self {
+    case .anthropic: return "ANTHROPIC_API_KEY"
+    case .openai: return "OPENAI_API_KEY"
+    case .antigravityGemini: return "GEMINI_API_KEY"
+    }
+  }
+
+  var billingNote: String {
+    switch self {
+    case .anthropic: return "Billed to your Anthropic API account."
+    case .openai: return "Billed to your OpenAI API account."
+    case .antigravityGemini: return "Billed to your Gemini API account."
+    }
+  }
+
+  var keyUrl: URL {
+    switch self {
+    case .anthropic: return URL(string: "https://console.anthropic.com/settings/keys")!
+    case .openai: return URL(string: "https://platform.openai.com/api-keys")!
+    case .antigravityGemini: return URL(string: "https://aistudio.google.com/apikey")!
+    }
+  }
+}
+
+/// Wire summary returned by `ai.listAccountProviderApiKeys`,
+/// `ai.saveAccountProviderApiKey`, and `ai.setProviderApiKeyWhere`.
+struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
+  var provider: String
+  var credentialId: String
+  var label: String
+  var maskedTail: String?
+  var whereScope: IntegrationWhereScope
+  var availableHere: Bool
+  var availableOnCloud: Bool
+  /// Whether new chats may automatically use this key when no subscription is signed in.
+  /// Defaults to `true` when omitted by older hosts.
+  var useWhenSignedOut: Bool = true
+  var keyVersion: String? = nil
+  var rejectedAt: String? = nil
+  var rejectedReason: String? = nil
+
+  var id: String { "\(provider):\(credentialId)" }
+  var nativeProvider: NativeApiKeyProvider? { NativeApiKeyProvider(rawValue: provider) }
+  var isRejected: Bool {
+    guard let rejectedAt else { return false }
+    return !rejectedAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+  var effectiveRejectedReason: String? {
+    let trimmed = rejectedReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return trimmed.isEmpty ? nil : trimmed
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case provider, credentialId, label, maskedTail
+    case whereScope = "where"
+    case availableHere, availableOnCloud
+    case useWhenSignedOut, keyVersion, rejectedAt, rejectedReason
+  }
+
+  init(
+    provider: String,
+    credentialId: String,
+    label: String,
+    maskedTail: String?,
+    whereScope: IntegrationWhereScope,
+    availableHere: Bool,
+    availableOnCloud: Bool,
+    useWhenSignedOut: Bool = true,
+    keyVersion: String? = nil,
+    rejectedAt: String? = nil,
+    rejectedReason: String? = nil
+  ) {
+    self.provider = provider
+    self.credentialId = credentialId
+    self.label = label
+    self.maskedTail = maskedTail
+    self.whereScope = whereScope
+    self.availableHere = availableHere
+    self.availableOnCloud = availableOnCloud
+    self.useWhenSignedOut = useWhenSignedOut
+    self.keyVersion = keyVersion
+    self.rejectedAt = rejectedAt
+    self.rejectedReason = rejectedReason
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    provider = try container.decode(String.self, forKey: .provider)
+    credentialId = try container.decode(String.self, forKey: .credentialId)
+    label = try container.decode(String.self, forKey: .label)
+    maskedTail = try container.decodeIfPresent(String.self, forKey: .maskedTail)
+    whereScope = try container.decode(IntegrationWhereScope.self, forKey: .whereScope)
+    availableHere = try container.decode(Bool.self, forKey: .availableHere)
+    availableOnCloud = try container.decode(Bool.self, forKey: .availableOnCloud)
+    useWhenSignedOut = try container.decodeIfPresent(Bool.self, forKey: .useWhenSignedOut) ?? true
+    keyVersion = try container.decodeIfPresent(String.self, forKey: .keyVersion)
+    rejectedAt = try container.decodeIfPresent(String.self, forKey: .rejectedAt)
+    rejectedReason = try container.decodeIfPresent(String.self, forKey: .rejectedReason)
+  }
+}
+
+/// Wire reply returned by `ai.testProviderApiKey`.
+struct ProviderKeyTestResult: Decodable, Equatable {
+  enum Kind: String, Decodable, Equatable {
+    case ok
+    case invalid
+    case quota
+    case network
+    case error
+  }
+
+  let ok: Bool
+  let kind: Kind
+  let message: String?
+  let keyVersion: String?
+
+  init(ok: Bool, kind: Kind, message: String? = nil, keyVersion: String? = nil) {
+    self.ok = ok
+    self.kind = kind
+    self.message = message
+    self.keyVersion = keyVersion
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case ok, kind, message, keyVersion
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    ok = try container.decode(Bool.self, forKey: .ok)
+    let rawKind = try container.decodeIfPresent(String.self, forKey: .kind) ?? (ok ? "ok" : "error")
+    kind = Kind(rawValue: rawKind) ?? (ok ? .ok : .error)
+    message = try container.decodeIfPresent(String.self, forKey: .message)
+    keyVersion = try container.decodeIfPresent(String.self, forKey: .keyVersion)
+  }
+
+  var displayTone: ADEKitTone {
+    switch kind {
+    case .ok: return .ok
+    case .invalid: return .crit
+    case .quota, .network, .error: return .warn
+    }
+  }
+
+  var displayMessage: String {
+    if let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+      return trimmed
+    }
+    switch kind {
+    case .ok: return "Connected — API key is valid."
+    case .invalid: return "Key rejected by the provider."
+    case .quota: return "Key reached its provider quota or billing limit."
+    case .network: return "Couldn't reach the provider right now. Try again."
+    case .error: return "Couldn't verify this API key right now."
+    }
+  }
+}
+
+/// Outcome of `ai.addProviderApiKey` when replacing an Antigravity key.
+enum ReplaceAntigravityKeyOutcome: Equatable {
+  /// Confirmed saved to the `"default"` credential slot.
+  case replacedDefault
+  /// Legacy `<= v1.2.157` host returned `{ saved: true }` without `credentialId`.
+  case legacyMissingId
+  /// Host saved to a non-default credential id.
+  case sideKey
 }
 
 // MARK: - Host calls
@@ -225,19 +456,132 @@ extension ProviderAccountsHost {
   }
 
   /// Saves a key Antigravity runs on (`ai.addProviderApiKey`) over the one saved
+  /// there and distinguishes a confirmed default replacement from a legacy
+  /// `<= v1.2.157` reply that omitted `credentialId` or a non-default side key.
+  func replaceAntigravityKeyOutcome(_ args: [String: Any]) async throws -> ReplaceAntigravityKeyOutcome {
+    let reply = try await runProviderAccountsCommand("ai.addProviderApiKey", args: args) as? [String: Any]
+    guard reply?["saved"] as? Bool == true else { throw URLError(.badServerResponse) }
+    guard let credentialId = reply?["credentialId"] as? String else { return .legacyMissingId }
+    return credentialId == "default" ? .replacedDefault : .sideKey
+  }
+
+  /// Saves a key Antigravity runs on (`ai.addProviderApiKey`) over the one saved
   /// there. Antigravity reads only the credential named "default". False: the
   /// computer didn't name that one, so its older app may have kept the old key and
   /// saved this one beside it, unused. Never delete first: `ai.deleteApiKey` also
   /// removes the key from the account, for every computer that shares it.
   func replaceAntigravityKey(_ args: [String: Any]) async throws -> Bool {
-    let reply = try await runProviderAccountsCommand("ai.addProviderApiKey", args: args) as? [String: Any]
-    guard reply?["saved"] as? Bool == true else { throw URLError(.badServerResponse) }
-    return reply?["credentialId"] as? String == "default"
+    try await replaceAntigravityKeyOutcome(args) == .replacedDefault
+  }
+
+  /// Lists the account-scoped native provider API keys (Claude, Codex, Antigravity).
+  func listAccountProviderApiKeys() async throws -> [AccountProviderKeySummary] {
+    let raw = try await runProviderAccountsCommand("ai.listAccountProviderApiKeys", args: [:])
+    let data = try JSONSerialization.data(withJSONObject: raw)
+    return try JSONDecoder().decode([AccountProviderKeySummary].self, from: data)
+  }
+
+  /// Saves or replaces the account-scoped default API key for a native provider.
+  func saveAccountProviderApiKey(
+    provider: NativeApiKeyProvider,
+    key: String,
+    label: String?,
+    whereScope: IntegrationWhereScope,
+    useWhenSignedOut: Bool? = nil
+  ) async throws -> AccountProviderKeySummary {
+    var args: [String: Any] = [
+      "provider": provider.rawValue,
+      "credentialId": "default",
+      "key": key,
+      "where": whereScope.json,
+    ]
+    if let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+      args["label"] = trimmed
+    }
+    if let useWhenSignedOut {
+      args["useWhenSignedOut"] = useWhenSignedOut
+    }
+    let raw = try await runProviderAccountsCommand("ai.saveAccountProviderApiKey", args: args)
+    let data = try JSONSerialization.data(withJSONObject: raw)
+    return try JSONDecoder().decode(AccountProviderKeySummary.self, from: data)
+  }
+
+  /// Updates which computers (including `DAEX Cloud`) can use a saved native API key
+  /// and optionally whether it may be used automatically when signed out.
+  func setProviderApiKeyWhere(
+    provider: NativeApiKeyProvider,
+    whereScope: IntegrationWhereScope,
+    useWhenSignedOut: Bool? = nil
+  ) async throws -> AccountProviderKeySummary {
+    var args: [String: Any] = [
+      "provider": provider.rawValue,
+      "credentialId": "default",
+      "where": whereScope.json,
+    ]
+    if let useWhenSignedOut {
+      args["useWhenSignedOut"] = useWhenSignedOut
+    }
+    let raw = try await runProviderAccountsCommand("ai.setProviderApiKeyWhere", args: args)
+    let data = try JSONSerialization.data(withJSONObject: raw)
+    return try JSONDecoder().decode(AccountProviderKeySummary.self, from: data)
+  }
+
+  /// Tests a saved native provider API key against the provider (`ai.testProviderApiKey`).
+  func testProviderApiKey(
+    provider: NativeApiKeyProvider,
+    credentialId: String = "default"
+  ) async throws -> ProviderKeyTestResult {
+    let raw = try await runProviderAccountsCommand("ai.testProviderApiKey", args: [
+      "provider": provider.rawValue,
+      "credentialId": credentialId,
+    ])
+    let data = try JSONSerialization.data(withJSONObject: raw)
+    return try JSONDecoder().decode(ProviderKeyTestResult.self, from: data)
+  }
+
+  /// Removes a saved default API key for a native provider. Decodes the
+  /// host's `{ removed: Bool }` confirmation so callers never drop local UI
+  /// state unless the host confirmed deletion.
+  @discardableResult
+  func removeProviderApiKey(provider: NativeApiKeyProvider, credentialId: String = "default") async throws -> Bool {
+    let raw = try await runProviderAccountsCommand("ai.removeProviderApiKey", args: [
+      "provider": provider.rawValue,
+      "credentialId": credentialId,
+    ])
+    if let dict = raw as? [String: Any], let removed = dict["removed"] as? Bool {
+      return removed
+    }
+    let data = try JSONSerialization.data(withJSONObject: raw)
+    return try JSONDecoder().decode(RemoveProviderApiKeyReply.self, from: data).removed == true
+  }
+
+  /// Checks whether this computer currently has a confirmed stored default API
+  /// key for `provider`. Never counts `source == "env"` so Antigravity does not
+  /// offer "Use the key already saved there" for an env-only key that cannot
+  /// start `gemini-api-key`. Returns `nil` when unsupported or unreadable.
+  func hasSavedDefaultApiKey(for provider: NativeApiKeyProvider) async -> Bool? {
+    if supportsProviderAccountsAction("ai.listAccountProviderApiKeys"),
+       let rows = try? await listAccountProviderApiKeys() {
+      if let match = rows.first(where: { $0.provider == provider.rawValue }) {
+        return match.availableHere
+      }
+    }
+    if supportsProviderAccountsAction("ai.listProviderApiKeys"),
+       let raw = try? await runProviderAccountsCommand("ai.listProviderApiKeys", args: ["provider": provider.rawValue]) as? [[String: Any]] {
+      return raw.contains { row in
+        let id = (row["credentialId"] as? String) ?? (row["id"] as? String)
+        let source = row["source"] as? String
+        return source == "store" && id == "default"
+      }
+    }
+    return nil
   }
 
   /// A host that cannot say tries the command and reports its failure.
   func supportsProviderAccountsAction(_ action: String) -> Bool { true }
 }
+
+private struct RemoveProviderApiKeyReply: Decodable { var removed: Bool? }
 
 private let providerAccountsCommandTimeout: UInt64 = 30_000_000_000
 
@@ -394,10 +738,57 @@ let signInSubmitReconnectRetryNanoseconds: [UInt64] = [
   500_000_000, 1_000_000_000, 1_500_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000,
 ]
 
-/// User-facing failure copy for a sign-in RPC: transport/wake failures get the
-/// plain sync sentence; host refusals keep the machine's own message.
-func signInFailureMessage(_ error: Error) -> String {
-  isTransientSignInTransportError(error) ? SyncUserFacingError.message(for: error) : error.localizedDescription
+/// Legacy `<= v1.2.157` hosts reject non-Claude providers on
+/// `ai.verifyProviderSignIn` / `ai.getProviderContextInventory` with these
+/// exact plain English sentences (desktop `isLegacyProviderRefusalError`).
+func isLegacyProviderRefusalMessage(_ raw: String) -> Bool {
+  var message = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  if message.hasPrefix("["), let close = message.firstIndex(of: "]") {
+    let after = message.index(after: close)
+    message = String(message[after...]).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  switch message {
+  case "Choose Claude Code.", "Choose Claude Code",
+       "Choose Claude Code, Codex or Antigravity.", "Choose Claude Code, Codex or Antigravity":
+    return true
+  default:
+    return false
+  }
+}
+
+func isLegacyProviderRefusalError(_ error: Error) -> Bool {
+  isLegacyProviderRefusalMessage(error.localizedDescription)
+}
+
+/// Whether an action failure indicates the connected host predates the action
+/// (or refuses non-Claude providers with a legacy sentence), matching Desktop
+/// `isUnsupportedAdeActionError`.
+func isUnsupportedProviderActionError(_ error: Error) -> Bool {
+  if isLegacyProviderRefusalError(error) { return true }
+  let nsError = error as NSError
+  if let code = nsError.userInfo["ADEErrorCode"] as? String {
+    switch code {
+    case "unsupported_action", "action_not_callable", "action_not_exposed":
+      return true
+    default:
+      break
+    }
+  }
+  let message = nsError.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+  if message.contains("not callable") || message.contains("not exposed through") || message.contains("Unknown DAEX action") || message.contains("Unknown ADE action") {
+    return true
+  }
+  return false
+}
+
+/// User-facing failure copy for a sign-in RPC: legacy provider refusals map to
+/// an update prompt, transport/wake failures get the plain sync sentence, and
+/// host refusals keep the machine's own message.
+func signInFailureMessage(_ error: Error, machineName: String? = nil) -> String {
+  if isLegacyProviderRefusalError(error) {
+    return SettingsPageCopy.updateADE(on: machineName ?? "This computer")
+  }
+  return isTransientSignInTransportError(error) ? SyncUserFacingError.message(for: error) : error.localizedDescription
 }
 
 /// Retries `body` across pre-dispatch transport / reconnect failures while
@@ -699,7 +1090,31 @@ final class ProviderAccountsStore: ObservableObject {
 
   @discardableResult
   func makeDefault(id: String) async -> Bool {
-    await run(accountId: id) { _ = try await $0.setDefault(id: id) } != nil
+    guard await run(accountId: id, { _ = try await $0.setDefault(id: id) }) != nil else { return false }
+    // Host `providerAccounts.setDefault` clears `preferApiKey`.
+    if settings?.preferApiKey == true {
+      settings?.preferApiKey = nil
+    }
+    return true
+  }
+
+  @discardableResult
+  func setPreferApiKey(_ enabled: Bool, machineName: String? = nil) async -> Bool {
+    let previous = settings
+    await setRouting(key: "preferApiKey", enabled: enabled) { $0.preferApiKey = enabled ? true : nil }
+    guard errorMessage == nil else { return false }
+    // An older host (<= v1.2.157) accepts providerAccounts.setSettings and
+    // silently drops unknown keys like preferApiKey (Desktop ProviderAccountsPanel.tsx:424).
+    guard (settings?.prefersApiKey ?? false) == enabled else {
+      settings = previous
+      let place = machineName.flatMap {
+        let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+      } ?? "this computer"
+      errorMessage = "Update \(Brand.name) on \(place) to use an API key for new chats."
+      return false
+    }
+    return true
   }
 
   @discardableResult
@@ -739,14 +1154,15 @@ final class ProviderAccountsStore: ObservableObject {
   }
 
   /// "Use this account": new chats start on it. Smart balance would pick for
-  /// them instead, so it turns off first (desktop `selectAccount`).
+  /// them instead, so it turns off first (desktop `selectAccount`). Calling
+  /// `setDefault` also clears `preferApiKey` on the host.
   @discardableResult
   func useForNewChats(id: String) async -> Bool {
     if settings?.smartBalance == true {
       await setSmartBalance(false)
       guard settings?.smartBalance == false else { return false }
     }
-    guard account(id: id)?.isDefault != true else { return true }
+    guard settings?.prefersApiKey == true || account(id: id)?.isDefault != true else { return true }
     return await makeDefault(id: id)
   }
 
@@ -872,5 +1288,239 @@ final class ProviderAccountsMachineDirectory: ObservableObject {
     let created = ProviderAccountsMachine(id: id, name: name, host: host)
     machines[id] = created
     return created
+  }
+}
+
+// MARK: - Unified account-scoped native provider API keys
+
+/// Port of Desktop `keyChoice.ts`: whether new chats on a computer start on its
+/// saved API key (Smart Balance first, then explicit `preferApiKey`, then
+/// automatic when no subscription/account login is signed in on that computer
+/// and `useWhenSignedOut` is enabled). Rejected keys are never eligible.
+struct ProviderApiKeyChoice: Equatable {
+  let smartBalance: Bool
+  /// The computer has a non-rejected saved API key that new chats can use.
+  let usable: Bool
+  /// New chats start on the API key (explicitly chosen or automatic).
+  let inUse: Bool
+  /// `preferApiKey` is set, but no saved key is available on this computer.
+  let missing: Bool
+  /// A saved key is on this computer, but the provider rejected it.
+  let rejected: Bool
+  /// A healthy key is on this computer, `useWhenSignedOut == false`, and not explicitly chosen.
+  let manualOnly: Bool
+}
+
+func providerApiKeyChoice(
+  provider: ProviderAccountProvider,
+  accounts: [ProviderAccount],
+  settings: ProviderAccountSettings?,
+  keyAvailableHere: Bool,
+  keysLoading: Bool,
+  keysError: String?,
+  hasEnvironmentKeys: Bool = false,
+  useWhenSignedOut: Bool = true,
+  isRejected: Bool = false
+) -> ProviderApiKeyChoice {
+  let smartBalance = provider != .codex && settings?.smartBalance == true
+  let usable = keyAvailableHere && !isRejected
+  let chosen = !smartBalance && settings?.prefersApiKey == true
+  let base = accounts.first(where: \.isDefault)
+  // A key login in Codex's own config is a saved login, so it goes first; one from the environment does not.
+  let savedKeyLogin = base?.apiKeyLogin == true && !hasEnvironmentKeys
+  let automatic = !smartBalance
+    && !chosen
+    && usable
+    && useWhenSignedOut
+    && !accounts.contains(where: { $0.signedIn || $0.environmentLogin == true || $0.loginBroken == true })
+    && (base == nil || base?.isMachineLogin == true)
+    && !savedKeyLogin
+  let inUse = usable && (chosen || automatic)
+  return ProviderApiKeyChoice(
+    smartBalance: smartBalance,
+    usable: usable,
+    inUse: inUse,
+    missing: chosen && !keyAvailableHere && !keysLoading && keysError == nil,
+    rejected: keyAvailableHere && isRejected,
+    manualOnly: usable && !useWhenSignedOut && !inUse
+  )
+}
+
+/// Loads and mutates the account-scoped native API keys (`anthropic`, `openai`,
+/// `antigravity-gemini`) over any live host that supports `ai.listAccountProviderApiKeys`.
+@MainActor
+final class AccountProviderKeysStore: ObservableObject {
+  @Published private(set) var keys: [NativeApiKeyProvider: AccountProviderKeySummary] = [:]
+  @Published private(set) var loaded = false
+  @Published private(set) var loading = false
+  @Published private(set) var unsupported = false
+  @Published private(set) var busy = false
+  @Published var errorMessage: String?
+
+  private var lastHostId: ObjectIdentifier?
+
+  private static let dismissedDefaultsKey = "ade.providerApiKeys.dismissedMutedCards.v1"
+  @Published private(set) var dismissedTargets: Set<String> = {
+    Set(UserDefaults.standard.stringArray(forKey: dismissedDefaultsKey) ?? [])
+  }()
+
+  func summary(for provider: NativeApiKeyProvider) -> AccountProviderKeySummary? {
+    keys[provider]
+  }
+
+  func isMutedDismissed(provider: NativeApiKeyProvider, targetId: String) -> Bool {
+    dismissedTargets.contains("\(provider.rawValue)|\(targetId)")
+  }
+
+  func dismissMuted(provider: NativeApiKeyProvider, targetId: String) {
+    let token = "\(provider.rawValue)|\(targetId)"
+    dismissedTargets.insert(token)
+    UserDefaults.standard.set(Array(dismissedTargets), forKey: Self.dismissedDefaultsKey)
+  }
+
+  func clearDismissals(for provider: NativeApiKeyProvider) {
+    let prefix = "\(provider.rawValue)|"
+    let filtered = dismissedTargets.filter { !$0.hasPrefix(prefix) }
+    guard filtered.count != dismissedTargets.count else { return }
+    dismissedTargets = filtered
+    UserDefaults.standard.set(Array(dismissedTargets), forKey: Self.dismissedDefaultsKey)
+  }
+
+  func load(using host: ProviderAccountsHost?) async {
+    guard let host, host.providerAccountsConnected else {
+      loading = false
+      return
+    }
+    let hostId = ObjectIdentifier(host)
+    if lastHostId != hostId {
+      lastHostId = hostId
+      unsupported = false
+      errorMessage = nil
+    }
+    guard host.supportsProviderAccountsAction("ai.listAccountProviderApiKeys") else {
+      unsupported = true
+      loaded = true
+      errorMessage = nil
+      return
+    }
+    loading = true
+    defer { loading = false }
+    do {
+      let rows = try await host.listAccountProviderApiKeys()
+      var next: [NativeApiKeyProvider: AccountProviderKeySummary] = [:]
+      for row in rows {
+        if let native = row.nativeProvider {
+          next[native] = row
+        }
+      }
+      keys = next
+      unsupported = false
+      errorMessage = nil
+    } catch {
+      if isUnsupportedProviderActionError(error) {
+        unsupported = true
+        errorMessage = nil
+      } else {
+        errorMessage = signInFailureMessage(error)
+      }
+    }
+    loaded = true
+  }
+
+  @discardableResult
+  func save(
+    provider: NativeApiKeyProvider,
+    key: String,
+    label: String?,
+    whereScope: IntegrationWhereScope,
+    useWhenSignedOut: Bool? = nil,
+    using host: ProviderAccountsHost
+  ) async -> AccountProviderKeySummary? {
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+    do {
+      let saved = try await host.saveAccountProviderApiKey(
+        provider: provider,
+        key: key,
+        label: label,
+        whereScope: whereScope,
+        useWhenSignedOut: useWhenSignedOut
+      )
+      keys[provider] = saved
+      clearDismissals(for: provider)
+      unsupported = false
+      loaded = true
+      return saved
+    } catch {
+      errorMessage = signInFailureMessage(error)
+      return nil
+    }
+  }
+
+  @discardableResult
+  func setWhere(
+    provider: NativeApiKeyProvider,
+    whereScope: IntegrationWhereScope,
+    useWhenSignedOut: Bool? = nil,
+    using host: ProviderAccountsHost
+  ) async -> AccountProviderKeySummary? {
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+    do {
+      let updated = try await host.setProviderApiKeyWhere(
+        provider: provider,
+        whereScope: whereScope,
+        useWhenSignedOut: useWhenSignedOut
+      )
+      keys[provider] = updated
+      unsupported = false
+      loaded = true
+      return updated
+    } catch {
+      errorMessage = signInFailureMessage(error)
+      return nil
+    }
+  }
+
+  /// Tests the saved default key via `ai.testProviderApiKey`, then reloads keys
+  /// so persisted rejection or cleared rejection updates live across the UI.
+  func testProviderApiKey(
+    provider: NativeApiKeyProvider,
+    credentialId: String = "default",
+    using host: ProviderAccountsHost
+  ) async -> ProviderKeyTestResult? {
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+    do {
+      let result = try await host.testProviderApiKey(provider: provider, credentialId: credentialId)
+      await load(using: host)
+      return result
+    } catch {
+      errorMessage = signInFailureMessage(error)
+      return nil
+    }
+  }
+
+  @discardableResult
+  func remove(provider: NativeApiKeyProvider, using host: ProviderAccountsHost) async -> Bool {
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+    do {
+      let removed = try await host.removeProviderApiKey(provider: provider, credentialId: "default")
+      guard removed else {
+        errorMessage = "Couldn't remove \(provider.keyName). Try again."
+        return false
+      }
+      keys.removeValue(forKey: provider)
+      clearDismissals(for: provider)
+      return true
+    } catch {
+      errorMessage = signInFailureMessage(error)
+      return false
+    }
   }
 }

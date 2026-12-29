@@ -73,8 +73,8 @@ export function controlsNotAppliedSentence(reason: string): string {
 
 /**
  * Applies a message's picked settings (with its model) to the chat. Returns
- * "Compact first", which goes with the send only. Throws, so the message is
- * not sent, only when required controls were not applied.
+ * "Compact first", which goes with the send only. Refusing required controls
+ * or the requested restore route stops delivery on the previous settings.
  */
 export async function applyPickedChatSettings(args: {
   apply: ApplyChatSettings | undefined;
@@ -87,12 +87,15 @@ export async function applyPickedChatSettings(args: {
   logMeta?: Record<string, unknown>;
   /** False: a model with no other setting is not applied (a continue's chat already runs its launch's model). */
   modelAloneApplies?: boolean;
+  requireRoute?: boolean;
 }): Promise<{ compactFirst?: boolean }> {
   // Older servers send no settings; the same checks as the server's.
   const { compactFirst, ...chatSettings } = cloudChatMessageSettingsOf(args.settings) ?? {};
   const required = chatSettings.controlsRequired === true;
   if (Object.keys(chatSettings).length > 0 || (args.modelId && args.modelAloneApplies !== false)) {
+    const routeRequired = args.requireRoute && (args.modelId || chatSettings.presetId !== undefined);
     if (!args.apply) {
+      if (routeRequired) throw new Error("This computer cannot apply the selected chat route.");
       if (required) throw new Error(controlsNotAppliedSentence("this computer can't change a chat's settings"));
     } else {
       try {
@@ -100,6 +103,7 @@ export async function applyPickedChatSettings(args: {
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         args.logger.warn(args.logEvent, { ...args.logMeta, required, error: reason });
+        if (routeRequired) throw error;
         if (required) throw new Error(controlsNotAppliedSentence(reason.slice(0, 160)));
       }
     }

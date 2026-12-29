@@ -13,6 +13,7 @@ import type { OpenProjectBinding } from "../../../../shared/types";
 import { SignInQueueContext } from "./signInQueue";
 import { formatSignInFailureReport } from "./providerDiagnosticsReport";
 import { captureProviderSetup } from "../../../onboarding/onboardingAnalytics";
+import { isMachineFirstSettingsProvider } from "./providerPageModel";
 import { useActiveSignInLock } from "./signInTransport";
 import {
   OutputDisclosure,
@@ -90,9 +91,9 @@ type SignInSheetFrameProps = {
   /** The dialog's name, and the header's title. */
   title: string;
   machine: SignInMachine;
-  /** A deferred Cloud wake has no machine pin to receive a key. */
+  /** A deferred Cloud wake has no machine pin to receive a key; only an account key can be added. */
   deferApiKey?: boolean;
-  onApiKeySaved?: () => void;
+  onApiKeySaved?: (here: boolean) => void;
   view: SignInSheetView;
   /** Close (Cancel, Esc, the ×, Close). A running sign-in is stopped by the owner. */
   onClose: () => void;
@@ -145,10 +146,11 @@ export function SignInSheetFrame({
 }: SignInSheetFrameProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const queue = useContext(SignInQueueContext);
-  const key = useSignInApiKey(providerId, providerLabel, machine.pin, () => {
-    onApiKeySaved?.();
+  const key = useSignInApiKey(providerId, providerLabel, machine.pin, (here, automatic) => {
+    // A key for manual use only never takes over from this sign-in.
+    onApiKeySaved?.(here && automatic);
     onClose();
-  });
+  }, deferApiKey);
   const running = signInRunning(view.stage);
   useActiveSignInLock(running);
   const mismatch = view.stage === "mismatch" && view.expectedAccount && view.account;
@@ -194,7 +196,7 @@ export function SignInSheetFrame({
     });
   }, [machine.isThisMachine, providerId, providerLabel, view]);
 
-  const canAddKey = !deferApiKey && view.stage !== "done"
+  const canAddKey = (!deferApiKey || isMachineFirstSettingsProvider(providerId)) && view.stage !== "done"
     && view.stage !== "mismatch" && view.stage !== "verifying";
   if (key.sheet) return key.sheet;
   const skip: DialogAction[] = queue && queue.at < queue.total ? [{ label: "Skip this computer", onClick: () => { queue.skip(); onClose(); }, variant: "secondary" }] : [];

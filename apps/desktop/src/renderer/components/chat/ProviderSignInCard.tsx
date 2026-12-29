@@ -35,6 +35,7 @@ import { settingsEntryById } from "../../../shared/settingsManifest";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { checkProviderSignIn } from "../../lib/providerSignInCheck";
+import { invalidateAiDiscoveryCache } from "../../lib/aiDiscoveryCache";
 import { openExternalUrl } from "../../lib/openExternal";
 import { adeCloudLaneMachineKey } from "../../state/adeCloudLaneWake";
 import { watchedCloudMachines } from "../remoteTargets/useCloudMachines";
@@ -45,6 +46,8 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { providerBrand } from "../settings/providers/providerBrand";
 import { pinnedProviderInstances } from "../settings/providers/accounts/useProviderInstances";
+import { useSignInApiKey } from "../settings/providers/keys/SignInApiKey";
+import { isMachineFirstSettingsProvider } from "../settings/providers/providerPageModel";
 import { formatSignInFailureReport } from "../settings/providers/providerDiagnosticsReport";
 import { providerActionMessage } from "../settings/providers/providerErrorMessage";
 import {
@@ -212,6 +215,8 @@ function signInPageUrl(url: string | null | undefined): string | null {
 
 const IDLE: Flow = { phase: "idle", url: null, deviceCode: null, awaitingCode: false, loopback: false, email: null, message: null };
 const ANTIGRAVITY_SIGN_IN_TIMEOUT_MS = 300_000;
+const KEY_ARRIVAL_TRIES = 6;
+const KEY_ARRIVAL_WAIT_MS = 2_000;
 
 function startFailure(err: unknown, machineName: string): string {
   if (isUnsupportedAdeActionError(err)) {
@@ -362,7 +367,7 @@ function useProviderSignInFlow(args: {
       deviceCode: null,
       awaitingCode: !loopback && next.acceptsCallbackUrl,
       loopback,
-      email: null,
+      email: next.phase === "succeeded" ? next.accountEmail?.trim() || null : null,
       message: next.phase === "failed"
         ? next.message ?? "The sign-in did not finish. Try again."
         : loopback && next.phase === "waiting"
@@ -371,7 +376,7 @@ function useProviderSignInFlow(args: {
     });
   }, [openOnce]);
 
-  const start = useCallback((options?: { kimiRegion?: KimiLoginRegion; antigravityTransport?: "browser-loopback" | "paste" }) => {
+  const start = useCallback((options?: { kimiRegion?: KimiLoginRegion; antigravityTransport?: "browser-loopback" | "paste"; antigravityMethod?: "oauth-personal" | "gemini-api-key" }) => {
     stopOnHost();
     const seq = ++seqRef.current;
     openedRef.current = null;
@@ -429,6 +434,19 @@ function useProviderSignInFlow(args: {
       if (kind === "antigravity") {
         const begin = window.ade?.ai?.antigravitySignInStart;
         if (!begin) throw new Error(`${BRAND.NAME} on ${machineName} cannot sign in to Antigravity yet. Update ${BRAND.NAME} there.`);
+        if (options?.antigravityMethod === "gemini-api-key") {
+          // The account's key can reach another computer a moment after it is saved.
+          for (let attempt = 1; ; attempt += 1) {
+            try {
+              applyAntigravity(seq, await begin({ method: "gemini-api-key" }, p));
+              return;
+            } catch (err) {
+              if (attempt >= KEY_ARRIVAL_TRIES || !/^Save a Gemini API key\b/.test(providerActionMessage(err, ""))) throw err;
+            }
+            await new Promise((resolve) => window.setTimeout(resolve, KEY_ARRIVAL_WAIT_MS));
+            if (seq !== seqRef.current || !aliveRef.current) return;
+          }
+        }
         const next = await begin({
           method: "oauth-personal",
           transport: antigravityTransport,
@@ -697,7 +715,9 @@ export function ProviderSignInComposer({
   // The account ADE knew before the sign-in, and the one the provider names
   // after it. Only both together can say "this is the wrong account".
   const expectedAccount = accountEmail?.trim() || null;
-  const signedInAs = flow.email?.trim() || null;
+  const [checkedAccount, setCheckedAccount] = useState<string | null>(null);
+  // Antigravity can name its account a moment after the sign-in: the check does.
+  const signedInAs = flow.email?.trim() || checkedAccount;
   const wrongAccount = flow.phase === "done" && signInAccountMismatch(expectedAccount, signedInAs);
 
   // Signed in: the machine read the login back. Run the provider's own check
@@ -713,8 +733,10 @@ export function ProviderSignInComposer({
     if (flow.phase !== "done") return undefined;
     let alive = true;
     setReadBack(null);
+    setCheckedAccount(null);
     void checkProviderSignIn(need.provider, pinRef.current).then((check) => {
       if (!alive) return;
+      if (need.provider === "antigravity") setCheckedAccount(check.account?.trim() || null);
       setReadBack(check.state === "signed-out"
         ? { ok: false, message: check.reason?.trim() || `${spec.label} still refuses this sign-in on ${where}.` }
         : { ok: true });
@@ -750,6 +772,18 @@ export function ProviderSignInComposer({
     start({ antigravityTransport: "paste" });
   }, [start]);
 
+  // A Claude, Codex or Gemini key goes to the account, through the sheet Settings uses.
+  const key = useSignInApiKey(need.provider, spec.label, pin, (here, automatic) => {
+    invalidateAiDiscoveryCache();
+    if (!here) return;
+    // The key is what Antigravity on that computer signs in with now, so the chat goes on.
+    if (need.provider === "antigravity" && automatic) {
+      setReadBack(null);
+      start({ antigravityMethod: "gemini-api-key" });
+    } else setKeySaved(true);
+  });
+  const addKey = isMachineFirstSettingsProvider(need.provider) ? key.actions[0] ?? null : null;
+
   const submit = useCallback(() => {
     const value = code;
     void submitCode(value).then((ok) => {
@@ -760,7 +794,7 @@ export function ProviderSignInComposer({
   // Enter opens the sign-in page (and copies the code) while the card waits.
   useEnterOpensSignInPage(rootRef, flow.phase === "waiting" ? flow.url : null, flow.deviceCode, openExternalUrl);
 
-  const onKeyDown = cardEscapeHandler({ signingIn: signingIn || terminalOpen, cancelSignIn: cancel, responding: terminalOpen, onDecline: onDismiss });
+  const onKeyDown = cardEscapeHandler({ signingIn: signingIn || terminalOpen, cancelSignIn: cancel, responding: terminalOpen || key.sheet !== null, onDecline: onDismiss });
   // Not now stops a running sign-in first, so one that finishes later saves
   // nothing for a card the person closed.
   const close = () => {
@@ -776,7 +810,9 @@ export function ProviderSignInComposer({
   const heading = target ? `Sign in to ${target} again` : `Sign in to ${spec.label}`;
   const startLabel = spec.via ? `Continue with ${spec.via}` : `Sign in to ${spec.label}`;
   const reason = keySaved
-    ? "API key saved. Select it in the model picker to use it, or sign in to continue with this subscription."
+    ? need.provider === "antigravity"
+      ? "API key saved for manual use only. Choose it in Antigravity's settings to use it, or sign in to continue."
+      : "API key saved. Select it in the model picker to use it, or sign in to continue with this subscription."
     : target
       ? `${spec.label}'s sign-in to ${target} expired or was revoked on ${where}. Sign in to ${target} again in ${spec.label}'s settings, then send your message again.`
       : need.reason === "failed-turn"
@@ -830,7 +866,7 @@ export function ProviderSignInComposer({
         <>
           <span className="ade-psc-place">
             <span title={`This chat runs on ${where}`}>on {where}</span>
-            {accountEmail ? <span title="The account this chat runs as">{accountEmail}</span> : null}
+            {accountEmail ? <span title="The account this chat runs as" data-ph-mask="">{accountEmail}</span> : null}
           </span>
           <button
             type="button"
@@ -947,6 +983,11 @@ export function ProviderSignInComposer({
                 Use a sign-in code instead
               </button>
             ) : null}
+            {addKey ? (
+              <button type="button" className="ade-psc-ghost" data-testid="provider-sign-in-add-key" onClick={addKey.onClick}>
+                {addKey.label}
+              </button>
+            ) : null}
             <button
               type="button"
               className="ade-icc-primary ade-icc-primary-brand ade-psc-primary"
@@ -996,6 +1037,7 @@ export function ProviderSignInComposer({
             <button type="button" className="ade-psc-ghost" data-edge="end" onClick={cancel}>Cancel</button>
           </div>
         ) : null}
+        {key.sheet}
         {useRemoteTerminalSheet && terminalOpen && (
           <ProviderTerminalSignInSheet
             provider={terminalProvider}

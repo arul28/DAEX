@@ -24,6 +24,7 @@ import {
 import {
   readClaudeAccount,
   readCodexAccount,
+  type ProviderAccountIdentity,
 } from "../../../../desktop/src/main/services/usage/providerAccountIdentity";
 import { providerInstanceLaunchEnv } from "../../../../desktop/src/shared/cliLaunch";
 import { shouldIsolateEmbeddedProviderLogins } from "../../../../desktop/src/shared/providerLoginIsolation";
@@ -307,6 +308,7 @@ function decodeSettings(value: unknown): ProviderInstanceSettings | undefined {
   if (!isRecord(value)) return undefined;
   return {
     smartBalance: value.smartBalance === true,
+    ...(value.preferApiKey === true ? { preferApiKey: true } : {}),
     autoStartWindows: value.autoStartWindows === true,
   };
 }
@@ -400,6 +402,8 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   const homeDir = options.homeDir ?? os.homedir();
   const now = options.now ?? (() => new Date());
   const registryPath = path.join(options.adeDir, REGISTRY_FILE_NAME);
+  // Session-only metadata. Never persist key presence as an OAuth identity.
+  const keyLoginHomes = new Set<string>();
   const listeners = new Set<(change: ProviderInstanceStoreChange) => void>();
 
   function emit(change: ProviderInstanceStoreChange): void {
@@ -683,6 +687,12 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     const known = hasKnownAccount(stored.provider, stored.account);
     const loginBroken = known && loginBrokenOf(stored);
     const signedIn = known && !loginBroken;
+    const base = isDefaultProviderInstanceId(stored.id) && !inheritsAccountHome(stored.provider);
+    const envKey = stored.provider === "claude"
+      ? env.ANTHROPIC_API_KEY?.trim() || env.ANTHROPIC_AUTH_TOKEN?.trim()
+      : env.OPENAI_API_KEY?.trim() || env.CODEX_API_KEY?.trim();
+    const environmentLogin = !known && base && stored.provider === "claude" && env.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+    const apiKeyLogin = !known && !environmentLogin && (keyLoginHomes.has(stored.configHome) || (base && envKey));
     const siblings = allRecords(file).filter((record) => record.provider === stored.provider);
     const login = providerLoginKey(stored.provider, stored.account);
     const holders = login
@@ -712,6 +722,8 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       createdAt: stored.createdAt,
       ...(stored.account ? { account: stored.account } : {}),
       signedIn,
+      ...(apiKeyLogin ? { apiKeyLogin: true as const } : {}),
+      ...(environmentLogin ? { environmentLogin: true as const } : {}),
       ...(loginBroken ? { loginBroken: true } : {}),
       ...(sameLoginAs ? { sameLoginAs } : {}),
       ...(replacedAccount ? { replacedAccount } : {}),
@@ -1049,6 +1061,8 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     if (ownLoginRemovedIn(record.provider, file) && isRemovedOwnLogin(file, record.provider, record.account)) {
       throw new Error(OWN_LOGIN_REMOVED_MESSAGE);
     }
+    const settings = file.settings[record.provider];
+    if (settings) delete settings.preferApiKey;
     if (isDefaultProviderInstanceId(trimmed)) delete file.defaults[record.provider];
     else file.defaults[record.provider] = trimmed;
     writeFile(file);
@@ -1139,7 +1153,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     instanceId?: string,
   ): ProviderInstanceSettings {
     const resolved = requireProvider(provider);
-    const patchesProvider = typeof settings?.smartBalance === "boolean" || typeof settings?.autoStartWindows === "boolean";
+    const patchesProvider = typeof settings?.preferApiKey === "boolean" || typeof settings?.smartBalance === "boolean" || typeof settings?.autoStartWindows === "boolean";
     if (Object.hasOwn(settings, "nickname") && (resolved !== "claude" || !instanceId)) {
       throw new Error("Choose a Claude account to rename.");
     }
@@ -1194,6 +1208,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     const file = readFile();
     const current = { ...DEFAULT_PROVIDER_INSTANCE_SETTINGS, ...(file.settings[resolved] ?? {}) };
     const next: ProviderInstanceSettings = {
+      ...((settings.preferApiKey ?? current.preferApiKey) === true ? { preferApiKey: true } : {}),
       smartBalance: resolved === "codex"
         ? false
         : (typeof settings?.smartBalance === "boolean" ? settings.smartBalance : current.smartBalance),
@@ -1218,7 +1233,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    */
   async function readAccountFor(
     record: Pick<StoredInstance, "id" | "provider" | "configHome">,
-  ): Promise<{ readable: boolean; account: { email?: string; plan?: string; id?: string } }> {
+  ): Promise<{ readable: boolean; account: ProviderAccountIdentity }> {
     const provider = record.provider;
     // The base identity's reader follows the process env, which here names
     // another account; "unreadable" keeps what was known.
@@ -1271,6 +1286,8 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       const record = current.find((entry) => entry.id === id);
       if (!record || isClaudePassAccountId(record.id) || !read.readable) continue;
       const account = read.account;
+      if (account.apiKeyLogin) keyLoginHomes.add(record.configHome);
+      else keyLoginHomes.delete(record.configHome);
       const next = {
         ...(account.email ? { email: account.email } : {}),
         ...(account.plan ? { plan: account.plan } : {}),

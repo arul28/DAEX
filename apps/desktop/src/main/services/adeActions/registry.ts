@@ -83,9 +83,9 @@ import {
 import {
   getApiCredentialSummary,
   listApiCredentials,
-  removeApiCredential,
   storeApiCredential,
 } from "../ai/apiKeyStore";
+import { listAccountProviderApiKeys, removeProviderApiKey, saveAccountProviderApiKey, setProviderApiKeyWhere } from "../ai/accountProviderKeys";
 import type { ApiCredentialStoreArgs } from "../../../shared/types/apiCredentials";
 import type { JevDecideRequest } from "../../../shared/types/jev";
 import { readTerminalListWatchesArgs, readTerminalUnwatchArgs, readTerminalWatchArgs, readVerifiedRemoteTerminalWatcher } from "../../../shared/terminalWatch";
@@ -4175,6 +4175,10 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
     // The multi-key credential store, as the desktop's `apiCredentials` IPC
     // exposes it, so Settings can list and edit another machine's keys through
     // that machine's own runtime. Summaries only; a key value never comes back.
+    listAccountProviderApiKeys,
+    saveAccountProviderApiKey,
+    testProviderApiKey: async (args: unknown) => (await import("../ai/testProviderApiKey")).testProviderApiKey(args),
+    setProviderApiKeyWhere,
     listApiCredentials: (args?: { provider?: string }) =>
       listApiCredentials(typeof args?.provider === "string" && args.provider ? args.provider : undefined),
     getApiCredential: (args?: { provider?: string; credentialId?: string }) =>
@@ -4194,13 +4198,14 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       requestSavedKeyAgentTool(provider);
       return getApiCredentialSummary(provider, credentialId);
     },
-    removeApiCredential: (args?: { provider?: string; credentialId?: string }) => {
+    removeApiCredential: async (args?: { provider?: string; credentialId?: string }) => {
       const provider = requireNonEmptyString(args?.provider, "provider");
-      removeApiCredential(
+      const result = await removeProviderApiKey(
         provider,
         typeof args?.credentialId === "string" && args.credentialId ? args.credentialId : undefined,
       );
       invalidateReadiness(provider);
+      return result;
     },
     updateConfig: (partial?: Partial<AiConfig>) => {
       const projectConfigService = requireService(runtime.projectConfigService, "Project config service not available.");

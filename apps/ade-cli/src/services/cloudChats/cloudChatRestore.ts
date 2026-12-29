@@ -50,6 +50,7 @@ export type CloudChatRestoreDeps = {
   machineKey: string;
   logger: Logger;
   restore: (args: {
+    credentialId?: string;
     sessionId: string;
     laneId: string;
     modelId: string;
@@ -258,6 +259,7 @@ async function readCapsule(
 }
 
 export type CloudChatRestoreArgs = {
+  credentialId?: string;
   fromMachineKey: string;
   chatId: string;
   laneId: string;
@@ -405,6 +407,7 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
   if (stale) logger.info("cloud.restore_capsule_stale", { chatId: args.chatId });
   const capsule = found && !stale ? found.capsule : null;
   const modelId = capsule?.target.targetModelId || args.modelId || saved.chat.model;
+  if (args.credentialId && args.modelId !== modelId) throw new Error("The saved chat could not switch to the selected key and model.");
   if (!modelId) throw new Error(`${BRAND.NAME} can't tell which model this chat used, so it can't continue it here.`);
   // The copy moves to this computer's key BEFORE any part of this chat uploads
   // here (CONTRACTS: moveSavedChat). A failed move stops the continue: a
@@ -431,6 +434,7 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
   let restored: Awaited<ReturnType<CloudChatRestoreDeps["restore"]>>;
   try {
     restored = await deps.restore({
+      ...(args.credentialId ? { credentialId: args.credentialId } : {}),
       sessionId: args.chatId,
       laneId: args.laneId,
       modelId,

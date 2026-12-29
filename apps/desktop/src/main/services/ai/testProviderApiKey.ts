@@ -1,0 +1,75 @@
+import { randomUUID } from "node:crypto";
+import { isRecord } from "../../../shared/guards";
+import type { NativeKeyProvider, ProviderKeyTestResult } from "../../../shared/types/apiCredentials";
+import { getApiCredentialKey, getApiCredentialSummary, updateLocalKeySettings } from "./apiKeyStore";
+import { clearProviderApiKeyRejection, markProviderApiKeyRejected } from "./accountProviderKeys";
+
+const endpoints = {
+  anthropic: "https://api.anthropic.com/v1/models?limit=1",
+  openai: "https://api.openai.com/v1/models",
+  "antigravity-gemini": "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+};
+
+function failure(message: string): ProviderKeyTestResult {
+  return { ok: false, kind: "error", message };
+}
+
+async function probe(provider: NativeKeyProvider, key: string): Promise<"ok" | "invalid" | "quota" | "network" | "error"> {
+  const headers: Record<string, string> = provider === "anthropic"
+    ? { "x-api-key": key, "anthropic-version": "2023-06-01" }
+    : provider === "openai" ? { Authorization: "Bearer " + key } : { "x-goog-api-key": key };
+  try {
+    const response = await fetch(endpoints[provider], { headers, signal: AbortSignal.timeout(8000), redirect: "error" });
+    if (response.ok || response.status === 429) {
+      await response.body?.cancel();
+      return response.ok ? "ok" : "quota";
+    }
+    if (response.status >= 500 || response.status === 408) return "network";
+    const body = await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    });
+    const error = body?.error;
+    const code = [error?.code, error?.type, error?.status, error?.message,
+      ...(Array.isArray(error?.details) ? error.details.map((d: { reason?: string }) => d?.reason) : [])].join(" ");
+    if (/quota|rate.limit|resource_exhausted|credit balance|billing/i.test(code)) return "quota";
+    if ([401, 403, 400].includes(response.status)
+      && /invalid[ _-](?:x-api-key|api[ _-]?key)|api[ _-]?key[ _-](?:not valid|invalid)|incorrect api key|authentication_error/i.test(code)) return "invalid";
+    if (response.status === 401 && !/permission|scope|access_denied/i.test(code)) return "invalid";
+    return "error";
+  } catch {
+    return "network";
+  }
+}
+
+/** Only stored native keys, only fixed first-party endpoints, no prompt or generation. */
+export async function testProviderApiKey(input: unknown): Promise<ProviderKeyTestResult> {
+  if (!isRecord(input) || typeof input.provider !== "string" || !["anthropic", "openai", "antigravity-gemini"].includes(input.provider)
+    || (input.credentialId !== undefined && typeof input.credentialId !== "string")) {
+    return failure("Choose a native provider key.");
+  }
+  const provider = input.provider as NativeKeyProvider;
+  const credentialId = input.credentialId ?? "default";
+  try {
+    const local = getApiCredentialSummary(provider, credentialId);
+    if (local?.source !== "store" || local.baseUrl) return failure("This native API key is unavailable here.");
+    const key = getApiCredentialKey(provider, credentialId);
+    if (!key) return failure("This key could not be read.");
+    const keyVersion = local.keyVersion ?? randomUUID();
+    if (!local.keyVersion && !updateLocalKeySettings(provider, credentialId, undefined, {
+      keyVersion, useWhenSignedOut: local.useWhenSignedOut !== false,
+    })) return failure("Refresh the key and try again.");
+    const guard = { provider, credentialId, expectedKeyVersion: keyVersion };
+    const kind = await probe(provider, key);
+    if (kind === "network") return { ok: false, kind, message: "Could not reach the provider. Try again." };
+    if (kind === "quota") return { ok: false, kind, message: "The provider reported a quota or rate limit." };
+    if (kind === "error") return failure("The provider could not verify this key.");
+    const message = "The provider rejected this API key.";
+    const applied = kind === "ok" ? await clearProviderApiKeyRejection(guard)
+      : await markProviderApiKeyRejected({ ...guard, reason: message });
+    if (!applied) return failure("The key changed or its status could not be saved. Refresh and try again.");
+    return kind === "ok" ? { ok: true, kind, keyVersion } : { ok: false, kind, message, keyVersion };
+  } catch {
+    return failure("The key or its settings could not be read or saved.");
+  }
+}

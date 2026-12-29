@@ -9,10 +9,9 @@ import { remoteTargetMachineKeyNow, useProjectMachines } from "../../../state/pr
 import { refreshCloudMachines, subscribeCloudMachinesSnapshot, watchedCloudMachines } from "../../remoteTargets/useCloudMachines";
 import { adeCloudCloudComputersNow, adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
 import { BRAND } from "../../../../shared/brand";
-import { ArrowSquareOut, CheckCircle, CircleNotch, Clock, Key, Moon } from "@phosphor-icons/react";
+import { CheckCircle, CircleNotch, Clock, Key, Moon } from "@phosphor-icons/react";
 import { connectMachine } from "../../../lib/machineConnect";
-import { openExternalUrl } from "../../../lib/openExternal";
-import { CLOUD_SIGN_INS } from "../../../../shared/cloudSignIns";
+import { useSignInApiKey } from "../../settings/providers/keys/SignInApiKey";
 import { wakeUsesCredits } from "../../settings/providers/cloud/CloudProviderSignInSheet";
 import { confirmDialog } from "../../ui/dialog/confirm";
 import { useStreamerMode } from "../../../lib/streamerMode";
@@ -507,120 +506,39 @@ function FreeModelWayOut({
   );
 }
 
-/** Optional secondary Gemini API key save inside an Antigravity Cloud sign-in step. */
+/** The other way in for an Antigravity cloud chat: the account's Gemini API key, for DAEX Cloud and any computer the person picks. */
 function CloudAntigravityKeyOption({ className, onSaved }: { className?: string; onSaved?: () => void }) {
-  const spec = CLOUD_SIGN_INS.find((entry) => entry.id === "antigravity");
-  const [open, setOpen] = useState(false);
-  const [key, setKey] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const save = async () => {
-    const trimmed = key.trim();
-    if (!trimmed || saving) return;
-    setSaving(true);
-    setError(null);
-    try {
-      if (window.ade?.cloudLaunches?.saveSignIn) {
-        await window.ade.cloudLaunches.saveSignIn("antigravity", trimmed);
-      } else if (window.ade?.cloud?.cloudSignInSaveKey) {
-        await window.ade.cloud.cloudSignInSaveKey("antigravity", trimmed);
-      } else {
-        throw new Error(`Couldn't save a Gemini API key from this window.`);
-      }
-      setKey("");
-      setOpen(false);
-      setSaved(true);
-      onSaved?.();
-    } catch (cause) {
-      setError(extractError(cause));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  if (saved) {
-    return (
-      <p className={cn("flex items-center gap-1.5 text-success", className)} role="status">
-        <CheckCircle size={13} weight="fill" aria-hidden />
-        Gemini API key saved to your {BRAND.CLOUD_NAME} account.
-      </p>
-    );
-  }
-
-  if (!open) {
-    return (
-      <div className={cn("flex items-center gap-2", className)}>
+  const [savedFor, setSavedFor] = useState<"cloud" | "manual" | "others" | null>(null);
+  const key = useSignInApiKey("antigravity", "Antigravity", null, (forCloud, automatic) => {
+    // The launch uses the key by itself, so a key for manual use only does not start it.
+    setSavedFor(!forCloud ? "others" : automatic ? "cloud" : "manual");
+    if (forCloud && automatic) onSaved?.();
+  }, true);
+  return (
+    <div className={cn("flex flex-col items-start gap-1.5", className)}>
+      {savedFor === "cloud" ? (
+        <p className="flex items-center gap-1.5 text-success" role="status">
+          <CheckCircle size={13} weight="fill" aria-hidden />
+          {BRAND.CLOUD_NAME} can use your Gemini API key.
+        </p>
+      ) : savedFor === "manual" ? (
+        <p className="text-muted-fg" role="status">Your Gemini API key is saved, but this chat can&apos;t start on it. Turn on &quot;Use this key when no subscription is signed in&quot;, or sign in with Google.</p>
+      ) : savedFor === "others" ? (
+        <p className="text-muted-fg" role="status">{BRAND.CLOUD_NAME} can&apos;t use your Gemini API key. Add {BRAND.CLOUD_NAME} to its computers, or sign in with Google.</p>
+      ) : null}
+      {savedFor === "cloud" ? null : key.actions.map((action) => (
         <button
+          key={action.label}
           type="button"
           className="inline-flex items-center gap-1 text-muted-fg underline-offset-2 hover:text-fg hover:underline"
           data-testid="cloud-sign-in-antigravity-key-toggle"
-          onClick={() => setOpen(true)}
+          onClick={action.onClick}
         >
           <Key size={12} aria-hidden />
-          Or save a Gemini API key
+          {action.label}
         </button>
-      </div>
-    );
-  }
-
-  return (
-    <div className={cn("flex flex-col gap-1.5", className)} data-testid="cloud-sign-in-antigravity-key-form">
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          className="kit-input"
-          data-size="sm"
-          type="password"
-          style={{ flex: "1 1 200px" }}
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="Gemini API key"
-          aria-label="Gemini API key"
-          value={key}
-          disabled={saving}
-          onChange={(event) => {
-            setKey(event.target.value);
-            setError(null);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") void save();
-          }}
-        />
-        <button
-          type="button"
-          className="kit-btn kit-btn-primary"
-          data-size="sm"
-          disabled={saving || !key.trim()}
-          onClick={() => void save()}
-        >
-          {saving ? "Saving…" : "Save key"}
-        </button>
-        <button type="button" className="kit-btn" data-size="sm" disabled={saving} onClick={() => setOpen(false)}>
-          Cancel
-        </button>
-      </div>
-      {spec?.keyUrl ? (
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 self-start text-muted-fg underline-offset-2 hover:text-fg hover:underline"
-          onClick={() => openExternalUrl(spec.keyUrl!)}
-        >
-          Get a Gemini API key
-          <ArrowSquareOut size={11} aria-hidden />
-        </button>
-      ) : null}
-      {error ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: "cloud-sign-in-antigravity-key-error",
-            tone: "error",
-            report: false,
-            title: error,
-          }}
-        />
-      ) : null}
+      ))}
+      {key.sheet}
     </div>
   );
 }

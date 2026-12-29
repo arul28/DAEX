@@ -5,6 +5,7 @@
  * chat starts.
  */
 
+import { nativeKeyProvider, providerKeyEligible } from "../../../../desktop/src/shared/types/apiCredentials";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -66,6 +67,7 @@ export type ProviderReadiness = "ready" | "missing" | "unknown" | InvalidRoute;
  * `model` is the chat's model: a free one (OpenCode Zen's, or an ADE Free Model) needs no sign-in.
  */
 export type LaunchRoute = {
+  preferApiKey?: boolean;
   presetId?: string | null;
   credentialId?: string | null;
   instanceId?: string | null;
@@ -175,7 +177,24 @@ export function createProviderReady(
 ): ProviderReady {
   return async (provider, options) => {
     let instanceId = options?.instanceId?.trim();
-    if (options?.presetId?.trim() || options?.credentialId?.trim()) {
+    const native = nativeKeyProvider(provider);
+    const selected = options?.credentialId?.trim();
+    const key = native ? await import("../../../../desktop/src/main/services/ai/apiKeyStore").then(store => {
+      try { return store.getApiCredentialSummary(native, selected || DEFAULT_API_CREDENTIAL_ID); }
+      catch { return null; }
+    }) : null;
+    let explicit = Boolean(selected || options?.preferApiKey);
+    if (!explicit && options?.useStoredKey && !instanceId && (provider === "claude" || provider === "codex")) {
+      const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
+      const settings = getMachineProviderInstanceStore(env).getProviderSettings(provider);
+      explicit = settings.preferApiKey === true && !settings.smartBalance;
+    }
+    const blocked = key?.source === "store" && !providerKeyEligible(key, explicit);
+    const refusal = { kind: "failed" as const, error: key?.rejectedAt
+      ? "Test or replace the rejected API key before using it."
+      : "Automatic use of this API key is off. Select the key explicitly to use it." };
+    if (!options?.presetId && blocked && (explicit || (options?.cli === false && provider !== "antigravity"))) return refusal;
+    if (options && (options.presetId?.trim() || (selected && provider !== "antigravity"))) {
       const plan = await launchPlan(provider, options);
       if (plan.status === "unsupported") {
         return { kind: "failed", error: plan.unsupported, reasonCode: "reasonCode" in plan ? plan.reasonCode : undefined };
@@ -197,7 +216,11 @@ export function createProviderReady(
     if (provider === "antigravity") {
       const { inspectAntigravityCredentials } = await import("../../../../desktop/src/main/services/ai/antigravityAuth");
       const auth = await inspectAntigravityCredentials(env);
-      if (auth.authenticated && (auth.method === "gemini-api-key" || auth.method === "agent-platform")) {
+      if (auth.effectiveMethod === "gemini-api-key" && blocked) return refusal;
+      if (explicit && (key?.source !== "store" || auth.effectiveMethod !== "gemini-api-key" || !auth.authenticated)) {
+        return { kind: "failed", error: "Select an available Gemini API key in Antigravity settings first." };
+      }
+      if (auth.authenticated && (auth.effectiveMethod === "gemini-api-key" || auth.effectiveMethod === "agent-platform")) {
         options?.onAntigravityKeyReady?.();
       }
       return auth.authenticated ? "ready" : auth.authUnknown ? "unknown" : "missing";
@@ -220,28 +243,29 @@ export function createProviderReady(
       ? codexTarget!.isBase
       : (!instanceId || instanceId === provider);
     const tryStoredKey = async (): Promise<boolean> => {
-      if (!options?.useStoredKey || options.presetId || options.credentialId
+      if (blocked || !options?.useStoredKey || options.presetId || options.credentialId
         || !isBaseTarget || !isHarnessPresetBody(provider)) {
         return false;
       }
       const { getApiCredentialSummary } = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
-      let key: ReturnType<typeof getApiCredentialSummary>;
+      let stored: ReturnType<typeof getApiCredentialSummary>;
       try {
-        key = getApiCredentialSummary(credentialStoreProviderForHarness(provider), DEFAULT_API_CREDENTIAL_ID);
+        stored = getApiCredentialSummary(credentialStoreProviderForHarness(provider), DEFAULT_API_CREDENTIAL_ID);
       } catch {
         return false;
       }
-      if (key?.source === "store" && (await launchPlan(provider, { cli: options.cli, credentialId: key.credentialId })).status === "ready") {
-        options.useStoredKey(key.credentialId);
+      if (stored?.source === "store" && providerKeyEligible(stored, explicit)
+        && (await launchPlan(provider, { cli: options.cli, credentialId: stored.credentialId })).status === "ready") {
+        options.useStoredKey(stored.credentialId);
         return true;
       }
       return false;
     };
-    // For Codex SDK Chat (`cli === false`) on the default/base route, prefer and
-    // explicitly bind an eligible stored OPENAI_API_KEY before checking saved
-    // Codex disk logins so a ChatGPT subscription cannot shadow the API key.
-    if (provider === "codex" && options?.cli === false && await tryStoredKey()) {
-      return "ready";
+    // Cloud SDK chats cannot run on subscriptions. Bind the native key
+    // before checking CLI logins, which remain subscription-first.
+    if ((provider === "codex" || provider === "claude") && (options?.cli === false || explicit)) {
+      if (await tryStoredKey()) return "ready";
+      if (explicit) return { kind: "failed", error: "The selected API key is unavailable on this computer." };
     }
     if (provider === "claude" || provider === "codex") {
       const { savedSignInPresent } = await import("../../../../desktop/src/main/services/ai/providerConnectionStatus");
@@ -281,6 +305,7 @@ export function createProviderReady(
         if (await codexCustomProviderRouteConfigured(routeEnv)) return "ready";
       }
     }
+    if (blocked) return refusal;
     if (await tryStoredKey()) return "ready";
     if (spec && isBaseTarget && env[spec.env]?.trim()) {
       return "ready";
@@ -334,7 +359,7 @@ export function createBrainProviderReady(env: NodeJS.ProcessEnv = process.env, l
 export type SignInWait =
   | { kind: "ready"; waited: boolean }
   /** The person moved the chat to a DAEX Free Model from the step (`POST .../free-model`): it starts on that. */
-  | { kind: "switched"; provider: string; model: string }
+  | { kind: "switched"; provider: string; model: string; credentialId?: "default" }
   | InvalidRoute
   | { kind: "cancelled" };
 
@@ -387,7 +412,7 @@ export type SignInWaitHooks = {
   /** Read at each refresh: true ends the wait (a cancelled launch); null when the launch could not be read. */
   isCancelled?: () => Promise<boolean | null>;
   /** Read right after `isCancelled`: the person moved the chat to a DAEX Free Model, so the wait ends with it. */
-  switchedTo?: () => { provider: string; model: string } | null;
+  switchedTo?: () => { provider: string; model: string; credentialId?: "default" } | null;
   /** Names the wait in log lines (a launch id or a message id). Never chat text. */
   logMeta: Record<string, unknown>;
 };
@@ -435,8 +460,9 @@ export async function waitForProviderSignIn(
       const chat = latest?.request?.chat ?? latest?.request?.cli;
       // Any move to a different provider or model from the sign-in wait card.
       if (!chat || !chat.provider || !chat.modelId) return null;
-      if (chat.provider === provider && chat.modelId === model) return null;
-      return { provider: chat.provider, model: chat.modelId };
+      const credentialId = latest?.request?.chat?.credentialId;
+      if (chat.provider === provider && chat.modelId === model && (!credentialId || credentialId === route?.credentialId)) return null;
+      return { provider: chat.provider, model: chat.modelId, ...(credentialId ? { credentialId } : {}) };
     },
     logMeta: { launchId },
     waitMs,
@@ -475,6 +501,7 @@ export async function waitForSignIn(
       return googleFailed && result === "ready" && !independentKey ? "missing" : result;
     } catch (error) {
       logger.warn("cloud_boot_launch.provider_ready_failed", { ...meta, provider, error: errorText(error) });
+      if (hooks.route?.credentialId || hooks.route?.preferApiKey) return { kind: "failed", error: errorText(error) };
       return fresh ? "unknown" : "missing";
     }
   };

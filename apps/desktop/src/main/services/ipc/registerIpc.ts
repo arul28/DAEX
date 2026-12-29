@@ -6563,6 +6563,17 @@ export function registerIpc({
    * Nothing here returns a secret: `get` answers with the same non-secret
    * summary `list` does, so the renderer never has a way to read a key back.
    */
+  handle(IPC.apiCredentialsListAccount, async () =>
+    (await import("../ai/accountProviderKeys")).listAccountProviderApiKeys());
+
+  handle(IPC.apiCredentialsSaveAccount, async (_event, args: unknown) =>
+    (await import("../ai/accountProviderKeys")).saveAccountProviderApiKey(args));
+
+  handle(IPC.apiCredentialsTestConnection, async (_event, args: unknown) =>
+    (await import("../ai/testProviderApiKey")).testProviderApiKey(args));
+  handle(IPC.apiCredentialsSetWhere, async (_event, args: unknown) =>
+    (await import("../ai/accountProviderKeys")).setProviderApiKeyWhere(args));
+
   handle(
     IPC.apiCredentialsList,
     async (_event, arg: ApiCredentialListArgs = {}): Promise<ApiCredentialSummary[]> => {
@@ -6602,10 +6613,10 @@ export function registerIpc({
 
   handle(
     IPC.apiCredentialsRemove,
-    async (_event, arg: ApiCredentialRemoveArgs): Promise<void> => {
+    async (_event, arg: ApiCredentialRemoveArgs) => {
       const ctx = getCtx();
-      const { removeApiCredential } = await import("../ai/apiKeyStore");
-      removeApiCredential(arg.provider, arg.credentialId);
+      const { removeProviderApiKey } = await import("../ai/accountProviderKeys");
+      const result = await removeProviderApiKey(arg.provider, arg.credentialId);
       try {
         ctx.aiIntegrationService?.invalidateProviderReadinessCaches();
       } catch (error) {
@@ -6614,6 +6625,7 @@ export function registerIpc({
           error: error instanceof Error ? error.message : String(error),
         });
       }
+      return result;
     },
   );
 

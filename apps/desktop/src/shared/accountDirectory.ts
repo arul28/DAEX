@@ -221,6 +221,7 @@ export function parseAccountMachine(value: unknown): AdeAccountMachine | null {
   const reportedName = optionalBoundedString(value.name, MAX_LABEL_CHARS);
   return {
     machineKey,
+    ...(typeof value.keptSeparate === "boolean" ? { keptSeparate: value.keptSeparate } : {}),
     deviceId: optionalBoundedString(value.deviceId, MAX_ID_CHARS),
     name: reportedName,
     customName,

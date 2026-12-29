@@ -2608,9 +2608,10 @@ import {
   foldLegacyCursorFastConfigValue,
   legacyPermissionModeToCursorModeId,
 } from "../../../shared/cursorModes";
-import { getApiCredentialSummary, getApiKey } from "../ai/apiKeyStore";
+import { providerKeyEligible } from "../../../shared/types/apiCredentials";
+import { apiKeyGeneration, getApiCredentialSummary, getApiKey } from "../ai/apiKeyStore";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
-import { probeSavedCodexLogin } from "../ai/providerConnectionStatus";
+import { probeSavedCodexLogin, probeSavedClaudeLogin } from "../ai/providerConnectionStatus";
 import { readNativeCodexAccount } from "../usage/providerAccountIdentity";
 import {
   CALLER_MCP_CAPABLE_PROVIDERS,
@@ -17322,7 +17323,7 @@ export function createAgentChatService(args: {
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
     if (!presetId && !credentialId) return null;
-    const cacheKey = `${managed.session.provider}\u0000${presetId}\u0000${credentialId}`;
+    const cacheKey = `${apiKeyGeneration()}\u0000${managed.session.provider}\u0000${presetId}\u0000${credentialId}`;
     const cached = sessionLaunchPlanCache.get(managed.session.id);
     // A plan whose token expired (an OpenCode OAuth login) is resolved again,
     // which reads the refreshed token and rewrites the proxy upstream with it.
@@ -17534,6 +17535,40 @@ export function createAgentChatService(args: {
       ? `ChatGPT and Codex subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Codex CLI session or switch this chat to another model.`
       : `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
 
+  // Choose once at creation. A stored key gets its own launch home and is
+  // persisted as a credential route, so a missing key cannot resume on OAuth.
+  const newChatKey = async (provider: ProviderInstanceProvider): Promise<string> => {
+    const store = getMachineProviderInstanceStore();
+    const settings = store.getProviderSettings(provider);
+    if (settings.smartBalance) return "";
+    const explicit = settings.preferApiKey === true;
+    const vendor = provider === "claude" ? "anthropic" : "openai";
+    let key: ReturnType<typeof getApiCredentialSummary> = null;
+    try {
+      key = getApiCredentialSummary(vendor, DEFAULT_API_CREDENTIAL_ID);
+    } catch {
+      // Embedded runtimes can run without a machine key store.
+    }
+    if (key?.source !== "store" || key.baseUrl) {
+      if (explicit) throw new AdeExpectedError("The selected API key is unavailable on this computer.", "user");
+      return "";
+    }
+    if (!providerKeyEligible(key, explicit)) {
+      if (explicit) throw new AdeExpectedError("Test or replace the rejected API key before using it.", "user");
+      return "";
+    }
+    if (explicit) return DEFAULT_API_CREDENTIAL_ID;
+    const accounts = store.list(provider);
+    if (accounts.some(row => row.signedIn || row.environmentLogin || row.loginBroken)) return "";
+    const target = store.getDefault(provider);
+    if (target?.id !== defaultProviderInstanceId(provider)) return "";
+    if (provider === "codex" && isAdeCloudComputer()) return (await resolveCloudStoredOpenAiCredential()) ?? "";
+    const login = provider === "claude"
+      ? await probeSavedClaudeLogin()
+      : await probeSavedCodexLogin({ CODEX_HOME: target.configHome });
+    return login === "absent" ? DEFAULT_API_CREDENTIAL_ID : "";
+  };
+
   const resolveCloudStoredOpenAiCredential = async (instanceId?: string | null): Promise<string | null> => {
     if (!isAdeCloudComputer()) return null;
     const store = getMachineProviderInstanceStore();
@@ -17547,7 +17582,7 @@ export function createAgentChatService(args: {
     } catch {
       return null;
     }
-    if (savedKey?.source !== "store") return null;
+    if (savedKey?.source !== "store" || !providerKeyEligible(savedKey)) return null;
     // A saved ChatGPT subscription on this Codex home takes precedence over the default key.
     const probe = await probeSavedCodexLogin({ CODEX_HOME: target.configHome }).catch(() => "unreadable" as const);
     if (probe !== "absent") {
@@ -17607,7 +17642,7 @@ export function createAgentChatService(args: {
         delete checkEnv.CODEX_API_KEY;
       }
       if (!(await unattendedSubscriptionTurnRefusal("codex", checkEnv))) return null;
-      if (await resolveCloudStoredOpenAiCredential(trimmedInstance)) return null;
+
     }
     return cloudSubscriptionRefusalMessage(provider);
   };
@@ -17661,20 +17696,6 @@ export function createAgentChatService(args: {
     );
     let presetId = managed.session.presetId?.trim() ?? "";
     let credentialId = managed.session.credentialId?.trim() ?? "";
-    if (!presetId && !credentialId && managed.session.provider === "codex" && isAdeCloudComputer()) {
-      const snapshot = captureRoute(presetId, credentialId);
-      const storedCredentialId = await resolveCloudStoredOpenAiCredential(snapshot.instanceId);
-      if (hasRouteChanged(snapshot)) {
-        if (managedSessions.get(managed.session.id) !== managed) return null;
-        if (attempt < 3) return launchRouteBlockReason(managed, metadata, attempt + 1);
-        presetId = managed.session.presetId?.trim() ?? "";
-        credentialId = managed.session.credentialId?.trim() ?? "";
-      } else if (storedCredentialId) {
-        credentialId = storedCredentialId;
-        managed.session.credentialId = storedCredentialId;
-        persistChatState(managed);
-      }
-    }
     const refusalSnapshot = captureRoute(presetId, credentialId);
     const refusal = await cloudSubscriptionRefusal(refusalSnapshot.provider, presetId, credentialId, refusalSnapshot.instanceId);
     if (hasRouteChanged(refusalSnapshot)) {
@@ -18164,6 +18185,13 @@ export function createAgentChatService(args: {
     const presetPlan = resolveSessionLaunchPlan(managed);
     if (presetPlan) {
       Object.assign(env, presetPlan.env);
+    } else if (instance && (instance.signedIn || instance.loginBroken || instance.environmentLogin
+      || getMachineProviderInstanceStore().getProviderSettings(instance.provider).smartBalance)) {
+      // The base home normally inherits the shell. Never let an ambient key
+      // outrank a selected subscription, including a broken subscription.
+      for (const name of instance.provider === "claude"
+        ? ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+        : ["OPENAI_API_KEY", "CODEX_API_KEY"]) delete env[name];
     }
     // `ade chat activity` is executed by the agent's child CLI, so its runtime
     // selection must match this service even when the launcher environment or
@@ -72759,6 +72787,7 @@ export function createAgentChatService(args: {
     const { createdAt: _createdAt, lastActivityAt: _lastActivityAt, ...session } = managed.session;
     return JSON.stringify({
       session,
+      keyGeneration: session.credentialId ? apiKeyGeneration() : undefined,
       cwd: managed.laneWorktreePath,
       promptSuggestionsEnabled: resolveChatConfig().promptSuggestionsEnabled,
     });
@@ -72905,6 +72934,7 @@ export function createAgentChatService(args: {
     presetId: requestedPresetId,
     presetSnapshot: requestedPresetSnapshot,
     credentialId: requestedCredentialId,
+    disableAutomaticApiKey,
     piProfileId: requestedPiProfileId,
     piProviderId: requestedPiProviderId,
     piModelId: requestedPiModelId,
@@ -73279,10 +73309,23 @@ export function createAgentChatService(args: {
     }
 
     let effectiveCredentialId = requestedCredentialId?.trim() ?? "";
+    // Only a new interactive chat can adopt a billing route implicitly.
+    const mayPickKey = !disableAutomaticApiKey && !isUnattendedActor(runtimeActor) && !identityKey && !requestedBotId && !automationId && !automationRunId && !inheritedUnattended
+      && !recoveredFromSessionId && !requestedOrchestrationParentSessionId && !requestedLaunchedBySessionId
+      && !requestedAgentLaunched && !importedStartedAt && !importedLastActivityAt && !draftWarmSink
+      && !(normalizedIdempotencyKey && sessionService.get(sessionId));
+    if (mayPickKey && !trimmedPresetId && !effectiveCredentialId && !requestedInstanceId?.trim()
+      && isProviderInstanceProvider(effectiveProvider)) {
+      effectiveCredentialId = await newChatKey(effectiveProvider);
+    }
     if (isAdeCloudComputer() && (effectiveProvider === "claude" || effectiveProvider === "codex")) {
-      if (!trimmedPresetId && !effectiveCredentialId && effectiveProvider === "codex") {
+      if (mayPickKey && !trimmedPresetId && !effectiveCredentialId && requestedInstanceId?.trim() && effectiveProvider === "codex") {
         const storedCredentialId = await resolveCloudStoredOpenAiCredential(requestedInstanceId);
         if (storedCredentialId) effectiveCredentialId = storedCredentialId;
+      }
+      if (effectiveCredentialId && !trimmedPresetId
+        && getApiCredentialSummary(effectiveProvider === "claude" ? "anthropic" : "openai", effectiveCredentialId)?.rejectedAt) {
+        throw new AdeExpectedError("Test or replace the rejected API key before using it.", "user");
       }
       const cloudRefusal = await cloudSubscriptionRefusal(effectiveProvider, trimmedPresetId, effectiveCredentialId, requestedInstanceId);
       if (cloudRefusal) throw new AdeExpectedError(cloudRefusal, "user");
@@ -73682,6 +73725,27 @@ export function createAgentChatService(args: {
     const normalizedTitle = typeof title === "string" ? title.trim() : "";
     const initialTitle = normalizedTitle || defaultChatSessionTitle(effectiveProvider);
 
+    if (effectiveProvider === "antigravity" && !trimmedPresetId
+      && (effectiveCredentialId || (mayPickKey && !isAdeCloudComputer()))) {
+      const { prepareAntigravityNewChat } = await import("../providerLogins/providerLoginApply");
+      const explicit = Boolean(effectiveCredentialId);
+      const key = getApiCredentialSummary("antigravity-gemini");
+      if (explicit && (effectiveCredentialId !== DEFAULT_API_CREDENTIAL_ID || key?.source !== "store" || key.rejectedAt)) {
+        throw new AdeExpectedError("The selected Gemini API key is unavailable. Test or replace it first.", "user");
+      }
+      await prepareAntigravityNewChat(explicit);
+      // agy has a machine-wide selector. Never run an explicit key request
+      // on a different login or overwrite a Google sign-in to satisfy it.
+      const { readAntigravitySettings } = await import("../ai/antigravityAuth");
+      const usingGemini = readAntigravitySettings().method === "gemini-api-key";
+      if (explicit && !usingGemini) {
+        throw new AdeExpectedError("Select the Gemini API key in Antigravity settings before starting this chat.", "user");
+      }
+      if (usingGemini && key?.rejectedAt) {
+        throw new AdeExpectedError("Test or replace the rejected Gemini API key before using it.", "user");
+      }
+    }
+
     // A draft warmup writes no row: the row is what lists show and sync sends.
     if (!draftWarmSink) {
       // Before the row exists, so no reader can find a half-made chat while
@@ -73748,13 +73812,13 @@ export function createAgentChatService(args: {
     const draftWarmupAccount = !draftWarmSink && requestedSessionIdTrimmed
       ? draftWarmups.get(requestedSessionIdTrimmed)?.managed.session
       : undefined;
-    const accountReservation = !requestedInstanceId?.trim()
+    const accountReservation = !effectiveCredentialId && !requestedInstanceId?.trim()
       && !(draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId)
       ? reserveNewSessionAccount(effectiveProvider, normalizedModel, "chat.account_balance_pick")
       : null;
     const selectedInstanceId = requestedInstanceId?.trim()
       ? explicitInstanceId
-      : draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId
+      : !effectiveCredentialId && draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId
         ? draftWarmupAccount.instanceId
         : accountReservation?.instanceId;
 
@@ -77555,6 +77619,7 @@ export function createAgentChatService(args: {
    * the history import skips the events it already has.
    */
   const restoreSavedCloudChat = async (restoreArgs: {
+    credentialId?: string;
     sessionId: string;
     laneId: string;
     modelId: string;
@@ -77597,6 +77662,8 @@ export function createAgentChatService(args: {
     const session = await createSessionInternal({
       sessionId,
       laneId: restoreArgs.laneId,
+      disableAutomaticApiKey: true,
+      credentialId: restoreArgs.credentialId,
       provider,
       model,
       modelId: descriptor.id,

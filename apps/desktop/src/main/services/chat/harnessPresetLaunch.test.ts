@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   buildKeySourceLaunch,
@@ -342,6 +342,21 @@ describe("buildKeySourceLaunch", () => {
 });
 
 describe("resolveCredentialForLaunch — a key with no preset", () => {
+  it("refuses rejected Cloud credentials, including routes through a preset, before reading the key", () => {
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "1234567890");
+    try {
+      const getCredentialKey = vi.fn(() => "unused");
+      const options = deps({ readPresets: () => [preset()], getCredentialKey,
+        getCredentialSummary: () => credential({ rejectedAt: "2026-01-01T00:00:00Z" }) });
+      for (const choice of [{ credentialId: "work" }, { presetId: "hp_1" }]) {
+        expect(resolveLaunchBrain({ provider: "claude", ...choice }, options)).toMatchObject({ status: "unsupported" });
+      }
+      expect(getCredentialKey).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("previews credential and subscription launches without writing config homes", () => {
     for (const [provider, summary] of [
       ["codex", credential({ provider: "openai", baseUrl: "https://gw.example/v1" })],

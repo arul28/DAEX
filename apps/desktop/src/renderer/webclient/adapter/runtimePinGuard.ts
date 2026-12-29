@@ -148,6 +148,7 @@ export function guardPinnedMembers<T extends object>(
   operationPrefix: string,
   pinArgIndex: Record<string, number>,
   scope: RuntimePinScope,
+  validate: typeof assertWebRuntimePinRoutable = assertWebRuntimePinRoutable,
 ): T {
   const members = namespace as Record<string, unknown>;
   for (const [name, index] of Object.entries(pinArgIndex)) {
@@ -159,7 +160,7 @@ export function guardPinnedMembers<T extends object>(
     const subscription = /^on[A-Z]/.test(name);
     members[name] = (...args: unknown[]) => {
       try {
-        assertWebRuntimePinRoutable(`${operationPrefix}.${name}`, args[index] as RuntimePinArg, scope);
+        validate(`${operationPrefix}.${name}`, args[index] as RuntimePinArg, scope);
       } catch (error) {
         if (subscription) throw error;
         return Promise.reject(error);

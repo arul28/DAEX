@@ -58,10 +58,15 @@ import {
   invalidateAntigravityAuthCache,
   isAntigravityAuthMethod,
   pointAntigravitySettingsAtGoogle,
+  readAntigravitySettings,
+  readAntigravityTokenFileEmail,
+  probeAntigravityKeyringStatus,
   readAdeAntigravityAgentPlatformConfig,
   storedAntigravityGeminiKey,
   writeAdeAntigravityAgentPlatformConfig,
 } from "./antigravityAuth";
+import { probeMacosLoginKeychainUnlockState } from "./providerCredentialSources";
+import { antigravityAccountLabel } from "./antigravityStatusEmail";
 import { requirePinnedProviderExecutable } from "./pinnedProviderTools";
 import { requestSavedKeyAgentTool } from "../tools/agentToolSignInFetch";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
@@ -200,7 +205,7 @@ const IDLE: Pick<AntigravitySignInState, "flowId" | "method" | "phase" | "author
 const SIGN_IN_METHODS: readonly AntigravityAuthMethod[] = ["oauth-personal", "gemini-api-key", "agent-platform"];
 
 async function snapshot(flow: Flow | null): Promise<AntigravitySignInState> {
-  const disk = await inspectAntigravityCredentials().catch(() => ({ authenticated: false, method: null, authUnknown: true }));
+  const disk = await inspectAntigravityCredentials().catch(() => ({ authenticated: false, method: null, effectiveMethod: null, authUnknown: true }));
   const base = flow
     ? {
         flowId: flow.id,
@@ -218,6 +223,8 @@ async function snapshot(flow: Flow | null): Promise<AntigravitySignInState> {
     ...(flow?.method === "oauth-personal" ? { transport: flow.loopback ? "browser-loopback" : "paste" } : {}),
     supportedMethods: SIGN_IN_METHODS,
     recordedMethod: disk.method,
+    effectiveMethod: disk.effectiveMethod,
+    ...antigravityAccountLabel(disk.authenticated, disk.effectiveMethod, true),
     signedIn: disk.authenticated,
     ...(disk.authUnknown ? { authUnknown: true } : {}),
     agentPlatform: readAdeAntigravityAgentPlatformConfig(),
@@ -464,10 +471,22 @@ async function runFlow(flow: Flow): Promise<void> {
     const executable = await pinnedExecutable();
     if (flow.done) return;
     if (flow.method === "oauth-personal") {
-      await runGoogleLogin(flow, executable);
+      const previous = readAntigravitySettings().method;
+      const switching = previous === "gemini-api-key" || previous === "agent-platform";
+      const keyring = switching ? await probeAntigravityKeyringStatus() : null;
+      if (keyring === "unreadable" || (keyring === "present" && process.platform === "darwin"
+        && await probeMacosLoginKeychainUnlockState() !== "unlocked")) {
+        finish(flow, "failed", "Unlock this computer’s keyring before switching to Google.");
+        return;
+      }
+      const reuse = switching && (readAntigravityTokenFileEmail().exists || keyring === "present");
       if (flow.done) return;
-      if (!flow.loopback && !flow.codeSent) throw new Error("antigravity login ended before a code was entered");
-      stopChild(flow);
+      if (!reuse) {
+        await runGoogleLogin(flow, executable);
+        if (flow.done) return;
+        if (!flow.loopback && !flow.codeSent) throw new Error("antigravity login ended before a code was entered");
+        stopChild(flow);
+      }
       flow.phase = "verifying";
       flow.message = "Checking Antigravity access.";
       // A key method left in agy's settings would hide the new login.

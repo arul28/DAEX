@@ -333,7 +333,7 @@ export function registerCloudIpc(args: {
     const modelId = typeof arg?.modelId === "string" ? arg.modelId.trim().slice(0, 200) : "";
     return await launchFreeModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), launchId, modelId || undefined);
   });
-  ipcMain.handle(IPC.cloudLaunchSwitchModel, async (event, arg?: { launchId?: unknown; provider?: unknown; modelId?: unknown }): Promise<CloudLaunchSwitchModelResult> => {
+  ipcMain.handle(IPC.cloudLaunchSwitchModel, async (event, arg?: { launchId?: unknown; provider?: unknown; modelId?: unknown; credentialId?: unknown; preferApiKey?: unknown }): Promise<CloudLaunchSwitchModelResult> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudLaunchSwitchModel)) throw new Error(`${BRAND.NAME} can't do that from here.`);
     const launchId = typeof arg?.launchId === "string" ? arg.launchId.trim() : "";
     const provider = typeof arg?.provider === "string" ? arg.provider.trim() : "";
@@ -343,7 +343,8 @@ export function registerCloudIpc(args: {
     }
     const baseUrl = directoryBaseUrl();
     if (!baseUrl) throw new Error(`${BRAND.NAME}'s account service isn't set up on this computer.`);
-    return await launchSwitchModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), { launchId, provider, modelId });
+    return await launchSwitchModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), { launchId, provider, modelId,
+      credentialId: arg?.credentialId === "default" || arg?.preferApiKey === true ? "default" : undefined });
   });
   // A message for an existing ADE Cloud chat whose computer is asleep or gone:
   // the account server queues it, wakes the computer (or starts a launch that

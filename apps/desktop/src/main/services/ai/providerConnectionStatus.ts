@@ -5,6 +5,8 @@ import { baseClaudeLoginHome } from "../shared/providerConfigHomes";
 import { droidSavedLoginVerdict, type CliAuthStatus } from "./authDetector";
 import { checkKimiWindowsPrerequisites, type CopilotSdkRuntimeResolution } from "./acpExecutables";
 import {
+  claudeCredentialsFile,
+  claudeCredentialsFileHasLogin,
   probeClaudeKeychainLogin,
   readClaudeFileLogin,
 } from "./providerCredentialSources";
@@ -14,6 +16,8 @@ import {
   resolveProviderAccounts,
   type ProviderAccountIdentity,
 } from "../usage/providerAccountIdentity";
+import { antigravityAccountLabel } from "./antigravityStatusEmail";
+import { readAntigravitySettings } from "./antigravityAuth";
 import { getAllApiKeys } from "./apiKeyStore";
 import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
@@ -229,6 +233,13 @@ export async function probeSavedCodexLogin(
       : keyring;
   }
   return (await codexAuthFilePresent(env)) ? "present" : "absent";
+}
+
+/** Only a confirmed absence permits automatic pay-as-you-go billing. */
+export async function probeSavedClaudeLogin(): Promise<"absent" | "present" | "unreadable"> {
+  const home = baseClaudeLoginHome();
+  if (process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || claudeCredentialsFileHasLogin(claudeCredentialsFile(home))) return "present";
+  return process.platform === "darwin" ? probeClaudeKeychainLogin(home) : "absent";
 }
 
 /** Check local files, OS credential stores and the environment without starting either provider CLI. */
@@ -795,6 +806,10 @@ export async function buildProviderConnections(
         ? "signed-out"
         : authAvailable ? "signed-in" : "signed-out",
     };
+    if (provider === "antigravity" && authAvailable) {
+      const { accountEmail } = antigravityAccountLabel(true, readAntigravitySettings().method, true);
+      if (accountEmail) status.accountEmail = accountEmail;
+    }
     applyRuntimeHealth(status, health);
     // Kimi's Windows binary runs every command through Git Bash, and its chat
     // and terminal refuse to start without it (the same check). Said here, the

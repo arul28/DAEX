@@ -82,7 +82,7 @@ export function claudeKeychainAccountName(env: NodeJS.ProcessEnv = process.env):
  * default account's credential file on every install that sets the variable.
  * The default account keeps today's fixed path; a scoped account names its own.
  */
-function claudeCredentialsFile(configHome?: string): string {
+export function claudeCredentialsFile(configHome?: string): string {
   const scoped = configHome?.trim();
   return scoped
     ? path.join(path.resolve(scoped), ".credentials.json")

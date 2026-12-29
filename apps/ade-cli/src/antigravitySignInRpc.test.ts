@@ -53,6 +53,13 @@ describe("Antigravity machine sign-in contracts", () => {
           domain: "ai", action: "antigravitySignInStart", args: { method: "oauth-personal", transport },
         } },
       });
+      const invalidScope = await handler({
+        jsonrpc: "2.0", id: 3, method: "ade/actions/call",
+        params: { projectId: MACHINE_SCOPE_PROJECT_ID, name: "run_ade_action", arguments: {
+          domain: "ai", action: "setProviderApiKeyWhere", args: { provider: "anthropic", where: "all" },
+        } },
+      });
+      expect(JSON.stringify(invalidScope)).toContain("Choose which computers");
       await call();
       expect(start).toHaveBeenLastCalledWith({ method: "oauth-personal", transport: expected });
       await call("browser-loopback");
@@ -68,6 +75,9 @@ describe("Antigravity machine sign-in contracts", () => {
     for (const action of ["antigravitySignInStart", "antigravitySignInComplete"]) {
       expect(actionWakesCloudComputer("ai", action)).toBeNull();
       expect(cloudRemoteUseKind("ai", action)).toBe("work");
+    }
+    for (const action of ["saveAccountProviderApiKey", "setProviderApiKeyWhere", "listAccountProviderApiKeys"]) {
+      expect(actionWakesCloudComputer("ai", action)).toBeNull();
     }
     expect(cloudRemoteUseKind("ai", "antigravitySignInStatus")).toBeNull();
     for (const action of ["remoteSignInStart", "remoteSignInCode"]) {
@@ -89,8 +99,14 @@ describe("Antigravity machine sign-in contracts", () => {
       async delete(key) { this.deleteSync(key); },
     } });
     const sync = createSyncRemoteCommandService({ logger: { warn: vi.fn(), info: vi.fn() } } as never);
-    const save = (provider: string, envVar: string, key: string) => sync.execute({
-      commandId: "save", action: "ai.addProviderApiKey", args: { provider, label: "Test", envVar, key },
+    for (const action of ["ai.verifyProviderSignIn", "ai.getProviderContextInventory"] as const) {
+      await expect(sync.execute({ commandId: "bad", action, args: { provider: "unknown" } }))
+        .rejects.toMatchObject({ code: "invalid_provider" });
+    }
+    await expect(sync.execute({ commandId: "verify", action: "ai.testProviderApiKey", args: { provider: "openai" } }))
+      .resolves.toMatchObject({ ok: false, kind: "error" });
+    const save = (provider: string, envVar: string, key: string, credentialId?: string) => sync.execute({
+      commandId: "save", action: "ai.addProviderApiKey", args: { provider, label: "Test", envVar, key, credentialId },
     });
     for (const [provider, envVar] of [["antigravity-gemini", "GEMINI_API_KEY"], ["antigravity-agent-platform", "GOOGLE_API_KEY"]] as const) {
       for (const key of ["test-first", "test-next"]) {
@@ -99,9 +115,26 @@ describe("Antigravity machine sign-in contracts", () => {
       }
       expect(listApiCredentials(provider)).toHaveLength(1);
     }
-    await save("openai", "OPENAI_API_KEY", "test-one");
-    const second = await save("openai", "OPENAI_API_KEY", "test-two");
-    const id = listApiCredentials("openai").find(row => row.credentialId !== "default")!.credentialId;
-    expect(second).toEqual({ saved: true, credentialId: id });
+    for (const [provider, envVar] of [["anthropic", "ANTHROPIC_API_KEY"], ["openai", "OPENAI_API_KEY"]]) {
+      await save(provider, envVar, "test-one");
+      expect(await save(provider, envVar, "test-two")).toEqual({ saved: true, credentialId: "default" });
+      await save(provider, envVar, "test-three", "alternate");
+      await save(provider, envVar, "test-four", "alternate");
+      expect(getApiCredentialKey(provider)).toBe("test-two");
+      expect(getApiCredentialKey(provider, "alternate")).toBe("test-four");
+      await expect(save(provider, envVar, "test-bad", "../bad")).rejects.toThrow();
+      const remove = () => sync.execute({ commandId: "remove", action: "ai.removeProviderApiKey", args: { provider, credentialId: "alternate" } });
+      expect(await remove()).toEqual({ removed: true, credentialId: "alternate" });
+      expect(await remove()).toEqual({ removed: false, credentialId: "alternate" });
+      expect(getApiCredentialKey(provider, "alternate")).toBeNull();
+    }
+    await save("antigravity-gemini", "GEMINI_API_KEY", "test-next", "alternate");
+    for (const provider of ["anthropic", "openai", "antigravity-gemini", "antigravity-agent-platform"]) {
+      const rows = await sync.execute({ commandId: "list", action: "ai.listProviderApiKeys", args: { provider } });
+      expect(rows).toMatchObject([{ provider, credentialId: "default" }]);
+      expect(JSON.stringify(rows)).not.toContain("test-next");
+      await expect(sync.execute({ commandId: "remove", action: "ai.removeProviderApiKey", args: { provider } })).rejects.toThrow();
+      expect(listApiCredentials(provider)).toHaveLength(1);
+    }
   });
 });

@@ -54,6 +54,9 @@ struct ProviderAccountSignInSheet: View {
 struct ProviderSignInKeySheet: View {
   let provider: String
   let host: ProviderAccountsHost
+  /// When nil, Antigravity probes the host on appear to avoid offering
+  /// "Use the key already saved there" when no key exists.
+  var hasSavedKey: Bool? = nil
   let onSaved: () -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var name = ""
@@ -62,9 +65,24 @@ struct ProviderSignInKeySheet: View {
   @State private var busy = false
   @State private var saved = false
   @State private var problem: String?
+  @State private var legacyWarning: String?
+  @State private var existingKeyAvailable: Bool
   /// Antigravity runs on the saved key now.
   @State private var connected = false
   @FocusState private var keyFocused: Bool
+
+  init(
+    provider: String,
+    host: ProviderAccountsHost,
+    hasSavedKey: Bool? = nil,
+    onSaved: @escaping () -> Void
+  ) {
+    self.provider = provider
+    self.host = host
+    self.hasSavedKey = hasSavedKey
+    self.onSaved = onSaved
+    _existingKeyAvailable = State(initialValue: hasSavedKey ?? false)
+  }
 
   // The direct vendor choices from providerKeySpecs.ts.
   private static let specs: [String: (vendor: String, variable: String?)] = [
@@ -84,6 +102,11 @@ struct ProviderSignInKeySheet: View {
     NavigationStack {
       Form {
         if saved, isAntigravity {
+          if let legacyWarning {
+            Text(legacyWarning)
+              .font(.system(size: 12.5))
+              .foregroundStyle(ADEColor.warning)
+          }
           AntigravityConnectProgress(method: .geminiKey, host: host, connected: $connected) {
             saved = false
           }
@@ -106,7 +129,9 @@ struct ProviderSignInKeySheet: View {
           if isAntigravity {
             Section {
               Link("Get a key", destination: geminiApiKeyPage)
-              Button("Use the key already saved there") { saved = true }.disabled(busy)
+              if existingKeyAvailable {
+                Button("Use the key already saved there") { saved = true }.disabled(busy)
+              }
             }
           }
           if let problem { Text(problem).foregroundStyle(ADEColor.danger) }
@@ -132,6 +157,12 @@ struct ProviderSignInKeySheet: View {
       }
     }
     .onAppear { keyFocused = true }
+    .task {
+      guard isAntigravity, hasSavedKey == nil else { return }
+      if let exists = await host.hasSavedDefaultApiKey(for: .antigravityGemini) {
+        existingKeyAvailable = exists
+      }
+    }
     .interactiveDismissDisabled(busy || saved)
   }
 
@@ -139,6 +170,7 @@ struct ProviderSignInKeySheet: View {
     guard !busy, let spec = Self.specs[provider], let value = nonEmptyTrimmed(key) else { return }
     busy = true
     problem = nil
+    legacyWarning = nil
     defer { busy = false }
     var args: [String: Any] = [
       "provider": provider == "opencode" ? providerId : spec.vendor,
@@ -146,12 +178,22 @@ struct ProviderSignInKeySheet: View {
       "key": value
     ]
     if let variable = spec.variable { args["envVar"] = variable }
+    let machineName = (host as? MachineConnection)?.hostName ?? (host as? SyncService)?.hostName
     do {
       if isAntigravity {
-        let replaced = try await host.replaceAntigravityKey(args)
+        let outcome = try await host.replaceAntigravityKeyOutcome(args)
         key = ""
-        guard replaced else {
-          problem = antigravityKeyNotReplaced(on: (host as? MachineConnection)?.hostName ?? (host as? SyncService)?.hostName)
+        switch outcome {
+        case .replacedDefault:
+          break
+        case .legacyMissingId:
+          // Legacy <= v1.2.157 host saved without returning credentialId.
+          // First-time saves land in default; warn if replacing an older key.
+          if existingKeyAvailable {
+            legacyWarning = antigravityKeyNotReplaced(on: machineName)
+          }
+        case .sideKey:
+          problem = antigravityKeyNotReplaced(on: machineName)
           return
         }
       } else {
@@ -161,6 +203,553 @@ struct ProviderSignInKeySheet: View {
       }
       saved = true
     } catch { problem = "Couldn’t save this key. Check the connection and try again." }
+  }
+}
+
+// MARK: - Unified account-scoped API key sheet and cards
+
+/// Unified Add / Manage API key sheet for Claude (`anthropic`), Codex (`openai`),
+/// and Antigravity (`antigravity-gemini`) with computer scope selection
+/// (`All` / `All except` / `Only`, including `DAEX Cloud` via `__ade_cloud__`).
+struct AccountProviderApiKeySheet: View {
+  let provider: NativeApiKeyProvider
+  let host: ProviderAccountsHost
+  let machineOptions: [IntegrationMachineOption]
+  @ObservedObject var store: AccountProviderKeysStore
+  /// Non-nil opens in Manage mode (change computers, replace key, or delete).
+  let existing: AccountProviderKeySummary?
+  var onSaved: ((AccountProviderKeySummary?) -> Void)? = nil
+  var onRemoved: (() -> Void)? = nil
+
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  @Environment(\.dismiss) private var dismiss
+  @State private var label: String
+  @State private var key = ""
+  @State private var whereScope: IntegrationWhereScope
+  @State private var useWhenSignedOut: Bool
+  @State private var whereScopeValid = true
+  @State private var busy = false
+  @State private var testing = false
+  @State private var testResult: ProviderKeyTestResult?
+  @State private var problem: String?
+  @State private var confirmDelete = false
+  @FocusState private var keyFocused: Bool
+
+  init(
+    provider: NativeApiKeyProvider,
+    host: ProviderAccountsHost,
+    machineOptions: [IntegrationMachineOption],
+    store: AccountProviderKeysStore,
+    existing: AccountProviderKeySummary? = nil,
+    initialWhere: IntegrationWhereScope = .everywhere,
+    onSaved: ((AccountProviderKeySummary?) -> Void)? = nil,
+    onRemoved: (() -> Void)? = nil
+  ) {
+    self.provider = provider
+    self.host = host
+    self.machineOptions = machineOptions
+    self.store = store
+    self.existing = existing
+    self.onSaved = onSaved
+    self.onRemoved = onRemoved
+    _label = State(initialValue: existing?.label ?? provider.defaultLabel)
+    _whereScope = State(initialValue: existing?.whereScope ?? initialWhere)
+    _useWhenSignedOut = State(initialValue: existing?.useWhenSignedOut ?? true)
+  }
+
+  private var isManaging: Bool { existing != nil }
+  private var liveSummary: AccountProviderKeySummary? { store.summary(for: provider) ?? existing }
+  private var supportsAccountKeys: Bool { host.supportsProviderAccountsAction("ai.saveAccountProviderApiKey") }
+  private var supportsRemove: Bool { host.supportsProviderAccountsAction("ai.removeProviderApiKey") }
+  private var supportsTest: Bool { host.supportsProviderAccountsAction("ai.testProviderApiKey") }
+
+  private var trimmedKey: String? { nonEmptyTrimmed(key) }
+  private var trimmedLabel: String { nonEmptyTrimmed(label) ?? provider.defaultLabel }
+
+  private var scopeIsValid: Bool {
+    guard whereScopeValid else { return false }
+    if whereScope.whereMode == .only && whereScope.realMachineKeys.isEmpty { return false }
+    return true
+  }
+
+  private var hasManageChanges: Bool {
+    guard let existing else { return true }
+    if trimmedKey != nil { return true }
+    if whereScope != existing.whereScope { return true }
+    if useWhenSignedOut != existing.useWhenSignedOut { return true }
+    return false
+  }
+
+  private var canSave: Bool {
+    guard !busy && !testing else { return false }
+    if supportsAccountKeys, !scopeIsValid { return false }
+    if isManaging {
+      return hasManageChanges
+    }
+    return trimmedKey != nil
+  }
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
+          if let problem {
+            ADESettingsNotice(message: problem, tone: .crit)
+          }
+
+          if let current = liveSummary, isManaging {
+            ADESettingsSection("Saved key") {
+              if current.isRejected, testResult == nil {
+                ADESettingsNotice(
+                  message: "Key rejected: \(current.effectiveRejectedReason ?? "The provider rejected this API key.") Test connection or replace it below.",
+                  tone: .crit
+                )
+              }
+              if let testResult {
+                ADESettingsNotice(
+                  message: testResult.displayMessage,
+                  tone: testResult.displayTone,
+                  dismiss: { self.testResult = nil }
+                )
+              }
+              ADESettingsRows {
+                ADESettingsValueRow(
+                  title: current.label,
+                  value: streamerMode ? "••••" : (current.maskedTail ?? "Saved")
+                )
+                if supportsTest {
+                  ADESettingsRow(
+                    title: "Connection check",
+                    hint: "Verifies this saved key directly with the provider.",
+                    symbol: "checkmark.shield",
+                    tint: testResult?.kind == .ok ? .green : (current.isRejected ? .red : .accent)
+                  ) {
+                    Button {
+                      Task { await runConnectionTest() }
+                    } label: {
+                      HStack(spacing: 6) {
+                        if testing { ProgressView().controlSize(.mini) }
+                        Text(testing ? "Testing…" : "Test connection")
+                      }
+                    }
+                    .buttonStyle(ADEKitButtonStyle())
+                    .disabled(busy || testing)
+                  }
+                }
+              }
+            }
+          }
+
+          ADESettingsSection(
+            isManaging ? "Replace key (optional)" : provider.keyName,
+            hint: provider.billingNote
+          ) {
+            ADESettingsRows {
+              VStack(alignment: .leading, spacing: 10) {
+                TextField("Key name", text: $label)
+                  .font(.system(size: 14.5))
+                  .padding(.horizontal, 12)
+                  .frame(minHeight: 40)
+                  .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                SecureField(isManaging ? "Paste new API key to replace" : provider.keyName, text: $key)
+                  .textInputAutocapitalization(.never)
+                  .autocorrectionDisabled()
+                  .font(.system(size: 14.5))
+                  .padding(.horizontal, 12)
+                  .frame(minHeight: 40)
+                  .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                  .focused($keyFocused)
+                Link(destination: provider.keyUrl) {
+                  Label("Get a \(provider.keyName)", systemImage: "arrow.up.right.square")
+                    .font(.system(size: 13.5, weight: .medium))
+                }
+              }
+              .padding(.horizontal, ADEKit.inset)
+              .padding(.vertical, 12)
+            }
+          }
+
+          if supportsAccountKeys {
+            ADESettingsSection("Automatic use") {
+              ADESettingsRows {
+                ADESettingsToggleRow(
+                  title: "Use this key when no subscription is signed in",
+                  hint: "Applies to new starts only and bills your provider API account separately. Explicit key choices still work if turned off.",
+                  isOn: $useWhenSignedOut,
+                  disabled: busy || testing
+                )
+              }
+            }
+
+            ADESettingsSection(
+              "Available on",
+              hint: "Choose which computers (and \(Brand.cloudName)) receive this key."
+            ) {
+              SettingsMcpComputersGrid(
+                machines: machineOptions,
+                scope: whereScope,
+                disabled: busy || testing,
+                showsVaultSecurityHint: false,
+                commitStyle: .immediate,
+                onValidityChange: { whereScopeValid = $0 },
+                onChange: { next in whereScope = next }
+              )
+            }
+          } else {
+            ADESettingsNotice(
+              message: "This computer runs an older \(Brand.name). The key saves to this computer; update \(Brand.name) to choose which computers share it.",
+              tone: .neutral
+            )
+          }
+
+          if isManaging, supportsRemove {
+            ADESettingsRows {
+              ADESettingsActionRow(title: "Delete API key", symbol: "trash", destructive: true, disabled: busy || testing) {
+                confirmDelete = true
+              }
+            }
+          }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 32)
+      }
+      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .navigationTitle(isManaging ? "Manage API key" : "Add API key")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }.disabled(busy || testing)
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button(busy ? "Saving…" : "Save") { Task { await save() } }
+            .disabled(!canSave)
+        }
+      }
+    }
+    .onAppear { if !isManaging { keyFocused = true } }
+    .interactiveDismissDisabled(busy || testing)
+    .alert("Delete \(existing?.label ?? provider.keyName)?", isPresented: $confirmDelete) {
+      Button("Delete", role: .destructive) { Task { await deleteKey() } }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Removes this API key from your \(Brand.name) account across your computers and \(Brand.cloudName).")
+    }
+  }
+
+  private func runConnectionTest() async {
+    guard !busy, !testing else { return }
+    testing = true
+    problem = nil
+    defer { testing = false }
+    if let result = await store.testProviderApiKey(provider: provider, using: host) {
+      testResult = result
+      if result.kind == .ok {
+        ADEHaptics.success()
+      }
+    } else {
+      problem = store.errorMessage ?? "Couldn't test this API key."
+    }
+  }
+
+  private func save() async {
+    guard canSave else { return }
+    busy = true
+    problem = nil
+    defer { busy = false }
+
+    if supportsAccountKeys {
+      if let value = trimmedKey {
+        if let saved = await store.save(
+          provider: provider,
+          key: value,
+          label: trimmedLabel,
+          whereScope: whereScope,
+          useWhenSignedOut: useWhenSignedOut,
+          using: host
+        ) {
+          key = ""
+          ADEHaptics.success()
+          dismiss()
+          onSaved?(saved)
+        } else {
+          problem = store.errorMessage ?? "Couldn’t save this API key."
+        }
+      } else if let existing, whereScope != existing.whereScope || useWhenSignedOut != existing.useWhenSignedOut {
+        if let updated = await store.setWhere(
+          provider: provider,
+          whereScope: whereScope,
+          useWhenSignedOut: useWhenSignedOut,
+          using: host
+        ) {
+          ADEHaptics.success()
+          dismiss()
+          onSaved?(updated)
+        } else {
+          problem = store.errorMessage ?? "Couldn’t update settings for this key."
+        }
+      } else {
+        dismiss()
+      }
+      return
+    }
+
+    // Legacy host fallback: save directly via ai.addProviderApiKey.
+    guard let value = trimmedKey else { dismiss(); return }
+    do {
+      let args: [String: Any] = [
+        "provider": provider.rawValue,
+        "credentialId": "default",
+        "label": trimmedLabel,
+        "key": value,
+        "envVar": provider.envVar,
+      ]
+      let reply = try await host.runProviderAccountsCommand("ai.addProviderApiKey", args: args) as? [String: Any]
+      guard reply?["saved"] as? Bool == true else { throw URLError(.badServerResponse) }
+      key = ""
+      ADEHaptics.success()
+      dismiss()
+      onSaved?(nil)
+    } catch {
+      problem = signInFailureMessage(error)
+    }
+  }
+
+  private func deleteKey() async {
+    guard !busy else { return }
+    busy = true
+    problem = nil
+    defer { busy = false }
+    if await store.remove(provider: provider, using: host) {
+      ADEHaptics.success()
+      dismiss()
+      onRemoved?()
+    } else {
+      problem = store.errorMessage ?? "Couldn’t delete this API key."
+    }
+  }
+}
+
+/// Top-level API key card rendered directly inside `Accounts` on own computers
+/// and at the top of the `DAEX Cloud` tab.
+struct AccountProviderApiKeyCard: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  let summary: AccountProviderKeySummary
+  let whereLabel: String
+  /// "New chats" when currently selected for new chats (never shown when rejected).
+  var activeBadge: String? = nil
+  /// Optional note below the scope line (e.g. "No quota for API key").
+  var statusNote: String? = nil
+  /// True when Smart Balance is ON for Claude Code and blocks selecting the key.
+  var smartBalanceBlocksSelection = false
+  var canSelect = false
+  var busy = false
+  var canManage = true
+  var onSelect: (() -> Void)? = nil
+  /// Optional quick test action surfaced directly when the key is rejected.
+  var onTestConnection: (() -> Void)? = nil
+  let onManage: () -> Void
+
+  private var isRejected: Bool { summary.isRejected }
+  private var isActive: Bool { !isRejected && activeBadge != nil }
+  private var isManualOnly: Bool { !isRejected && !isActive && !summary.useWhenSignedOut }
+  private var maskedTailText: String {
+    streamerMode ? "••••" : (summary.maskedTail ?? "Saved")
+  }
+  private var tappable: Bool {
+    !isRejected && canSelect && !isActive && !smartBalanceBlocksSelection && !busy && onSelect != nil
+  }
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 12) {
+      ADESettingsIconTile(
+        symbol: isRejected ? "exclamationmark.triangle.fill" : "key.fill",
+        tint: isRejected ? .red : (isActive ? .accent : .amber),
+        size: 32
+      )
+      .opacity(smartBalanceBlocksSelection && !isRejected ? 0.55 : 1)
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 6) {
+          Text(summary.label)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(smartBalanceBlocksSelection && !isRejected ? ADEColor.textSecondary : ADEColor.textPrimary)
+            .lineLimit(1)
+          Text(maskedTailText)
+            .font(.adeMono(11.5))
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+          if isRejected {
+            ADEKitTag(text: "Key rejected", tone: .crit, keepsCase: true)
+          } else if let activeBadge {
+            ADEKitTag(text: activeBadge, tone: .accent, keepsCase: true)
+          } else if isManualOnly {
+            ADEKitTag(text: "Manual only", tone: .neutral, keepsCase: true)
+          }
+          Spacer(minLength: 4)
+          if busy {
+            ProgressView().controlSize(.mini)
+          }
+        }
+        Text("API key · \(whereLabel)")
+          .font(.system(size: 12.5))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(2)
+        if isRejected {
+          Text(summary.effectiveRejectedReason ?? "The provider rejected this API key.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.danger)
+            .fixedSize(horizontal: false, vertical: true)
+          Text("Test connection or replace this key in Manage.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        } else if smartBalanceBlocksSelection {
+          Text("Turn off Smart Balance to use this API key for new chats.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        } else if let statusNote, !statusNote.isEmpty {
+          Text(statusNote)
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        } else if tappable {
+          Text("Tap to use for new chats")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.accent)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+      .onTapGesture {
+        if tappable { onSelect?() }
+      }
+
+      if isRejected, let onTestConnection {
+        HStack(spacing: 6) {
+          Button("Test", action: onTestConnection)
+            .buttonStyle(ADEKitButtonStyle())
+            .disabled(busy)
+          if canManage {
+            Button("Manage", action: onManage)
+              .buttonStyle(ADEKitButtonStyle())
+              .disabled(busy)
+          }
+        }
+      } else if canManage {
+        Button("Manage", action: onManage)
+          .buttonStyle(ADEKitButtonStyle())
+          .disabled(busy)
+      }
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 12)
+    .background(isRejected ? ADEColor.danger.opacity(0.06) : (isActive ? ADEColor.accent.opacity(0.06) : Color.clear))
+    .accessibilityElement(children: .contain)
+  }
+}
+
+/// Subtle muted card shown when a saved account API key is not enabled for the
+/// currently selected computer or `DAEX Cloud`, offering 1-click "Use here"
+/// without re-typing and a dismiss "×" button for this tab.
+struct AccountProviderApiKeyMutedCard: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  let summary: AccountProviderKeySummary
+  let whereLabel: String
+  var busy = false
+  var canUseHere = true
+  let onUseHere: () -> Void
+  let onDismiss: () -> Void
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 10) {
+      ADESettingsIconTile(symbol: "key.fill", tint: .slate, size: 28)
+        .opacity(0.65)
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 6) {
+          Text(summary.label)
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(1)
+          Text(streamerMode ? "••••" : (summary.maskedTail ?? "Saved"))
+            .font(.adeMono(11))
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+        }
+        Text("Not enabled here · \(whereLabel)")
+          .font(.system(size: 12))
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(2)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+
+      if canUseHere {
+        Button(busy ? "Enabling…" : "Use here", action: onUseHere)
+          .buttonStyle(ADEKitButtonStyle())
+          .disabled(busy)
+      }
+      Button(action: onDismiss) {
+        Image(systemName: "xmark")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(ADEColor.textMuted)
+          .frame(width: 28, height: 28)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(busy)
+      .accessibilityLabel("Dismiss \(summary.label) suggestion")
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+    .background(ADEKit.track.opacity(0.35))
+  }
+}
+
+/// Unified two-button action bar for `Accounts` across Claude, Codex, and Antigravity.
+struct ProviderAccountsActionBar: View {
+  var addAccountTitle = "Add account"
+  var addAccountBusy = false
+  var addAccountDisabled = false
+  var addApiKeyTitle = "Add API key"
+  var addApiKeyDisabled = false
+  /// Removes horizontal/vertical row padding when placed directly below a section header.
+  var headerPlacement = false
+  let onAddAccount: (() -> Void)?
+  let onAddApiKey: (() -> Void)?
+
+  var body: some View {
+    HStack(spacing: 8) {
+      if let onAddAccount {
+        Button(action: onAddAccount) {
+          HStack(spacing: 6) {
+            if addAccountBusy {
+              ProgressView().controlSize(.mini)
+            } else {
+              Image(systemName: "person.badge.plus")
+                .font(.system(size: 12.5, weight: .semibold))
+            }
+            Text(addAccountTitle)
+          }
+          .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(ADEKitButtonStyle())
+        .disabled(addAccountBusy || addAccountDisabled)
+      }
+      if let onAddApiKey {
+        Button(action: onAddApiKey) {
+          HStack(spacing: 6) {
+            Image(systemName: "key.fill")
+              .font(.system(size: 12, weight: .semibold))
+            Text(addApiKeyTitle)
+          }
+          .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(ADEKitButtonStyle())
+        .disabled(addApiKeyDisabled)
+      }
+    }
+    .padding(.horizontal, headerPlacement ? 0 : ADEKit.inset)
+    .padding(.vertical, headerPlacement ? 0 : 10)
   }
 }
 
@@ -302,6 +891,7 @@ struct AntigravitySheetRoute: Identifiable {
   enum Step {
     case google
     case geminiKey
+    case connectSavedGeminiKey
     case agentPlatform(project: String, location: String)
   }
 
@@ -309,17 +899,26 @@ struct AntigravitySheetRoute: Identifiable {
   let step: Step
   let host: ProviderAccountsHost
   let machineName: String
+  var expectedEmail: String? = nil
+  var hasSavedGeminiKey: Bool? = nil
 }
 
 struct AntigravitySheet: View {
   let route: AntigravitySheetRoute
+  @Environment(\.dismiss) private var dismiss
+  @State private var savedKeyConnected = false
 
   var body: some View {
     switch route.step {
     case .google:
       ProviderSignInSheet(
-        provider: "antigravity", machineName: route.machineName, host: route.host, expected: nil,
+        provider: "antigravity", machineName: route.machineName, host: route.host, expected: route.expectedEmail,
         readAccount: { [host = route.host] in
+          if let raw = try? await host.runProviderAccountsCommand("ai.antigravitySignInStatus", args: [:]),
+             let parsed = AntigravityComputerState(raw),
+             let email = parsed.accountEmail {
+            return email
+          }
           let status = try? await host.runProviderAccountsCommand("ai.getStatus", args: [:]) as? [String: Any]
           let connection = (status?["providerConnections"] as? [String: Any])?["antigravity"] as? [String: Any]
           return (connection?["accountEmail"] as? String).flatMap { nonEmptyTrimmed($0) }
@@ -328,7 +927,27 @@ struct AntigravitySheet: View {
       )
       .presentationDetents([.large])
     case .geminiKey:
-      ProviderSignInKeySheet(provider: "antigravity", host: route.host, onSaved: {})
+      ProviderSignInKeySheet(
+        provider: "antigravity",
+        host: route.host,
+        hasSavedKey: route.hasSavedGeminiKey,
+        onSaved: {}
+      )
+    case .connectSavedGeminiKey:
+      NavigationStack {
+        Form {
+          AntigravityConnectProgress(method: .geminiKey, host: route.host, connected: $savedKeyConnected) {
+            dismiss()
+          }
+        }
+        .navigationTitle("Use Gemini API key")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement: .confirmationAction) {
+            Button(savedKeyConnected ? "Done" : "Close") { dismiss() }
+          }
+        }
+      }
     case .agentPlatform(let project, let location):
       AntigravityAgentPlatformSheet(host: route.host, machineName: route.machineName, project: project, location: location)
     }
@@ -340,7 +959,13 @@ struct AntigravityComputerState: Equatable {
   let signedIn: Bool
   /// The keychain there didn't answer: neither signed in nor signed out.
   let authUnknown: Bool
-  let method: String?
+  /// The raw `recordedMethod` from `settings.json` (may be nil for Google OAuth).
+  let recordedMethod: String?
+  /// Effective active method (`oauth-personal`, `gemini-api-key`, `agent-platform`,
+  /// `oauth-business`). Normalizes missing `recordedMethod` when `signedIn` is true.
+  let effectiveMethod: String?
+  let accountEmail: String?
+  let accountEmailPending: Bool
   let project: String
   let location: String
 
@@ -348,22 +973,61 @@ struct AntigravityComputerState: Equatable {
     guard let dict = raw as? [String: Any], let signedIn = dict["signedIn"] as? Bool else { return nil }
     self.signedIn = signedIn
     authUnknown = dict["authUnknown"] as? Bool ?? false
-    method = dict["recordedMethod"] as? String
+    let recorded = (dict["recordedMethod"] as? String).flatMap { nonEmptyTrimmed($0) }
+    recordedMethod = recorded
+    let explicitEffective = (dict["effectiveMethod"] as? String).flatMap { nonEmptyTrimmed($0) }
+    effectiveMethod = explicitEffective ?? recorded ?? (signedIn ? "oauth-personal" : nil)
+    accountEmail = (dict["accountEmail"] as? String).flatMap { nonEmptyTrimmed($0) }
+    accountEmailPending = dict["accountEmailPending"] as? Bool ?? false
     let platform = dict["agentPlatform"] as? [String: Any]
     project = platform?["project"] as? String ?? ""
     location = platform?["location"] as? String ?? ""
   }
 
+  /// Effective method for UI display and action gating.
+  var method: String? { effectiveMethod ?? recordedMethod }
   var usesKey: Bool { method == "gemini-api-key" || method == "agent-platform" }
+  var isLegacyEnterprise: Bool { method == "oauth-business" }
+  var canSignOutGoogle: Bool { signedIn && !usesKey }
+
+  var methodLabel: String {
+    switch method {
+    case "gemini-api-key": return "Gemini API key"
+    case "agent-platform": return "Agent Platform"
+    case "oauth-business": return "Gemini Enterprise (legacy)"
+    case "oauth-personal": return "Google account"
+    case nil: return signedIn ? "Google account" : "Not signed in"
+    default: return "Google account"
+    }
+  }
 }
 
-/// Antigravity on the selected computer: one sign-in, its check, its sign-out
-/// and its two key methods. It reads only over a live connection, so it never
-/// wakes a DAEX Cloud computer.
+/// Cached Antigravity quota windows from a machine's usage snapshot (no live `/usage` spawn).
+func antigravityQuotaWindows(from snapshot: MobileUsageQuotaSnapshot?) -> [MobileUsageQuotaWindow] {
+  guard let snapshot else { return [] }
+  let windows = snapshot.windows.filter { $0.provider == "antigravity" }
+  var seen = Set<String>()
+  return windows
+    .sorted { adeUsageWindowRank(adeUsageWindowLabel($0)) < adeUsageWindowRank(adeUsageWindowLabel($1)) }
+    .filter { seen.insert(adeUsageWindowLabel($0)).inserted }
+}
+
+/// Antigravity on the selected computer: signed-in account card (with email,
+/// effective method, cached quota meters, and collapsed method switcher),
+/// unified Add account / Add API key header, top-level Gemini API key card,
+/// and Sign out for Google methods. Reads only over a live connection, so it
+/// never wakes a DAEX Cloud computer.
 struct AntigravityComputerSection: View {
   let machineName: String
+  /// Account machine key (or `IntegrationWhereScope.cloudKey` on Cloud) for 1-click "Use here".
+  var machineKey: String? = nil
+  var isCloudComputer = false
   /// The computer's live connection; nil while it is away.
   let host: ProviderAccountsHost?
+  /// Options for the computer scope picker in the unified API key sheet.
+  var machineOptions: [IntegrationMachineOption] = []
+  /// Reports whether this computer currently has a Google subscription sign-in (for Cloud badge accuracy).
+  var onSubscriptionStateChange: ((Bool) -> Void)? = nil
   @Binding var route: AntigravitySheetRoute?
   /// Something changed on the computer.
   let onChanged: () -> Void
@@ -372,6 +1036,7 @@ struct AntigravityComputerSection: View {
   private enum Answer { case signedIn, signedOut, unknown }
 
   @SavedSetting(StreamerMode.key) private var streamerMode = false
+  @StateObject private var apiKeys = AccountProviderKeysStore()
   @State private var state: AntigravityComputerState?
   /// The last Re-check's definite answer, until the sign-in changes or the
   /// computer reconnects.
@@ -379,13 +1044,48 @@ struct AntigravityComputerSection: View {
   /// Goes up when `checked` stops counting, so a Re-check still on its way
   /// from before then can't bring an old answer back.
   @State private var checkEpoch = 0
-  @State private var account: String?
+  @State private var verifiedAccount: String?
+  @State private var quota: MobileUsageQuotaSnapshot?
   @State private var readFailed = false
   @State private var checking = false
   @State private var signingOut = false
   @State private var question: Question?
   @State private var note: (text: String, tone: ADEKitTone)?
   @State private var refresh = 0
+  @State private var changeMethodExpanded = false
+  @State private var keySheetMode: KeySheetMode?
+
+  private enum KeySheetMode: Identifiable {
+    case add
+    case manage(AccountProviderKeySummary)
+    var id: String {
+      switch self {
+      case .add: return "add"
+      case .manage(let summary): return "manage:\(summary.id)"
+      }
+    }
+  }
+
+  private var targetScopeKey: String? {
+    isCloudComputer ? IntegrationWhereScope.cloudKey : machineKey
+  }
+
+  private var dismissTargetId: String {
+    targetScopeKey ?? machineName
+  }
+
+  private var geminiKeySummary: AccountProviderKeySummary? {
+    apiKeys.summary(for: .antigravityGemini)
+  }
+
+  private var geminiKeyAvailableHere: Bool {
+    guard let summary = geminiKeySummary else { return false }
+    return isCloudComputer ? summary.availableOnCloud : summary.availableHere
+  }
+
+  private var resolvedEmail: String? {
+    verifiedAccount ?? state?.accountEmail
+  }
 
   private var answer: Answer {
     if let checked { return checked }
@@ -393,32 +1093,22 @@ struct AntigravityComputerSection: View {
     return state.signedIn ? .signedIn : .signedOut
   }
 
-  private var title: String {
-    switch answer {
-    case .unknown: return "\(Brand.name) can't tell from here"
-    case .signedOut: return "Not signed in"
-    case .signedIn:
-      switch state?.method {
-      case "gemini-api-key": return "Connected with a Gemini API key"
-      case "agent-platform": return "Connected with Agent Platform"
-      default: return "Signed in with Google"
-      }
-    }
+  private var canChange: Bool {
+    host != nil && !signingOut
   }
 
-  private var hint: String {
-    switch answer {
-    case .unknown: return "\(machineName) couldn't read its saved sign-ins. Unlock it, then re-check."
-    case .signedOut: return "Sign in with Google, or use a key below."
-    case .signedIn:
-      if let account, !streamerMode { return account }
-      return "This sign-in stays on \(machineName)."
-    }
+  /// Host identity + connectivity token so reconnects or swapped hosts re-load status and API keys.
+  private var hostTaskToken: String {
+    guard let host else { return "nil" }
+    return "\(ObjectIdentifier(host))|\(host.providerAccountsConnected)"
   }
 
   var body: some View {
     ADESettingsSection(
-      "Sign-in on \(machineName)",
+      "Accounts",
+      hint: "Sign-in on \(machineName).",
+      symbol: "person.2",
+      tint: .violet,
       trailing: {
         Button(checking ? "Checking…" : "Re-check") { recheck() }
           .buttonStyle(ADEKitButtonStyle())
@@ -426,53 +1116,86 @@ struct AntigravityComputerSection: View {
           .accessibilityLabel("Re-check Antigravity on \(machineName)")
       }
     ) {
+      if canChange, state != nil {
+        ProviderAccountsActionBar(
+          addAccountTitle: "Add account",
+          addAccountDisabled: signingOut,
+          addApiKeyTitle: geminiKeySummary == nil ? "Add API key" : "Manage API key",
+          addApiKeyDisabled: apiKeys.busy,
+          headerPlacement: true,
+          onAddAccount: { open(.google, expectedEmail: nil) },
+          onAddApiKey: {
+            if let existing = geminiKeySummary {
+              keySheetMode = .manage(existing)
+            } else {
+              keySheetMode = .add
+            }
+          }
+        )
+      }
       if let note {
         ADESettingsNotice(message: note.text, tone: note.tone, dismiss: { self.note = nil })
       }
-      if let state {
+      if host == nil {
+        ADESettingsNotice(
+          message: "\(machineName) is offline. Sign-in status will refresh when it reconnects.",
+          tone: .neutral
+        )
+      } else if let state {
         ADESettingsRows {
-          ADESettingsRow(title: title, hint: hint, symbol: "person.crop.circle", tint: answer == .signedIn ? .green : .slate) {
-            Button(answer == .signedIn && !state.usesKey ? "Sign in again" : "Sign in") { open(.google) }
-              .buttonStyle(ADEKitButtonStyle())
-              .accessibilityLabel("Sign in to Antigravity with Google on \(machineName)")
+          if answer == .signedIn {
+            signedInAccountCard(state)
+          } else {
+            unsignedOrUnknownCard(state)
           }
-          ADESettingsRow(title: "Gemini API key", hint: "Billed to your Gemini API account.", symbol: "key.fill") {
-            Button(state.method == "gemini-api-key" ? "Change" : "Use a key") { open(.geminiKey) }
-              .buttonStyle(ADEKitButtonStyle())
-          }
-          ADESettingsRow(title: "Agent Platform", hint: platformHint(state), symbol: "building.2.fill") {
-            Button(state.method == "agent-platform" ? "Change" : "Set up") {
-              open(.agentPlatform(project: state.project, location: state.location))
-            }
-            .buttonStyle(ADEKitButtonStyle())
-          }
-          if answer == .signedIn, !state.usesKey, host?.supportsProviderAccountsAction("providerLogins.setOnComputer") != false {
-            ADESettingsRow(title: "Google account", hint: "Other computers stay signed in.", symbol: "rectangle.portrait.and.arrow.right") {
-              Button(signingOut ? "Signing out…" : "Sign out") { question = .signOut }
-                .buttonStyle(ADEKitButtonStyle(tone: .crit))
-            }
+
+          geminiApiKeySectionRows(state)
+
+          if answer == .signedIn {
+            changeMethodDisclosure(state)
+          } else {
+            methodPickerRows(state)
           }
         }
         .disabled(host == nil || signingOut)
       } else if readFailed {
         ADESettingsNotice(message: "Couldn't read Antigravity on \(machineName).", tone: .warn, actionTitle: "Retry", action: { refresh += 1 })
-      } else if host != nil {
+      } else {
         ADESettingsRows { ADESettingsLoadingRow(title: "Checking Antigravity on \(machineName)…") }
       }
     }
-    .task(id: "\(host != nil)|\(refresh)") { await load() }
+    .task(id: "\(hostTaskToken)|\(refresh)") { await load() }
     .onChange(of: host != nil) { _, connected in
-      // The sign-in may have changed while the computer was away, so the last
-      // Re-check no longer counts. Not in `load()`: a Re-check reruns that.
-      guard connected else { return }
       checkEpoch += 1
       checked = nil
-      account = nil
+      verifiedAccount = nil
+      if !connected {
+        // Clear stale state while offline so disconnected machines never look live.
+        state = nil
+        quota = nil
+        readFailed = false
+      }
     }
     .onChange(of: route?.id) { _, id in
       // A sheet closed: it may have changed the sign-in here.
       guard id == nil else { return }
       changed()
+    }
+    .sheet(item: $keySheetMode) { mode in
+      if let host {
+        AccountProviderApiKeySheet(
+          provider: .antigravityGemini,
+          host: host,
+          machineOptions: machineOptions,
+          store: apiKeys,
+          existing: {
+            if case .manage(let summary) = mode { return summary }
+            return nil
+          }(),
+          onSaved: { _ in changed() },
+          onRemoved: { changed() }
+        )
+      }
     }
     .alert(
       question == .signOut ? "Sign out of Antigravity on \(machineName)?" : "Antigravity is in use",
@@ -489,21 +1212,284 @@ struct AntigravityComputerSection: View {
     }
   }
 
+  // MARK: - Signed-in account card
+
+  @ViewBuilder
+  private func signedInAccountCard(_ state: AntigravityComputerState) -> some View {
+    if state.method == "gemini-api-key", geminiKeySummary != nil, geminiKeyAvailableHere {
+      // Rendered as the top-level Gemini API key card directly below with the "In use" badge.
+      EmptyView()
+    } else {
+      let windows = state.usesKey ? [] : antigravityQuotaWindows(from: quota)
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(alignment: .top, spacing: 12) {
+          ADEBrandTile(brand: .provider("antigravity"), size: 32)
+          VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+              Text(accountCardTitle(state))
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+              ADEKitTag(text: "New chats", tone: .accent, keepsCase: true)
+              Spacer(minLength: 4)
+            }
+            Text(accountCardSubtitle(state))
+              .font(.system(size: 12.5))
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+
+            if state.usesKey {
+              Text(state.method == "agent-platform" ? "No quota for Agent Platform" : "No quota for API key")
+                .font(.system(size: 12))
+                .foregroundStyle(ADEColor.textMuted)
+            } else if !windows.isEmpty {
+              HStack(spacing: 14) {
+                ForEach(windows.prefix(2)) { window in
+                  ProviderAccountQuotaMeter(window: window, tint: ADEColor.providerBrand(for: "antigravity"))
+                }
+              }
+              .padding(.top, 4)
+            }
+          }
+        }
+
+        HStack(spacing: 8) {
+          if !state.usesKey {
+            Button("Sign in again") {
+              open(.google, expectedEmail: resolvedEmail)
+            }
+            .buttonStyle(ADEKitButtonStyle())
+            .accessibilityLabel("Sign in to Antigravity with Google on \(machineName)")
+
+            if state.canSignOutGoogle, host?.supportsProviderAccountsAction("providerLogins.setOnComputer") != false {
+              Button(signingOut ? "Signing out…" : "Sign out") { question = .signOut }
+                .buttonStyle(ADEKitButtonStyle(tone: .crit))
+            }
+          } else if state.method == "agent-platform" {
+            Button("Configure") {
+              open(.agentPlatform(project: state.project, location: state.location))
+            }
+            .buttonStyle(ADEKitButtonStyle())
+          } else {
+            Button("Replace key") {
+              open(.geminiKey)
+            }
+            .buttonStyle(ADEKitButtonStyle())
+          }
+          Spacer(minLength: 0)
+        }
+      }
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 12)
+      .background(ADEColor.accent.opacity(0.06))
+    }
+  }
+
+  private func accountCardTitle(_ state: AntigravityComputerState) -> String {
+    if state.method == "agent-platform" { return "Agent Platform" }
+    if state.method == "gemini-api-key" { return "Gemini API key" }
+    if let email = resolvedEmail {
+      return streamerMode ? "Google account" : email
+    }
+    return state.methodLabel
+  }
+
+  private func accountCardSubtitle(_ state: AntigravityComputerState) -> String {
+    if state.method == "agent-platform" {
+      return platformHint(state)
+    }
+    if state.method == "gemini-api-key" {
+      return "Billed to your Gemini API account."
+    }
+    if state.isLegacyEnterprise {
+      return "Gemini Enterprise (legacy) · No longer offered as a separate sign-in."
+    }
+    if state.accountEmailPending && resolvedEmail == nil {
+      return "\(state.methodLabel) · Checking email…"
+    }
+    return "\(state.methodLabel) · Stays on \(machineName)"
+  }
+
+  @ViewBuilder
+  private func unsignedOrUnknownCard(_ state: AntigravityComputerState) -> some View {
+    let isUnknown = answer == .unknown
+    ADESettingsRow(
+      title: isUnknown ? "\(Brand.name) can't tell from here" : "Not signed in",
+      hint: isUnknown
+        ? "\(machineName) couldn't read its saved sign-ins. Unlock it, then re-check."
+        : "Sign in with Google, or use a Gemini API key below.",
+      symbol: isUnknown ? "questionmark.circle" : "person.crop.circle",
+      tint: .slate
+    ) {
+      Button(isUnknown ? "Sign in again" : "Sign in") {
+        open(.google, expectedEmail: resolvedEmail)
+      }
+      .buttonStyle(ADEKitButtonStyle())
+      .accessibilityLabel("Sign in to Antigravity with Google on \(machineName)")
+    }
+  }
+
+  // MARK: - Top-level Gemini API key card & muted card
+
+  @ViewBuilder
+  private func geminiApiKeySectionRows(_ state: AntigravityComputerState) -> some View {
+    if let summary = geminiKeySummary {
+      let whereLabel = summary.whereScope.providerKeyWhereSummary(machines: machineOptions)
+      if geminiKeyAvailableHere {
+        let isKeyActive = answer == .signedIn && state.method == "gemini-api-key" && !summary.isRejected
+        AccountProviderApiKeyCard(
+          summary: summary,
+          whereLabel: whereLabel,
+          activeBadge: isKeyActive ? "New chats" : nil,
+          statusNote: isKeyActive ? "No quota for API key" : nil,
+          canSelect: canChange && !isKeyActive && !summary.isRejected,
+          busy: apiKeys.busy,
+          canManage: canChange,
+          onSelect: { open(.connectSavedGeminiKey) },
+          onTestConnection: host?.supportsProviderAccountsAction("ai.testProviderApiKey") == true ? {
+            testGeminiKey()
+          } : nil,
+          onManage: { keySheetMode = .manage(summary) }
+        )
+      } else if !apiKeys.isMutedDismissed(provider: .antigravityGemini, targetId: dismissTargetId) {
+        AccountProviderApiKeyMutedCard(
+          summary: summary,
+          whereLabel: whereLabel,
+          busy: apiKeys.busy,
+          canUseHere: canChange && targetScopeKey != nil,
+          onUseHere: { useGeminiKeyHere(summary) },
+          onDismiss: { apiKeys.dismissMuted(provider: .antigravityGemini, targetId: dismissTargetId) }
+        )
+      }
+    }
+  }
+
+  // MARK: - Collapsed method switcher & direct picker
+
+  private func changeMethodDisclosure(_ state: AntigravityComputerState) -> some View {
+    DisclosureGroup(isExpanded: $changeMethodExpanded) {
+      VStack(spacing: 0) {
+        methodPickerRows(state)
+      }
+      .padding(.top, 6)
+    } label: {
+      HStack(spacing: 8) {
+        Image(systemName: "arrow.left.arrow.right")
+          .font(.system(size: 13, weight: .medium))
+          .foregroundStyle(ADEColor.textSecondary)
+        Text("Change sign-in method")
+          .font(.system(size: 14, weight: .medium))
+          .foregroundStyle(ADEColor.textPrimary)
+      }
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+  }
+
+  @ViewBuilder
+  private func methodPickerRows(_ state: AntigravityComputerState) -> some View {
+    ADESettingsRow(
+      title: "Google account",
+      hint: "Sign in with Google on \(machineName).",
+      symbol: "person.crop.circle",
+      tint: state.method == "oauth-personal" && answer == .signedIn ? .green : .slate
+    ) {
+      Button(answer == .signedIn && !state.usesKey ? "Sign in again" : "Use Google") {
+        open(.google, expectedEmail: resolvedEmail)
+      }
+      .buttonStyle(ADEKitButtonStyle())
+    }
+    ADESettingsRow(
+      title: "Gemini API key",
+      hint: "Billed to your Gemini API account.",
+      symbol: "key.fill",
+      tint: state.method == "gemini-api-key" && answer == .signedIn ? .amber : .slate
+    ) {
+      if geminiKeyAvailableHere {
+        Button(state.method == "gemini-api-key" && answer == .signedIn ? "Manage" : "Use key") {
+          if state.method == "gemini-api-key" && answer == .signedIn, let existing = geminiKeySummary {
+            keySheetMode = .manage(existing)
+          } else {
+            open(.connectSavedGeminiKey)
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle())
+      } else {
+        Button(state.method == "gemini-api-key" ? "Change" : "Use a key") {
+          if host?.supportsProviderAccountsAction("ai.saveAccountProviderApiKey") == true {
+            keySheetMode = .add
+          } else {
+            open(.geminiKey)
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle())
+      }
+    }
+    ADESettingsRow(
+      title: "Agent Platform",
+      hint: platformHint(state),
+      symbol: "building.2.fill",
+      tint: state.method == "agent-platform" && answer == .signedIn ? .blue : .slate
+    ) {
+      Button(state.method == "agent-platform" ? "Change" : "Set up") {
+        open(.agentPlatform(project: state.project, location: state.location))
+      }
+      .buttonStyle(ADEKitButtonStyle())
+    }
+  }
+
   private func platformHint(_ state: AntigravityComputerState) -> String {
     let saved = [state.project, state.location].filter { !$0.isEmpty }.joined(separator: " · ")
     return saved.isEmpty || streamerMode ? "Billed to a Google Cloud project." : saved
   }
 
-  private func open(_ step: AntigravitySheetRoute.Step) {
+  private func open(_ step: AntigravitySheetRoute.Step, expectedEmail: String? = nil) {
     guard let host else { return }
     note = nil
-    route = AntigravitySheetRoute(step: step, host: host, machineName: machineName)
+    route = AntigravitySheetRoute(
+      step: step,
+      host: host,
+      machineName: machineName,
+      expectedEmail: expectedEmail,
+      hasSavedGeminiKey: geminiKeySummary != nil ? geminiKeyAvailableHere : nil
+    )
+  }
+
+  private func useGeminiKeyHere(_ summary: AccountProviderKeySummary) {
+    guard let host, let key = targetScopeKey else { return }
+    note = nil
+    Task {
+      let nextWhere = summary.whereScope.addingMachine(key)
+      if await apiKeys.setWhere(provider: .antigravityGemini, whereScope: nextWhere, using: host) != nil {
+        ADEHaptics.success()
+        changed()
+      } else if let error = apiKeys.errorMessage {
+        note = (error, .crit)
+      }
+    }
+  }
+
+  private func testGeminiKey() {
+    guard let host else { return }
+    note = nil
+    Task {
+      if let result = await apiKeys.testProviderApiKey(provider: .antigravityGemini, using: host) {
+        note = (result.displayMessage, result.displayTone)
+        if result.kind == .ok {
+          ADEHaptics.success()
+          onChanged()
+        }
+      } else if let error = apiKeys.errorMessage {
+        note = (error, .crit)
+      }
+    }
   }
 
   private func changed() {
     checkEpoch += 1
     checked = nil
-    account = nil
+    verifiedAccount = nil
     refresh += 1
     onChanged()
   }
@@ -511,9 +1497,18 @@ struct AntigravityComputerSection: View {
   private func load() async {
     guard let host else { return }
     readFailed = false
-    let raw = try? await host.runProviderAccountsCommand("ai.antigravitySignInStatus", args: [:])
+    async let rawStatus: Any? = try? await host.runProviderAccountsCommand("ai.antigravitySignInStatus", args: [:])
+    async let loadKeys: Void = apiKeys.load(using: host)
+    async let cachedQuota: MobileUsageQuotaSnapshot? = try? await ProviderAccountsClient(host: host).quotaSnapshot(refresh: false)
+    let (raw, _, snapshot) = await (rawStatus, loadKeys, cachedQuota)
     guard !Task.isCancelled else { return }
-    if let raw, let read = AntigravityComputerState(raw) { state = read } else { readFailed = state == nil }
+    if let snapshot { quota = snapshot }
+    if let raw, let read = AntigravityComputerState(raw) {
+      state = read
+      onSubscriptionStateChange?(read.signedIn && !read.usesKey && !read.authUnknown)
+    } else {
+      readFailed = state == nil
+    }
   }
 
   private func recheck() {
@@ -526,11 +1521,12 @@ struct AntigravityComputerSection: View {
       do {
         let result = try await host.runProviderAccountsCommand("ai.verifyProviderSignIn", args: ["provider": "antigravity"]) as? [String: Any]
         guard epoch == checkEpoch else { return }
-        let reason = (result?["reason"] as? String).flatMap { nonEmptyTrimmed($0) }
+        let rawReason = (result?["reason"] as? String).flatMap { nonEmptyTrimmed($0) }
+        let reason = rawReason.map { isLegacyProviderRefusalMessage($0) ? SettingsPageCopy.updateADE(on: machineName) : $0 }
         switch result?["state"] as? String {
         case "signed-in":
           checked = .signedIn
-          account = (result?["account"] as? String).flatMap { nonEmptyTrimmed($0) }
+          verifiedAccount = (result?["account"] as? String).flatMap { nonEmptyTrimmed($0) }
         case "signed-out":
           checked = .signedOut
           if let reason { note = (reason, .warn) }
@@ -543,7 +1539,7 @@ struct AntigravityComputerSection: View {
         onChanged()
       } catch {
         guard epoch == checkEpoch else { return }
-        note = (signInFailureMessage(error), .crit)
+        note = (signInFailureMessage(error, machineName: machineName), .crit)
       }
     }
   }
@@ -572,7 +1568,7 @@ struct AntigravityComputerSection: View {
           note = (message ?? "Antigravity couldn't sign out on \(machineName). Try again.", .crit)
         }
       } catch {
-        note = (signInFailureMessage(error), .crit)
+        note = (signInFailureMessage(error, machineName: machineName), .crit)
       }
     }
   }

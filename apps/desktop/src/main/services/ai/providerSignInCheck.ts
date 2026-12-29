@@ -9,12 +9,14 @@
  * parts of its own state the checks read (the Copilot probe, Pi's inventory,
  * OpenCode's provider list, its status caches).
  */
+import { withTimeout } from "../shared/withTimeout";
 import type { Logger } from "../logging/logger";
 import type { AiProviderSignInCheck, AiProviderSignInState, OpenCodeProviderSummary } from "../../../shared/types";
 import { ACP_PROVIDER_IDS } from "../../../shared/acpProviderMetadata";
 import { AcpProbeLimitError, probeAcpProviderAuth } from "./acpAuthProbe";
 import { checkCliSignInLive, savedCliSignInPresent, verifyProviderApiKey, type DetectedAuth } from "./authDetector";
 import { codexCustomProviderRouteConfigured } from "./codexCustomProviderRoute";
+import { antigravityStatusEmail, canProbeAntigravityLogin } from "./antigravityStatusEmail";
 import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
 import { resolvePiInstallation, withPiSignInRefusals, type PiInstallation, type PiProfileInventory } from "./piInstallation";
@@ -141,14 +143,24 @@ export function createProviderSignInCheck(deps: ProviderSignInCheckDeps) {
         }
         const acpProvider = provider as (typeof ACP_PROVIDER_IDS)[number];
         try {
+          const deadline = Date.now() + PROVIDER_SIGN_IN_CHECK_LIMIT_MS;
+          if (provider === "antigravity" && !await canProbeAntigravityLogin()) {
+            return { state: "unknown", reason: "The keyring is locked or unreadable. Unlock it and check again." };
+          }
           const result = await probeAcpProviderAuth({
             provider: acpProvider,
             cwd: deps.projectRoot,
             logger,
             force: true,
-            limitMs: PROVIDER_SIGN_IN_CHECK_LIMIT_MS,
+            limitMs: Math.max(1, deadline - Date.now()),
           });
-          if (result.state === "ready") return { state: "signed-in", reason: null };
+          if (result.state === "ready") {
+            // A slow label must not turn a successful ACP verdict into a timeout.
+            const remaining = deadline - Date.now() - 100;
+            const account = provider === "antigravity" && remaining > 0
+              ? await withTimeout(antigravityStatusEmail(), remaining) : null;
+            return { state: "signed-in", reason: null, account };
+          }
           if (result.state === "auth-failed") return { state: "signed-out", reason: result.message ?? null };
           return { state: "unknown", reason: result.message ?? "The agent did not start." };
         } catch (error) {

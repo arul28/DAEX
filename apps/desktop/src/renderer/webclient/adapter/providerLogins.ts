@@ -2,7 +2,7 @@ import type { ProviderLoginStatus } from "../../../shared/types/providerLogins";
 import { isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { assertWebRuntimePinRoutable, resolveWebPinScope, type RuntimePinArg } from "./runtimePinGuard";
+import { resolveWebPinScope, type RuntimePinArg } from "./runtimePinGuard";
 import type { AdapterInfra } from "./types";
 import { BRAND } from "../../../shared/brand";
 
@@ -52,7 +52,7 @@ export function createWebProviderLoginsNamespace(infra: Pick<AdapterInfra, "clie
   };
 
   const write = async (method: string, args: object | undefined, pin: RuntimePinArg): Promise<ProviderLoginStatus> => {
-    assertWebRuntimePinRoutable(`providerLogins.${method}`, pin, infra);
+    resolveWebPinScope(`providerLogins.${method}`, pin, infra);
     return await commands.call<ProviderLoginStatus>(`providerLogins.${method}`, (args ?? {}) as Record<string, unknown>, { idempotent: false });
   };
 
@@ -67,7 +67,7 @@ export function createWebProviderLoginsNamespace(infra: Pick<AdapterInfra, "clie
     chooseComputers: (args, pin) => write("chooseComputers", args, pin),
     signOutEverywhere: (args, pin) => write("signOutEverywhere", args, pin),
     onChanged: (cb, pin) => {
-      assertWebRuntimePinRoutable("providerLogins.onChanged", pin, infra);
+      resolveWebPinScope("providerLogins.onChanged", pin, infra);
       let readiness = client.getStatus().readiness;
       const offStatus = client.subscribe((status) => {
         if (status.readiness === readiness) return;

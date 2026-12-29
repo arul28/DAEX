@@ -4264,6 +4264,8 @@ export function cloudAutoSizeRefusalSentence(reason: CloudAutoSizeRefusal, step:
 }
 
 export type CloudServerLaunchRequest = {
+  /** A restarted launch must never adopt an implicit billing route. */
+  disableAutomaticApiKey?: boolean;
   checkoutMode?: "primary" | "new-lane";
   launchId: string;
   /** A computer with nothing on it is its own request (`CloudMachineLaunchRequest`), and so is a bot's (`CloudBotLaunchRequest`). */
@@ -4313,6 +4315,7 @@ export type CloudServerLaunchRequest = {
   chat?: {
     provider: string;
     modelId: string;
+    credentialId?: "default";
     effort?: string | null;
     /** The chat's permission mode (`AgentChatCreateArgs.permissionMode`). */
     permissions: string;
@@ -5275,6 +5278,12 @@ export type CloudRemoteSignInStatus = {
 
 /** One sign-in the account vault keeps for ADE Cloud. Never its value. */
 export type CloudAccountSignIn = {
+  useWhenSignedOut?: boolean;
+  rejectedAt?: string | null;
+  rejectedReason?: string | null;
+  keyVersion?: string;
+  eligibleForAutomaticUse?: boolean;
+  eligibleForExplicitUse?: boolean;
   id: CloudAccountSignInId;
   label: string;
   /** The providers it signs in. */

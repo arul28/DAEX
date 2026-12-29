@@ -1974,6 +1974,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     if (record.snapshot.phase !== "failed") return cloneSnapshot(record.snapshot);
     const runtime = runtimeFor(record.snapshot.launchId);
     if (runtime.abort.signal.aborted) runtime.abort = new AbortController();
+    if (record.chat) record.chat.create.disableAutomaticApiKey = true;
     // A new attempt: no mark from the last one (a grow during it starts its own count at 0).
     record.roomMark = null;
     for (const stage of record.snapshot.stages) {

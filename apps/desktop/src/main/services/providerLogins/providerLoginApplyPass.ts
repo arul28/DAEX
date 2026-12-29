@@ -1,3 +1,4 @@
+import { providerKeyEligible, providerKeyMetadataKey, readProviderKeySettings } from "../../../shared/types/apiCredentials";
 /**
  * Apply (P5): bring the files and env keys here in line with what the
  * account picked for ADE Cloud. The capture pass runs first in the same
@@ -342,6 +343,20 @@ export function createApplyPass(s: SyncShared) {
 
   /** One ADE Cloud key: the one API key store first, then the older `cloud-key-<id>` item (`readCloudKeyToken`). */
   function savedKeyToken(id: string, vault: ProviderLoginVault): string | null {
+    // An explicit native scope supersedes legacy Cloud mirrors, including
+    // when the user has removed Cloud from the scope.
+    const own = id === "codex" ? "openai" : id === "antigravity" ? "antigravity-gemini" : null;
+    if (own) {
+      try {
+        const settings = readProviderKeySettings(vault.get(ACCOUNT_SCOPE_ALL, "integration", providerKeyMetadataKey(own)));
+        if (!providerKeyEligible(settings)) return null;
+      } catch {
+        return null;
+      }
+      const row = vault.list(ACCOUNT_SCOPE_ALL).find(item => item.kind === "provider_api_key" && item.key === own && !item.deleted);
+      if (row?.where) return !row.withheld && whereAllowsMachine(row.where, null, true)
+        ? vault.get(ACCOUNT_SCOPE_ALL, "provider_api_key", own) : null;
+    }
     return readCloudKeyToken(id, (kind, key) => vault.get(ACCOUNT_SCOPE_ALL, kind, key));
   }
 

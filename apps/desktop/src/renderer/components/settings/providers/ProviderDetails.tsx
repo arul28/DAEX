@@ -476,7 +476,7 @@ export function ProviderDetailsBody({
       {multiAccountProvider && !machineFirst ? <ComputerAccountSettings provider={multiAccountProvider} /> : null}
       {signInCard}
       <div className="ade-pv-provider-body">
-        {/* Status and models, then keys on a machine-first page. */}
+        {/* Status and models. A machine-first page has its keys in the Accounts box. */}
         <div className="ade-pv-provider-col">
           <section className="kit-card">
             <header className="kit-card-head">
@@ -533,7 +533,7 @@ export function ProviderDetailsBody({
             </div>
           </section>
 
-          {machineFirst ? keys : troubleshooting}
+          {machineFirst ? null : troubleshooting}
         </div>
 
         {/* Provider settings and compaction. */}

@@ -185,6 +185,11 @@ export function accountSignedOut(
   return usageAccountFor(snapshot, provider, instance)?.login === "signed_out";
 }
 
+/** Works with a key or a token that was set outside DAEX, and has no account of its own. */
+export function providerInstanceUsesOutsideLogin(instance: ProviderInstance): boolean {
+  return !providerInstanceHasAccount(instance) && (instance.apiKeyLogin === true || instance.environmentLogin === true);
+}
+
 /** `email · plan`, whichever halves exist, or the not-signed-in sentence. */
 export function accountIdentityLine(instance: ProviderInstance, signedOut = !instance.signedIn): string {
   if (!providerInstanceHasAccount(instance)) return "Not signed in";

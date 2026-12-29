@@ -34,7 +34,6 @@ import {
 } from "./providerKeySpecs";
 import { providerActionMessage } from "../providerErrorMessage";
 import { accountKeyNameOf, useAccountProviderKeyNames } from "./useAccountProviderKeyNames";
-import { isWebClientMode } from "../../../../lib/webClientMode";
 import { BRAND } from "../../../../../shared/brand";
 
 export type ProviderApiKeysPanelProps = {
@@ -77,7 +76,7 @@ function KeyRow({
 }) {
   const envVar = credential.envVar ?? resolveKeyEnvVar(spec, credential.baseUrl);
   const host = endpointHost(credential.baseUrl);
-  const editable = credential.source === "store" && !(spec.provider === "claude" && isWebClientMode());
+  const editable = credential.source === "store";
   // Only the default slot is reachable from the verification path — it reads
   // one key per provider — so a second key gets no button rather than a button
   // that would verify a different key than the row it sits on.

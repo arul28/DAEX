@@ -80,6 +80,63 @@ it("refuses ChatGPT/Codex subscription chats on DAEX Cloud even with ambient OPE
   }
 });
 
+it.each(["claude", "codex"] as const)("pins the %s key only for new chats that select it", async provider => {
+  const { service } = createService();
+  const home = fs.mkdtempSync(path.join(tmpRoot, "native-chat-selection-"));
+  vi.stubEnv("ADE_HOME", home);
+  vi.stubEnv("CODEX_HOME", home);
+  vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "subscription");
+  fs.writeFileSync(path.join(home, "auth.json"), JSON.stringify({ tokens: { access_token: "subscription" } }));
+  const accounts = await import("../../../../../ade-cli/src/services/providerInstances/providerInstanceStore");
+  const keys = await import("../ai/apiKeyStore");
+  const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+    provider: provider === "codex" ? "openai" : "anthropic", credentialId: "default",
+    label: "Native", source: "store", createdAt: "", updatedAt: "",
+  });
+  const secret = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("saved-native-key");
+  const launch = await import("./harnessPresetLaunch");
+  const create = () => service.createSession({ laneId: "lane-1", provider, model: provider === "claude" ? "opus" : "gpt-5.4" });
+  try {
+    const store = accounts.getMachineProviderInstanceStore();
+    expect((await create()).credentialId).toBeFalsy();
+    store.setProviderSettings(provider, { preferApiKey: true });
+    const selected = await create();
+    expect(selected.credentialId).toBe("default");
+    const plan = launch.resolveLaunchBrain(selected, { writeConfig: false });
+    expect(plan?.status === "ready" && plan.env[provider === "claude" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"]).toBe("saved-native-key");
+    if (provider === "claude") {
+      store.setProviderSettings(provider, { smartBalance: true });
+      expect((await create()).credentialId).toBeFalsy();
+      store.setProviderSettings(provider, { smartBalance: false });
+    }
+    store.setDefault(provider);
+    expect((await create()).credentialId).toBeFalsy();
+    expect(selected.credentialId).toBe("default");
+    if (provider === "codex") {
+      fs.unlinkSync(path.join(home, "auth.json"));
+      expect((await create()).credentialId).toBe("default");
+      const key = { provider: "openai", credentialId: "default", label: "Native", source: "store" as const, createdAt: "", updatedAt: "" };
+      summary.mockReturnValue({ ...key, useWhenSignedOut: false });
+      expect((await create()).credentialId).toBeFalsy();
+      const args = { laneId: "lane-1", provider, model: "gpt-5.4" };
+      expect((await service.createSession({ ...args, credentialId: "default" })).credentialId).toBe("default");
+      store.setProviderSettings(provider, { preferApiKey: true });
+      expect((await create()).credentialId).toBe("default");
+      store.setDefault(provider);
+      summary.mockReturnValue({ ...key, rejectedAt: new Date().toISOString() });
+      expect((await create()).credentialId).toBeFalsy();
+      summary.mockReturnValue(key);
+      expect((await service.createSession({ ...args, automationId: "job" })).credentialId).toBeFalsy();
+    }
+  } finally {
+    summary.mockRestore();
+    secret.mockRestore();
+    accounts.resetSharedProviderInstanceStoresForTests();
+    vi.unstubAllEnvs();
+    service.forceDisposeAll();
+  }
+});
+
 it("does not bind the base stored OpenAI key onto a secondary default Codex account on DAEX Cloud when instanceId is omitted", async () => {
   const { service } = createService();
   const adeHome = fs.mkdtempSync(path.join(tmpRoot, "ade-codex-cloud-default-"));
