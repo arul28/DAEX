@@ -205,8 +205,19 @@ directories and files over the size limit, even after the index is warm.
 `v2/FilesSearchPanel.tsx` serves the explorer sidebar, the centred modal and
 the Work tools pane; only one of sidebar and modal is live. Names
 (`quickOpen`, 120 ms, 30) and contents (`searchText`, 250 ms, 300) are separate
-debounced requests; content results never clear what is on screen. **Include
-ignored files** persists globally (`ade.files.search.includeIgnored`).
+debounced requests; content results never clear what is on screen within the
+same workspace, while switching project or workspace clears prior results.
+**Include ignored files** persists globally (`ade.files.search.includeIgnored`).
+Failed searches show the error outside the results listbox with a per-leg
+**Retry** control instead of a false "No matches". Transient connection errors
+recover automatically on reconnection without polling (bounded against repeated
+path-less watcher bursts until a genuine reconnect), and `project_changed`
+errors recover once only when the same active panel and owner return. On DAEX
+Web, `adapter/files.ts` surfaces `quickOpen` and `searchText` errors,
+deduplicates overlapping in-flight queries (0 ms post-resolution TTL so
+external host edits are never masked while web `watchChanges` is a no-op),
+isolates `refreshIndex` requests from concurrent non-refresh reads, and rejects
+stale in-flight replies across project boundaries.
 
 ## Opening a file from a chat or elsewhere
 

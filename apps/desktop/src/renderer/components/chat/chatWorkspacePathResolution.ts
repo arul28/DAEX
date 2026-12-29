@@ -255,10 +255,12 @@ export async function probeTerminalPath(args: {
   laneId: string | null;
   cwd: string | null;
   pin: OpenProjectBinding | null;
-}): Promise<{ openable: boolean; path: string }> {
+}): Promise<{ openable: boolean; path: string; error?: boolean }> {
   const closed = { openable: false, path: args.location.path };
+  const failed = { openable: false, path: args.location.path, error: true as const };
   let workspaces = await loadFilesWorkspaces(args.pin);
   if (workspaces.length === 0) workspaces = await loadFilesWorkspaces(args.pin, true);
+  if (workspaces.length === 0) return failed;
   const target = resolveFilesNavigationTarget({
     path: args.location,
     workspaces,
@@ -276,19 +278,42 @@ export async function probeTerminalPath(args: {
     if (isPathEqualOrDescendant(cwd, root)) {
       const joined = `${cwd.replace(/\/+$/, "")}/${target.openFilePath}`;
       const relative = joined.slice(root.length).replace(/^\/+/, "");
-      const probe = await probeWorkspacePath({ workspaceId: workspace.id, path: relative, pin: args.pin });
+      const probe = await probeWorkspacePath({
+        workspaceId: workspace.id,
+        path: relative,
+        pin: args.pin,
+        reportErrors: true,
+      });
       if (probe.kind === "file" && normalizePath(probe.path).toLowerCase() === relative.toLowerCase()) {
         return { openable: true, path: joined };
       }
       if (probe.kind === "directory") return { openable: true, path: joined };
+      // When the CWD probe fails (e.g. transient transport error), do not fall
+      // through to the workspace root — a root file of the same name (such as
+      // `package.json` while cwd is `apps/web`) would mislink and cache the
+      // wrong file. Return failed immediately so the hover is not cached.
+      if (probe.kind === "error") return failed;
     }
   }
 
-  const probe = await probeWorkspacePath({ workspaceId: workspace.id, path: target.openFilePath, pin: args.pin });
-  if (probe.kind !== "missing" && probe.kind !== "error") return { openable: true, path: args.location.path };
-  if (!target.openFilePath.includes("/") || !/\.[A-Za-z0-9]{1,8}$/.test(target.openFilePath)) return closed;
+  const probe = await probeWorkspacePath({
+    workspaceId: workspace.id,
+    path: target.openFilePath,
+    pin: args.pin,
+    reportErrors: true,
+  });
+  const hadProbeError = probe.kind === "error";
+  if (!hadProbeError && probe.kind !== "missing") return { openable: true, path: args.location.path };
+
+  if (!target.openFilePath.includes("/") || !/\.[A-Za-z0-9]{1,8}$/.test(target.openFilePath)) {
+    return hadProbeError ? failed : closed;
+  }
   const readStatus = await workspaceFileProbeResult({ workspaceId: workspace.id, path: target.openFilePath, pin: args.pin });
-  return readStatus === "missing" ? closed : { openable: true, path: args.location.path };
+  if (readStatus === "exists" || readStatus === "directory") {
+    return { openable: true, path: args.location.path };
+  }
+  if (readStatus === "error" || hadProbeError) return failed;
+  return closed;
 }
 
 function otherOnlineMachinePins(excludePin: OpenProjectBinding | null | undefined): OpenProjectBinding[] {
