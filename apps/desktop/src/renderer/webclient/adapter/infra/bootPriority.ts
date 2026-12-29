@@ -10,6 +10,8 @@
  *
  * On such a page, the reads in DEFERRED_READS wait until one of these:
  *  - the chat's history has arrived and the page has painted and gone idle;
+ *  - the Work page has settled directly onto the New Thread draft (no
+ *    remembered session or pending session link);
  *  - the Work page has its session list and no chat started to load its
  *    history within NO_CHAT_MS (the page shows a terminal, or no session);
  *  - the hard cap.
@@ -82,6 +84,7 @@ type Gate = {
   waiters: Array<() => void>;
   historyStarted: boolean;
   noChatTimer: ReturnType<typeof setTimeout> | null;
+  hardCapTimer: ReturnType<typeof setTimeout> | null;
   opening: boolean;
 };
 
@@ -95,9 +98,10 @@ function getGate(): Gate {
     waiters: [],
     historyStarted: false,
     noChatTimer: null,
+    hardCapTimer: null,
     opening: false,
   };
-  if (active) setTimeout(openNow, HARD_CAP_MS);
+  if (active) gate.hardCapTimer = setTimeout(openNow, HARD_CAP_MS);
   return gate;
 }
 
@@ -107,6 +111,8 @@ function openNow(): void {
   current.open = true;
   if (current.noChatTimer) clearTimeout(current.noChatTimer);
   current.noChatTimer = null;
+  if (current.hardCapTimer) clearTimeout(current.hardCapTimer);
+  current.hardCapTimer = null;
   for (const resolve of current.waiters.splice(0)) resolve();
 }
 
@@ -190,4 +196,23 @@ export function noteChatHistoryStarted(): void {
 /** A chat's history read settled (with an answer or not): open after it paints. */
 export function noteChatHistorySettled(): void {
   openWhenSettled();
+}
+
+/**
+ * The Work page settled directly onto the New Thread draft (no remembered chat
+ * loading its transcript). Open the gate immediately so the model catalog,
+ * provider status, and slash commands load without waiting NO_CHAT_MS (4 s).
+ * If a chat already started loading its history, keep waiting for it.
+ */
+export function noteWorkDraftVisible(): void {
+  const current = getGate();
+  if (current.open || current.historyStarted) return;
+  openNow();
+}
+
+/** Test-only reset for unit tests covering the boot priority state machine. */
+export function resetBootPriorityForTests(): void {
+  if (gate?.noChatTimer) clearTimeout(gate.noChatTimer);
+  if (gate?.hardCapTimer) clearTimeout(gate.hardCapTimer);
+  gate = null;
 }

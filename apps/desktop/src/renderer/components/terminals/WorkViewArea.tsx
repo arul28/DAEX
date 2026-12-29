@@ -3,6 +3,7 @@ import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { draftWithPutBack } from "../chat/CloudQueuedMessages";
 import { CliSponsoredOverlay } from "../chat/sponsored/CliSponsoredOverlay";
 import { lazy, memo, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject } from "react";
+import { useLocation } from "react-router-dom";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
 import { AnimatePresence, motion, useIsPresent, usePresenceData } from "motion/react";
@@ -38,6 +39,7 @@ const NEW_CHAT_PAGE_MENU: ContextMenuEntry[] = [
   { kind: "item", key: "edit-page", label: "Edit page", icon: SlidersHorizontal, onSelect: () => useProjectDashboardStore.getState().setEditing(true) },
 ];
 import { isWebClientMode } from "../../lib/webClientMode";
+import { noteWorkDraftVisible } from "../../webclient/adapter/infra/bootPriority";
 import { useStableBinding } from "../../state/laneMachineRouting";
 // xterm loads with the first terminal, not with the Work page (LazyTerminalView).
 import { scheduleTerminalViewPreload, TerminalView } from "./LazyTerminalView";
@@ -1557,6 +1559,12 @@ function WorkViewAreaUnmemoized({
 
   const showingDraft = activeItemId == null;
   const projectKey = useAppStore(selectActiveProjectStateKey);
+  const locationSearch = useLocation().search;
+  const hasPendingSessionLink = Boolean(new URLSearchParams(locationSearch).get("sessionId")?.trim());
+  const hasRememberedSelection = useAppStore((s) => {
+    const view = projectKey ? s.workViewByProject[projectKey] : undefined;
+    return Boolean(view?.selectedItemId || view?.activeGridSetId);
+  });
   const draftRootRef = useRef<HTMLDivElement | null>(null);
   const draftLayerRef = useRef<HTMLDivElement | null>(null);
   const singleLayerRef = useRef<HTMLDivElement | null>(null);
@@ -1680,6 +1688,16 @@ function WorkViewAreaUnmemoized({
   useEffect(() => {
     if (!pageActive) return;
     if (
+      projectKey
+      && showingDraft
+      && workAreaMode === "empty"
+      && !hasPendingSessionLink
+      && !hasRememberedSelection
+      && isWebClientMode()
+    ) {
+      noteWorkDraftVisible();
+    }
+    if (
       workAreaMode === "grid"
       || (
         workAreaMode === "single"
@@ -1690,7 +1708,7 @@ function WorkViewAreaUnmemoized({
     ) {
       notifyDesktopWindowReady();
     }
-  }, [activeSession, pageActive, workAreaMode]);
+  }, [activeSession, hasPendingSessionLink, hasRememberedSelection, pageActive, projectKey, showingDraft, workAreaMode]);
 
   // Drop focus synchronously from whichever persistent layer just parked before
   // `useWorkInputFocusOnChatSwitch` places focus into the newly active layer.
