@@ -48,7 +48,8 @@ function normalizeConnectionMark(mark: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-function createBundledSeedStore<T>() {
+/** `reusable`: whether a value already taken may answer again. */
+function createBundledSeedStore<T>(reusable: (value: T) => boolean = () => true) {
   const pendingByKey = new Map<string, PendingBundledEntry<T>>();
   const cachedByKey = new Map<string, CachedBundledEntry<T>>();
 
@@ -124,7 +125,7 @@ function createBundledSeedStore<T>() {
         cachedByKey.delete(key);
         return { hit: false };
       }
-      if (stored.connectionMark) stored.consumed = true;
+      if (stored.connectionMark && reusable(stored.value)) stored.consumed = true;
       else cachedByKey.delete(key);
       return result;
     }
@@ -137,7 +138,7 @@ function createBundledSeedStore<T>() {
     }
     if (cached.connectionMark !== requestedMark) return { hit: false };
     if (!cached.consumed) {
-      if (cached.connectionMark) cached.consumed = true;
+      if (cached.connectionMark && reusable(cached.value)) cached.consumed = true;
       else cachedByKey.delete(key);
       return { hit: true, value: cached.value, seq: cached.seq };
     }
@@ -176,7 +177,8 @@ function createBundledSeedStore<T>() {
   return { begin, consume, invalidate, invalidateOlderThan, clear };
 }
 
-const bundledSummaryStore = createBundledSeedStore<AgentChatSessionSummary | null>();
+// No summary can be a failed read on the computer: the retry has to ask it again.
+const bundledSummaryStore = createBundledSeedStore<AgentChatSessionSummary | null>((summary) => summary != null);
 const bundledThreadCommentsStore = createBundledSeedStore<ChatThreadComment[]>();
 
 // Lightweight shared recent-history mirror + in-flight coordinator so sibling

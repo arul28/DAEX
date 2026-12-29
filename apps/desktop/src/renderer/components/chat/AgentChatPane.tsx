@@ -255,7 +255,7 @@ import { useClaudeModsPrompt } from "./useClaudeModsPrompt";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { isUnsupportedRemoteCommandError } from "../../webclient/adapter/infra/commandCaller";
 import { useMachineSlotHold } from "../../lib/machineSlotHolds";
-import { formatThreadReviewBlock, threadReviewBatchSignature, threadReviewCountLabel, userMessageTextWithReview, type ChatThreadComment } from "../../../shared/threadComments";
+import { formatThreadReviewBlock, isThreadCommentsOnlyMetaEvent, threadReviewBatchSignature, threadReviewCountLabel, userMessageTextWithReview, type ChatThreadComment } from "../../../shared/threadComments";
 import {
   buildOffChatNoticeToast,
   buildUnsentMessageToast,
@@ -14841,7 +14841,7 @@ function AgentChatPaneContent({
                   invalidateRecentChatHistoryEvents(retainedBinding.key, envelope.sessionId);
                 }
                 if (envelope.event.type === "session_meta_updated") {
-                  clearCachedBundledSummary(envelope.sessionId, retainedBinding);
+                  if (!isThreadCommentsOnlyMetaEvent(envelope.event)) clearCachedBundledSummary(envelope.sessionId, retainedBinding);
                   if (Array.isArray(envelope.event.threadComments)) {
                     clearCachedBundledThreadComments(envelope.sessionId, retainedBinding);
                   }
@@ -15669,7 +15669,8 @@ function AgentChatPaneContent({
       // chat event since it doesn't represent transcript content.
       if (envelope.event.type === "session_meta_updated") {
         const meta = envelope.event;
-        clearCachedBundledSummary(envelope.sessionId, chatRuntimePinRef.current);
+        // Every web follow is answered with the comment list, which says nothing about the summary.
+        if (!isThreadCommentsOnlyMetaEvent(meta)) clearCachedBundledSummary(envelope.sessionId, chatRuntimePinRef.current);
         if (isBareSessionMetaNudge(meta) && envelope.sessionId === selectedSessionIdRef.current) {
           forceScheduleReadRef.current = true;
           scheduleSessionsRefresh();

@@ -196,7 +196,9 @@ on return (`adoptRetainedSession`). Events batch every 250 ms.
 A remote chat opened again within 5 s on the same connection reuses the summary
 and thread comments of its last `chat.openBundle` (`remoteChatOpenBundle.ts`).
 A reconnect, a write, a change event or a newer bundle drops them, and so does
-the cap above: a chat nothing follows any more is read again.
+the cap above: a chat nothing follows any more is read again. A change to the
+comments alone keeps the summary, and a missing summary is never reused, so its
+retry asks the computer.
 
 ### New-lane launches
 

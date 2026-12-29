@@ -324,6 +324,17 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     clearBundledSummaryOlderThan("sess-warm", REMOTE_PIN, nextChatReadSequence());
     expect(await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
       .toEqual({ hit: false });
+
+    // A missing summary answers once, so the pane's retry asks the computer; empty comments stay reusable.
+    const emptyApi = { ...api, openBundle: vi.fn(async () => ({ history: HISTORY, summary: null, threadComments: [] })) };
+    await readBundle({ api: emptyApi, sessionId: "sess-warm", connectionMark: "conn-2" });
+    expect(await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: true, summary: null, seq: expect.any(Number) });
+    expect(await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: false });
+    await consumePendingOpenBundleThreadComments("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" });
+    expect(await consumePendingOpenBundleThreadComments("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: true, comments: [] });
   });
 
   it("rejects mismatched connection marks on first consume/pending and guards inverted, failed, and microtask-invalidated races", async () => {
