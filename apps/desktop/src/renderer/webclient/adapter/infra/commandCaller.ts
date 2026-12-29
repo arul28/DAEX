@@ -33,6 +33,8 @@ export type CommandCallOptions<T> = {
    * would otherwise pin hundreds of MB of transcript and image bytes.
    */
   retainLastRead?: false;
+  /** `false`: never the answer of a request already out, which can be from before a change. */
+  joinInFlight?: false;
 };
 
 /**
@@ -299,7 +301,7 @@ export class CommandCaller {
 
     let value: T;
     try {
-      if (!readKey) {
+      if (!readKey || ("joinInFlight" in options && options.joinInFlight === false)) {
         value = await send();
       } else {
         // Every idempotent read joins an identical in-flight request: several

@@ -701,6 +701,15 @@ function unsavedSentPicks(location: ChatPicksPlace): QueuedChatPicks[] {
     .map((sent) => sent.picks);
 }
 
+/**
+ * A live summary with the effort picked while the chat rested: the computer
+ * can wake before the send that brings it, and the chat still runs on it.
+ */
+function withWaitingEffort<T extends AgentChatSessionSummary | null | undefined>(summary: T): T {
+  const effort = summary ? queuedChatPicks.get(summary.sessionId)?.reasoningEffort : undefined;
+  return summary && effort !== undefined ? { ...summary, reasoningEffort: effort } : summary;
+}
+
 /** A send carried the picks: drop them. */
 export function clearQueuedChatPicks(chatId: string): void {
   queuedChatPicks.delete(chatId);
@@ -1355,7 +1364,8 @@ export function withSavedChatReads(
       // Never dial or wake a resting/sleeping DAEX Cloud computer for a read.
       if (locate(args.sessionId, pin) || (isCloudPin(pin) && !machineOnline(pin.targetId))) return null;
       if (typeof api.openBundle !== "function") return null;
-      return api.openBundle(args, pin);
+      const bundle = await api.openBundle(args, pin);
+      return bundle?.summary ? { ...bundle, summary: withWaitingEffort(bundle.summary) } : bundle;
     },
     // A subagent of a resting chat: its own saved copy, read under the parent's key. It wakes nothing.
     getSubagentTranscript: async (args, pin) => {
@@ -1436,7 +1446,7 @@ export function withSavedChatReads(
       const location = locateOrOfflineCloud(args.sessionId, pin);
       return location
         ? savedOrCachedSummary(location)
-        : readOr(args.sessionId, pin, () => api.getSummary(args, pin), async (gone) => savedOrCachedSummary(gone));
+        : readOr(args.sessionId, pin, async () => withWaitingEffort(await api.getSummary(args, pin)), async (gone) => savedOrCachedSummary(gone));
     },
     send: (args, pin) => withMoveSentence(async () => {
       invalidateSavedChatPageCacheForChat(bridge, args.sessionId);

@@ -953,7 +953,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         await chat.dismissPendingInput({ sessionId, itemId: requiredArg(args, "itemId", name) });
         return { ok: true };
       case "listEventWaits":
-        return chat.listEventWaits({ sessionId });
+        return chat.listEventWaits({ sessionId, includeHistory: args.includeHistory === true });
       case "cancelEventWait":
         return chat.cancelEventWait({ sessionId, id: requiredArg(args, "id", name) });
       case "listScheduledWork":

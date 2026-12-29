@@ -2895,6 +2895,8 @@ function projectChatLineage(
 ) {
   return {
     ...session,
+    // Null is an answer (the chat has no level of its own); absent is not.
+    ...(chat.reasoningEffort !== undefined ? { reasoningEffort: chat.reasoningEffort?.trim() || null } : {}),
     // A watch survives a restart. A job or usage limit can outlast the watch.
     ...(session.status === "running" || session.status === "detached" ? {
       ...(chat.activePrWatch ? { activePrWatch: chat.activePrWatch } : {}),

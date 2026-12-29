@@ -100,6 +100,16 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
   const delivered = new Set<string>();
   let nextEventId = 1;
 
+  // The page reads the chat again on a new effort. That read must not join one
+  // sent before the change: its answer is the old one.
+  const dropOldReads = (payloads: readonly unknown[]) => {
+    const changed = payloads.some((payload) => {
+      const event = (payload as Partial<SyncChatEventPayload> | null)?.event;
+      return event?.type === "session_meta_updated" && event.reasoningEffort !== undefined;
+    });
+    if (changed) commands.invalidateCache(["personalChats.getSummary", "personalChats.list"]);
+  };
+
   const pushEvent = (payload: SyncChatEventPayload) => {
     const key = chatEventDedupKey(payload);
     if (delivered.has(key)) return;
@@ -209,7 +219,11 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
       // The read and mutation shapes are disjoint, so this branches instead of
       // building a union of the two.
       const result = await (isRead
-        ? commands.call<unknown>(action, args, { fallback: fallbackFor(request.action), requireProject: false })
+        ? commands.call<unknown>(action, args, {
+          fallback: fallbackFor(request.action),
+          requireProject: false,
+          ...(request.action === "getSummary" ? { retainLastRead: false as const, joinInFlight: false as const } : {}),
+        })
         : commands.call<unknown>(action, args, { ...mutation, requireProject: false }));
 
       // Modern hosts serve `personalChats.streamEvents` directly from host RPC
@@ -292,11 +306,13 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
       if (commands.hasAction("personalChats.streamEvents")) {
         pendingLegacySessionIds.clear();
         openSessionIds.clear();
-        return await commands.call<PersonalChatStreamEventsResult>("personalChats.streamEvents", request, {
+        const page = await commands.call<PersonalChatStreamEventsResult>("personalChats.streamEvents", request, {
           fallback: { events: [], nextCursor: request.cursor ?? 0, hasMore: false },
           idempotent: true,
           requireProject: false,
         });
+        dropOldReads(page.events.map((entry) => entry.payload));
+        return page;
       }
       if (commands.knowsActions()) {
         flushPendingLegacySubscriptions();
@@ -320,6 +336,7 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
         startIndex += 1;
       }
       const events = buffered.slice(startIndex, startIndex + limit);
+      dropOldReads(events.map((entry) => entry.payload));
       return {
         events,
         nextCursor: events.at(-1)?.id ?? cursor,
