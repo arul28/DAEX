@@ -8691,6 +8691,14 @@ function AgentChatPaneContent({
     lastViewedAtMs: number;
     openedAtMs: number;
   } | null>(null);
+  const unreadSince = useMemo(
+    () => (
+      unreadWindow && unreadWindow.sessionId === selectedSessionId
+        ? { sinceMs: unreadWindow.lastViewedAtMs, openedAtMs: unreadWindow.openedAtMs }
+        : null
+    ),
+    [selectedSessionId, unreadWindow],
+  );
   const promptHistoryJumpSequenceRef = useRef(0);
   const [promptHistoryJumpRequest, setPromptHistoryJumpRequest] = useState<{
     eventKey: string;
@@ -8710,7 +8718,7 @@ function AgentChatPaneContent({
   useEffect(() => {
     if (!selectedSessionId) {
       setUnreadWindow(null);
-      return;
+      return undefined;
     }
     const storageKey = `ade.chat.lastViewed.v1:${selectedSessionId}`;
     const openedAtMs = Date.now();
@@ -8738,13 +8746,6 @@ function AgentChatPaneContent({
       }
     };
   }, [selectedSessionId]);
-  // Memoized: the message list is memoized and a fresh object would re-render it on every keystroke.
-  const unreadSince = useMemo(
-    () => (unreadWindow && unreadWindow.sessionId === selectedSessionId
-      ? { sinceMs: unreadWindow.lastViewedAtMs, openedAtMs: unreadWindow.openedAtMs }
-      : null),
-    [selectedSessionId, unreadWindow],
-  );
   const dispatchedAuthRecoveryRef = useRef<Set<string>>(new Set());
   // The transcript is scanned for cited proof only while the computer is away.
   // After a wake the last list stays, so streamed text scans nothing.
@@ -10720,7 +10721,7 @@ function AgentChatPaneContent({
               || chatLaunch?.title?.trim()
               || "New chat");
   const assistantLabel = presentation?.assistantLabel?.trim()
-    || resolveAssistantLabel(selectedModelDesc, selectedSession?.provider);
+    || resolveAssistantLabel(selectedModelDesc, selectedSession?.provider ?? lockSessionProvider);
   // In CLI mode the prompt starts a terminal session, so say which CLI it starts.
   const defaultMessagePlaceholder = isWorkCliLaunchDraft
     ? `Prompt to start the ${resolveAssistantLabel(selectedModelDesc, null) === "Assistant" ? "agent" : resolveAssistantLabel(selectedModelDesc, null)} CLI…`
@@ -11602,28 +11603,45 @@ function AgentChatPaneContent({
   ]);
 
   /** Reads "Send with Enter". With no project open, or while a cloud computer rests, the last answer (or the default) holds. */
+  const sendOnEnterUnreadRef = useRef(false);
+  /** The project the shown "Send with Enter" belongs to. */
+  const sendOnEnterProjectRef = useRef<string | null>(null);
   const readSendOnEnter = useCallback((isCurrent: () => boolean) => {
     const pin = chatRuntimePinRef.current;
     if (!projectRoot || isAccountAnsweredPin(pin) || chatComputerAwayRef.current) return;
+    sendOnEnterUnreadRef.current = true;
     void getProjectConfigCached({ projectRoot, pin })
       .then((snapshot) => {
-        if (isCurrent()) setSendOnEnter(snapshot.effective.ai?.chat?.sendOnEnter ?? true);
+        if (!isCurrent()) return;
+        // DAEX Web fills in a config with no file paths when the computer could
+        // not give its own: that is not an answer, so this project's last one holds.
+        const answered = Boolean(snapshot.paths?.sharedPath);
+        if (!answered && sendOnEnterProjectRef.current === projectRoot) return;
+        sendOnEnterProjectRef.current = projectRoot;
+        sendOnEnterUnreadRef.current = !answered;
+        setSendOnEnter(snapshot.effective.ai?.chat?.sendOnEnter ?? true);
       })
       .catch(() => {
-        // Keep the last answer.
+        // Keep the last answer. The next chat the pane shows reads it again.
       });
   }, [projectRoot]);
 
-  // The chat's computer woke up while the pane was open: nothing here asked it
-  // while it slept, so its sign-ins, models and "Send with Enter" are read now.
+  // The chat's computer woke up, or the pane moved from a chat whose computer
+  // is away to one whose is not: nothing here asked it yet, so its sign-ins,
+  // models and "Send with Enter" are read now. The other way round, the refresh
+  // asks nothing and drops what the computer of the chat before said.
   const awaySessionIdRef = useRef<string | null>(null);
   useEffect(() => {
-    const sleptFor = awaySessionIdRef.current;
+    const awayBefore = awaySessionIdRef.current;
     awaySessionIdRef.current = chatComputerAway ? selectedSessionId : null;
-    if (!sleptFor || chatComputerAway) return;
-    // Also for another chat, whose computer is awake: the pane has read no setting yet when it opened on this one.
-    readSendOnEnter(() => selectedSessionIdRef.current === selectedSessionId);
-    if (sleptFor === selectedSessionId) void refreshAvailableModels();
+    if (chatComputerAway) {
+      if (awayBefore !== selectedSessionId) void refreshAvailableModels();
+      return;
+    }
+    if (awayBefore || sendOnEnterUnreadRef.current) {
+      readSendOnEnter(() => selectedSessionIdRef.current === selectedSessionId);
+    }
+    if (awayBefore) void refreshAvailableModels();
   }, [chatComputerAway, readSendOnEnter, refreshAvailableModels, selectedSessionId]);
 
   useEffect(() => {
@@ -13566,16 +13584,18 @@ function AgentChatPaneContent({
     return draftStore.subscribe(onDraft);
   }, [draftStore, isTileActive, selectedSessionId, selectedSessionModelId, turnActive]);
 
+  // Project/machine-level boot: `sendOnEnter` and the model catalog belong to
+  // the project/runtime, not to an individual thread. Keeping this separate
+  // from `lockSessionId` / `refreshSessions` prevents every thread switch in
+  // Work from re-firing `projectConfig` and `ai.getStatus` RPCs.
   useEffect(() => {
     let cancelled = false;
 
-    const boot = async () => {
-      const hasRenderableSession = Boolean(selectedSessionIdRef.current || lockSessionId || initialSessionSummary);
-      setLoading(!hasRenderableSession);
+    const bootProject = async () => {
       // Only re-gate preferences when there is genuinely something to wait for:
       // a different project root, or a cold model catalog. Re-running this
-      // effect for the same project (a remount, or a `refreshSessions` identity
-      // change) used to blank `preferencesReady` and re-block the composer.
+      // effect for the same project (a remount, or a new machine) must not
+      // blank `preferencesReady` and re-block the composer.
       const projectRootChanged = preferencesProjectRootRef.current !== projectRoot;
       preferencesProjectRootRef.current = projectRoot;
       if (projectRootChanged || !hasWarmChatModelCatalog(projectRoot)) {
@@ -13583,8 +13603,50 @@ function AgentChatPaneContent({
       }
       // On a live remote chat open, yield one microtask so the sibling
       // `loadHistory` effect in this same commit starts `chat.openBundle` and
-      // registers its pending seeds for `aiStatus`, `projectConfig`,
-      // `slashCommands`, and `summary` before `boot()` fires standalone RPCs.
+      // registers its pending seeds for `projectConfig` and `summary` before
+      // standalone RPCs fire.
+      const bootPin = chatRuntimePinRef.current;
+      if (
+        (isTileVisibleRef.current || preloadHistory)
+        && Boolean(selectedSessionIdRef.current || lockedSummarySessionRef.current)
+        && bootPin?.kind === "remote"
+        && !isAccountAnsweredPin(bootPin)
+      ) {
+        await Promise.resolve();
+        if (cancelled) return;
+      }
+      // Fire-and-forget: this snapshot only feeds `sendOnEnter`, so awaiting it
+      // put a config round trip in front of the model catalog on every boot.
+      // Don't auto-restore model — user must pick one explicitly each session.
+      readSendOnEnter(() => !cancelled);
+
+      const modelsRefresh = refreshAvailableModels().catch(() => []);
+      // The readiness gate is the FIRST refresh for this project root; later
+      // mounts still run their own refresh for state, but wait on the settled
+      // one so they are ready in a microtask.
+      const modelsReadinessGate = rememberChatBootModelRefresh(projectRoot, modelsRefresh);
+      try {
+        await modelsReadinessGate;
+      } finally {
+        if (!cancelled) {
+          setPreferencesReady(true);
+        }
+      }
+    };
+
+    void bootProject();
+    return () => {
+      cancelled = true;
+    };
+  }, [projectRoot, readSendOnEnter, refreshAvailableModels]);
+
+  // Session summary refresh on mount or thread switch.
+  useEffect(() => {
+    let cancelled = false;
+
+    const bootSessions = async () => {
+      const hasRenderableSession = Boolean(selectedSessionIdRef.current || lockSessionId || initialSessionSummary);
+      setLoading(!hasRenderableSession);
       const bootPin = chatRuntimePinRef.current;
       if (
         (isTileVisibleRef.current || preloadHistory)
@@ -13595,39 +13657,20 @@ function AgentChatPaneContent({
         await Promise.resolve();
         if (cancelled) return;
       }
-      // Fire-and-forget: this snapshot only feeds `sendOnEnter`, so awaiting it
-      // put a config round trip in front of the session list AND the model
-      // catalog on every single boot.
-      // Don't auto-restore model — user must pick one explicitly each session
-      readSendOnEnter(() => !cancelled);
-
-      const sessionsRefresh = refreshSessions().catch(() => undefined);
-      const modelsRefresh = refreshAvailableModels().catch(() => []);
-      // The readiness gate is the FIRST refresh for this project root; later
-      // mounts still run their own refresh for state, but wait on the settled
-      // one so they are ready in a microtask.
-      const modelsReadinessGate = rememberChatBootModelRefresh(projectRoot, modelsRefresh);
       try {
-        await sessionsRefresh;
+        await refreshSessions().catch(() => undefined);
       } finally {
         if (!cancelled) {
           setLoading(false);
         }
       }
-      try {
-        await modelsReadinessGate;
-      } finally {
-        if (!cancelled) {
-          setPreferencesReady(true);
-        }
-      }
     };
 
-    void boot();
+    void bootSessions();
     return () => {
       cancelled = true;
     };
-  }, [initialSessionSummary, lockSessionId, projectRoot, readSendOnEnter, refreshAvailableModels, refreshSessions]);
+  }, [initialSessionSummary, lockSessionId, projectRoot, refreshSessions]);
 
   // "Send with Enter" applies to a chat that is already open.
   useEffect(() => {

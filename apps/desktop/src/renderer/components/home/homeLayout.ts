@@ -840,6 +840,19 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
   }),
 }));
 
+/**
+ * `ComposerDraftStore`-compatible view of `useHomeComposerDraftStore.draft` so
+ * `HomeComposer` can render `LiveDraftComposer` without re-rendering
+ * `ProjectWelcomePage`, `HomeComposer`, or `AgentChatComposerImpl` per keystroke.
+ */
+export const homeComposerDraftStore = {
+  get: (): string => useHomeComposerDraftStore.getState().draft,
+  subscribe: (listener: () => void): (() => void) =>
+    useHomeComposerDraftStore.subscribe((state, prevState) => {
+      if (state.draft !== prevState.draft) listener();
+    }),
+};
+
 // A Home prompt no pane took goes back on Home, always: into an empty box, or
 // under what was typed since, its file references renumbered for the merged
 // list. Nothing waits on a toast the person might miss.

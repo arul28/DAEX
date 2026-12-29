@@ -62,7 +62,7 @@ import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { HomeWidgetGrid, useHomeGridMetrics } from "../home/HomeWidgetGrid";
 import { gridMetrics } from "../home/homeGridPack";
 import { HomeDataContext, HomeRenderWidgetContext } from "../home/homeData";
-import { layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
+import { homeComposerDraftStore, layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
 import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
   buildHomeProjectPickerItems,
@@ -829,7 +829,6 @@ export function ProjectWelcomePage() {
     return () => window.removeEventListener(FIRST_RUN_PREFERRED_PROJECT_EVENT, syncPreferred);
   }, []);
   const [manualSelection, setManualSelection] = useState<HomePickerSelection | null>(null);
-  const composerDraft = useHomeComposerDraftStore((state) => state.draft);
   const setComposerDraft = useHomeComposerDraftStore((state) => state.setDraft);
   const composerAttachments = useHomeComposerDraftStore((state) => state.attachments);
   const setComposerAttachments = useHomeComposerDraftStore((state) => state.setAttachments);
@@ -1357,24 +1356,9 @@ export function ProjectWelcomePage() {
               ) : null}
 
               <Suspense fallback={firstPrompt ? (
-                <textarea
-                  autoFocus
-                  aria-label="Message"
-                  className="ade-home-first-draft"
-                  placeholder="Describe your idea..."
-                  value={composerDraft}
-                  readOnly={composerSendRequested}
-                  aria-busy={composerSendRequested}
-                  onChange={(event) => {
-                    noteComposerTypingActivity();
-                    setComposerDraft(event.target.value);
-                  }}
-                  onKeyDown={(event) => {
-                    if (!isHomeSendKey(event)) return;
-                    event.preventDefault();
-                    // The box sends it as soon as it is here.
-                    if (composerDraft.trim()) setComposerSendRequested(true);
-                  }}
+                <HomeFirstDraftFallback
+                  sendRequested={composerSendRequested}
+                  onSendRequested={() => setComposerSendRequested(true)}
                 />
               ) : <div className="ade-liquid-glass ade-liquid-glass-strong h-[153px] w-full rounded-[var(--chat-radius-shell)]" />}>
                 <HomeComposer
@@ -1389,7 +1373,7 @@ export function ProjectWelcomePage() {
                   showChatWithoutProject={showChatWithoutProject}
                   onProjectAction={openProjectWindow}
                   onSubmit={handleHomeComposerSubmit}
-                  draft={composerDraft}
+                  draftStore={homeComposerDraftStore}
                   onDraftChange={setComposerDraft}
                   attachments={composerAttachments}
                   onAttachmentsChange={setComposerAttachments}
@@ -1599,7 +1583,7 @@ export function ProjectWelcomePage() {
                     showChatWithoutProject={showChatWithoutProject}
                       onProjectAction={openProjectWindow}
                     onSubmit={handleHomeComposerSubmit}
-                    draft={composerDraft}
+                    draftStore={homeComposerDraftStore}
                     onDraftChange={setComposerDraft}
                     attachments={composerAttachments}
                     onAttachmentsChange={setComposerAttachments}
@@ -1671,5 +1655,42 @@ export function ProjectWelcomePage() {
         </Suspense>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * Isolated fallback textarea while the lazy `HomeComposer` chunk loads.
+ * Keeps `useHomeComposerDraftStore.draft` subscriptions out of the top-level
+ * `ProjectWelcomePage` so typing never re-renders the whole welcome surface.
+ */
+function HomeFirstDraftFallback({
+  sendRequested,
+  onSendRequested,
+}: {
+  sendRequested: boolean;
+  onSendRequested: () => void;
+}) {
+  const draft = useHomeComposerDraftStore((state) => state.draft);
+  const setDraft = useHomeComposerDraftStore((state) => state.setDraft);
+  return (
+    <textarea
+      autoFocus
+      aria-label="Message"
+      className="ade-home-first-draft"
+      placeholder="Describe your idea..."
+      value={draft}
+      readOnly={sendRequested}
+      aria-busy={sendRequested}
+      onChange={(event) => {
+        noteComposerTypingActivity();
+        setDraft(event.target.value);
+      }}
+      onKeyDown={(event) => {
+        if (!isHomeSendKey(event)) return;
+        event.preventDefault();
+        // The box sends it as soon as it is here.
+        if (draft.trim()) onSendRequested();
+      }}
+    />
   );
 }

@@ -60,6 +60,20 @@ function transcriptChatEvent(sessionId: string, sequence: number, marker: string
   };
 }
 
+function signedInSnapshot(userId = "account-a"): BrowserAccountSnapshot {
+  return {
+    state: "signed_in",
+    userId,
+    email: "owner@example.test",
+    name: "Owner",
+    imageUrl: null,
+    expiresAt: "2026-07-30T00:00:00.000Z",
+    machines: [],
+    relayBaseUrls: ["wss://relay.example"],
+    message: null,
+  };
+}
+
 describe("createAdeWebAdapter", () => {
   let fake: FakeAdeSyncClient;
 
@@ -224,17 +238,7 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("reads account Activity directly and refreshes one rejected browser token", async () => {
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     let currentSnapshot: BrowserAccountSnapshot = snapshot;
     const getAccessToken = vi.fn(async (options?: { forceRefresh?: boolean }) =>
       options?.forceRefresh ? "fresh-token" : "cached-token");
@@ -289,17 +293,7 @@ describe("createAdeWebAdapter", () => {
     // a large inbox dismissed NOTHING and surfaced a generic invalid-
     // acknowledgment error.
     const itemIds = Array.from({ length: 65 }, (_, index) => `item-${index}`);
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     const accountClient = {
       getSnapshot: () => snapshot,
       captureSessionLease: () => ({ userId: "account-a", generation: 1 }),
@@ -363,17 +357,7 @@ describe("createAdeWebAdapter", () => {
     // A distinct account identity per test: the relay push backoff is module
     // state keyed by `userId:generation`, so a shared key would carry this
     // test's deliberate transport failure into the next one.
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-chunked",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot("account-chunked");
     const accountClient = {
       getSnapshot: () => snapshot,
       captureSessionLease: () => ({ userId: "account-chunked", generation: 1 }),
@@ -438,17 +422,7 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("rejects malformed account Activity responses at the relay boundary", async () => {
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     let currentSnapshot: BrowserAccountSnapshot = snapshot;
     const accountClient = {
       getSnapshot: () => currentSnapshot,
@@ -473,17 +447,7 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("validates account Activity preferences before exposing them to the renderer", async () => {
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     let currentSnapshot: BrowserAccountSnapshot = snapshot;
     const accountClient = {
       getSnapshot: () => currentSnapshot,
@@ -530,17 +494,7 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("strips device, machine and project overrides from account preference saves", async () => {
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     const accountClient = {
       getSnapshot: () => snapshot,
       captureSessionLease: () => ({ userId: "account-a", generation: 1 }),
@@ -570,17 +524,7 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("patches one machine's notification mute without rewriting the account document", async () => {
-    const snapshot: BrowserAccountSnapshot = {
-      state: "signed_in",
-      userId: "account-a",
-      email: "owner@example.test",
-      name: "Owner",
-      imageUrl: null,
-      expiresAt: "2026-07-30T00:00:00.000Z",
-      machines: [],
-      relayBaseUrls: ["wss://relay.example"],
-      message: null,
-    };
+    const snapshot = signedInSnapshot();
     const accountClient = {
       getSnapshot: () => snapshot,
       captureSessionLease: () => ({ userId: "account-a", generation: 1 }),
@@ -1643,6 +1587,57 @@ describe("createAdeWebAdapter", () => {
       rows: 24,
     }, otherProjectPin)).rejects.toThrow(/to another machine.s connection; it was not run/);
     expect(fake.commandCalls).toHaveLength(0);
+
+    adapter.dispose();
+  });
+
+  it("rebuilds the session list from signed, unchanged and delta answers, and never answers a deleted row while offline", async () => {
+    fake.descriptors = descriptors(["work.listSessions", "chat.delete"]);
+    const adapter = createAdeWebAdapter(fake.asClient());
+    adapter.bindProject(project, "project-1");
+    const row = (id: string, title = id) => ({ id, ptyId: null, title });
+    const list = async () => (await adapter.ade.sessions.list({ limit: 200 }, TEST_PIN)).map((entry) => `${entry.id}:${entry.title}`);
+    const asked = () => {
+      const { ifNoneMatch, acceptDelta } = fake.commandCalls.at(-1)!.args;
+      return { ifNoneMatch, acceptDelta };
+    };
+
+    fake.commandResults.set("work.listSessions", { sessions: [row("a"), row("b"), row("c")], signature: "s1", notModified: false });
+    await expect(list()).resolves.toEqual(["a:a", "b:b", "c:c"]);
+    expect(asked()).toEqual({ ifNoneMatch: undefined, acceptDelta: undefined });
+
+    fake.commandResults.set("work.listSessions", { signature: "s1", notModified: true });
+    await expect(list()).resolves.toEqual(["a:a", "b:b", "c:c"]);
+    expect(asked()).toEqual({ ifNoneMatch: "s1", acceptDelta: true });
+
+    fake.commandResults.set("work.listSessions", {
+      signature: "s2",
+      notModified: false,
+      delta: { baseSignature: "s1", upserted: [row("c", "renamed"), row("d")], removedIds: ["a"], order: ["d", "b", "c"] },
+    });
+    await expect(list()).resolves.toEqual(["d:d", "b:b", "c:renamed"]);
+
+    // A delta on a list this client does not hold: it asks once more for the full one.
+    const callsBefore = fake.commandCalls.length;
+    vi.spyOn(fake, "sendCommand").mockImplementationOnce(async () => ({
+      signature: "s4",
+      notModified: false,
+      delta: { baseSignature: "s3", upserted: [], removedIds: [] },
+    }));
+    fake.commandResults.set("work.listSessions", { sessions: [row("b"), row("d")], signature: "s4", notModified: false });
+    await expect(list()).resolves.toEqual(["b:b", "d:d"]);
+    expect(fake.commandCalls).toHaveLength(callsBefore + 1);
+    expect(asked()).toEqual({ ifNoneMatch: undefined, acceptDelta: undefined });
+
+    // The link drops: the last list stands in, until a delete made it wrong.
+    const offline = Object.assign(new Error("Connection lost."), { code: "disconnected" });
+    fake.commandErrors.set("work.listSessions", offline);
+    await expect(list()).resolves.toEqual(["b:b", "d:d"]);
+    fake.commandResults.set("chat.delete", { recoverable: true });
+    await adapter.ade.agentChat.delete({ sessionId: "b" }, TEST_PIN);
+    await expect(list()).rejects.toThrow("Connection lost.");
+    fake.commandErrors.set("work.listSessions", Object.assign(new Error("Not open."), { code: "project_not_open" }));
+    await expect(list()).rejects.toThrow("could not list");
 
     adapter.dispose();
   });

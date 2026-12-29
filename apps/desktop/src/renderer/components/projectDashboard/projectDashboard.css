@@ -106,7 +106,9 @@ html[data-scene="image"][data-theme="light"] .pd-head-text { text-shadow: 0 1px 
 .pd-edit-bar { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 
 /* "Edit page": a small round button in the corner, seen only while the
-   pointer is on the page or the button has keyboard focus. */
+   pointer is on the page or the button has keyboard focus. No backdrop-filter:
+   even at opacity: 0 an active backdrop-filter in the DOM forces Chromium on
+   macOS to repaint the full window on every caret blink, keystroke, and scroll. */
 .pd-edit-hint {
   position: absolute;
   top: 14px;
@@ -120,8 +122,6 @@ html[data-scene="image"][data-theme="light"] .pd-head-text { text-shadow: 0 1px 
   border-radius: 999px;
   border: 1px solid var(--kit-card-edge);
   background: var(--kit-card-bg);
-  backdrop-filter: var(--kit-card-blur);
-  -webkit-backdrop-filter: var(--kit-card-blur);
   color: var(--kit-text-2);
   cursor: pointer;
   opacity: 0;

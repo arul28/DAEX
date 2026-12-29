@@ -95,6 +95,32 @@ const WEB_CHAT_PROJECT_SUBSCRIPTION_LIMIT = 8;
 /** An opened chat: the first row of its small snapshot, and the last row that its history read brought. */
 type ChatOpening = { snapshotStart: number | null; historyEnd: number | null };
 
+/**
+ * Chat writes that leave the session list as it is. Any other write can change
+ * a row (its title, state, markers or place), so a list read before is old.
+ */
+const WRITES_WITHOUT_ROW: ReadonlySet<string> = new Set([
+  "chat.warmupModel",
+  "chat.saveTempAttachment",
+  "chat.generateAutoLaneIdentity",
+  "chat.setParallelLaunchState",
+  "chat.setDeviceSource",
+  "chat.setDevicePick",
+  "chat.createDraft",
+  "chat.updateDraft",
+  "chat.deleteDraft",
+  "chat.claimDraft",
+  "chat.createThreadComment",
+  "chat.updateThreadComment",
+  "chat.deleteThreadComment",
+  "chat.reactToMessage",
+  "chat.syncGeminiVoiceState",
+  // Reads that go out as writes, so a refusal reaches the caller.
+  "chat.getFallbackChain",
+  "chat.resolveBranchVars",
+  "chat.validateCrossMachineSource",
+]);
+
 export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"agentChat"> {
   const { client, commands, events, state, terminalRegistry } = infra;
   const chatSubscriptions = new Map<string, () => void>();
@@ -298,13 +324,25 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     deliveredEventSet.clear();
   }));
 
+  // Only the capabilities read keeps its answer. Dropping every `chat.` read
+  // here would also drop the last answers that stand in while the link is down.
+  infra.addDispose(events.on("chatsInvalidated", () => {
+    commands.invalidateCache(["chat.getSessionCapabilities"]);
+  }));
+
   // A read carries a fallback; a mutation has none — its fallback could never
   // be resolved — so the two shapes stay disjoint at the wrapper too.
   const mutation = { idempotent: false } as const;
-  function call<T>(action: string, args: unknown, fallback: T, idempotent = true): Promise<T> {
+  const CAPABILITIES_READ_CACHE_TTL_MS = 15_000;
+  async function write<T>(action: string, args: unknown): Promise<T> {
+    const answer = await commands.call<T>(action, asRecord(args), mutation);
+    if (!WRITES_WITHOUT_ROW.has(action)) events.emit("chatRowWritten", null);
+    return answer;
+  }
+  function call<T>(action: string, args: unknown, fallback: T, idempotent = true, cacheTtlMs?: number): Promise<T> {
     return idempotent
-      ? commands.call<T>(action, asRecord(args), { fallback })
-      : commands.call<T>(action, asRecord(args), mutation);
+      ? commands.call<T>(action, asRecord(args), cacheTtlMs ? { fallback, cacheTtlMs } : { fallback })
+      : write<T>(action, args);
   }
 
   function callRequired<T>(
@@ -313,7 +351,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     capability: "Scheduled work" | "Chat history" | "Chat" | "Usage limit" | "Usage",
     idempotent: boolean,
   ): Promise<T> {
-    if (!idempotent) return commands.call<T>(action, asRecord(args), mutation);
+    if (!idempotent) return write<T>(action, args);
     return commands.call<T>(action, asRecord(args), {
       fallback: () => {
         throw new Error(`${capability} action '${action}' is unavailable on the connected ${BRAND.NAME} host.`);
@@ -373,7 +411,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
   };
   function voiceCommand<T>(key: keyof typeof voiceActions, args: unknown, pin: RuntimePinArg): Promise<T> {
     guardPin(key, pin);
-    return commands.call<T>(voiceActions[key], asRecord(args), mutation);
+    return write<T>(voiceActions[key], args);
   }
   const agentChat: AdeNamespace<"agentChat"> = {
     list: async (args?) => {
@@ -1010,8 +1048,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     },
     fileSearch: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("fileSearch", pin);
+      const record = asRecord(args);
+      // Empty-query fileSearch is only a desktop quick-open index warm ping.
+      // Over the web relay it would transfer a full file-request round-trip on
+      // every thread switch and compete with chat history hydration.
+      if (typeof record.query !== "string" || !record.query.trim()) return [];
       try {
-        const blob = await requestFileBlob(client, infra.state, "quickOpen", asRecord(args));
+        const blob = await requestFileBlob(client, infra.state, "quickOpen", record);
         return JSON.parse(blob.content);
       } catch {
         return [];
@@ -1036,7 +1079,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         supportsSubagentControl: false,
         supportsReviewMode: false,
         subagent: NO_SUBAGENT_CAPABILITY,
-      });
+      }, true, CAPABILITIES_READ_CACHE_TTL_MS);
     },
     saveTempAttachment: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("saveTempAttachment", pin);

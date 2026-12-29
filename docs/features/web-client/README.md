@@ -347,6 +347,10 @@ show first, but the machine is always asked behind it.
 
 - **Caches are hints**: reads and file lists use a 3 s coalescing cache; PRs
   read one `prs.getMobileSnapshot`. A write clears its namespace.
+- **Session lists** (`adapter/sessionsPty.ts`, `infra/sessionListAnswer.ts`) send
+  the signature of the list the page holds. The computer answers "unchanged", the
+  changed rows, or the full list; an older one sends the full list. While the
+  link is down the held list answers, until a write or an invalidation.
 - **Invalidation**: `infra/invalidation.ts` maps tables to domains; the debounce
   starts at the first hint, so steady activity cannot postpone a refresh.
 - **Chats**: a chat opens on a 128 KiB tail; older pages load on demand. At most

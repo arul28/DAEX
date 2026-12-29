@@ -4364,36 +4364,14 @@ function AgentChatComposerImpl({
 
   // A new chat in a short window lowers this (`DraftComposerFit`).
   const textareaMaxHeightPx = layoutVariant === "grid-tile" ? (composerMaxHeightPx ?? 200) : 200;
-  const resizeTextarea = useCallback(() => {
-    // Where `field-sizing: content` works (Electron's Chromium) the textarea
-    // grows in the browser's own layout pass. Measuring it here set the height
-    // to 0 and read scrollHeight on every keystroke, twice: two forced layouts
-    // of the whole window per key.
-    if (useRichComposer || TEXTAREA_FIELD_SIZING_SUPPORTED) return;
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "0px";
-    const next = Math.min(Math.max(el.scrollHeight, 28), textareaMaxHeightPx);
-    el.style.height = `${next}px`;
-    syncFallbackOverflow(el);
-  }, [textareaMaxHeightPx, useRichComposer]);
-  // The cap also moves with the window, with no key pressed.
   useEffect(() => {
-    const el = textareaRef.current;
-    if (useRichComposer || TEXTAREA_FIELD_SIZING_SUPPORTED || !el || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => syncFallbackOverflow(el));
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [useRichComposer]);
-  useEffect(() => {
-    resizeTextarea();
     if (!shouldAutofocus) return;
     if (useRichComposer) {
       richEditorRef.current?.focus({ preventScroll: true });
       return;
     }
     textareaRef.current?.focus({ preventScroll: true });
-  }, [resizeTextarea, shouldAutofocus, useRichComposer]);
+  }, [shouldAutofocus, useRichComposer]);
   useEffect(() => {
     const objectPreviewUrls = objectPreviewUrlsRef.current;
     return () => {
@@ -4419,11 +4397,6 @@ function AgentChatComposerImpl({
     // something. The files stay staged and ride the next turn, which is also
     // how a file reaches an answer: no provider adapter accepts one inline.
   }, [closeCommandMenu, composerInputLocked]);
-  const fallbackResizeDraft = useRichComposer || TEXTAREA_FIELD_SIZING_SUPPORTED ? null : draft;
-  useLayoutEffect(() => {
-    if (fallbackResizeDraft === null) return;
-    resizeTextarea();
-  }, [fallbackResizeDraft, resizeTextarea]);
 
   const attachedPaths = useMemo(() => new Set(attachments.map((a) => a.path)), [attachments]);
   const effectiveSlashCommands = useMemo(
@@ -4751,12 +4724,13 @@ function AgentChatComposerImpl({
 
   // Pre-warm the lane's quick-open file index as soon as the composer is
   // bound to a session so the first "@" query is served from a warm index.
-  // The empty-query fileSearch is a cheap warm ping: it returns [] right away
-  // and kicks the name-index build in the background.
+  // Skip on remote/web pins: over the relay each empty-query fileSearch costs a
+  // round-trip file request on every thread switch and contends with chat history.
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId || isWebClientMode()) return;
     try {
       const warmPin = requireChatPin(chatApiPin(chatRuntimePinRef.current, !projectChatPane));
+      if (warmPin?.kind === "remote") return;
       void agentChatApiRef.current?.fileSearch?.({ sessionId, query: "" }, warmPin)?.catch?.(() => {});
     } catch {
       // warming is best-effort
@@ -6067,9 +6041,8 @@ function AgentChatComposerImpl({
       } catch {
         // selection may not apply if the node is detached; ignore
       }
-      resizeTextarea();
     });
-  }, [resizeTextarea]);
+  }, []);
 
   const createComposerTokenChipNode = useCallback((
     kind: "file" | "command" | "mention",
@@ -7113,10 +7086,9 @@ function AgentChatComposerImpl({
         } catch {
           // selection may not apply if the node is detached; ignore
         }
-        resizeTextarea();
       });
     }
-  }, [draft, draftStore, insertTextIntoRichEditor, onDraftChange, resizeTextarea, useRichComposer]);
+  }, [draft, draftStore, insertTextIntoRichEditor, onDraftChange, useRichComposer]);
 
   const dictationInstance = useId();
   const dictationOrigin = JSON.stringify([
@@ -11607,7 +11579,7 @@ function AgentChatComposerImpl({
                     }
                     evaluatePlainTrigger(event.currentTarget, cursorPos, true);
                   }}
-                  onInput={TEXTAREA_FIELD_SIZING_SUPPORTED ? undefined : resizeTextarea}
+                  maxHeightPx={textareaMaxHeightPx}
                   onScroll={(event) => {
                     if (plainOverlayTokenCount || plainUserShellChipRange) {
                       setPlainOverlayScrollTop(event.currentTarget.scrollTop);
@@ -12185,8 +12157,8 @@ function PlainComposerTextareaField({
   textareaRef,
   draft,
   draftStore,
+  maxHeightPx,
   onChange,
-  onInput,
   onScroll,
   onCompositionStart,
   onCompositionEnd,
@@ -12205,8 +12177,8 @@ function PlainComposerTextareaField({
   textareaRef: React.RefObject<HTMLTextAreaElement>;
   draft: string;
   draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
+  maxHeightPx: number;
   onChange: React.ChangeEventHandler<HTMLTextAreaElement>;
-  onInput?: React.FormEventHandler<HTMLTextAreaElement>;
   onScroll: React.UIEventHandler<HTMLTextAreaElement>;
   onCompositionStart: React.CompositionEventHandler<HTMLTextAreaElement>;
   onCompositionEnd: React.CompositionEventHandler<HTMLTextAreaElement>;
@@ -12227,6 +12199,27 @@ function PlainComposerTextareaField({
     draftStore ? draftStore.get : () => draft,
   );
   const value = draftStore ? storeValue : draft;
+  // On web browsers without `field-sizing: content` (Safari, Firefox), size the
+  // textarea right inside this leaf component
+  // so `LiveDraftComposer` can stay bailed out on plain typing instead of
+  // re-rendering the entire 205-hook `AgentChatComposerImpl` tree per keystroke.
+  useLayoutEffect(() => {
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED) return;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "0px";
+    const next = Math.min(Math.max(el.scrollHeight, 28), maxHeightPx);
+    el.style.height = `${next}px`;
+    syncFallbackOverflow(el);
+  }, [maxHeightPx, textareaRef, value]);
+  // The CSS cap also moves with the window, with no key pressed.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED || !el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => syncFallbackOverflow(el));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [textareaRef]);
   return (
     <textarea
       ref={textareaRef}
@@ -12234,7 +12227,6 @@ function PlainComposerTextareaField({
       value={value}
       onChange={onChange}
       rows={1}
-      onInput={onInput}
       onScroll={onScroll}
       onCompositionStart={onCompositionStart}
       onCompositionEnd={onCompositionEnd}
@@ -12268,22 +12260,24 @@ const PlainComposerTextarea = memoWithLatestHandlers(PlainComposerTextareaField)
  */
 function isPlainNonEmptyDraft(text: string): boolean {
   if (!text) return false;
-  let hasNonWhitespace = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    // Special composer tokens: '@', '/', '$', '#', '<', '[', '!', ':' (for '://').
+  // Match JS `trim()` / `\s` semantics (including Unicode whitespace like U+3000)
+  // so empty-check and leading-`!` Codex/Muse shell detection (`^(\s*)!`) stay
+  // 100% aligned with `AgentChatComposerImpl`.
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.charCodeAt(0) === 33) return false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    // Special composer tokens: '@', '/', '$', '#', '<', '['.
+    // Note: ':' only matters for URLs ('://', already caught by '/') and '!'
+    // only triggers Codex/Muse user shell when it is the first non-whitespace char.
     if (
       code === 64 || code === 47 || code === 36 || code === 35
-      || code === 60 || code === 91 || code === 33 || code === 58
+      || code === 60 || code === 91
     ) {
       return false;
     }
-    if (!hasNonWhitespace && code > 32 && code !== 160) {
-      hasNonWhitespace = true;
-    }
   }
-  if (!hasNonWhitespace) return false;
-  if (text.length >= 9 && /(?:ultrathink|ultracode)/i.test(text)) return false;
+  if (trimmed.length >= 9 && /(?:ultrathink|ultracode)/i.test(trimmed)) return false;
   return true;
 }
 
@@ -12306,15 +12300,19 @@ export const LiveDraftComposer = memoWithLatestHandlers(function LiveDraftCompos
   const richModeActiveRef = useRef(false);
   const [richModeActive, setRichModeActive] = useState(false);
   const lastSyncedDraftRef = useRef<string>(draftStore.get());
+  // `sendBlockExempt` is only consulted when `sendBlockedReason` is truthy, and
+  // only its boolean outcome affects the Send button. Checking whether that
+  // boolean actually flipped inside `getSnapshot` lets plain typing bail out
+  // even on blocked/signed-out composers instead of re-rendering the entire
+  // 205-hook `AgentChatComposerImpl` tree on every keystroke.
   const mustSyncExactDraft = Boolean(
     richModeActive
-    || rest.sendBlockExempt
     || rest.pendingInput
-    || !TEXTAREA_FIELD_SIZING_SUPPORTED
     || rest.iosElementContextItems?.length
     || rest.appControlContextItems?.length
     || rest.builtInBrowserContextItems?.length,
   );
+  const sendBlockExemptWhenBlocked = rest.sendBlockedReason ? rest.sendBlockExempt : undefined;
   const getSnapshot = useCallback(() => {
     const live = draftStore.get();
     if (
@@ -12322,12 +12320,17 @@ export const LiveDraftComposer = memoWithLatestHandlers(function LiveDraftCompos
       || richModeActiveRef.current
       || !isPlainNonEmptyDraft(live)
       || !isPlainNonEmptyDraft(lastSyncedDraftRef.current)
+      || (
+        sendBlockExemptWhenBlocked != null
+        && Boolean(sendBlockExemptWhenBlocked(live.trim()))
+          !== Boolean(sendBlockExemptWhenBlocked(lastSyncedDraftRef.current.trim()))
+      )
     ) {
       lastSyncedDraftRef.current = live;
       return live;
     }
     return lastSyncedDraftRef.current;
-  }, [draftStore, mustSyncExactDraft]);
+  }, [draftStore, mustSyncExactDraft, sendBlockExemptWhenBlocked]);
   const draft = useSyncExternalStore(draftStore.subscribe, getSnapshot);
   return (
     <AgentChatComposerImpl

@@ -922,6 +922,67 @@ describe("Web instant sync architecture contracts", () => {
     }
   });
 
+  it("shows the saved session list first, builds the host's delta on it, and saves the rebuilt list, never a refusal", async () => {
+    const cache = new WebDomainCache(new MemoryDomainCacheStorage(), { writeCoalesceMs: 0 });
+    await cache.hydrate("user-sessions-1");
+    const args = { settledLimit: 50 };
+    const place = { machineKey: "env-1", projectId: "project-1", domain: "sessions" as const, subKey: stableCacheKey(args) };
+    const row = (id: string, title = id) => ({ id, ptyId: null, title });
+    cache.put({ ...place, value: [row("a"), row("b")], signature: "s1" });
+
+    const asked: Record<string, unknown>[] = [];
+    let answer: () => unknown = () => null;
+    const fakeClient = {
+      getStatus: () => ({ state: "connected", readiness: "ready", selectedEnvId: "env-1", activeProjectId: "project-1", hostDeviceId: "host-device-1" }),
+      subscribe: () => () => {},
+      onTablesChanged: () => () => {},
+      onChatEvent: () => () => {},
+      onProjectCatalog: () => () => {},
+      onBrainStatus: () => () => {},
+      getProjectCatalog: async () => ({ projects: [] }),
+      getCommandDescriptors: (): SyncRemoteCommandDescriptor[] => [
+        { action: "work.listSessions", scope: "project", policy: { viewerAllowed: true } },
+      ],
+      sendCommand: async (_action: string, sent: Record<string, unknown>) => {
+        asked.push(sent);
+        return answer();
+      },
+    } as unknown as AdeSyncClient;
+    /** A page load: the first list, the host's answer behind it, and how often the list was announced again. */
+    const load = async (reply: () => unknown, then?: (adapter: ReturnType<typeof createAdeWebAdapter>) => Promise<void>) => {
+      answer = reply;
+      const adapter = createAdeWebAdapter(fakeClient, [], undefined, cache);
+      adapter.bindProject(TEST_PROJECT, "project-1");
+      const changed = vi.fn();
+      adapter.ade.sessions.onChanged(changed, TEST_PIN);
+      const first = await adapter.ade.sessions.list(args, TEST_PIN, { allowSaved: true });
+      await new Promise((resolve) => setImmediate(resolve));
+      await then?.(adapter);
+      adapter.dispose();
+      return { titles: first.map((entry) => entry.title), changes: changed.mock.calls.length };
+    };
+
+    const delta = { baseSignature: "s1", upserted: [row("b", "renamed"), row("c")], removedIds: ["a"], order: ["c", "b"] };
+    expect(await load(() => ({ signature: "s2", notModified: false, delta }))).toEqual({ titles: ["a", "b"], changes: 1 });
+    expect(asked.at(-1)).toMatchObject({ conditional: true, ifNoneMatch: "s1", acceptDelta: true });
+    const rebuilt = { value: [row("c"), row("b", "renamed")], signature: "s2" };
+    expect(cache.peek(place)).toMatchObject(rebuilt);
+
+    expect(await load(() => ({ signature: "s2", notModified: true }))).toEqual({ titles: ["c", "renamed"], changes: 0 });
+    expect(asked).toHaveLength(2);
+
+    const refuse = () => { throw Object.assign(new Error("Not open."), { code: "project_not_open" }); };
+    expect(await load(refuse)).toEqual({ titles: ["c", "renamed"], changes: 0 });
+    expect(cache.peek(place)).toMatchObject(rebuilt);
+
+    // The link drops behind the saved list, then the computer refuses: that is not "no sessions".
+    const lose = () => { throw Object.assign(new Error("Connection lost."), { code: "disconnected" }); };
+    expect(await load(lose, async (adapter) => {
+      answer = refuse;
+      await expect(adapter.ade.sessions.list(args, TEST_PIN)).rejects.toThrow("could not list");
+    })).toEqual({ titles: ["c", "renamed"], changes: 0 });
+  });
+
   it("fences stale SWR lanes responses against mid-flight invalidations and detects same-length legacy bare-array updates", async () => {
     const storage = new MemoryDomainCacheStorage();
     const cache = new WebDomainCache(storage, { writeCoalesceMs: 0 });

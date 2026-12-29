@@ -38,6 +38,8 @@ export type AdapterEvents = {
   lanesDelete: LaneDeleteEvent;
   sessionsInvalidated: InvalidationEvent;
   sessionsChanged: TerminalSessionChangedEvent;
+  /** A chat write of this page can have changed a row, so no session list read before is current. */
+  chatRowWritten: null;
   chatsInvalidated: InvalidationEvent;
   agentChatEvent: SyncChatEventPayload;
   chatLaunchEvent: ChatLaunchEvent;
