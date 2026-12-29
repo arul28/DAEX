@@ -21,7 +21,7 @@ export type ScenePreferences = {
   imageId: string | null;
   showImage: boolean;
   texture: SceneTexture;
-  /** 0–60: how much the theme background veils the picture. */
+  /** 0 to `maxSceneDim()`: how much the theme background veils the picture. */
   dim: number;
   /** The picture also sets the app's accent colours (and a hint of its hue in the surfaces). */
   matchTheme: boolean;
