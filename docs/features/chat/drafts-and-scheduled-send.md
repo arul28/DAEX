@@ -9,7 +9,7 @@ Both live in one synced table, `prompt_stashes`.
 
 | Path | Role |
 |---|---|
-| `apps/desktop/src/main/services/chat/draftService.ts` | The store: list/get/create/update/delete, `claimDraft` (read-then-delete), `claimScheduledDraft` (`scheduled` → `sending`), retention, validation, hybrid `createdAt`, `releaseStaleSendingDrafts`. |
+| `apps/desktop/src/main/services/chat/draftService.ts` | The store handles draft reads and writes, `claimDraft` (read and delete), `claimScheduledDraft` (`scheduled` → `sending`), retention, validation, hybrid `createdAt` and `createDraftClaimRecovery`. |
 | `apps/desktop/src/main/services/chat/draftDelivery.ts` | `deliverDraft`: one attempt; returns `sent` / `blocked` / `missed` / `retry` / `skipped`. |
 | `apps/desktop/src/main/services/chat/draftScheduler.ts` | `createDraftScheduler`: stateless loop over due rows. |
 | `apps/desktop/src/main/services/chat/agentChatService.ts` | Builds `draftDeliveryDeps` (target check, `sendToChat`, `createChatAndSend`, image check), starts the scheduler, exports `sendDraftNow` / `refreshDraftScheduler`. |
@@ -106,16 +106,25 @@ on a temporary hold before dispatch. If the runtime cannot tell whether a
 manual send reached the chat, it marks the row `blocked`. Check the chat
 before trying again.
 
+Even a temporary hold advances the draft version. After **Send now** the
+panel reloads the list so reopening the draft uses the current version.
+If you edited the text, the panel keeps your edit and its original version.
+
 ## Scheduler
 
-`createDraftScheduler` keeps no state; each tick re-reads due rows. It wakes at
+`createDraftScheduler` reads due rows on each tick. It wakes at
 the soonest fire time, sweeps every 5 min (rows synced from another machine),
 retries after 60 s, and delivers overdue rows on start. Immediately before
 dispatch, it checks that the listed version is still due and changes
 `scheduled` to `sending` atomically. An edit while another message goes out
 leaves the new version for a later pass.
-`releaseStaleSendingDrafts` returns rows stuck `sending` for 10 min to the
-queue on start.
+
+At startup, `createDraftClaimRecovery` records the IDs and versions of
+unfinished scheduled sends. The scheduler checks them again once their
+claims are over ten minutes old, even if the runtime restarted sooner.
+It returns a row to the queue only if the same claim is still present and
+this runtime can deliver it. A later send of the same row has a different
+version and stays untouched.
 
 **Machine targeting is literal.** A row naming a machine fires only there
 (keys compared trimmed and lower-cased); a row naming none fires on whichever

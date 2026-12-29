@@ -173,12 +173,12 @@ import {
   claimDraftForManualSend,
   claimScheduledDraft,
   createDraft,
+  createDraftClaimRecovery,
   draftLaunchModel,
   listDraftAttachmentPaths,
   listDueScheduledDrafts,
   nextScheduledDraftFireAt,
   nextWakeableDraftFireAt,
-  releaseStaleSendingDrafts,
   setDraftStatus,
   setDraftStatusIfClaimed,
   setDraftStatusIfSending,
@@ -118619,7 +118619,9 @@ ${schedule.prompt}`
     setDraftStatus(store, entry.id, patch);
   };
 
+  const startupDraftDb = draftDb();
   const draftScheduler = createDraftScheduler({
+    claimRecovery: startupDraftDb ? createDraftClaimRecovery(startupDraftDb, localDraftMachineKey) : undefined,
     dueNow: (nowMs) => {
       const store = draftDb();
       return store ? listDueScheduledDrafts(store, localDraftMachineKey(), nowMs) : [];
@@ -118679,11 +118681,6 @@ ${schedule.prompt}`
     onOutcome: () => {},
     logger,
   });
-  // A runtime that died mid-send left a row claimed; return it to the queue.
-  {
-    const store = draftDb();
-    if (store) releaseStaleSendingDrafts(store);
-  }
   draftScheduler.start();
 
   /**

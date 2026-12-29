@@ -15,6 +15,7 @@ import {
   claimDraftForManualSend,
   claimScheduledDraft,
   createDraft,
+  createDraftClaimRecovery,
   deleteDraft,
   getDraft,
   listDraftAttachmentPaths,
@@ -22,7 +23,6 @@ import {
   listDueScheduledDrafts,
   MAX_DRAFTS,
   MAX_SCHEDULED_DRAFTS,
-  releaseStaleSendingDrafts,
   setDraftStatus,
   setDraftStatusIfSending,
   updateDraft,
@@ -201,7 +201,8 @@ describe("agentChatService.sendDraftNow race guards", () => {
       expect(() => updateDraft(db, { id: draft.id, text: "competing edit" })).toThrow(/currently being sent/i);
       expect(() => claimDraft(db, draft.id)).toThrow(/currently being sent/i);
       expect(() => deleteDraft(db, draft.id)).toThrow(/currently being sent/i);
-      expect(releaseStaleSendingDrafts(db, 0, Date.now() + 20 * 60_000)).toBe(0);
+      const recovery = createDraftClaimRecovery(db, () => null);
+      expect(recovery.releaseStale(Date.now() + 20 * 60_000)).toBe(0);
 
       releaseFirstSend();
       await expect(first).resolves.toEqual({ ok: true });
@@ -296,6 +297,46 @@ describe("agentChatService.sendDraftNow race guards", () => {
     }
   });
 
+  it("recovers young claims after restart without releasing replaced or live sends", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const scheduled = () => createDraft(db, {
+      text: "Scheduled",
+      schedule: { scheduledAt: inAnHour(), targetKind: "existing", targetSessionId: "chat-1" },
+    }).id;
+    const abandoned = scheduled();
+    const replaced = scheduled();
+    const claim = claimScheduledDraft(db, abandoned)!;
+    vi.setSystemTime(Date.now() + 2_000);
+    const original = claimScheduledDraft(db, replaced)!;
+    const { service } = createService({ db });
+    try {
+      expect(getDraft(db, abandoned)?.status).toBe("sending");
+      const deadline = Date.parse(claim) + 10 * 60_000 + 1;
+      expect(service.nextScheduledDraftAt()).toBe(deadline);
+      expect(service.nextScheduledDraftAt(deadline + 1)).toBe(Date.parse(original) + 10 * 60_000 + 1);
+      expect(setDraftStatusIfSending(db, replaced, { status: "scheduled" }, original)).toBe(true);
+      const replacement = claimScheduledDraft(db, replaced)!;
+      expect(service.nextScheduledDraftAt(deadline + 1)).toBeNull();
+      const live = scheduled();
+      const manual = claimDraftForManualSend(db, live);
+      if (!manual.ok) throw new Error(manual.error);
+      try {
+        await vi.advanceTimersByTimeAsync(deadline - Date.now() - 1);
+        expect(getDraft(db, abandoned)?.status).toBe("sending");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(getDraft(db, abandoned)?.status).toBe("scheduled");
+        await vi.advanceTimersByTimeAsync(6 * 60_000);
+        expect(getDraft(db, replaced)).toMatchObject({ status: "sending", updatedAt: replacement });
+        expect(getDraft(db, live)).toMatchObject({ status: "sending", updatedAt: manual.claimToken });
+      } finally {
+        manual.release();
+      }
+    } finally {
+      service.forceDisposeAll();
+      vi.useRealTimers();
+    }
+  });
+
   it("restarts safely after process loss across all states without re-arming non-scheduled rows and isolates locks per DB", async () => {
     const pastIso = new Date(Date.now() - 15 * 60_000).toISOString();
     const states = ["draft", "scheduled", "sent", "cancelled", "missed", "blocked"] as const;
@@ -337,8 +378,8 @@ describe("agentChatService.sendDraftNow race guards", () => {
     }
 
     // After restart (>10m stale sweep), ONLY the genuinely scheduled row is released & due.
-    const released = releaseStaleSendingDrafts(db, 10 * 60_000, Date.now() + 15 * 60_000);
-    expect(released).toBe(1);
+    const recover = createDraftClaimRecovery(db, () => null);
+    expect(recover.releaseStale(Date.now() + 15 * 60_000)).toBe(1);
     expect(getDraft(db, rows.draft!.id)).toMatchObject({ kind: "draft", status: "draft" });
     expect(getDraft(db, rows.scheduled!.id)).toMatchObject({ kind: "scheduled", status: "scheduled" });
     expect(getDraft(db, rows.sent!.id)).toMatchObject({ kind: "scheduled", status: "sent" });

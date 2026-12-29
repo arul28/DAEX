@@ -30,6 +30,8 @@ import {
 import { cn } from "../ui/cn";
 import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
 import { useStateSkippingSameValue } from "../../lib/stableIdentity";
+import { isReadStillOwned } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { Banner } from "../ui/notice/Banner";
@@ -241,6 +243,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const [filter, setFilter] = useState<DraftFilter>("all");
   const [openEntry, setOpenEntry] = useState<DraftEntry | null>(null);
   const [editText, setEditText] = useState<string>("");
+  const latestEditTextRef = useRef(editText);
+  latestEditTextRef.current = editText;
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // Cleared on every draft change: a plain `useState` rendered this again per
@@ -287,9 +291,13 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       ? latestComposerMachineBindingRef.current
       : bindingOverride;
     const sequence = ++refreshSequenceRef.current;
+    const account = accountReadStamp();
+    const isCurrent = () => sequence === refreshSequenceRef.current
+      && isReadStillOwned(capturedBinding?.key, account)
+      && capturedBinding?.key === latestComposerMachineBindingRef.current?.key;
     try {
       const next = await withChatPin(capturedBinding, (chatPin) => window.ade.agentChat.drafts.list(chatPin));
-      if (sequence !== refreshSequenceRef.current) return;
+      if (!isCurrent()) return;
       setDraftSnapshot({
         entries: next,
         ownerBinding: capturedBinding,
@@ -301,11 +309,11 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       ));
       setError(null);
     } catch (refreshError) {
-      if (sequence !== refreshSequenceRef.current) return;
+      if (!isCurrent()) return;
       if (await isStaleLocalDraftRequest(refreshError, capturedBinding)) {
         return;
       }
-      if (sequence !== refreshSequenceRef.current) return;
+      if (!isCurrent()) return;
       setError(draftErrorMessage(refreshError, "Could not load drafts."));
     }
   }, [setError]);
@@ -636,20 +644,29 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     });
   }, [entriesOwnerBinding, refresh, runDraftOperation, setError]);
 
-  /**
-   * Deliver a draft immediately. The row keeps whatever schedule it had, so a
-   * manual send that fails leaves the armed send alone rather than cancelling
-   * it as a side effect.
-   */
   const sendNow = useCallback(async (entry: DraftEntry) => {
     const operationBinding = entriesOwnerBinding;
+    const account = accountReadStamp();
+    const stillHere = () => isAccountReadCurrent(account)
+      && latestComposerMachineBindingRef.current?.key === operationBinding?.key;
     await runDraftOperation("Could not send this draft.", async () => {
-      const result = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.sendNow({ id: entry.id, ...draftVersionGuard(entry) }, chatPin));
-      if (!result.ok) {
-        throw new Error(result.error?.trim() || "Could not send this draft.");
+      let failure: unknown;
+      try {
+        const result = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.sendNow({ id: entry.id, ...draftVersionGuard(entry) }, chatPin));
+        if (!result.ok) throw new Error(result.error?.trim() || "Could not send this draft.");
+      } catch (error) {
+        failure = error ?? new Error("Could not send this draft.");
       }
+      // Even a deferred claim advances the version. Return to the refreshed
+      // list unless the user typed or opened a different draft while waiting.
+      // An edit must keep the version it started from.
+      if (!stillHere()) return;
       await refresh(operationBinding);
-      setOpenEntry(null);
+      if (!stillHere()) return;
+      if (latestEditTextRef.current === entry.text) {
+        setOpenEntry((current) => current === entry ? null : current);
+      }
+      if (failure !== undefined) throw failure;
     });
   }, [entriesOwnerBinding, refresh, runDraftOperation]);
 

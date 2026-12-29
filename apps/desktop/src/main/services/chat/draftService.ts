@@ -281,8 +281,7 @@ function nextCreatedAt(db: DraftDb): string {
 
 /**
  * Strictly-increasing `updated_at` stamp for one row. Stays a plain ISO instant
- * (so `releaseStaleSendingDrafts`'s `updated_at < cutoff` comparison still
- * works), while ensuring same-millisecond edits, claim -> outcome transitions,
+ * for crash recovery, while ensuring same-millisecond edits, claim -> outcome transitions,
  * and first writes to legacy rows (`updated_at IS NULL`) always produce a
  * distinct version token.
  */
@@ -305,7 +304,7 @@ type DraftRetentionDb = Pick<AdeDb, "run"> & Partial<Pick<AdeDb, "sync">>;
  * Per-DB, per-draft-id same-host serialization for in-flight manual sends.
  *
  * Only genuinely armed scheduled rows (`kind = 'scheduled'`, `status = 'scheduled'`)
- * persist `status = 'sending'` into SQLite (so `releaseStaleSendingDrafts` never
+ * persist `status = 'sending'` into SQLite (so crash recovery never
  * re-arms plain, sent, cancelled, missed, or blocked rows after a crash). Other
  * manual sends keep their persisted status, atomically bump `updated_at`, and hold
  * this in-process lock through dispatch so competing same-host sends, edits,
@@ -1154,7 +1153,7 @@ export type ManualDraftClaimResult =
     /**
      * Status persisted in SQLite while this send is in flight: `"sending"` for
      * genuinely armed scheduled rows, and `previousStatus` for all other rows
-     * so `releaseStaleSendingDrafts` never re-arms non-scheduled rows on crash.
+     * so crash recovery never re-arms non-scheduled rows.
      */
     claimedStatus: DraftStatus;
     /** Releases the per-DB, per-draft same-host lock; always call in `finally`. */
@@ -1430,7 +1429,7 @@ function sameMachineKey(left: string | null | undefined, right: string | null | 
  * row is visible over sync but must not be delivered from here.
  *
  * A row already `sending` is excluded — it was claimed by a runtime and must
- * not be delivered twice. `releaseStaleSendingDrafts` returns one to the queue
+ * not be delivered twice. `createDraftClaimRecovery` returns one to the queue
  * if the runtime that claimed it died mid-send.
  */
 export function listDueScheduledDrafts(
@@ -1465,21 +1464,77 @@ export function listDueScheduledDrafts(
   }).map((row) => fromRow(row, localSiteId));
 }
 
+const STALE_DRAFT_CLAIM_MS = 10 * 60_000;
+
+export type DraftClaimRecovery = {
+  releaseStale(nowMs: number): number;
+  nextAt(minAt?: number, wakeOnly?: boolean): number | null;
+};
+
 /**
- * Return a claimed-but-unfinished send to the queue. A runtime that dies
- * between claiming a row and recording the outcome would otherwise leave it
- * `sending` forever, which reads as a send that silently never happened.
+ * Snapshot unfinished sends before this runtime can claim anything. A quick
+ * restart may find claims too young to release. Revisit only those tokens,
+ * never a later send that happens to run for more than ten minutes.
  */
-export function releaseStaleSendingDrafts(
+export function createDraftClaimRecovery(
   db: DraftDb,
-  staleAfterMs = 10 * 60_000,
-  nowMs = Date.now(),
-): number {
-  const cutoff = new Date(nowMs - staleAfterMs).toISOString();
-  const sql = "update prompt_stashes set status = 'scheduled' where status = 'sending' and updated_at < ?";
-  if (db.runChanged) return db.runChanged(sql, [cutoff]);
-  db.run(sql, [cutoff]);
-  return 0;
+  machineKey: () => string | null,
+): DraftClaimRecovery {
+  const rows = db.all<{
+    id: string;
+    updated_at: string;
+    target_machine_key: string | null;
+    armed_by_site_id: string | null;
+  }>(`select id, updated_at, target_machine_key, armed_by_site_id from prompt_stashes
+      where kind = 'scheduled' and status = 'sending' and updated_at is not null`);
+  const pending = rows
+    .filter((row) => !isDraftManualSendInFlight(db, row.id))
+    // Preserve the strict updated_at < cutoff boundary.
+    .map((row) => ({ ...row, releaseAt: Date.parse(row.updated_at) + STALE_DRAFT_CLAIM_MS + 1 }))
+    .filter((row) => Number.isFinite(row.releaseAt))
+    .sort((a, b) => a.releaseAt - b.releaseAt);
+
+  // The bridge may not have a machine identity at startup. Check again
+  // on the next scheduler sweep if ownership is still unknown.
+  const owned = (row: typeof pending[number]): boolean | null => {
+    const target = row.target_machine_key?.trim();
+    const owner = target || normalizeSiteId(row.armed_by_site_id);
+    if (!owner) return true;
+    const local = target ? machineKey() : currentSiteId(db);
+    return local ? sameMachineKey(owner, local) : null;
+  };
+  const stillClaimed = "id = ? and kind = 'scheduled' and status = 'sending' and updated_at = ?";
+
+  return {
+    releaseStale(nowMs) {
+      let released = 0;
+      for (let i = pending.length - 1; i >= 0; i--) {
+        const row = pending[i]!;
+        if (nowMs < row.releaseAt) continue;
+        const local = owned(row);
+        if (local == null) continue;
+        if (local && !isDraftManualSendInFlight(db, row.id)) {
+          const sql = `update prompt_stashes set status = 'scheduled' where ${stillClaimed}`;
+          if (db.runChanged) released += db.runChanged(sql, [row.id, row.updated_at]);
+          else db.run(sql, [row.id, row.updated_at]);
+        }
+        pending.splice(i, 1);
+      }
+      return released;
+    },
+    nextAt(minAt, wakeOnly) {
+      return pending.find((row) => {
+        if (minAt != null && row.releaseAt < minAt) return false;
+        if (!wakeOnly) return true;
+        // Avoid waking a sleeping machine for a claim that has since finished
+        // or been replaced. The guarded update checks again on wake.
+        return owned(row) && db.get(
+          `select 1 from prompt_stashes where ${stillClaimed} and move_away_held_at is null`,
+          [row.id, row.updated_at],
+        );
+      })?.releaseAt ?? null;
+    },
+  };
 }
 
 /** Every armed send, for the drafts list's Scheduled bucket. */

@@ -10,6 +10,7 @@ import {
   claimDraft,
   claimScheduledDraft,
   createDraft,
+  createDraftClaimRecovery,
   getDraft,
   draftLaunchModel,
   deleteDraft,
@@ -23,7 +24,6 @@ import {
   MAX_SCHEDULED_DRAFTS,
   nextScheduledDraftFireAt,
   nextWakeableDraftFireAt,
-  releaseStaleSendingDrafts,
   setDraftStatus,
   setDraftStatusIfSending,
   updateDraft,
@@ -859,7 +859,8 @@ describe("draftService", () => {
         expect(getDraft(db, created.id)?.status).toBe("sent");
 
         // Simulated restart + stale sweep finds nothing stuck and delivers nothing again.
-        expect(releaseStaleSendingDrafts(db, 0, t900 + 20 * 60_000)).toBe(0);
+        const recover = createDraftClaimRecovery(db, () => null);
+        expect(recover.releaseStale(t900 + 20 * 60_000)).toBe(0);
         expect(listDueScheduledDrafts(db, null, t930 + 60_000)).toEqual([]);
         expect(deliveries).toEqual(["delivered"]);
       });
