@@ -119,6 +119,8 @@ export type ExtraQuotaIo = {
   readOpenCodeZenKey?: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
   /** The Copilot runtime's `account.getCurrentAuth` answer; throws when the runtime cannot answer. */
   readCopilotRuntimeAuth?: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
+  /** Optional DAEX Copilot OAuth / stored PAT token resolver (injectable for hermetic tests). */
+  resolveCopilotAccountToken?: (env: NodeJS.ProcessEnv) => Promise<{ token: string; login?: string | null } | null>;
 };
 
 type ResolvedIo = {
@@ -135,7 +137,27 @@ type ResolvedIo = {
   readOpenCodeZenKey: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
   readCursorApiKey: () => string | null;
   readCopilotRuntimeAuth: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
+  resolveCopilotAccountToken: (env: NodeJS.ProcessEnv) => Promise<{ token: string; login?: string | null } | null>;
 };
+
+async function defaultResolveCopilotAccountToken(
+  env: NodeJS.ProcessEnv,
+): Promise<{ token: string; login?: string | null } | null> {
+  try {
+    const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
+    const auth = await resolveCopilotSessionAuth({ env });
+    if (auth.kind === "oauth") {
+      const { accessToken } = await auth.acquireToken();
+      return { token: accessToken, login: auth.login };
+    }
+    if (auth.kind === "pat") {
+      return { token: auth.token, login: null };
+    }
+  } catch {
+    // Account directory or store unavailable; fall back to local Copilot auth.
+  }
+  return null;
+}
 
 function resolveIo(io: ExtraQuotaIo = {}): ResolvedIo {
   return {
@@ -152,6 +174,7 @@ function resolveIo(io: ExtraQuotaIo = {}): ResolvedIo {
     readOpenCodeConsoleAccount: io.readOpenCodeConsoleAccount ?? readOpenCodeConsoleAccountFromDisk,
     readOpenCodeZenKey: io.readOpenCodeZenKey ?? readOpenCodeZenKeyFromDisk,
     readCopilotRuntimeAuth: io.readCopilotRuntimeAuth ?? ((env, baseDirectory) => readCopilotCurrentAuth({ env, baseDirectory })),
+    resolveCopilotAccountToken: io.resolveCopilotAccountToken ?? (io.fetchImpl ? async () => null : defaultResolveCopilotAccountToken),
   };
 }
 
@@ -879,6 +902,37 @@ export async function pollCopilotQuota(
   io: ExtraQuotaIo = {},
 ): Promise<UsageProviderPollResult> {
   const resolved = resolveIo(io);
+  // Check DAEX's managed Copilot OAuth / eligible PAT first: when active, it
+  // owns Copilot sessions ahead of local `copilot login` / `gh auth`.
+  const accountAuth = await resolved.resolveCopilotAccountToken(resolved.env);
+  if (accountAuth?.token) {
+    const response = await fetchJson(resolved.fetchImpl, COPILOT_USAGE_URL, {
+      Authorization: `Bearer ${accountAuth.token}`,
+      Accept: "application/json",
+      "Editor-Version": "vscode/1.96.2",
+      "Editor-Plugin-Version": "copilot-chat/0.26.7",
+      "User-Agent": "GitHubCopilotChat/0.26.7",
+      "X-Github-Api-Version": "2025-04-01",
+    });
+    if (!response.ok) return httpFailure("copilot", response);
+    const login = accountAuth.login?.trim() || (
+      await quotaIdentity(
+        "copilot",
+        accountAuth.token,
+        fetchJson(resolved.fetchImpl, COPILOT_USER_URL, {
+          Authorization: `Bearer ${accountAuth.token}`,
+          Accept: "application/json",
+          "X-Github-Api-Version": "2025-04-01",
+        }),
+        (body) => {
+          const { login: parsedLogin, email } = parseCopilotIdentity(body);
+          return { email: parsedLogin ?? email };
+        },
+      )
+    ).email;
+    const parsed = parseCopilotQuota(response.body, resolved.nowMs, login);
+    return freshResult("copilot", parsed.windows, { email: login, plan: parsed.plan }, "usage response had no premium quota");
+  }
   const copilotHome = copilotConfigHome({ env: resolved.env, homeDir: resolved.homeDir });
   const copilotConfig = await resolved.readText(path.join(copilotHome, "config.json"));
   // With no `copilot login` saved, the runtime signs in with the same env
@@ -926,11 +980,12 @@ export async function pollCopilotQuota(
       Accept: "application/json",
       "X-Github-Api-Version": "2025-04-01",
     }),
-    // Where the runtime also answers, it names the account by its GitHub login;
-    // the same name here keeps one account's history under one key.
+    // Always normalize Copilot quota identity to GitHub login when available,
+    // matching runtime `account.getCurrentAuth`, so peer quota pooling never
+    // double-counts the same GitHub account across OAuth/CLI and PAT machines.
     (body) => {
       const { login, email } = parseCopilotIdentity(body);
-      return { email: savedLogin ? login ?? email : email };
+      return { email: login ?? email };
     },
   );
   const parsed = parseCopilotQuota(response.body, resolved.nowMs, identity.email);

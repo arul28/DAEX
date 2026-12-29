@@ -252,7 +252,17 @@ async function inspectAcpCliCredentials(
  * token in the environment, a `copilot login` recorded in `config.json`, and a
  * `gh auth login`. Keychain-only logins are invisible here; the SDK sees them.
  */
-async function inspectCopilotCliCredentials(): Promise<{ authenticated: boolean; verified: false }> {
+async function inspectCopilotCliCredentials(): Promise<{ authenticated: boolean; verified: boolean }> {
+  // Check DAEX's managed Copilot OAuth accounts and eligible Fine-Grained PAT first.
+  try {
+    const { resolveCopilotSessionAuth } = await import("./copilotAccountAuth");
+    const managed = await resolveCopilotSessionAuth({ env: process.env });
+    if (managed.kind === "oauth" || managed.kind === "pat") {
+      return { authenticated: true, verified: true };
+    }
+  } catch {
+    // Fall back to local disk/env detection.
+  }
   // On a cloud computer the account's Copilot token is not in process.env; the launch helper gives it to Copilot.
   const env = withCopilotCarriedEnv(process.env);
   if (COPILOT_TOKEN_ENV_KEYS.some((key) => env[key]?.trim())) {

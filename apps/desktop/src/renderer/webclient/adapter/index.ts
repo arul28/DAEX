@@ -228,8 +228,8 @@ export function createAdeWebAdapter(
 
   const { sessions, pty, terminal } = createSessionsPtyNamespaces(infra);
   const { git, diff, conflicts } = createGitNamespaces(infra);
-  const misc = createMiscNamespaces(infra);
   const accountClient = providedAccountClient ?? new BrowserAccountClient();
+  const misc = createMiscNamespaces(infra, accountClient);
   const updateListeners = new Set<(snapshot: AutoUpdateSnapshot) => void>();
   const analytics = createAnalyticsNamespace(infra, accountClient);
   const githubDirect = createWebGithubDirectNamespace(accountClient);

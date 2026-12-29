@@ -134,12 +134,12 @@ export function useApiKeySheet(keys: ProviderKeyState | null, placeName: string,
   };
 }
 
-/** "Add API key" in the header. Gone once the place has the key (its row has Manage), or while a saved one is offered (`offered`: "Use here"). */
+/** "Add API key" (or "Add token" for Copilot) in the header. Gone once the place has the key (its row has Manage), or while a saved one is offered (`offered`: "Use here"). */
 export function AddApiKeyButton({ keys, offered = false, onOpen }: { keys: ProviderKeyState; offered?: boolean; onOpen: () => void }) {
   if (keys.loading || keys.saved?.here || offered) return null;
   return (
     <button type="button" className="kit-btn" data-size="sm" onClick={onOpen}>
-      <Plus size={11} weight="bold" /> Add API key
+      <Plus size={11} weight="bold" /> {keys.provider === "copilot" ? "Add token" : "Add API key"}
     </button>
   );
 }

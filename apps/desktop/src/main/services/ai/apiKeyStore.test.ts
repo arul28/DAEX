@@ -925,7 +925,7 @@ describe("apiKeyStore", () => {
     await expect(unavailable.hydrateApiKeysFromVault()).resolves.toEqual({ collisions: [] });
   });
 
-  it.each(["anthropic", "openai", "antigravity-gemini"] as const)("scopes %s without exposing, re-pasting or retaining an excluded key", async provider => {
+  it.each(["anthropic", "openai", "antigravity-gemini", "copilot"] as const)("scopes %s without exposing, re-pasting or retaining an excluded key", async provider => {
     const store = await loadStoreModule();
     const keys = await import("./accountProviderKeys");
     const cloud = { mode: "only", machines: ["__ade_cloud__"] };
@@ -1114,7 +1114,7 @@ describe("apiKeyStore", () => {
     expect(store.getApiKey("anthropic")).toBe("device-1234");
   });
 
-  it.each(["anthropic", "openai", "antigravity-gemini"])("removes a Cloud-only %s default without a local copy", async provider => {
+  it.each(["anthropic", "openai", "antigravity-gemini", "copilot"])("removes a Cloud-only %s default without a local copy", async provider => {
     const store = await loadStoreModule();
     const keys = await import("./accountProviderKeys");
     const where = { mode: "only", machines: ["__ade_cloud__"] };
@@ -1122,7 +1122,13 @@ describe("apiKeyStore", () => {
     const legacy = provider + "#ade-cloud";
     const companion = "native-key-summary-" + legacy;
     const values = new Map<string, string>([[legacy, "old-cloud"], [companion, "{}"]]);
-    const integration = provider === "openai" ? "cloud-key-codex" : provider === "antigravity-gemini" ? "cloud-key-antigravity" : null;
+    const integration = provider === "openai"
+      ? "cloud-key-codex"
+      : provider === "antigravity-gemini"
+        ? "cloud-key-antigravity"
+        : provider === "copilot"
+          ? "cloud-key-copilot"
+          : null;
     if (integration) values.set(integration, "old-integration");
     const vault = {
       ...createVaultMock(),

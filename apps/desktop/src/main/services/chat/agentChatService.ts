@@ -2269,6 +2269,7 @@ import {
   type DroidSdkPooled,
 } from "./droidSdkPool";
 import { acquireCopilotSdkConnection, copilotModelUnavailableMessage, isCopilotSdkWorkerLive, releaseCopilotSdkConnection, type CopilotSdkPooled } from "./copilotSdkPool";
+import { resolveCopilotSessionAuth } from "../ai/copilotAccountAuth";
 import type { CopilotSdkAgentMode, CopilotSdkAttachment, CopilotSlashCommandInfo } from "./copilotSdkProtocol";
 import {
   copilotAdeOwnedCommandReply,
@@ -88279,11 +88280,37 @@ export function createAgentChatService(args: {
     const executable = resolveCopilotSdkRuntime({ env: baseEnv });
     if (executable.source === "fallback-command") throw pinnedToolNotReadyError("copilot", "the Copilot runtime");
     const home = copilotConfigHome({ env: baseEnv });
-    const acquired = await acquireCopilotSdkConnection({ cliPath: executable.path, baseDirectory: home, baseEnv, logger });
+    const usesCopilotCustomRoute = Boolean(baseEnv.COPILOT_PROVIDER_BASE_URL?.trim());
+    const copilotAuth = usesCopilotCustomRoute
+      ? { kind: "local" as const }
+      : await resolveCopilotSessionAuth({ env: baseEnv });
+    const githubAuth = copilotAuth.kind === "oauth"
+      ? { mode: "session_provider" as const, accountKey: `oauth:${copilotAuth.githubUserId}` }
+      : copilotAuth.kind === "pat"
+        ? { mode: "token" as const, token: copilotAuth.token }
+        : { mode: "logged_in" as const };
+    const acquired = await acquireCopilotSdkConnection({ cliPath: executable.path, baseDirectory: home, baseEnv, githubAuth, logger });
+    if (copilotAuth.kind === "oauth") {
+      acquired.pooled.bridge.onGithubTokenRequest = async (_chatId, _waiterId, rawReq) => {
+        const reason = rawReq && typeof rawReq === "object" && "reason" in rawReq
+          ? (rawReq as { reason?: unknown }).reason
+          : undefined;
+        try {
+          const tok = await copilotAuth.acquireToken({ forceRefresh: reason === "refresh" });
+          return { kind: "token", accessToken: tok.accessToken, expiresIn: tok.expiresInSec };
+        } catch (error) {
+          logger.warn("agent_chat.copilot_oauth_token_acquire_failed", {
+            sessionId: managed.session.id,
+            githubUserId: copilotAuth.githubUserId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return { kind: "cancelled" };
+        }
+      };
+    }
     const persisted = readPersistedState(managed.session.id);
     const descriptor = resolveSessionModelDescriptor(managed.session);
     const modelId = descriptor?.providerModelId ?? "auto";
-    const usesCopilotCustomRoute = Boolean(baseEnv.COPILOT_PROVIDER_BASE_URL?.trim());
     try {
       const persistedSessionId = persistedCopilotSessionId(managed.session.provider, persisted);
       await chatUserMcp.prepareProviderServers(chatMcpTarget(managed));
@@ -88324,6 +88351,7 @@ export function createAgentChatService(args: {
         : copilotCallerWithAppsDefer ?? undefined;
       const sessionOptions = {
         cwd: managed.laneWorktreePath,
+        ...(copilotAuth.kind === "oauth" ? { useSessionTokenProvider: true } : {}),
         model: modelId === "auto" ? undefined : modelId,
         reasoningEffort: modelId === "auto" && !usesCopilotCustomRoute
           ? null

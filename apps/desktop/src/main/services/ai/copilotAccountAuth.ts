@@ -1,0 +1,367 @@
+/**
+ * Machine-side GitHub Copilot OAuth & credential resolver.
+ *
+ * Bridges DAEX's multi-account GitHub Copilot OAuth backend
+ * (`apps/account-directory/src/copilotGithub/`) with the Copilot SDK pool,
+ * tracked Copilot terminals, Settings, Cloud boot readiness, and usage quota.
+ *
+ * Auth precedence (never silently overrides an explicit choice or signed-in account):
+ *   1. Explicit `githubUserId` OAuth account (strict — no fallback if excluded/reauth)
+ *   2. Explicit Fine-Grained PAT (`credentialId` / `explicitPat`)
+ *   3. Machine default (or first active) DAEX Copilot OAuth account allowed here
+ *   4. Local `copilot login` (`~/.copilot/config.json`) or local `gh auth`
+ *   5. Stored Fine-Grained PAT (`apiKeyStore` `"copilot"`) ONLY when eligible
+ *      (`!rejectedAt && useWhenSignedOut !== false`)
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  CopilotGithubAccountsResponse,
+  CopilotGithubAccountSummary,
+  CopilotGithubSignInReadResponse,
+  CopilotGithubSignInStartResponse,
+  CopilotMachineAccountsSnapshot,
+} from "../../../shared/types/copilotAccounts";
+import type { WhereScope } from "../../../shared/whereScope";
+import { DEFAULT_API_CREDENTIAL_ID, providerKeyEligible } from "../../../shared/types/apiCredentials";
+import {
+  configureCopilotAccountAuth,
+  getCachedCopilotAccounts,
+  getCopilotAccountBridge,
+  getCopilotAccountClient,
+  invalidateCopilotAccountAuthCache,
+  setCachedCopilotAccounts,
+  type CopilotAccountAuthBridge,
+} from "./copilotAccountConfig";
+import { notifyProviderLoginsChanged } from "../providerLogins/providerLoginHooks";
+import { copilotConfigHome, ghHostsFiles } from "../shared/providerConfigHomes";
+
+export { configureCopilotAccountAuth, invalidateCopilotAccountAuthCache, type CopilotAccountAuthBridge };
+
+export type CopilotResolvedSessionAuth =
+  | {
+      kind: "oauth";
+      githubUserId: number;
+      login: string;
+      source: "copilot_app" | "github_app";
+      acquireToken: (options?: { forceRefresh?: boolean }) => Promise<{ accessToken: string; expiresInSec: number }>;
+    }
+  | { kind: "pat"; token: string; credentialId: string }
+  | { kind: "local" }
+  | { kind: "none" };
+
+export type { CopilotMachineAccountsSnapshot };
+
+const DEFAULT_ACCOUNT_FILE = "copilot-default-account.json";
+const ACCOUNTS_CACHE_TTL_MS = 15_000;
+
+function defaultAccountFilePath(): string | null {
+  const dir = getCopilotAccountBridge()?.getAdeDir()?.trim();
+  return dir ? path.join(dir, DEFAULT_ACCOUNT_FILE) : null;
+}
+
+export function getCopilotDefaultGithubUserId(): number | null {
+  const file = defaultAccountFilePath();
+  if (!file) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { githubUserId?: unknown };
+    return typeof parsed.githubUserId === "number" && Number.isSafeInteger(parsed.githubUserId) && parsed.githubUserId > 0
+      ? parsed.githubUserId
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setCopilotDefaultGithubUserId(githubUserId: number | null): void {
+  const file = defaultAccountFilePath();
+  if (!file) return;
+  try {
+    if (githubUserId == null) {
+      fs.rmSync(file, { force: true });
+    } else {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ githubUserId }, null, 2), { mode: 0o600 });
+    }
+    notifyProviderLoginsChanged();
+  } catch {
+    // Non-fatal preference write failure.
+  }
+}
+
+function parseCopilotConfigLogins(raw: string): string[] {
+  try {
+    const json = raw.split(/\r?\n/).filter((line) => !line.trimStart().startsWith("//")).join("\n");
+    const parsed = JSON.parse(json) as {
+      logged_in_users?: unknown;
+      loggedInUsers?: unknown;
+      lastLoggedInUser?: unknown;
+      last_logged_in_user?: unknown;
+    };
+    const users = Array.isArray(parsed.loggedInUsers) ? parsed.loggedInUsers : parsed.logged_in_users;
+    if (!Array.isArray(users)) return [];
+    const loginOf = (user: unknown): string => {
+      const login = (user as { login?: unknown } | null)?.login;
+      return typeof login === "string" ? login.trim() : "";
+    };
+    const current = loginOf(parsed.lastLoggedInUser ?? parsed.last_logged_in_user);
+    return users
+      .map(loginOf)
+      .filter(Boolean)
+      .sort((a, b) => Number(b === current) - Number(a === current));
+  } catch {
+    return [];
+  }
+}
+
+function readLocalCopilotLogin(env: NodeJS.ProcessEnv = process.env): string | null {
+  try {
+    const raw = fs.readFileSync(path.join(copilotConfigHome({ env }), "config.json"), "utf8");
+    const users = parseCopilotConfigLogins(raw);
+    return users[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readLocalGhLogin(env: NodeJS.ProcessEnv = process.env): string | null {
+  for (const hostsFile of ghHostsFiles({ env })) {
+    try {
+      const raw = fs.readFileSync(hostsFile, "utf8");
+      let inGithub = false;
+      for (const line of raw.split(/\r?\n/)) {
+        if (/^\S/.test(line)) {
+          inGithub = /^["']?github\.com["']?\s*:\s*$/.test(line.trim());
+          continue;
+        }
+        if (!inGithub) continue;
+        const match = /^\s+user\s*:\s*(.*)$/.exec(line);
+        if (match) {
+          const user = match[1]!.replace(/\s+#.*$/, "").trim().replace(/^["']|["']$/g, "").trim();
+          if (user) return user;
+        }
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+export async function listCopilotOAuthAccounts(options?: {
+  force?: boolean;
+  machineKey?: string | null;
+  isCloud?: boolean;
+}): Promise<CopilotGithubAccountsResponse | null> {
+  const client = getCopilotAccountClient();
+  if (!client) return null;
+  const customScope = options?.machineKey !== undefined || options?.isCloud !== undefined;
+  const cachedAccounts = getCachedCopilotAccounts();
+  if (!customScope && !options?.force && cachedAccounts && Date.now() - cachedAccounts.at < ACCOUNTS_CACHE_TTL_MS) {
+    return cachedAccounts.data;
+  }
+  try {
+    const data = await client.listAccounts(
+      customScope ? { machineKey: options?.machineKey, isCloud: options?.isCloud } : undefined,
+    );
+    if (!customScope) setCachedCopilotAccounts({ at: Date.now(), data });
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+export async function getCopilotMachineAccountsSnapshot(options?: {
+  force?: boolean;
+  env?: NodeJS.ProcessEnv;
+}): Promise<CopilotMachineAccountsSnapshot> {
+  const env = options?.env ?? process.env;
+  const localCopilotLogin = readLocalCopilotLogin(env);
+  const localGhLogin = readLocalGhLogin(env);
+  const defaultGithubUserId = getCopilotDefaultGithubUserId();
+  const client = getCopilotAccountClient();
+  if (!client) {
+    return {
+      accounts: [],
+      reusableGithubApp: null,
+      copilotAppConfigured: false,
+      defaultGithubUserId,
+      localCopilotLogin,
+      localGhLogin,
+      accountReachable: false,
+    };
+  }
+  try {
+    const data = await client.listAccounts();
+    setCachedCopilotAccounts({ at: Date.now(), data });
+    return {
+      ...data,
+      defaultGithubUserId,
+      localCopilotLogin,
+      localGhLogin,
+      accountReachable: true,
+    };
+  } catch (error) {
+    return {
+      accounts: [],
+      reusableGithubApp: null,
+      copilotAppConfigured: false,
+      defaultGithubUserId,
+      localCopilotLogin,
+      localGhLogin,
+      accountReachable: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+export async function reuseConnectedGithubForCopilot(): Promise<CopilotGithubAccountsResponse> {
+  const client = getCopilotAccountClient();
+  if (!client) throw new Error("Sign in to DAEX first.");
+  const next = await client.reuseGithub();
+  setCachedCopilotAccounts({ at: Date.now(), data: next });
+  notifyProviderLoginsChanged();
+  return next;
+}
+
+export async function startCopilotGithubSignIn(
+  clientKind: "desktop" | "web" | "ios" | "cli",
+  returnTo?: string,
+): Promise<CopilotGithubSignInStartResponse> {
+  const client = getCopilotAccountClient();
+  if (!client) throw new Error("Sign in to DAEX first.");
+  return client.startSignIn({ client: clientKind, ...(returnTo ? { returnTo } : {}) });
+}
+
+export async function readCopilotGithubSignIn(signInId: string): Promise<CopilotGithubSignInReadResponse> {
+  const client = getCopilotAccountClient();
+  if (!client) throw new Error("Sign in to DAEX first.");
+  const status = await client.readSignIn(signInId);
+  if (status.status === "done") {
+    invalidateCopilotAccountAuthCache();
+    notifyProviderLoginsChanged();
+  }
+  return status;
+}
+
+export async function setCopilotGithubAccountWhere(
+  githubUserId: number,
+  where: WhereScope,
+): Promise<CopilotGithubAccountsResponse> {
+  const client = getCopilotAccountClient();
+  if (!client) throw new Error("Sign in to DAEX first.");
+  const next = await client.setWhere(githubUserId, where);
+  setCachedCopilotAccounts({ at: Date.now(), data: next });
+  notifyProviderLoginsChanged();
+  return next;
+}
+
+export async function removeCopilotGithubAccount(
+  githubUserId: number,
+): Promise<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }> {
+  const client = getCopilotAccountClient();
+  if (!client) throw new Error("Sign in to DAEX first.");
+  const next = await client.removeAccount(githubUserId);
+  if (getCopilotDefaultGithubUserId() === githubUserId) setCopilotDefaultGithubUserId(null);
+  setCachedCopilotAccounts({ at: Date.now(), data: next });
+  notifyProviderLoginsChanged();
+  return next;
+}
+
+function pickActiveOAuthAccount(
+  accounts: readonly CopilotGithubAccountSummary[],
+  requestedGithubUserId?: number | null,
+): CopilotGithubAccountSummary | null {
+  if (requestedGithubUserId != null) {
+    const match = accounts.find((a) => a.githubUserId === requestedGithubUserId) ?? null;
+    return match && match.state === "active" && match.availableHere ? match : null;
+  }
+  const usable = accounts.filter((a) => a.state === "active" && a.availableHere);
+  if (!usable.length) return null;
+  const preferredId = getCopilotDefaultGithubUserId();
+  return (preferredId != null ? usable.find((a) => a.githubUserId === preferredId) : null) ?? usable[0]!;
+}
+
+/**
+ * Resolve the effective Copilot credential for a chat, status probe, model list,
+ * quota poll, or tracked terminal on this machine.
+ */
+export async function resolveCopilotSessionAuth(options?: {
+  githubUserId?: number | null;
+  credentialId?: string | null;
+  explicitPat?: boolean;
+  env?: NodeJS.ProcessEnv;
+}): Promise<CopilotResolvedSessionAuth> {
+  const env = options?.env ?? process.env;
+  const requestedPatId = options?.credentialId?.trim() || (options?.explicitPat ? DEFAULT_API_CREDENTIAL_ID : null);
+
+  // 1. Explicit Fine-Grained PAT selection
+  if (requestedPatId) {
+    const { getApiCredentialKey, getApiCredentialSummary } = await import("./apiKeyStore");
+    const summary = getApiCredentialSummary("copilot", requestedPatId);
+    const token = summary?.source === "store" && providerKeyEligible(summary, true)
+      ? getApiCredentialKey("copilot", requestedPatId)
+      : null;
+    return token ? { kind: "pat", token, credentialId: requestedPatId } : { kind: "none" };
+  }
+
+  // 2. Explicit OAuth GitHub account selection
+  const activeClient = getCopilotAccountClient();
+  if (options?.githubUserId != null) {
+    const listed = await listCopilotOAuthAccounts();
+    const match = listed ? pickActiveOAuthAccount(listed.accounts, options.githubUserId) : null;
+    if (!match || !activeClient) return { kind: "none" };
+    return {
+      kind: "oauth",
+      githubUserId: match.githubUserId,
+      login: match.login,
+      source: match.source,
+      acquireToken: async (opts) => {
+        const res = await activeClient.getToken({
+          githubUserId: match.githubUserId,
+          forceRefresh: opts?.forceRefresh,
+        });
+        return { accessToken: res.accessToken, expiresInSec: res.expiresInSec };
+      },
+    };
+  }
+
+  // 3. Default / active DAEX Copilot OAuth account allowed on this machine
+  const listed = await listCopilotOAuthAccounts();
+  const oauth = listed ? pickActiveOAuthAccount(listed.accounts) : null;
+  if (oauth && activeClient) {
+    return {
+      kind: "oauth",
+      githubUserId: oauth.githubUserId,
+      login: oauth.login,
+      source: oauth.source,
+      acquireToken: async (opts) => {
+        const res = await activeClient.getToken({
+          githubUserId: oauth.githubUserId,
+          forceRefresh: opts?.forceRefresh,
+        });
+        return { accessToken: res.accessToken, expiresInSec: res.expiresInSec };
+      },
+    };
+  }
+
+  // 4. Local `copilot login` or `gh auth` (or explicit shell `COPILOT_GITHUB_TOKEN`)
+  if (env.COPILOT_GITHUB_TOKEN?.trim() || readLocalCopilotLogin(env) || readLocalGhLogin(env)) {
+    return { kind: "local" };
+  }
+
+  // 5. Stored Fine-Grained PAT (only when automatic use is enabled and not rejected)
+  try {
+    const { getApiCredentialKey, getApiCredentialSummary } = await import("./apiKeyStore");
+    const summary = getApiCredentialSummary("copilot", DEFAULT_API_CREDENTIAL_ID);
+    if (summary?.source === "store" && providerKeyEligible(summary, false)) {
+      const token = getApiCredentialKey("copilot", DEFAULT_API_CREDENTIAL_ID);
+      if (token) return { kind: "pat", token, credentialId: DEFAULT_API_CREDENTIAL_ID };
+    }
+  } catch {
+    // Store unavailable; treat as unsigned-in.
+  }
+
+  return { kind: "none" };
+}

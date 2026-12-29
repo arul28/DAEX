@@ -29,8 +29,10 @@ import { Banner } from "../../../ui/notice/Banner";
 import { useMenuKeys } from "../../../ui/useMenuKeys";
 import { dashLanes, removedReasonText, STATE_LABEL, type DashLane } from "../../cloudDashboard/cloudDashboardModel";
 import { ProviderPanel } from "../../providerSectionPrimitives";
-import { settingsMachineScope, SettingsMachineScopeProvider, type SettingsMachineScope } from "../../SettingsMachineScope";
+import { settingsMachineScope, SettingsMachineScopeProvider, useSettingsMachineScope, type SettingsMachineScope } from "../../SettingsMachineScope";
 import { AntigravityAccounts, antigravityLoginSummary, antigravityMethodOf } from "../accounts/AntigravityAccounts";
+import { CopilotAccounts } from "../accounts/CopilotAccounts";
+import { copilotLoginSummary, useCopilotAccounts } from "../accounts/useCopilotAccounts";
 import { AddApiKeyButton, ApiKeyAccountCard, ApiKeySuggestionCard, useApiKeySheet, useKeySuggestion } from "../accounts/ApiKeyAccountCard";
 import { MachineAccountsView, useMachineAccounts, useMachineProviderKeys } from "../accounts/ProviderAccountsPanel";
 import { useAntigravitySignIn } from "../accounts/useAntigravitySignIn";
@@ -155,6 +157,8 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
 }) {
   const name = provider === "claude" ? "Claude" : provider === "codex" ? "Codex" : label;
   const isAntigravity = provider === "antigravity";
+  const isCopilot = provider === "copilot";
+  const cloudCopilot = useCopilotAccounts({ pin: null, enabled: isCopilot });
   const [selected, setSelected] = useState<string | null>(null);
   const [accountOn, setAccountOn] = useState<ReadonlyMap<string, boolean>>(new Map());
   const onAccount = useCallback((laneKey: string, signedIn: boolean | null) => setAccountOn((current) => {
@@ -248,15 +252,19 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
   };
 
   const awake = lanes.rows.filter((lane) => lane.state === "awake");
+  const copilotOAuthOnCloud = isCopilot && Boolean(
+    cloudCopilot.snapshot?.accounts.some((account) => account.state === "active" && account.availableOnCloud),
+  );
   // An awake computer that has not answered may have an account, so the key is not called the one in use.
-  const keyInUse = keys.saved !== null && providerKeyEligible(keys.saved) && !lanes.loading && !lanes.error && awake.every((lane) => accountOn.get(lane.key) === false);
+  const keyInUse = keys.saved !== null && providerKeyEligible(keys.saved) && !copilotOAuthOnCloud && !lanes.loading && !lanes.error && awake.every((lane) => accountOn.get(lane.key) === false);
   const asleep = lanes.rows.filter((lane) => lane.state === "asleep");
   const gone = lanes.rows.filter((lane) => lane.state === "none" || lane.state === "failed");
   const moving = lanes.rows.filter((lane) => ![awake, asleep, gone].some((group) => group.includes(lane)));
   return (
     <div className="ade-pv-cloud-lanes">
+      {isCopilot ? <CopilotAccounts flow={cloudCopilot} keys={null} mode="cloud" onChanged={() => invalidateAiDiscoveryCache()} /> : null}
       {/* Only the key every cloud computer shares. An account is signed in on one computer, so accounts are in its row below. */}
-      <ProviderPanel title="API key" bodyStyle={{ gap: 10 }} actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}>
+      <ProviderPanel title={isCopilot ? "Copilot token" : "API key"} bodyStyle={{ gap: 10 }} actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}>
         {keys.error ? (
           <Banner layout="inline" model={{
             id: "cloud-key-read", tone: "warning", title: keys.error,
@@ -264,32 +272,44 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
           }} />
         ) : null}
         <ApiKeyAccountCard keys={keys} inUse={keyInUse} onSelect={null} onManage={keySheet.open} onReplace={keySheet.replace}
-          note={!keyInUse ? "Used where no account is signed in" : isAntigravity ? "No quota for API key" : undefined} />
+          note={!keyInUse
+            ? (isCopilot ? "Used where no GitHub account is signed in" : "Used where no account is signed in")
+            : isCopilot ? "Uses your Copilot plan" : isAntigravity ? "No quota for API key" : undefined} />
         {suggestion.shown ? <ApiKeySuggestionCard keys={keys} onDismiss={suggestion.dismiss} placeName={BRAND.CLOUD_NAME} onManage={keySheet.open} /> : null}
-        {!keys.loading && !keys.error && !keys.saved?.here && !suggestion.shown ? <p>With a key, chats on every cloud computer can start without an account.</p> : null}
+        {!keys.loading && !keys.error && !keys.saved?.here && !suggestion.shown ? (
+          <p>
+            {isCopilot
+              ? "With a fine-grained Copilot token, chats on every cloud computer can start without a GitHub account."
+              : "With a key, chats on every cloud computer can start without an account."}
+          </p>
+        ) : null}
       </ProviderPanel>
 
       <header className="ade-pv-lanes-head">
         <h3>Cloud computers</h3>
         {lanes.computers ? <span>{lanes.awake} of {lanes.computers} awake</span> : null}
-        <CloudAddAccount lanes={lanes.rows} canWake={canWakeToSignIn} onPick={(lane) => {
-          if (!connectable(lane)) return void wakeSleepingForAntigravity(lane);
-          setAutoStartKey(lane.key);
-          setSelected(lane.key);
-        }} />
+        {isCopilot ? null : (
+          <CloudAddAccount lanes={lanes.rows} canWake={canWakeToSignIn} onPick={(lane) => {
+            if (!connectable(lane)) return void wakeSleepingForAntigravity(lane);
+            setAutoStartKey(lane.key);
+            setSelected(lane.key);
+          }} />
+        )}
       </header>
 
       {!lanes.rows.length ? (
         <div className="kit-card ade-pv-machine-note">
           {lanes.loading ? "Checking cloud computers…" : lanes.error ? (
             <>{lanes.error} <button type="button" className="kit-btn" onClick={lanes.refresh}>Try again</button></>
-          ) : `No cloud computers yet. When you start a ${name} lane on ${BRAND.CLOUD_NAME}, you sign in there.`}
+          ) : isCopilot
+            ? `No cloud computers yet. Your GitHub accounts above are ready whenever you start a ${name} lane on ${BRAND.CLOUD_NAME}.`
+            : `No cloud computers yet. When you start a ${name} lane on ${BRAND.CLOUD_NAME}, you sign in there.`}
         </div>
       ) : null}
       {awake.map(row)}
       {moving.map(row)}
       {asleep.length ? (
-        <LaneGroup title={`Sleeping computers (${asleep.length})`} startOpen={awake.length === 0 && asleep.length <= 3}>{asleep.map(row)}</LaneGroup>
+        <LaneGroup title={`Sleeping computers (${asleep.length})`} startOpen={false}>{asleep.map(row)}</LaneGroup>
       ) : null}
       {gone.length ? <LaneGroup title={`Other cloud lanes (${gone.length})`} startOpen={false}>{gone.map(row)}</LaneGroup> : null}
       {keySheet.element}
@@ -407,7 +427,9 @@ function AwakeLane({ machineKey, onConnected, ...props }: LaneProps & { machineK
       <KeyPlaceProvider value={CLOUD_COMPUTER_PLACE}>
         {isProviderInstanceProvider(props.provider)
           ? <CloudAccounts {...props} provider={props.provider} />
-          : <CloudAntigravityLane {...props} />}
+          : props.provider === "copilot"
+            ? <CloudCopilotLane {...props} />
+            : <CloudAntigravityLane {...props} />}
       </KeyPlaceProvider>
     </SettingsMachineScopeProvider>
   );
@@ -458,6 +480,25 @@ function CloudAntigravityLane({ lane, expanded, toggle, autoStartSignIn = false,
     <section className="kit-card ade-pv-awake">
       <LaneRow lane={lane} summary={summary} expanded={expanded} toggle={toggle} />
       {expanded ? <AntigravityAccounts signIn={signIn} keys={keys} onChanged={() => invalidateAiDiscoveryCache()} /> : signIn.sheet}
+    </section>
+  );
+}
+
+/** An awake cloud computer's GitHub Copilot view: shares the account OAuth grants plus any local login there. */
+function CloudCopilotLane({ lane, expanded, toggle, onAccount }: LaneProps) {
+  const { pin } = useSettingsMachineScope();
+  const flow = useCopilotAccounts({ pin, enabled: true, onChanged: () => invalidateAiDiscoveryCache() });
+  const keys = useMachineProviderKeys("copilot", expanded);
+  const hasOAuthOrLocal = flow.snapshot
+    ? flow.snapshot.accounts.some((account) => account.state === "active" && account.availableHere)
+      || Boolean(flow.snapshot.localCopilotLogin || flow.snapshot.localGhLogin)
+    : null;
+  useReportAccount(onAccount, lane.key, hasOAuthOrLocal);
+  const summary = flow.error ? "Sign-in unavailable" : copilotLoginSummary(flow.snapshot);
+  return (
+    <section className="kit-card ade-pv-awake">
+      <LaneRow lane={lane} summary={summary} expanded={expanded} toggle={toggle} />
+      {expanded ? <CopilotAccounts flow={flow} keys={keys} onChanged={() => invalidateAiDiscoveryCache()} /> : null}
     </section>
   );
 }

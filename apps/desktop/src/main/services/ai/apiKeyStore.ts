@@ -482,7 +482,7 @@ function buildCredentialSummary(
     createdAt: previous?.createdAt ?? new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     maskedTail: maskCredentialKey(key),
-    ...(["anthropic", "openai", "antigravity-gemini"].includes(provider)
+    ...(["anthropic", "openai", "antigravity-gemini", "copilot"].includes(provider)
       ? { keyVersion: randomBytes(16).toString("hex"), useWhenSignedOut: previous?.useWhenSignedOut !== false,
           rejectedAt: null, rejectedReason: null } : {}),
   };
@@ -1349,7 +1349,7 @@ function storeApiCredentialIn(
 
   const currentUserId = getAccountUserId?.()?.trim() || null;
   const mirroredNativeKey = scope === projectScope && !args.deviceOnly && currentUserId
-    && (storageKey === "anthropic" || storageKey === "openai" || storageKey === "antigravity-gemini")
+    && (storageKey === "anthropic" || storageKey === "openai" || storageKey === "antigravity-gemini" || storageKey === "copilot")
     && resolveAccountVault("set", storageKey);
   // A legacy save stays device-owned until its destination has been checked.
   const source = options.source === "account" ? "account" : "device";
@@ -1790,7 +1790,7 @@ export async function hydrateApiKeysFromVault(options: { replacing?: string; man
 
     try {
       let settings: ProviderKeySettings | null = null;
-      if (["anthropic", "openai", "antigravity-gemini"].includes(storageKey)) {
+      if (["anthropic", "openai", "antigravity-gemini", "copilot"].includes(storageKey)) {
         const meta = await vault.get("all", "integration", providerKeyMetadataKey(storageKey));
         if (getAccountUserId?.()?.trim() !== accountUserId) return { collisions };
         if (!meta.ok) continue;

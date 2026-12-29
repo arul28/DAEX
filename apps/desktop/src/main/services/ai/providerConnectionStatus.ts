@@ -125,7 +125,7 @@ function copilotSignedOutBlocker(probe: CopilotSdkAuthProbe["auth"], env: NodeJS
       : `Copilot rejected the token in ${tokenKey}, which overrides your Copilot login. Fix or unset ${tokenKey}, then refresh.`;
   }
   const detail = probe?.statusMessage?.trim();
-  return `${detail ? `${detail.replace(/\.$/, "")}. ` : ""}Sign in with \`copilot login\` or \`gh auth login\`, then refresh.`;
+  return `${detail ? `${detail.replace(/\.$/, "")}. ` : ""}Sign in with GitHub in ${BRAND.NAME} Settings, or run \`copilot login\`, then refresh.`;
 }
 
 function buildCopilotConnection(
@@ -140,7 +140,8 @@ function buildCopilotConnection(
   // `gh` logins and keeps stale ones.
   // Copilot runs on ADE's runtime, so the disk check counts with no CLI installed.
   const authAvailable = probe?.auth ? probe.auth.isAuthenticated : Boolean(cli?.authenticated);
-  const verified = Boolean(probe?.auth);
+  const verified = Boolean(probe?.auth) || Boolean(cli?.verified);
+  const accountEmail = probe?.auth?.login?.trim() || undefined;
   return {
     ...createUnavailableStatus("copilot", checkedAt),
     authAvailable,
@@ -148,6 +149,7 @@ function buildCopilotConnection(
     runtimeAvailable: authAvailable && runtimeDetected,
     usageAvailable: authAvailable,
     path: runtimePath,
+    ...(accountEmail ? { accountEmail } : {}),
     sources: [{ kind: "cli", detected: runtimeDetected, authenticated: authAvailable, verified, path: runtimePath }],
     blocker: !runtimeDetected
       ? copilotRuntimeMissingBlocker(cli, authAvailable)
@@ -161,7 +163,7 @@ function copilotRuntimeMissingBlocker(cli: CliAuthStatus | null, authAvailable: 
   if (state !== "missing") return runtimeMissingBlocker("copilot", cli);
   return authAvailable
     ? `${BRAND.NAME} has not downloaded the Copilot runtime on this machine yet. It downloads the first time this machine uses it.`
-    : `${BRAND.NAME} has not downloaded the Copilot runtime on this machine yet. Sign in with \`copilot login\` or \`gh auth login\`; ${BRAND.NAME} downloads it the first time this machine uses it.`;
+    : `${BRAND.NAME} has not downloaded the Copilot runtime on this machine yet. Sign in with GitHub in ${BRAND.NAME} Settings; ${BRAND.NAME} downloads it the first time this machine uses it.`;
 }
 
 function createUnavailableStatus(

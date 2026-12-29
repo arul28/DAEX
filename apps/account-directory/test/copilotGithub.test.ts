@@ -1,0 +1,327 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { COPILOT_GITHUB_PATHS, COPILOT_GITHUB_TOKEN_MARGIN_MS } from "../src/copilotGithub/contract";
+import { handleCopilotGithubRequest, type CopilotGithubEnv } from "../src/copilotGithub/routes";
+import { deleteCopilotGithubAccount, runCopilotGithubCron } from "../src/copilotGithub/grants";
+import { handleGithubAppRequest, type GithubAppEnv } from "../src/githubApp/routes";
+import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
+import { openMigratedMemoryDb } from "./sqliteD1";
+
+/**
+ * Contract tests for DAEX's multi-account GitHub Copilot OAuth subsystem:
+ * - Auto-upgrade from an existing `DAEX for GitHub` grant (all computers + DAEX Cloud)
+ * - Disconnecting a reused `DAEX for GitHub` grant opts out without touching `github_app_grants`
+ * - 1-click reuse re-enables the connected GitHub account
+ * - Adding a second account via the dedicated `DAEX for Copilot` GitHub App
+ * - Server-side `WhereScope` + `machines.kept_separate` enforcement on `/accounts` and `/token`
+ * - 75-minute token refresh margin (satisfies Copilot SDK's 1-hour `tokenProvider` floor)
+ * - Account erasure wipes Copilot grants, sign-ins, and preferences
+ */
+
+function sqliteD1() {
+  const db = openMigratedMemoryDb();
+  const statement = (sql: string, values: unknown[]) => ({
+    bind: (...next: unknown[]) => statement(sql, next),
+    first: async <T>() => (db.prepare(sql).get(...values) ?? null) as T | null,
+    all: async <T>() => ({ results: db.prepare(sql).all(...values) as T[], success: true, meta: {} }),
+    run: async () => {
+      const changes = Number(db.prepare(sql).run(...values).changes);
+      return { success: true, meta: { changes } };
+    },
+  });
+  return {
+    raw: db,
+    prepare: (sql: string) => statement(sql, []),
+    batch: async (statements: Array<{ run: () => Promise<unknown> }>) => {
+      db.exec("begin");
+      try {
+        const results = [];
+        for (const item of statements) results.push(await item.run());
+        db.exec("commit");
+        return results;
+      } catch (error) {
+        db.exec("rollback");
+        throw error;
+      }
+    },
+  };
+}
+
+const WEB = "https://github.test";
+const API = "https://api.github.test";
+const BASE = "https://directory.test";
+
+function createTestWorld() {
+  const db = sqliteD1();
+  const sealKey = Buffer.alloc(32, 7).toString("base64");
+  const env: CopilotGithubEnv & GithubAppEnv = {
+    DB: db as unknown as D1Database,
+    CLERK_ISSUER: ISSUER,
+    CLERK_JWKS_URL: jwksEndpoint(),
+    CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
+    GITHUB_APP_CLIENT_ID: "Iv23liGithubApp",
+    GITHUB_APP_CLIENT_SECRET: "gh_app_secret",
+    COPILOT_GITHUB_APP_CLIENT_ID: "Iv23liCopilotApp",
+    COPILOT_GITHUB_APP_CLIENT_SECRET: "copilot_app_secret",
+    GITHUB_APP_TOKEN_KEY: sealKey,
+    GITHUB_WEB_BASE_URL: WEB,
+    GITHUB_API_BASE_URL: API,
+    GITHUB_APP_INSTALL_CALLBACK_ORIGIN: BASE,
+    TRUSTED_WEB_CLIENT_ORIGINS: "https://web.ade-app.dev",
+  };
+
+  let issued = 0;
+  let currentUser: { id: number; login: string } = { id: 1001, login: "personal-octo" };
+  let nextExpiresInSec = 8 * 3600;
+  const revokedTokens: string[] = [];
+
+  const passThrough = globalThis.fetch;
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url === `${WEB}/login/oauth/access_token`) {
+      issued += 1;
+      return Response.json({
+        access_token: `ghu_tok_${issued}`,
+        expires_in: nextExpiresInSec,
+        refresh_token: `ghr_ref_${issued}`,
+        refresh_token_expires_in: 180 * 86400,
+      });
+    }
+    if (url === `${API}/user`) {
+      return Response.json({ id: currentUser.id, login: currentUser.login, name: currentUser.login, created_at: "2020-01-01T00:00:00Z" });
+    }
+    if (url === `${API}/user/emails`) {
+      return Response.json([{ email: `${currentUser.login}@example.com`, verified: true, primary: true }]);
+    }
+    if (url.startsWith(`${API}/user/installations`)) {
+      return Response.json({ total_count: 0, installations: [] });
+    }
+    if (url.startsWith(`${API}/applications/`) && init?.method === "DELETE") {
+      const body = JSON.parse(String(init.body ?? "{}")) as { access_token?: string };
+      if (body.access_token) revokedTokens.push(body.access_token);
+      return new Response(null, { status: 204 });
+    }
+    return passThrough(input, init);
+  });
+
+  const authHeader = async (userId = "user_1") => ({
+    Authorization: `Bearer ${await mintToken({ sub: userId, audience: OAUTH_CLIENT_ID, azp: OAUTH_CLIENT_ID })}`,
+  });
+
+  const callCopilot = async (
+    method: string,
+    path: string,
+    body?: Record<string, unknown>,
+    userId = "user_1",
+  ) => {
+    const headers: Record<string, string> = { ...(await authHeader(userId)) };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await handleCopilotGithubRequest(
+      new Request(`${BASE}${path}`, {
+        method,
+        headers,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      }),
+      env,
+    );
+    const text = await res!.text();
+    let parsed: unknown = text;
+    try { parsed = JSON.parse(text); } catch { /* HTML */ }
+    return { status: res!.status, body: parsed, headers: res!.headers };
+  };
+
+  const connectGithubApp = async (userId = "user_1", user: { id: number; login: string }) => {
+    currentUser = user;
+    const headers = await authHeader(userId);
+    const startRes = await handleGithubAppRequest(
+      new Request(`${BASE}/github/app/sign-in`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ client: "desktop" }),
+      }),
+      env,
+    );
+    const started = (await startRes!.json()) as { signInId: string; authorizeUrl: string };
+    const state = new URL(started.authorizeUrl).searchParams.get("state")!;
+    const cbRes = await handleGithubAppRequest(
+      new Request(`${BASE}/github/app/callback?code=gh_code_1&state=${encodeURIComponent(state)}`),
+      env,
+    );
+    const html = await cbRes!.text();
+    const confirmMatch = /name="confirm"\s+value="([^"]+)"/.exec(html);
+    if (confirmMatch) {
+      await handleGithubAppRequest(
+        new Request(`${BASE}/github/app/callback`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded", origin: "null" },
+          body: new URLSearchParams({ signIn: started.signInId, confirm: confirmMatch[1]!, choice: "connect" }).toString(),
+        }),
+        env,
+      );
+    }
+  };
+
+  const connectCopilotApp = async (userId = "user_1", user: { id: number; login: string }) => {
+    currentUser = user;
+    const start = await callCopilot("POST", COPILOT_GITHUB_PATHS.signIn, { client: "desktop" }, userId);
+    expect(start.status).toBe(200);
+    const { signInId, authorizeUrl } = start.body as { signInId: string; authorizeUrl: string };
+    const state = new URL(authorizeUrl).searchParams.get("state")!;
+    const cb = await handleCopilotGithubRequest(
+      new Request(`${BASE}${COPILOT_GITHUB_PATHS.callback}?code=cp_code_1&state=${encodeURIComponent(state)}`),
+      env,
+    );
+    expect(cb!.status).toBe(200);
+    const html = await cb!.text();
+    const confirmMatch = /name="confirm"\s+value="([^"]+)"/.exec(html);
+    expect(confirmMatch).not.toBeNull();
+    const post = await handleCopilotGithubRequest(
+      new Request(`${BASE}${COPILOT_GITHUB_PATHS.callback}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", origin: "null" },
+        body: new URLSearchParams({ signIn: signInId, confirm: confirmMatch![1]!, choice: "connect" }).toString(),
+      }),
+      env,
+    );
+    expect(post!.status).toBe(200);
+    const read = await callCopilot("GET", `${COPILOT_GITHUB_PATHS.signIn}/${signInId}`, undefined, userId);
+    expect(read.body).toMatchObject({ status: "done", githubLogin: user.login, githubUserId: user.id });
+    return signInId;
+  };
+
+  return {
+    db,
+    env,
+    fetchSpy,
+    revokedTokens,
+    setExpiresInSec: (sec: number) => { nextExpiresInSec = sec; },
+    callCopilot,
+    connectGithubApp,
+    connectCopilotApp,
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("GitHub Copilot multi-account OAuth routes", () => {
+  it("auto-upgrades a connected DAEX for GitHub account and lets the user disconnect/re-enable without touching Git/PR", async () => {
+    const w = createTestWorld();
+    await w.connectGithubApp("user_1", { id: 1001, login: "personal-octo" });
+
+    // 1. Listing Copilot accounts automatically exposes the connected GitHub account everywhere + Cloud.
+    const listed = await w.callCopilot("GET", `${COPILOT_GITHUB_PATHS.accounts}?isCloud=true`);
+    expect(listed.status).toBe(200);
+    expect(listed.body).toMatchObject({
+      copilotAppConfigured: true,
+      reusableGithubApp: null,
+      accounts: [
+        {
+          githubUserId: 1001,
+          login: "personal-octo",
+          source: "github_app",
+          state: "active",
+          where: { mode: "everywhere", machines: [] },
+          availableHere: true,
+          availableOnCloud: true,
+        },
+      ],
+    });
+
+    // 2. Minting a Copilot token for that delegated account works and meets the > 1h floor.
+    const tok = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 1001, isCloud: true });
+    expect(tok.status).toBe(200);
+    expect(tok.body).toMatchObject({
+      githubUserId: 1001,
+      githubLogin: "personal-octo",
+      source: "github_app",
+    });
+    expect((tok.body as { useForSec: number }).useForSec).toBeGreaterThan(3600);
+
+    // 3. Disconnecting it from Copilot opts out of reuse WITHOUT deleting `github_app_grants`.
+    const removed = await w.callCopilot("DELETE", `${COPILOT_GITHUB_PATHS.accounts}/1001`);
+    expect(removed.status).toBe(200);
+    expect(removed.body).toMatchObject({
+      accounts: [],
+      reusableGithubApp: { githubUserId: 1001, login: "personal-octo" },
+    });
+    const ghGrant = w.db.raw.prepare("select github_login from github_app_grants where user_id = ?").get("user_1") as { github_login: string } | undefined;
+    expect(ghGrant?.github_login).toBe("personal-octo");
+
+    // 4. Token request is now refused since the account opted out.
+    const refused = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 1001, isCloud: true });
+    expect(refused.status).toBe(404);
+
+    // 5. 1-click reuse immediately restores Copilot access everywhere + Cloud.
+    const reused = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.reuseGithub, {});
+    expect(reused.status).toBe(200);
+    expect(reused.body).toMatchObject({
+      reusableGithubApp: null,
+      accounts: [{ githubUserId: 1001, login: "personal-octo", source: "github_app", availableOnCloud: true }],
+    });
+  });
+
+  it("supports multiple GitHub accounts with server-side WhereScope and kept_separate enforcement", async () => {
+    const w = createTestWorld();
+    await w.connectGithubApp("user_1", { id: 1001, login: "personal-octo" });
+    await w.connectCopilotApp("user_1", { id: 2002, login: "work-corp" });
+
+    // Seed two machines: normal Mac Studio and a `kept_separate = 1` laptop.
+    const now = Date.now();
+    w.db.raw.prepare(`
+      insert into machines (user_id, machine_key, name, kept_separate, created_at, last_seen_at)
+      values (?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?)
+    `).run(
+      "user_1", "mk-studio", "Mac Studio", 0, now, now,
+      "user_1", "mk-sep", "Work Laptop", 1, now, now,
+    );
+
+    // Restrict `work-corp` to ONLY `mk-sep`.
+    const scoped = await w.callCopilot("PUT", `${COPILOT_GITHUB_PATHS.accounts}/2002/where`, {
+      where: { mode: "only", machines: ["mk-sep"] },
+    });
+    expect(scoped.status).toBe(200);
+
+    // On `mk-studio`: `personal-octo` is available, `work-corp` is excluded (403 on /token).
+    const onStudio = await w.callCopilot("GET", `${COPILOT_GITHUB_PATHS.accounts}?machineKey=mk-studio`);
+    const studioAccounts = (onStudio.body as { accounts: Array<{ githubUserId: number; availableHere: boolean }> }).accounts;
+    expect(studioAccounts.find((a) => a.githubUserId === 1001)?.availableHere).toBe(true);
+    expect(studioAccounts.find((a) => a.githubUserId === 2002)?.availableHere).toBe(false);
+    const studioDenied = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 2002, machineKey: "mk-studio" });
+    expect(studioDenied.status).toBe(403);
+
+    // On `mk-sep` (`kept_separate = 1`): `personal-octo` (mode: everywhere) is excluded, `work-corp` (explicitly listed) is allowed!
+    const onSep = await w.callCopilot("GET", `${COPILOT_GITHUB_PATHS.accounts}?machineKey=mk-sep`);
+    const sepAccounts = (onSep.body as { accounts: Array<{ githubUserId: number; availableHere: boolean }> }).accounts;
+    expect(sepAccounts.find((a) => a.githubUserId === 1001)?.availableHere).toBe(false);
+    expect(sepAccounts.find((a) => a.githubUserId === 2002)?.availableHere).toBe(true);
+    const sepDenied = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 1001, machineKey: "mk-sep" });
+    expect(sepDenied.status).toBe(403);
+    const sepAllowed = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 2002, machineKey: "mk-sep" });
+    expect(sepAllowed.status).toBe(200);
+  });
+
+  it("proactively refreshes tokens within the 75-minute margin and wipes data on account erasure", async () => {
+    const w = createTestWorld();
+    await w.connectCopilotApp("user_1", { id: 3003, login: "margin-octo" });
+
+    // Force the stored access_expires_at inside the 75-minute refresh window (e.g. 50 min left).
+    const fiftyMinFromNow = Date.now() + 50 * 60_000;
+    expect(50 * 60_000).toBeLessThan(COPILOT_GITHUB_TOKEN_MARGIN_MS);
+    w.db.raw.prepare("update copilot_github_grants set access_expires_at = ? where user_id = ? and github_user_id = ?")
+      .run(fiftyMinFromNow, "user_1", 3003);
+
+    // Serving a token must refresh proactively so Copilot SDK always gets > 6h usable lifetime (8h - 75m margin = 24300s).
+    const refreshed = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 3003, isCloud: true });
+    expect(refreshed.status).toBe(200);
+    expect((refreshed.body as { useForSec: number }).useForSec).toBeGreaterThan(6 * 3600);
+
+    // Keepalive cron succeeds cleanly.
+    await expect(runCopilotGithubCron(w.env)).resolves.toBeUndefined();
+
+    // Account erasure deletes every Copilot row for that user.
+    await deleteCopilotGithubAccount(w.env, "user_1");
+    const remaining = w.db.raw.prepare("select count(*) as n from copilot_github_grants where user_id = ?").get("user_1") as { n: number };
+    expect(remaining.n).toBe(0);
+  });
+});

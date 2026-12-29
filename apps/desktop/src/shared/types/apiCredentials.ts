@@ -1,7 +1,7 @@
 import type { WhereScope } from "../whereScope";
 
 /** The account-wide native key is always the default credential. */
-export type NativeKeyProvider = "anthropic" | "openai" | "antigravity-gemini";
+export type NativeKeyProvider = "anthropic" | "openai" | "antigravity-gemini" | "copilot";
 export type ProviderKeySettings = {
   useWhenSignedOut: boolean;
   keyVersion?: string;
@@ -17,6 +17,7 @@ export type ProviderKeyTestResult =
 export function nativeKeyProvider(provider: string): NativeKeyProvider | null {
   if (provider === "claude") return "anthropic";
   if (provider === "codex") return "openai";
+  if (provider === "copilot") return "copilot";
   return provider === "antigravity" ? "antigravity-gemini" : null;
 }
 

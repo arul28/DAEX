@@ -1,4 +1,15 @@
 import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../shared/chatEventWait";
+import type {
+  CopilotAccountsRemoveArgs,
+  CopilotAccountsSetDefaultArgs,
+  CopilotAccountsSetWhereArgs,
+  CopilotAccountsSignInReadArgs,
+  CopilotAccountsSignInStartArgs,
+  CopilotGithubAccountsResponse,
+  CopilotGithubSignInReadResponse,
+  CopilotGithubSignInStartResponse,
+  CopilotMachineAccountsSnapshot,
+} from "../shared/types/copilotAccounts";
 import { copyOperations, hostedCreateInput, projectSyncOptions } from "../shared/projectCopyPlan";
 import { reportSearchFailure } from "../shared/searchDiagnostics";
 import type { ApplePlanPrefDefaults, ApplePlanPrefSlot, ApplePlanWriterKind } from "../shared/applePlan";
@@ -8041,6 +8052,52 @@ const adeBridge = {
         antigravitySignInSucceeded,
       ),
     antigravitySignInCancel: bindScopedInvoke<AntigravitySignInCancelArgs, AntigravitySignInState>("ai", "antigravitySignInCancel", IPC.aiAntigravitySignInCancel),
+    // GitHub Copilot multi-account OAuth: pinned machine calls go to that
+    // computer (for its local `copilot login` & default account), unpinned
+    // calls go to this computer (or account-directory directly on Cloud tab).
+    copilotAccountsList: async (args?: { force?: boolean }, pin?: OpenProjectBinding | null): Promise<CopilotMachineAccountsSnapshot> =>
+      callPinnedOrBoundRuntimeActionOr<CopilotMachineAccountsSnapshot>(pin, "ai", "copilotAccountsList", { args }, () =>
+        ipcRenderer.invoke(IPC.aiCopilotAccountsList, args),
+      ),
+    copilotAccountsReuseGithub: async (pin?: OpenProjectBinding | null): Promise<CopilotGithubAccountsResponse> => {
+      const result = await callPinnedOrBoundRuntimeActionOr<CopilotGithubAccountsResponse>(pin, "ai", "copilotAccountsReuseGithub", {}, () =>
+        ipcRenderer.invoke(IPC.aiCopilotAccountsReuseGithub),
+      );
+      aiStatusCache.clear();
+      return result;
+    },
+    copilotAccountsSignInStart: async (args?: CopilotAccountsSignInStartArgs, pin?: OpenProjectBinding | null): Promise<CopilotGithubSignInStartResponse> =>
+      callPinnedOrBoundRuntimeActionOr<CopilotGithubSignInStartResponse>(pin, "ai", "copilotAccountsSignInStart", { args }, () =>
+        ipcRenderer.invoke(IPC.aiCopilotAccountsSignInStart, args),
+      ),
+    copilotAccountsSignInRead: async (args: CopilotAccountsSignInReadArgs, pin?: OpenProjectBinding | null): Promise<CopilotGithubSignInReadResponse> => {
+      const result = await callPinnedOrBoundRuntimeActionOr<CopilotGithubSignInReadResponse>(pin, "ai", "copilotAccountsSignInRead", { args }, () =>
+        ipcRenderer.invoke(IPC.aiCopilotAccountsSignInRead, args),
+      );
+      if (result.status === "done") aiStatusCache.clear();
+      return result;
+    },
+    copilotAccountsSetWhere: async (args: CopilotAccountsSetWhereArgs, pin?: OpenProjectBinding | null): Promise<CopilotGithubAccountsResponse> => {
+      const result = await callPinnedOrBoundRuntimeActionOr<CopilotGithubAccountsResponse>(pin, "ai", "copilotAccountsSetWhere", { args }, () =>
+        ipcRenderer.invoke(IPC.aiCopilotAccountsSetWhere, args),
+      );
+      aiStatusCache.clear();
+      return result;
+    },
+    copilotAccountsRemove: async (args: CopilotAccountsRemoveArgs, pin?: OpenProjectBinding | null): Promise<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }> => {
+      const result = await callPinnedOrBoundRuntimeActionOr<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }>(pin, "ai", "copilotAccountsRemove", { args }, () =>
+        ipcRenderer.invoke(IPC.aiCopilotAccountsRemove, args),
+      );
+      aiStatusCache.clear();
+      return result;
+    },
+    copilotAccountsSetDefault: async (args: CopilotAccountsSetDefaultArgs, pin?: OpenProjectBinding | null): Promise<CopilotMachineAccountsSnapshot> => {
+      const result = await callPinnedOrBoundRuntimeActionOr<CopilotMachineAccountsSnapshot>(pin, "ai", "copilotAccountsSetDefault", { args }, () =>
+        ipcRenderer.invoke(IPC.aiCopilotAccountsSetDefault, args),
+      );
+      aiStatusCache.clear();
+      return result;
+    },
     // An agent CLI's sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi) on the
     // machine that owns it: a pin goes there, else the tab's runtime, else this
     // computer. Keep one pin for a sign-in's start, polls, code and cancel.

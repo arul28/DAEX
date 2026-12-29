@@ -189,12 +189,14 @@ export async function loadGrant({ db, app }: Pick<GithubAppRuntime, "db" | "app"
 }
 
 /** `R`: the clients' deadline plus their safety. */
-const clientDeadlineBase = (row: { access_expires_at: number }): number => row.access_expires_at - GITHUB_APP_TOKEN_MARGIN_MS;
+const clientDeadlineBase = (row: { access_expires_at: number }, marginMs = GITHUB_APP_TOKEN_MARGIN_MS): number =>
+  row.access_expires_at - marginMs;
 /** The earliest time the Worker may refresh this grant without killing a token a client still uses. */
-const refreshAllowedAt = (row: { access_expires_at: number }): number => clientDeadlineBase(row) - HOLD_AFTER_CLIENT_STOP_MS;
+const refreshAllowedAt = (row: { access_expires_at: number }, marginMs = GITHUB_APP_TOKEN_MARGIN_MS): number =>
+  clientDeadlineBase(row, marginMs) - HOLD_AFTER_CLIENT_STOP_MS;
 
-function useForSecOf(accessExpiresAt: number, now: number): number {
-  const seconds = Math.floor((clientDeadlineBase({ access_expires_at: accessExpiresAt }) - now) / 1000);
+function useForSecOf(accessExpiresAt: number, now: number, marginMs = GITHUB_APP_TOKEN_MARGIN_MS): number {
+  const seconds = Math.floor((clientDeadlineBase({ access_expires_at: accessExpiresAt }, marginMs) - now) / 1000);
   return accessExpiresAt >= NON_EXPIRING_ACCESS_AT ? Math.min(seconds, NON_EXPIRING_MAX_USE_SEC) : seconds;
 }
 
@@ -235,12 +237,13 @@ async function serveRow(rt: GithubAppRuntime, row: GrantRow, now: number, extra:
 export async function serveToken(
   rt: GithubAppRuntime,
   userId: string,
-  request: { rejectedSha256: string | null },
+  request: { rejectedSha256: string | null; minRemainingMs?: number },
   now: number = Date.now(),
 ): Promise<TokenOutcome> {
   const row = await loadGrant(rt, userId);
   if (!row) return { kind: "not_connected" };
   if (row.state === "needs_reauth") return { kind: "needs_reauth", reason: row.state_reason ?? "bad_refresh_token" };
+  const marginMs = Math.max(GITHUB_APP_TOKEN_MARGIN_MS, request.minRemainingMs ?? GITHUB_APP_TOKEN_MARGIN_MS);
 
   if (request.rejectedSha256 && request.rejectedSha256 === row.access_token_sha256) {
     // The live token was refused. Ask GitHub at most once a minute per
@@ -255,7 +258,10 @@ export async function serveToken(
       const check = await checkToken(rt.config, accessToken);
       logSignInApp(rt, { event: "github_app.rejected_checked", userId, outcome: check.kind });
       if (check.kind === "valid") {
-        return { kind: "token", token: await serveRow(rt, row, now, { verified: true }), reason: "verified" };
+        if (now < clientDeadlineBase(row, marginMs) - CLIENT_SAFETY_MS) {
+          return { kind: "token", token: await serveRow(rt, row, now, { verified: true }, useForSecOf(row.access_expires_at, now, marginMs)), reason: "verified" };
+        }
+        return renew(rt, row, now, { force: true });
       }
       if (check.kind === "invalid") return renew(rt, row, now, { force: true });
     } else {
@@ -268,17 +274,19 @@ export async function serveToken(
     }
   }
 
-  if (now < clientDeadlineBase(row) - CLIENT_SAFETY_MS) {
-    return { kind: "token", token: await serveRow(rt, row, now), reason: "current" };
+  if (now < clientDeadlineBase(row, marginMs) - CLIENT_SAFETY_MS) {
+    return { kind: "token", token: await serveRow(rt, row, now, {}, useForSecOf(row.access_expires_at, now, marginMs)), reason: "current" };
   }
-  // The closing window: every client has stopped, but a refresh now could
-  // still meet a request that is a few seconds late. Wait out the rest.
-  const allowedAt = refreshAllowedAt(row);
-  if (now < allowedAt) {
-    await sleep(allowedAt - now);
-    now = Date.now();
+  // When a caller asks for a wider margin than the default 20 min (e.g. Copilot
+  // SDK's 1-hour floor), refresh right away without waiting out the 20-min window.
+  if (marginMs <= GITHUB_APP_TOKEN_MARGIN_MS) {
+    const allowedAt = refreshAllowedAt(row, marginMs);
+    if (now < allowedAt) {
+      await sleep(allowedAt - now);
+      now = Date.now();
+    }
   }
-  return renew(rt, row, now, { force: false });
+  return renew(rt, row, now, { force: marginMs > GITHUB_APP_TOKEN_MARGIN_MS });
 }
 
 /** Serve the old token for a short, safe time while GitHub is not answering, or say when to come back. */

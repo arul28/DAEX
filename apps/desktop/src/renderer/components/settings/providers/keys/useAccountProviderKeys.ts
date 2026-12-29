@@ -45,13 +45,14 @@ type NativeKeySpec = {
   /** The label the host gives a key that was saved with none. */
   hostLabel: string;
   /** DAEX Cloud's own store for this key, from before keys had a list of computers. */
-  cloudId: Extract<CloudSignInId, "codex" | "antigravity"> | null;
+  cloudId: Extract<CloudSignInId, "codex" | "antigravity" | "copilot"> | null;
 };
 
 export const NATIVE_KEYS: Record<MachineFirstSettingsProvider, NativeKeySpec> = {
   claude: { store: "anthropic", name: "Anthropic API key", url: "https://console.anthropic.com/settings/keys", hostLabel: "Claude Code", cloudId: null },
   codex: { store: "openai", name: "OpenAI API key", url: "https://platform.openai.com/api-keys", hostLabel: "Codex", cloudId: "codex" },
   antigravity: { store: "antigravity-gemini", name: "Gemini API key", url: "https://aistudio.google.com/apikey", hostLabel: "Antigravity", cloudId: "antigravity" },
+  copilot: { store: "copilot", name: "Copilot token", url: "https://github.com/settings/personal-access-tokens/new", hostLabel: "GitHub Copilot", cloudId: "copilot" },
 };
 
 export const ONLY_CLOUD: WhereScope = { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] };

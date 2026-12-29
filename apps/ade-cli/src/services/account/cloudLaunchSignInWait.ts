@@ -191,7 +191,7 @@ export function createProviderReady(
       : storedKey;
     let explicit = Boolean(selected || options?.preferApiKey);
     // Boot supplies useStoredKey only for fresh, user-initiated launches.
-    let automaticKeyAllowed = provider === "antigravity" && !explicit && !!options?.useStoredKey
+    let automaticKeyAllowed = (provider === "antigravity" || provider === "copilot") && !explicit && !!options?.useStoredKey
       && !options.presetId && !instanceId && (key?.source === "store" || key?.source === "cloud");
     if (!explicit && options?.useStoredKey && !instanceId && (provider === "claude" || provider === "codex")) {
       const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
@@ -243,6 +243,32 @@ export function createProviderReady(
         options?.onAntigravityKeyReady?.();
       }
       return auth.authenticated ? "ready" : auth.authUnknown ? "unknown" : "missing";
+    }
+    if (provider === "copilot") {
+      const { resolveCopilotSessionAuth } = await import("../../../../desktop/src/main/services/ai/copilotAccountAuth");
+      if (explicit) {
+        if (blocked) return refusal;
+        const patAuth = await resolveCopilotSessionAuth({ env, credentialId: selected || DEFAULT_API_CREDENTIAL_ID, explicitPat: true });
+        if (patAuth.kind === "pat") {
+          options?.useStoredKey?.(patAuth.credentialId);
+          return "ready";
+        }
+        return { kind: "failed", error: "The selected Copilot token is unavailable on this computer." };
+      }
+      const auth = await resolveCopilotSessionAuth({ env });
+      if (auth.kind === "oauth") return "ready";
+      if (auth.kind === "pat") {
+        if (!automaticKeyAllowed) return "missing";
+        options?.useStoredKey?.(auth.credentialId);
+        return "ready";
+      }
+      if (auth.kind === "local") return "ready";
+      if (blocked && !instanceId && !options?.presetId) return "missing";
+      if (readCliSignIns) {
+        const status = (await readCliSignIns({ force: options?.fresh === true })).find((entry) => entry.cli === "copilot");
+        if (status) return !status.authenticated ? "missing" : status.verified ? "ready" : "unknown";
+      }
+      return "missing";
     }
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;

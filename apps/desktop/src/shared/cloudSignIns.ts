@@ -161,6 +161,7 @@ export const LEGACY_CLAUDE_SIGN_IN_KEY = "cloud-claude-token";
 export const CLAUDE_PASS_RETIRED = "Claude passes are retired. Sign in to Claude Code on each computer.";
 export const CODEX_LOGIN_CARRY_RETIRED = "Codex logins are no longer shared across computers. Sign in to Codex on each computer.";
 export const ANTIGRAVITY_LOGIN_CARRY_RETIRED = "Antigravity logins are no longer shared across computers. Sign in to Antigravity on each computer.";
+export const COPILOT_LOGIN_CARRY_RETIRED = "Copilot login copies are retired. Connect GitHub Copilot or use a fine-grained token.";
 export const PROXY_LOGIN_CARRY_RETIRED = "Subscription proxy logins are retired and no longer shared across computers.";
 
 /** Only sign-in records are retired. An API key or unrelated secret may also be named claude. */
@@ -179,6 +180,11 @@ export function isRetiredAntigravitySignIn(kind: string, key: string): boolean {
   return kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("antigravity/");
 }
 
+/** Legacy carried Copilot login copies (`provider_login` `copilot/...`) are retired. Fine-grained PATs (`integration`/`provider_api_key`) remain supported. */
+export function isRetiredCopilotSignIn(kind: string, key: string): boolean {
+  return kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("copilot/");
+}
+
 /** Legacy subscription proxy logins (`provider_login` `proxy/...`) are retired. */
 export function isRetiredProxySignIn(kind: string, key: string): boolean {
   return kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("proxy/");
@@ -186,7 +192,10 @@ export function isRetiredProxySignIn(kind: string, key: string): boolean {
 
 /** These login copies must be discarded even when an older vault still returns their values. */
 export function isRetiredLoginCopy(kind: string, key: string): boolean {
-  return isRetiredCodexSignIn(kind, key) || isRetiredAntigravitySignIn(kind, key) || isRetiredProxySignIn(kind, key);
+  return isRetiredCodexSignIn(kind, key)
+    || isRetiredAntigravitySignIn(kind, key)
+    || isRetiredCopilotSignIn(kind, key)
+    || isRetiredProxySignIn(kind, key);
 }
 
 /** The old Claude key remains addressable for removal. */

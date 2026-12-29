@@ -157,7 +157,9 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
         ? "Antigravity chats with this key are billed to your Gemini API account."
         : provider === "claude"
           ? "Claude chats with this key are billed to your Anthropic API account."
-          : "Codex chats with this key are billed to your OpenAI API account."}
+          : provider === "copilot"
+            ? "Fine-grained GitHub token (Copilot Requests permission only). Uses your GitHub Copilot plan."
+            : "Codex chats with this key are billed to your OpenAI API account."}
       width={480}
       dismissible={busy !== "save" && busy !== "delete"}
       initialFocusRef={replacing ? keyRef : undefined}
@@ -252,11 +254,15 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
 
         <div className="ade-sif-field">
           <div className="ade-pv-keysheet-auto" data-blocked={automaticLocked ? "true" : undefined}>
-            <label className="ade-sif-label" htmlFor={`${id}-automatic`}>Use this key when no subscription is signed in</label>
+            <label className="ade-sif-label" htmlFor={`${id}-automatic`}>
+              {provider === "copilot" ? "Use this token when no GitHub account is signed in" : "Use this key when no subscription is signed in"}
+            </label>
             <SettingsToggle id={`${id}-automatic`} checked={automatic} disabled={automaticLocked !== null || busy !== null} onChange={setAutomatic} />
           </div>
           <span className="ade-sif-hint">
-            Changes new chats only. When this is off, you can still choose the key yourself.
+            {provider === "copilot"
+              ? "Changes new chats only. When this is off, you can still choose the token yourself."
+              : "Changes new chats only. When this is off, you can still choose the key yourself."}
           </span>
           {automaticLocked ? <span className="ade-sif-hint">{automaticLocked}</span> : null}
         </div>
@@ -274,6 +280,7 @@ const PAGE_PROVIDER: Record<NativeKeyProvider, MachineFirstSettingsProvider> = {
   anthropic: "claude",
   openai: "codex",
   "antigravity-gemini": "antigravity",
+  copilot: "copilot",
 };
 
 export type ProviderApiKeySheetProps = {

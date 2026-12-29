@@ -11904,9 +11904,25 @@ export function createPtyService({
         }
         const ptyLib = loadPty();
         // Only Claude CLI running as root with Full access needs the sandbox flag.
-        const spawnEnv = isClaudeTrackedCliToolType(toolTypeHint) && claudeRootRuleApplies(launchEnv) && rootFullAccessAllowed()
+        let spawnEnv = isClaudeTrackedCliToolType(toolTypeHint) && claudeRootRuleApplies(launchEnv) && rootFullAccessAllowed()
           ? { ...launchEnv, IS_SANDBOX: "1" }
           : toolTypeHint === "copilot" ? withCopilotCarriedEnv(launchEnv) : launchEnv;
+        if (toolTypeHint === "copilot" && !spawnEnv.COPILOT_GITHUB_TOKEN?.trim()) {
+          try {
+            const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
+            const copilotAuth = await resolveCopilotSessionAuth({ env: spawnEnv });
+            if (copilotAuth.kind === "oauth") {
+              const { accessToken } = await copilotAuth.acquireToken();
+              spawnEnv = { ...spawnEnv, COPILOT_GITHUB_TOKEN: accessToken };
+            } else if (copilotAuth.kind === "pat") {
+              spawnEnv = { ...spawnEnv, COPILOT_GITHUB_TOKEN: copilotAuth.token };
+            }
+          } catch (error) {
+            logger.warn("pty.copilot_account_auth_failed", {
+              err: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
         const opts: IWindowsPtyForkOptions = {
           name: "xterm-256color",
           cols,

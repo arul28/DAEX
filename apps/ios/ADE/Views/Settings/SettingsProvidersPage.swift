@@ -511,7 +511,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 
   /// Its login stays on each computer: Claude and Codex accounts, and
   /// Antigravity's one sign-in. A computer without it needs nothing.
-  var isPerComputer: Bool { ProviderAccountProvider(rawValue: id) != nil || id == "antigravity" }
+  var isPerComputer: Bool { ProviderAccountProvider(rawValue: id) != nil || id == "antigravity" || id == "copilot" }
 
   /// The one live computer that wants a sign-in, the workspace owner first: that
   /// is the computer this phone can sign in on.
@@ -2123,8 +2123,19 @@ struct SettingsProviderDetailPage: View {
     }
     if let selected, selected.kind == .cloud {
       let awakeIds = awakeCloudIds
-      // Cloud API key section sits ABOVE the cloud computers list for all
-      // three upgraded providers (claude, codex, antigravity), independent of catalog load.
+      if provider.id == "copilot" {
+        CopilotAccountsSection(
+          machineName: Brand.cloudName,
+          machineKey: nil,
+          isCloudOverview: true,
+          isCloudComputer: false,
+          host: accountApiKeyHost,
+          machineOptions: scopeMachines,
+          onChanged: keysChanged
+        )
+      }
+      // Cloud API key / token section sits ABOVE the cloud computers list for all
+      // four upgraded providers (claude, codex, antigravity, copilot), independent of catalog load.
       SettingsCloudNativeApiKeySection(
         syncService: syncService,
         providerId: provider.id,
@@ -2138,6 +2149,7 @@ struct SettingsProviderDetailPage: View {
       SettingsProviderCloudComputers(
         syncService: syncService,
         provider: account,
+        isCopilot: provider.id == "copilot",
         antigravityRoute: $antigravityRoute,
         machineOptions: scopeMachines,
         onAwakeSubscriptionChange: { instanceId, hasSub in
@@ -2148,8 +2160,9 @@ struct SettingsProviderDetailPage: View {
       modelsSection(models: catalogModels)
     } else if let selected {
       let host = accountHost(for: selected)
+      let isCopilot = provider.id == "copilot"
       let live = host.flatMap { host in
-        (account == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) : host.supportsProviderAccounts)
+        (isCopilot ? true : account == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) : host.supportsProviderAccounts)
           ? host : nil
       }
       let identity = accountsComputer?.identityColorKey ?? selected.identityColorKey
@@ -2164,7 +2177,19 @@ struct SettingsProviderDetailPage: View {
           action: { recheck() }
         )
       }
-      if account == nil {
+      if isCopilot {
+        CopilotAccountsSection(
+          machineName: selected.name,
+          machineKey: targetMachineKey,
+          isCloudOverview: false,
+          isCloudComputer: false,
+          host: live,
+          machineOptions: scopeMachines,
+          onSummaryChange: { report($0, for: selected.id) },
+          onChanged: keysChanged
+        )
+        .id(identity)
+      } else if account == nil {
         if known != nil {
           AntigravityComputerSection(
             machineName: selected.name,

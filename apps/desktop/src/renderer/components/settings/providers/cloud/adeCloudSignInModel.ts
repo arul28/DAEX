@@ -258,9 +258,8 @@ function carriedTile(input: AdeCloudTileInput, row: ProviderLoginProviderStatus 
   const cloudName = cloud.state === "ok" ? cloud.computerName : null;
   const only = signIns.length === 1 ? signIns[0]! : null;
   const switchFor = (signIn: ProviderLoginSignIn | null): AdeCloudTileAction | null =>
-    signIn ? { kind: "switch", key: signIn.key, on: signIn.onForCloud, confirmOn: provider === "copilot" } : null;
-  // Why the GitHub login matters: never cut, at any width.
-  const repoLine: ProviderTileFact[] = provider === "copilot" ? [{ text: COPILOT_REPO_LINE, whole: true }] : [];
+    signIn ? { kind: "switch", key: signIn.key, on: signIn.onForCloud, confirmOn: false } : null;
+  const repoLine: ProviderTileFact[] = [];
   // The person's pick names a sign-in that left the account (the computer it
   // came from signed out of it, and no other copy of that account is left):
   // ADE Cloud can't use it, and the tile says so instead of going quiet.

@@ -253,7 +253,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   ai: {
     read: [
-      "getStatus", "jevDecide", "jevStatus", "getContinueAfterRestart", "getProviderMachineSettings", "getMachineUpdateTrack", "getOpenCodeRuntimeDiagnostics", "isOpenCodeInstalled", "museBinaryStatus", "pinnedToolStatus", "getProviderContextInventory", "antigravitySignInStatus", "cliLoginStatus", "listAccountProviderApiKeys", "listApiCredentials",
+      "getStatus", "jevDecide", "jevStatus", "getContinueAfterRestart", "getProviderMachineSettings", "getMachineUpdateTrack", "getOpenCodeRuntimeDiagnostics", "isOpenCodeInstalled", "museBinaryStatus", "pinnedToolStatus", "getProviderContextInventory", "antigravitySignInStatus", "copilotAccountsList", "copilotAccountsSignInRead", "cliLoginStatus", "listAccountProviderApiKeys", "listApiCredentials",
       "getApiCredential", "listApiKeys", "opencodeAuthMethods", "opencodeAccounts", "listHarnessRoutes",
       "piLoginProviders", "cursorAuthStatus", "listCursorCloudRepositories",
       "listCursorCloudAgents", "listCursorCloudRuns", "getCursorCloudLaneSecretNames",
@@ -262,7 +262,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     ],
     write: [
       "getCursorAgentUsage", "ensureMuseBinary", "pinnedToolDownload", "antigravitySignInStart", "antigravitySignInComplete",
-      "antigravitySignInCancel", "cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel",
+      "antigravitySignInCancel", "copilotAccountsReuseGithub", "copilotAccountsSignInStart", "copilotAccountsSetWhere", "copilotAccountsRemove", "copilotAccountsSetDefault", "cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel",
       "museSettings", "museSettingsClose",
       "acpProviderDiagnostics", "runAcpProviderDoctor", "saveAccountProviderApiKey", "setProviderApiKeyWhere", "testProviderApiKey", "storeApiCredential", "removeApiCredential",
       "verifyApiKeyConnection", "loadProviderModels", "verifyProviderSignIn", "storeApiKey", "deleteApiKey", "updateConfig", "setContinueAfterRestart", "setProviderMachineSettings",
@@ -1127,6 +1127,11 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "ai.antigravitySignInStart",
   "ai.antigravitySignInComplete",
   "ai.antigravitySignInCancel",
+  "ai.copilotAccountsReuseGithub",
+  "ai.copilotAccountsSignInStart",
+  "ai.copilotAccountsSetWhere",
+  "ai.copilotAccountsRemove",
+  "ai.copilotAccountsSetDefault",
   "ai.cliLoginCancel",
   "ai.opencodeOAuthCancel",
   "ai.piLoginCancel",

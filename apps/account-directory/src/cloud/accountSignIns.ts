@@ -105,7 +105,7 @@ function carriedKeysOf(keys: Array<{ kind?: unknown; key?: unknown }>): Map<stri
   for (const item of keys) {
     if (item.kind !== PROVIDER_LOGIN_KIND || typeof item.key !== "string") continue;
     const provider = item.key.split("/")[0] ?? "";
-    if (provider === "claude" || provider === "codex" || provider === "antigravity" || provider === "proxy") continue; // Retired copies cannot sign in here.
+    if (provider === "claude" || provider === "codex" || provider === "antigravity" || provider === "copilot" || provider === "proxy") continue; // Retired copies cannot sign in here.
     if (isProviderLoginProvider(provider)) byProvider.set(provider, [...(byProvider.get(provider) ?? []), item.key]);
   }
   return byProvider;
@@ -166,7 +166,7 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
   if (listed.ok) {
     const signInKeys = new Set(CLOUD_SIGN_INS.map((spec) => cloudSignInVaultKey(spec.id)));
     const apiStoreKeys = new Set<string>(["anthropic"]);
-    for (const provider of ["anthropic", "openai", "antigravity-gemini"]) signInKeys.add(providerKeyMetadataKey(provider));
+    for (const provider of ["anthropic", "openai", "antigravity-gemini", "copilot"]) signInKeys.add(providerKeyMetadataKey(provider));
     for (const spec of CLOUD_SIGN_INS) {
       const rows = cloudKeyApiStoreRows(spec.id);
       if (rows) {
@@ -242,7 +242,7 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
     const rows = cloudKeyApiStoreRows(id);
     // Match savedKeyToken on the computer. A unified scope exclusion
     // revokes Cloud use even if a legacy mirror is still readable.
-    const excluded = (id === "codex" || id === "antigravity") && rows && withheld.has(rows.own);
+    const excluded = (id === "codex" || id === "antigravity" || id === "copilot") && rows && withheld.has(rows.own);
     const hasApiStoreRow = rows ? (apiStoreFound.has(rows.cloud) || apiStoreFound.has(rows.own)) : false;
     return {
       id,
@@ -406,7 +406,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
 
   // Only old provider_login rows are removed here. Saved API keys have a separate lifecycle.
   let removedLegacyLogins = false;
-  if (request.method === "DELETE" && (id === "codex" || id === "antigravity")) {
+  if (request.method === "DELETE" && (id === "codex" || id === "antigravity" || id === "copilot")) {
     const listed = await readVaultKeyList(env, authorization, SCOPE, PROVIDER_LOGIN_KIND);
     const items = listed.ok ? listed.value : listed.reason === "no_route" ? await readItems(env, authorization) : null;
     if (!items) return unavailable();
@@ -470,7 +470,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       const value = JSON.stringify({
         keyUpdatedAt: row.updatedAt, keyRevision: row.keyRevision, keyVersion: crypto.randomUUID(),
         useWhenSignedOut, rejectedAt: null, rejectedReason: null,
-        label: id === "codex" ? "Codex" : "Antigravity", maskedTail: "••••" + cleaned.key.slice(-4),
+        label: id === "codex" ? "Codex" : id === "antigravity" ? "Antigravity" : "GitHub Copilot", maskedTail: "••••" + cleaned.key.slice(-4),
       });
       if (!await writeItem(env, authorization, { kind: KEY_KIND, key, value })) return unavailable();
     }

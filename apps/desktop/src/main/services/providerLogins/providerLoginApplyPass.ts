@@ -60,9 +60,7 @@ import { PROVIDER_LOGIN_VAULT_KIND, isOriginOf, loginContentHash, parseProviderL
 import type { ProviderLoginStateFile } from "./providerLoginState";
 import {
   OVERWRITE_SAFE,
-  GITHUB_LOGIN_KEY_ID,
   SAVED_KEYS,
-  accountGithubLogin,
   clearLocalSlotsForPlace,
   isAppliedShadowedByOsStore,
   isForChosenComputers,
@@ -293,7 +291,6 @@ export function createApplyPass(s: SyncShared) {
   /** The words for a pick in "Switched to <label>." (step 3d): the account's email, else the computer the sign-in came from. */
   function pickLabel(vault: ProviderLoginVault, key: string): string {
     if (key === "key") return "your saved key";
-    if (key === GITHUB_LOGIN_KEY_ID) return "your GitHub login";
     const row = vault.list(ACCOUNT_SCOPE_ALL).find((entry) => entry.kind === PROVIDER_LOGIN_VAULT_KIND && entry.key === key);
     const meta = row && !row.deleted ? metaFor(vault, row) : null;
     const email = meta?.account?.email?.trim();
@@ -345,7 +342,7 @@ export function createApplyPass(s: SyncShared) {
   function savedKeyToken(id: string, vault: ProviderLoginVault): string | null {
     // An explicit native scope supersedes legacy Cloud mirrors, including
     // when the user has removed Cloud from the scope.
-    const own = id === "codex" ? "openai" : id === "antigravity" ? "antigravity-gemini" : null;
+    const own = id === "codex" ? "openai" : id === "antigravity" ? "antigravity-gemini" : id === "copilot" ? "copilot" : null;
     if (own) {
       const rows = vault.list(ACCOUNT_SCOPE_ALL);
       const row = rows.find(item => item.kind === "provider_api_key" && item.key === own && !item.deleted);
@@ -478,10 +475,6 @@ export function createApplyPass(s: SyncShared) {
       if (wants.has(spec.provider)) continue;
       const token = savedKeyToken(spec.id, vault);
       if (token) wants.set(spec.provider, keyWant(spec.provider, spec.provider, spec.id, token));
-    }
-    if (setting.enabled && !wants.has("copilot")) {
-      const token = accountGithubLogin(vault);
-      if (token) wants.set("copilot", keyWant("copilot", "copilot", GITHUB_LOGIN_KEY_ID, token));
     }
     return wants;
   }
@@ -709,7 +702,7 @@ export function createApplyPass(s: SyncShared) {
     pickedBefore: string | null,
     noteSwitch: (provider: string, before: string | null, after: string) => void,
   ): boolean {
-    const token = want?.kind === "key" ? want.token : want ? copilotTokenOf(vault, want.key) : null;
+    const token = want?.kind === "key" ? want.token : null;
     if (!want || !token) {
       applyStates.set(place, { state: want ? "failed" : "none", key: want ? (want.kind === "key" ? "key" : want.key) : null });
       if (want) deps.logger.warn("provider_login.apply_failed", { provider: "copilot", place, reason: "nothing_to_write", code: null });
@@ -721,10 +714,9 @@ export function createApplyPass(s: SyncShared) {
       }
       return hadToken || Boolean(have);
     }
-    const github = want.kind === "key" && want.id === GITHUB_LOGIN_KEY_ID;
-    const pick = github ? GITHUB_LOGIN_KEY_ID : want.kind === "key" ? "key" : want.key;
+    const pick = want.kind === "key" ? "key" : want.key;
     const source = want.kind === "key" ? savedKeySource(want.id) : want.key;
-    applyStates.set(place, { state: want.kind === "key" && !github ? "key" : "applied", key: pick });
+    applyStates.set(place, { state: want.kind === "key" ? "key" : "applied", key: pick });
     const fresh = copilotCarriedHash() !== want.contentHash;
     if (!fresh && have?.source === source && have.contentHash === want.contentHash) return false;
     setCopilotCarriedToken({ token, hash: want.contentHash });
@@ -733,13 +725,6 @@ export function createApplyPass(s: SyncShared) {
     noteSwitch("copilot", pickedBefore, pick);
     deps.logger.info("provider_login.applied", { provider: "copilot", place, key: pick, accessOnly: false, renewalSafe: true });
     return fresh;
-  }
-
-  /** The GitHub token a carried Copilot sign-in holds (`parts.githubToken`), or null. Never logged. */
-  function copilotTokenOf(vault: ProviderLoginVault, key: string): string | null {
-    const payload = readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, key));
-    const token = payload?.provider === "copilot" ? payload.parts?.githubToken : null;
-    return typeof token === "string" && token ? token : null;
   }
 
   /**

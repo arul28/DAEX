@@ -18,6 +18,8 @@ import { PROVIDER_COMPUTER_PARAM, useSettingsMachineScope } from "../SettingsMac
 import { MachineAccountsView, useMachineAccounts, useMachineProviderKeys } from "./accounts/ProviderAccountsPanel";
 import { accountSignedOut } from "./accounts/accountPresentation";
 import { AntigravityAccounts, antigravityKeySummary, antigravityLoginSummary } from "./accounts/AntigravityAccounts";
+import { CopilotAccounts } from "./accounts/CopilotAccounts";
+import { copilotLoginSummary, useCopilotAccounts } from "./accounts/useCopilotAccounts";
 import { keyChoice } from "./accounts/keyChoice";
 import { useAntigravitySignIn } from "./accounts/useAntigravitySignIn";
 import { subscribeProviderAccounts } from "./accounts/useProviderInstances";
@@ -63,6 +65,9 @@ function computerSummary(provider: MachineFirstSettingsProvider, computer: SignI
     return machineLogins(provider, read.instances, null).text;
   }
   const own = read.status.providers.find((entry) => entry.provider === provider)?.ownLogin;
+  if (provider === "copilot") {
+    return own ? (own.signedIn ? (own.account ? `@${own.account}` : "Signed in") : "Not signed in") : "Unknown";
+  }
   // An older DAEX there does not say.
   return own ? antigravityLoginSummary({ ...own, accountEmail: own.account }) : "Unknown";
 }
@@ -258,6 +263,9 @@ export function MachineProviderBody({ descriptor, ctx }: { descriptor: ProviderD
   if (isProviderInstanceProvider(descriptor.id)) {
     return <MultiAccountMachineProviderBody descriptor={descriptor} provider={descriptor.id} ctx={ctx} />;
   }
+  if (descriptor.id === "copilot") {
+    return <CopilotMachineProviderBody descriptor={descriptor} ctx={ctx} />;
+  }
   return <AntigravityMachineProviderBody descriptor={descriptor} ctx={ctx} />;
 }
 
@@ -348,6 +356,40 @@ function AntigravityMachineProviderBody({ descriptor, ctx }: { descriptor: Provi
   return (
     <>
       <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineFirst={<AntigravityAccounts signIn={signIn} keys={keys} onChanged={refresh} />} />
+    </>
+  );
+}
+
+function CopilotMachineProviderBody({ descriptor, ctx }: { descriptor: ProviderDescriptor; ctx: ProvidersViewContext }) {
+  const { pin, machineId } = useSettingsMachineScope();
+  const { refreshStatus } = ctx.actions;
+  const refresh = useCallback(() => void refreshStatus({ force: true, silent: true, refreshProvider: "copilot" }), [refreshStatus]);
+  const flow = useCopilotAccounts({ pin, onChanged: refresh });
+  const keys = useMachineProviderKeys("copilot");
+  const check = ctx.signInChecks.copilot;
+  const { reload } = flow;
+  useEffect(() => {
+    if (check) void reload(true);
+  }, [check, reload]);
+
+  const report = useContext(ReportSummary);
+  const baseSummary = flow.snapshot ? copilotLoginSummary(flow.snapshot) : null;
+  const keyHere = keys.saved?.here === true;
+  const summary = baseSummary === "Not signed in" && keyHere
+    ? (keys.saved?.rejectedAt ? "Key rejected" : keys.saved?.useWhenSignedOut ? "Copilot token" : "Not signed in")
+    : baseSummary;
+  useEffect(() => {
+    if (!summary || !report) return;
+    report({ id: machineId, text: summary });
+    return () => report(null);
+  }, [machineId, report, summary]);
+  return (
+    <>
+      <ProviderDetailsBody
+        descriptor={descriptor}
+        ctx={ctx}
+        machineFirst={<CopilotAccounts flow={flow} keys={keys} onChanged={refresh} />}
+      />
     </>
   );
 }

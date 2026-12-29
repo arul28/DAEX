@@ -4115,6 +4115,58 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       const { cancelAntigravitySignIn } = await import("../ai/antigravitySignIn");
       return cancelAntigravitySignIn({ flowId: requireNonEmptyString(args?.flowId, "flowId") });
     },
+    copilotAccountsList: async (args?: { force?: boolean }) => {
+      const { getCopilotMachineAccountsSnapshot } = await import("../ai/copilotAccountAuth");
+      return getCopilotMachineAccountsSnapshot({ force: args?.force === true });
+    },
+    copilotAccountsReuseGithub: async () => {
+      const { reuseConnectedGithubForCopilot } = await import("../ai/copilotAccountAuth");
+      const result = await reuseConnectedGithubForCopilot();
+      invalidateReadiness("copilot");
+      return result;
+    },
+    copilotAccountsSignInStart: async (args?: { client?: "desktop" | "web" | "ios" | "cli"; returnTo?: string }) => {
+      const { startCopilotGithubSignIn } = await import("../ai/copilotAccountAuth");
+      const clientKind = args?.client === "web" || args?.client === "ios" || args?.client === "cli" ? args.client : "desktop";
+      return startCopilotGithubSignIn(clientKind, typeof args?.returnTo === "string" ? args.returnTo : undefined);
+    },
+    copilotAccountsSignInRead: async (args?: { signInId?: string }) => {
+      const { readCopilotGithubSignIn } = await import("../ai/copilotAccountAuth");
+      const result = await readCopilotGithubSignIn(requireNonEmptyString(args?.signInId, "signInId"));
+      if (result.status === "done") invalidateReadiness("copilot");
+      return result;
+    },
+    copilotAccountsSetWhere: async (args?: { githubUserId?: number; where?: import("../../../shared/whereScope").WhereScope }) => {
+      const { setCopilotGithubAccountWhere } = await import("../ai/copilotAccountAuth");
+      const githubUserId = typeof args?.githubUserId === "number" && Number.isSafeInteger(args.githubUserId) && args.githubUserId > 0
+        ? args.githubUserId
+        : null;
+      if (githubUserId == null || !args?.where) throw new Error("githubUserId and where are required.");
+      const result = await setCopilotGithubAccountWhere(githubUserId, args.where);
+      invalidateReadiness("copilot");
+      return result;
+    },
+    copilotAccountsRemove: async (args?: { githubUserId?: number }) => {
+      const { removeCopilotGithubAccount } = await import("../ai/copilotAccountAuth");
+      const githubUserId = typeof args?.githubUserId === "number" && Number.isSafeInteger(args.githubUserId) && args.githubUserId > 0
+        ? args.githubUserId
+        : null;
+      if (githubUserId == null) throw new Error("githubUserId is required.");
+      const result = await removeCopilotGithubAccount(githubUserId);
+      invalidateReadiness("copilot");
+      return result;
+    },
+    copilotAccountsSetDefault: async (args?: { githubUserId?: number | null }) => {
+      const { setCopilotDefaultGithubUserId, getCopilotMachineAccountsSnapshot } = await import("../ai/copilotAccountAuth");
+      const githubUserId = args?.githubUserId == null
+        ? null
+        : typeof args.githubUserId === "number" && Number.isSafeInteger(args.githubUserId) && args.githubUserId > 0
+          ? args.githubUserId
+          : null;
+      setCopilotDefaultGithubUserId(githubUserId);
+      invalidateReadiness("copilot");
+      return getCopilotMachineAccountsSnapshot();
+    },
     // An agent CLI's own sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi) on
     // THIS machine: ADE's pinned copy runs here in a private PTY, and the
     // result is the login it saved here. The person's to start (Settings).

@@ -1516,6 +1516,27 @@ export class BrowserAccountClient {
   }
 
   /**
+   * Account-directory calls for GitHub Copilot multi-account OAuth, using this
+   * browser's own account session (zero-wake: never requires waking a Cloud VM).
+   * Never exposes `/github/copilot/token` to the browser.
+   */
+  async copilotGithubRequest(request: {
+    method: "GET" | "POST" | "PUT" | "DELETE";
+    path: string;
+    body?: Record<string, unknown>;
+  }): Promise<{ status: number; body: unknown }> {
+    const [pathname] = request.path.split("?");
+    const allowed = (request.method === "GET" && pathname === "/github/copilot/accounts")
+      || (request.method === "POST" && pathname === "/github/copilot/accounts/reuse-github")
+      || (request.method === "POST" && pathname === "/github/copilot/sign-in")
+      || (request.method === "GET" && /^\/github\/copilot\/sign-in\/gc_[0-9a-f]{32}$/.test(pathname ?? ""))
+      || (request.method === "PUT" && /^\/github\/copilot\/accounts\/\d+\/where$/.test(pathname ?? ""))
+      || (request.method === "DELETE" && /^\/github\/copilot\/accounts\/\d+$/.test(pathname ?? ""));
+    if (!allowed) throw new Error(encodeCodedErrorMessage("invalid_args", "That account call is not allowed here."));
+    return await this.allowedDirectoryRequest(request);
+  }
+
+  /**
    * One ADE Cloud call with this browser's own account token: the account's
    * access and plan reads, and the plan and billing calls (Stripe's checkout,
    * the billing portal, the free plan's card, extra hours and disk, a plan's
@@ -1666,7 +1687,7 @@ export class BrowserAccountClient {
 
   /** A directory call whose path the caller already checked; one retry after a 401. */
   private async allowedDirectoryRequest(request: {
-    method: "GET" | "POST" | "DELETE";
+    method: "GET" | "POST" | "PUT" | "DELETE";
     path: string;
     body?: Record<string, unknown>;
   }, options: { timeoutMs?: number } = {}): Promise<{ status: number; body: unknown }> {

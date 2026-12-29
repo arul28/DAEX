@@ -59,8 +59,8 @@ import {
 } from "./attentionShared";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../account-directory/src/whereScope";
 import {
-  ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED, PROXY_LOGIN_CARRY_RETIRED,
-  isRetiredAntigravitySignIn, isRetiredClaudeSignIn, isRetiredCodexSignIn, isRetiredLoginCopy, isRetiredProxySignIn,
+  ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED, COPILOT_LOGIN_CARRY_RETIRED, PROXY_LOGIN_CARRY_RETIRED,
+  isRetiredAntigravitySignIn, isRetiredClaudeSignIn, isRetiredCodexSignIn, isRetiredCopilotSignIn, isRetiredLoginCopy, isRetiredProxySignIn,
 } from "../../desktop/src/shared/cloudSignIns";
 import { reportRelayFailure } from "./sentry";
 import {
@@ -363,6 +363,7 @@ function checkWriteItem(value: unknown): ItemVerdict {
   if (isRetiredClaudeSignIn(kind, key)) return { ok: false, reason: CLAUDE_PASS_RETIRED };
   if (isRetiredAntigravitySignIn(kind, key)) return { ok: false, reason: ANTIGRAVITY_LOGIN_CARRY_RETIRED };
   if (isRetiredCodexSignIn(kind, key)) return { ok: false, reason: CODEX_LOGIN_CARRY_RETIRED };
+  if (isRetiredCopilotSignIn(kind, key)) return { ok: false, reason: COPILOT_LOGIN_CARRY_RETIRED };
   if (isRetiredProxySignIn(kind, key)) return { ok: false, reason: PROXY_LOGIN_CARRY_RETIRED };
   const plaintext = typeof value.value === "string" ? value.value : "";
   if (!plaintext) return { ok: false, reason: "empty value" };
@@ -926,7 +927,7 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     const key = isRecord(value) ? parseItemKey(value.key) : null;
     // Manage and Use here can change a native default without resending its value.
     const nativeKey = scope === "all" && kind === "provider_api_key"
-      && (key === "anthropic" || key === "openai" || key === "antigravity-gemini");
+      && (key === "anthropic" || key === "openai" || key === "antigravity-gemini" || key === "copilot");
     const isProviderLogin = kind === "provider_login";
     const isIntegration = kind === "integration";
     const isMcpSecret = kind === "secret" && key !== null && key.startsWith("mcp/");

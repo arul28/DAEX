@@ -19,6 +19,7 @@ const labels = {
   anthropic: "Claude Code",
   openai: "Codex",
   "antigravity-gemini": "Antigravity",
+  copilot: "GitHub Copilot",
 };
 
 function isNative(provider: unknown): provider is NativeKeyProvider {
@@ -141,8 +142,13 @@ async function changed(account: Account, provider: NativeKeyProvider, where: Whe
   }
   const { noteProviderLoginChanged } = await import("./providerLoginChanged");
   account.checkOwner();
-  noteProviderLoginChanged(provider === "anthropic" ? "claude" : provider === "openai" ? "codex" : "antigravity",
-    { refreshModels: false, restart: false });
+  noteProviderLoginChanged(
+    provider === "anthropic" ? "claude"
+      : provider === "openai" ? "codex"
+        : provider === "copilot" ? "copilot"
+          : "antigravity",
+    { refreshModels: false, restart: false },
+  );
   notifyProviderLoginsChanged();
   return summary;
 }
@@ -150,7 +156,10 @@ async function changed(account: Account, provider: NativeKeyProvider, where: Whe
 /** Dedicated Cloud rows take precedence over the shared default at launch.
  * Also retire the older integration row so migration cannot recreate them. */
 async function removeRows(account: Account, provider: NativeKeyProvider, includeDefault: boolean): Promise<boolean> {
-  const cloudId = provider === "openai" ? "codex" : provider === "antigravity-gemini" ? "antigravity" : null;
+  const cloudId = provider === "openai" ? "codex"
+    : provider === "antigravity-gemini" ? "antigravity"
+      : provider === "copilot" ? "copilot"
+        : null;
   const legacyKey = cloudId ? cloudSignInVaultKey(cloudId) : null;
   const targets = (await accountRows(account)).filter(row => {
     if (row.deleted) return false;

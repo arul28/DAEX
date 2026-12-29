@@ -1391,6 +1391,17 @@ import type {
   SurfaceStreamTicket,
   SurfaceStreamTarget,
 } from "../shared/types/surfaceStream";
+import type {
+  CopilotAccountsRemoveArgs,
+  CopilotAccountsSetDefaultArgs,
+  CopilotAccountsSetWhereArgs,
+  CopilotAccountsSignInReadArgs,
+  CopilotAccountsSignInStartArgs,
+  CopilotGithubAccountsResponse,
+  CopilotGithubSignInReadResponse,
+  CopilotGithubSignInStartResponse,
+  CopilotMachineAccountsSnapshot,
+} from "../shared/types/copilotAccounts";
 import type { WorkToolShowAck, WorkToolShowRequest } from "../shared/types/workToolShow";
 import type {
   ToolHold,
@@ -2186,6 +2197,14 @@ declare global {
         /** Forward a pasted 127.0.0.1 return URL to that machine's agent. */
         antigravitySignInComplete?: (args: AntigravitySignInCompleteArgs, pin?: OpenProjectBinding | null) => Promise<AntigravitySignInState>;
         antigravitySignInCancel?: (args: AntigravitySignInCancelArgs, pin?: OpenProjectBinding | null) => Promise<AntigravitySignInState>;
+        /** GitHub Copilot multi-account OAuth across computers and DAEX Cloud. */
+        copilotAccountsList?: (args?: { force?: boolean }, pin?: OpenProjectBinding | null) => Promise<CopilotMachineAccountsSnapshot>;
+        copilotAccountsReuseGithub?: (pin?: OpenProjectBinding | null) => Promise<CopilotGithubAccountsResponse>;
+        copilotAccountsSignInStart?: (args?: CopilotAccountsSignInStartArgs, pin?: OpenProjectBinding | null) => Promise<CopilotGithubSignInStartResponse>;
+        copilotAccountsSignInRead?: (args: CopilotAccountsSignInReadArgs, pin?: OpenProjectBinding | null) => Promise<CopilotGithubSignInReadResponse>;
+        copilotAccountsSetWhere?: (args: CopilotAccountsSetWhereArgs, pin?: OpenProjectBinding | null) => Promise<CopilotGithubAccountsResponse>;
+        copilotAccountsRemove?: (args: CopilotAccountsRemoveArgs, pin?: OpenProjectBinding | null) => Promise<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }>;
+        copilotAccountsSetDefault?: (args: CopilotAccountsSetDefaultArgs, pin?: OpenProjectBinding | null) => Promise<CopilotMachineAccountsSnapshot>;
         /**
          * An agent CLI's own sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi)
          * on the machine `pin` names: ADE's copy of the CLI runs there in a

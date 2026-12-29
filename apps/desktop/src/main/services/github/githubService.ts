@@ -9,6 +9,9 @@ import {
 } from "../../../shared/github/githubAppGrant";
 
 import { createGithubAccountAppCredential } from "./githubAccountAppCredential";
+import { configureCopilotAccountAuth, invalidateCopilotAccountAuthCache } from "../ai/copilotAccountConfig";
+import { isCloudComputerRuntime } from "./accountGithubTokenItem";
+import { readLocalAdeDir, readLocalMachineKey } from "../account/localMachineIdentity";
 import { GITHUB_CLI_SIGN_IN_REQUIRED, githubCliCredentialInventory } from "./githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "./githubSessionEnv";
 import type { createGithubOriginReader } from "./gitConfigOrigin";
@@ -743,9 +746,19 @@ export function createGithubService(host: GithubServiceHost) {
       const previous = lastAccountAppToken;
       lastAccountAppToken = accountApp.lastToken();
       credentialsChanged("app", [previous, lastAccountAppToken]);
+      invalidateCopilotAccountAuthCache();
       notifyAppUserAuthChanged();
     },
   });
+  if (getAccountAccessToken && getAccountDirectoryBaseUrl) {
+    configureCopilotAccountAuth({
+      getBaseUrl: getAccountDirectoryBaseUrl,
+      getBearerToken: getAccountAccessToken,
+      getMachineKey: () => readLocalMachineKey(),
+      isCloud: () => isCloudComputerRuntime(),
+      getAdeDir: () => readLocalAdeDir(),
+    });
+  }
   // --- end account_app
 
   /** Tells the owner the App credential changed, without letting it fail a call. */

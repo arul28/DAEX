@@ -29,7 +29,7 @@ import { TerminalSignInSheet } from "../TerminalSignInSheet";
 import { connectionKeyFor, providerSignIn } from "../providerSignInCommands";
 import type { ProviderTileAction } from "../ProviderTileView";
 import type { ProviderDescriptor } from "../types";
-import { COPILOT_REPO_LINE, accountUnreadable, type AdeCloudTile } from "./adeCloudSignInModel";
+import { accountUnreadable, type AdeCloudTile } from "./adeCloudSignInModel";
 import { confirmRemoveSignIn, confirmUseOnCloud, type RunWrite } from "./signInWrites";
 import {
   inUseCard,
@@ -242,7 +242,6 @@ export function AdeCloudProviderPage({
                 {showOlder ? "Hide older sign-ins" : `${olderCount} older ${olderCount === 1 ? "sign-in" : "sign-ins"}`}
               </button>
             ) : null}
-            {provider === "copilot" && cardCount > 0 ? <span style={noteStyle}>{COPILOT_REPO_LINE}</span> : null}
             {provider === "pi" ? <span style={noteStyle}>Pi's Claude sign-in stays on each computer.</span> : null}
           </div>
         </section>

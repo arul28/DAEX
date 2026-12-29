@@ -45,6 +45,8 @@ func fallbackCloudCatalogProvider(for providerId: String) -> CloudCatalogProvide
     return CloudCatalogProvider(provider: "codex", label: "Codex", remoteSignIn: "terminal", defaultModelId: nil, models: [])
   case "antigravity":
     return CloudCatalogProvider(provider: "antigravity", label: "Antigravity", remoteSignIn: "terminal", defaultModelId: nil, models: [])
+  case "copilot":
+    return CloudCatalogProvider(provider: "copilot", label: "GitHub Copilot", remoteSignIn: "device", defaultModelId: nil, models: [])
   default:
     return CloudCatalogProvider(provider: providerId, label: workProviderSignInLabel(providerId), remoteSignIn: "device", defaultModelId: nil, models: [])
   }
@@ -59,6 +61,7 @@ func cloudApiKeyCardState(
   awakeCount: Int,
   awakeSubscriptionSignedIn: [String: Bool],
   isAntigravity: Bool,
+  isCopilot: Bool = false,
   useWhenSignedOut: Bool = true,
   isRejected: Bool = false
 ) -> (activeBadge: String?, statusNote: String) {
@@ -69,20 +72,24 @@ func cloudApiKeyCardState(
   if awakeSubscriptionSignedIn.values.contains(false) {
     return (
       "New chats",
-      isAntigravity
-        ? "Used on cloud computers without a Google sign-in."
-        : "Used on cloud computers without a subscription sign-in."
+      isCopilot
+        ? "Used on cloud computers without a GitHub sign-in."
+        : isAntigravity
+          ? "Used on cloud computers without a Google sign-in."
+          : "Used on cloud computers without a subscription sign-in."
     )
   }
   if awakeCount > 0, !awakeSubscriptionSignedIn.isEmpty, awakeSubscriptionSignedIn.values.allSatisfy({ $0 }) {
     return (
       nil,
-      isAntigravity
-        ? "Google sign-ins on your awake cloud computers take priority."
-        : "Subscription sign-ins on your awake cloud computers take priority."
+      isCopilot
+        ? "GitHub sign-ins take priority."
+        : isAntigravity
+          ? "Google sign-ins on your awake cloud computers take priority."
+          : "Subscription sign-ins on your awake cloud computers take priority."
     )
   }
-  return (nil, "Used where no account is signed in.")
+  return (nil, isCopilot ? "Used where no GitHub account is signed in." : "Used where no account is signed in.")
 }
 
 /// Top-of-tab API key section for `DAEX Cloud` across all three upgraded
@@ -152,13 +159,13 @@ struct SettingsCloudNativeApiKeySection: View {
                 }
               )
             }
-        } else if providerId == "codex" || providerId == "antigravity" {
+        } else if providerId == "codex" || providerId == "antigravity" || providerId == "copilot" {
           SettingsCloudProviderAccess(
             syncService: syncService,
             provider: catalogProvider ?? fallbackCloudCatalogProvider(for: providerId)
           )
         } else {
-          ADESettingsSection(Self.title, hint: Self.hint, symbol: "key.fill", tint: .amber) {
+          ADESettingsSection(sectionTitle, hint: sectionHint, symbol: "key.fill", tint: .amber) {
             ADESettingsRows {
               ADESettingsRow(
                 title: nativeProvider.keyName,
@@ -180,12 +187,18 @@ struct SettingsCloudNativeApiKeySection: View {
 
   static let hint = "One key for all your cloud computers."
 
+  private var isCopilot: Bool { providerId == "copilot" }
+  private var sectionTitle: String { isCopilot ? "Copilot token" : Self.title }
+  private var sectionHint: String {
+    isCopilot ? "One fine-grained token for all your cloud computers." : Self.hint
+  }
+
   @ViewBuilder
   private func unifiedSection(_ nativeProvider: NativeApiKeyProvider, host: ProviderAccountsHost) -> some View {
     let summary = apiKeys.summary(for: nativeProvider)?.keyInUse(isCloud: true)
     ADESettingsSection(
-      Self.title,
-      hint: Self.hint,
+      sectionTitle,
+      hint: sectionHint,
       symbol: "key.fill",
       tint: .amber
     ) {
@@ -194,7 +207,7 @@ struct SettingsCloudNativeApiKeySection: View {
       }
       ADESettingsRows {
         if apiKeys.loading && !apiKeys.loaded {
-          ADESettingsLoadingRow(title: "Checking saved API keys…")
+          ADESettingsLoadingRow(title: isCopilot ? "Checking saved Copilot token…" : "Checking saved API keys…")
         } else if let summary {
           let whereLabel = summary.whereScope.providerKeyWhereSummary(machines: machineOptions)
           if summary.availableOnCloud {
@@ -203,6 +216,7 @@ struct SettingsCloudNativeApiKeySection: View {
               awakeCount: awakeCloudCount,
               awakeSubscriptionSignedIn: awakeSubscriptionSignedIn,
               isAntigravity: nativeProvider == .antigravityGemini,
+              isCopilot: nativeProvider == .copilot,
               useWhenSignedOut: summary.useWhenSignedOut,
               isRejected: summary.isRejected
             )
@@ -243,9 +257,9 @@ struct SettingsCloudNativeApiKeySection: View {
         } else {
           ADESettingsRow(
             title: "No \(nativeProvider.keyName)",
-            hint: "Used on cloud computers without a sign-in."
+            hint: isCopilot ? "Used on cloud computers without a GitHub account." : "Used on cloud computers without a sign-in."
           ) {
-            Button("Add API key") { keySheetMode = .add }
+            Button(isCopilot ? "Add token" : "Add API key") { keySheetMode = .add }
               .buttonStyle(ADEKitButtonStyle())
               .disabled(apiKeys.busy)
           }
@@ -287,8 +301,10 @@ struct SettingsProviderCloudComputers: View {
   }
 
   let syncService: SyncService
-  /// Nil for Antigravity, which keeps one sign-in on each computer.
+  /// Nil for Antigravity and Copilot (single-account / OAuth shell).
   let provider: ProviderAccountProvider?
+  /// True when rendering the GitHub Copilot Cloud computers section.
+  var isCopilot = false
   /// Antigravity's sheet, held by the page.
   var antigravityRoute: Binding<AntigravitySheetRoute?> = .constant(nil)
   var machineOptions: [IntegrationMachineOption] = []
@@ -313,12 +329,13 @@ struct SettingsProviderCloudComputers: View {
   @State private var wakeTask: Task<Void, Never>?
 
   private func canWake(_ computer: CloudServerInstance) -> Bool {
-    provider == nil && computer.isResting && computer.machineKey != nil && computer.unavailable == nil
+    provider == nil && !isCopilot && computer.isResting && computer.machineKey != nil && computer.unavailable == nil
       && !computer.signedOut && !computer.pastDue && !computer.isUpdating && !computer.macStopping && !computer.isStopping
   }
 
   private func supported(_ host: ProviderAccountsHost) -> Bool {
-    provider == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) : host.supportsProviderAccounts
+    if isCopilot { return true }
+    return provider == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) : host.supportsProviderAccounts
   }
 
   private static func name(_ computer: CloudServerInstance) -> String {
@@ -365,7 +382,7 @@ struct SettingsProviderCloudComputers: View {
     let picked = groups.awake.first { $0.id == selected?.instance && $0.machineKey == selected?.machine }
     ADESettingsSection(
       "Cloud computers",
-      hint: "Each has its own \(provider?.title ?? "Antigravity") sign-in.",
+      hint: isCopilot ? "Uses your GitHub accounts above automatically." : "Each has its own \(provider?.title ?? "Antigravity") sign-in.",
       symbol: "cloud",
       tint: .violet,
       trailing: {
@@ -417,7 +434,18 @@ struct SettingsProviderCloudComputers: View {
         if !failed && (host == nil || host.map(supported) == false) {
           accountControls(computer)
         }
-        if provider == nil {
+        if isCopilot {
+          CopilotAccountsSection(
+            machineName: name,
+            machineKey: IntegrationWhereScope.cloudKey,
+            isCloudOverview: false,
+            isCloudComputer: true,
+            host: host,
+            machineOptions: options,
+            onChanged: onChanged
+          )
+          .id(selected.machine)
+        } else if provider == nil {
           if machine != nil, host.map(supported) != false {
             AntigravityComputerSection(
               machineName: name,
@@ -455,7 +483,7 @@ struct SettingsProviderCloudComputers: View {
     }
     .onChange(of: reading) { _, isReading in
       if !isReading && !sleepingCollapseInitialized {
-        sleepingExpanded = !groupCloudComputers(computers).sleepingCollapsedByDefault
+        sleepingExpanded = isCopilot ? false : !groupCloudComputers(computers).sleepingCollapsedByDefault
         sleepingCollapseInitialized = true
       }
     }

@@ -57,16 +57,21 @@ One setting has one home. Another page may link to it with
 | `android` | Android emulators | The Android SDK and emulators on one computer. | `machine` |
 | `advanced` | Repair & reset | The background service, the command line, reports, database copies and reset. | `machine` |
 
-**Claude Code** (`agents.provider.claude`), **Codex** (`agents.provider.codex`)
-and **Antigravity** (`agents.provider.antigravity`) show sign-ins per computer.
+**Claude Code** (`agents.provider.claude`), **Codex** (`agents.provider.codex`),
+**Antigravity** (`agents.provider.antigravity`) and **GitHub Copilot**
+(`agents.provider.copilot`) use the per-computer Settings shell.
 Desktop and web select one computer above Accounts
 (`?on=<machineId>`). Its accounts, chat routing and settings stay together.
 AI sign-ins links here with the computer selected. For remote, Cloud and web
 sign-ins, Claude and Codex open a private terminal on the target. Antigravity
-uses a Google link and pasted code there and on iOS. On local Desktop, Codex
-and Antigravity use a browser callback. Older DAEX Cloud Claude or Codex links select
-`?on=cloud`. Only awake cloud computers load account controls. Sleeping
-computers stay asleep. iOS also lets the person choose the target computer.
+uses a Google link and pasted code there and on iOS. GitHub Copilot uses
+multi-account GitHub OAuth (`DAEX for Copilot` and 1-click reuse of connected
+`DAEX for GitHub`) scoped via `WhereScope` across all computers and DAEX Cloud,
+plus an optional fine-grained `Copilot token` and a local device-code fallback.
+On local Desktop, Codex and Antigravity use a browser callback. Older DAEX Cloud
+Claude or Codex links select `?on=cloud`. Only awake cloud computers load
+account controls. Sleeping computers stay asleep. iOS also lets the person
+choose the target computer.
 
 ## Shape of a page
 

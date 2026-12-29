@@ -3,6 +3,7 @@ import type {
   ElicitationResult,
   ExitPlanModeRequest,
   ExitPlanModeResult,
+  GitHubTokenProviderResult,
   PermissionDecisionContext,
   PermissionRequest,
   PermissionRequestResult,
@@ -11,10 +12,16 @@ import type {
 } from "@microsoft/copilot-sdk";
 import type { AgentChatCopilotAutoTier, AgentChatCopilotContextTier } from "../../../shared/types/chat";
 
+export type CopilotSdkGithubAuth =
+  | { mode: "logged_in" }
+  | { mode: "token"; token: string }
+  | { mode: "session_provider"; accountKey: string };
+
 export type CopilotSdkWorkerInit = {
   cliPath: string;
   baseDirectory: string;
   baseEnv: NodeJS.ProcessEnv;
+  githubAuth?: CopilotSdkGithubAuth;
 };
 
 export type CopilotSdkAttachment =
@@ -45,6 +52,8 @@ export type CopilotSdkSessionConfig = {
   permissionMode?: string;
   /** Context use (0–1) at which Copilot starts compacting in the background; its default otherwise. */
   backgroundCompactionThreshold?: number;
+  /** Acquire rotating per-session GitHub tokens from the parent process via `github_token_request`. */
+  useSessionTokenProvider?: boolean;
   utility?: boolean;
 };
 
@@ -182,6 +191,8 @@ export type CopilotSdkWorkerRequest =
   | { type: "respond_elicitation"; requestId: string; payload: { waiterId: string; result: ElicitationResult; byPerson?: boolean } }
   /** Carries a shell password: the worker hands it to Copilot and logs nothing of it. */
   | { type: "respond_shell_auth"; requestId: string; payload: { waiterId: string; result: ShellAuthenticationResponse } }
+  /** Carries a short-lived rotating GitHub token (`ghu_`): never logged. */
+  | { type: "respond_github_token"; requestId: string; payload: { waiterId: string; result: GitHubTokenProviderResult } }
   | { type: "utility"; requestId: string; payload: CopilotSdkUtilityRequest };
 
 export type CopilotSdkWorkerResponse =
@@ -196,11 +207,13 @@ export type CopilotSdkWorkerResponse =
   | { type: "elicitation_request"; chatId: string; waiterId: string; request: unknown }
   /** What asked (program, prompt, input kind, command, cwd); never an answer. */
   | { type: "shell_auth_request"; chatId: string; waiterId: string; request: unknown }
+  /** Runtime requesting initial or refreshed GitHub OAuth token for this session. */
+  | { type: "github_token_request"; chatId: string; waiterId: string; request: { host?: string; sessionId?: string; reason?: string } }
   /** Copilot no longer needs that answer (the command ended or timed out): close its card. */
   | { type: "shell_auth_cancelled"; chatId: string; waiterId: string }
   | { type: "log"; level: "debug" | "info" | "warn" | "error"; message: string; detail?: unknown };
 
-export type CopilotSdkWaiterType = "permission_request" | "exit_plan_request" | "user_input_request" | "mcp_auth_request" | "auto_mode_switch_request" | "elicitation_request" | "shell_auth_request";
+export type CopilotSdkWaiterType = "permission_request" | "exit_plan_request" | "user_input_request" | "mcp_auth_request" | "auto_mode_switch_request" | "elicitation_request" | "shell_auth_request" | "github_token_request";
 
 /**
  * Per waiter: the request that carries ADE's answer back to the worker, and the
@@ -216,6 +229,7 @@ export const COPILOT_SDK_WAITERS = {
   elicitation_request: { respondType: "respond_elicitation", payloadKey: "result", fallback: { action: "cancel" } },
   // Nobody to answer: the program that asked fails instead of waiting.
   shell_auth_request: { respondType: "respond_shell_auth", payloadKey: "result", fallback: { action: "cancel" } },
+  github_token_request: { respondType: "respond_github_token", payloadKey: "result", fallback: { kind: "cancelled" } },
 } as const satisfies Record<
   CopilotSdkWaiterType,
   { respondType: CopilotSdkWorkerRequest["type"]; payloadKey: "result" | "response"; fallback: unknown }

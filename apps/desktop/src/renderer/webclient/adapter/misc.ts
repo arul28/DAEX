@@ -1,3 +1,15 @@
+import type {
+  CopilotAccountsRemoveArgs,
+  CopilotAccountsSetDefaultArgs,
+  CopilotAccountsSetWhereArgs,
+  CopilotAccountsSignInReadArgs,
+  CopilotAccountsSignInStartArgs,
+  CopilotGithubAccountsResponse,
+  CopilotGithubSignInReadResponse,
+  CopilotGithubSignInStartResponse,
+  CopilotMachineAccountsSnapshot,
+} from "../../../shared/types/copilotAccounts";
+import type { BrowserAccountClient } from "../account/client";
 import type { WorkToolShowAck, WorkToolShowRequest } from "../../../shared/types/workToolShow";
 import { markExpected } from "../../../shared/expectedError";
 import { WEB_PASSWORDS_SENTENCE } from "../../../shared/adeCloud/accountCalls";
@@ -160,7 +172,10 @@ const MUSE_BINARY_STATUS_UNAVAILABLE: MuseBinaryStatus = {
   error: null,
 };
 
-export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
+export function createMiscNamespaces(
+  infra: AdapterInfra,
+  accountClient?: Pick<BrowserAccountClient, "copilotGithubRequest">,
+): MiscNamespaces {
   const { client, commands, events, localState, state } = infra;
 
   // A read carries a fallback; a mutation has none — its fallback could never
@@ -841,6 +856,119 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     antigravitySignInCancel: async (args: AntigravitySignInCancelArgs, pin?: RuntimePinArg) => {
       resolveWebPinScope("ai.antigravitySignInCancel", pin, infra);
       return await call<AntigravitySignInState | null>("ai.antigravitySignInCancel", args, null, false);
+    },
+    copilotAccountsList: async (args?: { force?: boolean }, pin?: RuntimePinArg): Promise<CopilotMachineAccountsSnapshot> => {
+      // If pinned to an online machine that exposes `ai.copilotAccountsList`,
+      // ask it so we also get its local `copilot login` & default selection.
+      if (pin && commands.hasAction("ai.copilotAccountsList")) {
+        try {
+          resolveWebPinScope("ai.copilotAccountsList", pin, infra);
+          return await providerRead<CopilotMachineAccountsSnapshot>("ai.copilotAccountsList", args ?? {});
+        } catch {
+          // Fall through to direct account-directory read (zero-wake safe).
+        }
+      }
+      if (!accountClient) {
+        return {
+          accounts: [],
+          reusableGithubApp: null,
+          copilotAppConfigured: false,
+          defaultGithubUserId: null,
+          localCopilotLogin: null,
+          localGhLogin: null,
+          accountReachable: false,
+        };
+      }
+      const query = !pin ? "?isCloud=true" : "";
+      const response = await accountClient.copilotGithubRequest({
+        method: "GET",
+        path: `/github/copilot/accounts${query}`,
+      });
+      if (response.status < 200 || response.status >= 300 || !response.body || typeof response.body !== "object") {
+        const msg = (response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not load Copilot accounts.";
+        return {
+          accounts: [],
+          reusableGithubApp: null,
+          copilotAppConfigured: false,
+          defaultGithubUserId: null,
+          localCopilotLogin: null,
+          localGhLogin: null,
+          accountReachable: false,
+          error: msg,
+        };
+      }
+      const data = response.body as CopilotGithubAccountsResponse;
+      return {
+        ...data,
+        defaultGithubUserId: null,
+        localCopilotLogin: null,
+        localGhLogin: null,
+        accountReachable: true,
+      };
+    },
+    copilotAccountsReuseGithub: async (): Promise<CopilotGithubAccountsResponse> => {
+      if (!accountClient) throw new Error("Sign in to DAEX first.");
+      const response = await accountClient.copilotGithubRequest({
+        method: "POST",
+        path: "/github/copilot/accounts/reuse-github",
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not enable connected GitHub account.");
+      }
+      return response.body as CopilotGithubAccountsResponse;
+    },
+    copilotAccountsSignInStart: async (args?: CopilotAccountsSignInStartArgs): Promise<CopilotGithubSignInStartResponse> => {
+      if (!accountClient) throw new Error("Sign in to DAEX first.");
+      const returnTo = args?.returnTo ?? (typeof window !== "undefined" ? window.location.href : undefined);
+      const response = await accountClient.copilotGithubRequest({
+        method: "POST",
+        path: "/github/copilot/sign-in",
+        body: { client: args?.client ?? "web", ...(returnTo ? { returnTo } : {}) },
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not start GitHub Copilot sign-in.");
+      }
+      return response.body as CopilotGithubSignInStartResponse;
+    },
+    copilotAccountsSignInRead: async (args: CopilotAccountsSignInReadArgs): Promise<CopilotGithubSignInReadResponse> => {
+      if (!accountClient) throw new Error("Sign in to DAEX first.");
+      const response = await accountClient.copilotGithubRequest({
+        method: "GET",
+        path: `/github/copilot/sign-in/${encodeURIComponent(args.signInId)}`,
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not read GitHub Copilot sign-in status.");
+      }
+      return response.body as CopilotGithubSignInReadResponse;
+    },
+    copilotAccountsSetWhere: async (args: CopilotAccountsSetWhereArgs): Promise<CopilotGithubAccountsResponse> => {
+      if (!accountClient) throw new Error("Sign in to DAEX first.");
+      const response = await accountClient.copilotGithubRequest({
+        method: "PUT",
+        path: `/github/copilot/accounts/${args.githubUserId}/where`,
+        body: { where: args.where },
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not update Copilot account scope.");
+      }
+      return response.body as CopilotGithubAccountsResponse;
+    },
+    copilotAccountsRemove: async (args: CopilotAccountsRemoveArgs): Promise<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }> => {
+      if (!accountClient) throw new Error("Sign in to DAEX first.");
+      const response = await accountClient.copilotGithubRequest({
+        method: "DELETE",
+        path: `/github/copilot/accounts/${args.githubUserId}`,
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not disconnect Copilot account.");
+      }
+      return response.body as CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean };
+    },
+    copilotAccountsSetDefault: async (args: CopilotAccountsSetDefaultArgs, pin?: RuntimePinArg): Promise<CopilotMachineAccountsSnapshot> => {
+      resolveWebPinScope("ai.copilotAccountsSetDefault", pin, infra);
+      return await call<CopilotMachineAccountsSnapshot>("ai.copilotAccountsSetDefault", args, () => {
+        throw new Error("Could not update the default Copilot account on that computer.");
+      }, false);
     },
     // An agent CLI's sign-in runs on the connected brain's machine; the web
     // client shows its link, code and paste field. A status read has no

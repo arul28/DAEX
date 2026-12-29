@@ -232,6 +232,13 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "ai.antigravitySignInStatus",
   "ai.antigravitySignInComplete",
   "ai.antigravitySignInCancel",
+  "ai.copilotAccountsList",
+  "ai.copilotAccountsReuseGithub",
+  "ai.copilotAccountsSignInStart",
+  "ai.copilotAccountsSignInRead",
+  "ai.copilotAccountsSetWhere",
+  "ai.copilotAccountsRemove",
+  "ai.copilotAccountsSetDefault",
   // The Free page's "Get free models": ADE's pinned OpenCode on the chat's
   // machine. Optional: an older host leaves the page without a download.
   "ai.pinnedToolStatus",
