@@ -10,7 +10,7 @@
  * - `parse` returns secrets only inside `files`, `parts` and `familySecret`.
  *   The caller hashes `familySecret` and never logs any of them.
  * - A login in an OS keychain or keyring is never read here. `osStore` only
- *   says that one exists, for status.
+ *   reports a local Droid or Kimi login for status and replacement checks.
  * - Claude, Codex, Antigravity and Pi's Anthropic login are never carried,
  *   and neither is an Anthropic login held by OpenCode: only OpenCode's own
  *   opencode.ai sign-in travels. (Codex keeps its locator solely for applying a

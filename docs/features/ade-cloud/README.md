@@ -700,9 +700,9 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
   sign-in check already makes (`cloudSignInFactsOfAccount`), while the draft
   is bound for DAEX Cloud, on any model, and again on each sign-in change
   event; the answer is dropped when the draft stops being bound there or the
-  account changes. ADE Web reads `GET /cloud/sign-ins` once for each fresh
-  DAEX Cloud draft and account (`cloudSignInFactsOfSignIns`, the read
-  `useAdeCloudDraft.ts` makes for Antigravity), kept for that draft only. The
+  account changes. DAEX Web reads `GET /cloud/sign-ins` once for each fresh
+  DAEX Cloud draft and account (`cloudSignInFactsOfSignIns` in
+  `useAdeCloudDraft.ts`), kept for that draft only. The
   phone reads the same route with the model list, again each time the new
   chat screen opens, and takes the answer of its keys screen's read, save or
   removal. That route's `carriedOn` (from the account setting
@@ -2646,11 +2646,11 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   and frees the renewal for another computer. It never runs the logout of a
   copied provider; only "Sign out everywhere" ends a login (OpenCode at
   opencode.ai; the answer says when it could not). A login that is never copied
-  (Claude's, Codex's, Copilot's own, Muse's, one in the OS keyring) signs out on
+  (Claude's, Codex's, Antigravity's, Copilot's own, Muse's or a keyring login) signs out on
   its own computer (`ai/providerOwnSignOut.ts`). "Switch account" moves a
   working login aside and puts it back when the new sign-in does not finish
   (`agentCliLoginSetAside.ts`); capture does not read that as a sign-out.
-  Claude, Codex, Copilot and Muse sign in once on each computer. The list queues
+  Claude, Codex, Antigravity, Copilot and Muse sign in once on each computer. The list queues
   one sign-in per checked computer (`signInQueue.tsx`). A sign-in from before
   this choice stays where it was (`WHERE_AS_BEFORE_KEY`). Codex logins are
   `NEVER_DOWN` and never copied into the account vault (`retireCodexCopies`
@@ -2677,6 +2677,14 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   vault. DAEX Cloud runs a ChatGPT/Codex subscription in the CLI only;
   subscription SDK chats are refused unless a saved OpenAI API key or
   non-OpenAI route is configured.
+- **Antigravity** keeps the Google login on the computer that runs agy.
+  Local Desktop uses `agy login` with a browser loopback. Remote Desktop,
+  hosted Web, iOS and DAEX Cloud use a link and pasted code (`url_paste`).
+  The vault never receives the Google login. Older clients still see
+  `carried.antigravity: false`. The optional Gemini API key is saved separately
+  under API keys (`cloud-key-antigravity`, mirrored in `provider_api_key`).
+  The Cloud brain supplies `GEMINI_API_KEY` when there is no native login.
+  Saving or removing the Cloud key leaves the computer's default key alone.
 - Eligible sign-ins also come down to the person's own computers that have
   none for that provider, never replacing a local one. A login the person removed
   from DAEX ("Remove login", account setting `providerLogins.removedOwn`,
@@ -2699,6 +2707,10 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   wakes without credits; waking any other one asks first. Never a Mac or a
   borrowed computer. With no usable cloud computer, the page opens Home on that
   provider's model and DAEX Cloud, and the first chat asks for the sign-in.
+  For Antigravity, choose a cloud computer and finish Google sign-in there
+  (`url_paste`, advertised with `antigravityRemote=1`), or save a Gemini API
+  key. Checking status leaves sleeping computers asleep. Waking a computer
+  to sign in requires a separate action.
   Claude and Codex sign in through the private terminal sheet at CLI launch
   (Codex can also use a saved OpenAI API key), while Copilot and Muse sign in
   on the computer itself because their logins are never copied to the account

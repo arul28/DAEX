@@ -8,14 +8,14 @@ import { retireCodexCopies } from "./providerLoginCodexAccounts";
  *   switched its sign-ins on.
  * - Apply (`providerLoginApplyPass.ts`): a cloud computer writes the sign-in
  *   the account picked for each provider. A person's own computer takes it
- *   down only where it has no sign-in of its own (B14-9); never Claude, never
- *   a GitHub credential, never over a local sign-in.
+ *   down only where it has no sign-in of its own (B14-9); never Claude, Codex,
+ *   Antigravity or a GitHub credential, never over a local sign-in.
  * - The gate (`providerLoginGate.ts`): a cloud computer checks the copy
  *   before a turn, with a short wait when it is about to expire.
  * - Renewal (`providerLoginTakeover.ts`): the owner computer renews ahead of
  *   expiry; when it is off, a cloud computer takes the renewal over, and the
  *   origin writes the newer copy back when it wakes.
- * - Copilot's GitHub CLI login and the retired Allow action (`providerLoginAllow.ts`).
+ * - Copilot's GitHub CLI login (`providerLoginGhCli.ts`).
  * - Which computers have an account (`providerLoginWhere.ts`, its actions in
  *   `providerLoginWhereActions.ts`).
  * - The person's writes (`providerLoginWrites.ts`) and the status
@@ -42,7 +42,6 @@ import { PROVIDER_LOGIN_VAULT_KIND } from "./providerLoginPayload";
 import { onProviderLoginChanged } from "../ai/providerLoginChanged";
 import { withTimeout } from "../shared/withTimeout";
 import { createAccess } from "./providerLoginAccess";
-import { createAllow } from "./providerLoginAllow";
 import { createApplyPass } from "./providerLoginApplyPass";
 import { createCapture } from "./providerLoginCapture";
 import { PROVIDER_LOGIN_CARRY } from "./providerLoginCarry";
@@ -78,7 +77,6 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
   const apply = createApplyPass(s);
   const { gate } = createGate(s);
   const takeover = createTakeover(s);
-  const allow = createAllow(s);
   const access = createAccess(s);
   const where = createWhere(s);
   // The jobs call each other only when they run, never while they are built.
@@ -94,7 +92,6 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     appliedSourceOf: apply.appliedSourceOf,
     ...takeover,
     ...where.jobs,
-    ghCliStatus: allow.ghCliStatus,
     leaveTicks: access.leaveTicks,
     refreshAccess: access.refreshAccess,
     nextAccessRead: access.nextAccessRead,
@@ -175,9 +172,6 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     setOnComputer: whereActions.setOnComputer,
     chooseComputers: whereActions.chooseComputers,
     signOutEverywhere: whereActions.signOutEverywhere,
-    allowKeychain: allow.allowKeychain,
-    antigravityAllowedAccount: allow.antigravityAllowedAccount,
-    onLocalSignIn: allow.onLocalSignIn,
     pass,
     status,
     /**

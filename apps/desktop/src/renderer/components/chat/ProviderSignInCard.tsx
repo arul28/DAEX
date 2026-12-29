@@ -13,10 +13,9 @@
  * A browser that has to come back to the machine's localhost only works when
  * the chat runs on the computer in front of the person; for Claude and Codex
  * on remote/cloud/web, the card opens the private sign-in terminal sheet
- * (`ProviderTerminalSignInSheet`). Antigravity's Google sign-in always
- * ends on Google's page that shows a code, which is pasted here.
- * ADE relays what the person pastes into the CLI's own login and keeps
- * nothing.
+ * (`ProviderTerminalSignInSheet`). For Antigravity, local Desktop runs
+ * `agy login` with a browser loopback. On remote computers, Web and Cloud,
+ * DAEX passes the pasted Google code to `agy acp --login` without saving it.
  *
  * The body uses the parts of the Settings sign-in sheet (`signInSheetParts`):
  * the account note, the three steps, the code with "Open sign-in page", the

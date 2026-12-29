@@ -458,7 +458,7 @@ import type {
   BuiltInBrowserRemoteTabFrame,
   FailedFrontSummary,
 } from "../shared/types";
-import { adeActionAccess, thisDesktopOnlyRefusal } from "../shared/adeActionAccess";
+import { adeActionAccess } from "../shared/adeActionAccess";
 import type {
   ClaudePluginUiActArgs,
   ClaudePluginUiActResult,
@@ -13829,19 +13829,6 @@ const adeBridge = {
       callProviderLogins<ProviderLoginSyncStatus>("status", args, pin),
     captureNow: (args: { provider?: ProviderLoginProvider | null } = {}, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> =>
       callProviderLogins<ProviderLoginSyncStatus>("captureNow", args, pin),
-    /**
-     * The one OS keyring read (the macOS Keychain, Windows Credential Manager
-     * or a Linux keyring) for Antigravity's agy CLI sign-in, on the computer in
-     * front of the person. Never the tab's bound machine: a call for another
-     * computer (a remote pin or a remote binding) is refused here, since the
-     * keyring and its prompt belong to that computer.
-     */
-    allowKeychain: async (args: { provider: "antigravity"; slot?: "personal" | "business" | null }, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> => {
-      if (pin?.kind === "remote" || (!pin && !unpinnedAccountCallsGoHere(pin) && await getRemoteProjectBinding())) {
-        throw new Error(thisDesktopOnlyRefusal("provider_logins", "allowKeychain") ?? "Run this on that computer.");
-      }
-      return await ipcRenderer.invoke(IPC.providerLoginsCall, { action: "allowKeychain", args: { ...args } }) as ProviderLoginSyncStatus;
-    },
     use: (args: { provider: ProviderLoginProvider; key: string | null; slot?: string | null }, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> =>
       callProviderLogins<ProviderLoginSyncStatus>("use", args, pin),
     setCloud: (args: { key: string; on: boolean }, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> =>

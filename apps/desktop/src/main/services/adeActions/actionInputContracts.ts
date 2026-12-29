@@ -2376,15 +2376,6 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { provider?: string }",
       example: "daex actions run provider_logins.captureNow --text",
     },
-    allowKeychain: {
-      description:
-        "Copy Antigravity's Google sign-in (the agy CLI login) from this computer's OS keyring into the account, once: "
-        + "the macOS Keychain, Windows Credential Manager, or a Linux keyring through secret-tool. macOS, or a locked "
-        + "keyring, asks the person first; DAEX never reads the keyring in the background. Refused on a cloud computer "
-        + "and for another computer. Only the DAEX desktop app on this computer calls it.",
-      input: "object { provider: \"antigravity\", slot?: \"personal\" | \"business\" }",
-      example: "(desktop only) provider_logins.allowKeychain {\"provider\":\"antigravity\"}",
-    },
     use: {
       description:
         "Pick the sign-in DAEX Cloud uses for a provider: a sign-in's key from status, \"key\" for the saved DAEX Cloud key, "

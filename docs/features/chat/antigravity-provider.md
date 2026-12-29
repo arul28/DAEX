@@ -663,35 +663,43 @@ method this screen or machine cannot finish stays, dimmed, with the reason.
 
 | Method | What DAEX does |
 |---|---|
-| Google account (`oauth-personal`, default) | Runs `agy acp --login`. The link's redirect is `https://antigravity.google/oauth-callback`, which shows a code; the user pastes the code (or that page's address). Nothing listens locally, so it works from any machine, phone, web or DAEX Cloud. DAEX validates the link and pasted value before writing to stdin. |
+| Google account on local Desktop (`oauth-personal`, default) | `agy login` opens the browser and receives the loopback callback on that computer. If the browser or callback fails, the person can retry with a pasted code. |
+| Google account on another computer, hosted Web, iOS or DAEX Cloud | The target runs `agy acp --login` (`url_paste` on Cloud). Open the Google link, then paste the code from `https://antigravity.google/oauth-callback` or the callback URL. DAEX validates the link and the pasted value before sending the code to agy. |
 | Gemini Enterprise (`oauth-business`) | Older machines can still offer this method. Version 1.5.30 no longer advertises it. DAEX keeps the recorded account and requires an explicit choice to change methods. Enterprise access through Google sign-in remains unverified. |
 | Gemini API key (`gemini-api-key`) | `GEMINI_API_KEY` from DAEX's key store (slot `antigravity-gemini`), passed only for this method. agy's `modelProvider: "gemini"` setting outranks `auth.type`, so DAEX reads it as this method. |
+| Optional Gemini API key on DAEX Cloud | Save the key under API keys for Cloud. The brain supplies `GEMINI_API_KEY` to agy when there is no native Google login. The key is billed to the Gemini API account. |
 | Agent Platform (`agent-platform`) | `GOOGLE_API_KEY` (slot `antigravity-agent-platform`), or ADC variables plus a project and location kept in `<ADE_HOME>/providers/antigravity.json`. |
 
 The link, `state`, code and tokens are never logged.
 
 ### Where the login lives
 
-- State is in `~/.gemini/antigravity-cli/`. The sign-in is one JSON value in the
-  OS keyring (go-keyring service `gemini`, user `antigravity`; macOS stores
-  `go-keyring-base64:<base64>`). Without a working keyring (containers, WSL,
-  DAEX Cloud computers) it is the file
-  `~/.gemini/antigravity-cli/antigravity-oauth-token`, which agy rewrites on
-  refresh.
-- agy records the method in `settings.json` `auth.type` and in
-  `cache/acp-auth-state.json`; the setting wins, and a stale key method makes a
-  Google login fail. So a Google sign-in sets `auth.type` to `oauth-personal`
-  (`pointAntigravitySettingsAtGoogle`), the only write DAEX makes to agy's
-  settings. Both read `settings.json` as strict JSON.
+- Each computer keeps its own Google login. DAEX never copies it into the
+  account vault or to another computer. Explicit sign-out on that computer
+  removes the local login. Cancelling a sign-in leaves existing logins alone.
+- agy uses the OS keyring (service `gemini`, user `antigravity`) or a file
+  under `~/.gemini/antigravity-cli/` on headless hosts. DAEX recognizes
+  `antigravity-oauth-token` and `antigravity-oauth-token-unified`.
+- agy's `settings.json` takes precedence over `cache/acp-auth-state.json`.
+  A Google sign-in switches a stale key method to `oauth-personal`
+  (`pointAntigravitySettingsAtGoogle`). An explicit `modelProvider: "gemini"`
+  takes precedence and must be changed by the person. On Cloud,
+  `applyAntigravityKey` can select `gemini-api-key` in `auth.type` without
+  writing the key to disk. Both paths require strict JSON.
 
-### Status without a spawn
+### Status and account identity
 
-`inspectAntigravityCredentials` reads `settings.json` (mtime-cached), then:
-Google/Enterprise → the token file, else keyring presence by attributes only
-(`security find-generic-password` without `-w`, `cmdkey /list:gemini:antigravity`,
-Secret Service via `gdbus`), async, cached 30 s (10 min after a timeout). Key
-methods → a key in DAEX's store or env; Agent Platform → a key or a
-project/location. The ACP auth probe runs only when the pin is on disk.
+`inspectAntigravityCredentials` checks settings and the local login without
+starting agy. For Google or Enterprise it checks the token files, then keyring
+attributes only (`security find-generic-password` without `-w`, `cmdkey /list`,
+or Secret Service via `gdbus`). A locked or unreadable store leaves the status
+unknown. For key methods it checks the key store or environment and the Agent
+Platform project and location. The ACP auth probe needs an installed pin.
+
+For quota attribution, `antigravityLiveQuota.ts` uses the file login's email
+or asks the pinned CLI for the keyring login's address with
+`agy login --status` (`antigravityStatusEmail.ts`). DAEX never reads the
+keyring secret. An unidentified reading stays local to that computer.
 
 ## Surfaces
 

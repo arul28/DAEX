@@ -15,7 +15,7 @@
  * it saved to the account) and three more that are offline. They replace the
  * preview's other machines. The account also keeps sign-ins of computers that
  * are gone: a deleted DAEX Cloud one and a PC, known only by their host names.
- * Claude, Codex (each per computer), Copilot, Cursor, Pi, Grok and Antigravity
+ * Claude, Codex and Antigravity (each per computer), Copilot, Cursor, Pi and Grok
  * are signed in here, with a few sample models.
  */
 import type { AuthTerminalCreateArgs, AuthTerminalRequest } from "../shared/types";
@@ -106,7 +106,6 @@ const LOCALS: Record<string, Partial<Record<ProviderLoginProvider, Local>>> = {
   [THIS_KEY]: {
     cursor: { state: "from_account", key: "cursor/macbook.default" },
     opencode: { state: "from_account", key: "opencode/old-pc.default" },
-    antigravity: { state: "os_store", key: null },
     // Set up on other computers only, and Droid nowhere.
     kimi: { state: "not_signed_in", key: null },
     devin: { state: "not_signed_in", key: null },
@@ -123,7 +122,6 @@ const LOCALS: Record<string, Partial<Record<ProviderLoginProvider, Local>>> = {
     opencode: { state: "from_account", key: "opencode/old-pc.default" },
     droid: { state: "not_signed_in", key: null },
     copilot: { state: "not_checked", key: null },
-    antigravity: { state: "not_signed_in", key: null },
   },
   mk_work_server: {
     cursor: { state: "captured", key: "cursor/work-server.default" },
@@ -135,7 +133,6 @@ const LOCALS: Record<string, Partial<Record<ProviderLoginProvider, Local>>> = {
     pi: { state: "not_signed_in", key: null },
     opencode: { state: "not_signed_in", key: null },
     copilot: { state: "not_checked", key: null },
-    antigravity: { state: "os_store", key: null },
   },
 };
 
@@ -145,18 +142,12 @@ const WHERES = new Map<string, WhereScope>();
 function rowsFor(base: ProviderLoginProviderStatus[], machineKey: string): ProviderLoginProviderStatus[] {
   const locals = LOCALS[machineKey] ?? {};
   return base.map((row) => {
-    // As the brain answers: a provider it never copies (Muse) is not looked at,
-    // except per-computer Antigravity which reports its own local status.
-    const saved: Local | undefined = row.carry === "carried" || row.provider === "antigravity"
+    // As the brain answers: a provider it never copies is not checked here.
+    const saved: Local | undefined = row.carry === "carried"
       ? locals[row.provider]
       : { state: "not_checked", key: null };
     const local: Local | undefined = ONE && saved?.state === "from_account" ? { state: "not_signed_in", key: null } : saved;
     const next: ProviderLoginProviderStatus = local ? { ...row, local: { ...local } } : row;
-    // `mockAgy=named`: agy names its OS-store sign-in (`agy login --status`), as a current DAEX does.
-    if (row.provider === "antigravity" && local?.state === "os_store" && flagValue("mockAgy") === "named") {
-      const account = machineKey === THIS_KEY ? "ada@example.com" : "jo.martin@example.com";
-      return { ...next, keychain: { store: "keychain", canAllow: true, allowedAt: null, message: "", ...next.keychain, account } };
-    }
     if (row.provider !== "copilot" || machineKey === THIS_KEY) return next;
     // MacBook has no GitHub CLI login; Work server has the same one as this computer.
     return machineKey === "mk_work_server"

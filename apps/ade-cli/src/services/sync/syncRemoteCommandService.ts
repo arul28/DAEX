@@ -10421,8 +10421,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   // service the desktop reaches through its runtime pin. `status` is a read.
   // The rest are the person's own writes, so only a controlling device (the
   // person's phone or browser) may send them; agents and outside apps never
-  // reach sync commands. The this-computer-only action (`allowKeychain`)
-  // stays on the desktop in front of that computer.
+  // reach sync commands.
   const providerLogins = buildProviderLoginsDomainService();
   register("providerLogins.status", { viewerAllowed: true }, async (payload) =>
     await providerLogins.status(payload), "runtime");

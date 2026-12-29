@@ -1,8 +1,9 @@
 /**
  * The sync's status (`provider_logins.status`): this computer's capture,
  * the account's sign-ins, each provider's state here, and on a cloud
- * computer what apply wrote. Reads only memory, the vault cache and the
- * marks file. Never a token, a key, a file's content or a hash.
+ * computer what apply wrote. Also checks the local Copilot and
+ * Muse logins, including the GitHub CLI status for Copilot.
+ * Returns no token, key, file content or hash.
  */
 
 import { readAgentCliSavedLogin } from "../ai/authDetector";
@@ -14,6 +15,7 @@ import {
   type ProviderLoginStatus,
 } from "../../../shared/types/providerLogins";
 import { PROVIDER_LOGIN_CARRY } from "./providerLoginCarry";
+import { createGhCliStatus } from "./providerLoginGhCli";
 import { originId } from "./providerLoginPayload";
 import { APPLY_MESSAGES, accountGithubLogin, accountGithubVaultSummary, LOCAL_MESSAGES, LOCAL_STATE_RANK, OFF_MESSAGES, type SyncShared } from "./providerLoginSyncShared";
 import { BRAND } from "../../../shared/brand";
@@ -21,6 +23,8 @@ import { BRAND } from "../../../shared/brand";
 export function createStatus(s: SyncShared) {
   const { deps, ctx, localStates, applyStates, ownerOff, jobs } = s;
   const { cloudSetting, captureOffReason, loadState, signInsFromVault } = s;
+
+  const ghCliStatus = createGhCliStatus(s);
 
   async function status(provider?: ProviderLoginProvider | null): Promise<ProviderLoginStatus> {
     const off = await captureOffReason();
@@ -32,7 +36,7 @@ export function createStatus(s: SyncShared) {
       .filter((signIn) => !provider || signIn.provider === provider);
     const accountUserId = deps.staticOff ? null : deps.accountUserId();
     const writtenBack = accountUserId ? loadState(accountUserId).writtenBack ?? {} : {};
-    const ghCli = !provider || provider === "copilot" ? await jobs.ghCliStatus() : null;
+    const ghCli = !provider || provider === "copilot" ? await ghCliStatus() : null;
     const ownLogins = new Map(await Promise.all((["copilot", "muse"] as const)
       .filter((own) => !deps.cloudComputer && (!provider || provider === own))
       .map(async (own) => {

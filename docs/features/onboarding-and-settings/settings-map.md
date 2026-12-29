@@ -57,12 +57,14 @@ One setting has one home. Another page may link to it with
 | `android` | Android emulators | The Android SDK and emulators on one computer. | `machine` |
 | `advanced` | Repair & reset | The background service, the command line, reports, database copies and reset. | `machine` |
 
-**Claude Code** (`agents.provider.claude`) and **Codex** (`agents.provider.codex`)
-show sign-ins per computer. Desktop and web select one computer above Accounts
+**Claude Code** (`agents.provider.claude`), **Codex** (`agents.provider.codex`)
+and **Antigravity** (`agents.provider.antigravity`) show sign-ins per computer.
+Desktop and web select one computer above Accounts
 (`?on=<machineId>`). Its accounts, chat routing and settings stay together.
-AI sign-ins links here with the computer selected. Remote, Cloud and web
-sign-ins open a private sign-in terminal on that computer (local Desktop Codex
-keeps its loopback browser flow). Older DAEX Cloud Claude or Codex links select
+AI sign-ins links here with the computer selected. For remote, Cloud and web
+sign-ins, Claude and Codex open a private terminal on the target. Antigravity
+uses a Google link and pasted code there and on iOS. On local Desktop, Codex
+and Antigravity use a browser callback. Older DAEX Cloud Claude or Codex links select
 `?on=cloud`. Only awake cloud computers load account controls. Sleeping
 computers stay asleep. iOS also lets the person choose the target computer.
 

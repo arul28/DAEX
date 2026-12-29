@@ -37,7 +37,7 @@ export function isProviderLoginProvider(value: unknown): value is ProviderLoginP
 
 /**
  * The `provider_logins` actions, one list for the IPC allow-list and the
- * action policy (`actionPolicy.ts`). The five account writes change which
+ * action policy (`actionPolicy.ts`). The account writes change which
  * sign-ins ADE Cloud uses; only the person makes them (`ADE_ACTION_USER_ONLY`):
  * outside apps and agents read the status and never change the sign-in in use,
  * switch one off, or remove one. A person's `ade` and an ADE MCP app with full
@@ -50,8 +50,8 @@ export const PROVIDER_LOGIN_ACCOUNT_WRITES = [
   // Which computers have an account (`ProviderLoginChange`).
   "setOnComputer", "chooseComputers", "signOutEverywhere",
 ] as const;
-/** Every action but `status`: the person's (copy now, the OS keyring read, and the account writes). */
-export const PROVIDER_LOGIN_PERSON_ACTIONS = ["captureNow", "allowKeychain", ...PROVIDER_LOGIN_ACCOUNT_WRITES] as const;
+/** Every action but `status`: the person's (capture now and the account writes). */
+export const PROVIDER_LOGIN_PERSON_ACTIONS = ["captureNow", ...PROVIDER_LOGIN_ACCOUNT_WRITES] as const;
 export const PROVIDER_LOGIN_ACTIONS = ["status", ...PROVIDER_LOGIN_PERSON_ACTIONS] as const;
 export type ProviderLoginAction = (typeof PROVIDER_LOGIN_ACTIONS)[number];
 
@@ -245,31 +245,6 @@ export type ProviderLoginProviderStatus = {
      */
     writtenBack?: { at: string; renewedBy: string } | null;
   };
-  /**
-   * A sign-in ADE copies from this computer's OS keyring only when the person
-   * allows it (Antigravity's agy CLI login, on a person's own macOS, Windows or
-   * Linux desktop). Absent on a cloud computer and for other providers.
-   */
-  keychain?: {
-    /** Which OS store the read asks. Absent from an older ADE (say "the OS keyring"). */
-    store?: ProviderLoginKeyringStore;
-    /** True when an Allow can run now (capture is on). */
-    canAllow: boolean;
-    /**
-     * Whether the OS store holds the sign-in, from an attribute-only check;
-     * null while unknown. Absent from an older ADE.
-     */
-    present?: boolean | null;
-    /** The last Allow that put the sign-in in the account; null before the first. */
-    allowedAt: string | null;
-    /** Plain words for the tile, such as "Your DAEX account has a copy of this sign-in, made on Nov 10, 2026. …" */
-    message: string;
-    /**
-     * The Google address of the sign-in only the OS store has (`os_store`), as
-     * agy itself names it (`agy login --status`); absent when unknown.
-     */
-    account?: string;
-  };
   /** Copilot only: the account has a GitHub login (Settings › Integrations › GitHub) that Copilot uses on ADE Cloud. Absent from an older ADE. */
   gitHubLogin?: boolean;
   /** Copilot only, on a person's own computer: this computer's GitHub CLI login. Absent elsewhere. */
@@ -277,9 +252,6 @@ export type ProviderLoginProviderStatus = {
   /** Copilot and Muse, whose login stays on this computer: whether it has one. Copilot uses it before the GitHub CLI's. Absent from an older DAEX. */
   ownLogin?: { signedIn: boolean; account: string | null };
 };
-
-/** The OS store of a keyring Allow: the macOS Keychain, Windows Credential Manager, or a Linux Secret Service keyring. */
-export type ProviderLoginKeyringStore = "keychain" | "credential_manager" | "keyring";
 
 /**
  * This computer's GitHub CLI login for github.com, which Copilot signs in

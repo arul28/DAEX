@@ -2,8 +2,7 @@
  * The reads behind the ADE Cloud place of Settings › Providers.
  *
  * Two sources, each through its own pin:
- *  - the account part (`providerLogins.status`) through This computer's pin,
- *    so the OS keyring state is the computer in front of the person;
+ *  - the account part (`providerLogins.status`) through This computer's pin;
  *  - the cloud part (`providerLogins.status` and `ai.getStatus`) through the
  *    reporting cloud computer's pin.
  *
@@ -38,8 +37,6 @@ export type AdeCloudSignInsState = {
   pickReporting: (machineId: string) => void;
   /** This computer's pin (null: the tab is bound here, or it cannot be reached). Writes go here. */
   accountPin: OpenProjectBinding | null;
-  /** The account read reaches the computer in front of the person (its OS keyring is the one an Allow reads). */
-  keyringIsThisComputer: boolean;
   recheck: () => Promise<void>;
   rechecking: boolean;
   /** A write's returned status replaces the account part (the write and its read reach one brain). */
@@ -65,20 +62,17 @@ function reportingKey(machine: ProjectMachine | null): string | null {
 
 /**
  * This computer's pin, for the account's reads and writes (null: the tab is
- * bound here, or This computer cannot be reached). When it cannot be reached,
- * the account goes unpinned: the account fields are still right, but the
- * OS keyring state is the bound machine's.
+ * bound here, or This computer cannot be reached).
  */
-export function useThisComputerPin(): { accountPin: OpenProjectBinding | null; keyringIsThisComputer: boolean } {
+export function useThisComputerPin(): OpenProjectBinding | null {
   const { machines } = useSettingsMachines();
   const thisMachine = machines.find((machine) => machine.isThisMachine) ?? null;
-  const keyringIsThisComputer = thisMachine?.routable === true;
-  return { accountPin: keyringIsThisComputer ? thisMachine!.pin : null, keyringIsThisComputer };
+  return thisMachine?.routable ? thisMachine.pin : null;
 }
 
 export function useAdeCloudSignIns(): AdeCloudSignInsState {
   const { machines } = useSettingsMachines();
-  const { accountPin, keyringIsThisComputer } = useThisComputerPin();
+  const accountPin = useThisComputerPin();
   const accountPinRef = useRef(accountPin);
   accountPinRef.current = accountPin;
 
@@ -357,7 +351,6 @@ export function useAdeCloudSignIns(): AdeCloudSignInsState {
     reporting,
     pickReporting: setPickedId,
     accountPin,
-    keyringIsThisComputer,
     recheck,
     rechecking,
     applyAccountStatus,
