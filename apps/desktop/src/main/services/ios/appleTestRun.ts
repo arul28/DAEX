@@ -6,6 +6,7 @@ import type { AppleTestRunOutcome } from "../../../shared/types/appleDeviceStatu
 import type { Logger } from "../logging/logger";
 import { KILLED_OUTPUT_WAIT_MS, watchCommandEnd } from "../shared/commandEnd";
 import { signalChildProcessTree } from "../shared/utils";
+import { isOverflowBuildData } from "./buildDataOverflow";
 import { readXcresultTestSummary, type XcresultTestSummary } from "./xcresultTestSummary";
 import { abortErrorFromSignal } from "./xcodeBuildGate";
 import { createDetachedChildTeardown } from "./xcodebuildProcess";
@@ -47,7 +48,8 @@ export function isCodesignDetritusError(output: string): boolean {
  * Strip macOS extended attributes (`FinderInfo`, resource forks, file-provider
  * detritus) from a lane's simulator DerivedData build products before retrying
  * a failed `-sdk iphonesimulator` build or test run. Strictly macOS-only and
- * contained inside `derivedDataPath` (never follows symlinks outside it).
+ * contained inside `derivedDataPath` (never follows symlinks outside it, except
+ * DAEX's own to a Cloud Mac's scratch folder).
  */
 export async function stripSimulatorDerivedDataDetritus(
   derivedDataPath: string,
@@ -71,7 +73,7 @@ export async function stripSimulatorDerivedDataDetritus(
   } catch {
     return false;
   }
-  if (realTarget !== realDerived && !realTarget.startsWith(`${realDerived}${path.sep}`)) {
+  if (realTarget !== realDerived && !realTarget.startsWith(`${realDerived}${path.sep}`) && !isOverflowBuildData(realTarget)) {
     return false;
   }
   try {

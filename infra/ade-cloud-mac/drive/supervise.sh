@@ -28,6 +28,12 @@ if [ -n "${NOMAC_MAC_PASSWORD:-}" ]; then
   security set-keychain-settings "$keychain" >> "$log" 2>&1 || true
 fi
 
+# What a tool makes again goes on the Mac's own disk, not on the drive (layout.sh).
+if [ -f "$HOME/drive/.daex/layout.sh" ]; then
+  . "$HOME/drive/.daex/layout.sh"
+  daex_layout "$log"
+fi
+
 # Nothing of a stopped session runs now, so a sync-host lock is stale.
 rm -f /tmp/ade-sync-host-*.json
 mkdir -p "$ADE_HOME/sock" "$ADE_HOME/logs"

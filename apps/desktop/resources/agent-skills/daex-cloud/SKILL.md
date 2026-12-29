@@ -46,10 +46,13 @@ A DAEX Cloud Mac has two disks:
 
 A DAEX Cloud Mac stops after a few idle minutes (`mac.stopAfterIdleMinutes` in
 `daex cloud status`. A running build or test counts as
-work) and saves `~/drive` to storage. When only 15% of `~/drive` is free, DAEX
-removes package download caches, Xcode index data and Xcode/DAEX iOS Simulator
-build data unused for 3 days by itself (at most once an hour; it skips the
-caches of a tool that is running when it checks). When only 10% is free after
+work) and saves `~/drive` to storage. When less than 20% of `~/drive` is free,
+DAEX removes Xcode/DAEX iOS Simulator build data of projects unused for a day by
+itself, the oldest first. If that is not enough, new build data goes to `/` until
+the Mac stops, so the first build after the next wake is a full one. When only
+15% is free, it also removes package download caches and Xcode index data (at
+most once an hour; it skips the caches of a tool that is running when it
+checks). When only 10% is free after
 that, it also removes active Xcode/DAEX iOS Simulator build data when no Xcode
 tool runs (the next build is a full one), and a chat in use hears when it does.
 The agent gets a note as the drive passes 20%, 12% and 7% free. When the drive

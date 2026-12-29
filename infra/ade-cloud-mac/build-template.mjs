@@ -267,7 +267,7 @@ try {
   log("the Mac is ready");
   // Each script is parsed on the Mac's own bash before it goes on the drive: one that doesn't parse starts no brain.
   // A brain of a later release brings an existing drive's scripts to its own (cloudMacDriveScripts.ts).
-  const scripts = ["env.sh", "boot.sh", "supervise.sh", "update.sh", "screen.sh"];
+  const scripts = ["env.sh", "boot.sh", "supervise.sh", "layout.sh", "update.sh", "screen.sh"];
   await run("put the scripts", [
     "mkdir -p \"$HOME/drive/.daex/bin\"",
     ...[...scripts, "bin/timeout"].map(putFile),
