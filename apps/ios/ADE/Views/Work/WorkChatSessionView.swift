@@ -3272,12 +3272,20 @@ struct WorkChatSessionView: View, Equatable {
     return rows
   }
 
+  /// The chat's own proof that a citation can show. A record without its file is
+  /// looked for on the other computers instead.
+  private var citableArtifactsById: [String: ComputerUseArtifactSummary] {
+    Dictionary(
+      artifacts.lazy.filter { $0.fileIsGone != true }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }
+    )
+  }
+
   /// What each proof the rows cite looks like now: its record, its loaded
   /// picture, and the shape of its box. An `ade-proof://` citation renders once
   /// its artifact arrives, and only the rows that cite it change with it.
   private var citedProofRevisions: [String: Int] {
     guard let rowProofIds = frame?.rowProofIds, !rowProofIds.isEmpty else { return [:] }
-    let records = Dictionary(artifacts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    let records = citableArtifactsById
     var revisions: [String: Int] = [:]
     for id in rowProofIds.values.joined() where revisions[id] == nil {
       let record = records[id] ?? citedProofArtifacts[id]
@@ -3308,6 +3316,7 @@ struct WorkChatSessionView: View, Equatable {
     for artifact in artifacts {
       hasher.combine(artifact.id)
       hasher.combine(artifact.uri)
+      hasher.combine(artifact.fileIsGone)
     }
     for id in citedProofArtifacts.keys.sorted() {
       hasher.combine(id)
@@ -4423,10 +4432,11 @@ struct WorkChatSessionView: View, Equatable {
   /// The chat's proof, for `ade-proof://` citations in its answers.
   private var proofCitationContext: WorkProofCitationContext {
     WorkProofCitationContext(
-      artifactsById: Dictionary(artifacts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }),
+      artifactsById: citableArtifactsById,
       lookup: { [syncServiceReference, citedProofArtifacts, sessionId = session.id] id in
         citedProofArtifacts[id]
           ?? syncServiceReference.service?.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: id)
+          ?? syncServiceReference.service?.proofOwnerElsewhere(sessionId: sessionId, artifactId: id)?.artifact
       },
       content: artifactContent,
       load: onLoadArtifact,

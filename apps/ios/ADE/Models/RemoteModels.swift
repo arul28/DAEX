@@ -8647,6 +8647,9 @@ struct ComputerUseArtifactSummary: Codable, Identifiable, Hashable {
   var reviewState: String?
   var workflowState: String?
   var reviewNote: String?
+  /// The computer has the record and not the file: a copy of the project that
+  /// syncs gets only the record. Nil when nobody said.
+  var fileIsGone: Bool? = nil
 }
 
 struct ComputerUseArtifactReviewMetadata: Codable, Equatable {
