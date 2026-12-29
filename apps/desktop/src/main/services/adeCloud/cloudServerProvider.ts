@@ -938,6 +938,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           ...(typeof input.dailyCapMinutes === "number" && Number.isFinite(input.dailyCapMinutes) && input.dailyCapMinutes >= 1 ? { dailyCapMinutes: Math.floor(input.dailyCapMinutes) } : {}),
           ...(input.appPackage ? { appPackage: input.appPackage } : {}),
           ...(input.buildVersion ? { buildVersion: input.buildVersion } : {}),
+          ...(input.artifact ? { artifact: input.artifact } : {}),
           providers: CLOUD_PHONE_PROVIDERS,
           launchValues: true,
         },

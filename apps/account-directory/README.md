@@ -947,6 +947,16 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   (`cloud_phone_app_uploads`, 429 `app_upload_limit`); the same app again
   that day counts once (up to 3 upload sessions), a session registers only
   its own digest, and a digest lookup never counts.
+- Four actions of `POST /cloud/phone/call` are not for Revyl phones only.
+  `build.lookup` finds a finished simulator build of the account
+  (`cloud_phone_build_cache`, `src/cloud/phoneBuildCache.ts`) before anything is
+  uploaded or charged. `app.install_artifact` and `app.install_status` put a
+  build or Expo Go on the live phone, whoever runs it (`src/cloud/phoneArtifacts.ts`).
+  `expo_go.resolve` says whether the server has an SDK's Expo Go. The client names
+  only `{ kind: "simulator", versionId }` or `{ kind: "expo_go", sdkMajor,
+  clientVersion }`, also as `artifact` on `POST /cloud/phone`. The Worker makes the
+  download link and never answers, logs or keeps it. Deploy migration
+  `0171_cloud_phone_build_cache.sql` before the Worker.
 - A simulator build on Revyl's runners (`build.start`) uses credits at the
   phone's price, by the second it ran (`src/cloud/phoneBuildMeter.ts`,
   migration `0170_cloud_phone_build_metering.sql`). Deploy the migration before the
@@ -1011,6 +1021,37 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   `0047_cloud_phone_beta.sql`, `0048_cloud_phone_usage.sql` and
   `0057_cloud_phone_provider.sql` before the Worker that reads them deploys.
 - The owner adds accounts with `POST /cloud/owner/phone-beta`, below.
+
+#### Expo Go for cloud iPhones
+
+A cloud iPhone can get Expo Go from DAEX's own R2 bucket, so no person uploads its
+400 MB or more. The bucket holds only Expo's official Simulator app: no account data is in it,
+and an account's deletion never touches it. The binding `EXPO_GO` is a comment in
+`wrangler.jsonc`, because a deploy that binds a bucket that does not exist fails.
+Without the binding, or for an SDK with no manifest, the server answers
+`available: false` and DAEX uses its own copy.
+
+To turn it on, run these steps from `apps/account-directory`:
+
+1. Create the bucket: `npx wrangler r2 bucket create ade-expo-go-production`.
+2. On a Mac or Linux with `tar` and `zip`, publish each SDK that people use, one at a time:
+   `node scripts/publish-expo-go.mjs --sdk 58 --bucket ade-expo-go-production`.
+   Add `--dry-run` in place of `--bucket` to make the archive and send nothing.
+3. Remove the comment marks from the `EXPO_GO` line of `env.production` in
+   `wrangler.jsonc` and deploy.
+4. Run `daex expo preview --machine cloud` in an Expo Go project. The phone must
+   show Expo Go with no upload.
+
+Run step 2 again when Expo releases a new Expo Go. An object's name has the
+SHA-256 of its content and is never overwritten; the manifest is written last. To
+turn the feature off, put the comment marks back and deploy. The development
+Worker uses `ade-expo-go` in the same way.
+
+An R2 binding can't sign links, so the phone downloads through this Worker
+(`GET /cloud/phone/expo-go/…`) with an HMAC-signed link that lives 30 minutes.
+DAEX's own code never logs it. Cloudflare's sampled invocation logs
+(`observability`) keep request URLs, so a link can be in them for those 30 minutes.
+It opens only the public Expo Go file.
 
 ### Payments
 

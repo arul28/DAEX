@@ -11,9 +11,10 @@
 
 import { CLOUD_PHONE_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import type { CloudEnv } from "./store";
-import { CLOUD_PHONE_DEFAULT_SLOT, CLOUD_PHONE_SLOT_PATTERN, withoutPhoneProviderNames, type CloudPhoneNomacTunnelAccess } from "./contract";
+import { CLOUD_PHONE_DEFAULT_SLOT, CLOUD_PHONE_SLOT_PATTERN, type CloudPhoneNomacTunnelAccess } from "./contract";
 import { constantTimeEqual, sha256Hex, toHex } from "../../../worker-common/src/crypto";
 import { fail } from "./http";
+import { withoutLinks } from "./phoneArtifacts";
 import { cachedHmacSha256Key } from "./seal";
 import { reportCloudFailure } from "./store";
 import {
@@ -21,11 +22,13 @@ import {
   TOKEN_MINUTES,
   VIEW_MINUTES,
   isoMs,
+  saysLinkFailed,
   sentryCode,
   stopRefused,
   type PhoneProviderServer,
   type PhoneRead,
   type PhoneSession,
+  type ProviderInstall,
 } from "./phoneProvider";
 
 const NOMAC_ORIGIN = "https://nomac.app";
@@ -156,7 +159,7 @@ function providerFailure(event: string, answer: NomacAnswer, userId: string): Re
   }
   return fail("phone_unavailable", answer.status >= 500 || answer.status === 503
     ? "The DAEX Cloud iPhone isn't answering right now. Try again in a moment."
-    : `The DAEX Cloud iPhone refused that: ${withoutPhoneProviderNames(message)}`, answer.status >= 500 ? 502 : 400);
+    : `The DAEX Cloud iPhone refused that: ${withoutLinks(message)}`, answer.status >= 500 ? 502 : 400);
 }
 
 /**
@@ -226,6 +229,26 @@ async function signNomacVisitor(secret: string, sessionId: string, visitor: stri
  */
 const NOMAC_TOOLCHAIN = { xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: false } as const;
 
+/* ---- An app from its link (`app` on a session) ---- */
+
+/** Said when the phone stopped before or while an app went on it. */
+const phoneStopped = (): Response => fail("phone_not_running", "The cloud iPhone this command was using has stopped.", 409);
+
+/** The install a session's `app` is, or null for a session with none. Its id is when it was asked for, so a later install is never read as this one. */
+function installOf(session: unknown): ProviderInstall | null {
+  const app = (session as { app?: unknown } | null | undefined)?.app as { state?: unknown; bundle_id?: unknown; error?: { code?: unknown; message?: unknown } | null; asked_at?: unknown } | null | undefined;
+  if (!app || typeof app !== "object" || typeof app.state !== "string") return null;
+  const base = { id: `n${isoMs(app.asked_at) ?? 0}`, bundleId: typeof app.bundle_id === "string" ? app.bundle_id : null };
+  if (app.state === "installed") return { ...base, status: "installed" };
+  if (app.state !== "failed") return { ...base, status: "pending" };
+  const code = typeof app.error?.code === "string" ? app.error.code : "";
+  const message = typeof app.error?.message === "string" ? app.error.message : "";
+  return { ...base, status: "failed", error: message, linkFailed: saysLinkFailed(`${code} ${message}`) };
+}
+
+/** NoMac's refusal of the app itself (`app_url_refused`), not of the phone or the account. */
+const refusesApp = (answer: NomacAnswer): boolean => (answer.status === 400 || answer.status === 422) && errorOf(answer).code.startsWith("app_");
+
 export const NOMAC_PHONE: PhoneProviderServer = {
   canStart: (env) => Boolean(env.NOMAC_API_KEY?.trim()),
   hasKey: (env) => Boolean(env.NOMAC_API_KEY?.trim()),
@@ -233,26 +256,69 @@ export const NOMAC_PHONE: PhoneProviderServer = {
   stopFailedEvent: "cloud.phone_stop_failed.",
   toolchain: () => ({ ...NOMAC_TOOLCHAIN }),
 
-  async start(env, { userId, label, slot, device, minutes, lastPhoneId, now, idempotencyKey }) {
+  async start(env, { userId, label, slot, device, minutes, lastPhoneId, now, idempotencyKey, recovering, app }) {
     if (!label) {
       return fail("phone_unavailable", "The DAEX Cloud iPhone can't be used with this account.", 400);
     }
-    const answer = await nomac(env, "POST", "/api/v1/simulator/sessions", {
+    const phone = {
       label,
-      reuse: true,
       ...(device ? { device } : {}),
       limits: {
         max_duration_seconds: minutes * 60,
         idle_timeout_seconds: CLOUD_PHONE_IDLE_SECONDS,
         spend_cap_microunits: String(minutes * NOMAC_MICROS_PER_MINUTE),
       },
-      // A retry of this start reaches the same phone via the reservation's stable idempotency key.
-    }, idempotencyKey ?? `ade-phone-${userId}-${slot}-${lastPhoneId ?? "first"}-${Math.floor(now / 10_000)}`);
+    };
+    // A retry of this start reaches the same phone via the reservation's stable idempotency key.
+    const key = idempotencyKey ?? `ade-phone-${userId}-${slot}-${lastPhoneId ?? "first"}-${Math.floor(now / 10_000)}`;
+    // NoMac takes no `app` with `reuse`. So the app goes along only on a start that never ran before: a retry finds the
+    // phone by its label (`reuse`) and the app goes on it after (`installApp`). The key is another one, since the body is.
+    const withApp = app && !recovering
+      ? await nomac(env, "POST", "/api/v1/simulator/sessions", { ...phone, app: { url: app.url, launch: false } }, `${key}-app`)
+      : null;
+    // A link NoMac refuses starts nothing: the phone then starts without the app, which goes on it after.
+    const answer = withApp && !refusesApp(withApp)
+      ? withApp
+      : await nomac(env, "POST", "/api/v1/simulator/sessions", { ...phone, reuse: true }, key);
+    const install = answer === withApp ? installOf(answer.body?.session) : null;
     const session = sessionOf(answer.body?.session);
     // A success it couldn't read may have made a phone: answered as unknown (502), never as a refusal.
     if (answer.status < 400 && !session) return providerFailure("cloud.phone_start_failed", { status: 502, body: null }, userId);
     if (answer.status >= 400 || !session) return providerFailure("cloud.phone_start_failed", answer, userId);
-    return { session, reused: answer.body?.reused === true };
+    return { session, reused: answer.body?.reused === true, ...(install ? { install } : {}) };
+  },
+
+  async installApp(env, { userId, phone, app }) {
+    const path = `/api/v1/simulator/sessions/${encodeURIComponent(phone.id)}/app`;
+    // The key names this one request: the same key later would answer with this install again.
+    const key = `ade-app-${crypto.randomUUID()}`;
+    const ask = (): Promise<NomacAnswer> => nomac(env, "POST", path, { url: app.url, launch: false }, key).catch((): NomacAnswer => ({ status: 504, body: null }));
+    let answer = await ask();
+    // The same key and body: a request that did arrive is answered, not made twice.
+    if (answer.status >= 500) answer = await ask();
+    if (answer.status === 404 || answer.status === 410) return phoneStopped();
+    if (refusesApp(answer)) return { id: "refused", status: "failed", bundleId: null, error: errorOf(answer).message, linkFailed: true };
+    const { code } = errorOf(answer);
+    if (answer.status === 409 && code === "app_install_running") {
+      return fail("app_install_running", "Another app is going on this cloud iPhone right now. Try again in a moment.", 409);
+    }
+    if (answer.status === 409) return fail("phone_starting", "Your DAEX Cloud iPhone is still starting. Try again in a moment.", 409);
+    const install = installOf(answer.body?.session) ?? installOf(answer.body);
+    if (answer.status >= 400 || !install) return providerFailure("cloud.phone_app_install_failed", answer.status < 400 ? { status: 502, body: null } : answer, userId);
+    return install;
+  },
+
+  async installStatus(env, { phone, installId }) {
+    const answer = await nomac(env, "GET", `/api/v1/simulator/sessions/${encodeURIComponent(phone.id)}`).catch((): NomacAnswer => ({ status: 504, body: null }));
+    if (answer.status === 404 || answer.status === 410) return phoneStopped();
+    const session = sessionOf(answer.body?.session);
+    if (answer.status !== 200 || !session) return fail("phone_unavailable", "The DAEX Cloud iPhone isn't answering right now. Try again in a moment.", 502);
+    if (!LIVE_STATES.has(session.state)) return phoneStopped();
+    const install = installOf(session);
+    if (!install || (install.id !== installId && installId !== "n0")) {
+      return { id: installId, status: "failed", bundleId: null, error: "Another app install took this one's place." };
+    }
+    return { ...install, id: installId };
   },
 
   async extend(env, _userId, phoneId, minutes, idempotencyKey) {

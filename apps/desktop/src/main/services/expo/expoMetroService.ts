@@ -44,6 +44,8 @@ export type StartExpoMetroInput = {
   port?: number;
   /** Public URL of a tunnel to this server (`EXPO_PACKAGER_PROXY_URL`). */
   packagerProxyUrl?: string | null;
+  /** Serve the app's own Debug build instead of Expo Go (`--dev-client`), with the URL scheme that opens it. */
+  devClientScheme?: string | null;
   /** Extra environment for the CLI. `CI` is always removed. */
   env?: Record<string, string>;
   /** Platform asked of `/_expo/open`. Default `ios`. */
@@ -63,6 +65,7 @@ export type ExpoMetroServer = {
   /** `http://127.0.0.1:<port>` */
   localUrl: string;
   packagerProxyUrl: string | null;
+  devClientScheme: string | null;
   node: ExpoNodeRuntime;
   open: ExpoOpenInfo;
   startedAt: string;
@@ -323,9 +326,10 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
     }
     const platform = input.platform ?? "ios";
     const packagerProxyUrl = input.packagerProxyUrl?.trim() || null;
+    const devClientScheme = input.devClientScheme ?? null;
     input.signal?.throwIfAborted();
 
-    const child = spawn(node.nodePath, [cliScript, "start", "--port", String(port)], {
+    const child = spawn(node.nodePath, [cliScript, "start", "--port", String(port), ...(devClientScheme ? ["--dev-client", "--scheme", devClientScheme] : [])], {
       cwd: projectDir,
       env: childEnv(node, { ...input, packagerProxyUrl }),
       // stdin closed: the CLI runs non-interactive without CI mode.
@@ -407,6 +411,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
       pid: child.pid ?? -1,
       localUrl: `http://127.0.0.1:${port}`,
       packagerProxyUrl,
+      devClientScheme,
       node,
       open,
       startedAt: new Date().toISOString(),
@@ -469,7 +474,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
 
   /**
    * Starts Metro for a project, or returns the one already running under the
-   * same key for the same folder and tunnel. A different folder or tunnel
+   * same key for the same folder, tunnel and kind of app. A different one
    * replaces it.
    */
   function start(input: StartExpoMetroInput): Promise<ExpoMetroServer & { reused: boolean }> {
@@ -481,6 +486,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
         const sameTarget =
           existing.server.projectDir === path.resolve(input.projectDir) &&
           existing.server.packagerProxyUrl === (input.packagerProxyUrl?.trim() || null) &&
+          existing.server.devClientScheme === (input.devClientScheme ?? null) &&
           (input.port === undefined || input.port === existing.server.port);
         if (sameTarget && existing.child.exitCode === null && existing.child.signalCode === null) {
           const open = await readExpoOpenInfo(existing.server.port, input.platform ?? "ios", fetchImpl);
