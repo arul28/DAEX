@@ -3,6 +3,7 @@ import type { DeeplinkTarget } from "../../../shared/deeplinks";
 import { BRAND } from "../../../shared/brand";
 import { WEB_CLIENT_SIGN_IN_PATH, WEB_CLIENT_SIGN_IN_RETURN_PATH } from "../../../shared/webClientPaths";
 import { WebClientEnvStore } from "../sync/envStore";
+import { sharedWebDomainCache } from "../sync/domainCache";
 import {
   BrowserAccountClient,
   browserAccountIsSignedIn,
@@ -120,6 +121,8 @@ export function WebClientBoot() {
   ));
 
   useEffect(() => {
+    // Listens for a sign-out in another tab before this page reads the account.
+    sharedWebDomainCache();
     let disposed = false;
     let bootUpdating = false;
     const unsubscribeReloading = subscribeStaleChunkReloading((active) => {
@@ -286,6 +289,7 @@ export function WebClientBoot() {
           signInGatePreload ?? import("../../components/onboarding/WebSignInGate"),
           envStore.pruneMachineCatalogs(null).catch(() => undefined),
           envStore.pruneAccountOwnedEnvironments(null).catch(() => undefined),
+          sharedWebDomainCache().pruneForAccount(null).catch(() => undefined),
         ]);
         if (disposed) return;
         Object.assign(window.ade, { account: createAccountNamespace(accountClient) });

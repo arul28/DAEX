@@ -1339,4 +1339,60 @@ describe("sync host mobileCacheV1 protocol", () => {
       rootB.cleanup();
     }
   });
+
+  it("serves conditional lanes.list with ifNoneMatch/notModified while preserving legacy bare arrays", async () => {
+    const { createSyncRemoteCommandService } = await import("./syncRemoteCommandService");
+    let presenceStamp = "presence-v1";
+    const sampleLanes = [
+      { id: "lane-main", name: "main", branchRef: "main", laneType: "primary", archived: false },
+      { id: "lane-feat", name: "feat-web-sync", branchRef: "feat/web-sync", laneType: "worktree", archived: false },
+    ];
+    const logger = { debug: vi.fn(), warn: vi.fn(), error: vi.fn(), info: vi.fn() };
+    const service = createSyncRemoteCommandService({
+      laneService: { list: vi.fn(async () => sampleLanes) },
+      prService: {},
+      ptyService: {},
+      sessionService: { list: vi.fn(() => []), get: vi.fn(() => null), updateMeta: vi.fn() },
+      fileService: {},
+      getLanePresenceStamp: () => presenceStamp,
+      logger,
+    } as any);
+
+    const call = (args: Record<string, unknown>) => service.execute({
+      commandId: `cmd-${Math.random().toString(36).slice(2)}`,
+      action: "lanes.list",
+      projectId: "project-1",
+      args,
+    });
+
+    const legacy = await call({ includeArchived: false });
+    expect(Array.isArray(legacy)).toBe(true);
+    expect(legacy).toHaveLength(2);
+
+    const first = await call({ includeArchived: false, conditional: true }) as {
+      lanes: unknown[];
+      signature: string;
+      notModified: boolean;
+    };
+    expect(first.notModified).toBe(false);
+    expect(first.lanes).toHaveLength(2);
+    expect(first.signature.length).toBeGreaterThan(10);
+
+    const unchanged = await call({
+      includeArchived: false,
+      conditional: true,
+      ifNoneMatch: first.signature,
+    }) as { lanes: unknown[]; signature: string; notModified: boolean };
+    expect(unchanged).toEqual({ lanes: [], signature: first.signature, notModified: true });
+
+    presenceStamp = "presence-v2";
+    const afterPresence = await call({
+      includeArchived: false,
+      conditional: true,
+      ifNoneMatch: first.signature,
+    }) as { lanes: unknown[]; signature: string; notModified: boolean };
+    expect(afterPresence.notModified).toBe(false);
+    expect(afterPresence.signature).not.toBe(first.signature);
+    expect(afterPresence.lanes).toHaveLength(2);
+  });
 });

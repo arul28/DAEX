@@ -1431,11 +1431,21 @@ export type ListSessionsArgs = {
 };
 
 /**
+ * `allowSaved`: the web client may answer its first read after a load from the
+ * rows it saved in this browser, and asks the host behind them. Only for a list
+ * that reads again when its rows change. A dialog that reads once would keep
+ * the old rows. The desktop bridge ignores it.
+ */
+export type SavedListOptions = {
+  allowSaved?: boolean;
+};
+
+/**
  * How a list read treats a host that cannot answer. Web clients resolve an
  * unanswered list to `[]` by default. `authoritative` rejects instead, and never
  * answers from an earlier list, so a caller can tell "no rows" from "no answer".
  */
-export type ListSessionsOptions = {
+export type ListSessionsOptions = SavedListOptions & {
   authoritative?: boolean;
 };
 

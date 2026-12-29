@@ -342,7 +342,8 @@ does not answer v2 in time gets a fresh legacy socket.
 
 ## Data strategy: no local DB
 
-Project reads are live round-trips to the binding's machine.
+Project reads are live round-trips to the binding's machine. A saved copy may
+show first, but the machine is always asked behind it.
 
 - **Caches are hints**: reads and file lists use a 3 s coalescing cache; PRs
   read one `prs.getMobileSnapshot`. A write clears its namespace.
@@ -363,14 +364,38 @@ Project reads are live round-trips to the binding's machine.
   can touch git, `gh` and the Keychain).
 - **Browser storage** holds only UI state, pairings and the catalog paint cache
   (8 machines, 24 projects each, pruned by owner at boot), plus browser-only
-  preferences (`adapter/infra/localState.ts`).
-- **No saved lane lists.** A browser can be shared, so the web client saves no
+  preferences (`adapter/infra/localState.ts`), saved chat rows
+  (`state/cloudTranscriptDiskCache.ts`, secrets removed) and the saved lists
+  below.
+- **Saved lists, one account at a time** (`sync/domainCache.ts`, IndexedDB).
+  The Work and lane rosters, the PR list and chat summaries show from the last
+  visit, then the machine's answer replaces them. A browser can be shared, so
+  each row names its account: a sign-out clears the store in every open tab,
+  another account's rows are deleted at boot, and nothing is saved while
+  signed out. Rows expire after seven days; 200 rows or 12 MB at most, per tab
+  until the next load. Only the machine's own answer is saved, never an
+  "unavailable" fallback. A dialog that reads a list once waits for the machine
+  (`adapter/infra/domainReads.ts`, `SavedListOptions`).
+- **No other saved lane lists.** The desktop's lane copies stay off here: no
   tab's lane list (`state/persistedLaneCache.ts`) and no copy of other
-  machines' lanes (`state/crossMachineLaneMemory.ts`), and drops any an older
-  build left. Account copies made through `accountScopedCopy` live in memory
+  machines' lanes (`state/crossMachineLaneMemory.ts`); any an older build left
+  are dropped. Account copies made through `accountScopedCopy` live in memory
   only here. On a sign-out or a change of account the in-memory caches of
   other machines' data are dropped as on the desktop
   (`state/accountOwnedCaches.ts`).
+- **Unchanged lists are not sent again.** `lanes.list` and `prs.list` take
+  `conditional` and `ifNoneMatch`; the machine answers `notModified` when its
+  signature is the same. An older machine ignores both and sends the full list.
+- **A switch keeps the socket** when the machine has
+  `features.projectSwitchInPlaceV1`: the client waits for
+  `project_host_changed`, then moves. Without the feature, or with no answer in
+  time, it dials again. A `project_host_changed` with no request id means the
+  socket moved to another project's host: requests in flight fail at once, and
+  chats of other projects (Scout chats too) subscribe again.
+- **Back in front**, a quiet link is tested first. After three seconds hidden
+  the page reads its open chats again from their last row (`onResync`). A
+  machine with no connection is dialed after ten seconds hidden, or at once
+  when the network returns.
 - **A project switch shows only the front project.** The desktop keeps parked
   project surfaces and their Lanes and PRs pages mounted; the web client
   renders only the project in front (`App.tsx`), so a switch back mounts the

@@ -388,6 +388,7 @@ import {
   writeCloudTranscriptDiskCache,
   type CloudTranscriptDiskCacheEntry,
 } from "../../state/cloudTranscriptDiskCache";
+import { peekSharedWebDomainCache } from "../../webclient/sync/domainCache";
 import { isRemoteOrCloudChatSession } from "../../state/cloudTranscriptPrefetch";
 import { hasClippedLeadingAssistantMessage } from "../../../shared/chatSnapshotBoundary";
 import { ThreadEntityProvider } from "./threadEntities";
@@ -2720,6 +2721,41 @@ function markChatHistoryRead(step: "asked" | "answered", detail: { resume: boole
   }
 }
 
+function peekWebDomainCachedSummary(
+  sessionId: string | null | undefined,
+  pin: OpenProjectBinding | null | undefined,
+): AgentChatSessionSummary | null {
+  if (!sessionId || pin?.kind !== "remote") return null;
+  const cache = peekSharedWebDomainCache();
+  if (!cache) return null;
+  const hit = cache.peek<AgentChatSessionSummary>({
+    machineKey: pin.targetId,
+    projectId: pin.projectId,
+    domain: "chatSummary",
+    subKey: sessionId,
+  });
+  return hit?.value?.sessionId === sessionId ? hit.value : null;
+}
+
+/**
+ * Total bytes are recomputed from the live entries on each write (one number
+ * per cached chat), so no running counter can drift. The list of entries is
+ * built only when the cache is over its limit: this runs on every flush of a
+ * retained chat.
+ */
+function evictAgentChatSessionViewCacheOverflow(): void {
+  let totalBytes = 0;
+  for (const entry of agentChatSessionViewCacheBySessionId.values()) totalBytes += entry.estimatedBytes;
+  if (totalBytes <= MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL) return;
+  const evictions = selectAgentChatSessionViewEvictions(
+    [...agentChatSessionViewCacheBySessionId].map(([id, entry]) => ({
+      sessionId: id,
+      estimatedBytes: entry.estimatedBytes,
+    })),
+  );
+  for (const evicted of evictions) removeAgentChatSessionViewCache(evicted);
+}
+
 function readAgentChatSessionViewCache(sessionId: string | null | undefined): AgentChatSessionViewCache | null {
   if (!AGENT_CHAT_VIEW_CACHE_ENABLED || !sessionId) return null;
   const inRam = agentChatSessionViewCacheBySessionId.get(sessionId);
@@ -2733,6 +2769,7 @@ function readAgentChatSessionViewCache(sessionId: string | null | undefined): Ag
   if (!onDisk) return null;
   const promoted = viewCacheFromDiskEntry(onDisk);
   agentChatSessionViewCacheBySessionId.set(sessionId, promoted);
+  evictAgentChatSessionViewCacheOverflow();
   // Seed the locked summary fallback from disk metadata so the composer shows
   // the last known model immediately instead of "Loading model…" until RPC lands.
   if (!lastLockedSessionSummaryById.has(sessionId)) {
@@ -2837,20 +2874,7 @@ function writeAgentChatSessionViewCache(
   // Persist remote/cloud chats to the bounded IndexedDB mirror (coalesced async)
   // so reopening after reload, project switch, or cloud sleep paints in 0 ms.
   syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
-  // Total bytes are recomputed from the live entries on each write (one number
-  // per cached chat), so no running counter can drift. The list of entries is
-  // built only when the cache is over its limit: this runs on every flush of a
-  // retained chat.
-  let totalBytes = 0;
-  for (const entry of agentChatSessionViewCacheBySessionId.values()) totalBytes += entry.estimatedBytes;
-  if (totalBytes <= MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL) return;
-  const evictions = selectAgentChatSessionViewEvictions(
-    [...agentChatSessionViewCacheBySessionId].map(([id, entry]) => ({
-      sessionId: id,
-      estimatedBytes: entry.estimatedBytes,
-    })),
-  );
-  for (const evicted of evictions) removeAgentChatSessionViewCache(evicted);
+  evictAgentChatSessionViewCacheOverflow();
 }
 
 /**
@@ -6101,7 +6125,13 @@ function AgentChatPaneContent({
     ?? (isWorkDraftComposer
       ? WORK_START_DRAFT_COMPANION_STATE_KEY
       : laneId ? `draft:${laneId}` : "draft");
-  const [sessions, setSessions] = useState<AgentChatSessionSummary[]>([]);
+  const [sessions, setSessions] = useState<AgentChatSessionSummary[]>(() => {
+    if (!lockSessionId) return [];
+    if (initialSessionSummary?.sessionId === lockSessionId) return [initialSessionSummary];
+    const remembered = lastLockedSessionSummaryById.get(lockSessionId)
+      ?? peekWebDomainCachedSummary(lockSessionId, hostRuntimePin ?? projectBinding);
+    return remembered ? [remembered] : [];
+  });
   const [archivedSessions, setArchivedSessions] = useState<AgentChatSessionSummary[]>([]);
   // A locked pane re-selects its own chat on every streamed event.
   const [selectedSessionId, setSelectedSessionId] = useStateSkippingSameValue<string | null>(
@@ -10660,13 +10690,27 @@ function AgentChatPaneContent({
   );
   const hasComputerUseSelectionChanged = false;
   const launchModeEditable = !selectedSessionId || selectedEvents.length === 0;
+  const rosterFallbackTitle = useMemo(() => {
+    const rowTitle = selectedChatRow?.title?.trim() || "";
+    if (rowTitle && rowTitle !== "New chat") return rowTitle;
+    const mappedTitle = selectedSessionId ? sessionTitleById?.get(selectedSessionId)?.trim() ?? "" : "";
+    return mappedTitle && mappedTitle !== "New chat" ? mappedTitle : null;
+  }, [selectedChatRow?.title, selectedSessionId, sessionTitleById]);
   const resolvedTitle = presentation?.title?.trim()
     || (surfaceMode === "resolver"
       ? "AI Resolver"
       : selectedSession
         ? chatSessionTitle(selectedSession)
-        // A launching chat has no session yet; its launch knows the title.
-        : chatLaunch?.title?.trim() || "New chat");
+        : effectiveSelectedSession
+          ? chatSessionTitle(effectiveSelectedSession)
+          : renderedSession
+            ? chatSessionTitle(renderedSession)
+            // Roster / Leads shelf already knows this thread's title on frame 1;
+            // never flash "New chat" while the summary RPC is in flight.
+            : rosterFallbackTitle
+              // A launching chat has no session yet; its launch knows the title.
+              || chatLaunch?.title?.trim()
+              || "New chat");
   const assistantLabel = presentation?.assistantLabel?.trim()
     || resolveAssistantLabel(selectedModelDesc, selectedSession?.provider);
   // In CLI mode the prompt starts a terminal session, so say which CLI it starts.
@@ -13321,9 +13365,12 @@ function AgentChatPaneContent({
     if (!lockedSingleSessionMode || !lockSessionId) return;
     if (initialSessionSummary?.sessionId !== lockSessionId) {
       // No summary handed in: show the one this chat had last time it was
-      // open until the fresh read lands, so its model is known meanwhile.
-      const remembered = lastLockedSessionSummaryById.get(lockSessionId);
+      // open (from RAM or persistent Web IndexedDB cache) until the fresh read
+      // lands, so its title and model paint on frame 1.
+      const remembered = lastLockedSessionSummaryById.get(lockSessionId)
+        ?? peekWebDomainCachedSummary(lockSessionId, chatRuntimePinRef.current);
       if (remembered) {
+        rememberLockedSessionSummary(remembered);
         setSessions((prev) => (prev[0]?.sessionId === lockSessionId ? prev : [remembered]));
       }
       return;

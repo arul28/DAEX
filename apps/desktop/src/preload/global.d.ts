@@ -2855,6 +2855,7 @@ declare global {
         list: (
           args: ListLanesArgs | undefined,
           pin: OpenProjectBinding,
+          options?: import("../shared/types").SavedListOptions,
         ) => Promise<LaneSummary[]>;
         listSnapshots: (args: ListLanesArgs | undefined, pin: OpenProjectBinding) => Promise<LaneListSnapshot[]>;
         create: (args: CreateLaneArgs, pin: OpenProjectBinding) => Promise<LaneSummary>;
@@ -6263,7 +6264,7 @@ declare global {
         reconcileNow: (pin: OpenProjectBinding) => Promise<void>;
         /** Throttled catch-up reconcile on the machine `pin` names (bound machine when omitted). */
         reconcileOnFocus: (pin: OpenProjectBinding) => Promise<void>;
-        listAll: (pin: OpenProjectBinding) => Promise<PrSummary[]>;
+        listAll: (pin: OpenProjectBinding, options?: import("../shared/types").SavedListOptions) => Promise<PrSummary[]>;
         /** See preload `listAllConditional`; optional so bridges that predate it type-check. */
         listAllConditional?: (ifNoneMatch: string | null, pin: OpenProjectBinding) => Promise<PrSummary[] | PrListConditionalReply>;
         listOpenForRepo: (pin: OpenProjectBinding) => Promise<BranchPullRequest[]>;

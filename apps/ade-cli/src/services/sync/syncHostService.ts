@@ -3844,8 +3844,17 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   ): unknown => {
     pruneExpiredLanePresence();
     switch (action) {
-      case "lanes.list":
-        return Array.isArray(result) ? decorateLaneSummaries(result as LaneSummary[]) : result;
+      case "lanes.list": {
+        if (Array.isArray(result)) return decorateLaneSummaries(result as LaneSummary[]);
+        const payload = result as
+          | { lanes?: LaneSummary[]; notModified?: boolean }
+          | null
+          | undefined;
+        if (!payload || typeof payload !== "object" || payload.notModified === true) return result;
+        return Array.isArray(payload.lanes)
+          ? { ...payload, lanes: decorateLaneSummaries(payload.lanes) }
+          : result;
+      }
       case "lanes.refreshSnapshots": {
         const payload = result as
           | { lanes?: LaneSummary[]; snapshots?: LaneListSnapshot[] }

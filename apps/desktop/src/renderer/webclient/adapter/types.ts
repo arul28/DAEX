@@ -17,7 +17,7 @@ import type {
   ChatLaunchEvent,
 } from "../../../shared/types";
 import type { SyncChatEventPayload } from "../../../shared/types/sync";
-import type { AdeSyncClient } from "../sync";
+import type { AdeSyncClient, WebDomainCache } from "../sync";
 import type { CommandCaller } from "./infra/commandCaller";
 import type { EventBus } from "./infra/eventBus";
 import type { InvalidationEvent } from "./infra/invalidation";
@@ -62,6 +62,7 @@ export type AdapterInfra = {
   events: EventBus<AdapterEvents>;
   localState: LocalState;
   terminalRegistry: TerminalRegistry;
+  domainCache?: WebDomainCache;
   addDispose(dispose: () => void): void;
 };
 

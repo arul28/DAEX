@@ -24,6 +24,8 @@ import type {
 } from "../../../shared/types/sync";
 import { sessionLifecycleApplied } from "../../../shared/sessionLifecycleResult";
 import type { AdapterInfra, AdeNamespace } from "./types";
+import { isTransportFailure } from "./infra/commandCaller";
+import { openDomainScope, sameJson } from "./infra/domainReads";
 import { chatTerminalFromSummary } from "./infra/registries";
 import { stableCacheKey } from "./infra/cacheKey";
 import {
@@ -56,23 +58,38 @@ const PREVIEW_MAX_ROWS = 400;
  */
 const SESSION_MIRROR_MAX_KEYS = 8;
 
+/** `answered` false: the host could not serve the read, so `rows` is only an empty stand-in. */
+type SessionListRead = { rows: TerminalSessionSummary[]; answered: boolean };
+
 export type SessionsPtyNamespaces = {
   sessions: AdeNamespace<"sessions">;
   pty: AdeNamespace<"pty">;
   terminal: AdeNamespace<"terminal">;
 };
 
+/**
+ * The lists that a roster asked for on this page. The roster opts in once, so a
+ * later adapter of the same project must still know to save them.
+ */
+const rosterLists = new Set<string>();
+
 export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNamespaces {
-  const { client, commands, events, terminalRegistry } = infra;
+  const { client, commands, events, state, terminalRegistry } = infra;
   const terminalSubscriptions = new Map<string, () => void>();
   const lifecycle = new SessionLifecycleOverlay();
+  /** Lists whose saved copy a roster looked at already: only the first read may show it. */
+  const savedListsTried = new Set<string>();
+  let disposed = false;
+
   /**
    * Last authoritative rows per `work.listSessions` argument shape. ADE Web has
    * no local database, so this is the only thing an optimistic lifecycle patch
    * can be painted onto without first paying a full sync round-trip.
    */
   const sessionMirror = new Map<string, TerminalSessionSummary[]>();
-  const sessionRefreshInFlight = new Map<string, Promise<TerminalSessionSummary[]>>();
+  /** Mirrored lists with no change announced since the host sent them. */
+  const currentMirrors = new Set<string>();
+  const sessionRefreshInFlight = new Map<string, Promise<SessionListRead>>();
   // Bumped on invalidation: a listing that started before it does not
   // overwrite the mirror with rows from before the change.
   let sessionListGeneration = 0;
@@ -80,7 +97,14 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
   const mutation = { idempotent: false } as const;
 
   function subscribeSession(sessionId: string, ptyId?: string | null): void {
-    if (!sessionId || terminalSubscriptions.has(sessionId)) return;
+    if (!sessionId) return;
+    if (terminalSubscriptions.has(sessionId)) {
+      if (typeof client.hasTerminalSubscription !== "function" || client.hasTerminalSubscription(sessionId)) {
+        return;
+      }
+      // Client retired this stream on an in-place project switch; drop the stale entry so we re-subscribe.
+      terminalSubscriptions.delete(sessionId);
+    }
     terminalRegistry.register(sessionId, ptyId ?? terminalRegistry.ptyForSession(sessionId));
     const unsubscribe = client.subscribeTerminal(
       sessionId,
@@ -143,7 +167,19 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     terminalSubscriptions.delete(sessionId);
   }
 
+  if (typeof client.onActiveProjectChanged === "function") {
+    infra.addDispose(client.onActiveProjectChanged(() => {
+      if (typeof client.hasTerminalSubscription !== "function") return;
+      for (const sessionId of [...terminalSubscriptions.keys()]) {
+        if (!client.hasTerminalSubscription(sessionId)) {
+          terminalSubscriptions.delete(sessionId);
+        }
+      }
+    }));
+  }
+
   infra.addDispose(() => {
+    disposed = true;
     for (const unsubscribe of terminalSubscriptions.values()) unsubscribe();
     terminalSubscriptions.clear();
   });
@@ -153,7 +189,9 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     terminalSubscriptions.clear();
     // Rows and pending patches belong to the project that was left behind.
     sessionMirror.clear();
+    currentMirrors.clear();
     sessionRefreshInFlight.clear();
+    savedListsTried.clear();
     lifecycle.clear();
   }));
 
@@ -162,6 +200,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     // reads the host, not a request that started before the change.
     commands.invalidateCache(["work.listSessions", "session.listWorkGroups"]);
     sessionRefreshInFlight.clear();
+    currentMirrors.clear();
     sessionListGeneration += 1;
   }
 
@@ -182,6 +221,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       const oldest = sessionMirror.keys().next().value as string | undefined;
       if (!oldest) break;
       sessionMirror.delete(oldest);
+      currentMirrors.delete(oldest);
     }
   }
 
@@ -190,30 +230,47 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     args: Record<string, unknown>,
     authoritative: boolean,
     retried = false,
-  ): Promise<TerminalSessionSummary[]> {
+  ): Promise<SessionListRead> {
     // A plain read can settle to an empty fallback, so an authoritative read must not join it.
     const flightKey = authoritative ? `${key}\u0000authoritative` : key;
     const existing = sessionRefreshInFlight.get(flightKey);
     if (existing) return await existing;
     const generation = sessionListGeneration;
-    const request = (async () => {
-      const sessions = await commands.call<TerminalSessionSummary[]>("work.listSessions", args, {
-        fallback: [],
+    const scope = openDomainScope(infra);
+    const request = (async (): Promise<SessionListRead> => {
+      let answered = true;
+      const rows = await commands.call<TerminalSessionSummary[]>("work.listSessions", args, {
+        fallback: () => {
+          answered = false;
+          return [];
+        },
         idempotent: true,
         authoritative,
+        // The mirror is this list's answer for a lost connection. The caller's
+        // own copy would come back here as if the host had answered.
+        retainLastRead: false,
+      }).catch((error: unknown): TerminalSessionSummary[] => {
+        const mirrored = sessionMirror.get(key);
+        if (authoritative || !mirrored || !currentMirrors.has(key) || !isTransportFailure(error)) throw error;
+        answered = false;
+        return mirrored;
       });
-      if (generation === sessionListGeneration) {
-        terminalRegistry.registerSummaries(sessions);
-        rememberSessionRows(key, sessions);
+      if (answered && !disposed && generation === sessionListGeneration) {
+        terminalRegistry.registerSummaries(rows);
+        rememberSessionRows(key, rows);
+        currentMirrors.add(key);
+        // A copy from an earlier visit is a roster's too: keep it current.
+        const savedKey = stableCacheKey(args);
+        if (rosterLists.has(key) || scope?.peek("sessions", savedKey)) scope?.put("sessions", savedKey, rows);
       }
-      return sessions;
+      return { rows, answered };
     })();
     // Rows from before an invalidation are stale: read once more rather than
     // hand them to the caller (once only, so a burst cannot loop).
-    const settle = async (): Promise<TerminalSessionSummary[]> => {
-      const sessions = await request;
+    const settle = async (): Promise<SessionListRead> => {
+      const read = await request;
       if (generation !== sessionListGeneration && !retried) return fetchSessions(key, args, authoritative, true);
-      return sessions;
+      return read;
     };
     sessionRefreshInFlight.set(flightKey, request);
     try {
@@ -223,6 +280,43 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     }
   }
 
+  /**
+   * The first read after a load shows the rows saved in this browser, so the
+   * Work list is on screen before the host answers. The host is asked behind
+   * them, and the list is announced again only when its rows differ. Null when
+   * nothing is saved.
+   */
+  function readSavedSessions(
+    key: string,
+    args: Record<string, unknown>,
+    hasNewerRows: boolean,
+  ): TerminalSessionSummary[] | null {
+    if (savedListsTried.has(key)) return null;
+    savedListsTried.add(key);
+    if (hasNewerRows) return null;
+    const saved = openDomainScope(infra)?.peek<TerminalSessionSummary[]>("sessions", stableCacheKey(args))?.value;
+    if (!Array.isArray(saved) || saved.length === 0) return null;
+    rememberSessionRows(key, saved);
+    terminalRegistry.registerSummaries(saved);
+    void fetchSessions(key, args, false)
+      .then(({ rows, answered }) => {
+        if (disposed || !answered) return;
+        const report = lifecycle.reconcile(rows);
+        if (report.rolledBack.length > 0 || !sameJson(saved, rows)) {
+          events.emit("sessionsChanged", {
+            sessionId: SESSIONS_INVALIDATED_SESSION_ID,
+            reason: "meta-updated",
+          });
+        }
+      })
+      .catch(() => {
+        // The saved rows stay on screen, but no lifecycle patch is painted
+        // onto them; the connection status already shows the failure.
+        if (sessionMirror.get(key) === saved) sessionMirror.delete(key);
+      });
+    return saved;
+  }
+
   async function listSessions(
     args?: unknown,
     pin?: RuntimePinArg,
@@ -230,17 +324,23 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
   ): Promise<TerminalSessionSummary[]> {
     assertWebRuntimePinRoutable("sessions.list", pin, infra);
     const record = asRecord(args);
-    const key = stableCacheKey(record);
+    const key = `${state.getProjectId() ?? ""}\u0000${stableCacheKey(record)}`;
     const authoritative = options?.authoritative === true;
     const mirrored = sessionMirror.get(key);
+    if (!authoritative && options?.allowSaved) {
+      rosterLists.add(key);
+      const saved = readSavedSessions(key, record, mirrored !== undefined);
+      if (saved) return lifecycle.decorateAll(saved);
+    }
     // The mirror holds the last rows this client saw, not the host's answer, so an authoritative read skips it.
     if (!authoritative && lifecycle.size > 0 && mirrored) {
       // A lifecycle write is in flight. Answer from the mirror so the change is
       // on screen at once, and reconcile against the authoritative read in the
       // background — the row only moves again if the machine disagrees.
       void fetchSessions(key, record, false)
-        .then((fresh) => {
-          const report = lifecycle.reconcile(fresh);
+        .then(({ rows, answered }) => {
+          if (!answered) return;
+          const report = lifecycle.reconcile(rows);
           // Agreement needs no repaint — the row already shows what the machine
           // says. A patch dropped WITHOUT agreement is a rollback the user has
           // to see, so nudge the UI to re-read the authoritative row.
@@ -256,9 +356,12 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
         });
       return lifecycle.decorateAll(mirrored);
     }
-    const sessions = await fetchSessions(key, record, authoritative);
-    lifecycle.reconcile(sessions);
-    return lifecycle.decorateAll(sessions);
+    const { rows, answered } = await fetchSessions(key, record, authoritative);
+    // The host has not said which sessions it serves yet: the rows on screen
+    // are better than an empty list that only means "no answer".
+    if (!answered && mirrored) return lifecycle.decorateAll(mirrored);
+    lifecycle.reconcile(rows);
+    return lifecycle.decorateAll(rows);
   }
 
   async function captureSnapshot(sessionId: string, maxBytes?: number | null): Promise<SyncTerminalSnapshotPayload | null> {
