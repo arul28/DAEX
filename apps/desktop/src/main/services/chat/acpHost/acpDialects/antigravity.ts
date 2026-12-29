@@ -148,7 +148,7 @@ import { antigravityChildQuestions } from "../antigravityChildToolFilter";
 import { createAntigravityBackgroundWork } from "./antigravityChildWork";
 import { antigravityStoredSubagentTranscript } from "./antigravitySubagentTranscript";
 import { ensurePrivateDirectory } from "../../../shared/trustedWindowsTools";
-import { antigravityCredentialEnv, readAntigravitySettings } from "../../../ai/antigravityAuth";
+import { antigravityCredentialEnv, antigravityMachineLaunchMethod, readAntigravitySettings } from "../../../ai/antigravityAuth";
 import type { AntigravityAuthMethod } from "../../../../../shared/types/config";
 import { gitCommonDirOf } from "../../../projects/worktreeParent";
 import { pathsEqual } from "../../../shared/pathCompare";
@@ -363,7 +363,7 @@ export function antigravitySpawnEnv(args: {
  */
 export function buildAntigravitySpawnPlan(
   context: AcpSpawnContext,
-  method: AntigravityAuthMethod | null = readAntigravitySettings(context.baseEnv).method,
+  method?: AntigravityAuthMethod | null,
   extraArgs: readonly string[] = [],
 ): AcpSpawnPlan {
   // Keep the selector stable for resume, separate from Google, probes and unattended sessions.
@@ -376,6 +376,8 @@ export function buildAntigravitySpawnPlan(
     if (settings && (!settings.isFile() || settings.nlink !== 1)) throw new Error("Unsafe Antigravity settings file.");
     fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ auth: { type: method } }), { mode: 0o600 });
     extraArgs = [...extraArgs, "--gemini-dir", context.geminiKeyDir];
+  } else if (method === undefined) {
+    method = antigravityMachineLaunchMethod(context.baseEnv);
   }
   const scratchDir = allocateAcpScratchDir("antigravity");
   return {

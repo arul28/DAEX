@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CaretDown, CaretRight, Moon, Plus } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
 import { ADE_CLOUD_SIGNED_OUT_SENTENCE } from "../../../../../shared/adeCloudMachine";
@@ -10,7 +10,6 @@ import { MachineConnectError, sameMachineKey } from "../../../../../shared/machi
 import { THIS_MACHINE_ID } from "../../../../../shared/machineIdentity";
 import { machineScopePin } from "../../../../../shared/machineScope";
 import type { OpenProjectBinding } from "../../../../../shared/types";
-import { providerKeyEligible } from "../../../../../shared/types/apiCredentials";
 import { isProviderInstanceProvider, providerAccountCanTakeChats, type ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../../../shared/whereScope";
 import { useTicker } from "../../../../lib/ticker";
@@ -73,16 +72,7 @@ type LaneProps = Provider & {
   onAutoStartConsumed?: () => void;
   /** The connection to this awake computer came up, or went away. */
   onConnected?: (pin: OpenProjectBinding, connected: boolean) => void;
-  /** Whether an account is signed in on this awake computer; null while unknown. */
-  onAccount?: (laneKey: string, signedIn: boolean | null) => void;
 };
-
-function useReportAccount(onAccount: LaneProps["onAccount"], laneKey: string, signedIn: boolean | null) {
-  useEffect(() => {
-    onAccount?.(laneKey, signedIn);
-    return () => onAccount?.(laneKey, null);
-  }, [laneKey, onAccount, signedIn]);
-}
 
 /** An awake computer that takes a connection. Every other row is only text: a read could wake it. */
 function connectable(lane: DashLane): string | null {
@@ -160,14 +150,6 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
   const isCopilot = provider === "copilot";
   const cloudCopilot = useCopilotAccounts({ pin: null, enabled: isCopilot });
   const [selected, setSelected] = useState<string | null>(null);
-  const [accountOn, setAccountOn] = useState<ReadonlyMap<string, boolean>>(new Map());
-  const onAccount = useCallback((laneKey: string, signedIn: boolean | null) => setAccountOn((current) => {
-    if ((current.get(laneKey) ?? null) === signedIn) return current;
-    const next = new Map(current);
-    if (signedIn === null) next.delete(laneKey);
-    else next.set(laneKey, signedIn);
-    return next;
-  }), []);
   const [autoStartKey, setAutoStartKey] = useState<string | null>(null);
   const [wakingKey, setWakingKey] = useState<string | null>(null);
   const [cloudSignInMachine, setCloudSignInMachine] = useState<CloudMachine | null>(null);
@@ -234,7 +216,6 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
           autoStartSignIn={autoStartKey === lane.key}
           onAutoStartConsumed={() => setAutoStartKey((current) => (current === lane.key ? null : current))}
           onConnected={onLanePin}
-          onAccount={onAccount}
         />
       );
     }
@@ -252,11 +233,6 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
   };
 
   const awake = lanes.rows.filter((lane) => lane.state === "awake");
-  const copilotOAuthOnCloud = isCopilot && Boolean(
-    cloudCopilot.snapshot?.accounts.some((account) => account.state === "active" && account.availableOnCloud),
-  );
-  // An awake computer that has not answered may have an account, so the key is not called the one in use.
-  const keyInUse = keys.saved !== null && providerKeyEligible(keys.saved) && !copilotOAuthOnCloud && !lanes.loading && !lanes.error && awake.every((lane) => accountOn.get(lane.key) === false);
   const asleep = lanes.rows.filter((lane) => lane.state === "asleep");
   const gone = lanes.rows.filter((lane) => lane.state === "none" || lane.state === "failed");
   const moving = lanes.rows.filter((lane) => ![awake, asleep, gone].some((group) => group.includes(lane)));
@@ -264,25 +240,26 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
     <div className="ade-pv-cloud-lanes">
       {isCopilot ? <CopilotAccounts flow={cloudCopilot} keys={null} mode="cloud" onChanged={() => invalidateAiDiscoveryCache()} /> : null}
       {/* Only the key every cloud computer shares. An account is signed in on one computer, so accounts are in its row below. */}
-      <ProviderPanel title={isCopilot ? "Copilot token" : "API key"} bodyStyle={{ gap: 10 }} actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}>
+      <ProviderPanel title={isCopilot ? "Copilot token" : `${BRAND.CLOUD_NAME} API key`} bodyStyle={{ gap: 10 }} actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}>
         {keys.error ? (
           <Banner layout="inline" model={{
             id: "cloud-key-read", tone: "warning", title: keys.error,
-            actions: [{ label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
+            actions: [keys.cloudReplacementId || keys.personalCloudAccess
+              ? { label: "Cloud key settings", variant: "secondary", onClick: keySheet.replace }
+              : { label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
           }} />
         ) : null}
-        <ApiKeyAccountCard keys={keys} inUse={keyInUse} onSelect={null} onManage={keySheet.open} onReplace={keySheet.replace}
-          note={!keyInUse
-            ? (isCopilot ? "Used where no GitHub account is signed in" : "Used where no account is signed in")
-            : isCopilot ? "Uses your Copilot plan" : isAntigravity ? "No quota for API key" : undefined} />
+        <ApiKeyAccountCard keys={keys} inUse={keys.saved?.useForCloudChats === true} onSelect={null} onManage={keySheet.open} onReplace={keySheet.replace}
+          note={isCopilot ? "Uses your Copilot plan" : undefined} />
         {suggestion.shown ? <ApiKeySuggestionCard keys={keys} onDismiss={suggestion.dismiss} placeName={BRAND.CLOUD_NAME} onManage={keySheet.open} /> : null}
-        {!keys.loading && !keys.error && !keys.saved?.here && !suggestion.shown ? (
-          <p>
-            {isCopilot
-              ? "With a fine-grained Copilot token, chats on every cloud computer can start without a GitHub account."
-              : "With a key, chats on every cloud computer can start without an account."}
-          </p>
-        ) : null}
+        {keys.loading ? <p role="status">{isCopilot ? "Checking for a saved token…" : "Checking for a saved key…"}</p>
+          : !keys.error && !keys.saved?.here && !suggestion.shown ? (
+            <p>
+              {isCopilot
+                ? "Add a fine-grained Copilot token to make it available on every cloud computer. New chats don't start on it unless you turn that on."
+                : "Add a key to make it available on every cloud computer. New chats don't start on it unless you turn that on."}
+            </p>
+          ) : null}
       </ProviderPanel>
 
       <header className="ade-pv-lanes-head">
@@ -435,20 +412,18 @@ function AwakeLane({ machineKey, onConnected, ...props }: LaneProps & { machineK
   );
 }
 
-function CloudAccounts({ lane, provider, label, expanded, toggle, autoStartSignIn = false, onAutoStartConsumed, onAccount }: Omit<LaneProps, "provider"> & { provider: ProviderInstanceProvider }) {
+function CloudAccounts({ lane, provider, label, expanded, toggle, autoStartSignIn = false, onAutoStartConsumed }: Omit<LaneProps, "provider"> & { provider: ProviderInstanceProvider }) {
   const accounts = useMachineAccounts(provider, expanded);
   const keys = useMachineProviderKeys(provider);
   const logins = accounts.instances.filter(providerAccountCanTakeChats);
-  const hasKey = keys.saved?.here === true || accounts.instances.some((instance) => instance.apiKeyLogin);
+  const hasKeyLogin = accounts.instances.some((instance) => instance.apiKeyLogin);
   const summary = accounts.loading ? "Checking accounts…" : accounts.error || accounts.bridgeMissing ? "Accounts unavailable"
     : logins.length > 1 ? `${logins.length} accounts`
       : logins.length ? logins[0]?.account?.email || "1 account"
-        : hasKey ? "API key"
-          : accounts.instances.some((instance) => instance.environmentLogin) ? "Signed in"
-            : keys.loading ? "Checking accounts…" : "Not signed in";
-  // A login that stopped working counts: new chats there ask for a sign-in and do not move to the key.
-  useReportAccount(onAccount, lane.key, accounts.loading || accounts.error || accounts.bridgeMissing ? null
-    : accounts.instances.some((instance) => instance.signedIn || instance.loginBroken || instance.environmentLogin));
+        : hasKeyLogin ? "API key detected"
+          : accounts.instances.some((instance) => instance.environmentLogin) ? "Login token detected"
+            : keys.loading ? "Checking accounts…"
+              : keys.saved?.here ? (keys.saved.rejectedAt ? "Not signed in · Key rejected" : "Not signed in · API key saved") : "Not signed in";
   return (
     <section className="kit-card ade-pv-awake">
       <LaneRow lane={lane} summary={summary} expanded={expanded} toggle={toggle} />
@@ -461,7 +436,7 @@ function CloudAccounts({ lane, provider, label, expanded, toggle, autoStartSignI
 }
 
 /** An awake cloud computer's Antigravity: the same Accounts box as on the person's own computers. */
-function CloudAntigravityLane({ lane, expanded, toggle, autoStartSignIn = false, onAutoStartConsumed, onAccount }: LaneProps) {
+function CloudAntigravityLane({ lane, expanded, toggle, autoStartSignIn = false, onAutoStartConsumed }: LaneProps) {
   const signIn = useAntigravitySignIn({ subscribe: expanded, onFinished: () => invalidateAiDiscoveryCache() });
   const keys = useMachineProviderKeys("antigravity", expanded);
   const start = signIn.signIn;
@@ -470,12 +445,10 @@ function CloudAntigravityLane({ lane, expanded, toggle, autoStartSignIn = false,
     onAutoStartConsumed?.();
     start("oauth-personal");
   }, [autoStartSignIn, onAutoStartConsumed, start]);
-  const method = signIn.state ? antigravityMethodOf(signIn.state) : null;
-  useReportAccount(onAccount, lane.key, signIn.unsupported || !signIn.state || signIn.state.authUnknown ? null
-    : method !== null && method !== "gemini-api-key");
   const summary = signIn.unsupported ? `Update ${BRAND.NAME} there to see its sign-in`
     : signIn.unreadable ? "Sign-in unavailable"
-      : signIn.state ? antigravityLoginSummary(signIn.state) : "Checking sign-in…";
+      : !signIn.state ? "Checking sign-in…"
+        : antigravityMethodOf(signIn.state) === "gemini-api-key" ? "API key detected" : antigravityLoginSummary(signIn.state);
   return (
     <section className="kit-card ade-pv-awake">
       <LaneRow lane={lane} summary={summary} expanded={expanded} toggle={toggle} />

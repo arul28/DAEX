@@ -1185,6 +1185,35 @@ describe("resolveLaunchBrain", () => {
     expect(resolveLaunchBrain({ provider: "shell", credentialId: "work" }, deps())).toBeNull();
   });
 
+  it.each(["claude", "codex"])("never resumes a missing %s Cloud CLI route on the subscription", provider => {
+    const missing = deps({ readPresets: () => [], getCredentialSummary: () => null, getCredentialKey: () => null });
+    try {
+      vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "");
+      for (const route of [{ credentialId: "default" }, { presetId: "hp_removed" }]) {
+        vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "");
+        expect(resolveTrackedCliPreset(provider, route, missing)).toBeNull();
+        vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+        expect(() => resolveTrackedCliPreset(provider, route, missing)).toThrow();
+        expect(resolveTrackedCliPreset(provider, {}, missing)).toBeNull();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("only materializes the Cloud CLI key that was confirmed for the launch", () => {
+    const args = { credentialId: "default", cloudKeyVersion: "a".repeat(32) };
+    const original = credential({ credentialId: "default", keyVersion: args.cloudKeyVersion });
+    const getCredentialKey = vi.fn(() => "key-fixture");
+    const settings = (value: ApiCredentialSummary | null) => deps({ getCredentialSummary: () => value, getCredentialKey });
+    for (const stale of [null, { ...original, keyVersion: "b".repeat(32) }, { ...original, rejectedAt: new Date().toISOString() }]) {
+      expect(() => resolveTrackedCliPreset("claude", args, settings(stale))).toThrow(/Cloud API key/);
+    }
+    expect(getCredentialKey).not.toHaveBeenCalled();
+    expect(resolveTrackedCliPreset("claude", args, settings(original))?.preset).toBeTruthy();
+    expect(getCredentialKey).toHaveBeenCalledOnce();
+  });
+
   it("returns one tracked-CLI preset handshake including the exact model override", () => {
     expect(resolveTrackedCliPreset(
       "claude",

@@ -1408,7 +1408,7 @@ export function createMiscNamespaces(
       // caller that needs it feature-detects instead of getting a fake.
     } as unknown as AdeNamespace<"builtInBrowser">,
     usage: createUsageStubs(call, infra),
-    providerInstances: createProviderAccountsNamespace(call),
+    providerInstances: createProviderAccountsNamespace(call, pin => assertWebMachinePinRoutable("providerInstances.list", pin, client)),
     automations: createAutomationStubs(call, infra) as AdeNamespace<"automations">,
   };
 }

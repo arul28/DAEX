@@ -30,6 +30,12 @@ function boundedErrorDetail(error: unknown): string {
     : `${normalized.slice(0, MAX_DETAIL_CHARS - 3)}...`;
 }
 
+/** Only the provider's missing-rollout response for the requested thread. */
+export function codexRolloutMissing(error: unknown, threadId: string): boolean {
+  const match = /\bno rollout found for thread id\s+([a-z0-9_-]+)/iu.exec(boundedErrorDetail(error));
+  return Boolean(match && match[1] === threadId);
+}
+
 export function classifyCodexResumeFailure(
   error: unknown,
   threadId: string,
@@ -52,11 +58,10 @@ export function classifyCodexResumeFailure(
     return { kind: "transient", rolloutFileFound, detail };
   }
 
-  // "no rollout found for thread id …": Codex looked for the thread's file
-  // itself, so a probe that ran out of time doesn't put it in doubt.
-  const noRollout = /\bno rollout found\b/u.test(text);
-  const threadMissing = noRollout || /\b(?:no thread|thread not found|unknown thread|not found)\b/u.test(text);
-  if (threadMissing && (rolloutFileFound === false || (noRollout && rolloutFileFound === null))) {
+  // The same-home resume by verified path has already been attempted for
+  // this precise error. A matching filename alone must not strand the chat.
+  const threadMissing = /\b(?:no thread|thread not found|unknown thread)\b/u.test(text);
+  if (codexRolloutMissing(error, threadId) || (threadMissing && rolloutFileFound === false)) {
     return { kind: "thread_missing", rolloutFileFound, detail };
   }
 

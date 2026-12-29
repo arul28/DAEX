@@ -85,7 +85,12 @@ import {
   type CloudLaneApprovalCardMetadata,
 } from "../../../shared/cloudLaneApprovalCard";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel } from "../../../shared/permissionLadder";
+import {
+  clampCliNativePermissionModes, clampGenericPermissionMode, permissionCeilingClamp,
+  permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel,
+} from "../../../shared/permissionLadder";
+import { clampLaunchProfilePermissionMode, isLaunchProfile } from "../../../shared/cliLaunch";
+import { unattendedCloudCliRefusal } from "../../../shared/cloudSignIns";
 import { readRequestedWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
 import { withAgentMadeLead, withoutLeadConfig } from "../../../shared/lead";
 import { getErrorMessage } from "../shared/utils";
@@ -197,6 +202,8 @@ export type CloudChatApprovals = {
   isTrackedCli?(sessionId: string): Promise<boolean>;
   /** Any automation runs the chat, also one that an agent saved, or the chat can't be read. */
   runsInAutomation(chatSessionId: string): Promise<boolean>;
+  /** Includes descendants with no automation of their own. Never grants spending authority. */
+  unattendedCaller?(chatSessionId: string): Promise<boolean>;
   /** The chat is a subagent's (ADE started it under another chat). Unset where the chat service can't tell. */
   isSubagentChat?: (chatSessionId: string) => Promise<boolean>;
   /**
@@ -352,9 +359,30 @@ function withCallerAccess(
   create: ChatLaunchChatArgs["create"],
   callerLevel: PermissionLevel | null,
 ): ChatLaunchChatArgs["create"] {
-  if (callerLevel !== "full-auto" && callerLevel !== "auto") return create;
-  if (SESSION_PERMISSION_FIELDS.some((field) => create[field] != null) || create.cursorConfigValues != null) return create;
-  return { ...create, permissionMode: callerLevel, ...permissionFieldsForLevel(create.provider, callerLevel) };
+  if (!callerLevel) return create;
+  const named = SESSION_PERMISSION_FIELDS.some((field) => create[field] != null) || create.cursorConfigValues != null;
+  if (!named && (callerLevel === "full-auto" || callerLevel === "auto")) {
+    return { ...create, permissionMode: callerLevel, ...permissionFieldsForLevel(create.provider, callerLevel) };
+  }
+  // A detached helper has no parent grant on the new computer. Apply the same
+  // ceiling here, including the native fields that override the generic mode.
+  const clamp = permissionCeilingClamp(create, callerLevel);
+  const mode = clampGenericPermissionMode(create.permissionMode, callerLevel);
+  return { ...create, ...(mode ? { permissionMode: mode } : {}), ...clamp?.patch };
+}
+
+function withCallerCliAccess(
+  provider: ChatLaunchArgs["provider"],
+  cli: NonNullable<ChatLaunchArgs["cli"]>,
+  level: PermissionLevel | null,
+  caller: string | null,
+): NonNullable<ChatLaunchArgs["cli"]> {
+  if (!level || !isLaunchProfile(provider) || provider === "shell") return cli;
+  const child = caller && !cli.noParent && cli.orchestrationParentSessionId === caller && cli.spawnKind !== "peer";
+  const inherited = child && (level === "auto" || level === "full-auto")
+    && !cli.droidPermissionMode && !cli.musePermissionMode && !cli.devinPermissionMode ? level : "default";
+  const mode = clampGenericPermissionMode(cli.permissionMode ?? inherited, level) ?? "default";
+  return { ...cli, permissionMode: clampLaunchProfilePermissionMode(provider, mode), ...clampCliNativePermissionModes(cli, level) };
 }
 
 /**
@@ -1442,9 +1470,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
       // A chat's own command does not say that an automation runs it.
       const byAutomation = approval.by === "agent" && (approval.automation
-        || (chatSessionId != null && asked.chat?.create?.lead != null && deps.approvals != null
+        || (chatSessionId != null && asked.kind !== "lane" && deps.approvals != null
           && await deps.approvals.runsInAutomation(chatSessionId)));
-      const cli = asked.kind === "cli" ? asked.cli : undefined;
+      const unattended = byAutomation || Boolean(chatSessionId && asked.kind !== "lane" && await deps.approvals?.unattendedCaller?.(chatSessionId));
+      const cli = asked.kind === "cli" ? asked.cli ?? { permissionMode: "default" as const } : undefined;
       const cliGroup = cli ? readRequestedWorkGroup(cli.workGroup) : undefined;
       const createWorkGroup = !cli && asked.chat?.create
         ? readCloudLaunchCreateWorkGroup(asked.chat.create, {
@@ -1453,8 +1482,15 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         : null;
       const launch: ChatLaunchArgs = {
         ...asked,
-        ...(cli ? { cli: { ...cli, workGroup: cliGroup } } : {}),
-        ...(asked.chat && createWorkGroup ? { chat: { ...asked.chat, create: withCallerAccess(createWorkGroup.create, callerLevel) } } : {}),
+        ...(cli ? { cli: {
+          ...withCallerCliAccess(asked.provider, cli, callerLevel, chatSessionId),
+          workGroup: cliGroup,
+          ...(unattended ? { inheritedUnattended: true as const } : {}),
+        } } : {}),
+        ...(asked.chat && createWorkGroup ? { chat: { ...asked.chat, create: {
+          ...withCallerAccess(createWorkGroup.create, callerLevel),
+          ...(unattended ? { inheritedUnattended: true as const } : {}),
+        } } } : {}),
         cloud: { ...cloudSizeFields(size), sizeChoice: sizeDefaulted ? "default" : "picked", ...(mac ? { os: "mac" as const } : {}) },
         // Who makes the lane, from the runtime's word on the caller, never the
         // caller's own; the cloud computer's brain records it on the lane.
@@ -1508,6 +1544,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
       const problem = saved ? null : cloudLaneLaunchStartRefusal({ args: launch, originUrl: startArgs.originUrl })?.message ?? null;
       if (problem) throw new AdeExpectedError(problem, "user");
+      if (!saved && unattended && launch.kind === "cli") {
+        const refusal = unattendedCloudCliRefusal(launch.provider, launch.cli);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+      }
       const personMessage = approval.by === "person" && !startsLaneOnly && Boolean(saved?.prompt?.text?.trim() || launch.prompt?.trim() || launch.attachments?.length);
       const account = await (saved ? retryCheck : newComputerCheck)(startSize, startsMac ? "mac" : null, personMessage);
       await outsideAgentCheck(approval, account);

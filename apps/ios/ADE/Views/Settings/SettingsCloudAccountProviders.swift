@@ -1,5 +1,77 @@
 import SwiftUI
 
+struct ProviderKeyReadNotice: View {
+  @ObservedObject var store: AccountProviderKeysStore
+  let provider: NativeApiKeyProvider
+  let host: ProviderAccountsHost?
+  let message: String
+  @State private var reviewing = false
+  @State private var replacementId = ""
+  @State private var key = ""
+  @State private var result: String?
+  @State private var pendingAccess: AccountProviderKeySummary.PersonalCloudAccess?
+  @State private var confirmAccess = false
+
+  var body: some View {
+    let row = store.keys[provider]
+    let canEditAccess = host?.canChangeProviderAccounts == true && store.loaded && row?.settingsIssue == "separate_cloud_key"
+      && row?.cloudSlotExcluded != true && host?.supportsProviderAccountsAction("ai.setProviderApiKeyWhere") == true
+    if canEditAccess, let host, let access = row?.personalCloudAccess {
+      ADESettingsNotice(message: access.allowed ? "Your personal key allows Cloud access." : result ?? message,
+                        tone: .warn, actionTitle: access.allowed ? "Remove Cloud access" : "Review personal key sharing", action: {
+        pendingAccess = access
+        confirmAccess = true
+      })
+      .disabled(store.busy)
+      .alert(pendingAccess?.allowed == true ? "Remove Cloud access?" : "Share your personal key with \(Brand.cloudName)?",
+             isPresented: $confirmAccess) {
+        Button("Cancel", role: .cancel) {}
+        Button(pendingAccess?.allowed == true ? "Remove Cloud access" : "Share personal key") {
+          guard let reviewed = pendingAccess else { return }
+          Task {
+            let saved = await store.changePersonalCloudAccess(provider: provider, access: reviewed, using: host)
+            result = saved ? nil : "Couldn't confirm Cloud access. Check Providers again."
+          }
+        }
+      } message: {
+        Text(pendingAccess?.allowed == true
+          ? "Cloud computers will lose access to both keys. Other computer selections stay the same."
+          : "All your Cloud computers will receive your personal key. The separate key takes priority. Automatic use for new Cloud chats will be off. Other computer selections stay the same.")
+      }
+    }
+    if let host, host.canChangeProviderAccounts, store.loaded, store.keys[provider]?.settingsIssue == "separate_cloud_key",
+       row?.cloudSlotExcluded != true, row?.personalCloudAccess?.allowed != false,
+       let id = store.keys[provider]?.cloudReplacementId, host.supportsProviderAccountsAction("ai.saveAccountProviderApiKey") {
+      ADESettingsNotice(message: result ?? message, tone: .warn, actionTitle: "Replace Cloud key", action: {
+        key = ""
+        replacementId = id
+        reviewing = true
+      })
+      .disabled(store.busy)
+      .alert("Replace \(Brand.cloudName) key?", isPresented: $reviewing) {
+        SecureField("New \(provider.keyName)", text: $key)
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+        Button("Cancel", role: .cancel) { key = "" }
+        Button("Replace Cloud key", role: .destructive) {
+          let value = key.trimmingCharacters(in: .whitespacesAndNewlines)
+          key = ""
+          Task {
+            let saved = await store.replaceCloudKey(provider: provider, key: value, replacementId: replacementId, using: host)
+            result = saved ? "Cloud key replaced. Automatic use for new Cloud chats is off."
+              : "Couldn't confirm replacement. Check the saved key before trying again."
+          }
+        }
+        .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).count <= 4)
+      } message: {
+        Text("This replaces the separate key on all your Cloud computers. Your personal key stays unchanged. Automatic use for new Cloud chats will be off.")
+      }
+    } else if !canEditAccess || row?.personalCloudAccess?.allowed != false {
+      ADESettingsNotice(message: result ?? message, tone: .crit, actionTitle: "Refresh", action: { Task { await store.load(using: host) } })
+    }
+  }
+}
+
 /// Pure grouping of Cloud computers for `SettingsProviderCloudComputers`:
 /// Awake computers stay at the top; sleeping computers collapse into a
 /// `DisclosureGroup` by default whenever awake computers exist or there are
@@ -52,44 +124,29 @@ func fallbackCloudCatalogProvider(for providerId: String) -> CloudCatalogProvide
   }
 }
 
-/// Derives the DAEX Cloud tab API key card's badge and status note without ever
-/// probing sleeping VMs: never marks a rejected or manual-only key as `"New chats"`,
-/// shows `"New chats"` when an awake Cloud computer lacks a subscription sign-in,
-/// and otherwise explains priority truthfully.
+/// Derives the DAEX Cloud tab API key card's badge and status note. Cloud use is
+/// the key's own `useForCloudChats` opt-in, never the personal signed-out setting,
+/// and it doesn't depend on sign-ins: when on, new Cloud chats use the key even
+/// when signed in. A rejected key never shows `"New chats"`.
 func cloudApiKeyCardState(
   availableOnCloud: Bool,
-  awakeCount: Int,
-  awakeSubscriptionSignedIn: [String: Bool],
   isAntigravity: Bool,
   isCopilot: Bool = false,
-  useWhenSignedOut: Bool = true,
+  useForCloudChats: Bool = false,
   isRejected: Bool = false
 ) -> (activeBadge: String?, statusNote: String) {
   guard availableOnCloud, !isRejected else { return (nil, "") }
-  guard useWhenSignedOut else {
-    return (nil, "Won't run automatically when signed out. Explicit choices still work.")
+  guard useForCloudChats else {
+    return (nil, "Off for new Cloud chats. Explicit choices still work.")
   }
-  if awakeSubscriptionSignedIn.values.contains(false) {
-    return (
-      "New chats",
-      isCopilot
-        ? "Used on cloud computers without a GitHub sign-in."
-        : isAntigravity
-          ? "Used on cloud computers without a Google sign-in."
-          : "Used on cloud computers without a subscription sign-in."
-    )
-  }
-  if awakeCount > 0, !awakeSubscriptionSignedIn.isEmpty, awakeSubscriptionSignedIn.values.allSatisfy({ $0 }) {
-    return (
-      nil,
-      isCopilot
-        ? "GitHub sign-ins take priority."
-        : isAntigravity
-          ? "Google sign-ins on your awake cloud computers take priority."
-          : "Subscription sign-ins on your awake cloud computers take priority."
-    )
-  }
-  return (nil, isCopilot ? "Used where no GitHub account is signed in." : "Used where no account is signed in.")
+  return (
+    "New chats",
+    isCopilot
+      ? "Used for new Cloud chats instead of a GitHub sign-in. Uses your GitHub Copilot plan."
+      : isAntigravity
+        ? "Used for new Cloud chats instead of a Google sign-in. Billed to your Gemini API account."
+        : "Used for new Cloud chats instead of a subscription sign-in. Billed to your API account."
+  )
 }
 
 /// Top-of-tab API key section for `DAEX Cloud` across all three upgraded
@@ -104,8 +161,6 @@ struct SettingsCloudNativeApiKeySection: View {
   let catalogProvider: CloudCatalogProvider?
   let accountKeyHost: ProviderAccountsHost?
   let machineOptions: [IntegrationMachineOption]
-  var awakeCloudCount = 0
-  var awakeSubscriptionSignedIn: [String: Bool] = [:]
   var onChanged: () -> Void = {}
 
   @StateObject private var apiKeys = AccountProviderKeysStore()
@@ -202,22 +257,20 @@ struct SettingsCloudNativeApiKeySection: View {
       symbol: "key.fill",
       tint: .amber
     ) {
-      if let error = apiKeys.errorMessage {
-        ADESettingsNotice(message: error, tone: .crit, dismiss: { apiKeys.errorMessage = nil })
+      if let error = apiKeys.keyReadError(for: nativeProvider) {
+        ProviderKeyReadNotice(store: apiKeys, provider: nativeProvider, host: host, message: error)
       }
       ADESettingsRows {
-        if apiKeys.loading && !apiKeys.loaded {
+        if apiKeys.loading && summary == nil {
           ADESettingsLoadingRow(title: isCopilot ? "Checking saved Copilot token…" : "Checking saved API keys…")
         } else if let summary {
           let whereLabel = summary.whereScope.providerKeyWhereSummary(machines: machineOptions)
           if summary.availableOnCloud {
             let cardState = cloudApiKeyCardState(
               availableOnCloud: true,
-              awakeCount: awakeCloudCount,
-              awakeSubscriptionSignedIn: awakeSubscriptionSignedIn,
               isAntigravity: nativeProvider == .antigravityGemini,
               isCopilot: nativeProvider == .copilot,
-              useWhenSignedOut: summary.useWhenSignedOut,
+              useForCloudChats: summary.startsCloudChats,
               isRejected: summary.isRejected
             )
             AccountProviderApiKeyCard(
@@ -228,6 +281,7 @@ struct SettingsCloudNativeApiKeySection: View {
               canSelect: false,
               busy: apiKeys.busy,
               canManage: true,
+              showsManualOnly: false,
               onTestConnection: host.supportsProviderAccountsAction("ai.testProviderApiKey") ? {
                 testOnCloud(provider: nativeProvider, host: host)
               } : nil,
@@ -254,14 +308,21 @@ struct SettingsCloudNativeApiKeySection: View {
                 .disabled(apiKeys.busy)
             }
           }
-        } else {
+        } else if apiKeys.canAddKey(nativeProvider, using: host) {
           ADESettingsRow(
             title: "No \(nativeProvider.keyName)",
-            hint: isCopilot ? "Used on cloud computers without a GitHub account." : "Used on cloud computers without a sign-in."
+            hint: isCopilot
+              ? "New Cloud chats use a Copilot token by default only when you turn that on."
+              : "New Cloud chats use a key by default only when you turn that on."
           ) {
             Button(isCopilot ? "Add token" : "Add API key") { keySheetMode = .add }
               .buttonStyle(ADEKitButtonStyle())
               .disabled(apiKeys.busy)
+          }
+        } else if apiKeys.keyReadError(for: nativeProvider) == nil {
+          ADESettingsRow(title: "Saved API key status unknown") {
+            Button("Check again") { Task { await apiKeys.load(using: host) } }
+              .buttonStyle(ADEKitButtonStyle())
           }
         }
       }
@@ -308,7 +369,6 @@ struct SettingsProviderCloudComputers: View {
   /// Antigravity's sheet, held by the page.
   var antigravityRoute: Binding<AntigravitySheetRoute?> = .constant(nil)
   var machineOptions: [IntegrationMachineOption] = []
-  var onAwakeSubscriptionChange: ((String, Bool) -> Void)? = nil
   var onChanged: () -> Void = {}
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @EnvironmentObject private var fleet: MachineFleet
@@ -453,7 +513,6 @@ struct SettingsProviderCloudComputers: View {
               isCloudComputer: true,
               host: host,
               machineOptions: options,
-              onSubscriptionStateChange: { hasSub in onAwakeSubscriptionChange?(computer.id, hasSub) },
               route: antigravityRoute,
               onChanged: onChanged
             )
@@ -470,7 +529,6 @@ struct SettingsProviderCloudComputers: View {
             machineKey: IntegrationWhereScope.cloudKey,
             isCloudComputer: true,
             machineOptions: options,
-            onSubscriptionStateChange: { hasSub in onAwakeSubscriptionChange?(computer.id, hasSub) },
             canChange: host?.canChangeProviderAccounts == true
           )
           .id(selected.machine)
@@ -669,7 +727,7 @@ struct SettingsCloudProviderAccess: View {
           provider: provider,
           hasSharedConnection: hasSharedConnection,
           signIn: keys?.signIns.first { $0.providers.contains(provider.provider) },
-          vaultUnknown: keys == nil || keys?.unknown == true,
+          vaultUnknown: signInsError != nil || keys == nil || keys?.unknown == true,
           carried: keys?.carried[provider.provider],
           beginSave: beginSave,
           finishSave: finishSave
@@ -848,7 +906,7 @@ private struct SettingsCloudProviderRow: View {
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
-      if (!perComputer && provider.remoteSignIn == "api_key") || takesOptionalKey, let signIn {
+      if !vaultUnknown, (!perComputer && provider.remoteSignIn == "api_key") || takesOptionalKey, let signIn {
         if editing {
           HStack(spacing: 8) {
             SecureField(signIn.keyName, text: $value)

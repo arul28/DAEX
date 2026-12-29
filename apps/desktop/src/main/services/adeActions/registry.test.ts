@@ -113,7 +113,7 @@ describe("runtime domain services behind the allowlist", () => {
     }
   });
 
-  it("reads and writes scout groups as account data, and keeps deleting a scout off registryWrite", () => {
+  it("reads and writes scout groups as account data, and keeps deleting a scout off registryWrite", async () => {
     const adeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-bots-groups-"));
     try {
       const account = { adeDir, relay: null, getAccountUserId: () => "user_owner", getDeviceId: () => "this-machine" };
@@ -122,14 +122,14 @@ describe("runtime domain services behind the allowlist", () => {
       const bots = services.bots as Record<string, (...args: unknown[]) => unknown>;
       const botId = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
       const createdAt = "2026-12-15T00:00:00.000Z";
-      expect(bots.registryWrite!({ write: {
+      expect(await bots.registryWrite!({ write: {
         part: "bot",
         botId,
         value: { v: 1, id: botId, kind: "bot", name: "Release", look: { animal: "fox", color: "orange" }, createdAt, createdBy: { kind: "person" } },
       } })).toEqual({ saved: true });
       const groups = { v: 1, groups: [{ id: "grp_release01", name: "Release", members: [botId] }] };
 
-      expect(bots.registryWrite!({ write: { part: "groups", value: groups } })).toEqual({ saved: true });
+      expect(await bots.registryWrite!({ write: { part: "groups", value: groups } })).toEqual({ saved: true });
       expect((bots.list!() as { groups: unknown }).groups).toEqual(groups.groups);
       expect(settings.get("all", "bots.groups")).toEqual(groups);
 

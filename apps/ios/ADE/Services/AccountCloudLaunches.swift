@@ -194,6 +194,26 @@ final class AccountCloudLaunchStore: ObservableObject {
   var hasCurrentAccountSignIns: Bool {
     signInsReadGeneration == accountGeneration && accountSignIns != nil
   }
+  func launchKeyVersion(_ provider: String) -> CloudKeyVersion? {
+    hasCurrentAccountSignIns ? accountSignIns?.launchKeyVersion(provider) : nil
+  }
+  /// A successful test can clear a rejection without rotating the key.
+  /// Receipts live only for the current account and never authorize a new route.
+  struct KeyConfirmation {
+    let id = UUID()
+    let version: CloudKeyVersion
+  }
+  private(set) var keyConfirmations: [String: KeyConfirmation] = [:]
+
+  func confirmKeyVersion(_ value: String?, for provider: NativeApiKeyProvider) {
+    let id = provider.settingsProviderId
+    guard let version = CloudKeyVersion(value) else {
+      keyConfirmations[id] = nil
+      return
+    }
+    keyConfirmations[id] = KeyConfirmation(version: version)
+  }
+
   /// Bumped when a save's answer lands or the sign-ins may have changed: a
   /// read that started before it is older than what the store knows.
   private var signInsRevision = 0
@@ -509,6 +529,8 @@ final class AccountCloudLaunchStore: ObservableObject {
     modelId: String,
     cli: Bool = false,
     credentialId: String? = nil,
+    expectedCloudKeyVersion: CloudKeyVersion? = nil,
+    disableAutomaticApiKey: Bool = false,
     effort: String? = nil,
     fast: Bool = false,
     runtimeMode: String? = nil,
@@ -568,6 +590,11 @@ final class AccountCloudLaunchStore: ObservableObject {
       })
       pendingFiles[launchId] = launchFiles
     }
+    let pickedKey = credentialId == "default" && ["claude", "codex", "antigravity"].contains(provider)
+    let validChoice = pickedKey
+      ? !cli && !disableAutomaticApiKey && expectedCloudKeyVersion != nil && expectedCloudKeyVersion == launchKeyVersion(provider)
+      : expectedCloudKeyVersion == nil
+    for (key, value) in expectedCloudKeyVersion?.launchFields ?? [:] { chat[key] = .string(value) }
     var fields: [String: RemoteJSONValue] = [
       "launchId": .string(launchId),
       "kind": .string(cli ? "lane" : "chat"),
@@ -582,6 +609,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     // once, in `chat.prompt`. Only the selected key's id travels.
     var create = permission.create
     if let credentialId { create["credentialId"] = .string(credentialId) }
+    if disableAutomaticApiKey && !cli { create["disableAutomaticApiKey"] = .bool(true) }
     var message: [String: RemoteJSONValue] = ["text": .string("")]
     if let displayText = displayText.flatMap({ nonEmptyTrimmed($0) }), displayText != prompt.trimmingCharacters(in: .whitespacesAndNewlines) {
       message["displayText"] = .string(displayText)
@@ -596,7 +624,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     let cloudFileIntents: [String?]? = launchFiles.contains(where: { $0.intent == "user_prompt" })
       ? launchFiles.map { file -> String? in file.intent == "user_prompt" ? "user_prompt" : nil }
       : nil
-    guard let appArgs = cloudLaunchAppArgs(
+    guard validChoice, let appArgs = cloudLaunchAppArgs(
       create: create,
       message: message,
       cloudFileIntents: cloudFileIntents
@@ -608,7 +636,7 @@ final class AccountCloudLaunchStore: ObservableObject {
         prompt: prompt,
         provider: provider,
         modelId: modelId,
-        startError: cloudLaunchTooBigMessage,
+        startError: validChoice ? cloudLaunchTooBigMessage : "The selected API key changed or is unavailable. Choose it again.",
         startNeverReached: true,
         kind: cli ? "cli" : "chat",
         startedHere: true,
@@ -969,11 +997,18 @@ final class AccountCloudLaunchStore: ObservableObject {
     case failed(String)
   }
 
-  func switchModel(_ launchId: String, provider: String, modelId: String, label: String, using sync: SyncService) async throws {
+  func switchModel(_ launchId: String, provider: String, modelId: String, label: String, expectedCloudKeyVersion: CloudKeyVersion? = nil, using sync: SyncService) async throws {
     let previous = entries.first { $0.launchId == launchId }?.record
     let generation = accountGeneration
     guard let client = await sync.cloudServerClient() else { throw URLError(.notConnectedToInternet) }
-    let record = try await client.switchLaunchModel(launchId, provider: provider, modelId: modelId)
+    guard generation == accountGeneration else { throw CancellationError() }
+    if let expectedCloudKeyVersion, launchKeyVersion(provider) != expectedCloudKeyVersion {
+      throw NSError(domain: "ADE", code: 46, userInfo: [
+        NSLocalizedDescriptionKey: "The selected API key changed or is unavailable. Choose it again."
+      ])
+    }
+    let record = try await client.switchLaunchModel(launchId, provider: provider, modelId: modelId,
+      expectedCloudKeyVersion: expectedCloudKeyVersion)
     guard generation == accountGeneration else { return }
     patch(launchId) { entry in
       // A poll may already have seen this launch advance past the wait.
@@ -1371,6 +1406,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     signInsError = nil
     signInsReadGeneration = nil
     accountGeneration += 1
+    keyConfirmations.removeAll()
     catalog = nil
     catalogError = nil
     catalogReadAt = nil

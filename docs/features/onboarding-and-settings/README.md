@@ -1301,10 +1301,17 @@ can be replaced or deleted. The add sheet asks only for fields the harness reads
 (`settings/providers/keys/providerKeySpecs.ts`).
 
 - **Provider keys**: the account vault kind `provider_api_key` holds provider keys
-  for every computer and DAEX Cloud. Names are `<provider>` for the default and
+  for the account. A key is not projected to every computer: each computer and
+  DAEX Cloud uses a saved native key (OpenAI, Anthropic, Gemini) only where that
+  is allowed. Names are `<provider>` for the default and
   `<provider>#<credentialId>` for others (`credentialStorageKey`,
   `main/services/ai/apiKeyStore.ts`). A DAEX Cloud key goes to
   `<provider>#ade-cloud` when the default holds a different key.
+- **Use this key for new Cloud chats**: a per-key setting, off by default even
+  for a key saved earlier. It lets a fresh interactive DAEX Cloud chat start on
+  that key. It never applies to agents, retries, switches, restores, automations,
+  Scouts or CLI launches, and the personal `useWhenSignedOut` setting does not
+  apply on Cloud. See [DAEX Cloud](../ade-cloud/README.md).
 - **This computer only**: a local key the account lacks is tagged so; saving it
   again while signed in moves it to the account.
 - `ai.api_credentials.index.v1` stores labels, endpoints and masked tails,

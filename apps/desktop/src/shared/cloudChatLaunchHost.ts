@@ -67,6 +67,7 @@ import { CLOUD_LAUNCH_TOO_BIG_MESSAGE, cloudLaneLaunchStartRefusal, type CloudLa
 import { normalizeGitRemoteIdentity } from "./crossMachineHandoff";
 import { AdeExpectedError } from "./expectedError";
 import { foundLaunchSnapshot } from "./cloudChatLaunchFound";
+import { decodeRoutePresetId, encodeRoutePresetId } from "./harnessRoutes";
 import { errorMessage } from "./runtimeErrors";
 
 /**
@@ -1364,7 +1365,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       const launch = {
         ...rest,
         ...(rest.checkoutMode === "primary" ? { laneId: rest.launchId } : {}),
-        ...(rest.chat ? { chat: { ...rest.chat, create: withoutMachineIds(rest.chat.create) } } : {}),
+        ...(rest.chat ? { chat: { ...rest.chat, create: cloudChatCreate(rest.chat.create) } } : {}),
       };
       const snapshot = createChatLaunchSnapshot({
         launch,
@@ -1568,8 +1569,24 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
   };
 }
 
-/** A provider account, a saved preset and a key live on one machine: a new computer can't look them up. */
-function withoutMachineIds(create: NonNullable<ChatLaunchArgs["chat"]>["create"]): NonNullable<ChatLaunchArgs["chat"]>["create"] {
-  const { instanceId: _instanceId, presetId: _presetId, presetSnapshot: _presetSnapshot, credentialId: _credentialId, ...rest } = create;
-  return rest;
+/** Dropping a machine-specific choice would let a different Cloud default pay
+ * for this launch. Keep portable references and reject the rest before upload. */
+function cloudChatCreate(create: NonNullable<ChatLaunchArgs["chat"]>["create"]): NonNullable<ChatLaunchArgs["chat"]>["create"] {
+  const { instanceId, presetId, presetSnapshot, credentialId, cloudKeyVersion, ...rest } = create;
+  const route = decodeRoutePresetId(presetId);
+  const native = create.provider === "claude" || create.provider === "codex" || create.provider === "antigravity";
+  if ((instanceId && (instanceId !== create.provider || presetId || credentialId))
+    || ((presetId || presetSnapshot) && (!route || route.source.kind === "account"
+      || (route.source.kind === "key" && route.source.credentialId !== "default")))
+    || (credentialId && (!native || credentialId !== "default" || presetId))
+    || (cloudKeyVersion !== undefined && credentialId !== "default")) {
+    throw new AdeExpectedError(`This sign-in can't be used on a new ${BRAND.CLOUD_NAME} computer. Choose a Cloud model or API key before starting.`, "user");
+  }
+  return {
+    ...rest,
+    ...(instanceId ? { instanceId } : {}),
+    ...(route ? { presetId: encodeRoutePresetId(route) } : {}),
+    ...(credentialId ? { credentialId } : {}),
+    ...(cloudKeyVersion !== undefined ? { cloudKeyVersion } : {}),
+  };
 }

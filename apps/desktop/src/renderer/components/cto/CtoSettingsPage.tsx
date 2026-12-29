@@ -1,15 +1,17 @@
 /**
- * The CTO's settings: a rail of five topics, one pane at a time.
+ * The CTO's settings: a rail of four topics, one pane at a time.
  *
- *   Look          the avatar (live preview + state strip), name, shape, colour,
- *                 eyes, energy, personality. Saves as you go.
- *   Brain         main model, reasoning, Fast and (Copilot) the context
- *                 window and Fusion profile; the CTO chat's fallback chain
- *                 (the shared chain editor); Refresh context; the home
- *                 machine and cross-machine reach.
+ *   General       main model first (with Fast), reasoning, its account or API
+ *                 key and (Copilot) the context window and Fusion profile;
+ *                 then the name, the look and the personality; then Advanced:
+ *                 the CTO chat's fallback chain (the shared chain editor),
+ *                 Refresh context, the home machine and cross-machine reach.
+ *   Instructions  standing instructions, and the whole prompt (folded).
  *   Memory        project notes, notes about the person, open work.
  *   Routines      everything the CTO has scheduled on its chat.
- *   Instructions  standing instructions, and the whole prompt (folded).
+ *
+ * Links from before General existed name `look` or `brain`; both open it
+ * (`ctoSettingsSectionOf`).
  *
  * Props (`CtoSettingsPageProps`), all from `CtoPage`:
  *   pin                     the CTO home machine's binding. Every read and
@@ -48,10 +50,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowsClockwise,
-  Brain,
   Notebook,
-  Palette,
   Scroll,
+  SlidersHorizontal,
 } from "@phosphor-icons/react";
 import {
   type AgentChatCopilotAutoTier,
@@ -76,6 +77,10 @@ import {
   SettingsToggle,
   type SettingsTone,
 } from "../settings/primitives";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
+import { keepBotApiKey } from "../../../shared/botRegistry";
+import { unattendedSubscriptionNotice } from "../../../shared/unattendedModel";
+import { UnattendedSignIn, type SignInHome } from "../shared/UnattendedSignIn";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
 import { CtoAccountPicker } from "./CtoAccountPicker";
@@ -87,7 +92,7 @@ import { CtoMemoryPanel } from "./CtoMemoryPanel";
 import { CtoPromptPreview } from "./CtoPromptPreview";
 import { CtoRoutineRows } from "./CtoRoutineRows";
 import { ScoutSettingsRail, type ScoutSettingsNavEntry } from "./ScoutSettingsRail";
-import { LookPane } from "./CtoLookPane";
+import { LookSections } from "./CtoLookPane";
 import type { BotHomeBadge } from "../bots/botSettingsSections";
 import { AutosaveTextArea, CTO_SETTINGS_GROUP } from "./ctoSettingsUi";
 import {
@@ -105,7 +110,12 @@ import "../settings/settingsSidebar.css";
 import "../bots/avatar/botLookPicker.css";
 import "./scoutSettings.css";
 
-export type CtoSettingsSection = "look" | "brain" | "memory" | "routines" | "instructions";
+export type CtoSettingsSection = "general" | "memory" | "routines" | "instructions";
+
+/** The section a link opens: `look` and `brain`, which older links and builds name, are General now. */
+export function ctoSettingsSectionOf(section: string): string {
+  return section === "look" || section === "brain" ? "general" : section;
+}
 
 /** A section a scout's settings add after the core sections (Computer, Project, Notifications, Delete). */
 export type CtoSettingsExtraSection = {
@@ -130,7 +140,7 @@ export type CtoSettingsPageProps = {
   active?: boolean;
   /**
    * The CTO carried over to a scout (from the account's scout registry). With
-   * it, Look picks an animal and its colour (skin); without it, the old shape kit.
+   * it, General picks an animal and its colour (skin); without it, the old shape kit.
    */
   bot?: BotSummary | null;
   /** Compact home badge rendered on the scout identity card in the settings rail. */
@@ -154,7 +164,8 @@ export type CtoSettingsPageProps = {
   modelPickerScope?: { providerAuthStatus: Partial<Record<ProviderFamily, "ok">>; catalogScopeKey: string } | null;
   loadingModels: boolean;
   switchingModel: boolean;
-  onModelChange: (modelId: string, reasoningEffort: string | null) => void | Promise<void>;
+  signInHome?: SignInHome | null;
+  onModelChange: (modelId: string, reasoningEffort: string | null, useKey?: boolean) => void | Promise<void>;
   /** The CTO chat's fallback chain and where it stands (`shared/chatFallbackChain.ts`). */
   fallbackChain?: AgentChatFallbackChain | null;
   fallbackChainState?: AgentChatFallbackChainState | null;
@@ -188,20 +199,55 @@ export type CtoSettingsPageProps = {
   /**
    * Replaces a built-in section's pane while it cannot be shown live (a
    * scout's resting DAEX Cloud home is waking). Undefined: the normal pane.
+   * In General it replaces only the model and Advanced, which the home runs;
+   * the name, look and personality are account data and always stay.
    */
   paneOverride?: (section: CtoSettingsSection) => React.ReactNode | undefined;
   /** No fallback chain editor (a scout's chat is not reached by a pin). */
   hideFallbackChain?: boolean;
 };
 
-/* ── Brain ── */
+/* ── General ── */
 
 function modelName(modelId: string | undefined): string {
   if (!modelId) return "this model";
   return getModelById(modelId)?.displayName ?? modelId;
 }
 
-function BrainPane(props: CtoSettingsPageProps & { name: string }) {
+type SectionProps = CtoSettingsPageProps & { name: string };
+
+/** The main model and the CTO chat's backups, as General's model and Advanced sections both read them. */
+function mainModelOf({ identity, currentModelId, fallbackChain, fallbackChainState }: CtoSettingsPageProps) {
+  // The main model is the person's pick (the identity preference), not the
+  // thread's: after a limit the thread can be on a backup for now.
+  const mainModelId = identity?.modelPreferences?.modelId ?? currentModelId;
+  const chainSteps = fallbackChain?.steps.length ?? 0;
+  return {
+    mainModelId,
+    runningOnBackup: Boolean(currentModelId && mainModelId && currentModelId !== mainModelId),
+    chainSteps,
+    chainModel: fallbackChain && chainSteps ? fallbackChainMarkModel(fallbackChain, fallbackChainState) : null,
+  };
+}
+
+/**
+ * General: the model first, then who it is, then Advanced. `away` stands in
+ * for the parts the home runs while it can't be read live.
+ */
+function GeneralPane({ away, displayName, ...props }: CtoSettingsPageProps & {
+  away: React.ReactNode | undefined;
+  displayName: string;
+}) {
+  return (
+    <ModernPage>
+      {away === undefined ? <ModelSection {...props} name={displayName} /> : <div className="min-w-0">{away}</div>}
+      <LookSections identity={props.identity} bot={props.bot} nameOverride={props.name} onIdentityChange={props.onIdentityChange} />
+      {away === undefined ? <AdvancedSection {...props} name={displayName} /> : null}
+    </ModernPage>
+  );
+}
+
+function ModelSection(props: SectionProps) {
   const {
     pin,
     identity,
@@ -221,23 +267,13 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
     onContextTierChange,
     onAutoTierChange,
     onOpenProviderSettings,
-    onIdentityChange,
-    crossMachineAvailable = false,
-    home,
     name,
-    fallbackChain,
-    fallbackChainState,
     onFallbackChainSaved,
     onFallbackChainRead,
   } = props;
   const fastModeAllowed = useFastModeEnabled();
-  const [refresh, setRefresh] = useState<{ kind: "idle" | "busy" | "done" | "error"; message?: string }>({ kind: "idle" });
-  const [chainEditorOpen, setChainEditorOpen] = useState(false);
-  const [crossMachineError, setCrossMachineError] = useState<string | null>(null);
-
-  // The main model is the person's pick (the identity preference), not the
-  // thread's: after a limit the thread can be on a backup for now.
-  const mainModelId = identity?.modelPreferences?.modelId ?? currentModelId;
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const { mainModelId, runningOnBackup, chainSteps, chainModel } = mainModelOf(props);
   const mainReasoningEffort = identity?.modelPreferences
     ? identity.modelPreferences.reasoningEffort ?? null
     : currentReasoningEffort;
@@ -246,7 +282,8 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
   const hasCustomRoute = Boolean(
     identity?.modelPreferences?.presetId?.trim() || identity?.modelPreferences?.credentialId?.trim(),
   );
-  const runningOnBackup = Boolean(currentModelId && mainModelId && currentModelId !== mainModelId);
+  const usesStoredKey = identity?.modelPreferences?.credentialId === DEFAULT_API_CREDENTIAL_ID;
+  const unattended = (props.signInHome === "cloud" || usesStoredKey) && Boolean(unattendedSubscriptionNotice(mainModelId));
 
   // Copilot's context window for the main model (the row hides itself elsewhere).
   const mainContextTier: AgentChatCopilotContextTier = identity?.modelPreferences?.copilotContextTier
@@ -259,17 +296,14 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
     ? currentAutoTier
     : identity?.modelPreferences?.copilotAutoTier ?? null;
 
-  // The backups are the CTO chat's fallback chain, edited in the same editor
-  // as any chat's, on the CTO's own machine.
-  const chainSteps = fallbackChain?.steps.length ?? 0;
-  const chainModel = fallbackChain && chainSteps ? fallbackChainMarkModel(fallbackChain, fallbackChainState) : null;
-  const chainSummary = !chainModel
-    ? "No backups. At a usage limit the CTO waits for the reset."
-    : chainModel.onBackup
-      ? `${chainSteps} backup${chainSteps === 1 ? "" : "s"} · on ${chainModel.label}`
-      : `${chainSteps} backup${chainSteps === 1 ? "" : "s"}`;
-  const chainEditable = Boolean(pin && sessionId && window.ade?.agentChat);
-  const homeBridge = useCtoHomeBridge(pin);
+  const applyModel = async (modelId: string, reasoningEffort: string | null, useKey?: boolean) => {
+    setSaveError(null);
+    try {
+      await onModelChange(modelId, reasoningEffort, useKey);
+    } catch (error) {
+      setSaveError(ipcErrorMessage(error) || "Couldn't save.");
+    }
+  };
 
   /**
    * A new main model changes the CTO chat's model, which removes its fallback
@@ -277,7 +311,7 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
    */
   const changeMainModel = async (modelId: string, reasoningEffort: string | null) => {
     if (modelId === mainModelId) {
-      await onModelChange(modelId, reasoningEffort);
+      await applyModel(modelId, reasoningEffort);
       return;
     }
     // Asked on the chain as the CTO's machine holds it now: this page's copy
@@ -309,8 +343,164 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
       });
       if (!ok) return;
     }
-    await onModelChange(modelId, reasoningEffort);
+    const keepKey = keepBotApiKey({ modelId: mainModelId, useApiKey: usesStoredKey ? true : undefined }, modelId);
+    await applyModel(modelId, reasoningEffort, keepKey ? true : undefined);
   };
+
+  return (
+    <ModernSection
+      group={CTO_SETTINGS_GROUP}
+      anchor="cto.brain.model"
+      title="Model"
+    >
+      <ModernRows>
+        <ModernRow
+          title="Main model"
+          hint={
+            saveError
+              ? <span role="alert" style={{ color: "var(--kit-crit)" }}>{saveError}</span>
+              : loadingModels
+                ? "Checking sign-ins…"
+                : availableModelIds.length === 0
+                  ? (
+                    <button type="button" className="kit-btn" data-size="xs" onClick={onOpenProviderSettings}>
+                      Sign in to a provider
+                    </button>
+                  )
+                  : switchingModel
+                    ? "Switching…"
+                    : runningOnBackup
+                      ? (
+                        <span className="block truncate" title={chainModel?.tooltip ?? `On ${modelName(currentModelId)} after a limit`}>
+                          On {modelName(currentModelId)} for now
+                        </span>
+                      )
+                      : null
+          }
+          control={
+            // Only models that take a message mid-turn are listed; the
+            // tooltip says which, for the person whose favourite is missing.
+            <span className="flex min-w-0 items-center" title={`${name} runs on ${CTO_ELIGIBLE_PROVIDERS_COPY}`}>
+              <ModelPicker
+                value={mainModelId}
+                availableModelIds={availableModelIds}
+                filter={ctoModelSupportsLiveRedirect}
+                unsupportedProviderReason={ctoUnsupportedProviderReason}
+                disabled={switchingModel}
+                runtimePin={pin}
+                fastMode={fastModeAllowed ? currentFastMode : false}
+                onFastModeChange={fastModeAllowed && onFastModeChange ? (next) => void onFastModeChange(next) : undefined}
+                fastModeAllowed={fastModeAllowed}
+                onChange={(modelId) => void changeMainModel(modelId, mainReasoningEffort)}
+                {...(modelPickerScope
+                  ? {
+                      providerAuthStatus: modelPickerScope.providerAuthStatus,
+                      providerRuntimeMissing: {},
+                      catalogScopeKey: modelPickerScope.catalogScopeKey,
+                      constrainToAvailableModelIds: true,
+                    }
+                  : { onOpenSignIn: onOpenProviderSettings })}
+              />
+            </span>
+          }
+        />
+        {/* A row whose picker has nothing to offer (no levels, one account) hides itself: scoutSettings.css. */}
+        {mainModelId ? (
+          <ModernRow
+            title="Reasoning"
+            control={(
+              <ReasoningEffortPicker
+                modelId={mainModelId}
+                reasoningEffort={mainReasoningEffort}
+                disabled={switchingModel}
+                onChange={(effort) => void applyModel(mainModelId, effort)}
+              />
+            )}
+          />
+        ) : null}
+        {onAccountChange && !hasCustomRoute && !unattended ? (
+          <ModernRow
+            title="Account"
+            control={(
+              <CtoAccountPicker
+                modelId={mainModelId}
+                value={identity?.modelPreferences?.instanceId ?? null}
+                pin={pin}
+                disabled={switchingModel}
+                onChange={(instanceId) => void onAccountChange(instanceId)}
+              />
+            )}
+          />
+        ) : null}
+        {unattended && (!hasCustomRoute || usesStoredKey) ? (
+          <ModernRow
+            title="Sign-in"
+            control={(
+              <UnattendedSignIn
+                compact
+                modelId={mainModelId}
+                home={props.signInHome === undefined ? pin : props.signInHome}
+                selected={usesStoredKey}
+                disabled={switchingModel}
+                onChange={(useKey) => void applyModel(mainModelId, mainReasoningEffort, useKey)}
+              />
+            )}
+          />
+        ) : null}
+        {onContextTierChange ? (
+          <CtoContextWindowRow
+            pin={pin}
+            modelId={mainModelId}
+            value={mainContextTier}
+            hint={runningOnBackup
+              ? `Applies when ${name} is back on ${modelName(mainModelId)}`
+              : "The long window holds far more and costs more per request"}
+            disabled={switchingModel}
+            onChange={(tier) => void onContextTierChange(tier)}
+          />
+        ) : null}
+        {onAutoTierChange ? (
+          <CtoFusionProfileRow
+            pin={pin}
+            modelId={mainModelId}
+            value={mainAutoTier}
+            hint={runningOnBackup
+              ? `Applies when ${name} is back on ${modelName(mainModelId)}`
+              : "How hard Copilot Auto works on each message"}
+            disabled={switchingModel}
+            onChange={(tier) => void onAutoTierChange(tier)}
+          />
+        ) : null}
+      </ModernRows>
+    </ModernSection>
+  );
+}
+
+function AdvancedSection(props: SectionProps) {
+  const {
+    pin,
+    identity,
+    sessionId,
+    onIdentityChange,
+    crossMachineAvailable = false,
+    home,
+    name,
+    onFallbackChainSaved,
+  } = props;
+  const [refresh, setRefresh] = useState<{ kind: "idle" | "busy" | "done" | "error"; message?: string }>({ kind: "idle" });
+  const [chainEditorOpen, setChainEditorOpen] = useState(false);
+  const [crossMachineError, setCrossMachineError] = useState<string | null>(null);
+
+  // The backups are the CTO chat's fallback chain, edited in the same editor
+  // as any chat's, on the CTO's own machine.
+  const { chainSteps, chainModel } = mainModelOf(props);
+  const chainSummary = !chainModel
+    ? `None. At a usage limit ${name} waits for the reset.`
+    : chainModel.onBackup
+      ? `${chainSteps} backup${chainSteps === 1 ? "" : "s"} · on ${chainModel.label}`
+      : `${chainSteps} backup${chainSteps === 1 ? "" : "s"}`;
+  const chainEditable = Boolean(pin && sessionId && window.ade?.agentChat);
+  const homeBridge = useCtoHomeBridge(pin);
 
   const runRefresh = async () => {
     if (!homeBridge) return;
@@ -330,151 +520,34 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
   const crossMachineEnabled = identity?.crossMachineEnabled !== false;
 
   return (
-    <ModernPage>
-      <ModernSection
-        group={CTO_SETTINGS_GROUP}
-        anchor="cto.brain.model"
-        title="Model"
-      >
+    <>
+      <ModernSection group={CTO_SETTINGS_GROUP} anchor="cto.advanced" title="Advanced">
         <ModernRows>
-          <ModernRow
-            title="Main model"
-            hint={
-              loadingModels
-                ? "Checking sign-ins…"
-                : availableModelIds.length === 0
-                  ? (
-                    <button type="button" className="kit-btn" data-size="xs" onClick={onOpenProviderSettings}>
-                      Sign in to a provider
-                    </button>
-                  )
-                  : switchingModel
-                    ? "Switching…"
-                    : runningOnBackup
-                      ? (
-                        <span className="block truncate" title={chainModel?.tooltip ?? `On ${modelName(currentModelId)} after a limit`}>
-                          On {modelName(currentModelId)} for now
-                        </span>
-                      )
-                      : null
-            }
-            control={
-              // Only models that take a message mid-turn are listed; the
-              // tooltip says which, for the person whose favourite is missing.
-              <span className="flex items-center gap-2" title={`${name} runs on ${CTO_ELIGIBLE_PROVIDERS_COPY}`}>
-                <ModelPicker
-                  value={mainModelId}
-                  availableModelIds={availableModelIds}
-                  filter={ctoModelSupportsLiveRedirect}
-                  unsupportedProviderReason={ctoUnsupportedProviderReason}
-                  disabled={switchingModel}
-                  runtimePin={pin}
-                  fastMode={fastModeAllowed ? currentFastMode : false}
-                  onFastModeChange={fastModeAllowed && onFastModeChange ? (next) => void onFastModeChange(next) : undefined}
-                  fastModeAllowed={fastModeAllowed}
-                  onChange={(modelId) => void changeMainModel(modelId, mainReasoningEffort)}
-                  {...(modelPickerScope
-                    ? {
-                        providerAuthStatus: modelPickerScope.providerAuthStatus,
-                        providerRuntimeMissing: {},
-                        catalogScopeKey: modelPickerScope.catalogScopeKey,
-                        constrainToAvailableModelIds: true,
-                      }
-                    : { onOpenSignIn: onOpenProviderSettings })}
-                />
-                {mainModelId ? (
-                  <ReasoningEffortPicker
-                    modelId={mainModelId}
-                    reasoningEffort={mainReasoningEffort}
-                    disabled={switchingModel}
-                    onChange={(effort) => void onModelChange(mainModelId, effort)}
-                  />
-                ) : null}
-                {onAccountChange && !hasCustomRoute ? (
-                  <CtoAccountPicker
-                    modelId={mainModelId}
-                    value={identity?.modelPreferences?.instanceId ?? null}
-                    pin={pin}
-                    disabled={switchingModel}
-                    onChange={(instanceId) => void onAccountChange(instanceId)}
-                  />
-                ) : null}
-              </span>
-            }
-          />
-          {onContextTierChange ? (
-            <CtoContextWindowRow
-              pin={pin}
-              modelId={mainModelId}
-              value={mainContextTier}
-              hint={runningOnBackup
-                ? `Applies when ${name} is back on ${modelName(mainModelId)}`
-                : "The long window holds far more and costs more per request"}
-              disabled={switchingModel}
-              onChange={(tier) => void onContextTierChange(tier)}
+          {props.hideFallbackChain ? null : (
+            <ModernRow
+              anchor="cto.brain.fallbacks"
+              title="Backup models"
+              hint={
+                <span className="block truncate" title={chainModel?.tooltip ?? `Used in order when a usage limit or a failure you pick hits. Only ${CTO_ELIGIBLE_PROVIDERS_COPY} models can be backups`}>
+                  {chainEditable ? chainSummary : `Available once ${name} is awake`}
+                </span>
+              }
+              control={
+                <button
+                  type="button"
+                  className="kit-btn"
+                  data-size="sm"
+                  data-testid="cto-fallback-chain-edit"
+                  disabled={!chainEditable}
+                  onClick={() => setChainEditorOpen(true)}
+                >
+                  {chainSteps ? "Edit" : "Add a backup"}
+                </button>
+              }
             />
-          ) : null}
-          {onAutoTierChange ? (
-            <CtoFusionProfileRow
-              pin={pin}
-              modelId={mainModelId}
-              value={mainAutoTier}
-              hint={runningOnBackup
-                ? `Applies when ${name} is back on ${modelName(mainModelId)}`
-                : "How hard Copilot Auto works on each message"}
-              disabled={switchingModel}
-              onChange={(tier) => void onAutoTierChange(tier)}
-            />
-          ) : null}
-        </ModernRows>
-      </ModernSection>
-
-      {props.hideFallbackChain ? null : (
-      <ModernSection
-        group={CTO_SETTINGS_GROUP}
-        anchor="cto.brain.fallbacks"
-        title="Fallback chain"
-        hint="Backup models, in order, when a usage limit or a failure you pick hits"
-      >
-        <ModernRows>
+          )}
           <ModernRow
-            title="Backups"
-            hint={
-              <span className="block truncate" title={chainModel?.tooltip ?? `Only ${CTO_ELIGIBLE_PROVIDERS_COPY} models can be backups`}>
-                {chainEditable ? chainSummary : `Available once ${name} is awake`}
-              </span>
-            }
-            control={
-              <button
-                type="button"
-                className="kit-btn"
-                data-size="sm"
-                data-testid="cto-fallback-chain-edit"
-                disabled={!chainEditable}
-                onClick={() => setChainEditorOpen(true)}
-              >
-                {chainSteps ? "Edit" : "Add a backup"}
-              </button>
-            }
-          />
-        </ModernRows>
-      </ModernSection>
-      )}
-      {chainEditorOpen && pin && sessionId && window.ade?.agentChat ? (
-        <FallbackChainEditor
-          key={`${pin.key}:${sessionId}`}
-          sessionId={sessionId}
-          pin={pin}
-          api={window.ade.agentChat}
-          chatTitle={name}
-          onClose={() => setChainEditorOpen(false)}
-          onSaved={(view) => onFallbackChainSaved?.(view)}
-        />
-      ) : null}
-
-      <ModernSection group={CTO_SETTINGS_GROUP} anchor="cto.brain.context" title="Context">
-        <ModernRows>
-          <ModernRow
+            anchor="cto.brain.context"
             title="Refresh context"
             hint={
               refresh.kind === "error"
@@ -529,7 +602,18 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
           ) : null}
         </ModernRows>
       </ModernSection>
-    </ModernPage>
+      {chainEditorOpen && pin && sessionId && window.ade?.agentChat ? (
+        <FallbackChainEditor
+          key={`${pin.key}:${sessionId}`}
+          sessionId={sessionId}
+          pin={pin}
+          api={window.ade.agentChat}
+          chatTitle={name}
+          onClose={() => setChainEditorOpen(false)}
+          onSaved={(view) => onFallbackChainSaved?.(view)}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -598,6 +682,7 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
   const { active = true, pin, identity, sessionId, section, onBack, onIdentityChange, extraSections, paneOverride, onSectionChange } = props;
   const closeSidebarDrawer = useCloseSidebarDrawer();
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const openSection = ctoSettingsSectionOf(section);
   const setSection = useCallback((next: string) => {
     onSectionChange(next);
     closeSidebarDrawer?.();
@@ -608,16 +693,16 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
   const accent = props.bot ? botLookTintVar(props.bot.look) : ctoLookAccent(look);
   const name = props.name?.trim() || identity?.name?.trim() || "CTO";
 
-  useEffect(() => { scrollRef.current?.scrollTo({ top: 0 }); }, [section]);
+  useEffect(() => { scrollRef.current?.scrollTo({ top: 0 }); }, [openSection]);
 
   const entries: ReadonlyArray<ScoutSettingsNavEntry> = [
     {
-      id: "look",
-      label: "Look",
-      description: "Name, face, colour and how it talks.",
-      icon: <Palette size={14} weight="bold" />,
-      tone: "pink",
-      group: "identity",
+      id: "general",
+      label: "General",
+      description: "Model, look and how it talks.",
+      icon: <SlidersHorizontal size={14} weight="bold" />,
+      tone: "blue",
+      group: "scout",
     },
     {
       id: "instructions",
@@ -625,15 +710,7 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
       description: "Standing guidance read on every turn.",
       icon: <Scroll size={14} weight="bold" />,
       tone: "violet",
-      group: "identity",
-    },
-    {
-      id: "brain",
-      label: "Brain",
-      description: "Model, reasoning, backups and context.",
-      icon: <Brain size={14} weight="bold" />,
-      tone: "blue",
-      group: "intelligence",
+      group: "scout",
     },
     {
       id: "memory",
@@ -641,7 +718,7 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
       description: "Rules, skills, notes, open work and archive.",
       icon: <Notebook size={14} weight="bold" />,
       tone: "amber",
-      group: "intelligence",
+      group: "scout",
     },
     {
       id: "routines",
@@ -649,7 +726,7 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
       description: "Scheduled check-ins and recurring work.",
       icon: <ArrowsClockwise size={14} weight="bold" />,
       tone: "green",
-      group: "intelligence",
+      group: "scout",
     },
     ...(extraSections ?? []).map((extra): ScoutSettingsNavEntry => ({
       id: extra.id,
@@ -662,7 +739,7 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
     })),
   ];
 
-  const activeEntry = entries.find((entry) => entry.id === section) ?? entries[0]!;
+  const activeEntry = entries.find((entry) => entry.id === openSection) ?? entries[0]!;
 
   const rail = (
     <ScoutSettingsRail
@@ -685,12 +762,9 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
     const extra = extraSections?.find((entry) => entry.id === activeEntry.id);
     if (extra) return <ModernPage>{extra.render()}</ModernPage>;
     const override = paneOverride?.(activeEntry.id as CtoSettingsSection);
+    if (activeEntry.id === "general") return <GeneralPane {...props} away={override} displayName={name} />;
     if (override !== undefined) return <ModernPage>{override}</ModernPage>;
     switch (activeEntry.id) {
-      case "look":
-        return <LookPane identity={identity} bot={props.bot} nameOverride={props.name} onIdentityChange={onIdentityChange} />;
-      case "brain":
-        return <BrainPane {...props} name={name} />;
       case "memory":
         return <ModernPage><CtoMemoryPanel pin={pin} sessionId={sessionId} /></ModernPage>;
       case "routines":

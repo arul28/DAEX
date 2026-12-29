@@ -31,8 +31,8 @@ struct NewBotSheet: View {
   @State private var scrollPosition = ScrollPosition()
   /// Reused across retries inside this open sheet so a partial write never orphans or duplicates a scout.
   @State private var pendingId: String?
-  /// Its brain, picked for one home (another home lists other models); nil leaves it to the home.
-  @State private var brainPick: (whereId: String, modelId: String, provider: String, reasoningEffort: String?)?
+  /// Its model, picked for one home (another home lists other models); nil leaves it to the home.
+  @State private var brainPick: (whereId: String, modelId: String, provider: String, reasoningEffort: String?, useApiKey: Bool)?
   @State private var pickingBrain = false
   /// The size its DAEX Cloud computer starts at: Small unless picked, the big work goes to lanes.
   @State private var cloudSizeId = cloudDefaultStartSizeId
@@ -46,6 +46,7 @@ struct NewBotSheet: View {
   /// Opens the look picker at once (the `bots-new-look` preview screen).
   var fixtureLookOpen = false
   var fixtureWhereId: String? = nil
+  var fixtureBrain: BotBrain? = nil
 
   private var look: BotLook {
     if let pickedLook { return pickedLook }
@@ -80,9 +81,19 @@ struct NewBotSheet: View {
   }
 
   /// The pick for the home picked now, if any.
-  private var brain: (modelId: String, provider: String, reasoningEffort: String?)? {
+  private var brain: (modelId: String, provider: String, reasoningEffort: String?, useApiKey: Bool)? {
     guard let brainPick, let selectedHome, brainPick.whereId == selectedHome.id else { return nil }
-    return (brainPick.modelId, brainPick.provider, brainPick.reasoningEffort)
+    return (brainPick.modelId, brainPick.provider, brainPick.reasoningEffort, brainPick.useApiKey)
+  }
+
+  /// The pick as the registry stores it.
+  private var brainRecord: BotBrain? {
+    brain.map { BotBrain(modelId: $0.modelId, reasoningEffort: $0.reasoningEffort, useApiKey: $0.useApiKey ? true : nil) }
+  }
+
+  /// Whether the picked model can run on DAEX Cloud; always open on a person's computer.
+  private var cloudRoute: BotCloudRoute {
+    selectedHome?.isCloud == true ? BotCloudKeys.route(brainRecord) : .open
   }
 
   /// Where the picker reads models before the scout exists: that computer, or DAEX Cloud's own list.
@@ -97,6 +108,7 @@ struct NewBotSheet: View {
   private var canMake: Bool {
     guard let selectedHome else { return false }
     if selectedHome.isCloud, cloudStore.startRefusal(cloudStartSize(tierId: cloudSizeId)) != nil { return false }
+    if cloudRoute.refusal != nil { return false }
     return cleanName != nil && selectedHome.refusal == nil && !busy && !full && !waitingProjectMain
   }
 
@@ -127,10 +139,11 @@ struct NewBotSheet: View {
             }
           }
           if selectedHome != nil {
-            CtoSectionTitle(title: "Brain")
+            CtoSectionTitle(title: "Model")
             brainButton
-            if let notice = botUnattendedSubscriptionNotice(modelId: brain?.modelId, provider: brain?.provider) {
-              ADESettingsNotice(message: notice, tone: .warn)
+            if cloudRoute != .open {
+              BotCloudKeyNotice(route: cloudRoute, disabled: busy, isFixture: fixtureHomes != nil) { brainPick?.useApiKey = true }
+                .padding(.top, 8)
             }
             Text("Optional. Its home picks one if you don't.")
               .font(.footnote)
@@ -226,7 +239,9 @@ struct NewBotSheet: View {
           onSelect: { option, reasoning, runtimeProvider, _ in
             pickingBrain = false
             guard let whereId = self.selectedHome?.id else { return }
-            brainPick = (whereId, option.id, workNormalizedChatProvider(runtimeProvider), reasoning)
+            // The key they chose stays while the model stays with its provider.
+            let keepsKey = BotRegistry.keepsApiKey(brainRecord, next: option.id)
+            brainPick = (whereId, option.id, workNormalizedChatProvider(runtimeProvider), reasoning, keepsKey)
           }
         )
         .environmentObject(syncService)
@@ -245,6 +260,9 @@ struct NewBotSheet: View {
         if fixtureLookOpen { lookOpen = true }
         if let fixtureWhereId {
           whereId = fixtureWhereId
+          if let fixtureBrain, let modelId = fixtureBrain.modelId {
+            brainPick = (fixtureWhereId, modelId, BotRegistry.nativeProvider(modelId: modelId)?.rawValue ?? "unknown", fixtureBrain.reasoningEffort, fixtureBrain.useApiKey == true)
+          }
           scrollPosition.scrollTo(edge: .bottom)
         }
       }
@@ -449,7 +467,7 @@ struct NewBotSheet: View {
     }
     .buttonStyle(ADEPressableCardStyle())
     .disabled(busy || fixtureHomes != nil)
-    .accessibilityLabel("Brain")
+    .accessibilityLabel("Model")
     .accessibilityValue(brain.map { workKnownModelDisplayName($0.modelId) ?? prettyWorkChatModelName($0.modelId) } ?? "Its home picks")
   }
 
@@ -505,22 +523,24 @@ struct NewBotSheet: View {
       // Write home/project/brain before the `bot` row so a dropped connection
       // mid-setup never leaves a half-created "No home yet" scout in the list.
       // On retry, also write explicit clears if an optional choice was removed.
-      try await store.write(BotRegistryWrite(part: .home, botId: id, value: home.json))
+      // One batch: a model DAEX Cloud can't run is refused before the first row.
+      var writes = [BotRegistryWrite(part: .home, botId: id, value: home.json)]
       if let project = projects.first(where: { $0.id == projectId }) {
         var note = BotProjectNote(origin: project.origin, name: project.name, localDeviceId: nil)
         if isMain { note.mainAt = .some(record.createdAt) }
-        try await store.write(BotRegistryWrite(part: .project, botId: id, value: note.json))
+        writes.append(BotRegistryWrite(part: .project, botId: id, value: note.json))
       } else if isRetry {
-        try await store.write(BotRegistryWrite(part: .project, botId: id, value: NSNull()))
+        writes.append(BotRegistryWrite(part: .project, botId: id, value: NSNull()))
       }
       // Before its first message: its home starts the chat on this model (a
       // new DAEX Cloud computer reads the row when it boots).
-      if let brain {
-        try await store.write(BotRegistryWrite(part: .brain, botId: id, value: BotBrain(modelId: brain.modelId, reasoningEffort: brain.reasoningEffort).json))
+      if let brainRecord {
+        writes.append(BotRegistryWrite(part: .brain, botId: id, value: brainRecord.json))
       } else if isRetry {
-        try await store.write(BotRegistryWrite(part: .brain, botId: id, value: BotBrain(modelId: nil, reasoningEffort: nil).json))
+        writes.append(BotRegistryWrite(part: .brain, botId: id, value: BotBrain(modelId: nil, reasoningEffort: nil).json))
       }
-      try await store.write(BotRegistryWrite(part: .bot, botId: id, value: record.json))
+      writes.append(BotRegistryWrite(part: .bot, botId: id, value: record.json))
+      try await store.write(writes)
       pendingId = nil
       ADEHaptics.success()
       onMade(id)
@@ -533,14 +553,17 @@ struct NewBotSheet: View {
   }
 }
 
-/// The look editor (Look settings and the new scout's look step): the scout
-/// large, in its skin, on the scout page's glow, with its name; then the
-/// animal, then its colour. No cards or boxes: whitespace and one accent.
+/// The look editor: the scout in its skin with its name, then the animal, then
+/// its colour. The new scout's look step draws it large with no box; Settings ›
+/// General draws it as one card (`card`).
 struct BotLookEditor: View {
   @Binding var look: BotLook
   @Binding var name: String
   /// Shown while the name is empty.
   var namePlaceholder: String
+  /// One settings card, the face small beside its name (desktop
+  /// `BotLookSettingsCard`); off, the large face over the open grid.
+  var card = false
   /// The name field closed (return, or focus moved away).
   var onNameCommit: () -> Void = {}
 
@@ -556,21 +579,53 @@ struct BotLookEditor: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
-      hero
-      BotLookPicker(look: $look)
-        .padding(.top, 18)
+    Group {
+      if card {
+        ADESettingsRows {
+          cardHero
+          BotLookPicker(look: $look)
+            .padding(.horizontal, ADEKit.inset)
+            .padding(.vertical, 12)
+        }
+      } else {
+        VStack(spacing: 0) {
+          hero
+          BotLookPicker(look: $look)
+            .padding(.top, 18)
+        }
+      }
     }
+    .onChange(of: look) { _, _ in playKey += 1 }
+  }
+
+  private func face(size: CGFloat) -> some View {
+    BotAvatarView(
+      look: look,
+      size: size,
+      state: playKey == 0 || reduceMotion || scenePhase != .active ? .still : .signature,
+      playKey: playKey,
+      label: "\(shownName), \(look.animal.label), \(look.skin.label)")
+  }
+
+  private var cardHero: some View {
+    HStack(spacing: 14) {
+      face(size: 64)
+        .background { CtoAvatarHalo(color: look.tintColor, diameter: 116) }
+      VStack(alignment: .leading, spacing: 0) {
+        nameRow
+        Text("\(look.animal.label) · \(look.animal.trait)")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(ADEKit.inset)
   }
 
   private var hero: some View {
     VStack(spacing: 2) {
-      BotAvatarView(
-        look: look,
-        size: 140,
-        state: playKey == 0 || reduceMotion || scenePhase != .active ? .still : .signature,
-        playKey: playKey,
-        label: "\(shownName), \(look.animal.label), \(look.skin.label)")
+      face(size: 140)
         .background { CtoAvatarHalo(color: look.tintColor, diameter: 280) }
         .frame(height: 164)
       nameRow
@@ -581,10 +636,11 @@ struct BotLookEditor: View {
         .animation(ADEMotion.animation(.easeOut(duration: 0.2), reduceMotion: reduceMotion, scenePhase: scenePhase), value: look.animal)
     }
     .frame(maxWidth: .infinity)
-    .onChange(of: look) { _, _ in playKey += 1 }
   }
 
-  private var nameFont: Font { .system(.title, design: .rounded).weight(.bold) }
+  private var nameFont: Font {
+    card ? .system(.title3, design: .rounded).weight(.semibold) : .system(.title, design: .rounded).weight(.bold)
+  }
 
   @ViewBuilder
   private var nameRow: some View {
@@ -592,7 +648,7 @@ struct BotLookEditor: View {
       TextField(namePlaceholder, text: $name, prompt: Text(namePlaceholder).foregroundStyle(ADEColor.textSecondary))
         .font(nameFont)
         .foregroundStyle(ADEColor.textPrimary)
-        .multilineTextAlignment(.center)
+        .multilineTextAlignment(card ? .leading : .center)
         .textInputAutocapitalization(.words)
         .submitLabel(.done)
         .focused($nameFocused)
@@ -601,8 +657,8 @@ struct BotLookEditor: View {
         .onChange(of: nameFocused) { _, focused in
           if !focused { finishName() }
         }
-        .padding(.horizontal, 16)
-        .frame(maxWidth: 380, minHeight: 50)
+        .padding(.horizontal, card ? 12 : 16)
+        .frame(maxWidth: 380, minHeight: card ? 44 : 50)
         .background(ADEKit.surface, in: Capsule())
         .overlay(ADEKitRim(shape: Capsule(), tint: look.tintColor))
         .accessibilityLabel("Name")
@@ -614,12 +670,14 @@ struct BotLookEditor: View {
           Text(shownName)
             .font(nameFont)
             .foregroundStyle(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ADEColor.textSecondary : ADEColor.textPrimary)
-            .multilineTextAlignment(.center)
+            .multilineTextAlignment(card ? .leading : .center)
             .lineLimit(2)
           Image(systemName: "pencil")
-            .font(.body.weight(.semibold))
+            .font(card ? .footnote.weight(.semibold) : .body.weight(.semibold))
             .foregroundStyle(ADEColor.textSecondary)
         }
+        .frame(minHeight: card ? 44 : nil)
+        .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .accessibilityLabel("Name, \(shownName)")
@@ -636,7 +694,7 @@ struct BotLookEditor: View {
 
 /// Step one, the animal (the twelve, drawn as they are); step two, its colour
 /// (six round swatches of that animal in each skin). Every face is a still.
-/// Also the CTO's Look page when its look is an animal.
+/// Also the CTO's Settings › General when its look is an animal.
 struct BotLookPicker: View {
   @Binding var look: BotLook
 

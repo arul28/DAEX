@@ -24,6 +24,7 @@ import {
 import type { OpenProjectBinding } from "../../shared/types";
 import { useAppStore } from "./appStore";
 import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
+import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { sameMachineKey } from "../../shared/machineAddress";
 import { THIS_MACHINE_NAME } from "../../shared/machineIdentity";
 import { arePathsEqual, sameBindingKey, sameLocalPath } from "../lib/pathUtils";
@@ -101,7 +102,9 @@ function tabIdentity(tab: RepositoryTab | null): string {
 function useBindingMachineKey(binding: OpenProjectBinding | null): string | null {
   const thisMachineKey = useThisMachineKey(binding?.kind === "local");
   const targetKey = useRemoteTargetMachineKey(binding?.kind === "remote" ? binding.targetId : null);
-  return binding?.kind === "local" ? thisMachineKey : targetKey;
+  return binding?.kind === "local"
+    ? thisMachineKey
+    : (targetKey ?? (binding?.kind === "remote" ? savedChatsMachineKey(binding.targetId) : null));
 }
 
 /**

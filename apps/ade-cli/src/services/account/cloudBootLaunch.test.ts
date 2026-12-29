@@ -286,7 +286,10 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     expect(started).toHaveLength(1);
     // The word is the pick, except the fallback "default" beside the provider's own fields.
     const word = permissions === "default" && !keepsWord ? {} : { permissionMode: permissions };
-    expect(started[0]!.chat.create).toEqual({ provider, model: modelId, modelId, ...word, ...create });
+    // A preference edited while this computer was starting cannot opt
+    // the already submitted message into key billing.
+    const billing = ["claude", "codex", "antigravity"].includes(provider) ? { disableAutomaticApiKey: true } : {};
+    expect(started[0]!.chat.create).toEqual({ provider, model: modelId, modelId, ...word, ...create, ...billing });
   });
 
   // The computer can stay the person's own: an agent that starts there works on their plan.
@@ -510,7 +513,10 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       expect((await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" })).chat.create.lead).toMatchObject(plainLead);
       expect((await runWith({ kind: "person" }, { createdBy: { kind: "automation" } })).chat.create.lead).toBeUndefined();
       expect((await runWith({ kind: "automation", ruleId: "rule-1" })).chat.create.lead).toBeUndefined();
-      expect((await runWith({ kind: "agent", agent: "automation", chatSessionId: "c1" })).chat.create.lead).toBeUndefined();
+      const automated = (await runWith({ kind: "agent", agent: "automation", chatSessionId: "c1" })).chat.create;
+      expect(automated.lead).toBeUndefined();
+      expect(automated.inheritedUnattended).toBe(true);
+      expect(automated).toMatchObject({ runtimeActor: { kind: "agent", chatSessionId: null }, noParent: true });
       expect((await runWith(undefined)).chat.create.lead).toBeUndefined();
       expect((await runWith({ kind: "person" }, { withGrant: true })).chat.create.lead).toMatchObject(plainLead);
       const laneOnlyNonPerson = await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" }, { omitRequestChat: true, topLevelLead: true });
@@ -1151,36 +1157,66 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(refreshes).toHaveLength(0);
   });
 
-  it.each(["key", "model"])("stops a continued Cloud chat on a refused %s without delivering its message", async refusal => {
-    const request = { ...makeRequest(), chat: { ...makeRequest().chat, credentialId: "default" },
-      continueChat: { machineKey: "old", chatId: "chat-1" } };
+  it.each(["key", "model", "saved chat", "saved CLI", "saved Gemini"])("checks the %s before delivering a continued Cloud message", async scenario => {
+    const savedRoute = scenario.startsWith("saved");
+    const cli = scenario === "saved CLI";
+    const gemini = scenario === "saved Gemini";
+    const request = {
+      ...makeRequest(),
+      chat: {
+        ...makeRequest().chat,
+        ...(!savedRoute ? { credentialId: "default" } : {}),
+        ...(gemini ? { provider: "antigravity", modelId: "antigravity/gemini-3-pro" } : {}),
+      },
+      continueChat: { machineKey: "old", chatId: "chat-1", ...(cli ? { kind: "cli" } : {}) },
+    };
     const reports: CloudLaunchStagesUpdate[] = [];
     const sendChatMessage = vi.fn();
-    const restore = vi.fn(async () => ({ sessionId: "chat-1", promptSent: false }));
+    const typeIntoCli = vi.fn();
+    const restore = vi.fn(async () => ({ sessionId: "chat-1", promptSent: cli }));
+    const sync = vi.fn(async () => {});
     const current = baseSnapshot({ kind: "lane", phase: "completed", sessionId: null, sessionCreated: false, agentStarted: false }) as never;
     await runCloudBootLaunch({
       launchId: LAUNCH, joinCode: null, instanceId: "1234567890", stateFile: path.join(dir, "cloud-launch.json"),
       logger, account: signedInAccount, approveHeadless: null,
       api: () => ({
         launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+        savedSession: async () => ({ session: { toolType: "claude", cliRoute: { credentialId: "default" } } }),
+        savedChat: async () => ({ chat: { provider: "antigravity", settings: { credentialId: "default" } } }),
+        launchMessages: async () => ({ messages: [] }),
         reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => { reports.push(update); return {}; },
       }) as unknown as CloudApiClient,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      waitForProviderLoginSync: savedRoute ? sync : undefined,
       providerReady: async (_provider, route) => {
+        if (!route?.credentialId) return { kind: "failed", error: "CLI subscription only" };
         expect(route?.credentialId).toBe("default");
         expect(route?.useStoredKey).toBeUndefined();
-        return refusal === "key" ? { kind: "failed", error: "refused key" } : "ready";
+        return scenario === "key" ? { kind: "failed", error: "refused key" } : "ready";
       },
       continueChat: restore,
-      applyChatSettings: async () => { throw new Error("refused model"); },
+      typeIntoCli,
+      applyChatSettings: async () => { if (!savedRoute) throw new Error("refused model"); },
       sendChatMessage,
       launches: async () => ({
-        start: async () => current, get: async () => current, cancelKeepingLane: async () => {}, subscribe: () => () => {},
+        start: async (_args, beforeAgent) => {
+          await beforeAgent?.(new AbortController().signal);
+          return current;
+        },
+        get: async () => current, cancelKeepingLane: async () => {}, subscribe: () => () => {},
       }),
     });
-    expect(reports.at(-1)).toMatchObject({ state: "failed", error: expect.stringContaining("refused " + refusal) });
-    expect(restore).toHaveBeenCalledTimes(refusal === "key" ? 0 : 1);
-    if (refusal === "model") expect(restore).toHaveBeenCalledWith("project-1", expect.objectContaining({ credentialId: "default" }));
+    if (savedRoute) {
+      expect(sync).toHaveBeenCalledTimes(1);
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect(sendChatMessage).toHaveBeenCalledTimes(cli ? 0 : 1);
+      expect(typeIntoCli).not.toHaveBeenCalled();
+      expect(reports.some(record => record.state === "waiting_for_sign_in")).toBe(false);
+      return;
+    }
+    expect(reports.at(-1)).toMatchObject({ state: "failed", error: expect.stringContaining("refused " + scenario) });
+    expect(restore).toHaveBeenCalledTimes(scenario === "key" ? 0 : 1);
+    if (scenario === "model") expect(restore).toHaveBeenCalledWith("project-1", expect.objectContaining({ credentialId: "default" }));
     expect(sendChatMessage).not.toHaveBeenCalled();
   });
 
@@ -1251,7 +1287,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     let finishSetup!: () => void;
     const setupDone = new Promise<void>((resolve) => { finishSetup = resolve; });
     const routes: unknown[] = [];
-    const createSession = vi.fn(async () => ({}));
+    const createSession = vi.fn(async (_request: unknown) => ({}));
     const sendMessage = vi.fn(async () => { seen.message = settingUp; });
     const createPty = vi.fn(async ({ sessionId }: { sessionId?: string }) => {
       seen.message = settingUp;
@@ -1348,7 +1384,12 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(service.get({ launchId: LAUNCH })?.phase).toBe(phase);
     expect(sendMessage).toHaveBeenCalledTimes(cli ? 0 : sent);
     expect(createPty).toHaveBeenCalledTimes(cli ? 1 : 0);
-    if (!cli && sent) expect(createSession).toHaveBeenCalledWith(expect.objectContaining({ credentialId: "default" }));
+    if (!cli && sent) {
+      // A sign-in that finishes after the card appeared never switches the
+      // waiting chat to an automatically picked key.
+      expect(createSession).toHaveBeenCalledWith(expect.objectContaining({ provider: "grok" }));
+      expect(createSession.mock.calls[0]?.[0]).not.toHaveProperty("credentialId");
+    }
     if (cli) {
       expect(routes[0]).toMatchObject({ cli: true, instanceId: "claude", presetId: "custom" });
       expect(createPty).toHaveBeenCalledWith(expect.objectContaining({

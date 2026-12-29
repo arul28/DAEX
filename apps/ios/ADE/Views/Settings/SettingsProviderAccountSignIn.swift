@@ -237,6 +237,9 @@ struct AccountProviderApiKeySheet: View {
   @State private var key = ""
   @State private var whereScope: IntegrationWhereScope
   @State private var useWhenSignedOut: Bool
+  /// Off unless the person turns it on; separate from `useWhenSignedOut`.
+  @State private var useForCloudChats: Bool
+  @State private var openingKeyVersion: CloudKeyVersion?
   @State private var whereScopeValid = true
   @State private var busy = false
   @State private var testing = false
@@ -269,6 +272,8 @@ struct AccountProviderApiKeySheet: View {
     _label = State(initialValue: used?.label ?? provider.defaultLabel)
     _whereScope = State(initialValue: Self.startingWhere(existing: used, place: place, machineOptions: machineOptions))
     _useWhenSignedOut = State(initialValue: used?.useWhenSignedOut ?? true)
+    _useForCloudChats = State(initialValue: existing?.cloudChatsSettingOn ?? false)
+    _openingKeyVersion = State(initialValue: CloudKeyVersion(existing?.keyVersion))
     _replacing = State(initialValue: existing == nil)
   }
 
@@ -280,6 +285,9 @@ struct AccountProviderApiKeySheet: View {
     machineOptions: [IntegrationMachineOption]
   ) -> IntegrationWhereScope {
     guard let existing else {
+      if place.isCloud {
+        return IntegrationWhereScope(whereMode: .only, machines: [IntegrationWhereScope.cloudKey])
+      }
       // A computer that is kept separate gets a key only by name.
       if let key = place.scopeKey, IntegrationWhereScope.everywhere.needsExplicitName(for: key, in: machineOptions) {
         return IntegrationWhereScope(whereMode: .only, machines: [key])
@@ -299,6 +307,10 @@ struct AccountProviderApiKeySheet: View {
   /// new key can be shared, so the settings wait for it.
   private var isLocalKey: Bool { liveSummary?.localDiffers == true }
   private var settingsLocked: Bool { isLocalKey && !replacing }
+  private var rejectedKey: Bool { !replacing && liveSummary?.isRejected == true }
+  private var reachesPersonalComputers: Bool {
+    whereScope.whereMode != .only || whereScope.realMachineKeys.contains { $0 != IntegrationWhereScope.cloudKey }
+  }
   private var supportsAccountKeys: Bool { host.supportsProviderAccountsAction("ai.saveAccountProviderApiKey") }
   private var supportsRemove: Bool { host.supportsProviderAccountsAction("ai.removeProviderApiKey") }
   private var supportsTest: Bool { host.supportsProviderAccountsAction("ai.testProviderApiKey") }
@@ -312,15 +324,30 @@ struct AccountProviderApiKeySheet: View {
     return true
   }
 
+  /// Cloud chats on, for this key: Cloud is in Where and the toggle is on. Off otherwise.
+  private var cloudChatsWanted: Bool { whereScope.allowsCloud && useForCloudChats }
+
+  /// The Cloud-chats value to save, or nil to leave it. Removing Cloud from Where
+  /// always sends false, so the saved key can't keep starting Cloud chats.
+  private var cloudChatsSaveValue: Bool? {
+    guard let existing else { return cloudChatsWanted }
+    let cloudRemoved = existing.whereScope.allowsCloud && !whereScope.allowsCloud
+    let wasOn = existing.cloudChatsSettingOn
+    return cloudRemoved || cloudChatsWanted != wasOn ? cloudChatsWanted : nil
+  }
+
   private var hasManageChanges: Bool {
     guard let existing else { return true }
     if replacing { return trimmedKey != nil }
     if settingsLocked { return false }
-    return whereScope != existing.whereScope || useWhenSignedOut != existing.useWhenSignedOut
+    return whereScope != existing.whereScope
+      || useWhenSignedOut != existing.useWhenSignedOut
+      || cloudChatsSaveValue != nil
   }
 
   private var canSave: Bool {
     guard !busy && !testing else { return false }
+    if !isManaging, !store.canAddKey(provider, using: host) { return false }
     if supportsAccountKeys, !scopeIsValid { return false }
     if isManaging {
       return hasManageChanges
@@ -407,6 +434,9 @@ struct AccountProviderApiKeySheet: View {
                   }
                   keyField("API key") {
                     SecureField(isManaging ? "Paste a new key" : "Paste your key", text: $key)
+                      .onChange(of: trimmedKey) { previous, next in
+                        if previous != nil && previous != next && replacing { useForCloudChats = false }
+                      }
                       .textInputAutocapitalization(.never)
                       .autocorrectionDisabled()
                       .focused($keyFocused)
@@ -428,20 +458,22 @@ struct AccountProviderApiKeySheet: View {
           }
 
           if supportsAccountKeys {
-            ADESettingsSection("Automatic use") {
-              ADESettingsRows {
-                ADESettingsToggleRow(
-                  title: provider == .copilot
-                    ? "Use this token when no GitHub account is signed in"
-                    : "Use this key when no subscription is signed in",
-                  hint: settingsLocked
-                    ? "Replace the key to change this."
-                    : provider == .copilot
-                      ? "New chats only. Uses your GitHub Copilot plan. When off, you can still pick the token yourself."
-                      : "New chats only, billed to your API account. When off, you can still pick the key yourself.",
-                  isOn: $useWhenSignedOut,
-                  disabled: busy || testing || settingsLocked
-                )
+            if reachesPersonalComputers {
+              ADESettingsSection("Your computers") {
+                ADESettingsRows {
+                  ADESettingsToggleRow(
+                    title: provider == .copilot
+                      ? "Use this token when no GitHub account is signed in"
+                      : "Use this key when no subscription is signed in",
+                    hint: settingsLocked ? "Replace the key to change this."
+                      : rejectedKey ? "Automatic use is paused while this key is rejected."
+                      : provider == .copilot
+                        ? "Only new chats on your computers are affected. Uses your GitHub Copilot plan."
+                        : "Only new chats on your computers are affected. Usage is billed to your API account.",
+                    isOn: $useWhenSignedOut,
+                    disabled: busy || testing || settingsLocked || (rejectedKey && !useWhenSignedOut)
+                  )
+                }
               }
             }
 
@@ -462,8 +494,27 @@ struct AccountProviderApiKeySheet: View {
                   showsVaultSecurityHint: false,
                   commitStyle: .immediate,
                   onValidityChange: { whereScopeValid = $0 },
-                  onChange: { next in whereScope = next }
+                  onChange: { next in
+                    if !next.allowsCloud { useForCloudChats = false }
+                    whereScope = next
+                  }
                 )
+              }
+
+              // Only with Cloud in Where: a key that isn't shared with Cloud can't start Cloud chats.
+              if whereScope.allowsCloud {
+                ADESettingsSection("Cloud chats") {
+                  ADESettingsRows {
+                    ADESettingsToggleRow(
+                      title: "Default for new Cloud chats",
+                      hint: rejectedKey ? "Cloud chats can't use this key until it passes a test or you replace it."
+                        : !replacing && openingKeyVersion == nil ? "Refresh or update the computer to confirm this key before turning this on."
+                        : "When on, new Cloud chats use this key even when you're signed in. When off, choose it for individual chats. \(provider.billingNote)",
+                      isOn: $useForCloudChats,
+                      disabled: busy || testing || (!replacing && (rejectedKey || openingKeyVersion == nil) && !useForCloudChats)
+                    )
+                  }
+                }
               }
             }
           } else {
@@ -521,6 +572,8 @@ struct AccountProviderApiKeySheet: View {
     replacing = next
     problem = nil
     guard !next else {
+      // A replacement needs its own Cloud billing choice.
+      useForCloudChats = false
       keyFocused = true
       return
     }
@@ -531,6 +584,7 @@ struct AccountProviderApiKeySheet: View {
     if saved?.localDiffers == true {
       useWhenSignedOut = saved?.useWhenSignedOut ?? true
     }
+    useForCloudChats = saved?.cloudChatsSettingOn == true && whereScope.allowsCloud
   }
 
   /// One field of the key form, with its name above it: a saved name in a bare
@@ -578,6 +632,7 @@ struct AccountProviderApiKeySheet: View {
           label: trimmedLabel,
           whereScope: whereScope,
           useWhenSignedOut: useWhenSignedOut,
+          useForCloudChats: cloudChatsWanted,
           using: host
         ) {
           key = ""
@@ -588,10 +643,16 @@ struct AccountProviderApiKeySheet: View {
           problem = store.errorMessage ?? "Couldn’t save this API key."
         }
       } else if let existing {
+        if cloudChatsSaveValue == true && (openingKeyVersion == nil || liveSummary?.keyVersion != openingKeyVersion?.value) {
+          problem = "The saved key changed. Reopen its settings to confirm which key to use."
+          return
+        }
         if let updated = await store.setWhere(
           provider: provider,
           whereScope: whereScope,
           useWhenSignedOut: useWhenSignedOut == existing.useWhenSignedOut ? nil : useWhenSignedOut,
+          useForCloudChats: cloudChatsSaveValue,
+          expectedKeyVersion: openingKeyVersion,
           using: host
         ) {
           ADEHaptics.success()
@@ -657,6 +718,8 @@ struct AccountProviderApiKeyCard: View {
   var canSelect = false
   var busy = false
   var canManage = true
+  /// Off on the Cloud card: its use is `useForCloudChats`, not the personal signed-out setting.
+  var showsManualOnly = true
   var onSelect: (() -> Void)? = nil
   /// Optional quick test action surfaced directly when the key is rejected.
   var onTestConnection: (() -> Void)? = nil
@@ -666,7 +729,7 @@ struct AccountProviderApiKeyCard: View {
   /// This computer's own key; the account holds another one.
   private var isLocalKey: Bool { summary.localDiffers == true }
   private var isActive: Bool { !isRejected && activeBadge != nil }
-  private var isManualOnly: Bool { !isRejected && !isActive && !summary.useWhenSignedOut }
+  private var isManualOnly: Bool { showsManualOnly && !isRejected && !isActive && !summary.useWhenSignedOut }
   private var maskedTailText: String {
     streamerMode ? "••••" : (summary.maskedTail ?? "Saved")
   }
@@ -1160,7 +1223,8 @@ struct AntigravityComputerState: Equatable {
   /// only when a person picked it (it is recorded). `signedIn` is the last
   /// Re-check's answer when there is one.
   func startsNewChats(on key: AccountProviderKeySummary, signedIn: Bool, isCloudComputer: Bool) -> Bool {
-    let keyPicked = recordedMethod == "gemini-api-key" && !isCloudComputer
+    if isCloudComputer { return key.availableOnCloud && key.startsCloudChats }
+    let keyPicked = recordedMethod == "gemini-api-key"
     return signedIn && method == "gemini-api-key" && !key.isRejected && (key.useWhenSignedOut || keyPicked)
   }
   var usesKey: Bool { method == "gemini-api-key" || method == "agent-platform" }
@@ -1203,8 +1267,6 @@ struct AntigravityComputerSection: View {
   let host: ProviderAccountsHost?
   /// Options for the computer scope picker in the unified API key sheet.
   var machineOptions: [IntegrationMachineOption] = []
-  /// Reports whether this computer currently has a Google subscription sign-in (for Cloud badge accuracy).
-  var onSubscriptionStateChange: ((Bool) -> Void)? = nil
   /// The computer menu's line for this computer; nil while it isn't known.
   var onSummaryChange: ((String?) -> Void)? = nil
   @Binding var route: AntigravitySheetRoute?
@@ -1286,6 +1348,10 @@ struct AntigravityComputerSection: View {
     geminiKeySummary != nil && (geminiKeyAvailableHere || mutedKeyShown)
   }
 
+  private var canOpenKeySheet: Bool {
+    geminiKeySummary != nil || apiKeys.canAddKey(.antigravityGemini, using: host)
+  }
+
   /// The cloud's key is managed at the top of its tab, for every cloud
   /// computer at once, so one cloud computer never offers it.
   private var mutedKeyShown: Bool {
@@ -1320,7 +1386,7 @@ struct AntigravityComputerSection: View {
     case "agent-platform": return "Agent Platform"
     case "gemini-api-key":
       // A key with no row here comes from the computer's environment.
-      guard geminiKeyAvailableHere, let geminiKeySummary else { return "API key" }
+      guard geminiKeyAvailableHere, let geminiKeySummary else { return isCloudComputer ? "API key detected" : "API key" }
       if geminiKeySummary.isRejected { return "Key rejected" }
       return geminiKeyActive ? "API key" : "Not signed in"
     default:
@@ -1355,11 +1421,14 @@ struct AntigravityComputerSection: View {
           addApiKeyDisabled: apiKeys.busy,
           headerPlacement: true,
           onAddAccount: { open(.google, expectedEmail: nil) },
-          onAddApiKey: isCloudComputer || keyRowShown ? nil : { openKeySheet() }
+          onAddApiKey: isCloudComputer || keyRowShown || !canOpenKeySheet ? nil : { openKeySheet() }
         )
       }
       if let note {
         ADESettingsNotice(message: note.text, tone: note.tone, dismiss: { self.note = nil })
+      }
+      if let error = apiKeys.keyReadError(for: .antigravityGemini), host != nil {
+        ProviderKeyReadNotice(store: apiKeys, provider: .antigravityGemini, host: host, message: error)
       }
       if host == nil {
         ADESettingsNotice(
@@ -1458,7 +1527,7 @@ struct AntigravityComputerSection: View {
   private func openKeySheet() {
     if let existing = apiKeys.summary(for: .antigravityGemini) {
       keySheetMode = .manage(existing)
-    } else {
+    } else if canOpenKeySheet {
       keySheetMode = .add
     }
   }
@@ -1481,7 +1550,11 @@ struct AntigravityComputerSection: View {
             .lineLimit(1)
             .truncationMode(.middle)
           ProviderAccountDetailLine(text: accountCardSubtitle(state)) {
-            ADEKitTag(text: "New chats", tone: .accent, keepsCase: true)
+            if isCloudComputer && state.method == "gemini-api-key" {
+              ADEKitTag(text: "Detected", tone: .neutral, keepsCase: true)
+            } else if !isCloudComputer || !geminiKeyActive {
+              ADEKitTag(text: "New chats", tone: .accent, keepsCase: true)
+            }
           }
 
           if state.usesKey {
@@ -1524,9 +1597,13 @@ struct AntigravityComputerSection: View {
           open(.agentPlatform(project: state.project, location: state.location))
         }
         .buttonStyle(ADEKitButtonStyle())
-      } else {
+      } else if !isCloudComputer && canOpenKeySheet {
         Button("Replace key") {
-          open(.geminiKey)
+          if host?.supportsProviderAccountsAction("ai.saveAccountProviderApiKey") == true {
+            openKeySheet()
+          } else {
+            open(.geminiKey)
+          }
         }
         .buttonStyle(ADEKitButtonStyle())
       }
@@ -1547,6 +1624,7 @@ struct AntigravityComputerSection: View {
       return platformHint(state)
     }
     if state.method == "gemini-api-key" {
+      if isCloudComputer { return "To start new chats on a key, enable it under Cloud API key." }
       return "Billed to your Gemini API account."
     }
     if state.isLegacyEnterprise {
@@ -1562,12 +1640,15 @@ struct AntigravityComputerSection: View {
   private var keyNeedsChoiceCard: some View {
     ADESettingsRow(
       title: "Not signed in",
-      hint: "Nothing is signed in for new chats. Choose the key, or add a Google account.",
+      hint: isCloudComputer ? "Add a Google account or enable the key for new Cloud chats."
+        : "Nothing is signed in for new chats. Choose the key, or add a Google account.",
       symbol: "person.crop.circle",
       tint: .slate,
       symbolSize: 32
     ) {
-      Button("Use key") { open(.connectSavedGeminiKey) }
+      Button(isCloudComputer ? "Manage" : "Use key") {
+        if isCloudComputer { openKeySheet() } else { open(.connectSavedGeminiKey) }
+      }
         .buttonStyle(ADEKitButtonStyle())
         .disabled(!canChange || apiKeys.busy)
     }
@@ -1604,9 +1685,10 @@ struct AntigravityComputerSection: View {
           summary: summary,
           whereLabel: whereLabel,
           activeBadge: geminiKeyActive ? "New chats" : nil,
-          canSelect: canChange && !geminiKeyActive && !summary.isRejected,
+          canSelect: !isCloudComputer && canChange && !geminiKeyActive && !summary.isRejected,
           busy: apiKeys.busy,
           canManage: canChange,
+          showsManualOnly: !isCloudComputer,
           onSelect: { open(.connectSavedGeminiKey) },
           onTestConnection: host?.supportsProviderAccountsAction("ai.testProviderApiKey") == true ? {
             testGeminiKey()
@@ -1664,7 +1746,7 @@ struct AntigravityComputerSection: View {
         .buttonStyle(ADEKitButtonStyle())
       }
     }
-    if geminiKeyAvailableHere || !isCloudComputer {
+    if !isCloudComputer && canOpenKeySheet {
       geminiKeyMethodRow(state)
     }
     ADESettingsRow(
@@ -1782,7 +1864,6 @@ struct AntigravityComputerSection: View {
     case .success(let read):
       readProblem = nil
       state = read
-      onSubscriptionStateChange?(read.signedIn && !read.usesKey && !read.authUnknown)
     case .failure(let error):
       readProblem = isUnsupportedProviderActionError(error)
         ? SettingsPageCopy.updateADE(on: machineName)

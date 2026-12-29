@@ -64,7 +64,7 @@ const ORIGINAL_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
  * message's text is joined before it is read. Null when the transcript
  * can't be read just now: it is read again at the next save.
  */
-async function chatCitedProofIds(transcriptPath: string, maxBytes: number = SCAN_BYTES): Promise<string[] | null> {
+export async function chatCitedProofIds(transcriptPath: string, maxBytes: number = SCAN_BYTES): Promise<string[] | null> {
   const text = await readTranscriptEnd(transcriptPath, maxBytes);
   if (text == null) return null;
   const messages = new Map<string, string>();
@@ -150,11 +150,12 @@ async function looksLikeProofMedia(filePath: string, source: CloudChatProofSourc
 }
 
 /** A transcript's size and time, which change with every new line; null when it is missing. */
-function transcriptMark(transcriptPath: string): string | null {
+export function transcriptStamp(transcriptPath: string): { mark: string; modifiedAt: number } | null {
   for (const file of [transcriptPath, `${transcriptPath}.gz`]) {
     try {
       const stat = fs.statSync(file);
-      return `${stat.size}|${Math.floor(stat.mtimeMs)}`;
+      const modifiedAt = Math.floor(stat.mtimeMs);
+      return { mark: `${stat.size}|${modifiedAt}`, modifiedAt };
     } catch {
       // Try the packed one.
     }
@@ -163,7 +164,7 @@ function transcriptMark(transcriptPath: string): string | null {
 }
 
 /** Whether a proof file is a picture or a video, by its record and its name; null for anything else (text, a trace). */
-function proofSourceOf(artifact: { kind?: string | null; mimeType?: string | null }, filePath: string): CloudChatProofSource | null {
+export function proofSourceOf(artifact: { kind?: string | null; mimeType?: string | null }, filePath: string): CloudChatProofSource | null {
   const extension = path.extname(filePath).toLowerCase();
   const mime = artifact.mimeType?.toLowerCase() ?? "";
   if (artifact.kind === "video_recording" || mime.startsWith("video/") || isProofVideoPath(filePath)) return "video";
@@ -431,7 +432,7 @@ export function buildChatProofTasks(input: {
         if (!idle() || accountFull) return;
         try {
           const transcriptPath = path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`);
-          const transcript = transcriptMark(transcriptPath);
+        const transcript = transcriptStamp(transcriptPath)?.mark;
           // A new saved copy is read again even with no new line: its proof went with the old copy.
           const published = publishedByChat.get(row.id) ?? [];
           const scanMark = transcript ? `g${generation}|${transcript}${published.length ? `|p${published.length}:${published.at(-1)}` : ""}` : null;

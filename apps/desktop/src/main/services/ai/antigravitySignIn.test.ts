@@ -141,6 +141,9 @@ describe("Antigravity sign-in", () => {
     vi.stubEnv("GEMINI_API_KEY", "");
     const keys = await import("./apiKeyStore");
     vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("saved-gemini");
+    const row = { provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store" as const,
+      createdAt: "", updatedAt: "" };
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(row);
     const { prepareAntigravityNewChat } = await import("../providerLogins/providerLoginApply");
     auth.invalidateAntigravityAuthCache();
     const token = path.join(auth.antigravityCliDir(), auth.ANTIGRAVITY_TOKEN_FILE);
@@ -152,9 +155,6 @@ describe("Antigravity sign-in", () => {
       expect(await auth.inspectAntigravityCredentials(process.env, { platform }))
         .toMatchObject({ effectiveMethod: "gemini-api-key", authenticated: true });
     }
-    const summary = vi.spyOn(keys, "getApiCredentialSummary");
-    const row = { provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store" as const,
-      createdAt: "", updatedAt: "" };
     summary.mockReturnValue({ ...row, useWhenSignedOut: false });
     await prepareAntigravityNewChat();
     expect(fs.existsSync(settings)).toBe(false);
@@ -166,7 +166,7 @@ describe("Antigravity sign-in", () => {
     expect(await prepareAntigravityNewChat(true)).toBe(true);
     summary.mockReturnValue(row);
     expect(await prepareAntigravityNewChat()).toBe(true);
-    const { buildAntigravitySpawnPlan } = await import("../chat/acpHost/acpDialects/antigravity");
+    const { antigravityDialect, buildAntigravitySpawnPlan } = await import("../chat/acpHost/acpDialects/antigravity");
     const geminiKeyDir = path.join(home, "chat-private");
     const context = { binaryPath: "agy", baseEnv: {}, cwd: home };
     const selected = buildAntigravitySpawnPlan({ ...context, geminiKeyDir });
@@ -180,6 +180,21 @@ describe("Antigravity sign-in", () => {
     expect(await prepareAntigravityNewChat()).toBe(false);
     expect(fs.existsSync(settings)).toBe(false);
     expect(auth.antigravityCredentialEnv({}, auth.readAntigravitySettings().method)).not.toHaveProperty("GEMINI_API_KEY");
+
+    // Both session/new and session/resume build the same ACP plan. An old
+    // Cloud selector cannot turn a Google chat into a paid Gemini chat.
+    const cloud = { ...context, baseEnv: { ADE_HOST_INSTANCE_ID: "cloud:fixture", GEMINI_API_KEY: "ambient" } };
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "gemini-api-key" } }));
+    expect(buildAntigravitySpawnPlan(context).env.GEMINI_API_KEY).toBe("saved-gemini");
+    expect(() => antigravityDialect.buildSpawnPlan(cloud)).toThrow(/Gemini API key/);
+    expect(antigravityDialect.buildSpawnPlan({ ...cloud, geminiKeyDir }).env.GEMINI_API_KEY).toBe("saved-gemini");
+    expect(buildAntigravitySpawnPlan(cloud, "gemini-api-key").env.GEMINI_API_KEY).toBe("saved-gemini");
+    summary.mockReturnValue({ ...row, rejectedAt: new Date().toISOString() });
+    expect(await prepareAntigravityNewChat(true)).toBe(false);
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "oauth-personal" }, modelProvider: "gemini" }));
+    expect(() => antigravityDialect.buildSpawnPlan(cloud)).toThrow(/Gemini API key/);
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "oauth-personal" } }));
+    expect(antigravityDialect.buildSpawnPlan(cloud).env).not.toHaveProperty("GEMINI_API_KEY");
     auth.invalidateAntigravityAuthCache();
   });
 

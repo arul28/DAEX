@@ -68,6 +68,7 @@ import {
   cloudLaneColorOf,
 } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { cliSessionRoute } from "../../../../desktop/src/shared/cliSessionRoute";
 import { nativeSubagentCopyId } from "../../../../desktop/src/shared/cloudSavedChats";
 import {
   ROUTINE_EVENT_FILTERS_PER_TOPIC,
@@ -121,6 +122,16 @@ const SHELL_TAIL_READ_BYTES = 4 * 1024 * 1024;
 const CAPSULE_CHAT_PROVIDERS: ReadonlySet<string> = new Set(["claude", "codex", "opencode"]);
 /** CLI tool types whose conversation travels in a capsule. */
 const CAPSULE_CLI_TOOLS: ReadonlySet<string> = new Set(["claude", "codex"]);
+
+/** The screen and native conversation are independently uploaded. Pair them
+ * across retries without putting terminal output or provider ids in the row. */
+function cliHistoryRevision(row: TerminalSessionSummary, endOffset: number | undefined): string | undefined {
+  if (!row.toolType || !CAPSULE_CLI_TOOLS.has(row.toolType)) return undefined;
+  return createHash("sha256").update(JSON.stringify([
+    row.id, row.toolType, row.startedAt, row.lastActivityAt, row.status, endOffset, row.resumeMetadata?.targetId, cliSessionRoute(row),
+  ])).digest("hex").slice(0, 32);
+}
+
 const GIT_TIMEOUT_MS = 15_000;
 /** A capsule's preparation starts only with this much of the save's time left; it never runs past the save's end. */
 const CAPSULE_PREPARE_MIN_MS = 2_000;
@@ -131,6 +142,7 @@ const STATE_FILE = "rest-save.json";
  * unredacted copy.
  */
 const CAPSULE_MARK_VERSION = "redacted-1";
+const cliCapsuleMark = (revision: string) => `${CAPSULE_MARK_VERSION}|cli|${revision}`;
 
 export type CloudRestSaveOptions = {
   /**
@@ -1156,7 +1168,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
   // Live and rest saves use the same redaction, size limits, lineage, deletion
   // checks and upload marks. A live save only reads the requested session.
   const sessionWriter = (api: CloudApiClient, machineKey: string, state: RestSaveState) => {
-    const result = { complete: true, uploads: 0 };
+    // A null revision means an apparently untouched CLI with no screen.
+    const result = { complete: true, uploads: 0, cliRevisions: new Map<string, string | null>() };
     const projectKeyOf = new Map<AdeRuntime, string | null>();
     const projectKey = (runtime: AdeRuntime): string | null => {
       if (!projectKeyOf.has(runtime)) {
@@ -1240,9 +1253,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const rowSpawnKind = row.spawnKind === "subagent" || row.spawnKind === "peer" ? row.spawnKind : null;
         const rowChatSessionId = row.chatSessionId?.trim() || null;
         const rowParentChatId = row.orchestrationParentSessionId?.trim() || null;
+        const cliRoute = isCli ? cliSessionRoute(row) : undefined;
+        const revision = isCli ? cliHistoryRevision(row, window?.endOffset) : undefined;
+        if (revision) result.cliRevisions.set(row.id, revision);
         const workGroup = redactedWorkGroup(row.workGroup, redactSecrets);
         const statusNote = row.statusNote ? redactSecrets(row.statusNote) : null;
         const set = JSON.stringify({
+          cliRoute,
+          revision,
           pinned: row.pinned || undefined,
           snoozedUntil: row.snoozedUntil || undefined,
           settledAt: row.settledAt || undefined,
@@ -1297,10 +1315,22 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           ({ text, lineCount } = lastLines(redactSecrets(tail), CLOUD_SESSION_MAX_LINES, CLOUD_SESSION_MAX_BYTES));
         }
         if (!text.trim()) {
+          if (revision) {
+            // Keep the last useful screen. A blank one cannot acknowledge
+            // the new history, even if the capsule upload succeeded.
+            if (previousMark === undefined && window?.endOffset === 0 && !row.resumeMetadata?.targetId) {
+              result.cliRevisions.set(row.id, null);
+            } else {
+              result.complete = false;
+            }
+            return;
+          }
           state.sessions[row.id] = storedMark;
           return;
         }
         const rowInput: CloudSessionRowInput = {
+          ...(cliRoute ? { cliRoute } : {}),
+          ...(revision ? { cliHistoryRevision: revision } : {}),
           kind: isCli ? "cli" : "shell",
           title: redactSecrets(row.title ?? "").slice(0, 300) || null,
           laneId: shownLane?.id ?? row.laneId ?? null,
@@ -1590,6 +1620,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             let provider: string;
             let modelId: string;
             let mark: string;
+            let revision: string | undefined;
             if (isChat) {
               const summary = await chat.getSessionSummary(row.id);
               if (!summary || (summary.surface ?? "work") !== "work") return;
@@ -1604,7 +1635,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             } else {
               provider = row.toolType === "codex" ? "codex" : "claude";
               modelId = "";
-              mark = `${CAPSULE_MARK_VERSION}|${row.lastActivityAt ?? row.startedAt}|${row.status}`;
+              revision = cliHistoryRevision(row, runtime.ptyService?.getTranscriptWindow(row.id)?.endOffset);
+              if (!revision) return;
+              mark = cliCapsuleMark(revision);
             }
             if (state.capsules[row.id] === mark) return;
             // The preparation can't be stopped once it runs, so it starts only with time left, and the
@@ -1630,12 +1663,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             const transportKind = isChat
               ? capsule.forkTransport?.kind ?? null
               : capsule.cli?.conversation?.kind ?? null;
-            if (!transportKind) {
-              // No native history to carry (a Codex `.zst` rollout, a CLI that starts fresh): the restore replays.
+            // A chat can replay its transcript. Retry a missing CLI history
+            // on the next save even if the terminal screen is unchanged.
+            const historyUnavailable = () => {
               report.skipped += 1;
-              state.capsules[row.id] = mark;
-              return;
-            }
+              if (isChat) state.capsules[row.id] = mark;
+              else if (row.resumeMetadata?.targetId) copiesSaved = false;
+            };
+            if (!transportKind) return historyUnavailable();
             // The restore reads the FULL saved transcript, so the capsule leaves out its own newest-3-MiB copy.
             // It keeps where that copy ends: a restore never resumes from a capsule older than the transcript.
             const { transcriptEnvelopes, ...raw } = capsule;
@@ -1651,18 +1686,17 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             if (!kept) {
               // Grew past its cap with the redaction: the restore replays the transcript.
               logger.warn("cloud.rest_capsule_over_cap", { sessionId: row.id, redacted: true });
-              report.skipped += 1;
-              state.capsules[row.id] = mark;
-              return;
+              return historyUnavailable();
             }
             const transcriptEnd = isChat ? capsuleTranscriptEnd(transcriptEnvelopes) : null;
-            const bytes = await gzip(Buffer.from(JSON.stringify({ v: 1, capsule: kept, ...(transcriptEnd ? { transcriptEnd } : {}) }), "utf8"));
+            const bytes = await gzip(Buffer.from(JSON.stringify({
+              v: 1, capsule: kept, ...(transcriptEnd ? { transcriptEnd } : {}),
+              ...(revision ? { cliHistoryRevision: revision } : {}),
+            }), "utf8"));
             const parts = splitCapsule(bytes);
             if (!parts) {
               logger.warn("cloud.rest_capsule_over_cap", { sessionId: row.id, bytes: bytes.byteLength });
-              report.skipped += 1;
-              state.capsules[row.id] = mark;
-              return;
+              return historyUnavailable();
             }
             // The capsule saved before stays readable until this one commits (`forkCapsules.ts`), and a
             // restore reads it only when it is not older than the saved transcript. Every request ends by
@@ -1813,6 +1847,13 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     }
     report.sessions = result.uploads;
     if (!result.complete) copiesSaved = false;
+    // Never authorize deletion after the terminal advanced between the two
+    // uploads, or when the first screen has no usable history yet. A CLI
+    // can discover its native id during preparation, after we listed it.
+    for (const [id, revision] of result.cliRevisions) {
+      const expected = revision === null ? undefined : cliCapsuleMark(revision);
+      if (state.capsules[id] !== expected) copiesSaved = false;
+    }
     // A terminal gone from the list no longer needs its mark.
     const kept = new Set(terminals.map(({ row }) => row.id));
     for (const id of Object.keys(state.sessions)) if (!kept.has(id)) delete state.sessions[id];

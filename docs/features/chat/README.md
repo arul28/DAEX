@@ -252,6 +252,15 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   `parseAgentChatCreateFields`, `cloudAgentActions.ts`, `withCloudParentGrant`,
   `cloudBootLaunch.ts`). The role grants nothing: access, spending and approvals are held to
   the maker as for any chat an agent starts.
+- **CLI workers on DAEX Cloud (for a Lead).** A Claude Code or Codex worker there runs
+  only as a CLI session: `daex new cli --machine cloud --provider <claude|codex> --model <id> --prompt "…"`
+  (or `daex new chat --mode cli --machine cloud …`). Start one only with the person's
+  consent, and say which billing applies first: the subscription's limits, or a saved
+  key on that computer. A chat or Scout is never started on a subscription there. For a
+  chat, use an API key the person picked or turned on for Cloud chats, or another model.
+  Read `cloudChat` in `daex providers status --text` first (`cli_only` means CLI only).
+  Never copy a sign-in to a cloud computer. Antigravity's Google sign-in is separate and
+  works in its own Chat.
 
 ## Wait for an event
 
@@ -2215,6 +2224,22 @@ machine (`cliSessionLifecycle.ts`).
   `--when-turn-ends`). The source row is locked to the destination
   (`setMovedAwayCliLock`). Agents may move only CLIs their own chat started.
   The destination must answer `cliMoveSupport: 1`.
+
+#### Continuing a chat in a CLI
+
+Starting a Claude Code or Codex CLI from a chat (**Chat to CLI**, `ChatToCliDialog.tsx`)
+has four ways. The source chat is never changed; the CLI is a new chat.
+
+- **Fork** and **Resume** are native: the provider's own saved session, on the chat's
+  own account. Same provider only. A chat that ran on a preset or an API key, or whose
+  original session or account is gone, carries its messages over as text instead.
+- **Chat history** (`transcriptChat`) is the way for a chat from another provider, and
+  the default when native is blocked. The chat's computer puts its latest messages (up
+  to 12, within 8,000 characters) in front of the first message the person writes.
+- **Brief** starts from a short prompt the person can edit in full, from any source
+  provider.
+- On DAEX Cloud, the subscription rule in [DAEX Cloud](../ade-cloud/README.md) applies
+  to the CLI as well.
 
 #### Talking to an agent CLI session
 

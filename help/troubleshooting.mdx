@@ -72,7 +72,9 @@ From a terminal, `daex tools status --text` shows what is downloaded and `daex t
 
 ### An agent asks me to sign in on a cloud computer
 
-Follow the prompt on the card to sign in on that computer, or add an API key in **Settings > Providers**. Claude subscriptions on DAEX Cloud use a CLI session (`claude auth login`) or **Run locally + Cloud** instead of a reusable cloud chat login. To start now with no account, click **Start with ... instead** to use a free model.
+Follow the prompt on the card to sign in on that computer, or add an API key in **Settings > Providers**. Claude and ChatGPT subscriptions on DAEX Cloud run only in a CLI session (`claude auth login` for Claude, `codex login --device-auth` for Codex), or use **Run locally + Cloud** instead of a cloud chat login. To start now with no account, click **Start with ... instead** to use a free model.
+
+If a cloud chat says the provider refused your saved key (`invalid_api_key`), signing in again won't fix it. Replace or test the key in **Settings > Providers**, pick another model, or start a CLI session.
 
 ### `daex: command not found` in my terminal
 

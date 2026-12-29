@@ -1099,16 +1099,14 @@ import {
   getOpenAccountContexts,
 } from "../account/accountMigrationRunner";
 import { ACCOUNT_SETTINGS_UNAVAILABLE_MESSAGE, createAccountSettingsSyncService } from "../account/accountSettingsSync";
-import { BOT_SETTING_SCOPE, parseBotRows } from "../../../shared/botRegistry";
+import { BOT_SETTING_SCOPE, parseBotRows, type BotRegistryRowInput } from "../../../shared/botRegistry";
 import type { BotEvent, BotRegistryParse } from "../../../shared/types/bots";
 import type { ScreenControlEvent } from "../../../shared/types/screenControl";
 import {
   assertProjectCtoScout,
   botRegistryRowsOf,
   BOTS_LIMIT_SENTENCE,
-  botRegistryChangeNeedsRegistry,
-  planBotRegistryChange,
-  readBotRegistryChange,
+  prepareBotRegistryRequest,
 } from "../bots/botRegistryWrites";
 import { startBotEventStream, type BotEventStream } from "../bots/botEventStream";
 import { accountProjectStatePath, createAccountProjectMetadata } from "../projects/accountProjectMetadata";
@@ -1200,7 +1198,7 @@ import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/
 import { chatLocateSaysMissing, readChatLocateScope, unwrapChatLocateAnswer } from "../../../shared/chatLocateAnswer";
 import type { ChatLocateAnswer } from "../deeplinks/ownerAwareNavigation";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
-import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
+import { createCloudApiClient, setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
 import { enrollSignedInAccountScreens } from "../shared/machineDesktopPhysicalConsent";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { getMachineProviderInstanceStore, type ProviderConnectionSignals } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
@@ -10143,6 +10141,8 @@ export function registerIpc({
     }
     const agentChatService = ctx.agentChatService;
     return launchAgentChatCli(withoutRendererRuntimeActor(arg), {
+      resolveNativeChat: agentChatService?.resolveNativeCliChat,
+      resolveChatHistory: agentChatService?.resolveCliChatHistory,
       openingSubmit: { origin: "desktop" },
       laneService: ctx.laneService,
       ptyService: ctx.ptyService,
@@ -13992,15 +13992,19 @@ export function registerIpc({
   // written through this computer's brain with no pin and no computer woken
   // (`shared/botRegistry.ts`). A list never throws: no brain is an ordinary
   // `unavailable` answer, like every account setting.
-  const readBotRegistry = async (): Promise<AccountSettingsResult<BotRegistryParse>> => {
+  // The raw rows (what the batch planner checks, no proxy or empty snapshot); `readBotRegistry` parses them.
+  const readBotRegistryRows = async (): Promise<AccountSettingsResult<readonly BotRegistryRowInput[]>> => {
     try {
-      const rows = await accountSettingsSyncService.list(BOT_SETTING_SCOPE);
-      if (!rows.ok) return rows;
-      return { ok: true, value: parseBotRows(botRegistryRowsOf(rows.value)) };
+      return await accountSettingsSyncService.list(BOT_SETTING_SCOPE);
     } catch (error) {
       getCtx().logger.warn("bots.registry_read_failed", { error: getErrorMessage(error) });
       return { ok: false, unavailable: true, message: ACCOUNT_SETTINGS_UNAVAILABLE_MESSAGE };
     }
+  };
+  const readBotRegistry = async (): Promise<AccountSettingsResult<BotRegistryParse>> => {
+    const rows = await readBotRegistryRows();
+    if (!rows.ok) return rows;
+    return { ok: true, value: parseBotRows(botRegistryRowsOf(rows.value)) };
   };
   // This computer's brain's scout events (`botEventStream.ts`): one
   // machine-level subscription, set up again on each new brain connection.
@@ -14034,29 +14038,27 @@ export function registerIpc({
   handle(
     IPC.botsRegistryWrite,
     async (_event, raw: unknown): Promise<AccountSettingsResult<true>> => {
-      const write = readBotRegistryChange(raw);
-      let registry: BotRegistryParse | null = null;
-      if (botRegistryChangeNeedsRegistry(write)) {
-        const current = await readBotRegistry();
-        if (!current.ok) return current;
-        registry = current.value;
-      }
-      // In order: a delete's tombstone lands before its record, so a failure
-      // between the two still leaves the scout deleted.
-      for (const row of planBotRegistryChange(write, registry)) {
-        const result = await accountSettingsSyncService.set(row.scope, row.key, row.value);
+      const expectedAccountUserId = signedInAccountUserId() ?? undefined;
+      const plan = await prepareBotRegistryRequest(raw, readBotRegistryRows, async () => {
+        const baseUrl = getSharedAccountDirectoryBaseUrl();
+        if (!baseUrl || !expectedAccountUserId) return null;
+        return await createCloudApiClient({ baseUrl, accessToken: () => accountBridge.getAccessToken() }).accountSignIns();
+      });
+      if (!plan.ok) return plan;
+      // A deletion's tombstone lands first. A creation publishes its record last.
+      for (const row of plan.value.rows) {
+        const result = await accountSettingsSyncService.set(row.scope, row.key, row.value, { expectedAccountUserId });
         if (!result.ok) return result;
       }
       // A new scout: the account holds the cap in its own write (another
       // device may have made one meanwhile). Send it now; a refused one is
       // gone from this computer's registry after the sync, and says why.
-      const isNewScout = write.part === "bot" && registry !== null
-        && !registry.bots.some((bot) => bot.id === write.botId) && !write.value.deletedAt;
-      if (isNewScout) {
+      const { createdId } = plan.value;
+      if (createdId) {
         const synced = await accountSettingsSyncService.syncStatus().catch(() => null);
         if (synced?.ok && synced.value === "ready") {
           const after = await readBotRegistry();
-          if (after.ok && !after.value.bots.some((bot) => bot.id === write.botId) && !after.value.deleted.some((entry) => entry.id === write.botId)) {
+          if (after.ok && !after.value.bots.some((bot) => bot.id === createdId) && !after.value.deleted.some((entry) => entry.id === createdId)) {
             broadcastBotEvent({ kind: "registry" });
             return { ok: false, rejected: true, message: BOTS_LIMIT_SENTENCE };
           }

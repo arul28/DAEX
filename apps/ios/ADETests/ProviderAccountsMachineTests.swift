@@ -451,16 +451,6 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertFalse(fleet.isPinned("machine:laptop-id"))
   }
 
-  func testBotUnattendedSubscriptionNoticeDoesNotDefaultUnknownModelsToClaude() {
-    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "kimi-k2.5"))
-    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "kimi-k2.5", provider: "factory"))
-    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "gpt-5.3-codex", provider: "droid"))
-    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "opencode/anthropic/claude-opus-5-5"))
-    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "unlisted-model-id"))
-    XCTAssertTrue(botUnattendedSubscriptionNotice(modelId: "anthropic/claude-sonnet-4-6")?.contains("Claude subscription") == true)
-    XCTAssertTrue(botUnattendedSubscriptionNotice(modelId: "openai/gpt-5.3-codex")?.contains("ChatGPT or Codex subscription") == true)
-  }
-
   // MARK: - Provider settings parity contracts (Stream P3)
 
   func testAntigravityComputerStateDecodesEffectiveMethodEmailAndLegacyEnterprise() throws {
@@ -575,7 +565,7 @@ final class ProviderAccountsMachineTests: XCTestCase {
       signedIn: false, apiKeyLogin: true
     )
     XCTAssertEqual(apiKeyAccount.displayName, "API key")
-    XCTAssertEqual(providerAccountDetailLine(apiKeyAccount), "Signed in with API key")
+    XCTAssertEqual(providerAccountDetailLine(apiKeyAccount), "API key detected")
 
     let envAccount = ProviderAccount(
       id: "claude", provider: "claude", label: "Claude", configHome: "/home/claude",
@@ -725,13 +715,22 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertFalse(smartBlocks.inUse)
     XCTAssertFalse(smartBlocks.missing)
 
-    // Cloud tab badge accuracy: never unconditionally "In use".
-    let noneAwake = cloudApiKeyCardState(availableOnCloud: true, awakeCount: 0, awakeSubscriptionSignedIn: [:], isAntigravity: false)
-    XCTAssertNil(noneAwake.activeBadge)
-    let allHaveSub = cloudApiKeyCardState(availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": true], isAntigravity: false)
-    XCTAssertNil(allHaveSub.activeBadge)
-    let missingSub = cloudApiKeyCardState(availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": false], isAntigravity: true)
-    XCTAssertEqual(missingSub.activeBadge, "New chats")
+    // Only an explicit Cloud preference permits automatic API use.
+    let cloudManual = providerApiKeyChoice(
+      provider: .claude, accounts: [signedOutSlot],
+      settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false, preferApiKey: true),
+      keyAvailableHere: true, keysLoading: false, keysError: nil, isCloudComputer: true
+    )
+    XCTAssertFalse(cloudManual.inUse)
+    let cloudDefault = providerApiKeyChoice(
+      provider: .claude, accounts: [signedInSlot], settings: nil,
+      keyAvailableHere: true, keysLoading: false, keysError: nil, useWhenSignedOut: false,
+      isCloudComputer: true, useForCloudChats: true
+    )
+    XCTAssertTrue(cloudDefault.inUse)
+    XCTAssertNil(cloudApiKeyCardState(availableOnCloud: true, isAntigravity: false).activeBadge)
+    XCTAssertNil(cloudApiKeyCardState(availableOnCloud: false, isAntigravity: false, useForCloudChats: true).activeBadge)
+    XCTAssertNotNil(cloudApiKeyCardState(availableOnCloud: true, isAntigravity: true, useForCloudChats: true).activeBadge)
   }
 
   func testSetPreferApiKeyCatchesLegacyDroppedSetting() async {
@@ -932,18 +931,17 @@ final class ProviderAccountsMachineTests: XCTestCase {
 
     // Cloud badge: rejected and manual-only keys never show "New chats".
     let cloudRejected = cloudApiKeyCardState(
-      availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": false],
-      isAntigravity: false, useWhenSignedOut: true, isRejected: true
+      availableOnCloud: true, isAntigravity: false, useForCloudChats: true, isRejected: true
     )
     XCTAssertNil(cloudRejected.activeBadge)
     let cloudManual = cloudApiKeyCardState(
-      availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": false],
-      isAntigravity: false, useWhenSignedOut: false, isRejected: false
+      availableOnCloud: true, isAntigravity: false, useForCloudChats: false, isRejected: false
     )
     XCTAssertNil(cloudManual.activeBadge)
 
     // saveAccountProviderApiKey & setProviderApiKeyWhere forward useWhenSignedOut,
     // and testProviderApiKey decodes result and refreshes persisted rejection live.
+    let revision = String(repeating: "a", count: 32)
     var listResponse: [[String: Any]] = [[
       "provider": "anthropic",
       "credentialId": "default",
@@ -953,7 +951,7 @@ final class ProviderAccountsMachineTests: XCTestCase {
       "availableHere": true,
       "availableOnCloud": true,
       "useWhenSignedOut": false,
-      "keyVersion": "v-1",
+      "keyVersion": revision,
     ]]
     let host = SignInTestHost { action, args in
       switch action {
@@ -962,7 +960,10 @@ final class ProviderAccountsMachineTests: XCTestCase {
         return listResponse[0]
       case "ai.setProviderApiKeyWhere":
         XCTAssertEqual(args["useWhenSignedOut"] as? Bool, true)
+        XCTAssertEqual(args["expectedKeyVersion"] as? String, revision)
+        XCTAssertEqual(args["useForCloudChats"] as? Bool, true)
         listResponse[0]["useWhenSignedOut"] = true
+        listResponse[0]["useForCloudChats"] = true
         return listResponse[0]
       case "ai.testProviderApiKey":
         listResponse[0]["rejectedAt"] = "2026-12-29T04:10:00Z"
@@ -971,7 +972,7 @@ final class ProviderAccountsMachineTests: XCTestCase {
           "ok": false,
           "kind": "invalid",
           "message": "Invalid x-api-key",
-          "keyVersion": "v-1",
+          "keyVersion": revision,
         ]
       case "ai.listAccountProviderApiKeys":
         return listResponse
@@ -987,13 +988,19 @@ final class ProviderAccountsMachineTests: XCTestCase {
     )
     XCTAssertEqual(saved?.useWhenSignedOut, false)
 
+    let unconfirmed = await store.setWhere(
+      provider: .anthropic, whereScope: .everywhere, useForCloudChats: true, using: host
+    )
+    XCTAssertNil(unconfirmed)
     let updated = await store.setWhere(
-      provider: .anthropic, whereScope: .everywhere, useWhenSignedOut: true, using: host
+      provider: .anthropic, whereScope: .everywhere, useWhenSignedOut: true,
+      useForCloudChats: true, expectedKeyVersion: CloudKeyVersion(saved?.keyVersion), using: host
     )
     XCTAssertEqual(updated?.useWhenSignedOut, true)
+    XCTAssertEqual(updated?.startsCloudChats, true)
 
     let testResult = await store.testProviderApiKey(provider: .anthropic, using: host)
-    XCTAssertEqual(testResult, ProviderKeyTestResult(ok: false, kind: .invalid, message: "Invalid x-api-key", keyVersion: "v-1"))
+    XCTAssertEqual(testResult, ProviderKeyTestResult(ok: false, kind: .invalid, message: "Invalid x-api-key", keyVersion: revision))
     XCTAssertEqual(testResult?.displayTone, .crit)
     XCTAssertTrue(store.summary(for: .anthropic)?.isRejected == true)
     XCTAssertEqual(store.summary(for: .anthropic)?.effectiveRejectedReason, "Invalid x-api-key")
@@ -1104,6 +1111,10 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertTrue(picked.startsNewChats(on: manual, signedIn: true, isCloudComputer: false))
     // A cloud computer records the method by itself: nobody picked it there.
     XCTAssertFalse(picked.startsNewChats(on: manual, signedIn: true, isCloudComputer: true))
+    XCTAssertFalse(picked.startsNewChats(on: automatic, signedIn: true, isCloudComputer: true))
+    let cloud = try decodedKey(keyRow("••••1", provider: "antigravity-gemini",
+      extra: ["useWhenSignedOut": false, "useForCloudChats": true]))
+    XCTAssertTrue(reported.startsNewChats(on: cloud, signedIn: false, isCloudComputer: true))
     XCTAssertFalse(picked.startsNewChats(on: rejected, signedIn: true, isCloudComputer: false))
     XCTAssertFalse(picked.startsNewChats(on: automatic, signedIn: false, isCloudComputer: false))
   }
@@ -1206,11 +1217,97 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertEqual(shownTokens(store), 300)
   }
 
+  func testCloudReplacementIsBoundToTheReviewedAccountAndSlot() async throws {
+    var user = "u1"
+    let store = AccountProviderKeysStore(currentUserId: { user })
+    let separate = keyRow("••••held", provider: "openai", extra: [
+      "settingsIssue": "separate_cloud_key", "cloudReplacementId": "reviewed",
+    ])
+    let reply = keyRow("••••next", provider: "openai", extra: [
+      "settingsIssue": "separate_cloud_key", "useForCloudChats": false,
+      "where": ["mode": "only", "machines": [IntegrationWhereScope.cloudKey]] as [String: Any],
+    ])
+    let host = FakeHost(responses: ["ai.listAccountProviderApiKeys": [separate], "ai.saveAccountProviderApiKey": reply])
+    await store.load(using: host)
+    let stale = await store.replaceCloudKey(provider: .openai, key: "fixture", replacementId: "stale", using: host)
+    XCTAssertFalse(stale)
+    user = "u2"
+    let switched = await store.replaceCloudKey(provider: .openai, key: "fixture", replacementId: "reviewed", using: host)
+    XCTAssertFalse(switched)
+    XCTAssertEqual(host.actions, ["ai.listAccountProviderApiKeys"])
+    user = "u1"
+    let replaced = await store.replaceCloudKey(provider: .openai, key: "fixture", replacementId: "reviewed", using: host)
+    XCTAssertTrue(replaced)
+    let args = try XCTUnwrap(host.calls.first { $0.action == "ai.saveAccountProviderApiKey" }?.args)
+    XCTAssertEqual(args["credentialId"] as? String, "cloud-only")
+    XCTAssertEqual(args["expectedCloudReplacementId"] as? String, "reviewed")
+    XCTAssertNil(args["where"])
+    XCTAssertNil(args["useForCloudChats"])
+    var unavailable = reply
+    unavailable["availableOnCloud"] = false
+    host.responses["ai.saveAccountProviderApiKey"] = unavailable
+    let unusable = await store.replaceCloudKey(provider: .openai, key: "fixture", replacementId: "reviewed", using: host)
+    XCTAssertFalse(unusable)
+  }
+
+  func testSeparateKeyNeedsExplicitPersonalCloudAccessBeforeReplacement() async throws {
+    let store = AccountProviderKeysStore(currentUserId: { "u1" })
+    let blocked = keyRow("••••held", provider: "openai", extra: [
+      "settingsIssue": "separate_cloud_key", "cloudReplacementId": "old",
+      "personalCloudAccess": ["id": "blocked", "allowed": false] as [String: Any],
+    ])
+    let eligible = keyRow("••••held", provider: "openai", extra: [
+      "settingsIssue": "separate_cloud_key",
+      "personalCloudAccess": ["id": "changed", "allowed": true] as [String: Any],
+    ])
+    let host = FakeHost(responses: ["ai.listAccountProviderApiKeys": [blocked], "ai.setProviderApiKeyWhere": eligible])
+    await store.load(using: host)
+    let access = try XCTUnwrap(store.keys[.openai]?.personalCloudAccess)
+    let replaced = await store.replaceCloudKey(provider: .openai, key: "fixture", replacementId: "old", using: host)
+    XCTAssertFalse(replaced)
+    XCTAssertEqual(host.actions, ["ai.listAccountProviderApiKeys"])
+    host.responses["ai.listAccountProviderApiKeys"] = [eligible]
+    let changed = await store.changePersonalCloudAccess(provider: .openai, access: access, using: host)
+    XCTAssertTrue(changed)
+    let stale = await store.changePersonalCloudAccess(provider: .openai, access: access, using: host)
+    XCTAssertFalse(stale)
+    let calls = host.calls.filter { $0.action == "ai.setProviderApiKeyWhere" }
+    XCTAssertEqual(calls.count, 1)
+    let args = try XCTUnwrap(calls.first?.args)
+    XCTAssertEqual(args["credentialId"] as? String, "personal-cloud-access")
+    XCTAssertEqual(args["allowCloud"] as? Bool, true)
+    XCTAssertEqual(args["expectedAccessId"] as? String, "blocked")
+    XCTAssertNil(args["where"])
+    XCTAssertNil(args["useForCloudChats"])
+  }
+
   func testKeysNeverComeFromAnotherComputerOrAccount() async throws {
     var user = "u1"
     let store = AccountProviderKeysStore(currentUserId: { user })
     let slow = GatedHost()
     let fast = FakeHost(responses: ["ai.listAccountProviderApiKeys": [keyRow("••••fast")]])
+
+    // An outage, including after a previously empty read, never confirms absence.
+    let retry = FakeHost(responses: [:])
+    await store.load(using: retry)
+    XCTAssertFalse(store.canAddKey(.anthropic, using: retry))
+    retry.responses["ai.listAccountProviderApiKeys"] = [[String: Any]]()
+    await store.load(using: retry)
+    XCTAssertTrue(store.canAddKey(.anthropic, using: retry))
+    XCTAssertFalse(store.canAddKey(.anthropic, using: fast))
+    for issue in ["unreadable", "separate_cloud_key"] {
+      retry.responses["ai.listAccountProviderApiKeys"] = [
+        keyRow("••••held", extra: ["settingsIssue": issue]), keyRow("••••ok", provider: "openai"),
+      ]
+      await store.load(using: retry)
+      XCTAssertFalse(store.canAddKey(.anthropic, using: retry))
+      XCTAssertNil(store.summary(for: .anthropic))
+      XCTAssertNotNil(store.keyReadError(for: .anthropic))
+      XCTAssertNotNil(store.summary(for: .openai))
+    }
+    retry.responses.removeAll()
+    await store.load(using: retry)
+    XCTAssertFalse(store.canAddKey(.anthropic, using: retry))
 
     // The person changed the computer while the first one still read.
     let first = Task { await store.load(using: slow) }

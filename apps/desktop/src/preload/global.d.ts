@@ -15,7 +15,7 @@ import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared
 import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../shared/devicePicks";
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { AccountProjectPublishAnswer } from "../shared/accountProjectPublish";
-import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudLaunchSwitchModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
+import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudLaunchSwitchModelArgs, CloudLaunchSwitchModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
 import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from "../shared/machineAddress";
@@ -27,7 +27,7 @@ import type {
 } from "../shared/projectRemoval";
 import type { CloudAccountState, CloudAlwaysAllow, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
-import type { CloudSignInEnd, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
+import type { CloudProviderKeySummary, CloudSignInEnd, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
 import type { AccountProjectSettingChange, AccountProjectSettingValues } from "../shared/adeCloud/projectSettings";
@@ -1316,7 +1316,7 @@ import type {
   BotMachineTarget,
   BotRegistryParse,
   BotLook,
-  BotRegistryChange,
+  BotRegistryRequest,
   BotsCallRequest,
 } from "../shared/types";
 import type {
@@ -2085,7 +2085,7 @@ declare global {
        */
       bots: {
         list: () => Promise<AccountSettingsResult<BotRegistryParse>>;
-        registryWrite: (write: BotRegistryChange) => Promise<AccountSettingsResult<true>>;
+        registryWrite: (write: BotRegistryRequest) => Promise<AccountSettingsResult<true>>;
         call: <T = unknown>(request: BotsCallRequest, target: BotMachineTarget) => Promise<T>;
         /**
          * Makes a plain chat a scout on the machine it lives on (`target`): the
@@ -5936,7 +5936,7 @@ declare global {
          */
         sendLaunchSignInCode?: (args: { instanceId: string; jobId: string; code: string }) => Promise<CloudRemoteSignInStatus>;
         launchFreeModel?: (args: { launchId: string; modelId?: string }) => Promise<CloudLaunchFreeModelResult>;
-        launchSwitchModel?: (args: { launchId: string; provider: string; modelId: string; credentialId?: "default"; preferApiKey?: boolean }) => Promise<CloudLaunchSwitchModelResult>;
+        launchSwitchModel?: (args: CloudLaunchSwitchModelArgs) => Promise<CloudLaunchSwitchModelResult>;
         /**
          * A message for an existing ADE Cloud chat whose computer is asleep
          * or gone, through the account's queue. Account-level, by the chat's
@@ -5948,6 +5948,7 @@ declare global {
         serverLaunchStatus?: (launchId: string) => Promise<AccountCloudLaunchRecord | null>;
         /** Provider sign-ins the account carries to ADE Cloud (key names only). Account-level, no pin. Null when the server didn't say. */
         carriedSignIns?: () => Promise<CloudCarriedSignIns | null>;
+        providerKeys?: () => Promise<CloudProviderKeySummary[] | null>;
         /** The models a chat on ADE Cloud can run (`GET /cloud/models`). Account-level, no pin. Null from an untrusted window. */
         modelCatalog?: () => Promise<CloudModelCatalog | null>;
         /**

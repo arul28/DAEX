@@ -34,6 +34,8 @@ struct WorkChatStartRequest {
   var piMetadata: WorkPiModelMetadata?
   var presetId: String?
   var credentialId: String? = nil
+  var cloudKeyVersion: CloudKeyVersion? = nil
+  var disableAutomaticApiKey: Bool = false
   var accountId: String?
   var issues: [WorkLaunchIssue]
   /// The person's words, trimmed: a CLI's first input.

@@ -270,14 +270,17 @@ describe("agent machine bridge", () => {
       scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
       method: "ade/actions/call",
       params: { name: "run_ade_action", arguments: { domain: "chat", action: "createSession", args: {} } },
-      caller: { chatSessionId: "chat-a", permissionLevel: "full-auto", childReportMode: "on_milestone", ...(wakeToken ? { wakeToken } : {}) },
+      caller: { chatSessionId: "chat-a", permissionLevel: "full-auto", childReportMode: "on_milestone", ...(wakeToken ? { wakeToken, inheritedUnattended: true } : {}) },
     });
 
     const forwarded = target.received.find((entry) => entry.method === "ade/actions/call");
     expect(forwarded?.params.projectId).toBe("project-b");
     expect(forwarded?.params.remoteCaller).toMatchObject({ chatSessionId: "chat-a", permissionLevel: "full-auto", childReportMode: "on_milestone" });
-    if (wakeToken) expect(forwarded?.params.remoteCaller).toMatchObject({ wakeToken });
-    else expect(forwarded?.params.remoteCaller).not.toHaveProperty("wakeToken");
+    if (wakeToken) expect(forwarded?.params.remoteCaller).toMatchObject({ wakeToken, inheritedUnattended: true });
+    else {
+      expect(forwarded?.params.remoteCaller).not.toHaveProperty("wakeToken");
+      expect(forwarded?.params.remoteCaller).not.toHaveProperty("inheritedUnattended");
+    }
     expect(answer.machine).toEqual({ machineKey: "machine-b", name: "Mac mini", platform: "darwin" });
   });
 

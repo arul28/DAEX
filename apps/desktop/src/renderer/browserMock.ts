@@ -176,7 +176,7 @@ import { BOT_GROUPS_SETTING_KEY, BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSet
 import { popoutKey, readPopoutTarget, type PopoutSize, type PopoutTarget, type PopoutWindowState } from "../shared/popout";
 import { POPOUT_ROUTE_HASH } from "../shared/popoutRoute";
 import { SCREEN_CONTROL_MODES, readScreenControlState, type ScreenControlMode } from "../shared/types/screenControl";
-import type { BotEvent, BotId, BotLook, BotMachineTarget, BotRegistryChange, BotStatus, BotsCallRequest } from "../shared/types/bots";
+import type { BotEvent, BotId, BotLook, BotMachineTarget, BotRegistryRequest, BotStatus, BotsCallRequest } from "../shared/types/bots";
 import type {
   RemoteMcpAction,
   RemoteMcpActivityEntry,
@@ -252,6 +252,7 @@ import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserM
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
 import { applyBrowserMockUpstream, browserMockUpstreamActivity } from "./browserMockUpstream";
 import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
+import { browserMockDraftsDelayMs, browserMockDraftsEditFails, browserMockDraftsListFails, browserMockDraftsTakeEditConflict, browserMockDraftsSaveFails, browserMockSeedDrafts, scheduleBrowserMockAccountSwitch, scheduleBrowserMockDraftsRemoteChange } from "./browserMockDrafts";
 import type { TeamBoardArgs } from "../shared/types/teamBoard";
 
 import type { AdeAccountMachine, AdeAccountMachineWipe } from "../shared/types/account";
@@ -8914,7 +8915,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   };
 
   const browserMockPersonalChats: any[] = browserMockSeedPersonalChats();
-  const browserMockDrafts: DraftEntry[] = [];
+  const browserMockDrafts: DraftEntry[] = browserMockSeedDrafts();
+  scheduleBrowserMockDraftsRemoteChange(browserMockDrafts);
+  scheduleBrowserMockAccountSwitch();
+  const browserMockDraftsWait = () => new Promise<void>((resolve) => { window.setTimeout(resolve, browserMockDraftsDelayMs()); });
 
   /**
    * Hold plain drafts at the same cap the runtime does, and never drop an
@@ -11939,11 +11943,20 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           emit({ kind: "registry" });
           return { botId: id, sessionId: args.sessionId };
         },
-        registryWrite: async (write: BotRegistryChange) => {
+        registryWrite: async (write: BotRegistryRequest) => {
           const updatedAt = new Date().toISOString();
           const put = (key: string, value: unknown) => {
             rows = [...rows.filter((row) => row.key !== key), { scope: BOT_SETTING_SCOPE, key, value, updatedAt }];
           };
+          if (write.part === "create") {
+            const { record, home, brain, project } = write.value;
+            put(botSettingKey("home", write.botId), home);
+            if (project !== undefined) put(botSettingKey("project", write.botId), project);
+            if (brain) put(botSettingKey("brain", write.botId), brain);
+            put(botSettingKey("bot", write.botId), record);
+            emit({ kind: "registry" });
+            return { ok: true as const, value: true as const };
+          }
           if (write.part === "pins") {
             put(BOT_PINS_SETTING_KEY, write.value);
             emit({ kind: "registry" });
@@ -12505,11 +12518,17 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         },
       },
       drafts: {
-        list: async (_pin?: OpenProjectBinding | null) => browserMockDrafts.map((entry) => ({
-          ...entry,
-          attachments: entry.attachments?.map((attachment) => ({ ...attachment })),
-        })),
+        list: async (_pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
+          if (browserMockDraftsListFails()) throw new Error("Could not reach this project's runtime.");
+          return browserMockDrafts.map((entry) => ({
+            ...entry,
+            attachments: entry.attachments?.map((attachment) => ({ ...attachment })),
+          }));
+        },
         create: async (args: DraftCreateArgs, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
+          if (browserMockDraftsSaveFails()) throw new Error("The runtime did not answer. Your text is still in the composer.");
           const attachments = (args.attachments ?? []).map((attachment) => ({ ...attachment }));
           const entry: DraftEntry = {
             id: globalThis.crypto.randomUUID(),
@@ -12542,8 +12561,19 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           args: DraftUpdateArgs,
           _pin?: OpenProjectBinding | null,
         ): Promise<DraftEntry | null> => {
+          await browserMockDraftsWait();
+          if (browserMockDraftsEditFails()) throw new Error("The runtime did not answer. Your edit is still here.");
           const index = browserMockDrafts.findIndex((entry) => entry.id === args.id);
           if (index < 0) return null;
+          if (browserMockDraftsTakeEditConflict()) {
+            const raced = browserMockDrafts[index]!;
+            browserMockDrafts[index] = {
+              ...raced,
+              text: `${raced.text} (edited on the iPad)`,
+              updatedAt: new Date().toISOString(),
+            };
+            throw new Error("This draft changed on another device. Nothing was saved.");
+          }
           const current = browserMockDrafts[index]!;
           const currentStatus = current.status ?? (current.kind === "scheduled" ? "scheduled" : "draft");
           const currentUpdatedAt = current.updatedAt ?? current.createdAt;
@@ -12591,6 +12621,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           return next;
         },
         sendNow: async (args: DraftSendNowArgs, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
           const index = browserMockDrafts.findIndex((entry) => entry.id === args.id);
           if (index < 0) return { ok: false, error: "That draft is gone." };
           const current = browserMockDrafts[index]!;
@@ -12630,12 +12661,19 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         // Claim-first: the row is consumed and handed back, and a second claim
         // finds nothing — the same shape the real runtime returns.
         claim: async ({ id }: { id: string }, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
           const index = browserMockDrafts.findIndex((entry) => entry.id === id);
           if (index < 0) return null;
+          const candidate = browserMockDrafts[index]!;
+          // Same refusal as `claimDraft`: an armed send is not an attachable draft.
+          if (candidate.kind === "scheduled" && candidate.status !== "sent" && candidate.status !== "cancelled") {
+            throw new Error("This is a scheduled send. Cancel its schedule before attaching it.");
+          }
           const [claimed] = browserMockDrafts.splice(index, 1);
           return claimed ? { ...claimed } : null;
         },
         delete: async ({ id }: { id: string }, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
           const index = browserMockDrafts.findIndex((entry) => entry.id === id);
           if (index < 0) return false;
           browserMockDrafts.splice(index, 1);

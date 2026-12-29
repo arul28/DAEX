@@ -63,7 +63,7 @@ type PtyServiceLike = {
   enrichSessions: (rows: TerminalSessionSummary[]) => TerminalSessionSummary[];
   dispose?: (args: { ptyId: string; sessionId?: string }) => PtyDisposeResult;
   isSessionOwnedByLivePeerRuntime?: (session: { ownerPid?: number | null; ownerProcessStartedAt?: string | null }) => boolean;
-  resumeSession?: (args: PtyResumeSessionArgs) => Promise<PtyResumeSessionResult>;
+  resumeSession?: (args: PtyResumeSessionArgs, internal?: { requireResume?: boolean }) => Promise<PtyResumeSessionResult>;
   waitForResumeTargetBackfill?: (sessionId: string) => Promise<void>;
   ensureResumeTargets?: (sessionIds: string[]) => Promise<void>;
   hasLivePty?: (sessionId: string) => boolean;
@@ -401,6 +401,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
       runtimeCliLaunch: {
         provider,
         permissionMode,
+        ...(metadata?.inheritedUnattended ? { inheritedUnattended: true } : {}),
         ...(args.initialPrompt?.trim() ? { initialPrompt: args.initialPrompt.trim() } : {}),
         ...(launch.fastMode === true && launch.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
         ...(launch.droidPermissionMode ? { droidPermissionMode: launch.droidPermissionMode } : {}),
@@ -424,6 +425,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     row: Omit<Parameters<typeof sessionService.create>[0], "ptyId" | "tracked" | "startedAt">;
     provider: string;
     failureEvent: string;
+    requireResume?: boolean;
     beforeLaunch?: () => void;
     fresh: () => Promise<void>;
   }): Promise<{ resumed: true } | { resumed: false; reason: string }> => {
@@ -437,7 +439,9 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
       throw error;
     }
     try {
-      await deps.ptyService!.resumeSession!({ sessionId: args.row.sessionId, cols: DEFAULT_COLS, rows: DEFAULT_ROWS });
+      const target = { sessionId: args.row.sessionId, cols: DEFAULT_COLS, rows: DEFAULT_ROWS };
+      if (args.requireResume) await deps.ptyService!.resumeSession!(target, { requireResume: true });
+      else await deps.ptyService!.resumeSession!(target);
       return { resumed: true };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -624,6 +628,8 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     provider: AgentChatCliLaunchProvider;
     resumeMetadata: TerminalResumeMetadata;
     resumeTargetId: string | null;
+    /** A queued Cloud continuation must never run without its saved conversation. */
+    requireResume?: boolean;
     brief: string;
     beforeLaunch?: () => void;
     goal: string | null;
@@ -647,6 +653,9 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
       transcriptPath: null,
     };
     const fresh = async (): Promise<void> => {
+      if (args.requireResume) {
+        throw new Error("The saved CLI conversation could not resume. Nothing was sent. Retry the restore or start a separate CLI.");
+      }
       await freshLaunch({
         id: args.id,
         laneId: args.laneId,
@@ -671,6 +680,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
         },
         provider: args.provider,
         failureEvent: "agent_cli.moved_resume_failed",
+        requireResume: args.requireResume,
         beforeLaunch: args.beforeLaunch,
         fresh,
       });

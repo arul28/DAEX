@@ -228,7 +228,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
             {openCodeOnly
               ? "OpenCode can use your API keys or an OpenRouter key."
               : onOpenAccounts
-              ? `Claude Code, Codex, and Antigravity use the sign-ins on your computers. API keys saved here are for ${BRAND.CLOUD_NAME} chats.`
+              ? `Claude Code, Codex, and Antigravity use the sign-ins on your computers. API keys saved here are available on ${BRAND.CLOUD_NAME}.`
               : sharingOff
                 ? `Sign-in sharing with ${BRAND.CLOUD_NAME} is off, so provider sign-ins stay on each computer. Saved API keys still work.`
                 : "Sign in once here, or when you start a chat. Your next cloud chats use the same account."}
@@ -282,7 +282,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
               ? { kind: "button", label: saved?.saved ? "Edit OpenRouter" : "OpenRouter", aria: saved?.saved ? "Edit OpenRouter key" : "Add OpenRouter key", run: edit }
               : (accounts || descriptor.id === "codex" || descriptor.id === "antigravity") && edit && saved?.saved
               // The tile opens the accounts/machine-first page, so the saved key needs its own way in.
-              ? { kind: "button", label: "Edit key", aria: `Edit your ${descriptor.label} key`, run: edit }
+              ? { kind: "button", label: "Manage key", aria: `Manage your ${descriptor.label} key`, run: edit }
               : edit && !saved?.saved && tile.state !== "connected"
                 ? { kind: "button", label: "Add key", aria: `Add your ${descriptor.label} key`, run: edit }
                 : tile.signsIn
@@ -388,7 +388,9 @@ function accountTile(
   facts: { signIn: CloudAccountSignIn | null; carried: boolean; signedInOn: string | null; read: boolean; vaultUnknown: boolean; sharingOff: boolean },
 ): AccountTile {
   const kind = provider.remoteSignIn;
-  const key = kind === "api_key" || provider.provider === "codex" || provider.provider === "antigravity";
+  // Saving one of these keys is not a sign-in: chats use it only when the person chooses it.
+  const ownKey = provider.provider === "codex" || provider.provider === "antigravity";
+  const key = kind === "api_key" || ownKey;
   if (provider.provider === "opencode" && provider.models.some(model =>
     isOpenCodeApiConnectionProviderId(model.id.split("/", 2)[1])
   )) {
@@ -397,7 +399,7 @@ function accountTile(
       key, signsIn: false };
   }
   if (facts.signIn?.saved && (key || !facts.sharingOff)) {
-    return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key, signsIn: false };
+    return { state: "connected", chipLabel: ownKey ? "Key saved" : SIGNED_IN_LABEL, chipTone: "ok", fact: ownKey ? `${facts.signIn.keyName} available for Cloud chats` : key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key, signsIn: false };
   }
   if (provider.provider === "codex") {
     return {

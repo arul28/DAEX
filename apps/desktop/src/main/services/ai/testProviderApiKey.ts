@@ -73,7 +73,7 @@ export async function testProviderApiKey(input: unknown): Promise<ProviderKeyTes
     if (!key) return failure("This key could not be read.");
     const keyVersion = local.keyVersion ?? randomUUID();
     if (!local.keyVersion && !updateLocalKeySettings(provider, credentialId, undefined, {
-      keyVersion, useWhenSignedOut: local.useWhenSignedOut !== false,
+      keyVersion, useWhenSignedOut: local.useWhenSignedOut !== false, useForCloudChats: local.useForCloudChats === true,
     })) return failure("Refresh the key and try again.");
     const guard = { provider, credentialId, expectedKeyVersion: keyVersion };
     const kind = await probe(provider, key);

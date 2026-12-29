@@ -296,7 +296,7 @@ export function createAdeWebAdapter(
     // DAEX Scouts' registry from the relay. A call needs the scout's own
     // machine, which only the federated adapter can pick: it overrides `bots`.
     bots: createWebBots(
-      { settings: accountSettings, signedIn: () => browserAccountIsSignedIn(accountClient.getSnapshot().state) },
+      { accountClient, settings: accountSettings, signedIn: () => browserAccountIsSignedIn(accountClient.getSnapshot().state) },
       null,
     ).namespace,
     pty,

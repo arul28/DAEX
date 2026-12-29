@@ -67,6 +67,16 @@ export async function launchFreeModelVia(api: Pick<CloudApiClient, "launchFreeMo
   }
 }
 
+export type CloudLaunchSwitchModelArgs = {
+  launchId: string;
+  provider: string;
+  modelId: string;
+  credentialId?: "default";
+  preferApiKey?: boolean;
+  /** Only the key present when the person confirmed the switch. */
+  expectedCloudKeyVersion?: string;
+};
+
 export type CloudLaunchSwitchModelResult =
   | { ok: true }
   | { ok: false; code: "free_models_consent" | "free_models_unavailable" | "launch_not_waiting" | "unsupported" | "failed"; message: string };
@@ -74,10 +84,11 @@ export type CloudLaunchSwitchModelResult =
 /** `POST .../model` as a result, so the sign-in wait card can switch to ANY model/provider in place. */
 export async function launchSwitchModelVia(
   api: Pick<CloudApiClient, "launchSwitchModel">,
-  args: { launchId: string; provider: string; modelId: string; credentialId?: "default"; preferApiKey?: boolean },
+  args: CloudLaunchSwitchModelArgs,
 ): Promise<CloudLaunchSwitchModelResult> {
   try {
     await api.launchSwitchModel(args.launchId, { provider: args.provider, modelId: args.modelId,
+      ...(args.expectedCloudKeyVersion !== undefined ? { expectedCloudKeyVersion: args.expectedCloudKeyVersion } : {}),
       ...(args.credentialId === "default" || args.preferApiKey ? { credentialId: "default" as const } : {}) });
     return { ok: true };
   } catch (error) {

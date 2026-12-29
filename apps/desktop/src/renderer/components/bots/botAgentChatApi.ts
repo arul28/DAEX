@@ -1432,7 +1432,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     // A resting cloud home takes no live change (none exists before its first
     // computer, and a call would wake it): the composer's pick-sync before a
     // send is a no-op, and the home applies the scout's brain when the send
-    // lands. The model is changed in the scout's settings (Brain).
+    // lands. The model is changed in the scout's settings (General).
     // It answers the chat as it stands (nothing changed).
     updateSession: (args: unknown) => (home.resting
       ? Promise.resolve((home.restingSummary ?? {}) as unknown as AgentChatSession)

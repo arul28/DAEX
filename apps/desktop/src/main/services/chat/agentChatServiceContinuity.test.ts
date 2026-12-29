@@ -1,8 +1,8 @@
 import * as antigravityLog from "./acpHost/acpDialects/antigravitySessionLog";
 import { withBrainIssueRecorder } from "../../../../../ade-cli/src/test/brainIssueRecorder";
 import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
-import type { AgentChatEventEnvelope } from "./agentChatService.testHarness";
 import {
+  AgentChatEventEnvelope,
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   createCtoMemoryService,
@@ -23,6 +23,8 @@ import {
   tmpRoot,
   waitForFakeTimerCondition,
   writePersistedChatState,
+  installClaudeResponseFixture,
+  waitFor,
 } from "./agentChatService.testHarness";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -35,6 +37,27 @@ import * as harnessLaunch from "./harnessPresetLaunch";
 // source of flakes here. The bound below is explicit and generous; a genuine
 // regression still fails the assertion, just later.
 describe("durable chat metadata and transcript continuity", () => {
+  it("continues from the source transcript in another CLI without writing to the chat or another lane", async () => {
+    vi.stubEnv("CURSOR_API_KEY", "cursor-test-key");
+    const { service } = createService();
+    try {
+      const source = await service.createSession({
+        laneId: "lane-1", provider: "cursor", model: "composer-2", modelId: "cursor/composer-2",
+      });
+      await service.sendMessage({ sessionId: source.id, text: "Original user turn 732" }, { awaitDispatch: true });
+      await vi.waitFor(() => { expect(source.status).toBe("idle"); });
+      const query = { sessionId: source.id, modelId: "openai/gpt-5", laneId: "lane-1" };
+      const replay = service.resolveCliChatHistory(query);
+      expect(replay).toContain("Original user turn 732");
+      expect(() => service.resolveCliChatHistory({ ...query, laneId: "other" })).toThrow();
+      expect(source.provider).toBe("cursor");
+      expect(source.status).toBe("idle");
+    } finally {
+      service.forceDisposeAll();
+      vi.unstubAllEnvs();
+    }
+  });
+
   const chatSessionsDir = () => path.join(tmpRoot, ".ade", "cache", "chat-sessions");
   const metadataPath = (sessionId: string) => path.join(chatSessionsDir(), `${sessionId}.json`);
   const ledgerPath = () => path.join(chatSessionsDir(), "thread-pointers.jsonl");
@@ -509,6 +532,47 @@ describe("once-per-thread sections across a brain restart", () => {
   });
 });
 
+it("keeps the missed turns for the next send when the first turn after a switch back fails before Claude gets it", async () => {
+  const events: AgentChatEventEnvelope[] = [];
+  const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+  const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+  await service.sendMessage({ sessionId: session.id, text: "Said on Claude." }, { awaitDispatch: true });
+  await vi.waitFor(() => expect(events.some((entry) => entry.event.type === "done")).toBe(true));
+  await service.updateSession({ sessionId: session.id, modelId: "opencode/openai/gpt-5.4" });
+  mockState.openCodePromptCalls.length = 0;
+  const doneBefore = events.filter((entry) => entry.event.type === "done").length;
+  await service.sendMessage({ sessionId: session.id, text: "Carry this across." }, { awaitDispatch: true });
+  await vi.waitFor(() => expect(events.filter((entry) => entry.event.type === "done").length).toBeGreaterThan(doneBefore));
+  // Claude cannot start: the turn fails before its message is written.
+  let launchFailures = 0;
+  const failLaunch = () => {
+    launchFailures += 1;
+    throw new Error("Claude Code failed to start.");
+  };
+  vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(failLaunch);
+  vi.mocked(claudeSdkResumeSessionCompat).mockImplementation(failLaunch);
+  await service.updateSession({ sessionId: session.id, modelId: "anthropic/claude-sonnet-5" });
+
+  // The original thread is missing the OpenCode turn. Native CLI
+  // continuation must not leave it behind, or consume the pending replay.
+  for (const mode of ["resume", "fork"] as const) {
+    await expect(service.resolveNativeCliChat({
+      sessionId: session.id, laneId: "lane-1", provider: "claude", instanceId: "claude", mode,
+    })).rejects.toThrow(/missing some messages/);
+  }
+  await service.sendMessage({ sessionId: session.id, text: "First turn on Claude." }).catch(() => undefined);
+  await vi.waitFor(() => expect(session.status).toBe("idle"));
+  // The injected launch failure is what this turn hit.
+  expect(launchFailures).toBeGreaterThan(0);
+
+  // The next launch succeeds and still carries what the Claude thread missed.
+  const { send } = installClaudeResponseFixture({ sdkSessionId: "sdk-after-failure", responseText: "Noted." });
+  await service.sendMessage({ sessionId: session.id, text: "Second try." }, { awaitDispatch: true });
+  await vi.waitFor(() => expect(send.mock.calls.some((call) => JSON.stringify(call[0]).includes("Second try."))).toBe(true));
+  const prompt = send.mock.calls.map((call) => JSON.stringify(call[0])).find((sent) => sent.includes("Second try."));
+  expect(prompt).toContain("Carry this across.");
+});
+
 describe("explicit provider-thread continuity recovery", () => {
   const metadataPath = (sessionId: string) => path.join(tmpRoot, ".ade", "cache", "chat-sessions", `${sessionId}.json`);
   const ledgerPath = () => path.join(tmpRoot, ".ade", "cache", "chat-sessions", "thread-pointers.jsonl");
@@ -530,11 +594,11 @@ describe("explicit provider-thread continuity recovery", () => {
     }
   });
 
-  function writeCodexRolloutFixture(threadId: string): string {
-    const rolloutDir = path.join(process.env.CODEX_HOME!, "sessions", "2026", "07", "12");
+  function writeCodexRolloutFixture(threadId: string, month = "07"): string {
+    const rolloutDir = path.join(process.env.CODEX_HOME!, "sessions", "2026", month, "12");
     fs.mkdirSync(rolloutDir, { recursive: true });
     const rolloutPath = path.join(rolloutDir, `rollout-2026-07-12T01-00-00-${threadId}.jsonl`);
-    fs.writeFileSync(rolloutPath, `${JSON.stringify({ type: "session_meta" })}\n`, "utf8");
+    fs.writeFileSync(rolloutPath, `${JSON.stringify({ type: "session_meta", payload: { id: threadId } })}\n`, "utf8");
     return rolloutPath;
   }
 
@@ -554,6 +618,48 @@ describe("explicit provider-thread continuity recovery", () => {
     mockState.codexRequestPayloads = [];
     return session;
   }
+
+  it("resolves a native CLI launch only in the original lane and account with the saved rollout present", async () => {
+    const session = await createPersistedCodexThread();
+    const threadId = "01234567-89ab-7def-8123-456789abcdef";
+    writePersistedChatState(session.id, { ...readPersistedChatState(session.id), threadId });
+    const { service } = createService();
+    const source = { sessionId: session.id, laneId: "lane-1", instanceId: "codex", provider: "codex", mode: "fork" } as const;
+    try {
+      await expect(service.resolveNativeCliChat(source)).rejects.toThrow(/history/);
+      writeCodexRolloutFixture(threadId);
+      await expect(service.resolveNativeCliChat({ ...source, instanceId: "other" })).rejects.toThrow(/original/);
+      await expect(service.resolveNativeCliChat({ ...source, laneId: "other" })).rejects.toThrow(/original/);
+      await expect(service.resolveNativeCliChat(source)).resolves.toBe(threadId);
+      await expect(service.resolveNativeCliChat({ ...source, mode: "resume" })).resolves.toBe(threadId);
+    } finally {
+      service.forceDisposeAll();
+    }
+  });
+
+  it("resumes the newest verified copy when Codex misses a restored thread by id, and sends once", async () => {
+    const threadId = "019f5632-d600-7def-8123-456789abcdef"; // July 12, 2026, 12:00 UTC
+    mockState.codexResponseOverrides.set("thread/start", { thread: { id: threadId } });
+    const session = await createPersistedCodexThread();
+    const stale = writeCodexRolloutFixture(threadId);
+    fs.utimesSync(stale, 100, 100);
+    const file = writeCodexRolloutFixture(threadId, "08");
+    fs.appendFileSync(file, JSON.stringify({ type: "turn_context", payload: { turn_id: "later-turn" } }) + "\n");
+    mockState.codexResponseOverrides.set("thread/resume", (payload) =>
+      (payload.params as { path?: string }).path === fs.realpathSync(file)
+        ? { thread: { id: threadId } }
+        : { error: { code: -32600, message: `no rollout found for thread id ${threadId}` } });
+    const { service } = createService();
+    try {
+      await service.sendMessage({ sessionId: session.id, text: "Continue once." }, { awaitDispatch: true });
+      expect(mockState.codexRequestPayloads.filter((p) => p.method === "thread/resume")).toHaveLength(2);
+      expect(mockState.codexRequestPayloads.filter((p) => p.method === "turn/start")).toHaveLength(1);
+      expect(mockState.codexRequestPayloads.some((p) => p.method === "thread/start")).toBe(false);
+      expect(readPersistedChatState(session.id).continuityRecovery).toBeUndefined();
+    } finally {
+      service.forceDisposeAll();
+    }
+  });
 
   it("preserves the pointer and emits a failed turn plus recovery notice when resume reports not found", async () => {
     const session = await createPersistedCodexThread();
@@ -715,8 +821,20 @@ describe("explicit provider-thread continuity recovery", () => {
     { entry: "a send", retry: false },
     // An older build called it "unknown" and left the chat blocked.
     { entry: "Try again", retry: true },
-  ])("reconnects a thread whose rollout Codex never wrote via $entry", async ({ retry }) => {
+    { entry: "a mismatched file in the account folder", retry: true, wrongId: true },
+    { entry: "two equally recent copies", retry: true, ambiguous: true },
+  ])("recovers a missing Codex thread via $entry", async ({ retry, wrongId = false, ambiguous = false }) => {
     const session = await createPersistedCodexThread();
+    if (ambiguous) {
+      const first = writeCodexRolloutFixture("thread-1");
+      const second = writeCodexRolloutFixture("thread-1", "08");
+      fs.appendFileSync(second, '{"type":"turn_context","payload":{"turn_id":"different"}}\n');
+      for (const file of [first, second]) fs.utimesSync(file, 100, 100);
+    }
+    if (wrongId) {
+      const file = writeCodexRolloutFixture("thread-1");
+      fs.writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { id: "another-chat" } }) + "\n");
+    }
     if (retry) {
       writePersistedChatState(session.id, {
         ...readPersistedChatState(session.id),
@@ -732,7 +850,9 @@ describe("explicit provider-thread continuity recovery", () => {
       await expect(service.sendMessage({ sessionId: session.id, text: "Continue." }, { awaitDispatch: true })).rejects.toThrow("no rollout found");
     }
     await vi.waitFor(() => expect(readPersistedChatState(session.id).continuityRecovery).toMatchObject({ state: "reconstructed", originalThreadId: "thread-1" }));
-    expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true);
+    expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(1);
+    expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "thread/resume")
+      .some((payload) => Boolean((payload.params as { path?: string }).path))).toBe(false);
     service.forceDisposeAll();
   });
 

@@ -25,12 +25,15 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 import { reportScoutHosted, reportScoutRecovery } from "../../../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
 import {
   BOT_SETTING_SCOPE,
+  botBrainNativeProvider,
+  botBrainPreferencesUseApiKey,
   botCopyRef,
   botHomeToCtoHomeRecord,
   botSettingKey,
   ctoBotScopeFor,
   type BotCopyRef,
 } from "../../../../desktop/src/shared/botRegistry";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../../desktop/src/shared/types/apiCredentials";
 import { laneScreenDataFolders } from "../../../../desktop/src/main/services/macDesktop/laneScreenData";
 import { isBotId, type BotId, type BotSummary } from "../../../../desktop/src/shared/types/bots";
 import type { CtoAdoptFromHomeHint } from "../../../../desktop/src/shared/ctoAccountCopy";
@@ -623,13 +626,36 @@ export class BotsScope implements BotsScopeHandle {
     const laneId = await this.laneId(runtime);
     this.assertNotDisposed();
     const needsAdopt = Boolean(set.accountCopy && (adopt?.fromHome || !set.accountCopy.isTakenForCurrentHome()));
-    const modelId = bot.brain?.modelId ?? (set.state.getIdentity().modelPreferences ? undefined : defaultUnattendedModelId());
+    const prefs = (() => {
+      try {
+        return set.state.getIdentity().modelPreferences ?? null;
+      } catch {
+        return null;
+      }
+    })();
+    const modelId = bot.brain?.modelId ?? (prefs ? undefined : defaultUnattendedModelId());
+    const launchModelId = modelId ?? prefs?.modelId ?? null;
+    const prefsModelId = prefs?.modelId?.trim() || null;
+    // Identity preferences win when they name this launch's model: a registry
+    // row still carrying `useApiKey` after a local switch away from the key
+    // must not bring the old key route back. Only a home with no matching
+    // local pick takes the stored brain row's opt-in.
+    const useApiKey = Boolean(
+      launchModelId
+      && botBrainNativeProvider(launchModelId) !== null
+      && (prefsModelId === launchModelId
+        ? botBrainPreferencesUseApiKey(prefs)
+        : bot.brain?.useApiKey === true
+          && bot.brain.modelId?.trim() === launchModelId
+          && botBrainNativeProvider(bot.brain.modelId) !== null),
+    );
     const ensureArgs = {
       identityKey: "cto" as const,
       botId,
       laneId,
       ...(modelId ? { modelId } : {}),
       ...(bot.brain?.reasoningEffort ? { reasoningEffort: bot.brain.reasoningEffort } : {}),
+      ...(useApiKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
       permissionMode: "full-auto" as const,
     };
     const session = await chat.ensureIdentitySession(

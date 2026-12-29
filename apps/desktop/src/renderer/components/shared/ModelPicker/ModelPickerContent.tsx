@@ -1,3 +1,4 @@
+import type { CloudKeyStatus } from "../../../lib/readCloudKeys";
 import {
   memo,
   useCallback,
@@ -29,11 +30,14 @@ import {
   MODEL_PICKER_PROVIDER_ORDER,
   type ProviderGroupKey,
 } from "../../../../shared/modelCatalog";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentials";
 import { cn } from "../../ui/cn";
+import { AutomationKeyNotice, unattendedProviderOf, useAutomationKey, type UnattendedKeyPolicy, type UnattendedProvider } from "../UnattendedSignIn";
 import { MenuSettingsFooter } from "../../ui/MenuSettingsFooter";
 import { POPOVER_SURFACE_CLASS } from "../../ui/paneMenuTokens";
 import { cursorProviderAvailable } from "../../../lib/platform";
 import { resolveProviderGroupForModel } from "../../../../shared/modelRegistry";
+import { CloudChatKeyNotice, useCloudKeyChoice } from "./CloudChatKeyNotice";
 import { ModelListRow } from "./ModelListRow";
 import {
   formatTokenCount,
@@ -239,7 +243,11 @@ export type ModelPickerContentProps = {
   onOpenSignIn?: (family?: ProviderFamily, authTypes?: readonly AuthType[]) => void;
   hideSignInFamilies?: readonly ProviderFamily[];
   cloudChatMode?: boolean;
-  cloudCodexKeySaved?: boolean;
+  cloudKeyScope?: string;
+  cloudClaudeKeyStatus?: CloudKeyStatus;
+  cloudCodexKeyStatus?: CloudKeyStatus;
+  cloudClaudeKeyDefault?: boolean;
+  cloudCodexKeyDefault?: boolean;
   allowCliOnlyModels?: boolean;
   /**
    * Whether this picker offers the Custom rail entry at all.
@@ -327,6 +335,8 @@ export type ModelPickerContentProps = {
    */
   modelsFromAccount?: boolean;
   accountModels?: AccountModelsSource | null;
+  /** An automation's picker: Claude and Codex models that would run on a subscription wait for an API key. */
+  unattendedKeys?: UnattendedKeyPolicy | null;
 };
 
 /** What a resting DAEX Cloud computer's picker needs beside its model ids. */
@@ -355,6 +365,17 @@ const HARNESS_PICKER_FAMILY: Record<HarnessPresetBody, ProviderFamily> = {
   cursor: "cursor",
 };
 
+/** The provider pages an automation's key line stays on, with or without models. */
+const KEY_PROVIDER_BY_FAMILY: Partial<Record<ProviderFamily, UnattendedProvider>> = { anthropic: "claude", openai: "codex" };
+
+/**
+ * The provider whose subscription a row would use in an automation. A row with
+ * its own credential and every Custom setup is its own route.
+ */
+function subscriptionProviderOf(model: ModelDescriptor): UnattendedProvider | null {
+  return model.credentialId ? null : unattendedProviderOf(model.id);
+}
+
 const ADE_FREE_TAB_KEY = `free:${ADE_FREE_MODELS_SOURCE_ID}`;
 const NO_ADE_FREE_MODELS: readonly string[] = [];
 
@@ -374,10 +395,14 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   refreshingProvider,
   refreshErrorProvider,
   onOpenSignIn,
-  hideSignInFamilies,
+  hideSignInFamilies: hiddenSignInFamilies,
   hidePermissionRail = false,
   cloudChatMode = false,
-  cloudCodexKeySaved = false,
+  cloudKeyScope,
+  cloudClaudeKeyStatus = "unknown",
+  cloudCodexKeyStatus = "unknown",
+  cloudClaudeKeyDefault = false,
+  cloudCodexKeyDefault = false,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
   harnessLaunchMode = allowCliOnlyModels ? "cli" : "chat",
@@ -407,7 +432,13 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   adeFreeUsage = null,
   modelsFromAccount = false,
   accountModels = null,
+  unattendedKeys = null,
 }: ModelPickerContentProps) {
+  // A plan sign-in cannot make these two families available in Cloud Chat.
+  // This includes the setup banner and keyboard paths as well as each row.
+  const hideSignInFamilies = useMemo<readonly ProviderFamily[] | undefined>(() =>
+    cloudChatMode ? [...(hiddenSignInFamilies ?? []), "anthropic", "openai"] : hiddenSignInFamilies,
+  [cloudChatMode, hiddenSignInFamilies]);
   // hidePermissionRail is currently a forward-compat hook (see prop docs).
   // Reference it so unused-var lint stays quiet, and so future code paths
   // that branch on the flag can drop in here without touching the signature.
@@ -508,6 +539,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     [adeFreeModelIdsKey],
   );
 
+  // In an automation the key line above the list speaks for these models, so
+  // "Only models I can use" keeps them: hidden, there would be no way to the key.
+  const forAutomation = unattendedKeys !== null;
   const expandedModels = useMemo<readonly ModelDescriptor[]>(() => {
     if (!allowRegistryExpansion) return withAdeFreeModels(models);
     const merged = new Map<string, ModelDescriptor>();
@@ -517,6 +551,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       if (registryFilter && !registryFilter(m)) continue;
       if (
         authOnly
+        && !(forAutomation && subscriptionProviderOf(m))
         && !(providerAuthEstablishesModelAvailability(m) && familyIsReady(pickerFamilyForModel(m)))
       ) {
         continue;
@@ -528,7 +563,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         (model as RuntimeCatalogModelDescriptor).catalogAvailable === true,
     );
     return withAdeFreeModels(filterFallbackModelsToRuntimeCatalog([...merged.values()], runtimeCatalogModels));
-  }, [allowRegistryExpansion, authOnly, familyIsReady, models, registryFilter, withAdeFreeModels]);
+  }, [allowRegistryExpansion, authOnly, familyIsReady, forAutomation, models, registryFilter, withAdeFreeModels]);
 
   const providersPresent = useMemo<ProviderFamily[]>(() => {
     // Cursor drops out of the rail on Windows on ARM, where @cursor/sdk has no
@@ -718,13 +753,14 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       if (!authOnly || isFreeModel(m)) return true;
       if (m.apiKeyTested) return isAvailable(m.id);
       if (modelRequiresConfiguration(m)) return false;
+      if (forAutomation && subscriptionProviderOf(m)) return true;
       // Prefer auth-derived gate; fall back to caller-provided `isAvailable` if no auth signal exists.
       if (Object.keys(effectiveAuth).length > 0) {
         return familyIsReady(pickerFamilyForModel(m));
       }
       return isAvailable(m.id);
     },
-    [authOnly, effectiveAuth, familyIsReady, isAvailable, isOpencodeRequiredFamily, matchesCursorAvailabilityMode, opencodeMissing],
+    [authOnly, effectiveAuth, familyIsReady, forAutomation, isAvailable, isOpencodeRequiredFamily, matchesCursorAvailabilityMode, opencodeMissing],
   );
 
   const searchActive = query.trim().length > 0;
@@ -1056,13 +1092,21 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     [cursorAvailabilityMode, effectiveAuth, familyIsReady, familySelectable, isAvailable, matchesCursorAvailabilityMode, opencodeMissing],
   );
 
+  // A Cloud chat's native Claude or Codex model. The key line above the list
+  // speaks for it: signing in to a plan would not let Chat run it.
+  const cloudKeyProviderOf = useCallback((m: ModelDescriptor): UnattendedProvider | null => {
+    if (!cloudChatMode || m.credentialId) return null;
+    const provider = resolveProviderGroupForModel(m);
+    return provider === "claude" || provider === "codex" ? provider : null;
+  }, [cloudChatMode]);
+
   // One row with a Sign in button makes every row keep its column, so the
   // capability and speed columns line up down the list.
   const listReservesSignIn = useMemo(
     () => Boolean(onOpenSignIn) && visibleModels.some((m) =>
-      (!isAvailableForUse(m) || modelNeedsSignIn(m))
+      (!isAvailableForUse(m) || (modelNeedsSignIn(m) && !cloudKeyProviderOf(m)))
       && !hideSignInFamilies?.includes(pickerFamilyForModel(m))),
-    [hideSignInFamilies, isAvailableForUse, modelNeedsSignIn, onOpenSignIn, visibleModels],
+    [cloudKeyProviderOf, hideSignInFamilies, isAvailableForUse, modelNeedsSignIn, onOpenSignIn, visibleModels],
   );
 
   // Only reserve the speed/mode column when at least one visible row renders
@@ -1079,18 +1123,92 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       || (copilotContextEnabled && m.family === "github-copilot" && m.supportedContextTiers?.includes("long_context") === true));
   }, [onCopilotContextTierChange, onFastModeChange, onFastModeLocked, onServiceTierChange, serviceTierMode, visibleModels]);
 
+  // An automation's keys. The picker holds back what its computer said it can't
+  // run; a computer that could not answer holds back nothing.
+  const automationKeyOptions = (provider: UnattendedProvider) => ({
+    using: unattendedKeys?.keysInUse.includes(provider) ?? false,
+    laneId: unattendedKeys?.laneId ?? null,
+    enabled: forAutomation,
+  });
+  const claudeKey = useAutomationKey("claude", unattendedKeys?.home ?? null, automationKeyOptions("claude"));
+  const codexKey = useAutomationKey("codex", unattendedKeys?.home ?? null, automationKeyOptions("codex"));
+  const automationKeyFor = useCallback((m: ModelDescriptor) => {
+    const provider = forAutomation ? subscriptionProviderOf(m) : null;
+    return provider === "claude" ? claudeKey : provider === "codex" ? codexKey : null;
+  }, [claudeKey, codexKey, forAutomation]);
+  const listedKeyProviders = useMemo(() => {
+    const listed = new Set<UnattendedProvider>();
+    if (!forAutomation || harnessesActive) return listed;
+    const page = activeProviderFamily ? KEY_PROVIDER_BY_FAMILY[activeProviderFamily] : undefined;
+    if (page) listed.add(page);
+    for (const model of visibleModels) {
+      const provider = subscriptionProviderOf(model);
+      if (provider) listed.add(provider);
+    }
+    return listed;
+  }, [activeProviderFamily, forAutomation, harnessesActive, visibleModels]);
+  const listedKeys = [claudeKey, codexKey].filter((state) => listedKeyProviders.has(state.provider));
+  const [nudgedKey, setNudgedKey] = useState<UnattendedProvider | null>(null);
+  const endKeyNudge = useCallback(() => setNudgedKey(null), []);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+
+  // A Cloud chat's keys. "Use key" adds the key to the next pick from that
+  // provider; every other pick goes through without one, and the chat then asks.
+  const { chosen: chosenCloudKeys, setChosen: setCloudKeyChosen } = useCloudKeyChoice(JSON.stringify([
+    catalogScopeKey, runtimePin?.key, cloudChatMode, cloudKeyScope,
+    cloudClaudeKeyStatus, cloudCodexKeyStatus, cloudClaudeKeyDefault, cloudCodexKeyDefault,
+  ]));
+  const cloudKeyStates = useMemo(() => {
+    if (harnessesActive) return [];
+    const listed = new Set(visibleModels.map(cloudKeyProviderOf));
+    return [
+      { provider: "claude" as const, isDefault: cloudClaudeKeyDefault, status: cloudClaudeKeyStatus },
+      { provider: "codex" as const, isDefault: cloudCodexKeyDefault, status: cloudCodexKeyStatus },
+    ].filter((key) => listed.has(key.provider))
+      .map((key) => ({
+        ...key,
+        canUse: key.status === "saved" || key.status === "manual",
+        chosen: chosenCloudKeys.includes(key.provider),
+      }));
+  }, [chosenCloudKeys, cloudClaudeKeyDefault, cloudClaudeKeyStatus, cloudCodexKeyDefault, cloudCodexKeyStatus, cloudKeyProviderOf, harnessesActive, visibleModels]);
+  const usesChosenCloudKey = useCallback((m: ModelDescriptor) => {
+    const provider = cloudKeyProviderOf(m);
+    return provider !== null && chosenCloudKeys.includes(provider);
+  }, [chosenCloudKeys, cloudKeyProviderOf]);
+
   const handleRowSelect = useCallback(
     (modelId: string) => {
+      const target = expandedModels.find((entry) => entry.id === modelId);
+      const key = target ? automationKeyFor(target) : null;
+      if (key?.blocked) {
+        // Nothing is picked: the press leads to the one control that unlocks it.
+        const control = contentRef.current?.querySelector<HTMLElement>(`[data-automation-key-action="${key.provider}"] button`);
+        control?.focus();
+        if (control) setNudgedKey(key.provider);
+        return;
+      }
       recordUsage(modelId);
+      if (key?.usesKey || (target && usesChosenCloudKey(target))) {
+        onSelect(modelId, { fastMode: false, credentialId: DEFAULT_API_CREDENTIAL_ID });
+        return;
+      }
       // A row a stored key makes reachable hands its credential back with the
       // model id. Without it the launch would find the model but not the
       // endpoint it is served from.
-      const credentialId = expandedModels
-        .find((entry) => entry.id === modelId)?.credentialId?.trim();
+      const credentialId = target?.credentialId?.trim();
       onSelect(modelId, credentialId ? { fastMode: false, credentialId } : undefined);
     },
-    [expandedModels, onSelect, recordUsage],
+    [automationKeyFor, expandedModels, onSelect, recordUsage, usesChosenCloudKey],
   );
+  const chooseAutomationKey = (provider: UnattendedProvider) => {
+    unattendedKeys?.onUseKey(provider);
+    // The control turns into "Manage" under the finger: move on to the models it unlocked.
+    searchRef.current?.focus({ preventScroll: true });
+  };
+  const openAutomationKey = (provider: UnattendedProvider) => {
+    onRequestClose();
+    unattendedKeys?.onOpenKey(provider);
+  };
 
   /**
    * Arrow keys on the harnesses tab.
@@ -1269,9 +1387,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       recordUsage(modelId);
       // Model + service tier are one selection. Emitting a single change keeps
       // controlled consumers from rebuilding two patches from the same render.
-      onSelect(modelId, { fastMode: true });
+      onSelect(modelId, { fastMode: true, ...(usesChosenCloudKey(model) ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}) });
     },
-    [expandedModels, hideSignInFamilies, isAvailableForUse, onFastModeChange, onFastModeLocked, onOpenSignIn, onSelect, recordUsage, value],
+    [expandedModels, hideSignInFamilies, isAvailableForUse, onFastModeChange, onFastModeLocked, onOpenSignIn, onSelect, recordUsage, usesChosenCloudKey, value],
   );
 
   /**
@@ -1456,13 +1574,15 @@ export const ModelPickerContent = memo(function ModelPickerContent({
 
   return (
     <div
+      ref={contentRef}
       data-model-picker-content="true"
       className={cn(
         // Capped to the room Radix measured beside the trigger, so a short
         // window (a laptop browser tab) shrinks the body instead of running it
         // off the bottom of the viewport. Outside a popover the variable is
         // unset and the viewport is the cap.
-        "flex max-h-[var(--radix-popover-content-available-height,100vh)] w-[460px] max-w-[calc(100vw-32px)] flex-col overflow-hidden",
+        // The width cap divides out DAEX Web's zoom, which `vw` ignores.
+        "flex max-h-[var(--radix-popover-content-available-height,100vh)] w-[460px] max-w-[calc(100vw_/_var(--ade-web-zoom-factor,1)_-_32px)] flex-col overflow-hidden",
         POPOVER_SURFACE_CLASS,
       )}
       onKeyDown={handleListKeyDown}
@@ -1647,6 +1767,20 @@ export const ModelPickerContent = memo(function ModelPickerContent({
             </div>
           ) : null}
 
+          {listedKeys.length > 0 && !(accountModels?.loading && !searchActive) ? (
+            <AutomationKeyNotice
+              states={listedKeys}
+              nudged={nudgedKey}
+              onNudgeEnd={endKeyNudge}
+              onUseKey={chooseAutomationKey}
+              onOpenKey={openAutomationKey}
+            />
+          ) : null}
+
+          {accountModels?.loading && !searchActive ? null : (
+            <CloudChatKeyNotice states={cloudKeyStates} onChoose={setCloudKeyChosen} />
+          )}
+
 	          <div
 	            ref={listRef}
 	            id="model-picker-model-list"
@@ -1758,6 +1892,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                   if (!m) return null;
                   const isFocused = virtualRow.index === focusedIndex;
                   const isActive = m.id === value;
+                  const automationKey = automationKeyFor(m);
                   const isNoBar = isAdeFreeModelId(m.id) && adeFreeNoBarSet.has(m.id);
                   const isMeteredAtZero = isAdeFreeModelId(m.id) && adeFreeDayAtZero && !isNoBar && !adeFreeLock;
                   return (
@@ -1780,7 +1915,10 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                         isActive={isActive}
                         isFocused={isFocused}
                         isAvailable={isAvailableForUse(m)}
-                        needsSignIn={modelNeedsSignIn(m)}
+                        needsSignIn={!cloudKeyProviderOf(m)
+                          && !(automationKey && (automationKey.blocked || automationKey.usesKey || automationKey.ownRoute))
+                          && modelNeedsSignIn(m)}
+                        needsKey={automationKey?.blocked === true}
                         reservesSignInSlot={listReservesSignIn}
                         reservesSpeedSlot={listReservesSpeed}
                         onSelect={rowSelect}
@@ -1804,10 +1942,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                           onCopilotContextTierChange: rowCopilotContextTierChange,
                         } : {})}
                         omitProviderInDetail={providerScopedList && m.family === activeProviderFamily}
-                        cloudCliOnly={cloudChatMode && !m.credentialId && (
-                          resolveProviderGroupForModel(m) === "claude"
-                          || (resolveProviderGroupForModel(m) === "codex" && !cloudCodexKeySaved)
-                        )}
                         freeBadge={freeModelEntry(m)?.badge ?? null}
                         {...(isNoBar ? { adeFreeNoBar: true } : {})}
                         {...(isMeteredAtZero && adeFreeResetLabel ? { adeFreeExhaustedLine: adeFreeResetLabel } : {})}

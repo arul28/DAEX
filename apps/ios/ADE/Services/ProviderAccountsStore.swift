@@ -291,6 +291,11 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
 /// Wire summary returned by `ai.listAccountProviderApiKeys`,
 /// `ai.saveAccountProviderApiKey`, and `ai.setProviderApiKeyWhere`.
 struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
+  struct PersonalCloudAccess: Codable, Equatable {
+    let id: String
+    let allowed: Bool
+  }
+
   var provider: String
   var credentialId: String
   var label: String
@@ -301,7 +306,14 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
   /// Whether new chats may automatically use this key when no subscription is signed in.
   /// Defaults to `true` when omitted by older hosts.
   var useWhenSignedOut: Bool = true
+  /// Whether new DAEX Cloud chats use this key instead of a subscription sign-in,
+  /// even when signed in. Separate from `useWhenSignedOut`. Missing or older hosts: false.
+  var useForCloudChats: Bool = false
   var keyVersion: String? = nil
+  var settingsIssue: String? = nil
+  var cloudReplacementId: String? = nil
+  var personalCloudAccess: PersonalCloudAccess? = nil
+  var cloudSlotExcluded: Bool? = nil
   var rejectedAt: String? = nil
   var rejectedReason: String? = nil
   /// The computer that answered uses a different key of its own.
@@ -318,6 +330,13 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
   /// A test runs on the key of the computer that answers, so it speaks for this
   /// key only when that computer has it and uses no other.
   var canTest: Bool { availableHere && !hidesLocalKey }
+
+  /// The saved Cloud-chats setting holds: opted in and shared with Cloud.
+  var cloudChatsSettingOn: Bool { useForCloudChats && whereScope.allowsCloud }
+
+  /// New DAEX Cloud chats start on this key: the setting holds and the key isn't rejected.
+  /// A rejected key never starts a chat; the Cloud card shows why.
+  var startsCloudChats: Bool { cloudChatsSettingOn && !isRejected }
 
   var id: String { "\(provider):\(credentialId)" }
   var nativeProvider: NativeApiKeyProvider? { NativeApiKeyProvider(rawValue: provider) }
@@ -361,7 +380,8 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     case provider, credentialId, label, maskedTail
     case whereScope = "where"
     case availableHere, availableOnCloud
-    case useWhenSignedOut, keyVersion, rejectedAt, rejectedReason
+    case useWhenSignedOut, useForCloudChats, keyVersion, rejectedAt, rejectedReason, settingsIssue, cloudReplacementId
+    case personalCloudAccess, cloudSlotExcluded
     case localDiffers, localKeyHint
   }
 
@@ -374,6 +394,7 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     availableHere: Bool,
     availableOnCloud: Bool,
     useWhenSignedOut: Bool = true,
+    useForCloudChats: Bool = false,
     keyVersion: String? = nil,
     rejectedAt: String? = nil,
     rejectedReason: String? = nil,
@@ -388,6 +409,7 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     self.availableHere = availableHere
     self.availableOnCloud = availableOnCloud
     self.useWhenSignedOut = useWhenSignedOut
+    self.useForCloudChats = useForCloudChats
     self.keyVersion = keyVersion
     self.rejectedAt = rejectedAt
     self.rejectedReason = rejectedReason
@@ -405,7 +427,13 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     availableHere = try container.decode(Bool.self, forKey: .availableHere)
     availableOnCloud = try container.decode(Bool.self, forKey: .availableOnCloud)
     useWhenSignedOut = try container.decodeIfPresent(Bool.self, forKey: .useWhenSignedOut) ?? true
+    // Missing from older hosts, which never turn Cloud chats on: off.
+    useForCloudChats = try container.decodeIfPresent(Bool.self, forKey: .useForCloudChats) ?? false
     keyVersion = try container.decodeIfPresent(String.self, forKey: .keyVersion)
+    settingsIssue = try container.decodeIfPresent(String.self, forKey: .settingsIssue)
+    cloudReplacementId = try container.decodeIfPresent(String.self, forKey: .cloudReplacementId)
+    personalCloudAccess = try container.decodeIfPresent(PersonalCloudAccess.self, forKey: .personalCloudAccess)
+    cloudSlotExcluded = try container.decodeIfPresent(Bool.self, forKey: .cloudSlotExcluded)
     rejectedAt = try container.decodeIfPresent(String.self, forKey: .rejectedAt)
     rejectedReason = try container.decodeIfPresent(String.self, forKey: .rejectedReason)
     localDiffers = try container.decodeIfPresent(Bool.self, forKey: .localDiffers)
@@ -569,7 +597,8 @@ extension ProviderAccountsHost {
     key: String,
     label: String?,
     whereScope: IntegrationWhereScope,
-    useWhenSignedOut: Bool? = nil
+    useWhenSignedOut: Bool? = nil,
+    useForCloudChats: Bool? = nil
   ) async throws -> AccountProviderKeySummary {
     var args: [String: Any] = [
       "provider": provider.rawValue,
@@ -583,6 +612,9 @@ extension ProviderAccountsHost {
     if let useWhenSignedOut {
       args["useWhenSignedOut"] = useWhenSignedOut
     }
+    if let useForCloudChats {
+      args["useForCloudChats"] = useForCloudChats
+    }
     let raw = try await runProviderAccountsCommand("ai.saveAccountProviderApiKey", args: args)
     let data = try JSONSerialization.data(withJSONObject: raw)
     return try JSONDecoder().decode(AccountProviderKeySummary.self, from: data)
@@ -593,7 +625,9 @@ extension ProviderAccountsHost {
   func setProviderApiKeyWhere(
     provider: NativeApiKeyProvider,
     whereScope: IntegrationWhereScope,
-    useWhenSignedOut: Bool? = nil
+    useWhenSignedOut: Bool? = nil,
+    useForCloudChats: Bool? = nil,
+    expectedKeyVersion: CloudKeyVersion? = nil
   ) async throws -> AccountProviderKeySummary {
     var args: [String: Any] = [
       "provider": provider.rawValue,
@@ -602,6 +636,17 @@ extension ProviderAccountsHost {
     ]
     if let useWhenSignedOut {
       args["useWhenSignedOut"] = useWhenSignedOut
+    }
+    if let useForCloudChats {
+      args["useForCloudChats"] = useForCloudChats
+    }
+    if useForCloudChats == true {
+      guard let expectedKeyVersion else {
+        throw NSError(domain: "ADE", code: 46, userInfo: [
+          NSLocalizedDescriptionKey: "Reopen the saved key's settings to confirm this key before turning on Cloud chats."
+        ])
+      }
+      args["expectedKeyVersion"] = expectedKeyVersion.value
     }
     let raw = try await runProviderAccountsCommand("ai.setProviderApiKeyWhere", args: args)
     let data = try JSONSerialization.data(withJSONObject: raw)
@@ -1427,10 +1472,19 @@ func providerApiKeyChoice(
   keysError: String?,
   hasEnvironmentKeys: Bool = false,
   useWhenSignedOut: Bool = true,
-  isRejected: Bool = false
+  isRejected: Bool = false,
+  isCloudComputer: Bool = false,
+  useForCloudChats: Bool = false
 ) -> ProviderApiKeyChoice {
   let smartBalance = provider != .codex && settings?.smartBalance == true
   let usable = keyAvailableHere && !isRejected
+  // A computer's local preference and fallback do not grant Cloud billing consent.
+  if isCloudComputer {
+    return ProviderApiKeyChoice(
+      smartBalance: smartBalance, usable: usable, inUse: usable && useForCloudChats,
+      missing: false, rejected: keyAvailableHere && isRejected, manualOnly: usable && !useForCloudChats
+    )
+  }
   let chosen = !smartBalance && settings?.prefersApiKey == true
   let base = accounts.first(where: \.isDefault)
   // A key login in Codex's own config is a saved login, so it goes first; one from the environment does not.
@@ -1486,7 +1540,91 @@ final class AccountProviderKeysStore: ObservableObject {
   }()
 
   func summary(for provider: NativeApiKeyProvider) -> AccountProviderKeySummary? {
-    keys[provider]
+    guard let row = keys[provider], row.settingsIssue == nil else { return nil }
+    return row
+  }
+
+  /// Keep ambiguous rows in the list so Add never replaces an unseen key.
+  func keyReadError(for provider: NativeApiKeyProvider) -> String? {
+    guard let issue = keys[provider]?.settingsIssue else { return errorMessage }
+    if issue == "separate_cloud_key" {
+      if keys[provider]?.cloudSlotExcluded == true {
+        return "The separate key excludes \(Brand.cloudName). Restore its access before replacing it."
+      }
+      if keys[provider]?.personalCloudAccess?.allowed == false {
+        return "Your personal key excludes \(Brand.cloudName). This also blocks your separate Cloud key."
+      }
+      if keys[provider]?.cloudReplacementId != nil {
+        return "Your account has a separate \(Brand.cloudName) key. You can replace it without changing your personal key."
+      }
+      return "Your account has a separate \(Brand.cloudName) key. To replace it, open Providers on an updated Cloud computer with access to the key."
+    }
+    return "Couldn't confirm which \(provider.keyName) is saved. Check again before changing it."
+  }
+
+  func changePersonalCloudAccess(provider: NativeApiKeyProvider, access: AccountProviderKeySummary.PersonalCloudAccess,
+                                 using host: ProviderAccountsHost) async -> Bool {
+    let wanted = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
+    guard !busy, loaded, target == wanted, host.providerAccountsConnected, host.canChangeProviderAccounts,
+          host.supportsProviderAccountsAction("ai.setProviderApiKeyWhere"), !access.id.isEmpty,
+          keys[provider]?.settingsIssue == "separate_cloud_key", keys[provider]?.personalCloudAccess == access,
+          keys[provider]?.cloudSlotExcluded != true else { return false }
+    busy = true
+    defer { busy = false }
+    do {
+      let raw = try await host.runProviderAccountsCommand("ai.setProviderApiKeyWhere", args: [
+        "provider": provider.rawValue, "credentialId": "personal-cloud-access",
+        "expectedAccessId": access.id, "allowCloud": !access.allowed,
+      ])
+      let saved = try JSONDecoder().decode(AccountProviderKeySummary.self, from: JSONSerialization.data(withJSONObject: raw))
+      guard target == wanted, currentUserId() == wanted.userId else { return false }
+      await load(using: host)
+      return saved.nativeProvider == provider && saved.settingsIssue == "separate_cloud_key"
+        && saved.personalCloudAccess?.allowed == !access.allowed
+    } catch {
+      if target == wanted && currentUserId() == wanted.userId { await load(using: host) }
+      return false
+    }
+  }
+
+  /// A Cloud-only replacement never uses the default credential or a generic account write.
+  func replaceCloudKey(provider: NativeApiKeyProvider, key: String, replacementId: String, using host: ProviderAccountsHost) async -> Bool {
+    let wanted = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
+    guard !busy, loaded, target == wanted, host.providerAccountsConnected, host.canChangeProviderAccounts,
+          host.supportsProviderAccountsAction("ai.saveAccountProviderApiKey"),
+          keys[provider]?.settingsIssue == "separate_cloud_key", !replacementId.isEmpty,
+          keys[provider]?.cloudSlotExcluded != true, keys[provider]?.personalCloudAccess?.allowed != false,
+          keys[provider]?.cloudReplacementId == replacementId else { return false }
+    busy = true
+    defer { busy = false }
+    do {
+      let raw = try await host.runProviderAccountsCommand("ai.saveAccountProviderApiKey", args: [
+        "provider": provider.rawValue, "credentialId": "cloud-only",
+        "key": key, "expectedCloudReplacementId": replacementId,
+      ])
+      let saved = try JSONDecoder().decode(AccountProviderKeySummary.self, from: JSONSerialization.data(withJSONObject: raw))
+      guard target == wanted, currentUserId() == wanted.userId,
+            saved.nativeProvider == provider, saved.settingsIssue == "separate_cloud_key",
+            saved.availableOnCloud, !saved.useForCloudChats,
+            saved.whereScope == IntegrationWhereScope(whereMode: .only, machines: [IntegrationWhereScope.cloudKey])
+        else { return false }
+      if let user = wanted.userId, user == AccountService.shared.identity?.userId {
+        AccountCloudLaunchStore.shared.confirmKeyVersion(saved.keyVersion, for: provider)
+      }
+      await load(using: host)
+      return true
+    } catch {
+      if target == wanted && currentUserId() == wanted.userId { await load(using: host) }
+      return false
+    }
+  }
+
+  /// Only a successful list can confirm that adding a key won't replace one.
+  /// A legacy computer without account writes can still add its local key.
+  func canAddKey(_ provider: NativeApiKeyProvider, using host: ProviderAccountsHost?) -> Bool {
+    guard let host, host.providerAccountsConnected, !loading, keys[provider] == nil,
+          target == Target(hostId: ObjectIdentifier(host), userId: currentUserId()) else { return false }
+    return loaded || (unsupported && !host.supportsProviderAccountsAction("ai.saveAccountProviderApiKey"))
   }
 
   /// A dismissal belongs to one DAEX account: the next person to sign in on
@@ -1534,12 +1672,14 @@ final class AccountProviderKeysStore: ObservableObject {
     let generation = loadGeneration
     guard let host else {
       loading = false
+      loaded = false
       return
     }
     let wanted = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
     aim(at: wanted)
     guard host.providerAccountsConnected else {
       loading = false
+      loaded = false
       return
     }
     guard host.supportsProviderAccountsAction("ai.listAccountProviderApiKeys") else {
@@ -1547,6 +1687,8 @@ final class AccountProviderKeysStore: ObservableObject {
       markUnsupported()
       return
     }
+    unsupported = false
+    loaded = false
     loading = true
     let result: Result<[NativeApiKeyProvider: AccountProviderKeySummary], Error>
     do {
@@ -1576,7 +1718,7 @@ final class AccountProviderKeysStore: ObservableObject {
     case .failure(let error):
       reportProviderReadFailure(error, op: "list_account_keys")
       errorMessage = signInFailureMessage(error)
-      loaded = true
+      loaded = false
     }
   }
 
@@ -1622,7 +1764,7 @@ final class AccountProviderKeysStore: ObservableObject {
     loading = false
     keys[provider] = summary
     unsupported = false
-    loaded = true
+    // A single write confirms this provider only. It cannot validate an unread list.
     if readWasRunning || summary?.localDiffers == true { await load(using: host) }
   }
 
@@ -1634,6 +1776,17 @@ final class AccountProviderKeysStore: ObservableObject {
     return true
   }
 
+  /// The same for Cloud chats: an older host saves the key and ignores
+  /// `useForCloudChats`, so the reply doesn't match what was asked. `wanted` is
+  /// the effective value (Cloud is in Where and the flag is on). Nil: not sent.
+  private func droppedCloudChats(_ wanted: Bool?, _ reply: AccountProviderKeySummary) -> Bool {
+    guard let wanted, reply.cloudChatsSettingOn != wanted else { return false }
+    errorMessage = wanted
+      ? "The key is saved, but new \(Brand.cloudName) chats don't use it. Update \(Brand.name) on the computer that saved it to turn that on."
+      : "The key is saved, but new \(Brand.cloudName) chats still use it. Try to turn that off again."
+    return true
+  }
+
   @discardableResult
   func save(
     provider: NativeApiKeyProvider,
@@ -1641,6 +1794,7 @@ final class AccountProviderKeysStore: ObservableObject {
     label: String?,
     whereScope: IntegrationWhereScope,
     useWhenSignedOut: Bool? = nil,
+    useForCloudChats: Bool? = nil,
     using host: ProviderAccountsHost
   ) async -> AccountProviderKeySummary? {
     let written = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
@@ -1653,11 +1807,18 @@ final class AccountProviderKeysStore: ObservableObject {
         key: key,
         label: label,
         whereScope: whereScope,
-        useWhenSignedOut: useWhenSignedOut
+        useWhenSignedOut: useWhenSignedOut,
+        useForCloudChats: useForCloudChats
       )
       clearDismissals(for: provider)
       await applyWrite(provider, saved, writtenFor: written, using: host)
-      return droppedManualOnly(useWhenSignedOut, saved) ? nil : saved
+      let cloudDropped = droppedCloudChats(useForCloudChats.map { $0 && whereScope.allowsCloud }, saved)
+      guard !droppedManualOnly(useWhenSignedOut, saved), !cloudDropped else { return nil }
+      if saved.availableOnCloud, saved.nativeProvider == provider, let user = written.userId,
+         user == currentUserId(), user == AccountService.shared.identity?.userId {
+        AccountCloudLaunchStore.shared.confirmKeyVersion(saved.keyVersion, for: provider)
+      }
+      return saved
     } catch {
       errorMessage = signInFailureMessage(error)
       return nil
@@ -1669,6 +1830,8 @@ final class AccountProviderKeysStore: ObservableObject {
     provider: NativeApiKeyProvider,
     whereScope: IntegrationWhereScope,
     useWhenSignedOut: Bool? = nil,
+    useForCloudChats: Bool? = nil,
+    expectedKeyVersion: CloudKeyVersion? = nil,
     using host: ProviderAccountsHost
   ) async -> AccountProviderKeySummary? {
     let written = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
@@ -1679,10 +1842,17 @@ final class AccountProviderKeysStore: ObservableObject {
       let updated = try await host.setProviderApiKeyWhere(
         provider: provider,
         whereScope: whereScope,
-        useWhenSignedOut: useWhenSignedOut
+        useWhenSignedOut: useWhenSignedOut,
+        useForCloudChats: useForCloudChats,
+        expectedKeyVersion: expectedKeyVersion
       )
       await applyWrite(provider, updated, writtenFor: written, using: host)
-      return droppedManualOnly(useWhenSignedOut, updated) ? nil : updated
+      if useForCloudChats == true && updated.keyVersion != expectedKeyVersion?.value {
+        errorMessage = "The saved key changed. Reopen its settings to check which key starts Cloud chats."
+        return nil
+      }
+      let cloudDropped = droppedCloudChats(useForCloudChats.map { $0 && whereScope.allowsCloud }, updated)
+      return droppedManualOnly(useWhenSignedOut, updated) || cloudDropped ? nil : updated
     } catch {
       errorMessage = signInFailureMessage(error)
       return nil
@@ -1702,6 +1872,11 @@ final class AccountProviderKeysStore: ObservableObject {
     defer { busy = false }
     do {
       let result = try await host.testProviderApiKey(provider: provider, credentialId: credentialId)
+      if credentialId == "default", let user = tested.userId, user == currentUserId(),
+         user == AccountService.shared.identity?.userId {
+        let version = result.ok && result.kind == .ok ? result.keyVersion : nil
+        AccountCloudLaunchStore.shared.confirmKeyVersion(version, for: provider)
+      }
       // The page may show another computer by now.
       if target == nil || target == tested { await load(using: host) }
       return result

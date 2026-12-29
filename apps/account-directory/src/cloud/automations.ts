@@ -1,3 +1,4 @@
+import { hasSavedCloudSignInKey } from "./accountSignIns";
 import { isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
 import { readBoundedBody } from "../sinkUtils";
 import { constantTimeEqual, sha256Hex, toHex } from "../../../worker-common/src/crypto";
@@ -227,6 +228,12 @@ export function parseRegistration(body: Record<string, unknown>): CloudAutomatio
   const effort = chat?.effort == null ? null : typeof chat.effort === "string" && /^[a-z][a-z0-9_-]{0,39}$/.test(chat.effort) ? chat.effort : undefined;
   const prompt = typeof chat?.prompt === "string" ? chat.prompt : null;
   if (!provider || !modelId || !permissions || effort === undefined || !prompt?.trim()) return "A rule on DAEX Cloud needs its model, permissions and prompt.";
+  if (chat?.credentialId != null && (chat.credentialId !== "default" || !["claude", "codex", "antigravity"].includes(provider))) {
+    return "Choose a supported Cloud API key for this automation.";
+  }
+  if (body.enabled && (provider === "claude" || provider === "codex") && chat?.credentialId !== "default") {
+    return "Choose Use key for this automation or pick a different model. Cloud automations cannot run on Claude or ChatGPT subscriptions.";
+  }
   // Room for the trigger's own text the server adds.
   if (prompt.length > CLOUD_LAUNCH_MAX_PROMPT_CHARS - MAX_TRIGGER_BODY_CHARS - 2_000) return "This rule's prompt is too long for DAEX Cloud.";
   const lane = spec.lane && typeof spec.lane === "object" ? spec.lane as Record<string, unknown> : null;
@@ -248,7 +255,7 @@ export function parseRegistration(body: Record<string, unknown>): CloudAutomatio
       project: { origin },
       triggers,
       ...launchSizeFields(size),
-      chat: { provider, modelId, ...(effort ? { effort } : {}), permissions, ...(chat?.fast === true ? { fast: true } : {}), prompt },
+      chat: { provider, modelId, ...(chat?.credentialId === "default" ? { credentialId: "default" as const } : {}), ...(effort ? { effort } : {}), permissions, ...(chat?.fast === true ? { fast: true } : {}), prompt },
       lane: { from },
       limits: { maxRunsPerHour: perHour, keepComputer: limits?.keepComputer === true },
       ...(typeof spec.timezone === "string" ? { timezone: spec.timezone } : {}),
@@ -499,6 +506,11 @@ async function handleRegister(request: Request, env: RelayEnv, userId: string, r
   const registration = parseRegistration(body);
   if (typeof registration === "string") return badRequest(registration);
   if (isAdeFreeModelId(registration.spec.chat.modelId)) return badRequest(FREE_MODEL_AUTOMATION_REFUSAL);
+  const selected = registration.spec.chat;
+  if (registration.enabled && selected.credentialId && (selected.provider === "claude" || selected.provider === "codex" || selected.provider === "antigravity")
+    && !await hasSavedCloudSignInKey(env, request.headers.get("authorization"), selected.provider, true).catch(() => false)) {
+    return fail("key_unavailable", "Make this automation’s API key available on DAEX Cloud and check it in Providers.", 400);
+  }
   const origin = new URL(request.url).origin;
   const existing = await readRule(env, userId, ruleId);
   // A brain that hasn't synced the newest rule must not put back an older one.
@@ -767,6 +779,7 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
     chat: {
       provider: spec.chat.provider,
       modelId: spec.chat.modelId,
+      ...(spec.chat.credentialId === "default" ? { credentialId: "default" as const } : {}),
       ...(spec.chat.effort ? { effort: spec.chat.effort } : {}),
       permissions: spec.chat.permissions,
       ...(spec.chat.fast ? { fast: true } : {}),

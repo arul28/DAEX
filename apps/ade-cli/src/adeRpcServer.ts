@@ -1863,14 +1863,14 @@ const CTO_OPERATOR_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "spawnChat",
-    description: "Create a Work chat session in DAEX on a lane and optionally seed it with an initial prompt. modelId is required: DAEX never picks a model (`daex chat models --text` lists the ids).",
+    description: "Create a Work chat session in DAEX, on the lane you name or on a new lane when laneId is omitted, and optionally seed it with an initial prompt. modelId is required: DAEX never picks a model (`daex chat models --text` lists the ids).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["modelId"],
       properties: {
         laneId: { type: "string" },
-        modelId: { type: "string", description: "The model the chat runs, e.g. anthropic/claude-opus-5-5." },
+        modelId: { type: "string", description: "The model the chat runs, e.g. anthropic/claude-opus-5-6." },
         reasoningEffort: { type: "string" },
         permissionMode: { type: "string", enum: [...AGENT_CHAT_PERMISSION_MODE_VALUES] },
         droidPermissionMode: { type: "string", enum: [...AGENT_CHAT_DROID_PERMISSION_MODE_VALUES] },
@@ -1971,7 +1971,7 @@ const CTO_OPERATOR_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "updateBot",
-    description: "Change scouts the person asked you to change, several in one call: rename, main model and effort, project (empty clears it), mute. Only when the person asked in this chat. Never deletes a scout. A model must be one the scout's home can run; a refusal lists them.",
+    description: "Change scouts the person asked you to change, several in one call: rename, main model and effort, project (empty clears it), mute. Only when the person asked in this chat. Never deletes a scout. A model must be one the scout's home can run; a refusal lists them. On a scout whose home is DAEX Cloud, a Claude or ChatGPT/Codex subscription model is refused: a scout there is Chat only, not a CLI session.",
     inputSchema: {
       type: "object",
       required: ["changes"],
@@ -7382,6 +7382,14 @@ async function callerRuntimeActor(
   return { kind: "agent", chatSessionId: asOptionalTrimmedString(session.identity.chatSessionId) ?? null };
 }
 
+// Only the authenticated actor determines this. A detached child has no
+// reporting link, but it still inherits the automation's billing rules.
+function unattendedCliCaller(runtime: AdeRuntime, actor: AgentChatRuntimeActor | null): boolean {
+  return actor?.kind === "cto" || Boolean(actor?.chatSessionId
+    && (externalChatContext(actor.chatSessionId)?.inheritedUnattended
+      || runtime.agentChatService?.isUnattendedCaller?.(actor.chatSessionId)));
+}
+
 /**
  * Who makes a lane through this call (`LaneCreator`), told by the runtime
  * from the caller's identity, never taken from the caller's args: a caller
@@ -9572,10 +9580,21 @@ async function runTool(args: {
       }
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       scopedObjectArgs = stampChatRuntimeActor(action, scopedObjectArgs, actor);
+      if (action === "startLaunch" && isRecord(scopedObjectArgs.cli) && unattendedCliCaller(runtime, actor)) {
+        scopedObjectArgs = { ...scopedObjectArgs, cli: { ...scopedObjectArgs.cli, inheritedUnattended: true } };
+      } else if (action === "launchCli" && unattendedCliCaller(runtime, actor)) {
+        scopedObjectArgs = { ...scopedObjectArgs, inheritedUnattended: true };
+      }
       if (nonDesktopLeadCreate) {
         const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
         const byAutomation = callerChatSessionId != null && await chatRunsInAutomation(runtime, callerChatSessionId);
-        scopedObjectArgs = LEAD_CREATE_READERS[action]!(scopedObjectArgs, byAutomation ? withoutLeadConfig : withAgentMadeLead);
+        // A script or an agent's shell can have no chat/run identity. Only
+        // interactive clients may inherit the person's Cloud billing choice.
+        const disableAutomaticApiKey = isAdeCloudComputer();
+        scopedObjectArgs = LEAD_CREATE_READERS[action]!(scopedObjectArgs, (create) => {
+          const scoped = byAutomation ? withoutLeadConfig(create) : withAgentMadeLead(create);
+          return disableAutomaticApiKey ? { ...scoped, disableAutomaticApiKey: true } : scoped;
+        });
       }
       if (action === "respondToInput") {
         scopedObjectArgs = withRespondToInputAttribution(scopedObjectArgs, !unattributedAnswer);
@@ -9608,6 +9627,10 @@ async function runTool(args: {
           };
         }
       }
+    }
+    if (domain === "pty" && action === "create" && unattendedCliCaller(runtime, await callerRuntimeActor(runtime, session, isUserClient))) {
+      requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, scopedObjectArgs);
+      scopedObjectArgs = { ...scopedObjectArgs, inheritedUnattended: true };
     }
     if ((domain === "ios_simulator" || domain === "android_emulator") && action === "deviceLease" && !argsList && !hasScalarArg) {
       // Set here, never taken from the caller: a killed `ade apple lease
@@ -10328,6 +10351,7 @@ async function runTool(args: {
         ? runtime.agentChatService?.planAutoWorkGroupForParent?.(groupParent, { allowCreateForCrossLane: true, childLaneId: laneId })
         : null;
       created = await ptyService.create({
+        ...(isCliProvider(provider) && unattendedCliCaller(runtime, callerActor) ? { inheritedUnattended: true } : {}),
         ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
         ...(preassignedSessionId ? { allowNewSessionId: true } : {}),
         laneId,
@@ -12475,6 +12499,7 @@ async function runTool(args: {
     Object.assign(workerEnv, providerSelfUpdateEnv(provider));
 
     const created = await runtime.ptyService.create({
+      ...(unattendedCliCaller(runtime, await callerRuntimeActor(runtime, session, isUserClientSession(session))) ? { inheritedUnattended: true } : {}),
       laneId,
       cols: DEFAULT_PTY_COLS,
       rows: DEFAULT_PTY_ROWS,
@@ -12854,7 +12879,11 @@ export function createAdeRpcRequestHandler(args: {
       rejectAuthOnlyTerminal(runtime, session, method, ptyArgs);
       if (method === "pty.create") {
         ensurePtyCreateAuthorized(runtime, session, method, ptyArgs);
-        const result = await runtime.ptyService.create(ptyArgs as Parameters<typeof runtime.ptyService.create>[0]);
+        const actor = await callerRuntimeActor(runtime, session, isUserClientSession(session));
+        const result = await runtime.ptyService.create({
+          ...ptyArgs,
+          ...(unattendedCliCaller(runtime, actor) ? { inheritedUnattended: true } : {}),
+        } as Parameters<typeof runtime.ptyService.create>[0]);
         return {
           ...result,
           session: runtime.sessionService.get(result.sessionId),

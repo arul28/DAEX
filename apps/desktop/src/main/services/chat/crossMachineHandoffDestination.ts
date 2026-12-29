@@ -220,6 +220,7 @@ export type CrossMachineHandoffDestinationDeps<TManaged extends { session: Agent
     /** The chat's session row, when it is an ADE chat of this project. */
     readChatRow: (sessionId: string) => { laneId: string; archivedAt?: string | null } | null;
     tryManaged: (sessionId: string) => TManaged | null;
+    returnRouteRefusal: (managed: TManaged, capsule: AgentChatCrossMachineHandoffCapsule) => Promise<string | null>;
     assertOwnedHere: (sessionId: string, action: string) => void;
     readMove: (sessionId: string) => CrossMachineHandoffPersisted | null;
     writeMove: (sessionId: string, value: CrossMachineHandoffPersisted | null) => void;
@@ -967,6 +968,10 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
         saveDestinationState("complete");
         return returned(managed);
       }
+      if (!unlocked) {
+        const refusal = await deps.chat.returnRouteRefusal(managed, capsule);
+        if (refusal) return refuse("provider_mismatch", refusal);
+      }
 
       let destinationOrigin: string;
       let branchRef: string;
@@ -1086,6 +1091,13 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
       }
 
       if (!receiptStep("unlocked")) {
+        // Git and provider history restoration can outlive a key or account.
+        const refusal = await deps.chat.returnRouteRefusal(managed, capsule);
+        if (refusal) return refuse("provider_mismatch", refusal);
+        if (capsule.source.inheritedUnattended && !managed.session.inheritedUnattended) {
+          managed.session.inheritedUnattended = true;
+          deps.chat.persist(managed);
+        }
         const lockingMove = () => {
           const move = deps.chat.readMove(address.sessionId);
           return move?.record.handoffId === address.arrivalHandoffId

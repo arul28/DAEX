@@ -121,10 +121,105 @@ export function draftMetaLine(entry: DraftEntry): string {
     if (status === "sent") return `Sent ${relativeTime(entry.firedAt ?? entry.scheduledAt ?? entry.createdAt)}`;
     if (status === "cancelled") return "Cancelled";
     if (status === "sending") return "Sending now…";
-    return fireTimeLabel(entry.scheduledAt) || "Scheduled";
+    const fireTime = fireTimeLabel(entry.scheduledAt);
+    return fireTime ? `Sends ${fireTime}` : "Scheduled";
   }
   // Lane sharing: a guest's draft names its author (set by the host); only the owner sends it.
   const author = parseMessageAuthor(entry.author);
   const when = relativeTime(entry.updatedAt ?? entry.createdAt);
   return author?.kind === "guest" ? `From ${author.name?.trim() || "a guest"} · ${when}` : when;
+}
+
+/** A finished scheduled send: it went out or was cancelled. Kept as history. */
+export function isFinishedSend(entry: DraftEntry): boolean {
+  return isScheduledEntry(entry) && (entry.status === "sent" || entry.status === "cancelled");
+}
+
+/**
+ * Whether the runtime lets this row go into a composer (`claimDraft`). An armed,
+ * blocked or missed send is refused there, so the UI never offers it.
+ */
+export function isAttachableEntry(entry: DraftEntry): boolean {
+  return !isScheduledEntry(entry) || isFinishedSend(entry);
+}
+
+export type DraftSectionKey = "needs-you" | "scheduled" | "drafts" | "finished";
+
+export type DraftSection = {
+  key: DraftSectionKey;
+  label: string;
+  entries: DraftEntry[];
+};
+
+const DRAFT_SECTION_LABELS: Record<DraftSectionKey, string> = {
+  "needs-you": "Needs you",
+  scheduled: "Scheduled sends",
+  drafts: "Unsent drafts",
+  finished: "Sent and cancelled",
+};
+
+export function draftSectionKey(entry: DraftEntry): DraftSectionKey {
+  if (needsAttention(entry)) return "needs-you";
+  if (isFinishedSend(entry)) return "finished";
+  if (isScheduledEntry(entry)) return "scheduled";
+  return "drafts";
+}
+
+/**
+ * The list in the order a person reads it: what needs them, then what goes out
+ * next (soonest first), then unsent text, then history. Empty sections are left
+ * out. Every other section keeps the runtime's newest-first order.
+ */
+export function groupDraftEntries(entries: readonly DraftEntry[]): DraftSection[] {
+  const buckets: Record<DraftSectionKey, DraftEntry[]> = {
+    "needs-you": [],
+    scheduled: [],
+    drafts: [],
+    finished: [],
+  };
+  for (const entry of entries) buckets[draftSectionKey(entry)].push(entry);
+  const fireAt = (entry: DraftEntry) => {
+    const parsed = Date.parse(entry.scheduledAt ?? "");
+    return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+  };
+  buckets.scheduled.sort((left, right) => fireAt(left) - fireAt(right));
+  return (["needs-you", "scheduled", "drafts", "finished"] as const)
+    .filter((key) => buckets[key].length > 0)
+    .map((key) => ({ key, label: DRAFT_SECTION_LABELS[key], entries: buckets[key] }));
+}
+
+/** Case-insensitive match on the prompt, its images' names, provider and model. */
+export function draftMatchesQuery(entry: DraftEntry, query: string): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  const haystack = [
+    entry.text,
+    entry.provider ?? "",
+    entry.modelId ?? entry.model ?? "",
+    ...draftAttachments(entry).map((attachment) => attachmentName(attachment.path)),
+  ].join("\n").toLowerCase();
+  return haystack.includes(needle);
+}
+
+/** The fields that change when another device edits, sends or re-arms a row. */
+export function draftEntrySignature(entry: DraftEntry): string {
+  return [
+    entry.text,
+    entry.kind ?? "",
+    entry.status ?? "",
+    entry.scheduledAt ?? "",
+    entry.updatedAt ?? "",
+    entry.lastError ?? "",
+    entry.firedAt ?? "",
+    String(draftAttachmentCount(entry)),
+    String(entry.attachmentsAvailable ?? ""),
+  ].join("\u0000");
+}
+
+/** The kind label a row or the opened draft shows. */
+export function draftKindLabel(entry: DraftEntry): string {
+  if (needsAttention(entry)) return entry.status === "missed" ? "Missed send" : "Blocked send";
+  if (isFinishedSend(entry)) return entry.status === "sent" ? "Sent" : "Cancelled send";
+  if (isScheduledEntry(entry)) return "Scheduled send";
+  return "Draft";
 }

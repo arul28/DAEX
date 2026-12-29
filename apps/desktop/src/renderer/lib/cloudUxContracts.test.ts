@@ -9,6 +9,38 @@ import { shouldGateCloudTool } from "../components/terminals/cloudToolGate";
 import type { AdeCloudLaneComputer } from "../state/adeCloudLaneIndex";
 import { selectUnpairedRunningCloudLaneKeys } from "../state/crossMachineLanes";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, type OtherMachines } from "./otherMachineNavigation";
+import { readCloudKeys } from "./readCloudKeys";
+
+it("uses only the selected Cloud key's eligibility and revision for draft billing", async () => {
+  const personal = { provider: "antigravity-gemini", availableOnCloud: true, useForCloudChats: true, keyVersion: "a".repeat(32) };
+  const claude = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const antigravity = "vault:" + "c".repeat(64);
+  const eligible = { saved: true, eligibleForExplicitUse: true, eligibleForAutomaticUse: true, useForCloudChats: true };
+  const legacy = async () => ({ saved: [{ id: "codex", saved: true }] });
+  const apiCredentials = { listAccount: async () => [personal] };
+  const providerKeys = async () => [
+    { id: "codex", saved: false, eligibleForExplicitUse: false, useForCloudChats: false },
+    { id: "antigravity", ...eligible, keyVersion: antigravity, useForCloudChats: false, eligibleForAutomaticUse: false },
+    { id: "claude", ...eligible, keyVersion: claude },
+  ];
+  try {
+    vi.stubGlobal("window", { ade: { apiCredentials, cloud: { cloudSignInStatus: legacy, providerKeys } } });
+    expect(await readCloudKeys()).toEqual({
+      codex: "absent", antigravity: "manual", claude: "saved", versions: { claude, antigravity },
+    });
+    vi.stubGlobal("window", { ade: {
+      apiCredentials: { listAccount: async () => [{ provider: "anthropic", availableOnCloud: false, settingsIssue: "unreadable" }] },
+      cloud: { providerKeys: async () => [{ id: "codex", ...eligible }, { id: "antigravity", ...eligible, keyVersion: "malformed" }] },
+    } });
+    expect(await readCloudKeys()).toEqual({ codex: "unknown", antigravity: "unknown", claude: "unknown", versions: {} });
+    vi.stubGlobal("window", { ade: { cloud: { cloudSignInStatus: legacy } } });
+    expect(await readCloudKeys()).toEqual({
+      codex: "unknown", antigravity: "unknown", claude: "unknown", versions: {},
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 describe("Bug B4: sleeping cloud simulator gating and backoff error routing", () => {
   const linuxCloudBox = { instanceId: "box-1", os: "linux", state: "stopped" } as unknown as CloudMachine;

@@ -98,12 +98,14 @@ import {
 } from "./deletedChats";
 import { discardKeptChatFiles, findKeptChatTranscript, keepDeletedChatFiles } from "./deletedChatFiles";
 import { agentCliDisplayName, agentCliRowTitle, createCliSessionLifecycle, isTrackedAgentCliRow, trackedCliIdentity, type CliSessionLifecycle } from "./cliSessionLifecycle";
+import { cliSessionRoute, readCliSessionRoute, type CliSessionRoute } from "../../../shared/cliSessionRoute";
 import {
   cliFreshReason,
   cliMoveLaunch,
   cliMovePermissionLevel,
   cliMovePermissionMode,
   cliMoveProvider,
+  cliMoveRefusal,
   cliProviderName,
   packageCliConversation,
   placeCliConversation,
@@ -452,10 +454,11 @@ import { planGitFileRewind, type GitFileRewindRestore, type GitFileRewindPlan } 
 import { matchRewindPoint, type RewindMessage } from "./rewindPointMatch";
 import {
   classifyCodexResumeFailure,
+  codexRolloutMissing,
   isCodexThreadWriterLockedMessage,
   type ResumeFailureClassification,
 } from "./providerResumeClassifier";
-import { probeCodexRolloutFile } from "../externalSessions/discoverCodex";
+import { codexRolloutStartsWithThread, probeCodexRolloutFile, verifiedCodexResumePath } from "../externalSessions/discoverCodex";
 import { forkCodexThreadInEphemeralAppServer, whenAborted } from "./codexEphemeralFork";
 import {
   codexLookupHost,
@@ -1668,6 +1671,7 @@ import { isLaunchProfile, isTrackedCliPermissionMode, piSdkToolPolicyForPermissi
 import { tidyGeneratedTitle } from "../../../shared/titleDelimiters";
 import { codexAppServerApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import { describeAdeCloudComputer, isAdeCloudComputer, isAdeCloudMac, laneForNewWork, laneWriteScopeSentence } from "../adeCloud/cloudComputerRules";
+import { stripUnboundCloudKeys } from "../adeCloud/cloudSignInBoot";
 import { buildCloudMemoryKillNote, buildCloudMemoryKillToolContext, formatCloudMemoryKillNotice, shellResultLooksKilled, type CloudMemoryKillAnswer, type CloudMemoryKillReport } from "../adeCloud/cloudMemoryKillNotice";
 import {
   isOpenCodeZenModelUnavailableError,
@@ -1770,7 +1774,7 @@ import {
   type ProviderRuntimeHealthProvider,
 } from "../ai/providerRuntimeHealth";
 import { requireSavedClaudeLogin, requireSavedCodexLogin } from "../providerAccounts/machineProviderLoginRunner";
-import { savedSignInPresent, claudeRouteConfigured, stripAmbientClaudeKeysForSubscription, probeSavedCodexLogin, probeSavedClaudeLogin } from "../ai/providerConnectionStatus";
+import { cloudCodexKeyFileRefusal, savedSignInPresent, claudeRouteConfigured, stripAmbientClaudeKeysForSubscription, probeSavedCodexLogin, probeSavedClaudeLogin } from "../ai/providerConnectionStatus";
 import { codexCustomProviderRouteConfigured, codexCustomProviderRouteConfiguredSync, isNonOpenAiEndpointUrl } from "../ai/codexCustomProviderRoute";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { buildDeeplink, type BuildOptions, type DeeplinkOwnership, type DeeplinkTarget } from "../../../shared/deeplinks";
@@ -1991,7 +1995,7 @@ import { bindFollowTools, createCtoChatFollows, type CtoChatFollows } from "../c
 import type { CtoFollowChatsDeps } from "../ai/tools/ctoFollowTools";
 import { createCtoOrphanReportRouter, newestRelinkParent, relinkScoutSession } from "../cto/ctoOrphanReports";
 import type { BotHostPort } from "./botHostPort";
-import { ctoBotScopeFor, readActivityLine } from "../../../shared/botRegistry";
+import { botBrainPreferencesUseApiKey, ctoBotScopeFor, readActivityLine } from "../../../shared/botRegistry";
 import { ctoStepWords, ctoToolBaseName } from "../../../renderer/components/chat/cto/ctoToolWords";
 import { ctoChildReportDelivered } from "../cto/ctoChildReports";
 import { createChatWebhookRegistry, type ChatWebhookRegistry } from "./chatWebhookRegistry";
@@ -2068,6 +2072,7 @@ import { resolveSubagentCapability } from "../../../shared/subagentCapabilities"
 import {
   CROSS_MACHINE_HANDOFF_DEFAULT_PROMPT,
   decodeCrossMachineDestinationPreflightArgs,
+  crossMachinePreflightRoute,
   isCrossMachineHandoffDefaultPrompt,
   normalizeGitRemoteIdentity,
   sanitizePortableGitRemote,
@@ -2323,6 +2328,7 @@ import {
 } from "./cursorModelsDiscovery";
 import {
   cursorModelFastTierFromCache,
+  cursorModelForMention,
   cursorSdkConfigOptions,
   cursorSdkSelectionInputForSession,
   cursorSelectionParams,
@@ -2420,8 +2426,8 @@ import type { TurnUsageLedger } from "../usage/turnUsageLedger";
 import type { ModelRouterService } from "../router/modelRouterService";
 import { scheduleTurnUsageFollowUps } from "../usage/turnUsageReconcilers";
 import { noteSpendCapAmendment, noteSpendCapTurn } from "../usage/spendCapAccount";
-import { hasClaudeOAuthToken, unattendedSubscriptionRefusal, unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
-import { createChatSpendCapGate, isUnattendedSession, type ChatSpendCapCheck } from "./chatSpendCapGate";
+import { claudeUnattendedRouteAllowed, claudeUnattendedRouteAllowedSync, hasClaudeOAuthToken, unattendedSubscriptionRefusal, unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
+import { createChatSpendCapGate, isAgentOrAutomationSend, isLocalScoutChat, isUnattendedSession, type ChatSpendCapCheck } from "./chatSpendCapGate";
 import { noteCopilotCreditsSpent } from "../usage/extraProviderQuota";
 import { usageAccountId, usageAccountIdForInstance } from "../usage/usageAccountId";
 import {
@@ -2617,7 +2623,10 @@ import {
   foldLegacyCursorFastConfigValue,
   legacyPermissionModeToCursorModeId,
 } from "../../../shared/cursorModes";
-import { providerKeyEligible, providerKeyErrorName } from "../../../shared/types/apiCredentials";
+import { listAccountProviderApiKeys, markProviderApiKeyRejected, type ProviderKeyGuard } from "../ai/accountProviderKeys";
+import { cliOnlySubscriptionSentence as cloudSubscriptionRefusalMessage } from "../../../shared/cloudSignIns";
+import { cloudProviderKeyEligible, isInvalidProviderKey, nativeKeyProvider, providerKeyEligible, providerKeyErrorName } from "../../../shared/types/apiCredentials";
+import { isCliPresetGatedHarness } from "../../../shared/harnessPresetCliGate";
 import { apiKeyGeneration, getApiCredentialSummary, getApiKey } from "../ai/apiKeyStore";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
 import {
@@ -8378,6 +8387,7 @@ type SessionTurnCollector = {
 
 type PreparedSendMessage = {
   sessionId: string;
+  cloudKeyVersion?: string;
   /** Original child send, before provider directives and file resolution. */
   claudeSignInRetry?: AgentChatSendArgs;
   managed: ManagedChatSession;
@@ -16086,6 +16096,9 @@ export function createAgentChatService(args: {
 
   /** Sessions whose current turn stopped on the provider's missing sign-in. */
   const turnsBlockedOnSignIn = new Set<string>();
+  // Some providers follow a specific key error with a generic 401 for the
+  // same turn. Never promote the latter to a second, unrelated login flow.
+  const turnsWithRejectedKey = new WeakSet<ManagedChatSession>();
   /** Sessions whose needs-you marker a missing sign-in raised (cleared by the next turn). */
   const signInAttentionRaised = new Set<string>();
   /**
@@ -17328,6 +17341,27 @@ export function createAgentChatService(args: {
     return reasoningSettingsFromTarget(target);
   };
 
+  // Associate a rejection with the exact runtime that received the key. A
+  // delayed failure must never invalidate its replacement or another login.
+  const runtimeKeys = new WeakMap<CodexRuntime | ClaudeRuntime | AcpRuntime, ProviderKeyGuard>();
+  const captureRuntimeKey = (managed: ManagedChatSession): ProviderKeyGuard | null => {
+    const { provider, presetId, credentialId } = managed.session;
+    const vendor = nativeKeyProvider(provider);
+    if (presetId || credentialId !== DEFAULT_API_CREDENTIAL_ID || !vendor) return null;
+    const key = getApiCredentialSummary(vendor, credentialId);
+    return key?.source === "store" && !key.baseUrl && key.keyVersion
+      ? { provider: vendor, credentialId, expectedKeyVersion: key.keyVersion } : null;
+  };
+  const rejectCapturedKey = (guard: ProviderKeyGuard | null | undefined, reason: "authentication_error" | "invalid_api_key") => {
+    if (!guard) return;
+    void markProviderApiKeyRejected({ ...guard, reason }).catch(() => {
+      logger.warn("agent_chat.api_key_rejection_not_saved", { provider: guard.provider });
+    });
+  };
+
+  const rejectRuntimeKey = (runtime: CodexRuntime | ClaudeRuntime | AcpRuntime, reason: "authentication_error" | "invalid_api_key") =>
+    rejectCapturedKey(runtimeKeys.get(runtime), reason);
+
   const resolveSessionLaunchPlan = (managed: ManagedChatSession): HarnessPresetLaunchPlan | null => {
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
@@ -17539,11 +17573,6 @@ export function createAgentChatService(args: {
       : ADE_FREE_MODELS_PARENT_MESSAGE_REFUSED;
   };
 
-  const cloudSubscriptionRefusalMessage = (provider: string): string =>
-    provider === "codex"
-      ? `ChatGPT and Codex subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Codex CLI session or switch this chat to another model.`
-      : `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
-
   const newChatKeySummary = (vendor: string, credentialId: string = DEFAULT_API_CREDENTIAL_ID) => {
     try {
       return getApiCredentialSummary(vendor, credentialId);
@@ -17554,15 +17583,37 @@ export function createAgentChatService(args: {
     }
   };
 
+  // Creation, login sync and opening dispatch can be minutes apart. A new
+  // key in the same slot is not the key that a pending launch selected.
+  const checkCloudLaunchKey = (
+    version: string | undefined,
+    route: { provider: string; presetId?: string | null; credentialId?: string | null },
+  ) => {
+    if (version === undefined) return;
+    const vendor = nativeKeyProvider(route.provider);
+    const key = vendor && !route.presetId && route.credentialId === DEFAULT_API_CREDENTIAL_ID
+      ? newChatKeySummary(vendor) : null;
+    if (!version || key?.source !== "store" || key.keyVersion !== version || key.rejectedAt || key.baseUrl) {
+      throw new AdeExpectedError("The Cloud API key changed or is unavailable. Choose a sign-in again before starting this chat.", "user");
+    }
+  };
+
   // Choose once at creation. A stored key gets its own launch home and is
   // persisted as a credential route, so a missing key cannot resume on OAuth.
   const newChatKey = async (provider: ProviderInstanceProvider, laneRoot: string): Promise<string> => {
+    const vendor = provider === "claude" ? "anthropic" : "openai";
+    const key = newChatKeySummary(vendor);
+    if (isAdeCloudComputer()) {
+      if (key?.source !== "store" || !key.useForCloudChats) return "";
+      if (!cloudProviderKeyEligible(key) || key.baseUrl) {
+        throw new AdeExpectedError("The Cloud API key is unavailable. Test or replace it before using it.", "user");
+      }
+      return DEFAULT_API_CREDENTIAL_ID;
+    }
     const store = getMachineProviderInstanceStore();
     const settings = store.getProviderSettings(provider);
     if (settings.smartBalance) return "";
     const explicit = settings.preferApiKey === true;
-    const vendor = provider === "claude" ? "anthropic" : "openai";
-    const key = newChatKeySummary(vendor);
     if (key?.source !== "store" || key.baseUrl) {
       if (explicit) throw new AdeExpectedError("The selected API key is unavailable on this computer.", "user");
       return "";
@@ -17586,9 +17637,16 @@ export function createAgentChatService(args: {
     return login === "absent" ? DEFAULT_API_CREDENTIAL_ID : "";
   };
 
-  const cloudSubscriptionRefusalSync = (provider: string, presetId: string, credentialId: string, instanceId?: string | null): string | null => {
+  const cloudClaudeEnv = (root: string) => {
+    const env = { ...process.env };
+    stripUnboundCloudKeys("claude", env, root);
+    return env;
+  };
+
+  const cloudSubscriptionRefusalSync = (provider: string, presetId: string, credentialId: string, instanceId?: string | null, root = args.projectRoot): string | null => {
     if ((provider !== "claude" && provider !== "codex") || !isAdeCloudComputer()) return null;
     if (presetId || credentialId) {
+      if (!presetId && credentialId === DEFAULT_API_CREDENTIAL_ID) return nativeKeyRefusal(provider);
       const source = presetId ? readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.source : null;
       if (!presetId || (source && !isProviderSubscriptionSource(provider, source))) {
         const plan = resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false });
@@ -17597,26 +17655,26 @@ export function createAgentChatService(args: {
           return null;
         }
       }
+      if (!presetId || !source) return presetId
+        ? "This chat’s custom provider is unavailable on this computer. Set it up here or switch models."
+        : "This chat’s API key is unavailable on this computer. Check it in Providers or switch models.";
       return cloudSubscriptionRefusalMessage(provider);
     }
-    if (provider === "claude") {
-      const trimmedInstance = instanceId?.trim();
-      if (!trimmedInstance || trimmedInstance === defaultProviderInstanceId("claude")) {
-        const enabled = (value?: string) => /^(1|true|yes|on)$/i.test(value?.trim() ?? "");
-        if (enabled(process.env.CLAUDE_CODE_USE_BEDROCK) || enabled(process.env.CLAUDE_CODE_USE_VERTEX)) return null;
-        const key = process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim();
-        if (key && !hasClaudeOAuthToken(process.env)) return null;
-      }
-    }
+    if (provider === "claude" && (!instanceId?.trim() || instanceId.trim() === defaultProviderInstanceId("claude"))
+      && claudeUnattendedRouteAllowedSync(cloudClaudeEnv(root), root)) return null;
     return cloudSubscriptionRefusalMessage(provider);
   };
 
-  const cloudSubscriptionRefusal = async (provider: string, presetId: string, credentialId: string, instanceId?: string | null): Promise<string | null> => {
+  const cloudSubscriptionRefusal = async (provider: string, presetId: string, credentialId: string, instanceId?: string | null, root = args.projectRoot): Promise<string | null> => {
     if ((provider !== "claude" && provider !== "codex") || !isAdeCloudComputer()) return null;
     // Resolve on this host. An account preset still uses a subscription, and a
     // credential id alone is not evidence that an API key will be used.
-    if (presetId || credentialId || provider === "claude") {
-      return cloudSubscriptionRefusalSync(provider, presetId, credentialId, instanceId);
+    if (presetId || credentialId) {
+      return cloudSubscriptionRefusalSync(provider, presetId, credentialId, instanceId, root);
+    }
+    if (provider === "claude") {
+      const base = !instanceId?.trim() || instanceId.trim() === defaultProviderInstanceId("claude");
+      return base && await claudeUnattendedRouteAllowed(cloudClaudeEnv(root), root) ? null : cloudSubscriptionRefusalMessage(provider);
     }
     const store = getMachineProviderInstanceStore();
     const trimmedInstance = instanceId?.trim();
@@ -17628,10 +17686,48 @@ export function createAgentChatService(args: {
         delete checkEnv.OPENAI_API_KEY;
         delete checkEnv.CODEX_API_KEY;
       }
+      stripUnboundCloudKeys("codex", checkEnv);
+      const staleLogin = await cloudCodexKeyFileRefusal(checkEnv);
+      if (staleLogin) return staleLogin;
       if (!(await unattendedSubscriptionTurnRefusal("codex", checkEnv))) return null;
-
     }
     return cloudSubscriptionRefusalMessage(provider);
+  };
+
+  // All Scout entry points, including relayed asks, must agree with the
+  // saved billing choice. The home may still be applying a changed brain.
+  const scoutKeyBlock = (managed: ManagedChatSession): string | null => {
+    const session = managed.session;
+    if (session.identityKey !== "cto" || session.fallbackChainState?.origin) return null;
+    const prefs = scoutServicesForManaged(managed).state?.getIdentity().modelPreferences;
+    if (botBrainPreferencesUseApiKey(prefs) && (
+      session.credentialId !== DEFAULT_API_CREDENTIAL_ID || session.presetId
+      || session.provider !== foldCtoPreferenceProvider(prefs?.provider)
+    )) {
+      return "This Scout hasn’t switched to its selected API key yet. Check its sign-in in General under Model before retrying.";
+    }
+    if (session.credentialId !== DEFAULT_API_CREDENTIAL_ID || !isProviderInstanceProvider(session.provider)) return null;
+    // Recheck even on a warm runtime: a cached launch plan can outlive a key.
+    return nativeKeyRefusal(session.provider);
+  };
+
+  // Gemini uses a private ACP home instead of a harness preset. Check the
+  // saved key even when reusing an already-open process.
+  const geminiKeyRefusal = (session: AgentChatSession): string | null => {
+    if (session.provider !== "antigravity" || session.presetId || session.credentialId !== DEFAULT_API_CREDENTIAL_ID) return null;
+    const key = newChatKeySummary("antigravity-gemini");
+    return key?.source === "store" && !key.rejectedAt && !key.baseUrl
+      ? null : "The selected Gemini API key is unavailable. Test or replace it first.";
+  };
+
+  const nativeKeyRefusal = (provider: "claude" | "codex"): string | null => {
+    const key = getApiCredentialSummary(provider === "claude" ? "anthropic" : "openai", DEFAULT_API_CREDENTIAL_ID);
+    if (key?.rejectedAt) return "Test or replace the rejected API key before using it.";
+    if (key?.source !== "store" || key.baseUrl) return "The selected API key is unavailable on this computer.";
+    const plan = resolveLaunchBrain({ provider, credentialId: DEFAULT_API_CREDENTIAL_ID }, { writeConfig: false });
+    return plan?.status === "ready" && plan.provider === provider && !plan.instanceId
+      && (provider !== "claude" || !hasClaudeOAuthToken(plan.env))
+      ? null : "The selected API key is unavailable on this computer. Check the key in Provider settings or choose another model.";
   };
 
   /**
@@ -17648,9 +17744,11 @@ export function createAgentChatService(args: {
   ): string | null => {
     const freeModelBlock = adeFreeModelBlockReason(managed, metadata);
     if (freeModelBlock) return freeModelBlock;
+    const keyBlock = scoutKeyBlock(managed) ?? geminiKeyRefusal(managed.session);
+    if (keyBlock) return keyBlock;
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
-    const refusal = cloudSubscriptionRefusalSync(managed.session.provider, presetId, credentialId, managed.session.instanceId);
+    const refusal = cloudSubscriptionRefusalSync(managed.session.provider, presetId, credentialId, managed.session.instanceId, managed.laneWorktreePath);
     if (refusal) return refusal;
     if (!presetId && !credentialId) return null;
     if (resolveSessionLaunchPlan(managed)) return null;
@@ -17668,6 +17766,8 @@ export function createAgentChatService(args: {
   ): Promise<string | null> => {
     const freeModelBlock = adeFreeModelBlockReason(managed, metadata);
     if (freeModelBlock) return freeModelBlock;
+    const keyBlock = scoutKeyBlock(managed) ?? geminiKeyRefusal(managed.session);
+    if (keyBlock) return keyBlock;
     const captureRoute = (currentPresetId: string, currentCredentialId: string) => ({
       provider: managed.session.provider,
       instanceId: managed.session.instanceId,
@@ -17684,7 +17784,7 @@ export function createAgentChatService(args: {
     let presetId = managed.session.presetId?.trim() ?? "";
     let credentialId = managed.session.credentialId?.trim() ?? "";
     const refusalSnapshot = captureRoute(presetId, credentialId);
-    const refusal = await cloudSubscriptionRefusal(refusalSnapshot.provider, presetId, credentialId, refusalSnapshot.instanceId);
+    const refusal = await cloudSubscriptionRefusal(refusalSnapshot.provider, presetId, credentialId, refusalSnapshot.instanceId, managed.laneWorktreePath);
     if (hasRouteChanged(refusalSnapshot)) {
       if (managedSessions.get(managed.session.id) !== managed) return null;
       if (attempt < 3) return launchRouteBlockReason(managed, metadata, attempt + 1);
@@ -17844,9 +17944,16 @@ export function createAgentChatService(args: {
    * caller already assumed.
    */
   const sessionCodexHome = (sessionId: string): string | undefined => {
-    const instanceId = readPersistedState(sessionId)?.instanceId?.trim();
-    if (!instanceId) return undefined;
+    const state = readPersistedState(sessionId);
+    const instanceId = state?.instanceId?.trim();
     try {
+      if (state?.presetId || state?.credentialId) {
+        const plan = resolveLaunchBrain({
+          provider: "codex", presetId: state.presetId, credentialId: state.credentialId,
+        }, { writeConfig: false });
+        if (plan?.status === "ready" && plan.provider === "codex" && plan.codexConfigHome) return plan.codexConfigHome;
+      }
+      if (!instanceId) return undefined;
       const instance = getMachineProviderInstanceStore().get(instanceId);
       return instance?.provider === "codex" ? instance.configHome : undefined;
     } catch {
@@ -18179,7 +18286,9 @@ export function createAgentChatService(args: {
       // A broken subscription remains selected. Never silently change billing.
       const subscription = Boolean(instance.signedIn || instance.loginBroken || instance.environmentLogin
         || getMachineProviderInstanceStore().getProviderSettings(instance.provider).smartBalance);
-      if (instance.provider === "claude") {
+      if (isAdeCloudComputer()) {
+        stripUnboundCloudKeys(instance.provider, env, managed.laneWorktreePath);
+      } else if (instance.provider === "claude") {
         stripAmbientClaudeKeysForSubscription(env, subscription, managed.laneWorktreePath, projectRoot);
       } else if (subscription && !codexCustomProviderRouteConfiguredSync(env)) {
         delete env.OPENAI_API_KEY;
@@ -25131,6 +25240,11 @@ export function createAgentChatService(args: {
     logger.info("agent_chat.parked_threads_dropped", { sessionId: managed.session.id, reason, providers: kept });
   };
 
+  // A parked thread can be valid on disk but still be missing the turns
+  // since the provider switch. Only a chat send consumes the staged replay.
+  const hasPendingProviderReplay = (managed: ManagedChatSession): boolean =>
+    Boolean(managed.pendingMissedTurnsRange || managed.pendingTranscriptReplay?.trim());
+
   /**
    * The thread the chat's current provider holds, read from every place its
    * pointer lives: the live runtime, the in-memory seeds, the session and the
@@ -27618,7 +27732,10 @@ export function createAgentChatService(args: {
     fn: (client: OpenCodeSessionHandle["client"]) => Promise<T>,
     options: { stopIfUnused?: boolean } = {},
   ): Promise<T> => {
-    if (managed.runtime?.kind === "opencode") return await fn(managed.runtime.handle.client);
+    if (managed.runtime?.kind === "opencode") {
+      const operation = managed.runtime.handle.lease.withClient(fn);
+      if (operation) return await operation;
+    }
     await ensureOpenCodeApiConnectionsLoaded(logger);
     const personal = isPersonalSession(managed.session);
     const lease = await acquireOpenCodeServer({
@@ -33222,6 +33339,7 @@ export function createAgentChatService(args: {
     event: Extract<AgentChatEvent, { type: "error" }>,
   ): Extract<AgentChatEvent, { type: "error" }> => {
     const existingInfo = typeof event.errorInfo === "object" && event.errorInfo ? event.errorInfo : null;
+    if (existingInfo?.credentialFailure === "invalid_api_key") return event;
     if (existingInfo?.agentCli) return event;
     // A runtime that already named the failure a sign-in (Cursor's expired
     // session after its own reconnect) and built its own card keeps it; the
@@ -33829,6 +33947,16 @@ export function createAgentChatService(args: {
     }
     if (!from || !to || to.provider !== provider) {
       return { ok: false, message: `${BRAND.NAME} could not find that account.` };
+    }
+    // A subscription-only destination cannot receive a Cloud chat. Do this
+    // before lifting held prompts, stopping a runtime or copying its history.
+    if (isAdeCloudComputer()) {
+      const refusal = await cloudSubscriptionRefusal(provider, "", "", to.id);
+      if (refusal) return { ok: false, message: refusal };
+      if (managed.session.provider !== provider || resolveSessionInstance(managed)?.id !== from.id
+        || providerThreadIdsForMove(managed).join("\0") !== threadIds.join("\0")) {
+        return { ok: false, message: "This chat changed while checking the account. Choose an account again." };
+      }
     }
     // Stop the runtime first, so nothing writes the thread while it is copied.
     // The kept resume pointer still serves the old account if the copy fails.
@@ -35609,7 +35737,21 @@ export function createAgentChatService(args: {
     }
   };
 
-  const lookupChatAncestor = (id: string) => managedSessions.get(id)?.session ?? readPersistedStateReadOnly(id);
+  const lookupChatAncestor = (id: string) => {
+    const local = managedSessions.get(id)?.session ?? readPersistedStateReadOnly(id);
+    if (local) return local;
+    // A worker can launch through a different project or computer, or from
+    // an agent CLI. Neither has local chat JSON here. Detaching the child
+    // drops reporting, but must preserve the caller's billing restrictions.
+    if (externalChatContext(id)?.inheritedUnattended) return { inheritedUnattended: true as const };
+    const row = sessionService.get(id);
+    return row?.inheritedUnattended || row?.resumeMetadata?.inheritedUnattended
+      ? { inheritedUnattended: true as const } : null;
+  };
+  // Keep automation provenance portable even when a parent stays behind.
+  // A person's own Scout instead follows the rules of its current computer.
+  const carriesUnattendedWork = (session: AgentChatSession | PersistedChatState): boolean =>
+    !isLocalScoutChat(session, true) && isUnattendedSession(session, lookupChatAncestor);
   const isUnattendedActor = (actor: AgentChatRuntimeActor | null | undefined): boolean =>
     actor?.kind === "cto"
     || (actor?.kind === "agent"
@@ -35618,6 +35760,7 @@ export function createAgentChatService(args: {
 
   /** The spend cap's check before a turn starts (`chatSpendCapGate.ts`). */
   const spendCap = createChatSpendCapGate<ManagedChatSession>({
+    localScoutChats: !isAdeCloudComputer(),
     lookupParent: lookupChatAncestor,
     check: spendCapGate,
     logger,
@@ -36636,6 +36779,32 @@ export function createAgentChatService(args: {
     // A draft warmup has no chat to show an event in, and an event would put
     // an empty chat in every client's list.
     if (managed.draftWarm) return;
+    // Codex also sends this as a transport warning and a failed status. Keep
+    // the account-supplied key fragment out of both the log and saved chat.
+    if (event.type === "system_notice" && isInvalidProviderKey(event.message)
+      && /websockets?|https transport/i.test(event.message)) return;
+    if (event.type === "status" && event.turnStatus === "failed" && isInvalidProviderKey(event.message ?? "")) {
+      event = { ...event, message: "The provider rejected the API key." };
+    }
+    if (event.type === "error" && (isInvalidProviderKey(event.message + " " + (event.detail ?? ""))
+      || (typeof event.errorInfo === "object" && event.errorInfo?.credentialFailure === "invalid_api_key"))) {
+      // Providers may echo part of the key in both fields. Store and mirror
+      // only actionable, non-secret details, including for pre-upgrade chats.
+      turnsWithRejectedKey.add(managed);
+      turnsBlockedOnSignIn.delete(managed.session.id);
+      const provider = managed.session.provider;
+      const who = provider === "codex" ? "OpenAI" : provider === "claude" ? "Anthropic"
+        : provider === "antigravity" ? "Google" : "The provider";
+      const next = managed.session.presetId ? "Check the key for this custom provider."
+        : isAdeCloudComputer() && isProviderInstanceProvider(provider)
+          ? "Test or replace it in Provider settings, choose a different model, or start a CLI session with a subscription."
+          : "Test or replace it in Provider settings, or choose another model.";
+      event = {
+        type: "error", turnId: event.turnId, itemId: event.itemId,
+        message: `${who} rejected the API key. ${next}`,
+        errorInfo: { category: "auth", credentialFailure: "invalid_api_key", provider },
+      };
+    }
     if (isToolProgressEvent(event)) {
       queueToolProgress(managed, event);
       return;
@@ -37062,6 +37231,7 @@ export function createAgentChatService(args: {
         storageOwed.run(() => sessionService.clearLastTurnFailed(managed.session.id, { wakeSnoozed: false }));
       }
       // A new turn is the sign-in working (or the person moving on).
+      turnsWithRejectedKey.delete(managed);
       turnsBlockedOnSignIn.delete(managed.session.id);
       // The set is this brain's memory; a marker raised before a restart is
       // recognised by its message instead.
@@ -37332,7 +37502,8 @@ export function createAgentChatService(args: {
         const failedAtIso = new Date(floorMs).toISOString();
         managed.lastTurnFailedAtIso = failedAtIso;
         writeTurnVerdict(() => sessionService.markLastTurnFailed(managed.session.id, failedAtIso));
-        if (turnsBlockedOnSignIn.delete(managed.session.id) && !hasLivePendingInput(managed)) {
+        if (turnsBlockedOnSignIn.delete(managed.session.id) && !turnsWithRejectedKey.has(managed)
+          && !managed.session.credentialId && !managed.session.presetId && !hasLivePendingInput(managed)) {
           signInAttentionRaised.add(managed.session.id);
           const instanceId = (process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim();
           if (instanceId && (managed.session.provider === "claude" || managed.session.provider === "codex") && childCardRouteOf(managed.session.id)) {
@@ -47723,6 +47894,7 @@ export function createAgentChatService(args: {
               });
               continue;
             }
+            if (retryMsg.error_status === 401 || error === "authentication_failed") rejectRuntimeKey(runtime, "authentication_error");
             failClaudeTurnUnauthenticated();
           }
           emitClaudeApiRetry(managed, retryMsg, turnId);
@@ -48493,6 +48665,7 @@ export function createAgentChatService(args: {
           // error="authentication_failed" (its text otherwise renders as a plain
           // bubble with no recovery affordance). Fast-fail into the re-login card.
           if (assistantMsg.error === "authentication_failed") {
+            rejectRuntimeKey(runtime, "authentication_error");
             failClaudeTurnUnauthenticated();
           }
           if (isClaudeSyntheticImageErrorMessage(assistantMsg)) continue;
@@ -49485,7 +49658,13 @@ export function createAgentChatService(args: {
         // sending the user to log in again. Checked while the chat still reads
         // active, so no new turn can start during the check.
         const authError = claudeAuthStopRequested || isClaudeRuntimeAuthError(effectiveError);
-        const keychainUnreadable = authError
+        const rejectedKey = isInvalidProviderKey(effectiveError instanceof Error ? effectiveError.message : String(effectiveError))
+          || (authError && runtimeKeys.has(runtime));
+        if (rejectedKey) {
+          turnsWithRejectedKey.add(managed);
+          rejectRuntimeKey(runtime, "authentication_error");
+        }
+        const keychainUnreadable = authError && !rejectedKey
           && (await probeClaudeKeychainLogin(sessionClaudeKeychainHome(managed), { bypassCache: true, checkUnlocked: true })) === "unreadable";
         if (managed.runtime === runtime) markSessionIdleWithFreshCache(managed);
         const isAuthFailure = authError && !keychainUnreadable;
@@ -49500,12 +49679,12 @@ export function createAgentChatService(args: {
           && !runtime.busy
           && emittedClaudeToolIds.size === 0
           && assistantText.trim().length === 0;
-        let errorMessage = keychainUnreadable
+        let errorMessage = rejectedKey ? "Anthropic rejected the API key." : keychainUnreadable
           ? CLAUDE_KEYCHAIN_UNREADABLE_ERROR
           : isAuthFailure
             ? CLAUDE_RUNTIME_AUTH_ERROR
             : (effectiveError instanceof Error ? effectiveError.message : String(effectiveError));
-        if (isAuthFailure) {
+        if (isAuthFailure && !rejectedKey) {
           if (claudeAuthStopRequested) {
             turnsBlockedOnSignIn.add(managed.session.id);
             emitChatEvent(managed, {
@@ -50769,14 +50948,13 @@ export function createAgentChatService(args: {
     const modelToken = devinCloud
       ? devinCloud.version ?? DEVIN_CLOUD_DEFAULT_VERSION
       : acpModelTokenFor(managed.session);
-    const geminiKeyChat = managed.session.provider === "antigravity" && managed.session.credentialId === DEFAULT_API_CREDENTIAL_ID;
-    if (geminiKeyChat) {
-      const { geminiLaunchKeyPolicy } = await import("../ai/antigravityAuth");
-      const key = geminiLaunchKeyPolicy(runtimeEnv, newChatKeySummary("antigravity-gemini"));
-      if (key?.source !== "cloud" && (key?.source !== "store" || key.rejectedAt)) {
-        throw new AdeExpectedError("The selected Gemini API key is unavailable. Test or replace it first.", "user");
-      }
-    }
+    const geminiKeyChat = provider === "antigravity" && !managed.session.presetId
+      && managed.session.credentialId === DEFAULT_API_CREDENTIAL_ID;
+    const keyRefusal = geminiKeyRefusal(managed.session);
+    if (keyRefusal) throw new AdeExpectedError(keyRefusal, "user");
+    // Capture before building the spawn environment, never from the account
+    // at error time. Google sign-in and Agent Platform have no Gemini key.
+    const geminiKey = geminiKeyChat ? captureRuntimeKey(managed) : null;
     const spawnPlan = dialect.buildSpawnPlan({
       ...(geminiKeyChat ? { geminiKeyDir: prepareAntigravityChatHome(resolveMachineAdeDir(), managed.session.id, laneService.projectId) } : {}),
       binaryPath: executable.path,
@@ -50851,7 +51029,8 @@ export function createAgentChatService(args: {
       logger,
       runtimeBudget,
       existingRuntime: existing?.kind === "acp" ? existing : null,
-      runtimeInvalidated: managed.runtimeInvalidated,
+      runtimeInvalidated: managed.runtimeInvalidated || (existing?.kind === "acp"
+        && runtimeKeys.get(existing)?.expectedKeyVersion !== geminiKey?.expectedKeyVersion),
       hasExistingRuntime: existing !== null,
       teardownExistingRuntime: () => {
         // This start replacing its chat's old runtime must stay joinable; a
@@ -50885,6 +51064,9 @@ export function createAgentChatService(args: {
             // counts the task (the Stop menu's "Turn + background (N jobs)").
             // False: DAEX already settled the row (a task the user stopped).
             if (!noteAcpBackgroundTask(runtime, event)) continue;
+            if (geminiKey && event.type === "error" && isInvalidProviderKey([event.message, event.detail].join(" "))) {
+              rejectCapturedKey(geminiKey, "invalid_api_key");
+            }
             emitChatEvent(managed, event);
             if (event.type === "tool_call") runtime.backgroundWork?.onToolCall?.(event.tool);
             const question = acpAsyncQuestionRequest(managed, runtime, event);
@@ -51066,6 +51248,10 @@ export function createAgentChatService(args: {
           // An agent build that cannot take ADE's mode works otherwise; the chat says why.
           if (error instanceof AcpModeUnsupportedError) return;
           const message = error instanceof Error ? error.message : String(error);
+          if (geminiKeyChat && isInvalidProviderKey(message)) {
+            rejectCapturedKey(geminiKey, "invalid_api_key");
+            return;
+          }
           recordAcpAuthProbeResult(
             provider,
             managed.laneWorktreePath,
@@ -51076,11 +51262,12 @@ export function createAgentChatService(args: {
           );
         },
         onReady: () => {
-          recordAcpAuthProbeResult(provider, managed.laneWorktreePath, { state: "ready", message: null });
+          if (!geminiKeyChat) recordAcpAuthProbeResult(provider, managed.laneWorktreePath, { state: "ready", message: null });
           persistChatState(managed);
         },
       },
     });
+    if (geminiKey && runtime !== existing) runtimeKeys.set(runtime, geminiKey);
     return runtime;
   };
 
@@ -51670,6 +51857,7 @@ export function createAgentChatService(args: {
       // A turn refused behind another one, or for the model the person picked, is no fault of the provider.
       if (
         !refusedBehindActiveTurn
+        && !isInvalidProviderKey(message)
         && expectedErrorKind(error) !== "user"
         && !(error instanceof AcpConnectionClosedError && error.intentional)
       ) {
@@ -51860,13 +52048,19 @@ export function createAgentChatService(args: {
       // wrote that to its wire log and answered `end_turn`) proves the opposite of
       // ready: the provider reads "Sign in needed" until a sign-in or a turn
       // that works. Any other upstream failure still means the agent runs.
-      if (upstreamFailure && upstreamFailure.kind !== "usage_limit"
-        && classifyProviderAccountRefusal(upstreamFailure.message, upstreamFailure.code) === "auth") {
-        reportProviderRuntimeAuthFailure(provider, upstreamFailure.message);
-      } else if (!interrupted) {
-        reportProviderRuntimeReady(provider);
+      if (upstreamFailure && upstreamFailure.kind !== "usage_limit" && provider === "antigravity"
+        && isInvalidProviderKey([upstreamFailure.message, upstreamFailure.code].join(" "))) {
+        rejectRuntimeKey(runtime, "invalid_api_key");
+        emitChatEvent(managed, { type: "error", message: "Google rejected the API key.", turnId });
+      } else {
+        if (upstreamFailure && upstreamFailure.kind !== "usage_limit"
+          && classifyProviderAccountRefusal(upstreamFailure.message, upstreamFailure.code) === "auth") {
+          reportProviderRuntimeAuthFailure(provider, upstreamFailure.message);
+        } else if (!interrupted) {
+          reportProviderRuntimeReady(provider);
+        }
+        if (upstreamFailure) emitAcpUpstreamFailure(managed, runtime, turnId, upstreamFailure);
       }
-      if (upstreamFailure) emitAcpUpstreamFailure(managed, runtime, turnId, upstreamFailure);
       if (devinCloudTurn) {
         if (devinCloudFirstTurn && !interrupted && managed.session.devinCloud) {
           managed.session.devinCloud = { ...managed.session.devinCloud, pinned: true };
@@ -51909,7 +52103,9 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
         emitChatEvent(managed, { type: "done", turnId, status: "interrupted", ...doneModel });
       } else {
-        if (expectedErrorKind(error) !== "user" && !(error instanceof AcpConnectionClosedError && error.intentional)) {
+        if (provider === "antigravity" && isInvalidProviderKey(message)) {
+          rejectRuntimeKey(runtime, "invalid_api_key");
+        } else if (expectedErrorKind(error) !== "user" && !(error instanceof AcpConnectionClosedError && error.intentional)) {
           reportChatProviderFailure(managed, provider, acpAgentErrorText(message));
         }
         emitAcpTurnFailure(managed, turnId, message);
@@ -61555,6 +61751,9 @@ export function createAgentChatService(args: {
       if (runtime.emittedErrorKeys.has(semanticKey)) return;
       rememberBoundedId(runtime.emittedErrorKeys, semanticKey, 512);
     }
+    if (isInvalidProviderKey(message + " " + (detail ?? ""))) {
+      rejectRuntimeKey(runtime, "invalid_api_key");
+    }
     // OpenAI's exact per-model "needs a newer Codex" refusal (only errors, never
     // assistant text). Mid-turn: a notice, never a resend.
     const versionRejection = detectCodexVersionRejection({
@@ -62747,7 +62946,7 @@ export function createAgentChatService(args: {
           type: "activity",
           activity: "working",
           providerRetry: true,
-          detail: formatProviderRetryActivityDetail({
+          detail: isInvalidProviderKey(classificationText) ? "API key rejected · Codex is retrying" : formatProviderRetryActivityDetail({
             provider: "codex",
             attempt: numberOrNull(params.attempt ?? params.retryAttempt ?? params.retry_attempt),
             maxAttempts: numberOrNull(params.maxRetries ?? params.max_retries),
@@ -63138,7 +63337,7 @@ export function createAgentChatService(args: {
     stopSignal?: AbortSignal,
   ): Promise<{ response: CodexThreadLifecycleResponse; threadId: string }> => {
     try {
-      const response = await resumeCodexThreadFreeingWriter<CodexThreadLifecycleResponse>(
+      const response = await resumeCodexThreadFreeingWriter(
         managed,
         runtime,
         params,
@@ -63356,16 +63555,38 @@ export function createAgentChatService(args: {
    * `thread/resume`, and once more after {@link freeCodexThreadWriter} when
    * Codex refuses it for a writer lock one of DAEX's own processes still holds.
    */
-  const resumeCodexThreadFreeingWriter = async <T,>(
+  const resumeCodexThreadFreeingWriter = async (
     managed: ManagedChatSession,
     runtime: CodexRuntime,
     params: { threadId: string } & Record<string, unknown>,
     options?: CodexRequestOptions,
     stopSignal?: AbortSignal,
-  ): Promise<T> => {
+  ): Promise<CodexThreadLifecycleResponse> => {
     requireCodexResumeAccount(managed);
+    let request = params;
+    const resume = async () => {
+      const response = await resumeCodexThread<CodexThreadLifecycleResponse>(runtime, request, options, stopSignal);
+      if (request.path && response.thread?.id !== params.threadId) {
+        throw new Error("Codex returned a different conversation while reconnecting. No message was sent.");
+      }
+      return response;
+    };
     try {
-      return await resumeCodexThread<T>(runtime, params, options, stopSignal);
+      try {
+        return await resume();
+      } catch (error) {
+        const launch = codexLaunchByRuntime.get(runtime);
+        if (!launch || params.path || !codexRolloutMissing(error, params.threadId)) throw error;
+        const home = codexHomeDir(launch.env);
+        const file = await verifiedCodexResumePath(params.threadId, home, uuidV7TimestampMs(params.threadId));
+        if (stopSignal?.aborted || managed.runtime !== runtime) throw codexResumeStoppedError();
+        if (!file) throw error;
+        requireCodexResumeAccount(managed);
+        request = { ...params, path: file };
+        const response = await resume();
+        logger.info("agent_chat.codex_resume_path_repaired", { sessionId: managed.session.id, threadId: params.threadId });
+        return response;
+      }
     } catch (error) {
       if (!isCodexThreadWriterLockedMessage(error instanceof Error ? error.message : String(error))) throw error;
       const freeing = freeCodexThreadWriter(managed, runtime, params.threadId);
@@ -63375,7 +63596,7 @@ export function createAgentChatService(args: {
         : await freeing;
       if (stopSignal?.aborted) throw codexResumeStoppedError();
       if (!freed) throw error;
-      return await resumeCodexThread<T>(runtime, params, options, stopSignal);
+      return await resume();
     }
   };
 
@@ -63450,6 +63671,7 @@ export function createAgentChatService(args: {
       path: getPathEnvValue(process.env) ?? "",
     });
     const spawnEnv = buildAgentRuntimeEnv(managed);
+    const runtimeKey = captureRuntimeKey(managed);
     let codexExecutable: string;
     let codexResolution: CodexExecutableResolution;
     try {
@@ -63749,6 +63971,7 @@ export function createAgentChatService(args: {
         );
       }
     };
+    if (runtimeKey) runtimeKeys.set(runtime, runtimeKey);
     codexLaunchByRuntime.set(runtime, { resolution: codexResolution, env: spawnEnv });
 
     function handleCodexResponse(payload: JsonRpcEnvelope): void {
@@ -65550,6 +65773,9 @@ export function createAgentChatService(args: {
     // The preset decides the model id and the built-in agent pins. Its env is
     // already inside `buildAgentRuntimeEnv`; what is read here is the rest.
     const claudePresetPlan = resolveSessionLaunchPlan(managed);
+    const runtimeKey = captureRuntimeKey(managed);
+    if (runtimeKey) runtimeKeys.set(runtime, runtimeKey);
+    else runtimeKeys.delete(runtime);
     const claudeEnv: NodeJS.ProcessEnv = {
       ...buildAgentRuntimeEnv(managed),
       // Claude Code has changed these defaults between public builds. ADE owns
@@ -73100,6 +73326,7 @@ export function createAgentChatService(args: {
     presetSnapshot: requestedPresetSnapshot,
     credentialId: requestedCredentialId,
     disableAutomaticApiKey,
+    cloudKeyVersion,
     piProfileId: requestedPiProfileId,
     piProviderId: requestedPiProviderId,
     piModelId: requestedPiModelId,
@@ -73474,8 +73701,13 @@ export function createAgentChatService(args: {
     }
 
     let effectiveCredentialId = requestedCredentialId?.trim() ?? "";
+    const checkLaunchKey = () => checkCloudLaunchKey(cloudKeyVersion, {
+      provider: effectiveProvider, presetId: trimmedPresetId, credentialId: effectiveCredentialId,
+    });
+    checkLaunchKey();
     // Only a new interactive chat can adopt a billing route implicitly.
-    const mayPickKey = !disableAutomaticApiKey && !isUnattendedActor(runtimeActor) && !identityKey && !requestedBotId && !automationId && !automationRunId && !inheritedUnattended
+    const mayPickKey = !disableAutomaticApiKey && !isUnattendedActor(runtimeActor)
+      && !(isAdeCloudComputer() && runtimeActor?.kind === "agent") && !identityKey && !requestedBotId && !automationId && !automationRunId && !inheritedUnattended
       && !recoveredFromSessionId && !requestedOrchestrationParentSessionId && !requestedLaunchedBySessionId
       && !requestedAgentLaunched && !importedStartedAt && !importedLastActivityAt && !draftWarmSink
       && !(normalizedIdempotencyKey && sessionService.get(sessionId));
@@ -73488,7 +73720,7 @@ export function createAgentChatService(args: {
         && newChatKeySummary(effectiveProvider === "claude" ? "anthropic" : "openai", effectiveCredentialId)?.rejectedAt) {
         throw new AdeExpectedError("Test or replace the rejected API key before using it.", "user");
       }
-      const cloudRefusal = await cloudSubscriptionRefusal(effectiveProvider, trimmedPresetId, effectiveCredentialId, requestedInstanceId);
+      const cloudRefusal = await cloudSubscriptionRefusal(effectiveProvider, trimmedPresetId, effectiveCredentialId, requestedInstanceId, launchContext.laneWorktreePath);
       if (cloudRefusal) throw new AdeExpectedError(cloudRefusal, "user");
     }
 
@@ -73515,6 +73747,10 @@ export function createAgentChatService(args: {
         existing.session.laneId !== laneId
         || existing.session.provider !== effectiveProvider
         || existingModelId !== requestedModelId
+        || ((disableAutomaticApiKey || trimmedPresetId || effectiveCredentialId || cloudKeyVersion !== undefined)
+          && ((existing.session.presetId?.trim() || "") !== (trimmedPresetId || "")
+            || (existing.session.credentialId?.trim() || "") !== effectiveCredentialId))
+        || (requestedInstanceId?.trim() && newChatAccountId(effectiveProvider, requestedInstanceId) !== existing.session.instanceId)
       ) {
         throw new Error("This replay key is already associated with a different chat.");
       }
@@ -73886,24 +74122,25 @@ export function createAgentChatService(args: {
     const normalizedTitle = typeof title === "string" ? title.trim() : "";
     const initialTitle = normalizedTitle || defaultChatSessionTitle(effectiveProvider);
 
-    if (effectiveProvider === "antigravity" && !trimmedPresetId
-      && (effectiveCredentialId || (mayPickKey && !isAdeCloudComputer()))) {
+    if (effectiveProvider === "antigravity" && !trimmedPresetId && (effectiveCredentialId || mayPickKey)) {
       const { prepareAntigravityNewChat } = await import("../providerLogins/providerLoginApply");
-      const explicit = Boolean(effectiveCredentialId);
-      const { geminiLaunchKeyPolicy, readAntigravitySettings } = await import("../ai/antigravityAuth");
-      const key = geminiLaunchKeyPolicy(process.env, newChatKeySummary("antigravity-gemini"));
-      if (explicit && (effectiveCredentialId !== DEFAULT_API_CREDENTIAL_ID
-        || (key?.source !== "cloud" && (key?.source !== "store" || key.rejectedAt)))) {
+      const key = newChatKeySummary("antigravity-gemini");
+      const cloud = isAdeCloudComputer();
+      const chooseKey = Boolean(effectiveCredentialId || (cloud && key?.useForCloudChats && !requestedInstanceId?.trim()));
+      if (chooseKey && ((effectiveCredentialId && effectiveCredentialId !== DEFAULT_API_CREDENTIAL_ID)
+        || key?.source !== "store" || key.rejectedAt || key.baseUrl)) {
         throw new AdeExpectedError("The selected Gemini API key is unavailable. Test or replace it first.", "user");
       }
-      if (key && (key.source === "cloud" || await prepareAntigravityNewChat(explicit))) {
+      if ((chooseKey || !cloud) && key && await prepareAntigravityNewChat(chooseKey)) {
         effectiveCredentialId = DEFAULT_API_CREDENTIAL_ID;
-      } else if (explicit) {
+      } else if (chooseKey) {
         throw new AdeExpectedError("The selected Gemini API key is unavailable.", "user");
       }
-      const usingGemini = readAntigravitySettings().method === "gemini-api-key";
-      if (usingGemini && key?.rejectedAt) {
-        throw new AdeExpectedError("Test or replace the rejected Gemini API key before using it.", "user");
+      if (!cloud && key?.rejectedAt) {
+        const { readAntigravitySettings } = await import("../ai/antigravityAuth");
+        if (readAntigravitySettings().method === "gemini-api-key") {
+          throw new AdeExpectedError("Test or replace the rejected Gemini API key before using it.", "user");
+        }
       }
     }
 
@@ -73913,6 +74150,7 @@ export function createAgentChatService(args: {
       // this waits.
       if (requestedSessionIdTrimmed) await settleDraftWarmupStart(requestedSessionIdTrimmed);
       markStep("warmupSettled");
+      checkLaunchKey();
       sessionService.create({
         sessionId,
         laneId,
@@ -74709,10 +74947,20 @@ export function createAgentChatService(args: {
   const automationOrigin = (args: Pick<AgentChatCreateArgs, "automationId" | "automationRunId">) =>
     args.automationId ? { automationId: args.automationId, automationRunId: args.automationRunId, surface: "automation" as const } : {};
 
-  const guardAutomationHandoff = async (args: AgentChatHandoffArgs, provider: string, laneId: string, instanceId?: string) => {
-    if (!args.automationId || (provider !== "claude" && provider !== "codex")) return;
-    const refusal = await unattendedSubscriptionTurnRefusal(provider, harnessPreflightEnv(provider, undefined, instanceId), laneService.getLaneBaseAndBranch(laneId).worktreePath);
-    if (refusal) throw new Error(refusal);
+  type HandoffSignIn = { instanceId?: string; presetId?: string; credentialId?: string };
+  const unattendedHandoffRefusal = async (provider: string, root: string, route?: HandoffSignIn) => {
+    if (provider !== "claude" && provider !== "codex") return null;
+    const plan = resolveLaunchBrain({ provider, ...route }, { writeConfig: false });
+    if (plan?.status === "unsupported") return plan.unsupported;
+    const env = harnessPreflightEnv(provider, plan?.env, plan?.instanceId ?? route?.instanceId);
+    return unattendedSubscriptionTurnRefusal(provider, env, root, { codexConfigToml: plan?.codexConfigToml });
+  };
+  const guardAutomationHandoff = async (
+    args: AgentChatHandoffArgs, provider: string, laneId: string, route?: HandoffSignIn,
+  ) => {
+    if ((!args.automationId && !args.automationRunId) || (provider !== "claude" && provider !== "codex")) return;
+    const refusal = await unattendedHandoffRefusal(provider, laneService.getLaneBaseAndBranch(laneId).worktreePath, route);
+    if (refusal) throw new AdeExpectedError(refusal, "user");
   };
 
   /**
@@ -74761,9 +75009,11 @@ export function createAgentChatService(args: {
     const requestedTargetLaneId = typeof args.targetLaneId === "string" ? args.targetLaneId.trim() : "";
     const targetLaneId = requestedTargetLaneId || row.laneId;
     const targetProvider = resolveProviderGroupForModel(targetDescriptor);
-    if (handoffMode !== "fork" || !context.provider || !context.conversationId || handoffNote) {
-      await guardAutomationHandoff(args, targetProvider, targetLaneId);
+    if (isAdeCloudComputer()) {
+      const refusal = await cloudSubscriptionRefusal(targetProvider, "", "");
+      if (refusal) throw new AdeExpectedError(refusal, "user");
     }
+    await guardAutomationHandoff(args, targetProvider, targetLaneId);
     const cliTargetLaneChanged = targetLaneId !== row.laneId;
     if (cliTargetLaneChanged) {
       const targetLaneSummary = await laneService.getSummary(targetLaneId, { includeStatus: false }).catch(() => null);
@@ -75023,23 +75273,33 @@ export function createAgentChatService(args: {
     }
     const forkFromEarlierTurn = forkPoint?.nextTurnId != null;
     let codexForkBeforeTurnId: string | null = null;
-    if (!ended && !forkIntoDifferentLane && forkFromEarlierTurn && sourceProvider === "codex" && targetProvider === "codex") {
+    if (!ended && !hasPendingProviderReplay(managed) && !forkIntoDifferentLane && forkFromEarlierTurn
+      && sourceProvider === "codex" && targetProvider === "codex") {
       const codexRuntime = await ensureCodexSessionRuntime(managed);
       if (codexServerSupportsForkBeforeTurn(codexRuntime.serverVersion)) {
         codexForkBeforeTurnId = forkPoint.nextTurnId;
       }
     }
-    const nativeFork = !ended && handoffMode === "fork"
+    const sameRouteFork = !ended && handoffMode === "fork"
       && !forkIntoDifferentLane
       && providerSupportsHandoffFork(sourceProvider)
       && targetProvider === sourceProvider
       && (!forkFromEarlierTurn || codexForkBeforeTurnId != null || sourceProvider === "copilot" || sourceProvider === "pi");
-    // A native fork resumes the source's provider thread, which lives in the
-    // source account's config home, so the fork must run as that same account.
-    const forkInstanceId = nativeFork ? resolveSessionInstance(managed)?.id : undefined;
-    if (handoffMode === "brief" || args.handoffNote?.trim()) {
-      await guardAutomationHandoff(args, targetProvider, targetLaneId, forkInstanceId);
+    const nativeFork = sameRouteFork && !hasPendingProviderReplay(managed);
+    // A native fork needs the source account's history. Both forks and briefs
+    // keep an explicit credential within its provider. Use the same choice for
+    // Cloud preflight and creation, without also picking a subscription.
+    const forkPreset = sameRouteFork && targetDescriptor.id === managed.session.modelId ? managed.session.presetId?.trim() : undefined;
+    const forkKey = !forkPreset && targetProvider === sourceProvider
+      ? managed.session.credentialId?.trim() : undefined;
+    const forkInstanceId = sameRouteFork && !forkPreset && !forkKey ? resolveSessionInstance(managed)?.id : undefined;
+    if (isAdeCloudComputer()) {
+      const refusal = await cloudSubscriptionRefusal(targetProvider, forkPreset ?? "", forkKey ?? "", forkInstanceId);
+      if (refusal) throw new AdeExpectedError(refusal, "user");
     }
+    await guardAutomationHandoff(args, targetProvider, targetLaneId, {
+      instanceId: forkInstanceId, presetId: forkPreset, credentialId: forkKey,
+    });
     // Cursor's "native" fork is native only in the sense that it stays on the
     // same provider — there is no SDK fork API, so the new chat starts on a
     // fresh agent and needs the same full transcript replay a cross-provider
@@ -75216,9 +75476,9 @@ export function createAgentChatService(args: {
       provider: targetProvider,
       model: targetModel,
       modelId: targetDescriptor.id,
-      ...(targetProvider === managed.session.provider && managed.session.credentialId
-        ? { credentialId: managed.session.credentialId }
-        : forkInstanceId ? { instanceId: forkInstanceId } : {}),
+      ...(forkInstanceId ? { instanceId: forkInstanceId } : {}),
+      ...(forkPreset ? { presetId: forkPreset } : {}),
+      ...(forkKey ? { credentialId: forkKey } : {}),
       sessionProfile: managed.session.sessionProfile,
       reasoningEffort: targetReasoningEffort,
       fastMode: handoffFastMode,
@@ -75458,6 +75718,7 @@ export function createAgentChatService(args: {
     sideChatAnsweringFor,
   } = createSideChatService({
     logger,
+    isUnattended: (managed, actor) => isUnattendedSession(managed.session, lookupChatAncestor) || isUnattendedActor(actor),
     loadedSession: (sessionId: string) => managedSessions.get(sessionId),
     ensureManagedSession: (sessionId) => ensureManagedSession(sessionId),
     sessionRowExists: (sessionId) => sessionService.get(sessionId) != null,
@@ -75593,6 +75854,8 @@ export function createAgentChatService(args: {
     if (launch.model != null) portable(launch.model, 300, "model");
     if (launch.reasoningEffort != null) portable(launch.reasoningEffort, 100, "reasoning effort");
     if (launch.presetId != null) portable(launch.presetId, 300, "preset");
+    const refusal = cliMoveRefusal(readCliSessionRoute({ ...launch, inheritedUnattended: capsule.source.inheritedUnattended }));
+    if (refusal) throw new Error(refusal);
     if (cli.conversation !== undefined) {
       if (cli.conversation.kind !== "claude-jsonl" && cli.conversation.kind !== "codex-rollout") {
         throw new Error(`The handoff capsule has a CLI conversation ${BRAND.NAME} can't place.`);
@@ -75659,6 +75922,9 @@ export function createAgentChatService(args: {
     }
     if (capsule.source.orchestrationParentSessionId != null) {
       assertPortableText(capsule.source.orchestrationParentSessionId, 300, "source parent chat");
+    }
+    if (capsule.source.inheritedUnattended !== undefined && capsule.source.inheritedUnattended !== true) {
+      throw new Error("The handoff capsule has an invalid automation origin.");
     }
     if (capsule.source.spawnKind != null && capsule.source.spawnKind !== "subagent" && capsule.source.spawnKind !== "peer") {
       throw new Error("The handoff capsule has an invalid source spawn type.");
@@ -75957,6 +76223,36 @@ export function createAgentChatService(args: {
     },
     chat: {
       restoreHandoffIssues,
+      // A return reopens the original. Never validate one billing choice and
+      // silently resume a different one after the source has been locked.
+      returnRouteRefusal: async (managed, capsule) => {
+        const original = managed.session;
+        const incoming = readCrossMachineRoute(capsule.route);
+        const expected = incoming?.dropped ? null : incoming;
+        const current = crossMachineRouteFor({
+          source: original, targetProvider: original.provider, targetModelId: original.modelId || original.model,
+          accountIdentity: providerAccountIdentity, adeHome: resolveMachineAdeDir(),
+        });
+        if (current?.presetId !== expected?.presetId || current?.credentialId !== expected?.credentialId
+          || ((current?.presetId || current?.credentialId) && capsule.source.provider !== original.provider)) {
+          return "The original chat uses a different key or provider. Choose a new chat on this computer to keep the selected sign-in.";
+        }
+        const account = expected?.account;
+        if (account && (account.email || account.accountId)) {
+          const actual = current?.account;
+          if (!actual || (account.accountId && actual.accountId !== account.accountId)
+            || (account.email && account.email.toLowerCase() !== actual.email?.toLowerCase())) {
+            return "The original chat uses a different account. Choose a new chat on this computer or switch to the original account.";
+          }
+        }
+        const reason = await launchRouteBlockReason(managed);
+        if (reason) return reason;
+        return capsule.source.inheritedUnattended || carriesUnattendedWork(original)
+          ? unattendedHandoffRefusal(original.provider, managed.laneWorktreePath, {
+            instanceId: original.instanceId ?? undefined, credentialId: original.credentialId ?? undefined,
+            presetId: original.presetId ?? undefined,
+          }) : null;
+      },
       readChatRow: (sessionId) => {
         const row = sessionService.get(sessionId);
         return row && isChatToolType(row.toolType) ? row : null;
@@ -75990,9 +76286,10 @@ export function createAgentChatService(args: {
       .filter((row) => isChatToolType(row.toolType))
       .map((row) => {
         const managed = managedSessions.get(row.id) ?? null;
+        const source = managed?.session ?? readPersistedState(row.id);
         return {
           row,
-          lineage: managed?.session ?? readPersistedState(row.id),
+          lineage: source && carriesUnattendedWork(source) ? { ...source, inheritedUnattended: true as const } : source,
           blockedKind: managed ? resolveHandoffBlockedReason(managed)?.kind ?? null : null,
           permissionLevel: managed ? sessionPermissionLevel(managed.session, "ask") : null,
         };
@@ -76019,6 +76316,9 @@ export function createAgentChatService(args: {
               provider,
               model: row.resumeMetadata?.launch?.model?.trim() || provider,
               modelId: source.modelId ?? null,
+              presetId: source.presetId,
+              credentialId: source.credentialId,
+              inheritedUnattended: source.inheritedUnattended,
             },
             blockedKind: source.awaitingInput ? "awaiting_input" : source.turnActive ? "turn_active" : null,
             permissionLevel: source.permissionLevel,
@@ -76157,10 +76457,26 @@ export function createAgentChatService(args: {
     };
   };
 
-  /**
-   * A chat's own provider history, packed. Files on this computer are all read
-   * before the first wait, so they show the same moment of the conversation.
-   */
+  // A key or preset can give the harness a private home. Never search another
+  // account for the same thread id: it could have an older or divergent copy.
+  const historyHome = (managed: ManagedChatSession, provider: "claude" | "codex"): string => {
+    if (provider === "codex" && managed.runtime?.kind === "codex") {
+      const launch = codexLaunchByRuntime.get(managed.runtime);
+      if (launch) return codexHomeDir(launch.env);
+    }
+    const { credentialId, presetId } = managed.session;
+    if (credentialId || presetId) {
+      const plan = resolveLaunchBrain({ provider, credentialId, presetId }, { writeConfig: false });
+      const home = plan?.status === "ready" && plan.env[PROVIDER_INSTANCE_ENV_KEY[provider]]?.trim();
+      if (!home) throw new Error("The original provider’s history is unavailable on this computer.");
+      return home;
+    }
+    if (provider === "codex") requireCodexResumeAccount(managed);
+    const env = sessionProviderLookupEnv(managed);
+    return provider === "codex" ? codexHomeDir(env) : env.CLAUDE_CONFIG_DIR?.trim() || claudeConfigDir();
+  };
+
+  /** Read a chat's provider files together before compressing any of them. */
   const packageCrossMachineForkTransport = async (
     managed: ManagedChatSession,
     laneWorktreePath: string,
@@ -76178,7 +76494,7 @@ export function createAgentChatService(args: {
       if (!sdkSessionId) {
         throw new Error("Full-history fork requires a Claude session id. Send a Claude message first, then try again.");
       }
-      const source = findClaudeSessionTranscript(sdkSessionId, laneWorktreePath);
+      const source = findClaudeSessionTranscript(sdkSessionId, laneWorktreePath, historyHome(managed, "claude"), true);
       if (!source) throw new Error(`${BRAND.NAME} could not find the Claude transcript to fork.`);
       const mainContent = readCrossMachineForkMainFile(source.transcriptPath);
       const packSideFiles = collectClaudeForkSideFiles(sdkSessionId, source.transcriptPath);
@@ -76204,18 +76520,18 @@ export function createAgentChatService(args: {
       if (!threadId) {
         throw new Error("Full-history fork requires a Codex session. Send a Codex message first, then try again.");
       }
-      // NOT discoverCodexSessions: that is the external-import surface and
-      // filters out ADE-originated rollouts, which are exactly the ones this
-      // path packages. Resolve by filename suffix like codex itself does.
-      const sourcePath = findCodexRolloutPathBySessionId(threadId, {
-        logger,
-        env: sessionProviderLookupEnv(managed),
-      });
+      // External-import discovery filters out DAEX's own rollouts. Use the
+      // same scoped, thread-verified lookup as resume, including restored files.
+      const home = historyHome(managed, "codex");
+      const sourcePath = await verifiedCodexResumePath(threadId, home, uuidV7TimestampMs(threadId));
       if (!sourcePath) throw new Error(`${BRAND.NAME} could not find the Codex rollout to fork.`);
       if (sourcePath.endsWith(".zst")) {
         throw new Error("This Codex chat is stored compressed and can't be forked across machines yet. Use a brief instead.");
       }
       const mainContent = readCrossMachineForkMainFile(sourcePath);
+      if (!codexRolloutStartsWithThread(mainContent.toString("utf8", 0, 512 * 1024), threadId)) {
+        throw new Error("The Codex rollout changed while the chat was being copied.");
+      }
       return {
         provider,
         nativeSessionId: threadId,
@@ -76482,6 +76798,7 @@ export function createAgentChatService(args: {
     // same provider group (otherwise the replay-fork path runs: transcript
     // envelopes only, materialized onto a fresh destination thread).
     const forkTransport = mode === "fork" && targetProvider === managed.session.provider
+      && !hasPendingProviderReplay(managed)
       ? await packageCrossMachineForkTransport(managed, lane.worktreePath, { historyOnly: internal.historyOnly }).catch((error) => {
           // Fall back to the replay-fork path if a native session turns out
           // not to exist on disk (same as the legacy error, but non-fatal).
@@ -76632,6 +76949,7 @@ export function createAgentChatService(args: {
         headSha,
         originUrl,
         workGroup: sourceWorkGroup ?? null,
+        ...(carriesUnattendedWork(managed.session) ? { inheritedUnattended: true as const } : {}),
         ...(managed.session.orchestrationParentSessionId?.trim()
           ? {
             orchestrationParentSessionId: managed.session.orchestrationParentSessionId.trim(),
@@ -76888,12 +77206,27 @@ export function createAgentChatService(args: {
     return descriptor?.id ?? `${provider}/cli`;
   };
 
+  const cliMoveRoute = (row: TerminalSessionSummary): CliSessionRoute => {
+    const route = cliSessionRoute(row);
+    if (isUnattendedSession({
+      orchestrationParentSessionId: row.orchestrationParentSessionId ?? row.resumeMetadata?.orchestrationParentSessionId,
+      launchedBySessionId: row.launchedBySessionId ?? row.resumeMetadata?.launchedBySessionId,
+    }, lookupChatAncestor)) route.inheritedUnattended = true;
+    return route;
+  };
+
+  const assertCliMovable = (row: TerminalSessionSummary): void => {
+    const refusal = cliMoveRefusal(cliMoveRoute(row));
+    if (refusal) throw new AdeExpectedError(refusal, "user");
+  };
+
   /** A CLI row as the orchestrator's move source. */
   const cliMoveSource = (row: TerminalSessionSummary): CrossMachineHandoffSource => {
     const provider = cliMoveProvider(row) ?? "";
     const live = typeof ptyService?.hasLivePty === "function" ? ptyService.hasLivePty(row.id) : row.status === "running";
     const runtimeState = live && ptyService ? ptyService.getRuntimeState(row.id, row.status) : null;
     return {
+      ...cliMoveRoute(row),
       sessionId: row.id,
       isWorkChat: !row.archivedAt,
       turnActive: live && agentCliWakeDeferred(row.id) && runtimeState !== "waiting-input",
@@ -76963,6 +77296,7 @@ export function createAgentChatService(args: {
       throw new Error("This CLI is still working on a turn. Wait for it to finish, or queue the move for when it does (--when-turn-ends).");
     }
     const historyOnly = internal.historyOnly === true;
+    if (!historyOnly) assertCliMovable(row);
     const includeChanges = args.includeChanges === true && !historyOnly;
     const cliName = cliProviderName(provider);
     const { lane, branchRef, headSha, originUrl, remoteHeadSha } = historyOnly
@@ -76986,21 +77320,29 @@ export function createAgentChatService(args: {
     // A history-only capsule leaves the CLI running: nothing moves, it is only saved. Its
     // conversation id is read first when the CLI has not named it yet, or the capsule
     // would carry no history and the save would not try again until the CLI changes.
+    if (!historyOnly) assertCliMovable(cliMoveRow(row.id) ?? row);
     const stopped = historyOnly ? { row: await cliLifecycle.withResumeTarget(row), stopped: false } : await cliLifecycle.stopForMove(row);
     if (stopped.stopped) cliStoppedByMove.set(row.id, handoffId);
     const current = stopped.row;
     const metadata = current.resumeMetadata ?? null;
+    const route = cliMoveRoute(current);
+    const routed = Boolean(route.credentialId || route.presetId || route.requiresLocalKey);
     const conversationId = metadata?.provider === provider ? metadata.targetId?.trim() || null : null;
     let instanceId = metadata?.instanceId?.trim() || metadata?.launch?.instanceId?.trim() || null;
-    if (!instanceId && provider === "codex") {
+    if (!routed && !instanceId && provider === "codex") {
       // An older CLI can predate an account promotion. Prefer the home with its rollout.
       const holder = conversationId
         ? findInstanceHoldingThread(provider, conversationId, getMachineProviderInstanceStore().list(provider))
         : null;
       instanceId = holder?.id ?? currentDefaultInstanceId(provider) ?? null;
     }
-    const configHome = cliMoveConfigHome(provider, instanceId);
-    let freshReason: string | null = args.mode === "brief"
+    const brain = routed ? resolveLaunchBrain({ provider, ...route }, { writeConfig: false }) : null;
+    const configHome = routed
+      ? (brain?.status === "ready" ? brain.env[provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"] : null)
+      : cliMoveConfigHome(provider, instanceId);
+    let freshReason: string | null = routed && !configHome
+      ? "The CLI's original sign-in is unavailable, so its conversation could not be saved."
+      : args.mode === "brief"
       ? `A brief move: the ${cliName} CLI starts fresh there with a brief of this conversation.`
       : cliFreshReason(provider, conversationId);
     let conversation: AgentChatCrossMachineForkTransport | undefined;
@@ -77010,12 +77352,13 @@ export function createAgentChatService(args: {
         conversationId,
         laneWorktreePath: lane.worktreePath,
         configHome,
-        findClaudeTranscript: (id, cwd, root) => findClaudeSessionTranscript(id, cwd, root),
+        findClaudeTranscript: (id, cwd, root) => historyOnly && instanceId && !root
+          ? null : findClaudeSessionTranscript(id, cwd, root, historyOnly),
         collectClaudeSideFiles: (id, transcriptPath) => collectClaudeForkSideFiles(id, transcriptPath),
         findCodexRollout: (id, home) => findCodexRolloutPathBySessionId(id, {
           logger,
           ...(home ? { env: { CODEX_HOME: home } } : {}),
-        }) ?? (home ? findCodexRolloutPathBySessionId(id, { logger }) : null),
+        }) ?? (home && !routed ? findCodexRolloutPathBySessionId(id, { logger }) : null),
       });
       if (packed.conversation) {
         conversation = packed.conversation;
@@ -77041,11 +77384,13 @@ export function createAgentChatService(args: {
     const rawContinuationPrompt = typeof args.continuationPrompt === "string" ? args.continuationPrompt.trim() : "";
     if (rawContinuationPrompt.length > 4_000) throw new Error("Keep the continuation note under 4,000 characters.");
     const continuationPrompt = portableText(rawContinuationPrompt);
-    const launch = cliMoveLaunch(metadata);
+    const launch = cliMoveLaunch(metadata, route);
     const targetModelId = cliMoveModelId(provider, launch.model ?? null);
     const targetDescriptor = getModelById(targetModelId) ?? getAppDefaultModelDescriptor();
-    const context = await cliLifecycle.handoffContext(current);
-    const brief = targetDescriptor
+    // A rest save resumes the scoped history. A live move's fallback brief
+    // looks across provider homes and does not belong in the saved copy.
+    const context = historyOnly ? null : await cliLifecycle.handoffContext(current);
+    const brief = targetDescriptor && context
       ? cutTextAtCodePoint(portableText(cliHandoffBrief(current, context, targetDescriptor).trim()), 16_000)
       : "";
     const rawSourceMachineName = await localCrossMachineName();
@@ -77055,7 +77400,7 @@ export function createAgentChatService(args: {
     const title = agentCliRowTitle(current.goal ?? current.title, current.toolType) ?? cliName;
     const sourceTitle = cutTextAtCodePoint(portableText(title), 300);
     const goal = current.goal?.trim() ? cutTextAtCodePoint(portableText(current.goal.trim()), 2_000) : null;
-    const { email: accountEmail, accountId } = providerAccountIdentity(provider, instanceId);
+    const { email: accountEmail, accountId } = routed ? { email: null, accountId: null } : providerAccountIdentity(provider, instanceId);
     const localMachineKey = localCrossMachineKey();
     const parentId = metadata?.orchestrationParentSessionId?.trim() || null;
     const batchMove = args.batchMove;
@@ -77076,6 +77421,7 @@ export function createAgentChatService(args: {
         headSha,
         originUrl,
         workGroup: row.workGroup ?? null,
+        ...(route.inheritedUnattended ? { inheritedUnattended: true } : {}),
         ...(parentId ? { orchestrationParentSessionId: parentId, spawnKind: metadata?.spawnKind ?? "subagent" } : {}),
       },
       sourceLane: batchMove?.sourceLane ?? { laneId: lane.id, parentLaneId: null, name: sourceLaneName },
@@ -77135,6 +77481,7 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const cli = args.capsule.cli;
     if (!cli) throw new Error("The prepared move no longer matches the source CLI session.");
+    assertCliMovable(row);
     if (row.archivedAt) throw new Error("This CLI session was archived after the move was prepared.");
     if (cliMoveProvider(row) !== cli.provider) {
       throw new CrossMachineSourceStaleError("The CLI session changed after the move was prepared. Move it again.");
@@ -77184,6 +77531,29 @@ export function createAgentChatService(args: {
     });
   };
 
+  // A move to an existing lane (including a return) must not exchange the
+  // source account for an ambient, separately billed key at the destination.
+  const moveRouteRefusal = async (
+    provider: string,
+    route: Pick<AgentChatCrossMachineDestinationPreflightArgs, "targetAccount" | "targetCredentialId" | "targetPresetId">,
+  ): Promise<string | null> => {
+    if (provider !== "claude" && provider !== "codex") return null;
+    const preset = route.targetPresetId ?? "";
+    const credential = route.targetCredentialId ?? "";
+    if (!isAdeCloudComputer()) {
+      // Moving a native key chat never authorizes a fallback to a working login.
+      return !preset && !route.targetAccount && credential === DEFAULT_API_CREDENTIAL_ID ? nativeKeyRefusal(provider) : null;
+    }
+    const refusal = route.targetAccount
+      ? cloudSubscriptionRefusalMessage(provider)
+      : credential === DEFAULT_API_CREDENTIAL_ID ? nativeKeyRefusal(provider)
+      : await cloudSubscriptionRefusal(provider, preset, credential);
+    if (!refusal) return null;
+    return preset || credential
+      ? `The selected ${preset ? "custom provider" : "API key"} isn't available for this model on ${BRAND.CLOUD_NAME}. Check its settings or choose another model for the move.`
+      : `${refusal} Choose another model for the move, or keep the chat on your computer.`;
+  };
+
   const preflightCrossMachineDestination = async (
     rawArgs: AgentChatCrossMachineDestinationPreflightArgs,
     // Accept-only: the lane a prior attempt of this handoff created. It holds
@@ -77215,14 +77585,51 @@ export function createAgentChatService(args: {
 
     let providerAuthorized = Boolean(cliToolType);
     let modelAvailable = Boolean(cliToolType);
+    if (cliToolType) {
+      const refusal = cliMoveRefusal(readCliSessionRoute({
+        credentialId: args.targetCredentialId, presetId: args.targetPresetId, inheritedUnattended: args.inheritedUnattended,
+      }));
+      if (refusal) return {
+        providerAuthorized: false, modelAvailable: false,
+        remoteBranchHeadSha: null, existingLaneId: null, blockingErrors: [refusal], warnings,
+        forkHandoffSupport: { supported: false, reason: refusal },
+        gitBundleSupport: true, batchMoveSupport: 1, cliMoveSupport: 1, issueLinkSupport: 1, heldMessageSupport: 1,
+      };
+    }
     if (targetDescriptor && !cliToolType) {
       const targetProvider = resolveProviderGroupForModel(targetDescriptor);
+      // A visible model or signed-in CLI is insufficient for a Cloud Chat.
+      // Do this before fetching, fast-forwarding, or creating a lane. Accept
+      // derives these fields from its own capsule rather than a prior preview.
+      const refusal = await moveRouteRefusal(targetProvider, args)
+        ?? (args.inheritedUnattended ? await unattendedHandoffRefusal(targetProvider, projectRoot, {
+          presetId: args.targetPresetId, credentialId: args.targetCredentialId,
+        }) : null);
+      if (refusal) {
+        return {
+          providerAuthorized: false, modelAvailable: false,
+          remoteBranchHeadSha: null, existingLaneId: null, blockingErrors: [refusal], warnings,
+          forkHandoffSupport: { supported: false, reason: refusal },
+          gitBundleSupport: true, batchMoveSupport: 1, cliMoveSupport: 1, issueLinkSupport: 1, heldMessageSupport: 1,
+        };
+      }
       try {
-        const availableModels = await readProviderModelsHere(targetProvider);
-        modelAvailable = availableModels.some((model) =>
-          model.id === targetDescriptor.id || model.modelId === targetDescriptor.id,
-        );
-        providerAuthorized = availableModels.length > 0;
+        // The normal catalog probes the default login, which can be broken
+        // even when this move uses a working key in its own config home.
+        // The route check above verified the selected key on this computer.
+        const verifiedNativeKey = (targetProvider === "claude" || targetProvider === "codex")
+          && args.targetCredentialId === DEFAULT_API_CREDENTIAL_ID && !args.targetPresetId && !args.targetAccount;
+        if (verifiedNativeKey) {
+          providerAuthorized = !providerIsDisabled(targetProvider);
+          modelAvailable = providerAuthorized && listModelDescriptorsForProvider(targetProvider)
+            .some((model) => !model.deprecated && model.id === targetDescriptor.id);
+        } else {
+          const availableModels = await readProviderModelsHere(targetProvider);
+          modelAvailable = availableModels.some((model) =>
+            model.id === targetDescriptor.id || model.modelId === targetDescriptor.id,
+          );
+          providerAuthorized = availableModels.length > 0;
+        }
       } catch (error) {
         warnings.push(`${BRAND.NAME} could not finish the destination model check: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -77405,7 +77812,14 @@ export function createAgentChatService(args: {
       // starts fresh with a brief: either way this machine can take it.
       forkHandoffSupport = { supported: true };
     } else if (sourceProvider) {
-      if (!providerSupportsCrossMachineHandoffFork(sourceProvider)) {
+      const targetProvider = targetDescriptor ? resolveProviderGroupForModel(targetDescriptor) : null;
+      if (targetProvider && targetProvider !== sourceProvider) {
+        // The destination starts its own thread with the portable transcript.
+        // The previous provider will never run here.
+        forkHandoffSupport = providerAuthorized && modelAvailable
+          ? { supported: true }
+          : { supported: false, reason: blockingErrors[0] ?? "Choose an available model on the destination." };
+      } else if (!providerSupportsCrossMachineHandoffFork(sourceProvider)) {
         forkHandoffSupport = {
           supported: false,
           reason: sourceProvider === "droid"
@@ -77417,18 +77831,7 @@ export function createAgentChatService(args: {
               : "This chat's provider can't fork history.",
         };
       } else {
-        const targetProvider = targetDescriptor ? resolveProviderGroupForModel(targetDescriptor) : null;
-        let providerUsable = targetProvider === sourceProvider ? providerAuthorized : false;
-        if (targetProvider !== sourceProvider) {
-          try {
-            providerUsable = (await getAvailableModels({
-              provider: sourceProvider,
-              activateRuntime: sourceProvider === "opencode",
-            })).length > 0;
-          } catch {
-            providerUsable = false;
-          }
-        }
+        const providerUsable = targetProvider === sourceProvider && providerAuthorized;
         const openCodeExecutable = sourceProvider === "opencode"
           ? resolveOpenCodeBinaryPath()
           : "not-required";
@@ -77707,34 +78110,34 @@ export function createAgentChatService(args: {
     }
 
     if (transport.provider === "codex" && transport.kind === "codex-rollout") {
-      const today = new Date();
-      // The rollout goes where this chat's account runs `thread/fork` from.
-      const codexHome = path.resolve(
-        sessionConfigHome(args.managed)
-          ?? (process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex")),
-      );
-      const destinationDir = path.join(
-        codexHome,
-        "sessions",
-        String(today.getFullYear()).padStart(4, "0"),
-        String(today.getMonth() + 1).padStart(2, "0"),
-        String(today.getDate()).padStart(2, "0"),
-      );
-      fs.mkdirSync(destinationDir, { recursive: true });
-      const destinationPath = path.join(destinationDir, transport.mainFile.name);
-      try {
-        fs.writeFileSync(destinationPath, mainContent, { flag: "wx" });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (!codexRolloutStartsWithThread(mainContent.toString("utf8", 0, 512 * 1024), transport.nativeSessionId)) {
+        throw new Error("The imported Codex history does not match the original conversation.");
       }
+      // Stage outside the configured home. A linked project folder must
+      // never become the parent of our recursive cleanup.
       const runtime = await ensureCodexSessionRuntime(args.managed);
-      const forkResponse = await forkCodexThread(runtime, {
-        threadId: transport.nativeSessionId,
-        excludeTurns: true,
-        ...codexThreadIdentityConfig(args.managed),
-      });
+      const stagingDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "daex-codex-fork-"));
+      let forkResponse: CodexThreadLifecycleResponse;
+      try {
+        const snapshot = path.join(stagingDir, "rollout.jsonl");
+        await fs.promises.writeFile(snapshot, mainContent, { flag: "wx", mode: 0o600 });
+        forkResponse = await runtime.request<CodexThreadLifecycleResponse>("thread/fork", {
+          // Codex requires a threadId but ignores it with path. A build
+          // ignoring path must fail, never fork a stale local id instead.
+          threadId: randomUUID(),
+          path: snapshot,
+          excludeTurns: true,
+          ...codexThreadIdentityConfig(args.managed),
+        });
+      } finally {
+        await fs.promises.rm(stagingDir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {
+          logger.warn("agent_chat.codex_fork_cleanup_failed", { sessionId: args.managed.session.id });
+        });
+      }
       const forkedThreadId = typeof forkResponse.thread?.id === "string" ? forkResponse.thread.id.trim() : "";
-      if (!forkedThreadId) throw new Error("Codex thread/fork did not return a new thread id.");
+      if (!forkedThreadId || forkedThreadId === transport.nativeSessionId) {
+        throw new Error("Codex thread/fork did not return a new thread id.");
+      }
       args.managed.session.threadId = forkedThreadId;
       if (runtime.kind === "codex") {
         runtime.threadResumed = false;
@@ -77791,7 +78194,9 @@ export function createAgentChatService(args: {
    * the history import skips the events it already has.
    */
   const restoreSavedCloudChat = async (restoreArgs: {
+    inheritedUnattended?: true;
     credentialId?: string;
+    presetId?: string;
     sessionId: string;
     laneId: string;
     modelId: string;
@@ -77835,7 +78240,9 @@ export function createAgentChatService(args: {
       sessionId,
       laneId: restoreArgs.laneId,
       disableAutomaticApiKey: true,
+      inheritedUnattended: restoreArgs.inheritedUnattended ?? restoreArgs.capsule?.source.inheritedUnattended,
       credentialId: restoreArgs.credentialId,
+      presetId: restoreArgs.presetId,
       provider,
       model,
       modelId: descriptor.id,
@@ -77977,6 +78384,61 @@ export function createAgentChatService(args: {
     logger.info("agent_chat.cloud_restored", { sessionId, provider, restoredWith, events: seeded.length });
     return { sessionId: session.id, restoredWith };
   };
+
+  // A kept lane can move to a personal computer. The name "default" alone
+  // cannot establish that its local key is the account's Cloud key.
+  const requireSharedRestoreKey = async (provider: string, presetId?: string, credentialId?: string) => {
+    if (isAdeCloudComputer()) return;
+    const source = presetId ? readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.source : null;
+    const vendor = source?.kind === "key" ? source.provider : credentialId ? nativeKeyProvider(provider) : null;
+    if (!vendor && !credentialId) return;
+    const id = source?.kind === "key" ? source.credentialId : credentialId;
+    const shared = vendor ? (await listAccountProviderApiKeys()).find(row => row.provider === vendor) : null;
+    const local = vendor ? newChatKeySummary(vendor) : null;
+    if (id !== DEFAULT_API_CREDENTIAL_ID || !shared?.availableHere || !shared.availableOnCloud
+      || shared.settingsIssue || shared.localDiffers || shared.rejectedAt || !shared.keyVersion
+      || local?.source !== "store" || local.baseUrl || local.rejectedAt || local.keyVersion !== shared.keyVersion) {
+      throw new AdeExpectedError(`This computer must have the same API key as ${BRAND.CLOUD_NAME} to move this session. Check the key in Providers or continue on Cloud.`, "user");
+    }
+  };
+
+  const savedCliSignIn = (tool: string, cliRoute: CliSessionRoute | undefined, capsule: AgentChatCrossMachineHandoffCapsule | null) => {
+    const toolType = tool.trim() as TerminalToolType;
+    if (!isTrackedAgentCliToolType(toolType)) throw new Error(`${BRAND.NAME} here can't start the '${tool}' CLI. Update ${BRAND.NAME} on this computer.`);
+    const provider = cliMoveProvider({ toolType, resumeMetadata: null });
+    if (!provider) throw new Error(`${BRAND.NAME} can't tell which agent this CLI ran, so it can't continue it here.`);
+    const cli = capsule?.cli;
+    if (cli && cli.provider !== provider) throw new Error("This CLI's saved history belongs to a different provider.");
+    const copy = readCliSessionRoute(cliRoute);
+    const saved = readCliSessionRoute(cli?.launch);
+    if (copy.requiresLocalKey || saved.requiresLocalKey) {
+      throw new Error("This CLI needs a sign-in from its original computer. Start a new CLI and choose a sign-in here.");
+    }
+    if (cliRoute && (saved.credentialId || saved.presetId)
+      && (copy.credentialId !== saved.credentialId || copy.presetId !== saved.presetId)) {
+      throw new Error("The CLI's saved history and screen have different sign-ins. Start a new CLI and choose a sign-in here.");
+    }
+    const route = cliRoute ? copy : saved;
+    const inheritedUnattended = copy.inheritedUnattended || saved.inheritedUnattended || capsule?.source.inheritedUnattended;
+    return { provider, cli, route, inheritedUnattended, toolType };
+  };
+
+  const checkSavedCliRoute = async (provider: NonNullable<ReturnType<typeof cliMoveProvider>>, route: CliSessionRoute) => {
+    if (!route.credentialId && !route.presetId) return null;
+    if (isCliPresetGatedHarness(provider)) throw new Error("This CLI cannot use its saved sign-in on this computer.");
+    await requireSharedRestoreKey(provider, route.presetId, route.credentialId);
+    if (route.credentialId && (provider === "claude" || provider === "codex")) {
+      const refusal = nativeKeyRefusal(provider);
+      if (refusal) throw new Error(refusal);
+    }
+    await prepareHarnessLaunch({ provider, ...route });
+    const plan = resolveLaunchBrain({ provider, ...route }, { writeConfig: false });
+    if (plan?.status !== "ready" || plan.provider !== provider) {
+      throw new Error("This CLI's saved key or preset is unavailable. Check it in Providers before continuing.");
+    }
+    return plan;
+  };
+
   /**
    * Restores a saved ADE Cloud CLI row on a new computer under its SAME id,
    * then types the person's message into it.
@@ -77991,6 +78453,7 @@ export function createAgentChatService(args: {
    * Safe to run again: a row with this id that exists here is the answer.
    */
   const restoreSavedCloudCli = async (restoreArgs: {
+    cliRoute?: CliSessionRoute;
     sessionId: string;
     laneId: string;
     toolType: string;
@@ -78009,10 +78472,8 @@ export function createAgentChatService(args: {
     clientMessageId: string;
   }): Promise<{ sessionId: string; restoredWith: "capsule" | "fresh" | "earlier" }> => {
     const sessionId = restoreArgs.sessionId.trim();
-    const toolType = restoreArgs.toolType.trim() as TerminalToolType;
-    if (!isTrackedAgentCliToolType(toolType)) throw new Error(`${BRAND.NAME} here can't start the '${restoreArgs.toolType}' CLI. Update ${BRAND.NAME} on this computer.`);
-    const provider = cliMoveProvider({ toolType, resumeMetadata: null });
-    if (!provider) throw new Error(`${BRAND.NAME} can't tell which agent this CLI ran, so it can't continue it here.`);
+    const { provider, cli, route, inheritedUnattended, toolType } = savedCliSignIn(restoreArgs.toolType, restoreArgs.cliRoute, restoreArgs.capsule);
+    const routed = Boolean(route.credentialId || route.presetId);
     const hasPrompt = restoreArgs.prompt.trim().length > 0;
     const typeMessage = async () => {
       if (!hasPrompt) return;
@@ -78038,9 +78499,16 @@ export function createAgentChatService(args: {
         logger.warn("agent_chat.cloud_restore_cli_mark_failed", { sessionId, error: getErrorMessage(error) });
       }
     };
-    if (sessionService.get(sessionId)) {
+    const existing = sessionService.get(sessionId);
+    if (existing) {
       // A retry after the CLI started: type the message only if this send id never reached it.
       if (!alreadySent()) {
+        const running = cliSessionRoute(existing);
+        if (cliMoveProvider(existing) !== provider || running.requiresLocalKey
+          || running.credentialId !== route.credentialId || running.presetId !== route.presetId
+          || (inheritedUnattended && !running.inheritedUnattended)) {
+          throw new Error("The running CLI no longer matches its saved sign-in or automation settings. Open the CLI before sending another message.");
+        }
         await typeMessage();
         markSent();
       }
@@ -78048,13 +78516,20 @@ export function createAgentChatService(args: {
     }
     const lane = await laneService.getSummary(restoreArgs.laneId);
     if (!lane?.worktreePath) throw new Error(`${BRAND.NAME} couldn't find the lane on this computer, so it can't continue the CLI.`);
-    const cli = restoreArgs.capsule?.cli && restoreArgs.capsule.cli.provider === provider ? restoreArgs.capsule.cli : null;
     const title = restoreArgs.title?.trim() || cliProviderName(provider);
-    const keptInstanceId = movedAccountInstance(provider, cli?.accountEmail, cli?.accountId);
-    const instanceId = keptInstanceId ?? currentDefaultInstanceId(provider) ?? null;
+    const instanceId = routed ? null : movedAccountInstance(provider, cli?.accountEmail, cli?.accountId) ?? currentDefaultInstanceId(provider) ?? null;
+    let home = routed ? null : cliMoveConfigHome(provider, instanceId);
+    if (routed) {
+      const plan = await checkSavedCliRoute(provider, route);
+      home = plan?.env[provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"] ?? null;
+    }
+    if (inheritedUnattended) {
+      const refusal = await unattendedHandoffRefusal(provider, lane.worktreePath, { ...route, instanceId: instanceId ?? undefined });
+      if (refusal) throw new Error(refusal);
+    }
     let resumeTargetId: string | null = null;
     if (cli?.continuation === "resume" && cli.conversation) {
-      const configHome = cliMoveConfigHome(provider, instanceId) ?? (provider === "codex" ? codexConfigHome() : claudeConfigDir());
+      const configHome = home ?? (provider === "codex" ? codexConfigHome() : claudeConfigDir());
       try {
         const mainContent = decodeCrossMachineForkFile(cli.conversation.mainFile, CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED, "CLI conversation");
         const sideFiles = (cli.conversation.sideFiles ?? []).map((sideFile) => ({
@@ -78071,6 +78546,12 @@ export function createAgentChatService(args: {
         resumeTargetId = placed.conversationId;
       } catch (error) {
         logger.warn("agent_chat.cloud_restore_cli_place_failed", { sessionId, provider, error: getErrorMessage(error) });
+        if (provider === "codex" || provider === "claude") {
+          throw new AdeExpectedError(
+            `The saved ${cliProviderName(provider)} history couldn’t be restored here. Nothing was sent. Retry the restore or start a separate CLI session.`,
+            "user",
+          );
+        }
       }
     }
     const infoLine = resumeTargetId
@@ -78083,7 +78564,7 @@ export function createAgentChatService(args: {
           provider,
           targetId: resumeTargetId,
           cwd: lane.worktreePath,
-          configHome: cliMoveConfigHome(provider, instanceId),
+          configHome: home,
           startedAt: restoreArgs.startedAt ?? null,
         })
       : null);
@@ -78099,12 +78580,15 @@ export function createAgentChatService(args: {
         targetId: resumeTargetId,
         launch: {
           ...(cli?.launch ?? { permissionMode: "default" as const }),
+          ...route,
           ...(instanceId ? { instanceId } : {}),
         },
+        ...route,
+        ...(inheritedUnattended ? { inheritedUnattended: true } : {}),
         ...(instanceId ? { instanceId } : {}),
-        ...(cli?.launch.presetId ? { presetId: cli.launch.presetId } : {}),
       },
       resumeTargetId,
+      requireResume: Boolean(resumeTargetId) && (provider === "claude" || provider === "codex"),
       // A fresh CLI gets the message as its first prompt; a resumed one gets it typed below.
       // With no message, a fresh CLI starts with no prompt: nothing runs until the person types.
       brief: hasPrompt
@@ -78455,6 +78939,10 @@ export function createAgentChatService(args: {
       throw new Error("This handoff replay identifier is already bound to different content.");
     }
     if (capsule.returnTo) {
+      if (!capsule.cli && priorRecord?.state !== "complete" && priorRecord?.state !== "dispatched") {
+        const refusal = await moveRouteRefusal(capsule.source.provider, crossMachinePreflightRoute(readCrossMachineRoute(capsule.route)));
+        if (refusal) throw new CrossMachineHandoffReturnRefusedError("provider_mismatch", refusal);
+      }
       const returned = await crossMachineDestination.acceptReturn(capsule, handoffId, expectedFingerprint, priorRecord);
       // Home again, the original chat takes over what the copy it left was
       // owed: chats here that reported to that copy report here, and the
@@ -78551,6 +79039,8 @@ export function createAgentChatService(args: {
     const branchRef = await requireGitBranch(runGit, capsule.source.branchRef, projectRoot);
     const destinationPreflight = await preflightCrossMachineDestination({
       targetModelId: capsule.target.targetModelId,
+      ...crossMachinePreflightRoute(readCrossMachineRoute(capsule.route)),
+      inheritedUnattended: capsule.source.inheritedUnattended,
       sourceBranchRef: branchRef,
       sourceHeadSha: capsule.source.headSha,
       ...(capsule.mode === "fork"
@@ -78707,6 +79197,7 @@ export function createAgentChatService(args: {
         : null;
       const session = await createSessionInternal({
         disableAutomaticApiKey: true,
+        inheritedUnattended: capsule.source.inheritedUnattended,
         laneId: destinationLane.id,
         provider: targetProvider,
         model: targetModel,
@@ -78844,7 +79335,9 @@ export function createAgentChatService(args: {
           // destination chat had to be recreated (deterministic id, prior one
           // deleted) — a fresh session must be seeded even if a prior attempt
           // materialized into the now-gone chat.
-          if (!record.forkMaterializedAt || !reusedSession) {
+          const needsHistory = !record.forkMaterializedAt || !reusedSession;
+          const history = parseCrossMachineTranscriptEnvelopes(capsule, session.id);
+          if (needsHistory && capsule.forkTransport) {
             await materializeCrossMachineFork({
               capsule,
               handoffId,
@@ -78852,12 +79345,15 @@ export function createAgentChatService(args: {
               managed: destinationManaged,
             });
           }
-          await crossMachineDestination.appendMissingEvents(
-            destinationManaged,
-            handoffId,
-            capsule.source.sessionId,
-            parseCrossMachineTranscriptEnvelopes(capsule, session.id),
-          );
+          await crossMachineDestination.appendMissingEvents(destinationManaged, handoffId, capsule.source.sessionId, history);
+          // Importing rows only makes them visible in DAEX. Without a native
+          // thread the new model also needs them in its first request, even
+          // when the first request is sent after a restart.
+          if (needsHistory && !capsule.forkTransport && history.length) {
+            stageTranscriptReplayOnSession(destinationManaged, history, targetDescriptor.contextWindow, targetProvider, {
+              foreignSequences: true, differentLane: true,
+            });
+          }
           if (capsule.origin) {
             const localSequenceAtArrival = readRawTranscriptEnvelopes(destinationManaged).reduce((highest, envelope) => {
               if (
@@ -78874,8 +79370,12 @@ export function createAgentChatService(args: {
               localSequenceAtArrival,
             };
           }
-          persistChatState(destinationManaged);
-          if (!record.forkMaterializedAt || !reusedSession) {
+          // An acknowledgement survives a restart. It must never be durable
+          // before the native thread pointer or the first-turn replay is.
+          if (!persistChatState(destinationManaged, { fsync: true, callerHandlesFailure: true })) {
+            throw new Error("Could not save the chat history on this computer. Retry the handoff.");
+          }
+          if (needsHistory) {
             record = { ...record, forkMaterializedAt: nowIso(), updatedAt: nowIso() };
             crossMachineDestination.persistHandoffRecord(record);
           }
@@ -79399,6 +79899,12 @@ export function createAgentChatService(args: {
         awaitingInput: blocked?.kind === "awaiting_input",
         permissionLevel,
         provider: managed.session.provider,
+        presetId: managed.session.presetId,
+        credentialId: managed.session.credentialId,
+        inheritedUnattended: carriesUnattendedWork(managed.session) ? true : undefined,
+        instanceId: managed.session.provider === "codex" && !managed.session.presetId && !managed.session.credentialId
+          ? managed.session.instanceId ?? resolveSessionInstance(managed)?.id
+          : managed.session.instanceId,
         // A chat whose model resolved to no registry id still names it.
         modelId: managed.session.modelId ?? (managed.session.model?.trim() || null),
         title: sessionService.get(sessionId)?.title ?? null,
@@ -79411,7 +79917,9 @@ export function createAgentChatService(args: {
     batch: {
       ...crossMachineBatchSource,
       interruptBatchChat: async (sessionId) => {
-        if (cliMoveRow(sessionId)) {
+        const cliRow = cliMoveRow(sessionId);
+        if (cliRow) {
+          assertCliMovable(cliRow);
           // The CLI's own cancel key; the process stays up until the move stops it.
           await ptyService?.interruptAgentCli?.(sessionId);
           return;
@@ -79442,7 +79950,10 @@ export function createAgentChatService(args: {
     },
     inspectSource: async (sessionId) => {
       const cliRow = cliMoveRow(sessionId);
-      if (cliRow) return crossMachineSource.inspect(sessionId, cliRow.laneId);
+      if (cliRow) {
+        assertCliMovable(cliRow);
+        return crossMachineSource.inspect(sessionId, cliRow.laneId);
+      }
       // Deleted between getSource and here: the same answer getSource gives.
       const managed = tryManagedSession(sessionId);
       if (!managed) throw new Error("The source chat could not be loaded.");
@@ -79719,11 +80230,13 @@ export function createAgentChatService(args: {
     sessionId: string,
     sourceCwd: string | null,
     preferredRoot?: string | null,
+    onlyPreferredRoot = false,
   ): { transcriptPath: string; sourceCwd: string | null; configRoot: string } | null => {
     const fileName = `${sessionId}.jsonl`;
     const sluggedSourceCwd = sourceCwd?.trim() ? claudeProjectSlugForCwd(sourceCwd.trim()) : null;
     const reportedSourceCwd = sourceCwd?.trim() || null;
-    const roots = preferredRoot?.trim()
+    const roots = onlyPreferredRoot && preferredRoot?.trim() ? [path.resolve(preferredRoot.trim())]
+      : preferredRoot?.trim()
       ? [path.resolve(preferredRoot.trim()), ...claudeConfigRoots().filter((root) => !pathsEqual(root, preferredRoot.trim()))]
       : claudeConfigRoots();
     // Search each candidate root (default home + every provider home). Within a
@@ -81505,6 +82018,7 @@ export function createAgentChatService(args: {
       metadata, reasoningEffort, executionMode, interactionMode, runtime, cloudOverrides,
     } = sendArgs;
     const managed = ensureManagedSession(sessionId);
+    checkCloudLaunchKey(sendArgs.cloudKeyVersion, managed.session);
     // The account gate, re-read at every turn start. A chat that was already on
     // Fast when the account switched the permission off runs Standard from here,
     // and forgets the choice so turning the permission back on does not silently
@@ -81913,6 +82427,7 @@ export function createAgentChatService(args: {
       sessionId,
       managed,
       submittedText: agentText,
+      cloudKeyVersion: sendArgs.cloudKeyVersion,
       ...(managed.session.provider === "claude" && managed.session.orchestrationParentSessionId
         ? { claudeSignInRetry: sendArgs } : {}),
       promptText,
@@ -82286,7 +82801,10 @@ export function createAgentChatService(args: {
     error: unknown,
     options?: { automaticRecovery?: boolean },
   ): CodexResumeFailureError => {
-    const classification = classifyCodexResumeFailure(error, threadId);
+    const launch = managed.runtime?.kind === "codex" ? codexLaunchByRuntime.get(managed.runtime) : undefined;
+    const classification = classifyCodexResumeFailure(error, threadId, {
+      codexHome: launch ? codexHomeDir(launch.env) : sessionCodexHome(managed.session.id),
+    });
     logger.warn("agent_chat.codex_resume_failure_classified", {
       sessionId: managed.session.id,
       threadId,
@@ -90300,6 +90818,7 @@ export function createAgentChatService(args: {
       prepared.managed,
       () => {
         assertChatNotMovedAway(prepared.sessionId, movedAwayPathForMessage(prepared.metadata));
+        assertChatNotMovingAway(prepared.sessionId, movedAwayPathForMessage(prepared.metadata));
         if (prepared.metadata?.hostContinuation?.reason === "cto_child_report") {
           recordCtoChildReportFreshTurn(prepared.sessionId);
         }
@@ -90399,6 +90918,7 @@ export function createAgentChatService(args: {
       emitChatEvent(managed, { type: "system_notice", noticeKind: notice.severity, severity: notice.severity, status: notice.status, message: notice.message, providerLogin: notice.providerLogin });
     }
 
+    checkCloudLaunchKey(prepared.cloudKeyVersion, managed.session);
     // Both dispatch commit points cancel the pending auto-resume: this one and
     // the accepted branch of `enqueueSteerOrDrop`. Together they cover every
     // route a message can take — send, steer, wake queue, continuity capsule
@@ -91326,6 +91846,7 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError(`This chat is a copy from T3 Code. Open it in ${BRAND.NAME} on its computer to continue it in a new chat.`, "user");
     }
     assertChatNotMovedAway(args.sessionId, "send_message");
+    assertChatNotMovingAway(args.sessionId, "send_message");
     assertPlainPromptText(args);
     // A send is activity from the moment it arrives: the pre-steps below
     // (taking the chat back, mention expansion, lane recovery) await while the
@@ -91362,6 +91883,7 @@ export function createAgentChatService(args: {
     options?: SendMessageOptions,
   ): Promise<void | AgentChatSteerResult> {
     const managed = ensureManagedSession(args.sessionId);
+    checkCloudLaunchKey(args.cloudKeyVersion, managed.session);
     // `/side <question>` from any client (the desktop and iOS composers catch
     // it first; `ade chat send` and SDK hosts reach here) opens the
     // chat's side chat instead of reaching the main chat as text. A chat that
@@ -91373,6 +91895,7 @@ export function createAgentChatService(args: {
       ? parseSideSlashCommand(args.text)
       : null;
     if (sideCommand) {
+      if (args.metadata?.automationRun) throw new AdeExpectedError("Automations cannot open a side chat. Choose a model for a new automation chat.", "user");
       await startSideChat({ sessionId: args.sessionId, text: sideCommand.prompt });
       emitLiveOnlyChatEvent(managed, {
         type: "system_notice",
@@ -92897,6 +93420,7 @@ export function createAgentChatService(args: {
     };
     assertChatRuntimeOwnedHere(steerArgs.sessionId, "steer");
     assertChatNotMovedAway(steerArgs.sessionId, "steer");
+    assertChatNotMovingAway(steerArgs.sessionId, "steer");
     assertNoRerunInFlight(managedSessions.get(steerArgs.sessionId));
     assertPlainPromptText(steerArgs);
     const refuseIfChatEnded = chatEndCheck(managedSessions.get(steerArgs.sessionId));
@@ -92936,6 +93460,11 @@ export function createAgentChatService(args: {
     if (hasTurnStartInFlight(sessionId)) await waitForTurnStartInFlight(sessionId, undefined, sentByUser ? queueClearsAtStart : undefined);
     refuseIfChatEnded();
     const managed = ensureManagedSession(sessionId);
+    if (isAgentOrAutomationSend(expandedArgs)) {
+      const refusal = await spendCap.unattendedRefusal(managed, expandedArgs);
+      refuseIfChatEnded();
+      if (refusal) throw new AdeExpectedError(refusal, "user");
+    }
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     assertContinuityDispatchAllowed(managed);
     // After the last await above: the turn the caller named is still the one.
@@ -94910,13 +95439,9 @@ export function createAgentChatService(args: {
     options?: MessageSessionHostOptions,
   ): Promise<AgentChatMessageSessionResult> => {
     assertChatNotMovedAway(sessionId, movedAwayPathForMessage(metadata));
-    // A delivery DAEX makes (a scheduled wake, a watch, a report, a relay)
-    // waits out a move being sent: written here, it starts a turn the moved
-    // copy never sees, or makes the move read the chat as changed. The
-    // person's own messages and board drags are not held.
-    if (!metadata?.boardMove && !isPersonAuthoredUserMessage(metadata)) {
-      assertChatNotMovingAway(sessionId, movedAwayPathForMessage(metadata));
-    }
+    // A new message still cancels a pending move. Once the snapshot is in
+    // flight, no turn may land only in the copy that is about to be locked.
+    assertChatNotMovingAway(sessionId, movedAwayPathForMessage(metadata));
     const sentByUserField = options?.sentByUser === true ? { sentByUser: true } : {};
     // A guest's draft that the owner sends keeps its guest author: a plain
     // prompt on every route below, not only the ones that check it themselves.
@@ -98044,7 +98569,7 @@ export function createAgentChatService(args: {
           // `thread/resume` has no dynamicTools field; refresh ADE's local
           // handler map while leaving tool registration to the original thread.
           refreshCodexDynamicTools(managed, runtime);
-          const resumeResponse = await resumeCodexThreadFreeingWriter<CodexThreadLifecycleResponse>(managed, runtime, {
+          const resumeResponse = await resumeCodexThreadFreeingWriter(managed, runtime, {
             threadId,
             model: managed.session.model,
             cwd: managed.laneWorktreePath,
@@ -100026,6 +100551,7 @@ export function createAgentChatService(args: {
         && (liveSession?.personalProfile ?? persisted?.personalProfile)
         ? { personalProfile: liveSession?.personalProfile ?? persisted?.personalProfile }
         : {}),
+      ...((liveSession?.inheritedUnattended || persisted?.inheritedUnattended) ? { inheritedUnattended: true as const } : {}),
       automationId: liveSession?.automationId ?? persisted?.automationId ?? null,
       automationRunId: liveSession?.automationRunId ?? persisted?.automationRunId ?? null,
       capabilityMode: liveSession?.capabilityMode ?? persisted?.capabilityMode ?? inferCapabilityMode(provider),
@@ -104796,6 +105322,8 @@ export function createAgentChatService(args: {
     const alreadyTaken = managed.botAskInFlight?.requestId === requestId
       || Boolean(managed.pendingBotAsks?.some((entry) => entry.requestId === requestId));
     if (alreadyTaken) return { accepted: true, requestId, delivery: "live" };
+    const keyBlock = scoutKeyBlock(managed);
+    if (keyBlock) return botAskRefusal("home_offline", keyBlock);
     // A route with no queued ask is one a crash cut off between the two saves
     // below: the resend queues it again rather than answering for nothing.
     const routeKept = Boolean(relay?.pendingFor(sessionId).some((entry) => entry.requestId === requestId));
@@ -105212,6 +105740,8 @@ export function createAgentChatService(args: {
      */
     botId?: BotId | null;
     laneId: string;
+    /** Internal Scout launch only. A model picked with a stored key must keep that route. */
+    credentialId?: string | null;
     modelId?: string | null;
     reasoningEffort?: string | null;
     permissionMode?: AgentChatSession["permissionMode"];
@@ -105323,12 +105853,13 @@ export function createAgentChatService(args: {
       routePrefs: { presetId?: string | null; credentialId?: string | null } | null | undefined,
       explicitModelRef: string | null,
     ) => {
-      const rawPresetId = explicitModelRef ? null : (routePrefs?.presetId?.trim() || null);
+      const explicitKey = args.identityKey === "cto" ? args.credentialId?.trim() : undefined;
+      const rawPresetId = explicitModelRef || explicitKey ? null : (routePrefs?.presetId?.trim() || null);
       const presetTarget = rawPresetId
         ? readPresetLaunchTarget(rawPresetId, resolveMachineAdeDir())
         : null;
       const presetId = presetTarget?.model ? rawPresetId : null;
-      const credentialId = explicitModelRef || presetId ? null : (routePrefs?.credentialId?.trim() || null);
+      const credentialId = explicitKey || (explicitModelRef || presetId ? null : (routePrefs?.credentialId?.trim() || null));
       return { presetId, presetTarget, credentialId };
     };
 
@@ -105444,8 +105975,13 @@ export function createAgentChatService(args: {
           && desiredOnAuto
           && desiredAutoTier !== (managed.session.copilotAutoTier ?? null);
         // A failed reconcile keeps the flag (on disk too): the next try still keeps the carried chain.
-        let reconciled = true;
-        if (!onFallback && (modelDiffers || presetDiffers || credentialDiffers || reasoningDiffers || contextTierDiffers || autoTierDiffers)) {
+        // A passive identity refresh must not tear down a recovery in progress.
+        // Keep the stored key until the next ensure. Explicit picks still go
+        // through the competing-change guard and report that they didn't apply.
+        const deferKeyRemoval = credentialDiffers && !desiredCredentialId && !explicitModel
+          && !modelDiffers && !presetDiffers && continuityRecoveryInFlight.has(managed.session.id);
+        let reconciled = !deferKeyRemoval;
+        if (!deferKeyRemoval && !onFallback && (modelDiffers || presetDiffers || credentialDiffers || reasoningDiffers || contextTierDiffers || autoTierDiffers)) {
           try {
             const clearingCredential = credentialDiffers && !desiredCredentialId && Boolean(managed.session.credentialId);
             const clearingPresetWithoutModel = presetDiffers && !desiredPresetId && !desiredModelId;
@@ -105470,6 +106006,9 @@ export function createAgentChatService(args: {
               ...(clearingCredential ? { clearCredential: true } : {}),
             });
           } catch (error) {
+            // A rejected key selection must not leave a caller sending work
+            // on the previous account after a seemingly successful ensure.
+            if (desiredCredentialId || credentialDiffers) throw error;
             reconciled = false;
             logger.warn("agent_chat.cto_model_reconcile_failed", {
               sessionId: managed.session.id,
@@ -105547,6 +106086,10 @@ export function createAgentChatService(args: {
       throw new Error(ctoLiveRedirectRefusal("Pick one in CTO settings.", newChatScope));
     }
 
+    if (preferredCredentialId === DEFAULT_API_CREDENTIAL_ID && isProviderInstanceProvider(provider)) {
+      const refusal = nativeKeyRefusal(provider);
+      if (refusal) throw new AdeExpectedError(refusal, "user");
+    }
     const preferredModel = preferredPresetTarget?.model?.trim()
       || (typeof pref?.model === "string" && pref.model.trim().length ? pref.model.trim() : "")
       || fallbackModelForProvider(provider);
@@ -105828,10 +106371,15 @@ export function createAgentChatService(args: {
     providerSetUpHere: async (provider) => (await readProviderModelsHere(provider)).length > 0,
     async unattendedTargetRefusal(managed, target) {
       const { provider, presetId } = target;
-      if (!isProviderInstanceProvider(provider) || !isUnattendedSession(managed.session, lookupChatAncestor)) return null;
+      if (!isProviderInstanceProvider(provider)) return null;
       // A model-only move leaves the preset but keeps a key on the same provider.
       const credentialId = presetId ? undefined : target.credentialId
         || (provider === managed.session.provider ? managed.session.credentialId : undefined);
+      if (isAdeCloudComputer()) {
+        const refusal = await cloudSubscriptionRefusal(provider, presetId ?? "", credentialId ?? "", target.instanceId);
+        if (refusal) return refusal;
+      }
+      if (isLocalScoutChat(managed.session, !isAdeCloudComputer()) || !isUnattendedSession(managed.session, lookupChatAncestor)) return null;
       const plan = presetId || credentialId ? resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false }) : null;
       if (plan?.status === "unsupported") return plan.unsupported;
       const instance = getMachineProviderInstanceStore().resolve(provider, plan?.instanceId ?? target.instanceId).instance;
@@ -111459,6 +112007,16 @@ export function createAgentChatService(args: {
       ? foldedCursorFast.configValues ?? null
       : requestedCursorConfigValuesArg;
     const managed = ensureManagedSession(sessionId);
+    if (update.cloudApiKey !== undefined) {
+      if (!isAdeCloudComputer() || !modelId || requestedPresetIdArg !== null || runtimeActor?.kind === "agent"
+        || isUnattendedSession(managed.session) || !isProviderInstanceProvider(update.cloudApiKey)) {
+        throw new AdeExpectedError("Select an API key for a regular Cloud chat and model.", "user");
+      }
+      if (update.cloudKeyVersion === undefined) {
+        throw new AdeExpectedError("Choose the Cloud API key again before sending.", "user");
+      }
+      policy = { ...policy, credentialId: DEFAULT_API_CREDENTIAL_ID };
+    }
     const updateNumber = policy.updateNumber ?? ++sessionUpdates;
     const newest = newestUpdateOf.get(managed) ?? { model: 0, access: { update: 0, to: "" }, fields: new Map() };
     newestUpdateOf.set(managed, newest);
@@ -111576,7 +112134,7 @@ export function createAgentChatService(args: {
     // Every check the model switch and the server replacement make runs here,
     // before either commits anything: a refused update must leave the old
     // servers, the old reports, and a live runtime exactly as they were.
-    let requestedModel: {
+    type RequestedModel = {
       /** Null for a preset's model that ADE files under another provider (DeepSeek in Claude Code). */
       descriptor: ModelDescriptor | null;
       nextProvider: AgentChatProvider;
@@ -111584,7 +112142,30 @@ export function createAgentChatService(args: {
       presetId?: string;
       /** A preset's model as its launch names it, when the chat moves onto that preset. */
       launchModel?: string;
-    } | null = null;
+    };
+    let requestedModel: RequestedModel | null = null;
+    const instanceForModelSwitch = (provider: AgentChatProvider) => (isProviderInstanceProvider(provider)
+      ? policy.instanceId?.trim() || parkedThreadAccountFor(managed, provider) || undefined
+      : undefined) ?? currentDefaultInstanceId(provider);
+    const switchRoute = (target: RequestedModel | null) => {
+      // Preflight and teardown must agree on which key or preset stays.
+      const providerChanged = Boolean(target && managed.session.provider !== target.nextProvider);
+      const sameModel = !target || (target.descriptor
+        ? managed.session.modelId === target.descriptor.id
+        : managed.session.model === target.nextModel);
+      const route = launchRouteTransition({
+        currentPresetId: managed.session.presetId?.trim() || null,
+        hasCredential: Boolean(managed.session.credentialId?.trim()),
+        nextPresetId: target?.presetId ?? null,
+        explicitLeave: requestedPresetIdArg === null,
+        sameModel,
+        providerChanged,
+        previouslyLeft: managed.leftLaunchRoute,
+      });
+      const restoredCredentialId = policy.credentialId?.trim();
+      const clearingCredential = policy.clearCredential === true && Boolean(managed.session.credentialId?.trim());
+      return { providerChanged, sameModel, route, restoredCredentialId, clearingCredential };
+    };
     if (requestedPreset || modelId !== undefined) {
       const turnBefore = lastTurnStartedAtBySession.get(sessionId);
       const busyBefore = runtimeMidTurn(managed);
@@ -111612,6 +112193,38 @@ export function createAgentChatService(args: {
           credentialId: policy.clearCredential === true ? null : policy.credentialId,
           leavesPreset: requestedPresetIdArg === null,
         });
+      }
+      // The send gate alone is too late: switching parks the source thread,
+      // drops its fallback chain and publishes a handoff before the first send.
+      // Check the destination while the source is intact, inside the same
+      // concurrency guards as model discovery.
+      const target = requestedModel.nextProvider;
+      if (update.cloudApiKey && target !== update.cloudApiKey) {
+        throw new AdeExpectedError("The model changed. Select its API key again.", "user");
+      }
+      if ((managed.session.identityKey === "cto" || update.cloudApiKey) && policy.credentialId === DEFAULT_API_CREDENTIAL_ID && isProviderInstanceProvider(target)) {
+        const refusal = nativeKeyRefusal(target);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+      }
+      if (update.cloudApiKey) checkCloudLaunchKey(update.cloudKeyVersion, { provider: target, credentialId: policy.credentialId });
+      if ((target === "claude" || target === "codex") && isAdeCloudComputer()) {
+        const { providerChanged, sameModel, route, restoredCredentialId, clearingCredential } = switchRoute(requestedModel);
+        if (providerChanged || !sameModel || route.joinsPreset || route.leavesPreset || clearingCredential || restoredCredentialId) {
+          const instance = () => providerChanged ? instanceForModelSwitch(target) : managed.session.instanceId;
+          const account = instance();
+          const sourceProvider = managed.session.provider;
+          const sourceModel = managed.session.modelId;
+          const preset = requestedModel.presetId || (route.leavesPreset ? "" : presetNow());
+          const credential = preset ? "" : restoredCredentialId || (route.leavesCredential || clearingCredential ? "" : credentialNow());
+          const refusal = await cloudSubscriptionRefusal(target, preset, credential, account);
+          refuseIfChatEnded();
+          assertExpectedFallbackChain();
+          if (refusal) throw new AdeExpectedError(refusal, "user");
+          if (sourceProvider !== managed.session.provider || sourceModel !== managed.session.modelId
+            || account !== instance() || presetBefore !== presetNow() || credentialBefore !== credentialNow()) {
+            throw new AdeExpectedError("The account changed while checking the model. Choose the model again.", "user");
+          }
+        }
       }
       // Both can wait for a list of models, and all of these can happen in that time.
       refuseIfChatEnded();
@@ -111749,23 +112362,7 @@ export function createAgentChatService(args: {
     // change overtook it (the checks above can wait on the Cursor SDK).
     assertExpectedFallbackChain();
 
-    // Use the same route decision for the consent check and the eventual
-    // runtime teardown. A saved key or preset can stay on the current route.
-    const providerChanged = Boolean(requestedModel && managed.session.provider !== requestedModel.nextProvider);
-    const sameModel = !requestedModel || (requestedModel.descriptor
-      ? managed.session.modelId === requestedModel.descriptor.id
-      : managed.session.model === requestedModel.nextModel);
-    const route = launchRouteTransition({
-      currentPresetId: managed.session.presetId?.trim() || null,
-      hasCredential: Boolean(managed.session.credentialId?.trim()),
-      nextPresetId: requestedModel?.presetId ?? null,
-      explicitLeave: requestedPresetIdArg === null,
-      sameModel,
-      providerChanged,
-      previouslyLeft: managed.leftLaunchRoute,
-    });
-    const restoredCredentialId = policy.credentialId?.trim();
-    const clearingCredential = policy.clearCredential === true && Boolean(managed.session.credentialId?.trim());
+    const { providerChanged, sameModel, route, restoredCredentialId, clearingCredential } = switchRoute(requestedModel);
     // Resume a dormant conversation on its old model before asking Copilot
     // to change it. Opening it directly on the new one skips the consent step.
     const editsCopilot = managed.session.provider === "copilot"
@@ -111957,9 +112554,7 @@ export function createAgentChatService(args: {
         // (a fallback step may name the account it runs on).
         // Back on a provider whose thread the chat kept: the account that
         // thread lives in, so the move back can resume it.
-        const nextInstanceId = (isProviderInstanceProvider(nextProvider)
-          ? policy.instanceId?.trim() || parkedThreadAccountFor(managed, nextProvider) || undefined
-          : undefined) ?? currentDefaultInstanceId(nextProvider);
+        const nextInstanceId = instanceForModelSwitch(nextProvider);
         if (nextInstanceId) managed.session.instanceId = nextInstanceId;
         else delete managed.session.instanceId;
         modelHandoff = {
@@ -111970,6 +112565,7 @@ export function createAgentChatService(args: {
         };
       }
 
+      if (restoredCredentialId && !managed.session.presetId) delete managed.session.instanceId;
       const previousCodexRuntime = managed.runtime?.kind === "codex" ? managed.runtime : null;
       // A preset or stored API key brings its own endpoint and environment, so
       // moving onto or off one needs a new process, never an in-place model change.
@@ -112073,6 +112669,9 @@ export function createAgentChatService(args: {
       //   no replay).
       const freshThread = providerChanged
         || (joinsPreset && descriptor === null)
+        // Claude credential routes use a different CLAUDE_CONFIG_DIR. Never
+        // resume a UUID from the old home or preserve its recovery blocker.
+        || (previousProvider === "claude" && launchRouteChanged)
         || (previousProvider === "codex" && !liveCodexSettings && launchRouteChanged);
       if (freshThread) {
         // Every provider's thread pointer goes, in memory and on disk: the
@@ -114580,20 +115179,21 @@ export function createAgentChatService(args: {
       // answers that with an error, not an empty list.
       const childSessionId = [normalizedAgentId, normalizedTaskId]
         .find((id): id is string => Boolean(id && OPENCODE_SESSION_ID_PATTERN.test(id)));
-      if (!childSessionId) return [];
+      if (!childSessionId || signal?.aborted) return [];
       try {
         return await withOpenCodeClient(managed, async (client) => {
           const wanted = (normalizedOffset ?? 0) + (normalizedLimit ?? 500);
           const messages: Awaited<ReturnType<typeof client.message.list>>["data"] = [];
           let cursor: string | undefined;
           do {
-            if (signal?.aborted) break;
+            if (signal?.aborted) return [];
             // A cursor carries its own order; OpenCode refuses the pair.
             const page = await client.message.list({
               sessionID: childSessionId,
               limit: 100,
               ...(cursor ? { cursor } : { order: "asc" as const }),
-            });
+            }, signal ? { signal } : undefined);
+            if (signal?.aborted) return [];
             messages.push(...page.data);
             cursor = page.cursor.next ?? undefined;
           } while (cursor && messages.length < wanted);
@@ -114602,6 +115202,12 @@ export function createAgentChatService(args: {
           return normalizedLimit !== undefined ? sliced.slice(0, normalizedLimit) : sliced;
         });
       } catch (error) {
+        // The SDK wraps fetch cancellation in a transport error. Keep unrelated
+        // failures visible even if the caller cancelled at the same time.
+        if (signal?.aborted) {
+          const cause = error instanceof Error ? error.cause : undefined;
+          if (error === signal.reason || cause === signal.reason || isAbortRelatedError(error) || isAbortRelatedError(cause)) return [];
+        }
         const message = error instanceof Error ? error.message : String(error);
         throw new Error(`OpenCode messages failed for ${childSessionId}: ${message}`);
       }
@@ -116671,7 +117277,11 @@ export function createAgentChatService(args: {
     if (diskDecision && !diskDecision.allowed) throw new Error(diskDecision.message);
     const refusedTurn = turnStartRefusal?.() ?? null;
     if (refusedTurn) throw new Error(refusedTurn);
-    // A rerun is a new turn: the spend cap is asked as for a send.
+    // Check the prior message's origin before retracting its history. A
+    // refusal must leave the old turn intact and never append a duplicate.
+    const rerunRefusal = await launchRouteBlockReason(managed, resend.metadata)
+      ?? await spendCap.unattendedRefusal(managed, resend);
+    if (rerunRefusal) throw new AdeExpectedError(rerunRefusal, "user");
     const capRefusal = await spendCap.refuse(managed, null);
     if (capRefusal) throw new Error(capRefusal);
     assertContinuityDispatchAllowed(managed);
@@ -116804,6 +117414,7 @@ export function createAgentChatService(args: {
     text,
     displayText,
     metadata,
+    runtimeActor,
     attachments = [],
     contextAttachments = [],
     reasoningEffort,
@@ -116819,6 +117430,7 @@ export function createAgentChatService(args: {
     onDispatched?: () => void;
   }): Promise<AgentChatBackgroundTurnResult> => {
     assertChatNotMovedAway(sessionId, "run_session_turn");
+    assertChatNotMovingAway(sessionId, "run_session_turn");
     const trimmed = text.trim();
     const cli = readTrackedCliRow(sessionId)?.row;
     if (cli) {
@@ -116971,9 +117583,14 @@ export function createAgentChatService(args: {
       // early enough. Failures are already swallowed inside the refresh — a
       // slow PR round-trip must not be able to fail the turn.
       void prepareCtoTurnContext(sessionId)
-        .then(() => {
-          // A limit can run out during the refresh; that turn is already over.
+        .then(async () => {
+          // Background turns skip the ordinary send path. Check their actual
+          // route after registering the collector so Stop and shutdown win.
           if (sessionTurnCollectors.get(sessionId) !== collector) return;
+          const refusal = await launchRouteBlockReason(managed, metadata)
+            ?? await spendCap.unattendedRefusal(managed, { text, metadata, runtimeActor });
+          if (sessionTurnCollectors.get(sessionId) !== collector) return;
+          if (refusal) throw new AdeExpectedError(refusal, "user");
           return executePreparedSendMessage(prepared);
         })
         .catch((error) => {
@@ -117564,7 +118181,7 @@ export function createAgentChatService(args: {
           { allowDefault: !presetTiers?.length, tiers: presetTiers },
         );
         managed.session.reasoningEffort = resumeReasoningEffort;
-        const resumeResponse = await resumeCodexThreadFreeingWriter<CodexThreadLifecycleResponse>(managed, runtime, {
+        const resumeResponse = await resumeCodexThreadFreeingWriter(managed, runtime, {
           threadId,
           model: managed.session.model,
           cwd: managed.laneWorktreePath,
@@ -118951,10 +119568,27 @@ ${schedule.prompt}`
     describeModel: (modelId) => {
       const descriptor = getModelById(modelId);
       if (!descriptor) return null;
+      const provider = resolveProviderGroupForModel(descriptor);
+      // A Cursor registry id alone produces a synthetic descriptor without
+      // the SDK parameters. Use the actual model list the person picked from.
+      if (provider === "cursor") {
+        const sdk = cursorModelForMention(descriptor.providerModelId || descriptor.shortId);
+        if (sdk) return {
+          displayName: sdk.displayName || descriptor.displayName,
+          provider,
+          reasoningTiers: sdk.reasoningTiers ?? [],
+        };
+      }
+      const listed = providerModelReads.generation === providerModelsGeneration()
+        ? (provider === "cursor" ? ["cursor:sdk", "cursor:all"] : [provider])
+          .map(key => providerModelReads.models.get(key)?.find(row => row.id === modelId || row.modelId === modelId))
+          .find(row => row && (provider !== "cursor" || row.cursorAvailability?.sdk))
+        : null;
       return {
-        displayName: descriptor.displayName,
-        provider: resolveProviderGroupForModel(descriptor),
-        reasoningTiers: descriptor.reasoningTiers ?? [],
+        displayName: listed?.displayName || descriptor.displayName,
+        provider,
+        reasoningTiers: listed?.reasoningEfforts?.map(option => option.effort)
+          ?? descriptor.reasoningTiers ?? (provider === "cursor" ? null : []),
       };
     },
   });
@@ -119747,6 +120381,79 @@ ${schedule.prompt}`
     recoverExternalChatSession,
     repairRecoveredMessages,
     launchHeadless,
+    // The original chat may belong to another provider or a rejected key.
+    // Fetch its transcript on the owning host, never from the renderer window
+    // (which may show only the last page). No provider process runs to read it.
+    resolveCliChatHistory: ({ sessionId, laneId, modelId }: {
+      sessionId: string; laneId: string; modelId?: string | null;
+    }): string => {
+      assertChatNotMovedAway(sessionId, "turn_recovery");
+      assertChatNotMovingAway(sessionId, "turn_recovery");
+      const managed = ensureManagedSession(sessionId);
+      const chat = managed.session;
+      if (chat.laneId !== laneId || managed.deleted || chat.identityKey || chat.automationId || chat.automationRunId
+        || (chat.surface ?? "work") !== "work" || isChatBusyForWake(sessionId) || hasOpenQuestion(managed)
+        || managed.awaitingInputAtLoad || continuityRecoveryInFlight.has(sessionId)) {
+        throw new AdeExpectedError("Choose an idle Work chat in this lane before starting a CLI with its history.", "user");
+      }
+      const model = modelId ? getModelById(modelId) ?? resolveModelAlias(modelId) : null;
+      const replay = buildFittedTranscriptReplay(
+        readTranscriptEnvelopes(managed, { includeBuffered: true }),
+        model?.contextWindow,
+        { maxUtf8Bytes: 64 * 1024 },
+        compactReplayOptions(sessionId),
+      );
+      if (!replay.text.trim() || !replay.keptTurnCount) {
+        throw new AdeExpectedError("No saved conversation could be included. Start a CLI with a message instead.", "user");
+      }
+      return replay.text;
+    },
+    resolveNativeCliChat: async ({ sessionId, provider, laneId, instanceId, mode }: {
+      sessionId: string; provider: string; laneId: string; instanceId: string; mode: "resume" | "fork";
+    }): Promise<string> => {
+      const source = () => {
+        assertChatNotMovedAway(sessionId, "turn_recovery");
+        assertChatNotMovingAway(sessionId, "turn_recovery");
+        const managed = ensureManagedSession(sessionId);
+        const chat = managed.session;
+        if ((provider !== "claude" && provider !== "codex") || chat.provider !== provider || chat.laneId !== laneId
+          || (chat.instanceId || provider) !== instanceId || chat.credentialId || chat.presetId || managed.deleted
+          || chat.identityKey || chat.automationId || chat.automationRunId || chat.orchestrationParentSessionId
+          || chat.launchedBySessionId || (chat.surface ?? "work") !== "work" || isChatBusyForWake(sessionId)
+          || hasOpenQuestion(managed) || managed.awaitingInputAtLoad || continuityRecoveryInFlight.has(sessionId)
+          || chat.continuityRecovery?.state === "required") {
+          throw new Error("Resume or fork an idle Work chat on its original computer and account.");
+        }
+        if (hasPendingProviderReplay(managed)) {
+          throw new AdeExpectedError("The CLI session is missing some messages. Start with chat history instead.", "user");
+        }
+        const id = savedProviderThread(managed)?.ref;
+        const home = cliMoveConfigHome(provider, instanceId);
+        if (!home || !id || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)
+          || !(provider === "claude"
+            ? fs.existsSync(path.join(home, "projects", claudeProjectSlugForCwd(managed.laneWorktreePath), id + ".jsonl"))
+            : findCodexRolloutPathBySessionId(id, { logger, env: { CODEX_HOME: home } }))) {
+          throw new Error("This account has no saved CLI history for the chat. Start with chat history instead.");
+        }
+        return { managed, id };
+      };
+      const { managed, id } = source();
+      if (mode === "resume") {
+        // A shared Codex server releases its writer asynchronously. Wait for
+        // the same confirmation as a chat reattach, then recheck the source
+        // in case someone resumed, moved, or changed it in the meantime.
+        if (managed.runtime) teardownRuntime(managed, "pool_compaction");
+        const release = codexHostReleases.get(sessionId);
+        if (release) {
+          await release;
+          const current = source();
+          if (current.managed !== managed || current.id !== id || current.managed.runtime) {
+            throw new AdeExpectedError("The chat changed while the CLI was starting. Review it and try again.", "user");
+          }
+        }
+      }
+      return id;
+    },
     /** The account a new CLI session starts on when none is named; see `pickNewSessionAccount`. */
     pickNewCliSessionAccount: (provider: string, modelId?: string | null) =>
       pickNewSessionAccount(provider, modelId, "cli.account_balance_pick"),
@@ -119791,6 +120498,50 @@ ${schedule.prompt}`
     acceptCrossMachineHandoff,
     markCrossMachineHandoff,
     // ADE Cloud fork-continue restore (marked block above).
+    // The restore service moves the account copy before creating the new
+    // thread. Check the receiving host before it takes ownership.
+    async preflightSavedCloudCli(tool: string, saved: CliSessionRoute | undefined, capsule: AgentChatCrossMachineHandoffCapsule | null) {
+      const { provider, route, inheritedUnattended } = savedCliSignIn(tool, saved, capsule);
+      await checkSavedCliRoute(provider, route);
+      if (inheritedUnattended) {
+        const block = await unattendedHandoffRefusal(provider, projectRoot, route);
+        if (block) throw new AdeExpectedError(block, "user");
+      }
+    },
+    async preflightSavedCloudChat(modelId: string, route: { presetId?: string; credentialId?: string; requiresLocalKey?: true; inheritedUnattended?: true } = {}) {
+      const descriptor = getModelById(modelId) ?? resolveModelAlias(modelId);
+      if (!descriptor || descriptor.deprecated) {
+        throw new Error(`This chat's model '${modelId}' is not available on this computer.`);
+      }
+      const provider = resolveProviderGroupForModel(descriptor);
+      const presetId = route.presetId?.trim() ?? "";
+      const credentialId = route.credentialId?.trim() ?? "";
+      if (route.requiresLocalKey || (presetId && credentialId) || (credentialId && credentialId !== DEFAULT_API_CREDENTIAL_ID)) {
+        throw new AdeExpectedError("Choose a key for this computer before moving this chat.", "user");
+      }
+      await requireSharedRestoreKey(provider, presetId, credentialId);
+      if (route.inheritedUnattended) {
+        const block = await unattendedHandoffRefusal(provider, projectRoot, { presetId, credentialId });
+        if (block) throw new AdeExpectedError(block, "user");
+      }
+      if (credentialId && provider === "antigravity") {
+        const key = newChatKeySummary("antigravity-gemini");
+        if (key?.source !== "store" || key.rejectedAt || key.baseUrl) {
+          throw new AdeExpectedError("The selected Gemini API key is unavailable. Test or replace it first.", "user");
+        }
+        return;
+      }
+      if (presetId || credentialId) {
+        const plan = resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false });
+        if (plan?.status !== "ready" || plan.provider !== provider) {
+          throw new AdeExpectedError(`The chat's ${presetId ? "custom provider" : "API key"} isn't available on this computer. Check Provider settings or choose another model.`, "user");
+        }
+      }
+      const refusal = credentialId && (provider === "claude" || provider === "codex")
+        ? nativeKeyRefusal(provider)
+        : await cloudSubscriptionRefusal(provider, presetId, credentialId);
+      if (refusal) throw new AdeExpectedError(refusal, "user");
+    },
     restoreSavedCloudChat,
     /**
      * A chat's whole transcript from its file, oldest first (a plain chat made
@@ -120813,6 +121564,13 @@ ${schedule.prompt}`
      * skipped there. Null when the chat has not had a turn here.
      */
     remoteTurnIdOf: (sessionId: string): string | null => lastTurnStartedAtBySession.get(sessionId) ?? null,
+    /** Include tracked CLI descendants, including callers from another machine. */
+    isUnattendedCaller: (sessionId: string): boolean => {
+      if (externalChatContext(sessionId)?.inheritedUnattended) return true;
+      const row = sessionService.get(sessionId);
+      if (row?.inheritedUnattended || row?.resumeMetadata?.inheritedUnattended) return true;
+      return isUnattendedActor({ kind: "agent", chatSessionId: sessionId });
+    },
     /**
      * The permission level a chat in this service runs at, or null when it is
      * not one of this service's chats. The brain records it for a child it

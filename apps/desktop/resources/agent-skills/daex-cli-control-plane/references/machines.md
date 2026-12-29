@@ -93,6 +93,10 @@ daex chat move --retry <batch-id>                     # resume remaining items i
 - `--to` names where the chat goes; the command runs on this machine.
   Brief by default; `--fork` carries full history (same provider only).
   Don't add `--to` to `--cancel`/`--retry`/`--options`; it is refused.
+- On DAEX Cloud a Claude or ChatGPT/Codex subscription runs only as a CLI
+  session (DAEX's rule, see **daex-cloud**). Move a subscription chat there
+  only as a CLI session; for an SDK chat, pick an API key route or another
+  model, or move it to one of the person's own computers.
 - Moving your own chat or a descendant you started needs no approval, at any
   permission level. Moving another chat always needs the person's approval,
   including when that chat is full-auto. The moved chat runs there at its own

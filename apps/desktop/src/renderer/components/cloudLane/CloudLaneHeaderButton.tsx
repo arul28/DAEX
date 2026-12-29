@@ -12,6 +12,7 @@ import { navigateToAppTarget } from "../../lib/openExternal";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog } from "../ui/dialog/confirm";
 import {
+  adeCloudLaneComputerForMachine,
   cloudLaneIndexFresh,
   forgetCloudLaneComputer,
   useAdeCloudLaneComputers,
@@ -135,6 +136,19 @@ function CloudPillCluster({
 }
 
 /**
+ * The DAEX Cloud computer a chat or CLI session runs on: its lane's, else the
+ * one its own binding names. A chat an agent started can sit in a lane the
+ * account's list doesn't name (a computer lists one lane), and it runs there
+ * all the same. A chat with no lane has no pill of its own.
+ */
+function useSessionCloudComputer(laneId: string | null, binding: OpenProjectBinding | null): AdeCloudLaneComputer | null {
+  const laneComputer = useCloudLaneComputer(laneId);
+  const { computers } = useAdeCloudLaneComputers();
+  if (laneComputer || !laneId || binding?.kind !== "remote") return laneComputer;
+  return adeCloudLaneComputerForMachine({ hostname: binding.hostname, targetId: binding.targetId }, computers);
+}
+
+/**
  * A cloud lane's (or borrowed runner's, or scout's) chat header: one Dusk
  * status pill per live cloud computer ("Linux · Awake", "Mac · borrowed · On"),
  * with an amber or red dot while idle cleanup plans to delete it. Opens the
@@ -159,7 +173,9 @@ export function CloudLaneHeaderButton({
   pulseWhenWaking?: boolean;
   trackedCli?: boolean;
 }) {
-  const laneComputer = useCloudLaneComputer(laneId);
+  const scope = useChatRuntimeScope();
+  // Only an open chat's or session's own computer: a draft (no chat id) runs where its picker says.
+  const laneComputer = useSessionCloudComputer(laneId, runnerChatId && !scope.computerGone ? scope.binding : null);
   const own: OwnCloudPillSubject | null = laneComputer
     ? {
         kind: "lane",
@@ -404,9 +420,9 @@ function CloudLaneAwakeWatch({ awake, online }: { awake: boolean; online: boolea
 
 export function SessionCloudLaneButton({ session, runtimePin, pulseWhenWaking }: { pulseWhenWaking?: boolean; session: Pick<TerminalSessionSummary, "id" | "laneId" | "status" | "toolType"> & Partial<Pick<TerminalSessionSummary, "tracked">>; runtimePin: OpenProjectBinding | null }) {
   const laneId = session.laneId ?? null;
-  const computer = useCloudLaneComputer(laneId);
-  const borrowed = useCloudRunnersForSession(session.id, laneId);
   const boundBinding = useAppStore((state) => state.projectBinding);
+  const computer = useSessionCloudComputer(laneId, runtimePin ?? boundBinding);
+  const borrowed = useCloudRunnersForSession(session.id, laneId);
   if (!computer && !borrowed.length) return null;
   return (
     <ChatRuntimeScopeProvider pin={runtimePin} binding={runtimePin ?? boundBinding} laneId={laneId} sessionId={null}>

@@ -32,7 +32,10 @@ const cloudInstanceIdOf = (env: NodeJS.ProcessEnv): string => (env.DAEX_CLOUD_IN
 /** Whether this ADE runs on an ADE Cloud computer (the machine template sets the variable): a Linux one or a Mac. */
 export function isAdeCloudComputer(env: NodeJS.ProcessEnv = process.env): boolean {
   const id = cloudInstanceIdOf(env);
-  return /^[a-z0-9]{10}$/.test(id) || isCloudMacInstanceId(id);
+  // On older images the host marker can arrive before the instance marker.
+  // A Cloud start must never be classified as a personal machine in between.
+  return /^[a-z0-9]{10}$/.test(id) || isCloudMacInstanceId(id)
+    || /^cloud:[^\s:]+$/.test(env.ADE_HOST_INSTANCE_ID?.trim() ?? "");
 }
 
 /** Whether this ADE runs on a DAEX Cloud Mac (its drive's `boot.sh` sets the id). */

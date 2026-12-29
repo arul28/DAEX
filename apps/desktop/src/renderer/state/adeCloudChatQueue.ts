@@ -375,6 +375,8 @@ export type SavedChatQueueSend = (location: SavedChatQueueTarget, args: AgentCha
 export const sendThroughAdeCloudQueue: SavedChatQueueSend = async (location, args) => {
   const send = window.ade?.cloud?.sendChatMessage;
   if (!send) return "unsupported";
+  // The queue has no key revision field. Keep the check on the direct send.
+  if (args.cloudKeyVersion !== undefined) return "unsupported";
   // Files go with a direct send: the queue takes text only from here.
   if ((args.attachments?.length ?? 0) > 0 || (args.contextAttachments?.length ?? 0) > 0) return "unsupported";
   // So do thread comments: the host adds them to the message, and a queued

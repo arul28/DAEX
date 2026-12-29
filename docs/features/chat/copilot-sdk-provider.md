@@ -34,7 +34,7 @@ renderer or iOS.
 | `apps/desktop/src/main/services/ai/copilotSdkLoader.ts` | Loads the SDK inside the worker only. |
 | `apps/desktop/src/main/services/ai/copilotAccountAuth.ts`, `copilotAccountConfig.ts` | Multi-account GitHub OAuth resolver (`DAEX for Copilot` + 1-click reuse of `DAEX for GitHub`), machine default selection, Fine-Grained PAT fallback. |
 | `apps/desktop/src/shared/github/copilotAccountClient.ts` | Isomorphic client for `/github/copilot/*` with in-memory token cache (> 62 min floor for SDK `tokenProvider`). |
-| `apps/account-directory/src/copilotGithub/` | Multi-account D1 grants (`0173_copilot_github_accounts.sql`), PKCE OAuth routes, 75-min refresh margin, server-side `WhereScope` + `kept_separate` enforcement. |
+| `apps/account-directory/src/copilotGithub/` | Multi-account D1 grants (`0174_copilot_github_accounts.sql`), PKCE OAuth routes, 75-min refresh margin, server-side `WhereScope` + `kept_separate` enforcement. |
 | `apps/desktop/src/main/services/ai/providerConnectionStatus.ts` (`buildCopilotConnection`) | Settings/availability status from the SDK's live sign-in check. |
 | `apps/desktop/src/main/services/ai/providerTaskRunner.ts` | One-shot tasks (titles, summaries) on a utility session. |
 | `apps/desktop/src/main/services/usage/extraProviderQuota.ts`, `providerQuotaParsers.ts` | Premium-request quota. |

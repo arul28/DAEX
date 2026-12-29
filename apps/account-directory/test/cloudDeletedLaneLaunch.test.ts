@@ -19,7 +19,7 @@ const start = {
   sizeId: "small",
   project: { origin: "https://github.com/Acme/Widgets.git" },
   lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix the login page" },
-  chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix the login page." },
+  chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix the login page." },
 };
 /** An npm install that still runs in the background. */
 const SETUP = [{ id: "environment", label: "Set up", status: "running" }];

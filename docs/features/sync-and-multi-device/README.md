@@ -424,7 +424,7 @@ together.
 | Source code | Git | Desktop peers |
 | Shared scaffold (`.ade/.gitignore`, templates, `.ade/workflows/linear/**`) | Git | Desktop peers |
 | Account settings (launch defaults, quick slots, new-lane defaults, lane templates, lane rules, CTO home, automation rules) | Account settings store via the push relay, last writer wins per key; lane templates of two computers are joined by template (`laneTemplateRow.ts`), and those that don't fit in 16,000 characters stay on their computer with a notice | Every signed-in client |
-| Passwords and provider API keys | Account vault via the push relay; never readable from a browser | Every computer; iPhone through its own routes |
+| Passwords and provider API keys | Account vault via the push relay; never readable from a browser | Passwords on every computer; a provider API key only where its route allows (no machine-wide projection); iPhone through its own routes |
 | Cloud lanes' chats, CLI copies, Git summaries | Account server | Every client, no computer awake |
 | `local.yaml`, `local.secret.yaml` (in DAEX's home) | Never as files; most keys of `local.yaml` are account settings | — |
 | Worktrees, PTYs, caches, transcripts, artifacts, sockets, machine secrets | Never | — |

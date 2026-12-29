@@ -326,6 +326,20 @@ describe("OpenCode shared server idle window", () => {
   const acquire = (key: string, oneOff: boolean) =>
     acquireOpenCodeServer({ profile: { key, isolated: false, shared: true }, ownerKind: "auth", oneOff });
 
+  it("honors immediate shutdown after the last concurrent use, including a failed read", async () => {
+    const lease = await startServer("in-flight", false);
+    let finish!: () => void;
+    const pending = lease.withClient(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const other = lease.withClient(async () => { throw new Error("read failed"); });
+    lease.release({ stopIfUnused: true });
+    await expect(other).rejects.toThrow("read failed");
+    expect(lease.isAlive()).toBe(true);
+    expect(lease.withClient(async () => 1)).toBeNull();
+    finish();
+    await pending;
+    expect(lease.isAlive()).toBe(false);
+  });
+
   it("stops a server only one-off work used soon, but not before a login renewal can land", async () => {
     const lease = await startServer("one-off", true);
     vi.useFakeTimers();

@@ -1238,6 +1238,13 @@ function safeParams(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
+/** CLI launches without a parent slot still inherit the caller's billing restrictions. */
+function launchesCli(method: string, params: Record<string, unknown>, action: Record<string, unknown> | null): boolean {
+  return method === "pty.create" || params.name === "spawn_agent"
+    || (action?.domain === "pty" && action.action === "create")
+    || (action?.domain === "chat" && (action.action === "startLaunch" || action.action === "launchCli"));
+}
+
 /** Which sign-in an account action belongs to, for the sign-in funnel. */
 const SIGN_IN_SOURCE_BY_ACTION: Readonly<Record<string, "browser" | "device_code">> = {
   startLogin: "browser",
@@ -2892,6 +2899,7 @@ export function createMultiProjectRpcRequestHandler(
         machineKey: typeof claim.machineKey === "string" ? claim.machineKey.trim().slice(0, 200) || null : null,
         machineName: typeof claim.machineName === "string" ? claim.machineName.trim().slice(0, 120) || null : null,
         permissionLevel: readPermissionLevel(claim.permissionLevel),
+        ...(claim.inheritedUnattended === true ? { inheritedUnattended: true } : {}),
         childReportMode: readLeadChildReportMode(claim.childReportMode),
       });
       // The latest turn it called in, for `release_remote_work_devices`.
@@ -6510,6 +6518,12 @@ export function createMultiProjectRpcRequestHandler(
             return await runUnwatchGroups(remoteUnwatchRepoOwnerGroups, () => scope);
           }
         }
+        // A tracked CLI can also delegate. It lives in a project session row,
+        // outside the chat directory. Do not open a project for unrelated calls.
+        const launchesAgent = parentSlot || launchesCli(forwardMethod, forwardParams, forwardedAction);
+        const callerRuntime = callerChat && launchesAgent
+          ? located?.runtime ?? callerRuntimeForWorkGroup ?? await locateSessionRuntime(callerChat)
+          : null;
         const outbound: MachineCallRequest = {
           machine,
           scope: effectiveScope,
@@ -6517,6 +6531,7 @@ export function createMultiProjectRpcRequestHandler(
           params: forwardParams,
           caller: {
             chatSessionId: effectiveCallerChat,
+            ...(callerChat && callerRuntime?.agentChatService?.isUnattendedCaller?.(callerChat) ? { inheritedUnattended: true } : {}),
             permissionLevel: located?.runtime.agentChatService?.permissionLevelOf(callerChat ?? "") ?? null,
             ...(callerChat && located ? { childReportMode: leadReportModeOf(located.runtime.sessionService.get(callerChat)) } : {}),
             turnId: callerChat ? located?.runtime.agentChatService?.remoteTurnIdOf(callerChat) ?? null : null,
@@ -8099,7 +8114,7 @@ export function createMultiProjectRpcRequestHandler(
     // A caller in another project is unknown there and would read as `ask`,
     // so record its real level first.
     const reconfiguresChat = actionDomain === "chat" && actionName === "updateSession";
-    if (!foreignCaller && (parentSlot || reconfiguresChat)) {
+    if (!foreignCaller && (parentSlot || reconfiguresChat || launchesCli(method, forwardedParams, actionEnvelope))) {
       const callerChat = callerChatSessionId();
       if (callerChat) {
         // A miss only lowers the new chat's ceiling to `ask`; the call goes on.

@@ -30,6 +30,9 @@ export function useBotModelOptions(bot: BotSummary, home: BotHomeView): {
   loadingModels: boolean;
   providerAuthStatus: Partial<Record<ProviderFamily, "ok">>;
   catalogScopeKey: string;
+  /** DAEX Cloud's list could not be read; null when it was, or when the list comes from elsewhere. */
+  modelsError: string | null;
+  retryModels: () => void;
 } {
   const botId = bot.id;
   const catalogScopeKey = `bot:${botId}`;
@@ -87,5 +90,12 @@ export function useBotModelOptions(bot: BotSummary, home: BotHomeView): {
     }
     return status;
   }, [catalogScopeKey, ids]);
-  return { availableModelIds: ids, loadingModels: current.loading, providerAuthStatus, catalogScopeKey };
+  return {
+    availableModelIds: ids,
+    loadingModels: current.loading,
+    providerAuthStatus,
+    catalogScopeKey,
+    modelsError: needsCloudList && !cloudCatalog.catalog ? cloudCatalog.error : null,
+    retryModels: cloudCatalog.retry,
+  };
 }

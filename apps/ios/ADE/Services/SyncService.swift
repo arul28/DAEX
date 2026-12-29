@@ -23465,6 +23465,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     presetId: String? = nil,
     instanceId: String? = nil,
     credentialId: String? = nil,
+    cloudKeyVersion: CloudKeyVersion? = nil,
+    disableAutomaticApiKey: Bool = false,
     lead: SessionLeadConfig? = nil,
     /// A start's own id for this create, kept across its Retry: the host's
     /// ledger answers a repeat by the first create's result. Nil makes one.
@@ -23500,6 +23502,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       presetId: presetId,
       instanceId: instanceId,
       credentialId: credentialId,
+      cloudKeyVersion: cloudKeyVersion,
+      disableAutomaticApiKey: disableAutomaticApiKey,
       lead: lead
     )
     // Offline: queue the create with a stable command id and record a snapshot
@@ -23702,6 +23706,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     presetId: String?,
     instanceId: String? = nil,
     credentialId: String? = nil,
+    cloudKeyVersion: CloudKeyVersion? = nil,
+    disableAutomaticApiKey: Bool = false,
     lead: SessionLeadConfig? = nil
   ) -> ([String: Any], String) {
     let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -23717,6 +23723,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       args["presetId"] = presetId
     }
     if let credentialId = nonEmptyTrimmed(credentialId) { args["credentialId"] = credentialId }
+    if let cloudKeyVersion { args["cloudKeyVersion"] = cloudKeyVersion.value }
+    if disableAutomaticApiKey { args["disableAutomaticApiKey"] = true }
     // The account resolves on the machine that owns the lane; only its id
     // crosses. Claude and Codex are the only providers with more than one.
     if let instanceId, !instanceId.isEmpty {
@@ -24267,6 +24275,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     compactFirst: Bool? = nil,
     cloudFiles: [CloudQueuedFile] = [],
     cloudPicks: CloudChatPicks? = nil,
+    cloudKeyVersion: CloudKeyVersion? = nil,
     clientSendId: String? = nil
   ) async throws -> SyncChatMessageDelivery {
     // Auto-route to the session's foreign project (cross-project "quick look")
@@ -24280,6 +24289,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // message (`cloudNoteMessageSent`) must name it alike, or the server
     // counts it twice.
     var args: [String: Any] = ["sessionId": sessionId, "text": text, "clientSendId": clientSendId ?? UUID().uuidString]
+    if let cloudKeyVersion { args["cloudKeyVersion"] = cloudKeyVersion.value }
     // The Chats page is one of ADE's own surfaces: a personal chat written
     // before profiles existed becomes an assistant chat when used from here
     // (`PersonalChatAssistantClaim` on the host). Project chats never carry it.
@@ -24310,7 +24320,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // is actually deleted.
       return cloudServerInstance(fleetKey: fleetKey).map { !$0.isGone } ?? false
     }()
-    if (attachments ?? []).isEmpty,
+    // The sleeping-chat queue cannot carry the key revision that protects an
+    // opening message. A pinned opener must go through the computer's host.
+    if cloudKeyVersion == nil, (attachments ?? []).isEmpty,
        !threadCommentsNeedComputer,
        let key = chatThreadKey(for: sessionId),
        let accountKey = savedCloudChatAccountKey(forThreadKey: key) {
@@ -24320,6 +24332,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       case .queued:
         return .heldByServer
       case .botComputerGone:
+        if cloudPicks?.modelId != nil {
+          throw NSError(domain: "ADE", code: 46, userInfo: [
+            NSLocalizedDescriptionKey: "This Scout needs a new computer. Set its model in General before sending again.",
+          ])
+        }
         try await handleBotComputerGone(botId: botId, text: text, messageId: messageId, hasFiles: !cloudFiles.isEmpty)
         return .heldByServer
       case .refused(let message), .failed(let message):
@@ -24343,7 +24360,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     // No queue took the picks. Also when `flushThreadCommentsForSend` woke the
     // computer already, and the chat reads live by now.
-    if let key = chatThreadKey(for: sessionId) {
+    if let cloudPicks, !cloudPicks.isEmpty {
+      guard let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) == nil else {
+        throw NSError(domain: "ADE", code: 46, userInfo: [
+          NSLocalizedDescriptionKey: "The computer couldn’t apply your model settings. Your message is still here.",
+        ])
+      }
       try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
     }
     if let sendingThreadComments {
@@ -24395,7 +24417,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // computer may have gone to sleep a moment ago with the link still
       // reading connected: a send with no answer soon goes to the account's
       // queue, which wakes the computer (the desktop's `sendToCloudComputer`).
-      if (attachments ?? []).isEmpty, !includeThreadComments, targetProjectId == nil, targetProjectRootPath == nil,
+      if cloudKeyVersion == nil, (attachments ?? []).isEmpty, !includeThreadComments, targetProjectId == nil, targetProjectRootPath == nil,
          let key = chatThreadKey(for: sessionId),
          isCloudFleetKey(key.machineKey),
          !key.machineKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix),
@@ -24414,7 +24436,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       } else {
         response = try await sendDirect()
       }
-    } catch where (isSyncCloudMoveRefusal(error) || isSyncCloudSleepRefusal(error))
+    } catch where cloudKeyVersion == nil && (isSyncCloudMoveRefusal(error) || isSyncCloudSleepRefusal(error))
       && targetProjectId == nil && targetProjectRootPath == nil {
       // A move holds the chat's ADE Cloud computer, or it is going to sleep:
       // the account's queue takes the message (and wakes it). The same

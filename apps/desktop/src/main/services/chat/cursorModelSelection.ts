@@ -590,6 +590,12 @@ export function cursorModelFastTierFromCache(modelSdkId: string): boolean | null
   return cursorSelectionHasFastTier(selection);
 }
 
+/** Chip expansion shares the sending SDK's catalog. No row yet means unknown. */
+export function cursorModelForMention(modelSdkId: string): Pick<CursorCliModelRow, "displayName" | "reasoningTiers"> | null {
+  const rows = peekCursorSdkCatalogRows();
+  return rows ? findCursorModelRow(rows, modelSdkId) ?? null : null;
+}
+
 /** What of a chat's Cursor choices a model cannot take. */
 export type UnsupportedCursorSelection = {
   reasoningEffort: boolean;

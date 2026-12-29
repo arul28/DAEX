@@ -648,10 +648,10 @@ export function createWebCloudNamespace(
       if (!api) throw new Error("Account sign-in isn't configured for this web client.");
       return await launchFreeModelVia(api, launchId, modelId);
     },
-    launchSwitchModel: async ({ launchId, provider, modelId, credentialId, preferApiKey }) => {
+    launchSwitchModel: async (args) => {
       const api = webAccountCloudApi(accountClient);
       if (!api) throw new Error("Account sign-in isn't configured for this web client.");
-      return await launchSwitchModelVia(api, { launchId, provider, modelId, credentialId, preferApiKey });
+      return await launchSwitchModelVia(api, args);
     },
     // A lane's computer, all through the account server (no computer of the person's needed).
     laneLife: (async ({ method, args }: { method: string; args?: unknown }) => {
@@ -828,8 +828,10 @@ export function createWebCloudNamespace(
       },
       // Straight from the account with the person's token: a picture is no read for a connected machine to relay.
       readProof: async ({ machineKey, chatId, artifactId }) => {
+        const api = webAccountCloudApi(accountClient);
+        if (!api) throw new Error(`Sign in to ${BRAND.NAME} to read saved proof.`);
         // A failed read throws (the caller remembers only "none saved"); a 404 is null.
-        const proof = await webAccountCloudApi(accountClient)?.savedChatProof(machineKey, chatId, artifactId);
+        const proof = await api.savedChatProof(machineKey, chatId, artifactId);
         return proof ? savedChatProofResultOf(proof) : null;
       },
     },

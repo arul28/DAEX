@@ -1,10 +1,12 @@
 import { useState } from "react";
 import type { OpenProjectBinding } from "../../../../../shared/types";
-import { DEFAULT_API_CREDENTIAL_ID, nativeKeyProvider, providerKeyEligible } from "../../../../../shared/types/apiCredentials";
+import { DEFAULT_API_CREDENTIAL_ID, nativeKeyProvider } from "../../../../../shared/types/apiCredentials";
 import { isWebClientMode } from "../../../../lib/webClientMode";
 import { AddApiKeySheet, type ApiKeyDraft } from "./AddApiKeySheet";
 import { ONLY_CLOUD, ProviderApiKeySheet } from "./ProviderApiKeySheet";
 import { allProviderKeySpecs, resolveKeyEnvVar } from "./providerKeySpecs";
+import { CLOUD_COMPUTER_PLACE, keyStartsChats, savedKeyIsHere, WHOLE_CLOUD_PLACE, type KeyPlace } from "./useAccountProviderKeys";
+import { isCloudPin } from "../../../../state/cloudSavedChats";
 import { isCloudPinSleeping } from "../signInTransport";
 
 /**
@@ -45,10 +47,11 @@ export function useSignInApiKey(provider: string, label: string, pin: OpenProjec
     onSaved(true, true);
   };
   const close = () => setEditing(null);
+  const place: KeyPlace = editing === "cloud" ? WHOLE_CLOUD_PLACE : isCloudPin(pin) ? CLOUD_COMPUTER_PLACE : { kind: "computer", whereKey: null };
   const sheet = !editing || !spec ? null : native ? (
     <ProviderApiKeySheet
       provider={native} open pin={editing === "cloud" ? null : pin} defaultWhere={editing === "cloud" ? ONLY_CLOUD : undefined}
-      onSaved={(saved) => onSaved(editing === "cloud" ? saved.availableOnCloud : saved.availableHere, providerKeyEligible(saved))}
+      onSaved={(saved) => onSaved(savedKeyIsHere(place, saved), keyStartsChats(place, saved))}
       onDeleted={() => onSaved(false, false)}
       onClose={close}
     />

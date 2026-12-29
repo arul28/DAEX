@@ -1,8 +1,11 @@
 import SwiftUI
 
-// MARK: - Brain
+// MARK: - General
 
-struct BotBrainPage: View {
+/// Settings › General (desktop `CtoSettingsPage` General): the model first,
+/// then the name, look and personality, then Advanced. The model is the
+/// registry's `brain` row; the wire name stays.
+struct BotGeneralPage: View {
   let bot: BotSummary
   let home: BotHomeView
   @ObservedObject var model: BotPageModel
@@ -15,6 +18,15 @@ struct BotBrainPage: View {
   @State private var refreshing = false
   @State private var refreshStatus: String?
   @State private var error: String?
+  @State private var refreshError: String?
+  /// A model DAEX Cloud can't run as picked. Nothing was saved; the key notice is about it.
+  @State private var refusedPick: Pick?
+
+  private struct Pick: Equatable {
+    var modelId: String
+    var reasoning: String?
+    var provider: String
+  }
 
   private var cloudAtRest: Bool { home.kind == .cloud && !home.live }
 
@@ -22,31 +34,39 @@ struct BotBrainPage: View {
     bot.brain?.modelId ?? model.identity?.modelPreferences?.modelId ?? model.identity?.modelPreferences?.model ?? ""
   }
 
-  private var provider: String { model.identity?.modelPreferences?.provider ?? "claude" }
-  private var noticeProvider: String? {
-    guard let identityProvider = nonEmptyTrimmed(model.identity?.modelPreferences?.provider) else { return nil }
-    if let stored = nonEmptyTrimmed(bot.brain?.modelId),
-       let identityModel = nonEmptyTrimmed(model.identity?.modelPreferences?.modelId ?? model.identity?.modelPreferences?.model),
-       stored != identityModel {
-      return nil
-    }
-    return identityProvider
+  /// What the live home says it runs: a remembered answer of a resting one may be old.
+  private var livePreferences: CtoModelPreferences? {
+    guard let preferences = model.identity?.modelPreferences, home.live else { return nil }
+    guard let stored = nonEmptyTrimmed(bot.brain?.modelId) else { return preferences }
+    return workModelIdsEquivalent(stored, preferences.modelId ?? preferences.model) ? preferences : nil
   }
-  private var brainNotice: String? {
-    botBrainNotice(bot.brain) ?? botUnattendedSubscriptionNotice(modelId: modelId, provider: noticeProvider)
+
+  /// The runtime of the model on screen, never another model's. "unknown" draws a plain mark.
+  private var provider: String {
+    let live = nonEmptyTrimmed(livePreferences?.provider)
+    guard !modelId.isEmpty else { return live ?? "unknown" }
+    return workComposerRuntimeProvider(forModelId: modelId, currentProvider: live.map(providerFamilyKey) ?? "unknown")
+  }
+
+  private var savedEffort: String? { bot.brain?.reasoningEffort ?? model.identity?.reasoningEffort }
+
+  /// The saved model with its key choice, as every screen and write reads it.
+  private var brain: BotBrain {
+    let useApiKey = bot.brain?.useApiKey == true || BotRegistry.usesApiKey(livePreferences)
+    return BotBrain(modelId: nonEmptyTrimmed(modelId), reasoningEffort: savedEffort, useApiKey: useApiKey ? true : nil)
+  }
+
+  private var onCloud: Bool { bot.home?.isCloud ?? (home.kind == .cloud) }
+  private var canChange: Bool { (home.live || cloudAtRest) && !busy && !model.isFixture }
+
+  /// What the key notice is about: the pick that wasn't saved, else the saved model.
+  private var route: BotCloudRoute {
+    guard onCloud else { return .open }
+    return BotCloudKeys.route(refusedPick.map { BotBrain(modelId: $0.modelId, reasoningEffort: $0.reasoning) } ?? brain)
   }
 
   var body: some View {
-    ADESettingsPage(title: BotSettingsRoute.brain.title, subtitle: BotSettingsRoute.brain.subtitle, backdrop: .subtle) {
-      if let brainNotice {
-        ADENoticeCard(
-          title: "Model availability", message: brainNotice,
-          icon: "cpu", tint: ADEColor.warning,
-          actionTitle: (home.live || cloudAtRest) && !model.isFixture && !busy ? "Pick a model" : nil,
-          action: { picking = true }
-        )
-      }
-
+    ADESettingsPage(title: BotSettingsRoute.general.title, subtitle: BotSettingsRoute.general.subtitle, backdrop: .subtle) {
       ADESettingsSection("Model", hint: modelHint) {
         ADESettingsRows {
           Button {
@@ -64,7 +84,7 @@ struct BotBrainPage: View {
                 Text(modelId.isEmpty ? "Pick a model" : (workKnownModelDisplayName(modelId) ?? prettyWorkChatModelName(modelId)))
                   .font(.system(size: 15, weight: .medium))
                   .foregroundStyle(ADEColor.textPrimary)
-                if let effort = bot.brain?.reasoningEffort ?? model.identity?.reasoningEffort, !effort.isEmpty {
+                if let effort = savedEffort, !effort.isEmpty {
                   Text("Thinking: \(effort.capitalized)")
                     .font(.system(size: 12.5))
                     .foregroundStyle(ADEColor.textSecondary)
@@ -83,12 +103,47 @@ struct BotBrainPage: View {
             .contentShape(Rectangle())
           }
           .buttonStyle(ADEKitRowButtonStyle(dimsWhenDisabled: false))
-          .disabled(!(home.live || cloudAtRest) || busy || model.isFixture)
+          .disabled(!canChange)
+        }
+        if route != .open {
+          BotCloudKeyNotice(
+            route: route,
+            unsavedModel: refusedPick.map { workKnownModelDisplayName($0.modelId) ?? prettyWorkChatModelName($0.modelId) },
+            disabled: !canChange && !model.isFixture,
+            isFixture: model.isFixture
+          ) {
+            let pick = refusedPick ?? Pick(modelId: modelId, reasoning: savedEffort, provider: provider)
+            Task { await save(pick, useKey: true) }
+          }
+        } else if !onCloud, brain.useApiKey == true, let native = BotRegistry.nativeProvider(modelId: modelId) {
+          ADESettingsNotice(
+            message: "Uses your \(native.keyVendor) API key, billed separately.",
+            tone: .neutral,
+            actionTitle: canChange ? "Use subscription" : nil,
+            action: { Task { await save(Pick(modelId: modelId, reasoning: savedEffort, provider: provider), useKey: false) } }
+          )
+        }
+        if let modelNotice = botBrainNotice(bot.brain) {
+          ADENoticeCard(
+            title: "Model availability", message: modelNotice,
+            icon: "cpu", tint: ADEColor.warning,
+            actionTitle: canChange ? "Pick a model" : nil,
+            action: { picking = true }
+          )
+        }
+        if let error {
+          ADENoticeCard(
+            title: "Couldn't save the model", message: error,
+            icon: "exclamationmark.triangle", tint: ADEColor.danger,
+            actionTitle: nil, action: nil, onDismiss: { self.error = nil }
+          )
         }
       }
 
+      BotLookSections(bot: bot, model: model)
+
       if home.live {
-        ADESettingsSection("Context") {
+        ADESettingsSection("Advanced") {
           ADESettingsRows {
             HStack(spacing: 12) {
               ADESettingsIconTile(symbol: "arrow.clockwise", tint: .teal, size: 36)
@@ -110,25 +165,25 @@ struct BotBrainPage: View {
             }
             .padding(ADEKit.inset)
           }
+          if let refreshError {
+            ADENoticeCard(
+              title: "Couldn't refresh context", message: refreshError,
+              icon: "exclamationmark.triangle", tint: ADEColor.danger,
+              actionTitle: nil, action: nil, onDismiss: { self.refreshError = nil }
+            )
+          }
         }
       }
-
-      if let error {
-        ADENoticeCard(
-          title: "Couldn't update the brain", message: error,
-          icon: "exclamationmark.triangle", tint: ADEColor.danger,
-          actionTitle: nil, action: nil, onDismiss: { self.error = nil }
-        )
-      }
     }
+    .scrollDismissesKeyboard(.interactively)
     .task(id: cloudAtRest) {
       if cloudAtRest { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
     }
     .sheet(isPresented: $picking) {
       WorkModelPickerSheet(
         currentModelId: modelId,
-        currentProvider: provider,
-        currentReasoningEffort: bot.brain?.reasoningEffort ?? "",
+        currentProvider: workNormalizedChatProvider(provider),
+        currentReasoningEffort: savedEffort ?? "",
         currentCodexFastMode: false,
         cursorAvailabilityMode: .chat,
         lanes: [],
@@ -139,7 +194,7 @@ struct BotBrainPage: View {
         cloudCatalog: cloudAtRest ? (cloudLaunches.catalog ?? .pending) : nil,
         onSelect: { option, reasoning, runtimeProvider, _ in
           picking = false
-          Task { await choose(option: option, reasoning: reasoning, provider: workNormalizedChatProvider(runtimeProvider)) }
+          Task { await save(Pick(modelId: option.id, reasoning: reasoning, provider: workNormalizedChatProvider(runtimeProvider))) }
         }
       )
       .environmentObject(syncService)
@@ -149,27 +204,45 @@ struct BotBrainPage: View {
   private var modelHint: String {
     if home.offline { return "The models live on \(home.label). Pick one once that computer is back." }
     if cloudAtRest { return "Saved to your account now. Its \(Brand.cloudName) computer uses this on its next turn without waking." }
-    return "\(bot.name) uses this model on every computer it lives on."
+    return "\(bot.name) uses this model for new turns."
   }
 
+  /// `useKey`: the person's own choice; nil keeps the key they chose before
+  /// while the model stays with the same provider.
   @MainActor
-  private func choose(option: WorkModelOption, reasoning: String?, provider: String) async {
+  private func save(_ pick: Pick, useKey: Bool? = nil) async {
+    guard !busy, !model.isFixture else { return }
     busy = true
     error = nil
+    refusedPick = nil
     defer { busy = false }
+    let previous = livePreferences
+    let sameModel = workModelIdsEquivalent(pick.modelId, modelId)
+    let usesKey = useKey ?? BotRegistry.keepsApiKey(brain, next: pick.modelId)
     do {
-      try await store.write(BotRegistryWrite(
+      let write = BotRegistryWrite(
         part: .brain,
         botId: bot.id,
-        value: BotBrain(modelId: option.id, reasoningEffort: reasoning).json
-      ))
-      guard home.live, let current = store.bot(bot.id) else { return }
+        value: BotBrain(modelId: pick.modelId, reasoningEffort: pick.reasoning, useApiKey: usesKey ? true : nil).json
+      )
+      try await store.write([write], expecting: usesKey || useKey != nil ? bot : nil)
+      guard home.live, let current = store.bot(bot.id), current.id == bot.id, current.home == bot.home else { return }
+      var preferences = CtoModelPreferences(provider: pick.provider, model: pick.modelId, reasoningEffort: pick.reasoning, modelId: pick.modelId)
+      if usesKey {
+        preferences.credentialId = BotRegistry.defaultCredentialId
+      } else if useKey == nil, sameModel, let previous {
+        // A thinking-level change keeps the account, preset or key it runs on.
+        preferences = previous
+        preferences.reasoningEffort = pick.reasoning
+      }
       var patch = CtoIdentityPatch()
-      patch.modelPreferences = CtoModelPreferences(provider: provider, model: option.id, reasoningEffort: reasoning, modelId: option.id)
+      patch.modelPreferences = preferences
       try await model.updateIdentity(patch, bot: current, sync: syncService)
-      var args: [String: Any] = ["modelId": option.id]
-      if let reasoning { args["reasoningEffort"] = reasoning }
-      _ = try? await syncService.botsCall(current, method: "chat.updateSession", args: args)
+      // The chat follows the identity, its key included. A model update on the
+      // chat alone would lose the key.
+      _ = try? await syncService.botsCall(current, method: "ensureSession")
+    } catch is BotCloudRouteRefusal {
+      refusedPick = pick
     } catch let failure {
       error = failure.localizedDescription
     }
@@ -178,7 +251,7 @@ struct BotBrainPage: View {
   @MainActor
   private func runRefresh() async {
     refreshing = true
-    error = nil
+    refreshError = nil
     defer { refreshing = false }
     do {
       let result = try await model.refreshContext(bot: bot, sync: syncService)
@@ -189,7 +262,65 @@ struct BotBrainPage: View {
         refreshStatus = result.reason ?? "Not refreshed"
       }
     } catch let failure {
-      error = failure.localizedDescription
+      refreshError = failure.localizedDescription
     }
+  }
+}
+
+// MARK: - The API key on DAEX Cloud
+
+/// One line under a scout's model on DAEX Cloud, with at most one action: use
+/// the account's key, add or replace it in Provider settings, or check again.
+/// Picking another model is the model row's own tap. Nothing picks the key but
+/// the person's tap on "Use API key".
+struct BotCloudKeyNotice: View {
+  let route: BotCloudRoute
+  /// The picked model that wasn't saved, when the notice is about it.
+  var unsavedModel: String? = nil
+  var disabled = false
+  /// Preview screens read nothing.
+  var isFixture = false
+  let onUseKey: () -> Void
+  @State private var checking = true
+  @State private var settingsOpen = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      switch route {
+      case .open:
+        EmptyView()
+      case .onKey(let provider):
+        ADESettingsNotice(message: "Uses your \(provider.keyVendor) API key, billed separately.", tone: .ok)
+      case .offersKey:
+        ADESettingsNotice(message: message, actionTitle: "Use API key", action: onUseKey)
+      case .blocked(let provider, .unknown):
+        if checking && !isFixture {
+          ADESettingsNotice(message: "Checking your \(provider.keyVendor) API key…", tone: .neutral)
+        } else {
+          ADESettingsNotice(message: message, actionTitle: "Check again", action: { Task { await check() } })
+        }
+      case .blocked:
+        ADESettingsNotice(message: message, actionTitle: "Provider settings", action: { settingsOpen = true })
+      }
+    }
+    .disabled(disabled)
+    .task { await check() }
+    .sheet(isPresented: $settingsOpen, onDismiss: { Task { await check() } }) {
+      NavigationStack {
+        SettingsProvidersPage(syncService: SyncMenuSafePublisher.shared.service)
+      }
+    }
+  }
+
+  private var message: String {
+    let reason = route.refusal ?? ""
+    return unsavedModel.map { "\($0) wasn't saved. \(reason)" } ?? reason
+  }
+
+  private func check() async {
+    guard !isFixture else { return }
+    checking = true
+    await BotCloudKeys.load(again: true)
+    checking = false
   }
 }

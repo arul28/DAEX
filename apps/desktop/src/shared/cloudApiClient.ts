@@ -47,6 +47,8 @@ import {
   cloudCapsulePath,
   cloudChatProofKindOf,
   cloudChatProofPath,
+  cloudChatProofListPath,
+  CLOUD_CHAT_PROOF_COPY_HEADER,
   type CloudChatProofSource,
   cloudChatMessagesPath,
   cloudChatMovePath,
@@ -668,7 +670,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** A chat waiting in its sign-in step starts on a free model instead, the server's pick (409 `launch_not_waiting`, `free_models_consent`, `free_models_unavailable`). */
     launchFreeModel: (launchId: string, modelId?: string) => request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/free-model`), { body: modelId ? { modelId } : {} }),
     /** A chat waiting in its sign-in step switches to ANY chosen provider/model on the same cloud computer. */
-    launchSwitchModel: (launchId: string, args: { provider: string; modelId: string; credentialId?: "default"; preferApiKey?: boolean }) =>
+    launchSwitchModel: (launchId: string, args: { provider: string; modelId: string; credentialId?: "default"; preferApiKey?: boolean; expectedCloudKeyVersion?: string }) =>
       request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/model`), { body: args }),
 
     /* ---- One computer ---- */
@@ -871,6 +873,14 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** Deletes, renames, pins, snoozes or settles sessions of a computer that is not awake; nothing wakes. */
     editSavedSessions: (machineKey: string, sessionIds: string[], edit: CloudSessionEdit) =>
       request<CloudSessionEditResponse>("POST", cloudSavedSessionEditsUrl("", machineKey), { body: { sessionIds, edit } }),
+    savedChatProofList: (machineKey: string, chatId: string) =>
+      orNullOn404(() => request<{ machineKey: string; copy: string | null; artifactIds: string[] }>("GET", cloudChatProofListPath(machineKey, chatId))),
+    putHelperProof: (machineKey: string, chatId: string, artifactId: string, copy: string, bytes: Uint8Array, contentType: string) =>
+      request<{ ok: true; bytes: number }>("PUT", cloudChatProofPath(machineKey, chatId, artifactId), {
+        raw: { bytes: bytes as BodyInit, contentType },
+        headers: { [CLOUD_CHAT_PROOF_COPY_HEADER]: copy },
+        timeoutMs: timeoutMs * 2,
+      }),
     /**
      * A saved chat's proof picture (a cited picture, or a still of a cited
      * video: `source`), read with no wake. Null when none was saved, or from

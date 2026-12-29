@@ -1,5 +1,6 @@
 import { PermissionModePicker, type PermissionModePickerOption } from "../shared/PermissionModePicker";
 import { toPermissionPickerOption } from "../shared/permissionModePickerOptions";
+import { cn } from "../ui/cn";
 import { patchPermissionConfig, permissionControlsForModel, selectedPermissionMode } from "./permissionControls";
 
 type AutomationPermissionConfig = Parameters<typeof patchPermissionConfig>[0];
@@ -12,6 +13,15 @@ const RULE_DEFAULT_OPTION: PermissionModePickerOption = {
   tone: "slate",
   icon: "config",
 };
+
+/**
+ * The shared pill is a toolbar's size. Here it is a form field beside Model and
+ * Reasoning, so it takes their height, text and full width, chevron at the end.
+ */
+const FIELD_CLASS = cn(
+  "min-w-0 [&>div>button]:h-8 [&>div>button]:w-full [&>div>button]:gap-2 [&>div>button]:px-2",
+  "[&>div>button]:text-[11px] sm:[&>div>button]:text-[12px] [&>div>button>svg:last-child]:ml-auto [&>div>button>svg:last-child]:text-muted-fg/60",
+);
 
 /**
  * Permission choice for an automation step or agent rule: the app's shared
@@ -34,12 +44,14 @@ export function RulePermissionPicker({
     ...(meta?.options ?? []).map(toPermissionPickerOption),
   ];
   return (
-    <PermissionModePicker
-      ariaLabel="Permissions"
-      selectedValue={meta ? selectedPermissionMode(permissionConfig, modelId) : ""}
-      options={options}
-      disabled={disabled || !meta}
-      onSelect={(value) => onChange(patchPermissionConfig(permissionConfig, modelId, value))}
-    />
+    <div className={FIELD_CLASS}>
+      <PermissionModePicker
+        ariaLabel="Permissions"
+        selectedValue={meta ? selectedPermissionMode(permissionConfig, modelId) : ""}
+        options={options}
+        disabled={disabled || !meta}
+        onSelect={(value) => onChange(patchPermissionConfig(permissionConfig, modelId, value))}
+      />
+    </div>
   );
 }

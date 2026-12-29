@@ -5,7 +5,9 @@
  * chat starts.
  */
 
-import { nativeKeyProvider, providerKeyEligible, providerKeyErrorName } from "../../../../desktop/src/shared/types/apiCredentials";
+import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { stripUnboundCloudKeys } from "../../../../desktop/src/main/services/adeCloud/cloudSignInBoot";
+import { nativeKeyProvider, cloudProviderKeyEligible, providerKeyEligible, providerKeyErrorName } from "../../../../desktop/src/shared/types/apiCredentials";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -35,6 +37,8 @@ import type { DetectedAuth } from "../../../../desktop/src/main/services/ai/auth
 import { cloudSignInSpec } from "../../../../desktop/src/shared/cloudSignIns";
 import { isFreeModelId } from "../../../../desktop/src/shared/freeModels";
 import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
+import { cliOnlySubscriptionSentence } from "../../../../desktop/src/shared/cloudSignIns";
+export { cliOnlySubscriptionSentence } from "../../../../desktop/src/shared/cloudSignIns";
 import type { CloudBootLaunchDeps, ReportStages } from "./cloudBootLaunch";
 
 /**
@@ -62,6 +66,15 @@ export const SIGN_IN_STAGE = "sign_in";
 
 type InvalidRoute = { kind: "failed"; error: string; reasonCode?: string };
 export type ProviderReadiness = "ready" | "missing" | "unknown" | InvalidRoute;
+
+/**
+ * A signed-in subscription on an SDK route is a refusal, not a sign-in to
+ * wait for: signing in again can't unblock it, so the launch fails at boot.
+ */
+function cliOnlySubscriptionRefusal(provider: string): InvalidRoute {
+  return { kind: "failed", reasonCode: "subscription-cli-only", error: cliOnlySubscriptionSentence(provider) };
+}
+
 /**
  * `fresh` drops the cached sign-in reads first; the wait asks for it once, not on every poll.
  * `model` is the chat's model: a free one (OpenCode Zen's, or an ADE Free Model) needs no sign-in.
@@ -70,6 +83,8 @@ export type LaunchRoute = {
   preferApiKey?: boolean;
   presetId?: string | null;
   credentialId?: string | null;
+  cloudKeyVersion?: string;
+  onKeyVersion?: (version: string) => void;
   instanceId?: string | null;
   cli?: boolean;
   onResolvedInstance?: (id: string) => void;
@@ -186,27 +201,26 @@ export function createProviderReady(
         return null;
       }
     }) : null;
-    const key = provider === "antigravity" && (!selected || selected === DEFAULT_API_CREDENTIAL_ID)
-      ? (await import("../../../../desktop/src/main/services/ai/antigravityAuth")).geminiLaunchKeyPolicy(env, storedKey)
-      : storedKey;
-    let explicit = Boolean(selected || options?.preferApiKey);
-    // Boot supplies useStoredKey only for fresh, user-initiated launches.
-    let automaticKeyAllowed = (provider === "antigravity" || provider === "copilot") && !explicit && !!options?.useStoredKey
-      && !options.presetId && !instanceId && (key?.source === "store" || key?.source === "cloud");
-    if (!explicit && options?.useStoredKey && !instanceId && (provider === "claude" || provider === "codex")) {
-      const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
-      const store = getMachineProviderInstanceStore(env);
-      const settings = store.getProviderSettings(provider);
-      explicit = settings.preferApiKey === true && !settings.smartBalance;
-      automaticKeyAllowed = !explicit && !options.presetId && key?.source === "store" && !settings.smartBalance
-        && store.getDefault(provider).id === defaultProviderInstanceId(provider)
-        && !store.list(provider).some(account => account.signedIn || account.environmentLogin || account.loginBroken);
-    }
-    const blocked = key?.source === "store" && !providerKeyEligible(key, explicit);
+    const key = storedKey;
+    const explicit = Boolean(selected || options?.preferApiKey);
+    // Only a new interactive Chat receives this callback. The Cloud default
+    // is independent of the fallback for signed-out personal computers.
+    const useCloudDefault = !explicit && options?.cli === false && !!options.useStoredKey
+      && !instanceId && !options.presetId && key?.source === "store" && key.useForCloudChats === true;
+    const useKey = explicit || useCloudDefault;
+    const blocked = key?.source === "store" && !cloudProviderKeyEligible(key, explicit);
     const refusal = { kind: "failed" as const, reasonCode: "key-ineligible", error: key?.rejectedAt
       ? "Test or replace the rejected API key before using it."
       : "Automatic use of this API key is off. Select the key explicitly to use it." };
-    if (!options?.presetId && blocked && explicit) return refusal;
+    if (options?.cloudKeyVersion && !options.presetId && native && (!useKey || key?.source !== "store"
+      || key.keyVersion !== options.cloudKeyVersion)) {
+      return { kind: "failed", reasonCode: "key-ineligible", error: "The selected Cloud key changed or is unavailable. Start a new launch to choose a key." };
+    }
+    if (!options?.presetId && blocked && useKey) return refusal;
+    if (useKey && !options?.presetId && native && (instanceId || key?.baseUrl)) {
+      return { kind: "failed", error: "Choose one account or a native API key for this chat." };
+    }
+    if (useKey && !options?.presetId && key?.source === "store" && key.keyVersion) options?.onKeyVersion?.(key.keyVersion);
     if (options && (options.presetId?.trim() || (selected && provider !== "antigravity"))) {
       const plan = await launchPlan(provider, options);
       if (plan.status === "unsupported") {
@@ -227,41 +241,36 @@ export function createProviderReady(
     } else if (provider === "opencode" && isFreeModelId(options?.model)) return "ready";
     // agy strips ambient Gemini keys unless its own settings select that method.
     if (provider === "antigravity") {
-      const { inspectAntigravityCredentials } = await import("../../../../desktop/src/main/services/ai/antigravityAuth");
-      const auth = await inspectAntigravityCredentials(env);
-      if (auth.effectiveMethod === "gemini-api-key" && blocked) return refusal;
-      if (explicit && ((key?.source !== "store" && key?.source !== "cloud") || auth.effectiveMethod !== "gemini-api-key" || !auth.authenticated)) {
-        return { kind: "failed", error: "Select an available Gemini API key in Antigravity settings first." };
-      }
-      if (auth.authenticated && auth.effectiveMethod === "gemini-api-key") {
-        // A saved-key fallback without a recorded method is not a machine
-        // login. Never silently bind it on a continuation or unattended run.
-        if (!explicit && !auth.method && !automaticKeyAllowed) return "missing";
-        if (automaticKeyAllowed) options?.useStoredKey?.(DEFAULT_API_CREDENTIAL_ID);
-      }
-      if (auth.authenticated && (auth.effectiveMethod === "gemini-api-key" || auth.effectiveMethod === "agent-platform")) {
+      const { inspectAntigravityCredentials, storedAntigravityGeminiKey } = await import("../../../../desktop/src/main/services/ai/antigravityAuth");
+      if (useKey) {
+        if (options?.cli || (selected && selected !== DEFAULT_API_CREDENTIAL_ID)
+          || key?.source !== "store" || !storedAntigravityGeminiKey()) {
+          return { kind: "failed", error: "The selected Gemini API key is unavailable. Check it in Provider settings." };
+        }
+        if (!selected) options?.useStoredKey?.(DEFAULT_API_CREDENTIAL_ID);
         options?.onAntigravityKeyReady?.();
+        return "ready";
       }
+      const auth = await inspectAntigravityCredentials(env);
+      // An older Cloud build may have left a Gemini selector on disk.
+      // Its presence, or a key in the store, is not a billing choice.
+      if (auth.effectiveMethod === "gemini-api-key") return "missing";
+      if (auth.authenticated && auth.effectiveMethod === "agent-platform") options?.onAntigravityKeyReady?.();
       return auth.authenticated ? "ready" : auth.authUnknown ? "unknown" : "missing";
     }
     if (provider === "copilot") {
       const { resolveCopilotSessionAuth } = await import("../../../../desktop/src/main/services/ai/copilotAccountAuth");
-      if (explicit) {
+      if (useKey) {
         if (blocked) return refusal;
         const patAuth = await resolveCopilotSessionAuth({ env, credentialId: selected || DEFAULT_API_CREDENTIAL_ID, explicitPat: true });
         if (patAuth.kind === "pat") {
-          options?.useStoredKey?.(patAuth.credentialId);
+          if (!selected) options?.useStoredKey?.(patAuth.credentialId);
           return "ready";
         }
         return { kind: "failed", error: "The selected Copilot token is unavailable on this computer." };
       }
       const auth = await resolveCopilotSessionAuth({ env });
       if (auth.kind === "oauth") return "ready";
-      if (auth.kind === "pat") {
-        if (!automaticKeyAllowed) return "missing";
-        options?.useStoredKey?.(auth.credentialId);
-        return "ready";
-      }
       if (auth.kind === "local") return "ready";
       if (blocked && !instanceId && !options?.presetId) return "missing";
       if (readCliSignIns) {
@@ -289,7 +298,7 @@ export function createProviderReady(
       : (!instanceId || instanceId === provider);
     const tryStoredKey = async (): Promise<boolean> => {
       if (blocked || !options?.useStoredKey || options.presetId || options.credentialId
-        || (!explicit && !isBaseTarget) || !isHarnessPresetBody(provider)) {
+        || (!useKey && !isBaseTarget) || !isHarnessPresetBody(provider)) {
         return false;
       }
       const { getApiCredentialSummary } = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
@@ -299,7 +308,9 @@ export function createProviderReady(
       } catch {
         return false;
       }
-      if (stored?.source === "store" && providerKeyEligible(stored, explicit)
+      if (stored?.source === "store" && !stored.baseUrl
+        && (!native || stored.keyVersion === key?.keyVersion)
+        && (native ? cloudProviderKeyEligible(stored, explicit) : providerKeyEligible(stored, explicit))
         && (await launchPlan(provider, { cli: options.cli, credentialId: stored.credentialId })).status === "ready") {
         options.useStoredKey(stored.credentialId);
         return true;
@@ -307,27 +318,34 @@ export function createProviderReady(
       return false;
     };
     // Only a deliberate key choice can take precedence over an account.
-    if ((provider === "codex" || provider === "claude") && explicit) {
+    if ((provider === "codex" || provider === "claude") && useKey) {
       if (await tryStoredKey()) return "ready";
       return { kind: "failed", error: "The selected API key is unavailable on this computer." };
     }
     if (provider === "claude" || provider === "codex") {
-      const { savedSignInPresent, probeSavedClaudeLogin, probeSavedCodexLogin, claudeRouteConfigured } = await import(
+      const { cloudCodexKeyFileRefusal, savedSignInPresent, cloudClaudeCliRouteConfigured } = await import(
         "../../../../desktop/src/main/services/ai/providerConnectionStatus"
       );
-      let loginEnv = env;
+      const loginEnv = { ...env };
       if (provider === "claude") {
         if (instanceId && instanceId !== "claude") {
           const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
           const instance = getMachineProviderInstanceStore(env).get(instanceId);
           if (instance?.provider !== "claude" || instance.id !== instanceId) return "missing";
           const { readClaudeFileLogin, probeClaudeKeychainLogin } = await import("../../../../desktop/src/main/services/ai/providerCredentialSources");
-          return await readClaudeFileLogin(instance.configHome)
-            || (process.platform === "darwin" && await probeClaudeKeychainLogin(instance.configHome) === "present") ? "ready" : "missing";
+          const loggedIn = await readClaudeFileLogin(instance.configHome)
+            || (process.platform === "darwin" && await probeClaudeKeychainLogin(instance.configHome) === "present");
+          if (!loggedIn) return "missing";
+          if (options?.cli !== false) return "ready";
+          // A named subscription cannot take the base account's API route.
+          return cliOnlySubscriptionRefusal(provider);
         }
       } else {
-        loginEnv = { ...env, CODEX_HOME: codexTarget!.configHome };
+        loginEnv.CODEX_HOME = codexTarget!.configHome;
+        const staleLogin = await cloudCodexKeyFileRefusal(loginEnv);
+        if (staleLogin) return { kind: "failed", reasonCode: "unselected-api-key", error: staleLogin };
       }
+      if (isAdeCloudComputer(env)) stripUnboundCloudKeys(provider, loginEnv);
       const signedIn = await savedSignInPresent(provider, loginEnv);
       if (options?.cli === false) {
         // A subscription that cannot run in SDK Chat is still a login. Never
@@ -339,7 +357,7 @@ export function createProviderReady(
           delete checkEnv.CODEX_API_KEY;
         }
         if (!(await unattendedSubscriptionTurnRefusal(provider, checkEnv))) return "ready";
-        if (signedIn) return "missing";
+        if (signedIn) return cliOnlySubscriptionRefusal(provider);
       } else if (signedIn) {
         return "ready";
       } else if (provider === "codex") {
@@ -351,19 +369,11 @@ export function createProviderReady(
         }
         if (await codexCustomProviderRouteConfigured(routeEnv)) return "ready";
       }
-      if (provider === "claude" && await claudeRouteConfigured(loginEnv)) return "missing";
-      // An unused key must not prevent a signed-out caller from signing in.
-      // Explicit selections have already been checked above.
-      if (blocked && !instanceId && !options?.presetId) return "missing";
-      if (automaticKeyAllowed) {
-        // A locked keyring or broken login is not proof of sign-out.
-        const login = provider === "claude"
-          ? await probeSavedClaudeLogin(loginEnv)
-          : await probeSavedCodexLogin(loginEnv, { fresh: options?.fresh });
-        if (login === "absent" && await tryStoredKey()) return "ready";
-      }
+      if (provider === "claude" && options?.cli !== false && isAdeCloudComputer(env)
+        && await cloudClaudeCliRouteConfigured(loginEnv)) return "ready";
+      // Unselected keys never authorize a native Chat or a CLI session.
       if (options?.cli === false) return "missing";
-      return spec && isBaseTarget && env[spec.env]?.trim() ? "ready" : "missing";
+      return spec && isBaseTarget && loginEnv[spec.env]?.trim() ? "ready" : "missing";
     }
     if (blocked) return refusal;
     if (await tryStoredKey()) return "ready";
@@ -418,7 +428,7 @@ export function createBrainProviderReady(env: NodeJS.ProcessEnv = process.env, l
 export type SignInWait =
   | { kind: "ready"; waited: boolean }
   /** The person moved the chat to a DAEX Free Model from the step (`POST .../free-model`): it starts on that. */
-  | { kind: "switched"; provider: string; model: string; credentialId?: "default" }
+  | { kind: "switched"; provider: string; model: string; credentialId?: "default"; cloudKeyVersion?: string }
   | InvalidRoute
   | { kind: "cancelled" };
 
@@ -471,7 +481,7 @@ export type SignInWaitHooks = {
   /** Read at each refresh: true ends the wait (a cancelled launch); null when the launch could not be read. */
   isCancelled?: () => Promise<boolean | null>;
   /** Read right after `isCancelled`: the person moved the chat to a DAEX Free Model, so the wait ends with it. */
-  switchedTo?: () => { provider: string; model: string; credentialId?: "default" } | null;
+  switchedTo?: () => { provider: string; model: string; credentialId?: "default"; cloudKeyVersion?: string } | null;
   /** Names the wait in log lines (a launch id or a message id). Never chat text. */
   logMeta: Record<string, unknown>;
 };
@@ -519,9 +529,9 @@ export async function waitForProviderSignIn(
       const chat = latest?.request?.chat ?? latest?.request?.cli;
       // Any move to a different provider or model from the sign-in wait card.
       if (!chat || !chat.provider || !chat.modelId) return null;
-      const credentialId = latest?.request?.chat?.credentialId;
-      if (chat.provider === provider && chat.modelId === model && (!credentialId || credentialId === route?.credentialId)) return null;
-      return { provider: chat.provider, model: chat.modelId, ...(credentialId ? { credentialId } : {}) };
+      const { credentialId, cloudKeyVersion } = latest?.request?.chat ?? {};
+      if (chat.provider === provider && chat.modelId === model && (!credentialId || (credentialId === route?.credentialId && cloudKeyVersion === route?.cloudKeyVersion))) return null;
+      return { provider: chat.provider, model: chat.modelId, ...(credentialId ? { credentialId, cloudKeyVersion } : {}) };
     },
     logMeta: { launchId },
     waitMs,
@@ -554,6 +564,9 @@ export async function waitForSignIn(
     try {
       const result = await providerReady(provider, {
         ...hooks.route, fresh, model,
+        // After the card appears, saving a key or changing a default must
+        // never submit the waiting prompt. Only the launch switch can do that.
+        ...(!fresh ? { useStoredKey: undefined } : {}),
         onResolvedInstance: id => { accountId = id; },
         ...(googleFailed ? { onAntigravityKeyReady: () => { independentKey = true; } } : {}),
       });
