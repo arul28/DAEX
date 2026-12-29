@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { parseDeeplink, type DeeplinkTarget } from "../../../shared/deeplinks";
 import type { WebClientEnvironmentRecord, WebRelayAccess, AdeSyncClient } from "../sync";
 import type { OpenProjectBinding } from "../../../shared/types";
-import { clearDpopSecretHashCache, WebClientEnvStore } from "../sync";
+import { clearDpopSecretHashCache, sharedWebDomainCache, WebClientEnvStore } from "../sync";
 import {
   browserAccountIsSignedIn,
   type BrowserAccountClient,
@@ -325,10 +325,13 @@ export function WebClientRoot({
     options?: { preserveOnError?: boolean },
   ): Promise<WebClientEnvironmentRecord[] | null> => {
     const ownerUserId = accountEnvironmentOwner(snapshot);
-    // Cached project names are account data too: drop another account's before
-    // this one's recents are allowed to paint.
+    // Cached project names and domain snapshots are account data too: drop
+    // another account's before this one's recents or domains are allowed to paint.
     try {
-      await catalogStore.pruneMachineCatalogs(ownerUserId);
+      await Promise.all([
+        catalogStore.pruneMachineCatalogs(ownerUserId),
+        sharedWebDomainCache().hydrate(ownerUserId),
+      ]);
     } catch {
       // Without browser storage there is nothing cached to leak.
     }
@@ -671,6 +674,7 @@ export function WebClientRoot({
 
   useEffect(() => accountClient.onSessionCleared(() => {
     clearDpopSecretHashCache();
+    void sharedWebDomainCache().clearAll();
   }), [accountClient]);
 
   useEffect(() => {

@@ -389,6 +389,8 @@ export function createFederatedWebAdapter({
     detach: (() => void) | null;
     /** The adapter it is attached to now. */
     adapter: AdeWebAdapter | null;
+    /** True once this subscription was detached or swapped off a previous adapter. */
+    needsResyncOnAttach?: boolean;
   };
   const durableSubscriptions = new Set<DurableSubscription>();
 
@@ -415,8 +417,39 @@ export function createFederatedWebAdapter({
     } catch {
       // A disposed adapter can throw on detach; the attachment dies with it.
     }
+    if (entry.adapter !== null) entry.needsResyncOnAttach = true;
     entry.detach = null;
     entry.adapter = null;
+  };
+
+  /** Extract `onResync` callback strictly from `agentChat.onEvent` or `chatLaunch.onEvent` args. */
+  const resyncCallbackFromArgs = (path: PropertyKey[], args: readonly unknown[]): (() => void) | null => {
+    const ns = String(path[0] ?? "");
+    const member = String(path[path.length - 1] ?? "");
+    if (member !== "onEvent") return null;
+    if (ns === "agentChat") {
+      const options = args[2];
+      if (options && typeof options === "object" && "onResync" in options) {
+        const cb = (options as { onResync?: unknown }).onResync;
+        if (typeof cb === "function") return cb as () => void;
+      }
+      return null;
+    }
+    if (ns === "chatLaunch") {
+      const candidate = args[2];
+      if (typeof candidate === "function") return candidate as () => void;
+      if (candidate && typeof candidate === "object" && "onResync" in candidate) {
+        const cb = (candidate as { onResync?: unknown }).onResync;
+        if (typeof cb === "function") return cb as () => void;
+      }
+    }
+    return null;
+  };
+
+  const clientIsReady = (client: AdeSyncClient | null): boolean => {
+    if (!client || typeof client.getStatus !== "function") return false;
+    const status = client.getStatus();
+    return status.state === "connected" && status.readiness === "ready";
   };
 
   /**
@@ -428,9 +461,26 @@ export function createFederatedWebAdapter({
   const reattachDurableSubscription = (entry: DurableSubscription): void => {
     const adapter = adapterForUnpinnedCall(entry.path);
     if (entry.detach && entry.adapter === adapter) return;
+    const shouldResync = entry.needsResyncOnAttach === true
+      || (entry.adapter !== null && entry.adapter !== adapter);
     detachDurableSubscription(entry);
     entry.detach = attachDurableSubscription(adapter, entry);
     entry.adapter = entry.detach ? adapter : null;
+    if (!entry.detach) {
+      entry.needsResyncOnAttach = true;
+      return;
+    }
+    entry.needsResyncOnAttach = false;
+    // When moving back onto a real adapter after a reconnect/fallback park, the
+    // new client may already be ready (so `whenReconnected` never sees a false->true
+    // edge). Trigger `onResync` once so mounted threads catch up immediately.
+    if (shouldResync && adapter !== fallbackAdapter) {
+      const targetId = [...adaptersByBinding.values()].find((item) => item.adapter === adapter)?.targetId ?? null;
+      const client = targetId ? manager.getClient(targetId) : null;
+      if (clientIsReady(client)) {
+        resyncCallbackFromArgs(entry.path, entry.args)?.();
+      }
+    }
   };
 
   /** Record a subscription and hand the caller an unsubscribe that outlives swaps. */
@@ -457,6 +507,10 @@ export function createFederatedWebAdapter({
     detach: (() => void) | null;
     /** The client it is attached through now. */
     client: unknown;
+    /** The adapter instance it is attached through now. */
+    adapter?: AdeWebAdapter | null;
+    /** True once this subscription was ever detached or waited for a missing client. */
+    needsResyncOnAttach?: boolean;
   };
   const pinnedSubscriptions = new Set<PinnedSubscription>();
 
@@ -466,23 +520,48 @@ export function createFederatedWebAdapter({
     } catch {
       // A disposed adapter can throw on detach; the attachment dies with it.
     }
+    if (entry.client !== null) entry.needsResyncOnAttach = true;
     entry.detach = null;
     entry.client = null;
+    entry.adapter = null;
   };
 
   const followPinnedSubscription = (entry: PinnedSubscription): void => {
     const client = manager.getClient(entry.binding.targetId) ?? null;
-    if (entry.detach && entry.client === client) return;
+    const currentAdapterForKey = adaptersByBinding.get(entry.binding.key)?.adapter ?? null;
+    if (
+      entry.detach
+      && entry.client === client
+      && (!currentAdapterForKey || entry.adapter === currentAdapterForKey)
+    ) {
+      return;
+    }
     detachPinnedSubscription(entry);
-    if (!client) return;
+    if (!client) {
+      entry.needsResyncOnAttach = true;
+      return;
+    }
     let adapter: AdeWebAdapter;
     try {
       adapter = adapterForBinding(entry.binding);
     } catch {
+      entry.needsResyncOnAttach = true;
       return;
     }
+    const shouldResync = entry.needsResyncOnAttach === true;
     entry.detach = attachDurableSubscription(adapter, entry);
     entry.client = entry.detach ? client : null;
+    entry.adapter = entry.detach ? adapter : null;
+    if (entry.detach) {
+      entry.needsResyncOnAttach = false;
+      // A re-attached pinned subscription on a freshly reconnected client that is
+      // ALREADY ready will not trigger `whenReconnected`'s false->true edge.
+      // Fire `onResync` immediately so the open thread re-subscribes and catches
+      // up instead of staying stuck until a full tab reload!
+      if (shouldResync && clientIsReady(client)) {
+        resyncCallbackFromArgs(entry.path, entry.args)?.();
+      }
+    }
   };
 
   const registerPinnedSubscription = (entry: PinnedSubscription): (() => void) => {

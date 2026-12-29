@@ -1,5 +1,6 @@
 export * from "./client";
 export * from "./connection";
+export * from "./domainCache";
 export * from "./dpop";
 export * from "./endpoints";
 export * from "./envStore";

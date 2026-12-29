@@ -62,6 +62,7 @@ import type {
 } from "../../../shared/threadComments";
 import { NO_SUBAGENT_CAPABILITY } from "../../../shared/subagentCapabilities";
 import type { AdapterInfra, AdeNamespace } from "./types";
+import type { WebDomainCacheWriteToken } from "../sync/domainCache";
 import { UnsupportedRemoteCommandError, type CommandCallOptions } from "./infra/commandCaller";
 import { requestFileBlob } from "./infra/fileBlob";
 import { noteChatHistorySettled, noteChatHistoryStarted } from "./infra/bootPriority";
@@ -95,13 +96,75 @@ const WEB_CHAT_PROJECT_SUBSCRIPTION_LIMIT = 8;
 type ChatOpening = { snapshotStart: number | null; historyEnd: number | null };
 
 export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"agentChat"> {
-  const { client, commands, events, terminalRegistry } = infra;
+  const { client, commands, domainCache, events, state, terminalRegistry } = infra;
   const chatSubscriptions = new Map<string, () => void>();
   // Insertion-ordered Set gives O(1) dedupe + O(1) FIFO eviction at 500 keys.
   const deliveredEventSet = new Set<string>();
   let visibleSessionId: string | null = null;
+  let disposed = false;
   // Follows that asked for a small first snapshot, named by their unsubscribe function.
   const smallFollows = new WeakMap<() => void, ChatOpening>();
+
+  function chatCacheScope(): { machineKey: string; projectId: string } | null {
+    const projectId = state.getProjectId();
+    if (!projectId) return null;
+    const status = client.getStatus();
+    const machineKey = status.selectedEnvId?.trim() || status.hostDeviceId?.trim() || "";
+    if (!machineKey) return null;
+    return { machineKey, projectId };
+  }
+
+  function persistChatSummary(
+    summary: AgentChatSessionSummary | null | undefined,
+    writeToken: WebDomainCacheWriteToken | null,
+  ): void {
+    if (disposed || !summary?.sessionId || !domainCache) return;
+    const scope = chatCacheScope();
+    if (!scope) return;
+    domainCache.put({
+      machineKey: scope.machineKey,
+      projectId: scope.projectId,
+      domain: "chatSummary",
+      subKey: summary.sessionId,
+      value: summary,
+      token: writeToken,
+    });
+  }
+
+  function persistChatTranscriptSnapshot(
+    sessionId: string,
+    snapshot: {
+      events?: unknown[];
+      unavailable?: boolean;
+      truncated?: boolean;
+      tailEndOffset?: number;
+      historyGeneration?: number;
+    } | null | undefined,
+    writeToken: WebDomainCacheWriteToken | null,
+  ): void {
+    if (disposed || !sessionId || !domainCache || !snapshot || snapshot.unavailable === true || !Array.isArray(snapshot.events) || snapshot.events.length === 0) {
+      return;
+    }
+    const scope = chatCacheScope();
+    if (!scope) return;
+    const trimmed = snapshot.events.length > 120;
+    const tail = trimmed ? snapshot.events.slice(-120) : snapshot.events;
+    const truncated = snapshot.truncated === true || trimmed;
+    domainCache.put({
+      machineKey: scope.machineKey,
+      projectId: scope.projectId,
+      domain: "chatTranscript",
+      subKey: sessionId,
+      value: {
+        sessionId,
+        events: tail,
+        truncated,
+        ...(typeof snapshot.tailEndOffset === "number" ? { tailEndOffset: snapshot.tailEndOffset } : {}),
+        ...(typeof snapshot.historyGeneration === "number" ? { historyGeneration: snapshot.historyGeneration } : {}),
+      },
+      token: writeToken,
+    });
+  }
 
   function emitChatEvent(payload: SyncChatEventPayload): void {
     const key = chatEventDedupKey(payload);
@@ -123,11 +186,16 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     if (options.visible) visibleSessionId = sessionId;
     const existingUnsubscribe = chatSubscriptions.get(sessionId);
     if (existingUnsubscribe) {
-      // Map insertion order is the LRU order. A selected/reused chat should
-      // survive ahead of background chats visited earlier in this tab.
+      if (typeof client.hasChatSubscription !== "function" || client.hasChatSubscription(sessionId)) {
+        // Map insertion order is the LRU order. A selected/reused chat should
+        // survive ahead of background chats visited earlier in this tab.
+        chatSubscriptions.delete(sessionId);
+        chatSubscriptions.set(sessionId, existingUnsubscribe);
+        return;
+      }
+      // Client retired this stream during an in-place project switch; drop the
+      // stale entry so we re-subscribe when returning to the project.
       chatSubscriptions.delete(sessionId);
-      chatSubscriptions.set(sessionId, existingUnsubscribe);
-      return;
     }
     followChat(sessionId, options.historyFollows ? { firstMaxBytes: WEB_CHAT_OPENING_SNAPSHOT_MAX_BYTES } : {});
   }
@@ -145,9 +213,18 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       oldest[1]();
     }
     const opening: ChatOpening | null = first.firstMaxBytes ? { snapshotStart: null, historyEnd: null } : null;
+    const boundProjectId = state.getProjectId();
+    const activeProjectId = client.getStatus().activeProjectId;
+    const explicitProjectId = boundProjectId && activeProjectId && boundProjectId !== activeProjectId
+      ? boundProjectId
+      : undefined;
     const unsubscribe = client.subscribeChat(
       sessionId,
-      { maxBytes: WEB_CHAT_INITIAL_SNAPSHOT_MAX_BYTES, ...first },
+      {
+        maxBytes: WEB_CHAT_INITIAL_SNAPSHOT_MAX_BYTES,
+        ...(explicitProjectId ? { projectId: explicitProjectId } : {}),
+        ...first,
+      },
       {
         // A non-resumed reconnect snapshot is the only payload carrying events
         // missed while the host was unavailable or its replay ring overflowed.
@@ -243,7 +320,19 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     emitChatEvent(payload);
   }));
 
+  if (typeof client.onActiveProjectChanged === "function") {
+    infra.addDispose(client.onActiveProjectChanged(() => {
+      if (typeof client.hasChatSubscription !== "function") return;
+      for (const sessionId of [...chatSubscriptions.keys()]) {
+        if (!client.hasChatSubscription(sessionId)) {
+          chatSubscriptions.delete(sessionId);
+        }
+      }
+    }));
+  }
+
   infra.addDispose(() => {
+    disposed = true;
     for (const unsubscribe of chatSubscriptions.values()) unsubscribe();
     chatSubscriptions.clear();
   });
@@ -337,12 +426,19 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       // Session lists drive UI metadata only. Subscribing every result eagerly
       // replays each transcript tail and can block the selected chat's
       // hydration behind background sessions.
-      return await call<AgentChatSessionSummary[]>("chat.listSessions", args, []);
+      const writeToken = domainCache?.captureWriteToken() ?? null;
+      const rows = await call<AgentChatSessionSummary[]>("chat.listSessions", args, []);
+      if (Array.isArray(rows)) {
+        for (const row of rows.slice(0, 24)) persistChatSummary(row, writeToken);
+      }
+      return rows;
     },
     getSummary: async (args, pin) => {
       guardPin("getSummary", pin);
+      const writeToken = domainCache?.captureWriteToken() ?? null;
       const result = await call<AgentChatSessionSummary | null>("chat.getSummary", args, null);
       ensureFromResult(result);
+      persistChatSummary(result, writeToken);
       return result;
     },
     // Both answer with an AgentChatSessionSummary; every caller consumes an
@@ -784,7 +880,14 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     },
     delete: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("delete", pin);
+      const writeToken = domainCache?.captureWriteToken() ?? null;
       const result = await call<{ recoverable?: unknown } | null | undefined>("chat.delete", args, undefined, false);
+      const deletedId = stringField(asRecord(args), "sessionId");
+      const scope = chatCacheScope();
+      if (!disposed && deletedId && scope && domainCache) {
+        domainCache.deleteMatching({ machineKey: scope.machineKey, projectId: scope.projectId, domain: "chatSummary", subKey: deletedId, token: writeToken });
+        domainCache.deleteMatching({ machineKey: scope.machineKey, projectId: scope.projectId, domain: "chatTranscript", subKey: deletedId, token: writeToken });
+      }
       // An older machine sends no `recoverable`: the caller keeps its Undo.
       return typeof result?.recoverable === "boolean" ? { recoverable: result.recoverable } : null;
     },
@@ -892,9 +995,15 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       guardPin("onEvent", pin);
       const removeEvents = events.on("agentChatEvent", listener as never);
       if (!options?.onResync) return removeEvents;
-      // The snapshot a reconnect brings is bounded, so it can miss part of a long gap.
+      // The snapshot a reconnect brings is bounded, so it can miss part of a
+      // long gap; returning from a hibernated background tab can also miss
+      // events if the socket stayed technically open while throttled.
       const removeReconnect = whenReconnected(client, options.onResync);
+      const removeForeground = typeof client.onForegroundResumed === "function"
+        ? client.onForegroundResumed(() => options.onResync?.())
+        : () => {};
       return () => {
+        removeForeground();
         removeReconnect();
         removeEvents();
       };
@@ -1022,8 +1131,10 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         throw new UnsupportedRemoteCommandError("chat.openBundle");
       }
       const record = asRecord(args);
+      const sessionId = stringField(record, "sessionId");
+      const writeToken = domainCache?.captureWriteToken() ?? null;
       noteChatHistoryStarted();
-      return await followAndRead(stringField(record, "sessionId"), () => commands.call<AgentChatOpenBundleResult | null>(
+      const bundle = await followAndRead(sessionId, () => commands.call<AgentChatOpenBundleResult | null>(
         "chat.openBundle",
         {
           ...record,
@@ -1037,18 +1148,23 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
           ),
         },
         { fallback: null, retainLastRead: false },
-      ), (bundle) => bundle?.history).finally(noteChatHistorySettled);
+      ), (result) => result?.history).finally(noteChatHistorySettled);
+      if (bundle?.summary) persistChatSummary(bundle.summary, writeToken);
+      if (bundle?.history && !record.afterOffset) persistChatTranscriptSnapshot(sessionId, bundle.history, writeToken);
+      return bundle;
     },
     getEventHistory: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getEventHistory", pin);
       const record = asRecord(args);
+      const sessionId = stringField(record, "sessionId");
+      const writeToken = domainCache?.captureWriteToken() ?? null;
       // AgentChatPane requests history when a session becomes visible. Metadata
       // reads such as list/getSummary are also used for background rows, so this
       // is the adapter's authoritative selected-session signal.
       // The heavy startup reads wait for this read, and go once its answer
       // has painted (bootPriority.ts).
       noteChatHistoryStarted();
-      return await followAndRead(stringField(record, "sessionId"), () => callLargeRead(
+      const history = await followAndRead(sessionId, () => callLargeRead(
         "chat.getChatEventHistory",
         {
           ...record,
@@ -1067,13 +1183,21 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
           // authoritative "no such session". Without `unavailable` the renderer
           // treats the bare `sessionFound: false` as authoritative and either
           // tombstones the chat or wipes the rendered transcript.
-          sessionId: stringField(record, "sessionId"),
+          sessionId,
           events: [],
           truncated: false,
           sessionFound: false,
           unavailable: true,
         }
-      ), (history) => history).finally(noteChatHistorySettled);
+      ), (snapshot) => snapshot).finally(noteChatHistorySettled);
+      if (!record.afterOffset) {
+        persistChatTranscriptSnapshot(
+          sessionId,
+          history as { events?: unknown[]; unavailable?: boolean; truncated?: boolean; tailEndOffset?: number; historyGeneration?: number },
+          writeToken,
+        );
+      }
+      return history;
     },
     getEventHistoryPage: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getEventHistoryPage", pin);

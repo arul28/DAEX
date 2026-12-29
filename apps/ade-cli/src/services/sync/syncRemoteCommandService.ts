@@ -4697,8 +4697,17 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
   // transport (this command, run_ade_action) gets the same import.
   register("chat.importCrossMachineHandoffLane", { viewerAllowed: true, queueable: false }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").importCrossMachineHandoffLane(payload));
-  register("lanes.list", { viewerAllowed: true }, async (payload) =>
-    (await args.laneService.list(parseListLanesArgs(payload))).map(phoneLaneSummary));
+  register("lanes.list", { viewerAllowed: true }, async (payload) => {
+    const lanes = (await args.laneService.list(parseListLanesArgs(payload))).map(phoneLaneSummary);
+    // `conditional: true` (newer web/mobile clients) asks for
+    // `{ lanes, signature, notModified }`, so periodic cross-machine polls and
+    // reconnects whose lane list did not change download a compact signature
+    // instead of the full lane array. Older clients omit the flag and receive
+    // the bare array unchanged; older hosts ignore it and return the bare array.
+    if (payload?.conditional !== true) return lanes;
+    const ifNoneMatch = asTrimmedString(payload.ifNoneMatch);
+    return respondWithSignature({ lanes }, ifNoneMatch, { lanes: [] }, args.getLanePresenceStamp?.() ?? "");
+  });
   register("lanes.listDeleteProgress", { viewerAllowed: true }, async () => args.laneService.listDeleteProgress());
   register("lanes.getBranchDrift", { viewerAllowed: true }, async (payload) =>
     args.laneService.getBranchDrift({

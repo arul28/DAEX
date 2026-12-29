@@ -15,6 +15,7 @@ import {
   environmentPairing,
   sameEnvironmentPairing,
   bindProjectHostRecoveryClient,
+  sharedWebDomainCache,
   type AdeSyncClientStatus,
   type WebClientEnvironmentRecord,
   type WebClientMachineCatalogRecord,
@@ -282,6 +283,7 @@ export class WebMachineSessionManager {
   private catalogStore: WebMachineCatalogStore | null = null;
   private catalogOwnerUserId: string | null = null;
   private lastActiveMachineKey: string | null = null;
+  private lifecycleDisposers: Array<() => void> = [];
 
   constructor(
     private readonly primaryClient: AdeSyncClient,
@@ -292,6 +294,34 @@ export class WebMachineSessionManager {
     this.allClients.add(primaryClient);
     this.availableClients.push(primaryClient);
     this.catalogStore = catalogStore;
+    if (typeof document !== "undefined") {
+      const onVisibility = () => {
+        if (document.visibilityState === "visible") {
+          this.wakeAllOnForeground();
+        }
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      this.lifecycleDisposers.push(() => document.removeEventListener("visibilitychange", onVisibility));
+    }
+    if (typeof window !== "undefined") {
+      const onOnline = () => this.wakeAllOnForeground();
+      window.addEventListener("online", onOnline);
+      this.lifecycleDisposers.push(() => window.removeEventListener("online", onOnline));
+    }
+  }
+
+  /**
+   * Recover eligible sessions that released their client after a failed dial
+   * while the tab was hidden/offline. Sessions with an attached `SyncConnection`
+   * already probe/reconnect via their own visibility/online listeners.
+   */
+  wakeAllOnForeground(): void {
+    for (const session of this.sessions.values()) {
+      if (session.parked || session.resting || this.userDisconnected.has(session.targetId)) continue;
+      if (!session.client && !this.environmentConnects.has(session.targetId) && this.hasRoom()) {
+        void this.connectAcceptedEnvironment(session.targetId, { background: true }).catch(() => undefined);
+      }
+    }
   }
 
   /**
@@ -927,6 +957,7 @@ export class WebMachineSessionManager {
     this.disposeSession(targetId);
     this.setUserDisconnected(targetId, false);
     if (environment) this.forgetCatalog(machineCatalogKey(environment));
+    sharedWebDomainCache().deleteMatching({ machineKey: targetId });
     this.emit();
   }
 
@@ -941,6 +972,7 @@ export class WebMachineSessionManager {
   }
 
   dispose(): void {
+    for (const dispose of this.lifecycleDisposers.splice(0)) dispose();
     for (const targetId of [...this.sessions.keys()]) this.disposeSession(targetId);
     bindProjectHostRecoveryClient(null);
     for (const client of this.allClients) client.disconnect();

@@ -205,8 +205,8 @@ function managerFixture() {
      * every adapter built on the old one is stale. Returns the fresh machine's
      * fake adapter so a test can assert what re-attached to it.
      */
-    reconnect(targetId: string) {
-      const client = {} as AdeSyncClient;
+    reconnect(targetId: string, clientProps: Partial<AdeSyncClient> = {}) {
+      const client = { ...clientProps } as AdeSyncClient;
       const replacement = fakeAdapter(`${targetId}-reconnected`);
       adapters.set(client, replacement.adapter);
       clients.set(targetId, client);
@@ -1396,6 +1396,47 @@ describe("createFederatedWebAdapter", () => {
       supported: null,
       machineName: "Sleeping Box",
     });
+    federated.dispose();
+  });
+
+  it("invokes onResync when a pinned agentChat.onEvent subscription re-attaches to a new ready client after reconnect", async () => {
+    const fixture = managerFixture();
+    const federated = createFederatedWebAdapter({
+      manager: fixture.manager,
+      accountClient,
+      accountKey: "pinned-resync",
+      fallbackClient: fixture.fallbackClient,
+    });
+    const bindingA = await federated.openProject("machine-a", "project-machine-a");
+
+    const onResync = vi.fn();
+    const off = (federated.ade.agentChat.onEvent as unknown as (
+      listener: () => void,
+      binding: typeof bindingA,
+      options: { onResync: () => void },
+    ) => () => void)(() => {}, bindingA, { onResync });
+    expect(onResync).toHaveBeenCalledTimes(0);
+
+    // Machine disconnects (client drops) then reconnects with a brand-new already-ready client.
+    fixture.disconnect("machine-a");
+    const readyReplacement = fixture.reconnect("machine-a", {
+      getStatus: () => ({
+        state: "connected",
+        readiness: "ready",
+        selectedEnvId: "machine-a",
+        activeProjectId: "project-machine-a",
+        endpoint: "wss://relay.example",
+        envId: "machine-a",
+        hostDeviceId: "dev-a",
+        hostName: "Machine A",
+        connectedAt: null,
+        lastSeenAt: null,
+        error: null,
+      }),
+    });
+    expect(readyReplacement.onAgentChatEvent).toHaveBeenCalledOnce();
+    expect(onResync).toHaveBeenCalledTimes(1);
+    off();
     federated.dispose();
   });
 });

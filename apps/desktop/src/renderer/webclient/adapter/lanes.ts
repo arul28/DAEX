@@ -6,6 +6,7 @@ import {
   type LaneBranchNameCheck,
   type LaneLifecycleEvent,
   type LaneListSnapshot,
+  type LaneSummary,
   type NewLaneDefaultsSnapshot,
   type SetComputerBranchNamesArgs,
   type RenameLaneBranchResult,
@@ -14,13 +15,159 @@ import {
 } from "../../../shared/types";
 import type { NewLaneDefaults } from "../../../shared/laneStart";
 import type { AdapterInfra, AdeNamespace } from "./types";
+import type { WebDomainCacheWriteToken } from "../sync/domainCache";
+import { stableCacheKey } from "./infra/cacheKey";
 import { assertWebRuntimePinRoutable, isWebRuntimePinUnroutableError, type RuntimePinArg } from "./runtimePinGuard";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
 import { readDeleteLaneTarget } from "../../../shared/laneDeleteFollow";
 
+const LANES_CONDITIONAL_CACHE_MAX_KEYS = 8;
+
+type ConditionalLanesResponse = {
+  lanes?: LaneSummary[];
+  signature?: string | null;
+  notModified?: boolean;
+};
+
+type CachedLanesEntry = {
+  lanes: LaneSummary[];
+  signature: string | null;
+};
+
+function sameJsonSnapshot(left: unknown, right: unknown): boolean {
+  try {
+    return JSON.stringify(left) === JSON.stringify(right);
+  } catch {
+    return false;
+  }
+}
+
 export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes"> {
-  const { commands, events } = infra;
+  const { client, commands, domainCache, events, state } = infra;
+  const conditionalLanesByKey = new Map<string, CachedLanesEntry>();
+  const dirtyLanesKeys = new Set<string>();
+  const swrRevalidatingKeys = new Set<string>();
+  let lanesEpoch = 0;
+  let disposed = false;
+
+  infra.addDispose(() => {
+    disposed = true;
+    lanesEpoch += 1;
+    conditionalLanesByKey.clear();
+    dirtyLanesKeys.clear();
+    swrRevalidatingKeys.clear();
+  });
+
+  function cacheScope(): { machineKey: string; projectId: string } | null {
+    const projectId = state.getProjectId();
+    if (!projectId) return null;
+    const status = client.getStatus();
+    const machineKey = status.selectedEnvId?.trim() || status.hostDeviceId?.trim() || "";
+    if (!machineKey) return null;
+    return { machineKey, projectId };
+  }
+
+  function rememberConditionalLanes(
+    argKey: string,
+    entry: CachedLanesEntry,
+    writeToken: WebDomainCacheWriteToken | null,
+  ): void {
+    if (disposed) return;
+    conditionalLanesByKey.delete(argKey);
+    conditionalLanesByKey.set(argKey, entry);
+    while (conditionalLanesByKey.size > LANES_CONDITIONAL_CACHE_MAX_KEYS) {
+      const oldest = conditionalLanesByKey.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      conditionalLanesByKey.delete(oldest);
+    }
+    const scope = cacheScope();
+    if (scope && domainCache) {
+      domainCache.put({
+        machineKey: scope.machineKey,
+        projectId: scope.projectId,
+        domain: "lanes",
+        subKey: argKey,
+        value: entry.lanes,
+        signature: entry.signature,
+        token: writeToken,
+      });
+    }
+  }
+
+  function peekSeededLanes(argKey: string): CachedLanesEntry | null {
+    const scope = cacheScope();
+    if (!scope || !domainCache) return null;
+    const hit = domainCache.peek<LaneSummary[]>({
+      machineKey: scope.machineKey,
+      projectId: scope.projectId,
+      domain: "lanes",
+      subKey: argKey,
+    });
+    if (!hit || !Array.isArray(hit.value) || hit.value.length === 0) return null;
+    return { lanes: hit.value, signature: hit.signature };
+  }
+
+  async function fetchLanesConditional(
+    record: Record<string, unknown>,
+    argKey: string,
+    known: CachedLanesEntry | null,
+  ): Promise<{ lanes: LaneSummary[]; changed: boolean; stale: boolean }> {
+    const requestEpoch = lanesEpoch;
+    const writeToken = domainCache?.captureWriteToken() ?? null;
+    const wireArgs: Record<string, unknown> = {
+      ...record,
+      conditional: true,
+      ...(known?.signature ? { ifNoneMatch: known.signature } : {}),
+    };
+    const raw = await commands.call<LaneSummary[] | ConditionalLanesResponse>("lanes.list", wireArgs, {
+      fallback: lanesUnavailable,
+      idempotent: true,
+      cacheTtlMs: 3_000,
+    });
+    const isStale = (): boolean => disposed || requestEpoch !== lanesEpoch;
+    if (Array.isArray(raw)) {
+      if (isStale()) return { lanes: raw, changed: false, stale: true };
+      dirtyLanesKeys.delete(argKey);
+      // Older host (or account-answered stand-in) ignored `conditional: true` and returned the bare array.
+      const changed = !known || known.signature !== null || !sameJsonSnapshot(known.lanes, raw);
+      rememberConditionalLanes(argKey, { lanes: raw, signature: null }, writeToken);
+      return { lanes: raw, changed, stale: false };
+    }
+    if (raw && typeof raw === "object") {
+      const signature = typeof raw.signature === "string" && raw.signature.trim() ? raw.signature : null;
+      if (raw.notModified === true) {
+        if (known) {
+          if (isStale()) return { lanes: known.lanes, changed: false, stale: true };
+          dirtyLanesKeys.delete(argKey);
+          rememberConditionalLanes(argKey, { lanes: known.lanes, signature: signature ?? known.signature }, writeToken);
+          return { lanes: known.lanes, changed: false, stale: false };
+        }
+        // Cache was evicted while the conditional request was in flight: re-read unconditionally.
+        const fresh = await commands.call<LaneSummary[] | ConditionalLanesResponse>(
+          "lanes.list",
+          { ...record, conditional: true },
+          { fallback: lanesUnavailable, idempotent: true, cacheTtlMs: 0 },
+        );
+        const lanes = Array.isArray(fresh) ? fresh : (Array.isArray(fresh?.lanes) ? fresh.lanes : []);
+        const freshSig = !Array.isArray(fresh) && typeof fresh?.signature === "string" ? fresh.signature : null;
+        if (isStale()) return { lanes, changed: false, stale: true };
+        dirtyLanesKeys.delete(argKey);
+        rememberConditionalLanes(argKey, { lanes, signature: freshSig }, writeToken);
+        return { lanes, changed: true, stale: false };
+      }
+      if (Array.isArray(raw.lanes)) {
+        if (isStale()) return { lanes: raw.lanes, changed: false, stale: true };
+        dirtyLanesKeys.delete(argKey);
+        const changed = !known
+          || known.signature !== signature
+          || (signature === null && !sameJsonSnapshot(known.lanes, raw.lanes));
+        rememberConditionalLanes(argKey, { lanes: raw.lanes, signature }, writeToken);
+        return { lanes: raw.lanes, changed, stale: false };
+      }
+    }
+    return { lanes: known?.lanes ?? [], changed: false, stale: isStale() };
+  }
 
   // A read carries a fallback; a mutation has none — its fallback could never
   // be resolved — so the two shapes stay disjoint at the wrapper too.
@@ -47,8 +194,19 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
   }
 
   infra.addDispose(
+    events.on("projectBoundary", () => {
+      lanesEpoch += 1;
+      conditionalLanesByKey.clear();
+      dirtyLanesKeys.clear();
+      swrRevalidatingKeys.clear();
+    }),
+  );
+
+  infra.addDispose(
     events.on("lanesInvalidated", (event) => {
+      lanesEpoch += 1;
       commands.invalidateCache(["lanes.list", "lanes.refreshSnapshots"]);
+      for (const key of conditionalLanesByKey.keys()) dirtyLanesKeys.add(key);
       // A table invalidation says the lane set changed, not what happened to
       // which lane. Borrowing a real transition type here made every refresh
       // nudge read as a user-visible archive.
@@ -83,11 +241,39 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
         if (isWebRuntimePinUnroutableError(error)) void refused.catch(() => {});
         return refused;
       }
-      return commands.call("lanes.list", asRecord(args), {
-        fallback: lanesUnavailable,
-        idempotent: true,
-        cacheTtlMs: 3_000,
-      });
+      const record = asRecord(args);
+      const argKey = stableCacheKey(record);
+      const inMemory = conditionalLanesByKey.get(argKey) ?? null;
+      // Cold reload SWR: if this session hasn't fetched lanes yet, paint the
+      // persisted IndexedDB snapshot on frame 1 and revalidate quietly via
+      // `ifNoneMatch` in the background.
+      if (!inMemory && !dirtyLanesKeys.has(argKey)) {
+        const persisted = peekSeededLanes(argKey);
+        if (persisted) {
+          conditionalLanesByKey.set(argKey, persisted);
+          if (!swrRevalidatingKeys.has(argKey)) {
+            swrRevalidatingKeys.add(argKey);
+            void fetchLanesConditional(record, argKey, persisted)
+              .then(({ changed, stale }) => {
+                if (!stale && changed) {
+                  events.emit("lanesLifecycle", {
+                    type: "lanes-invalidated",
+                    laneId: LANES_INVALIDATED_LANE_ID,
+                    laneName: "",
+                  });
+                }
+              })
+              .catch(() => {
+                dirtyLanesKeys.add(argKey);
+              })
+              .finally(() => {
+                swrRevalidatingKeys.delete(argKey);
+              });
+          }
+          return Promise.resolve(persisted.lanes);
+        }
+      }
+      return fetchLanesConditional(record, argKey, inMemory).then(({ lanes }) => lanes);
     },
     listSnapshots: async (args?: unknown) => {
       const result = await commands.call<unknown>("lanes.refreshSnapshots", asRecord(args), {

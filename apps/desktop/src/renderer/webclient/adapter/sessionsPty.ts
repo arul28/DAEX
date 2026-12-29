@@ -24,6 +24,7 @@ import type {
 } from "../../../shared/types/sync";
 import { sessionLifecycleApplied } from "../../../shared/sessionLifecycleResult";
 import type { AdapterInfra, AdeNamespace } from "./types";
+import type { WebDomainCacheWriteToken } from "../sync/domainCache";
 import { chatTerminalFromSummary } from "./infra/registries";
 import { stableCacheKey } from "./infra/cacheKey";
 import {
@@ -62,10 +63,30 @@ export type SessionsPtyNamespaces = {
   terminal: AdeNamespace<"terminal">;
 };
 
+function sameSessionsSnapshot(left: unknown, right: unknown): boolean {
+  try {
+    return JSON.stringify(left) === JSON.stringify(right);
+  } catch {
+    return false;
+  }
+}
+
 export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNamespaces {
-  const { client, commands, events, terminalRegistry } = infra;
+  const { client, commands, domainCache, events, state, terminalRegistry } = infra;
   const terminalSubscriptions = new Map<string, () => void>();
   const lifecycle = new SessionLifecycleOverlay();
+  const swrSessionRevalidating = new Set<string>();
+  const swrSeededKeys = new Set<string>();
+  let disposed = false;
+
+  function sessionCacheScope(): { machineKey: string; projectId: string } | null {
+    const projectId = state.getProjectId();
+    if (!projectId) return null;
+    const status = client.getStatus();
+    const machineKey = status.selectedEnvId?.trim() || status.hostDeviceId?.trim() || "";
+    if (!machineKey) return null;
+    return { machineKey, projectId };
+  }
   /**
    * Last authoritative rows per `work.listSessions` argument shape. ADE Web has
    * no local database, so this is the only thing an optimistic lifecycle patch
@@ -80,7 +101,14 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
   const mutation = { idempotent: false } as const;
 
   function subscribeSession(sessionId: string, ptyId?: string | null): void {
-    if (!sessionId || terminalSubscriptions.has(sessionId)) return;
+    if (!sessionId) return;
+    if (terminalSubscriptions.has(sessionId)) {
+      if (typeof client.hasTerminalSubscription !== "function" || client.hasTerminalSubscription(sessionId)) {
+        return;
+      }
+      // Client retired this stream on an in-place project switch; drop the stale entry so we re-subscribe.
+      terminalSubscriptions.delete(sessionId);
+    }
     terminalRegistry.register(sessionId, ptyId ?? terminalRegistry.ptyForSession(sessionId));
     const unsubscribe = client.subscribeTerminal(
       sessionId,
@@ -143,7 +171,19 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     terminalSubscriptions.delete(sessionId);
   }
 
+  if (typeof client.onActiveProjectChanged === "function") {
+    infra.addDispose(client.onActiveProjectChanged(() => {
+      if (typeof client.hasTerminalSubscription !== "function") return;
+      for (const sessionId of [...terminalSubscriptions.keys()]) {
+        if (!client.hasTerminalSubscription(sessionId)) {
+          terminalSubscriptions.delete(sessionId);
+        }
+      }
+    }));
+  }
+
   infra.addDispose(() => {
+    disposed = true;
     for (const unsubscribe of terminalSubscriptions.values()) unsubscribe();
     terminalSubscriptions.clear();
   });
@@ -154,6 +194,8 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     // Rows and pending patches belong to the project that was left behind.
     sessionMirror.clear();
     sessionRefreshInFlight.clear();
+    swrSessionRevalidating.clear();
+    swrSeededKeys.clear();
     lifecycle.clear();
   }));
 
@@ -175,13 +217,32 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     })
   );
 
-  function rememberSessionRows(key: string, rows: TerminalSessionSummary[]): void {
+  function rememberSessionRows(
+    key: string,
+    rows: TerminalSessionSummary[],
+    writeToken: WebDomainCacheWriteToken | null,
+  ): void {
+    if (disposed) return;
     sessionMirror.delete(key);
     sessionMirror.set(key, rows);
     while (sessionMirror.size > SESSION_MIRROR_MAX_KEYS) {
       const oldest = sessionMirror.keys().next().value as string | undefined;
       if (!oldest) break;
       sessionMirror.delete(oldest);
+    }
+    const scope = sessionCacheScope();
+    // Never overwrite persisted Work rosters with an empty offline fallback
+    // while the socket is disconnected.
+    const canPersist = rows.length > 0 || client.getStatus().state === "connected";
+    if (scope && domainCache && canPersist) {
+      domainCache.put({
+        machineKey: scope.machineKey,
+        projectId: scope.projectId,
+        domain: "sessions",
+        subKey: key,
+        value: rows,
+        token: writeToken,
+      });
     }
   }
 
@@ -196,15 +257,16 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     const existing = sessionRefreshInFlight.get(flightKey);
     if (existing) return await existing;
     const generation = sessionListGeneration;
+    const writeToken = domainCache?.captureWriteToken() ?? null;
     const request = (async () => {
       const sessions = await commands.call<TerminalSessionSummary[]>("work.listSessions", args, {
         fallback: [],
         idempotent: true,
         authoritative,
       });
-      if (generation === sessionListGeneration) {
+      if (!disposed && generation === sessionListGeneration) {
         terminalRegistry.registerSummaries(sessions);
-        rememberSessionRows(key, sessions);
+        rememberSessionRows(key, sessions, writeToken);
       }
       return sessions;
     })();
@@ -233,6 +295,50 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     const key = stableCacheKey(record);
     const authoritative = options?.authoritative === true;
     const mirrored = sessionMirror.get(key);
+    // Cold reload SWR: paint cached Work roster + Leads from IndexedDB on
+    // frame 1 before the first live round-trip finishes, then quietly
+    // revalidate in the background and emit `sessionsChanged` only if fresh rows differ.
+    if (!authoritative && !mirrored && !swrSeededKeys.has(key) && domainCache) {
+      const scope = sessionCacheScope();
+      const persisted = scope
+        ? domainCache.peek<TerminalSessionSummary[]>({
+            machineKey: scope.machineKey,
+            projectId: scope.projectId,
+            domain: "sessions",
+            subKey: key,
+          })
+        : null;
+      if (persisted && Array.isArray(persisted.value) && persisted.value.length > 0) {
+        swrSeededKeys.add(key);
+        sessionMirror.set(key, persisted.value);
+        terminalRegistry.registerSummaries(persisted.value);
+        if (!swrSessionRevalidating.has(key)) {
+          swrSessionRevalidating.add(key);
+          void fetchSessions(key, record, false)
+            .then((fresh) => {
+              if (disposed) return;
+              const report = lifecycle.reconcile(fresh);
+              if (report.rolledBack.length > 0 || !sameSessionsSnapshot(persisted.value, fresh)) {
+                events.emit("sessionsChanged", {
+                  sessionId: SESSIONS_INVALIDATED_SESSION_ID,
+                  reason: "meta-updated",
+                });
+              }
+            })
+            .catch(() => {
+              // Drop only the seeded mirror entry so the next read fetches live
+              // without invalidating unrelated keys.
+              if (sessionMirror.get(key) === persisted.value) {
+                sessionMirror.delete(key);
+              }
+            })
+            .finally(() => {
+              swrSessionRevalidating.delete(key);
+            });
+        }
+        return lifecycle.decorateAll(persisted.value);
+      }
+    }
     // The mirror holds the last rows this client saw, not the host's answer, so an authoritative read skips it.
     if (!authoritative && lifecycle.size > 0 && mirrored) {
       // A lifecycle write is in flight. Answer from the mirror so the change is
