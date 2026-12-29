@@ -1487,8 +1487,6 @@ extension WorkSessionCanonicalStateTests {
     let quiet = [row("root", configure: settled), row("child", under: "root")] + shells
     XCTAssertEqual(topLevelIds(quiet), ["root", "asking"])
     let awake = [row("root"), row("child", under: "root")] + shells
-    // With no shell drawer on iPhone, a working/asking shell keeps a row of its
-    // own under either parent state.
     XCTAssertEqual(topLevelIds(awake), ["root", "asking"])
     let drawer = workAttachedShellGroupsByParentId(
       sessions: awake,

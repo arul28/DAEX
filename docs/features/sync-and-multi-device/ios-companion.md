@@ -1093,7 +1093,16 @@ drift).
   that id is another copy's, or two projects on the named computer have the id,
   the child keeps a row of its own. A Lead's delete plan follows the same rule
   (`workLeadThreads`, `remoteParentIs`): a chat whose parent names a computer that the phone
-  does not know is never in it.
+  does not know is never in it. A foreign parent reference also stays unplaced
+  when the same chat id appears on another computer.
+- **Attached shells have no Work drawer on iPhone.** A running, failed, asking
+  or stale shell keeps its own Work row so its terminal and actions stay
+  reachable; quiet or archived shells stay filed under a loaded parent, and a
+  quiet shell whose owner has not loaded is hidden, matching desktop's paginated
+  Work list.
+- **Takeover prompt:** the composer prompt is hidden when
+  `orchestrationParentReachable == false` (a deleted or missing parent), and
+  shown as before when an older host omits the field.
 - **Delete Lead is a sheet** (`WorkLeadDeleteSheet.swift`, state and commands in
   `WorkLeadDeleteModel.swift`), the phone's `DeleteLeadDialog`: the groups
   "Lead’s lane" and "Its agents’ lanes", one row for each lane with its icon,

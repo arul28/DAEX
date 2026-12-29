@@ -224,7 +224,9 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   `manuallyCustomized`) via the provider-family helper model using the official
   `open-bot-avatar` geometry prompt (`leadAvatarGenerator.ts`, `HELPER_PROMPT_OPENINGS.leadAvatar`);
   **Customize Lead…** offers Finish (`Fluffy` / `Flat` / `Glass`), Color, searchable 45-shape
-  catalog, and a spacious custom prompt / "Match from chat" generator; **Delete Lead**
+  catalog, and a spacious custom prompt / "Match from chat" generator; generating an
+  avatar closes the customizer while the Lead avatar shows its drawing ring, and a
+  failed draw restores the previous avatar and reports the failure. **Delete Lead**
   lists the Lead's lanes, all ticked, in [the one delete window](../lanes/README.md#one-delete-window). The main checkout
   and the Lead's own lane stay, a lane something else uses is named and not ticked, and a lane that isn't ticked keeps
   its chats as normal ones. A ticked lane that sleeps says that chats missing from the list go too, and one that

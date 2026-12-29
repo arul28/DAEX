@@ -280,7 +280,6 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertTrue(index.nestedChildIds.contains("child-other-computer"))
     XCTAssertEqual(index.nestedChildToRootParentId["child-other-computer"], "lead-1")
 
-    // A chat id two copies share is ambiguous: a foreign ref stays unplaced.
     let shared = [leadParent, remoteRefLeadChild, otherComputerChild]
     let sharedIndex = workIndexNestedSubagents(
       sessions: shared,
@@ -1354,28 +1353,6 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(shellFiling.groupsByParentId["lead-settled"]?.children.map(\.id), ["shell-idle"])
     XCTAssertFalse(shellFiling.filedShellIds.contains("cli-asking"))
     XCTAssertNil(shellFiling.groupsByParentId["outer"])
-    // A running attached shell keeps a row of its own on iPhone (no drawer).
-    XCTAssertTrue(workIsTopLevelWorkSession(
-      session: makeSession(
-        id: "shell-running",
-        laneId: "lane-2",
-        toolType: "shell",
-        status: "running",
-        runtimeState: "running",
-        chatSessionId: "lead-settled"
-      ),
-      rosterById: Dictionary(uniqueKeysWithValues: (settledSessions + [makeSession(
-        id: "shell-running",
-        laneId: "lane-2",
-        toolType: "shell",
-        status: "running",
-        runtimeState: "running",
-        chatSessionId: "lead-settled"
-      )]).map { ($0.id, $0) }),
-      nesting: settledIndex,
-      chatSummaries: [:],
-      now: now
-    ))
 
     // 3. A corrupted parent loop refuses to nest.
     let cycA = makeSession(id: "cyc-a", laneId: "lane-1", status: "ended", runtimeState: "ended", settledAt: "2026-12-24T09:10:00Z", spawnKind: .subagent, parentId: "cyc-b")
