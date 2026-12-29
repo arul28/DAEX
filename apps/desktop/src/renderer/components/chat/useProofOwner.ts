@@ -13,7 +13,7 @@ import {
   type ProofPeer,
 } from "../../state/proofOwners";
 import { copyMachineName, pinKeys, useRepositoryTabForBinding } from "../../state/repositoryScope";
-import { useAccountProjectList, useRepositoryCopies } from "../../state/useRepositoryCopies";
+import { useRepositoryCopies } from "../../state/useRepositoryCopies";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 
 const subscribeNothing = () => () => undefined;
@@ -29,24 +29,23 @@ export type ProofElsewhere =
   | { status: "searching" }
   /**
    * No connected computer has it. `helperNames` are computers not connected
-   * now that ran a helper of this chat, `awayNames` the rest of them.
-   * `allKnown` false: the account does not list this project, so a computer
-   * that is not connected can have a copy that nobody knows of here.
+   * now that ran a helper of this chat, `awayNames` the rest of them. Others
+   * can have a copy that nobody knows of here (a project not on the account).
    */
-  | { status: "absent"; helperNames: string[]; awayNames: string[]; allKnown: boolean }
+  | { status: "absent"; helperNames: string[]; awayNames: string[] }
   | { status: "unanswered"; machineNames: string[]; retry: () => void };
 
 const nameList = (names: readonly string[], joiner: "and" | "or"): string =>
   names.length < 2 ? names[0] ?? "" : `${names.slice(0, -1).join(", ")} ${joiner} ${names[names.length - 1]}`;
 
-/** What the citation says; null when every computer was asked, so the proof does not exist. */
-export function proofElsewhereSentence(elsewhere: Exclude<ProofElsewhere, { status: "searching" }>): string | null {
+/** What the citation says. */
+export function proofElsewhereSentence(elsewhere: Exclude<ProofElsewhere, { status: "searching" }>): string {
   if (elsewhere.status === "unanswered") return `Couldn't load this proof from ${nameList(elsewhere.machineNames, "or")}.`;
-  const { helperNames, awayNames, allKnown } = elsewhere;
+  const { helperNames, awayNames } = elsewhere;
   if (helperNames.length > 0) {
     return `This proof may be on ${nameList(helperNames, "or")}, which is not connected. It shows here once that computer is back.`;
   }
-  if (awayNames.length === 0) return allKnown ? null : "None of your connected computers has this proof.";
+  if (awayNames.length === 0) return "None of your connected computers has this proof.";
   const away = awayNames.length > 3 ? `${awayNames.length} computers` : nameList(awayNames, "and");
   return `None of your connected computers has this proof. ${away} ${awayNames.length > 1 ? "are" : "is"} not connected.`;
 }
@@ -62,8 +61,6 @@ export function useProofOwnerSearch(artifactId: string): ProofElsewhere {
   const scope = useChatRuntimeScope();
   const tab = useRepositoryTabForBinding(scope.binding);
   const copies = useRepositoryCopies(tab);
-  const accountProjects = useAccountProjectList();
-  const allKnown = tab?.kind !== "account" || accountProjects.projects.some((project) => project.id === tab.id);
   const { loaded, snapshot } = useRemoteConnectionSnapshot(true);
   const accountEpoch = useAccountOwnedDropEpoch();
   const [attempt, setAttempt] = useState(0);
@@ -133,6 +130,5 @@ export function useProofOwnerSearch(artifactId: string): ProofElsewhere {
     status: "absent",
     helperNames: away.filter((entry) => entry.helper).map((entry) => entry.name),
     awayNames: away.filter((entry) => !entry.helper).map((entry) => entry.name),
-    allKnown,
   };
 }

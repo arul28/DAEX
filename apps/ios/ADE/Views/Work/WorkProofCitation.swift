@@ -195,7 +195,7 @@ struct WorkProofCitationView: View {
           // The computer can't send it (asleep, deleted), or the account copy answers first.
           // It stays up while a retry of the live proof loads.
           if savedFirst || failed || content == nil, let saved {
-            savedMedia(saved, artifact: artifact, label: captionText(artifact), onOpen: { viewerOpen = true }) { await citations.load(artifact, .retry) }
+            savedMedia(saved, artifact: artifact, label: captionText(artifact), liveFailed: failed, onOpen: { viewerOpen = true }) { await citations.load(artifact, .retry) }
           } else {
             media(artifact: artifact, content: content, load: citations.load)
           }
@@ -491,6 +491,7 @@ struct WorkProofCitationView: View {
     _ proof: CloudSavedChatProof,
     artifact: ComputerUseArtifactSummary?,
     label: String,
+    liveFailed: Bool = false,
     onOpen: (() -> Void)? = nil,
     retry: @escaping @MainActor () async -> Void
   ) -> some View {
@@ -527,9 +528,15 @@ struct WorkProofCitationView: View {
       }
       if savedByHelper {
         if proof.source == .video {
-          Text("A still from the video. The video is on the computer of the chat that made it.")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted)
+          HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("A still from the video. The video is on the computer of the chat that made it.")
+              .font(.caption2)
+              .foregroundStyle(ADEColor.textMuted)
+            if liveFailed {
+              Spacer(minLength: 8)
+              retryButton(retry)
+            }
+          }
         }
       } else if !(citations?.linkLive ?? false) {
         // An awake computer's picture shown from the account needs no note: it is
@@ -539,20 +546,24 @@ struct WorkProofCitationView: View {
             .font(.caption2)
             .foregroundStyle(ADEColor.textMuted)
           Spacer(minLength: 8)
-          // Asks for the live proof again; the saved copy stays until it comes.
-          Button(retrying ? "Retrying…" : "Retry") {
-            retrying = true
-            Task {
-              await retry()
-              retrying = false
-            }
-          }
-          .font(.caption2.weight(.semibold))
-          .buttonStyle(.borderless)
-          .disabled(retrying || waking)
+          retryButton(retry)
         }
       }
     }
+  }
+
+  /// Asks for the live proof again; the saved copy stays until it comes.
+  private func retryButton(_ retry: @escaping @MainActor () async -> Void) -> some View {
+    Button(retrying ? "Retrying…" : "Retry") {
+      retrying = true
+      Task {
+        await retry()
+        retrying = false
+      }
+    }
+    .font(.caption2.weight(.semibold))
+    .buttonStyle(.borderless)
+    .disabled(retrying || waking)
   }
 
   private var citationFailureMessage: String? {

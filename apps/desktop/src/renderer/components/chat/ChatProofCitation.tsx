@@ -1,7 +1,7 @@
 import { Clipboard, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { SlowLinkHeldPicture } from "./SlowLinkHeldPicture";
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
-import type { ComputerUseArtifactView, OpenProjectBinding } from "../../../shared/types";
+import type { ComputerUseArtifactView } from "../../../shared/types";
 import type { ProofCompareBlock } from "../../../shared/proofCitation";
 import { proofRecordedBeforeRequestLine, readProofProvenance } from "../../../shared/proofProvenance";
 import { projectArtifactAbsolutePath } from "../../../shared/artifactStreamUrl";
@@ -20,6 +20,7 @@ import { threadMediaAttributes } from "./threadCommentAnchors";
 import { ChatMachineWakeProvider, chatMachineMediaSentence, chatMachineReach, useChatMachineWake } from "./useChatMachineWake";
 import {
   externalArtifactUrl,
+  isBrokenArtifact,
   isImageArtifact,
   isVideoArtifact,
   useArtifactPreview,
@@ -474,7 +475,9 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
   // Neither has it: a chat this one started may have made it, on another computer (a Lead's helper).
   const ownMissed = saved.status !== "ready" && (state.status === "missing" || state.status === "unreadable");
   const helper = useHelperSavedProof(artifactId, fallback == null && owner == null && ownMissed);
-  if (owner && state.status !== "ready") {
+  // Computers that sync copy the record to each other, but not the file: the file can be on the one that made it.
+  const fileMissing = state.status === "ready" && isBrokenArtifact(state.artifact);
+  if (owner && (state.status !== "ready" || fileMissing)) {
     return <ProofOnOtherComputer key={owner.pin.key} owner={owner} caption={caption} compact={compact} renderNonMedia={renderNonMedia} />;
   }
   if (fallback != null && state.status !== "ready") return <>{fallback}</>;
@@ -521,15 +524,15 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
   }
   const cited = caption?.trim() ? ` It was cited as "${caption.trim()}".` : "";
   if (state.status === "missing") {
-    const missing = (elsewhere: ProofElsewhere) => {
-      if (elsewhere.status === "searching") return <ProofLoadingFigure artifactId={artifactId} caption={caption} compact={compact} />;
+    const missing = (elsewhere: ProofElsewhere | null) => {
+      if (elsewhere?.status === "searching") return <ProofLoadingFigure artifactId={artifactId} caption={caption} compact={compact} />;
       return (
         <CitationPlaceholder tone="warning">
           <WarningCircle size={14} aria-hidden />
           <span className="min-w-0">
-            {`${proofElsewhereSentence(elsewhere) ?? `${BRAND.NAME} has no proof with the id ${artifactId}.`}${cited}`}
+            {`${elsewhere ? proofElsewhereSentence(elsewhere) : `${BRAND.NAME} has no proof with the id ${artifactId}.`}${cited}`}
           </span>
-          {elsewhere.status === "unanswered" ? (
+          {elsewhere?.status === "unanswered" ? (
             <Button type="button" variant="outline" size="sm" casing="sentence" className="ml-auto shrink-0" onClick={elsewhere.retry}>
               Retry
             </Button>
@@ -537,7 +540,7 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
         </CitationPlaceholder>
       );
     };
-    if (!searchable) return missing({ status: "absent", helperNames: [], awayNames: [], allKnown: true });
+    if (!searchable) return missing(null);
     return <ProofOwnerSearching artifactId={artifactId}>{missing}</ProofOwnerSearching>;
   }
   if (state.status === "unreadable") {
@@ -552,8 +555,8 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
       : reach == null ? { label: "Retry", run: retry } : null;
     const unreadable = (elsewhere: ProofElsewhere | null) => {
       // Only what helps: a computer that probably has it, or one to ask again.
-      const hint = !elsewhere || elsewhere.status === "searching" ? null
-        : proofElsewhereSentence(elsewhere.status === "absent" ? { ...elsewhere, awayNames: [], allKnown: true } : elsewhere);
+      const helps = elsewhere?.status === "unanswered" || (elsewhere?.status === "absent" && elsewhere.helperNames.length > 0);
+      const hint = helps ? proofElsewhereSentence(elsewhere) : null;
       const askAgain = elsewhere?.status === "unanswered" ? elsewhere.retry : null;
       const button = action ?? (askAgain ? { label: "Retry", run: () => undefined } : null);
       return (
@@ -573,9 +576,11 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
     return searchable ? <ProofOwnerSearching artifactId={artifactId}>{unreadable}</ProofOwnerSearching> : unreadable(null);
   }
   if (renderNonMedia && !isImageArtifact(state.artifact) && !isVideoArtifact(state.artifact)) {
-    return <>{renderNonMedia(state.artifact, null)}</>;
+    const record = <>{renderNonMedia(state.artifact, null)}</>;
+    return fileMissing && searchable ? <ProofOwnerSearching artifactId={artifactId}>{() => record}</ProofOwnerSearching> : record;
   }
-  return <CitedProofMedia artifact={state.artifact} caption={caption} compact={compact} fallback={fallback} />;
+  const media = <CitedProofMedia artifact={state.artifact} caption={caption} compact={compact} fallback={fallback} />;
+  return fileMissing && searchable ? <ProofOwnerSearching artifactId={artifactId}>{() => media}</ProofOwnerSearching> : media;
 }
 
 /** `![caption](ade-proof://<id>)` in an answer. */

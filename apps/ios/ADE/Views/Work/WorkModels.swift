@@ -2932,10 +2932,8 @@ func workStoredProofImage(
   await Task.detached(priority: .userInitiated) { () -> UIImage? in
     guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
           CGImageSourceGetCount(source) > 0,
-          // The account left meanwhile: its picture is not saved again.
-          ADEImageCache.shared.wipes == wipesAtStart
+          ADEImageCache.shared.store(data, for: cacheKey, wipesAtStart: wipesAtStart)
     else { return nil }
-    ADEImageCache.shared.store(data, for: cacheKey)
     return await workSavedProofImage(cacheKey) ?? workDecodedProofImage(data)
   }.value
 }

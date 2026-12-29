@@ -552,7 +552,7 @@ final class WorkProofOwners {
         for peer in tiers[tier] ?? [] {
           group.addTask { @MainActor in
             do {
-              return (peer.machineName, .success(try await self.answer(of: peer, artifactId: artifactId, ask: ask)))
+              return (peer.machineName, .success(try await self.answer(of: peer, artifactId: artifactId, startEpoch: startEpoch, ask: ask)))
             } catch {
               return (peer.machineName, .failure(error))
             }
@@ -569,20 +569,25 @@ final class WorkProofOwners {
         }
         return nil
       }
-      if let found { return .found(found) }
+      if let found, epoch == startEpoch { return .found(found) }
     }
     try Task.checkCancellation()
     guard epoch == startEpoch else { throw CancellationError() }
     return unanswered.isEmpty ? .absent : .unanswered(machineNames: unanswered)
   }
 
-  private func answer(of peer: WorkProofPeer, artifactId: String, ask: @escaping Ask) async throws -> WorkProofOwner? {
+  private func answer(
+    of peer: WorkProofPeer,
+    artifactId: String,
+    startEpoch: UInt64,
+    ask: @escaping Ask
+  ) async throws -> WorkProofOwner? {
+    guard epoch == startEpoch else { throw CancellationError() }
     let question = Question(place: peer.place, link: peer.link, artifactId: artifactId)
     if let saidNoAt = absentAt[question], Date().timeIntervalSince(saidNoAt) < Self.absentKept { return nil }
     if let running = pending[question] { return try await running.wait() }
     let request = WorkProofCoalescedRequest<WorkProofOwner?>()
     pending[question] = request
-    let startEpoch = epoch
     Task { @MainActor in
       var result: Result<WorkProofOwner?, Error>
       do {

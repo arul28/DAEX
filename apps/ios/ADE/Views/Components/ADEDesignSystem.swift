@@ -1063,6 +1063,19 @@ final class ADEImageCache {
   /// Moves on each `removeAll`: a read that began before it must not store after it.
   var wipes: Int { wipeCount.withLock { $0 } }
 
+  /// `wipesAtStart` is `wipes` from before the read: an account that leaves
+  /// before or during this write keeps nothing here. False then.
+  func store(_ data: Data, for key: String, wipesAtStart: Int) -> Bool {
+    guard wipes == wipesAtStart else { return false }
+    store(data, for: key)
+    guard wipes == wipesAtStart else {
+      memoryCache.removeObject(forKey: key as NSString)
+      try? fileManager.removeItem(at: cacheDirectory.appendingPathComponent(diskFilename(for: key)))
+      return false
+    }
+    return true
+  }
+
   func store(_ data: Data, for key: String) {
     let nsKey = key as NSString
     memoryCache.setObject(data as NSData, forKey: nsKey, cost: data.count)
