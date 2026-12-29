@@ -261,7 +261,7 @@ describe("Finished builds are used again", () => {
     await runBuild({ ...debug, source_fingerprint: HEX("a") }, MINE);
     const recipe = revyl.recipes[0]!;
     expect(recipe.setup_steps?.[0]?.command).toContain("expo-dev-client@$DC");
-    expect(recipe.build_steps[0]?.command).toContain("exp+daex-proj-1");
+    expect(recipe.build_steps[0]?.command).toContain("daex-proj-1");
     // Its packages never reach a Release build's.
     expect(recipe.caches?.map((cache) => cache.key)).toEqual(expect.arrayContaining(["node-proj-1-dev", "pods-proj-1-dev"]));
     expect((await json(await call("build.start", { ...source, configuration: "Release", dev_client: true }))).body.error?.code).toBe("bad_request");

@@ -86,10 +86,11 @@ export async function lookupBuild(env: CloudEnv, workspace: WorkspaceRow | null,
   return { match: await hasReleaseShell(env, userId, identity, now) ? "shell" : null };
 }
 
-/** The build's identity goes on its claim, so its end is recorded even with no DAEX app open. */
+/** The build's identity goes on its claim, so its end is recorded even with no DAEX app open. Never throws: the claim is made, so the build goes on and is only not recorded. */
 export async function holdIdentity(env: Pick<CloudEnv, "DB">, claim: string, identity: BuildCacheIdentity): Promise<void> {
   await env.DB.prepare("update cloud_phone_builds set cache_key = ?, source_fingerprint = ?, native_fingerprint = ?, cache_configuration = ?, cache_image = ?, recipe_version = ? where id = ?")
-    .bind(identity.cacheKey, identity.source, identity.native, identity.configuration, identity.image, BUILD_RECIPE_VERSION, claim).run();
+    .bind(identity.cacheKey, identity.source, identity.native, identity.configuration, identity.image, BUILD_RECIPE_VERSION, claim).run()
+    .catch((error: unknown) => logCloud("cloud.phone_build_record_failed", { claim, message: error instanceof Error ? error.message.slice(0, 200) : "unknown" }));
 }
 
 const WORKED = new Set(["success", "succeeded", "completed"]);

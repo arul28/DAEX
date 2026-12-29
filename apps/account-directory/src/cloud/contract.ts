@@ -6368,9 +6368,10 @@ export type CloudPhoneExpoGo =
 /**
  * The URL scheme every Debug build of an Expo app gets on the runner
  * (`dev_client` on `build.start`), so the dev client opens the project's dev
- * server whatever schemes the app has itself.
+ * server whatever schemes the app has itself. It does not start with `exp+`:
+ * Expo's repack of an earlier build renames every scheme that does.
  */
-export const cloudPhoneDevClientScheme = (cacheKey: string): string => `exp+daex-${cacheKey.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
+export const cloudPhoneDevClientScheme = (cacheKey: string): string => `daex-${cacheKey.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
 
 /** `POST /cloud/phone/call`. */
 export type CloudPhoneCallRequest = {

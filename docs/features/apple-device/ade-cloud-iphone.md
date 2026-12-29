@@ -579,7 +579,7 @@ rerun preview to reopen the app there. The app on the phone is one of two
   It is compiled once with a dev client (credits, with the usual approval), then
   used again until the native code changes. The phone installs it while Metro
   starts, and DAEX opens
-  `exp+daex-<key>://expo-development-client/?url=<the phone's address of Metro>`.
+  `daex-<key>://expo-development-client/?url=<the phone's address of Metro>`.
 
 `auto` picks. `--build` always takes the app's own build. `--expo-go` never
 compiles: it refuses (`expo_needs_build`) and names `--build`. An app with a

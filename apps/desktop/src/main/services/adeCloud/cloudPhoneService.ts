@@ -465,7 +465,6 @@ const EXPO_PHONE_CANT_BUILD = `This running cloud iPhone can't build Expo apps. 
 /** Said for a build-only check where this account's builds run on the phone itself. */
 const BUILD_NEEDS_PHONE = `This account's cloud iPhone builds on the phone itself, so a build-only check would start the phone (5 credits a minute, 4 with ads). Run ${BRAND.CLI} apple launch to build and run it there, or build on a Mac.`;
 
-/** One line for a failed build that started no phone: only the build's own seconds count. */
 /** The project's last build that worked, and when it stands in for a new one: the same source, or for a dev client the same native code. */
 type BuildReuse = {
   key: string;
@@ -476,6 +475,7 @@ type BuildReuse = {
   /** A clean build: it takes no earlier build, and later ones take it. */
   fresh?: boolean;
 };
+/** One line for a failed build that started no phone: only the build's own seconds count. */
 const NO_PHONE_SPENT = "No cloud iPhone was started for this build. Only the build's own time used credits.";
 
 /** A failed build while this account's phone was already up: no phone was started, but that one still counts. */

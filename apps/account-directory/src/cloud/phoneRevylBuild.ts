@@ -1124,6 +1124,10 @@ export async function routeRevylBuild(
   if (!workspace || !app) return fail("bad_request", "source_key is the key build.upload_url answered.", 400);
   const build = await parseSourceBuild(env, app, args);
   if (build instanceof Response) return build;
+  // Read before the claim: a failed read then leaves no claim behind.
+  const configuration = configurationOf(build);
+  const identity = await buildCacheIdentity(build, configuration, args);
+  const recipe = revylRecipe(app, { ...build, configuration }, await shellOf(env, userId, build, identity, now));
   let claim: string | null = null;
   let maxSeconds = REVYL_BUILD_MAX_SECONDS;
   for (let attempt = 0; attempt < CLAIM_ATTEMPTS && !claim; attempt += 1) {
@@ -1143,9 +1147,6 @@ export async function routeRevylBuild(
     if (claimed !== "stale") claim = claimed.id;
   }
   if (!claim) return fail("phone_starting", "Your DAEX Cloud iPhone is changing right now. Try again in a moment.", 409);
-  const configuration = configurationOf(build);
-  const identity = await buildCacheIdentity(build, configuration, args);
-  const recipe = revylRecipe(app, { ...build, configuration }, await shellOf(env, userId, build, identity, now));
   if (identity) await holdIdentity(env, claim, recordedIdentity(build, identity));
   const started = await startOnRunner(env, workspace, claim, recipe, build.sourceKey, {
     clean: build.clean,
