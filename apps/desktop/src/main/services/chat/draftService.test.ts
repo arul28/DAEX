@@ -1,15 +1,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
-import { draftAttachmentsReady } from "./draftDelivery";
+import { deliverDraft, draftAttachmentsReady } from "./draftDelivery";
+import { createDraftScheduler } from "./draftScheduler";
 import {
   claimDraft,
   claimScheduledDraft,
   createDraft,
-  type DraftDb,
+  createDraftClaimRecovery,
   getDraft,
   draftLaunchModel,
   deleteDraft,
@@ -26,6 +27,7 @@ import {
   setDraftStatus,
   setDraftStatusIfSending,
   updateDraft,
+  type DraftDb,
 } from "./draftService";
 
 function createLogger() {
@@ -683,6 +685,476 @@ describe("draftService", () => {
         .toBe(true);
       expect(db.get<{ status: string }>("select status from prompt_stashes where id = ?", [created.id])?.status)
         .toBe("sent");
+    });
+
+    describe("optimistic version guards and scheduled-send races", () => {
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      const runScheduledCycle = async (
+        targetDb: DraftDb,
+        nowMs: () => number,
+        sendToChat: (args: { sessionId: string; text: string }) => Promise<void>,
+        options: { useVersionedClaim?: boolean } = {},
+      ) => {
+        const scheduler = createDraftScheduler({
+          dueNow: (ms) => listDueScheduledDrafts(targetDb, null, ms),
+          nextFireAt: () => nextScheduledDraftFireAt(targetDb, null),
+          deliver: async (entry) => {
+            const claimToken = options.useVersionedClaim
+              ? claimScheduledDraft(targetDb, entry.id, {
+                  expectedUpdatedAt: entry.updatedAt ?? entry.createdAt,
+                  dueAtMs: nowMs(),
+                })
+              : claimScheduledDraft(targetDb, entry.id);
+            if (!claimToken) {
+              return { status: "skipped", error: "Already sending." };
+            }
+            const outcome = await deliverDraft(entry, {
+              now: nowMs,
+              targetChatExists: () => true,
+              attachmentsReady: () => true,
+              sendToChat,
+              createChatAndSend: async () => {},
+              logger: createLogger(),
+            });
+            if (outcome.status === "sent") {
+              setDraftStatusIfSending(targetDb, entry.id, {
+                status: "sent",
+                firedAt: outcome.firedAt,
+                lastError: null,
+              }, claimToken);
+            }
+            return outcome;
+          },
+          onOutcome: () => {},
+          logger: createLogger(),
+          now: nowMs,
+        });
+        await scheduler.runDueNow();
+        scheduler.stop();
+      };
+
+      it("rejects stale editor and reschedule submits after a 9:00 send without re-arming or duplicating delivery", async () => {
+        const t858 = Date.parse("2026-12-29T08:58:00.000Z");
+        const t900 = Date.parse("2026-12-29T09:00:00.000Z");
+        const t901 = Date.parse("2026-12-29T09:01:00.000Z");
+        const t930 = Date.parse("2026-12-29T09:30:00.000Z");
+        vi.useFakeTimers();
+        vi.setSystemTime(t858);
+
+        const created = createDraft(db, {
+          text: "Ship at 9:00",
+          schedule: schedule({ scheduledAt: new Date(t900).toISOString() }),
+        });
+        // Captured at 8:58 when editor / reschedule form opened.
+        const openedVersion = {
+          expectedUpdatedAt: created.updatedAt!,
+          expectedStatus: created.status!,
+        };
+
+        const deliveries: string[] = [];
+        vi.setSystemTime(t900);
+        await runScheduledCycle(db, () => Date.now(), async () => {
+          deliveries.push("sent");
+        });
+        expect(deliveries).toEqual(["sent"]);
+        const sentRow = getDraft(db, created.id)!;
+        expect(sentRow.status).toBe("sent");
+        expect(sentRow.firedAt).toBe(new Date(t900).toISOString());
+
+        // At 9:01, stale reschedule and stale text edit from the 8:58 form must both fail.
+        vi.setSystemTime(t901);
+        expect(() => updateDraft(db, {
+          id: created.id,
+          schedule: schedule({ scheduledAt: new Date(t930).toISOString() }),
+          ...openedVersion,
+        })).toThrow(/already sent/i);
+        expect(() => updateDraft(db, {
+          id: created.id,
+          text: "Edited at 9:01 from stale editor",
+          ...openedVersion,
+        })).toThrow(/already sent/i);
+
+        expect(getDraft(db, created.id)).toMatchObject({
+          text: "Ship at 9:00",
+          status: "sent",
+          firedAt: new Date(t900).toISOString(),
+        });
+
+        // Advancing past 9:30 must NOT produce a duplicate delivery.
+        vi.setSystemTime(t930 + 1_000);
+        await runScheduledCycle(db, () => Date.now(), async () => {
+          deliveries.push("duplicate");
+        });
+        expect(deliveries).toEqual(["sent"]);
+      });
+
+      it("rejects updateDraft on a sending row without invalidating its claim or causing a post-restart retry", async () => {
+        const t900 = Date.parse("2026-12-29T09:00:00.000Z");
+        const t930 = Date.parse("2026-12-29T09:30:00.000Z");
+        vi.useFakeTimers();
+        vi.setSystemTime(t900 - 60_000);
+
+        const created = createDraft(db, {
+          text: "Original text",
+          schedule: schedule({ scheduledAt: new Date(t900).toISOString() }),
+        });
+
+        vi.setSystemTime(t900);
+        const claimToken = claimScheduledDraft(db, created.id);
+        expect(claimToken).toBeTruthy();
+
+        let releaseDelivery!: () => void;
+        const deliveries: string[] = [];
+        const inFlight = deliverDraft(getDraft(db, created.id)!, {
+          now: () => Date.now(),
+          targetChatExists: () => true,
+          attachmentsReady: () => true,
+          sendToChat: async () => {
+            deliveries.push("delivered");
+            await new Promise<void>((resolve) => {
+              releaseDelivery = resolve;
+            });
+          },
+          createChatAndSend: async () => {},
+          logger: createLogger(),
+        });
+        await Promise.resolve();
+
+        // Every update shape while sending (guarded text edit, guarded reschedule,
+        // unversioned text edit, unversioned iOS unschedule, unversioned iOS resend)
+        // must be rejected without touching status or updated_at.
+        const midFlightPayloads = [
+          { id: created.id, text: "Edited mid-send", expectedUpdatedAt: created.updatedAt, expectedStatus: "scheduled" as const },
+          { id: created.id, text: "Unversioned mid-send" },
+          { id: created.id, schedule: schedule({ scheduledAt: new Date(t930).toISOString() }), expectedUpdatedAt: created.updatedAt, expectedStatus: "scheduled" as const },
+          { id: created.id, unschedule: true },
+          { id: created.id, schedule: schedule({ scheduledAt: new Date(t930).toISOString() }) },
+        ];
+        for (const payload of midFlightPayloads) {
+          expect(() => updateDraft(db, payload)).toThrow(/currently being sent/i);
+        }
+
+        // The claim token in updated_at and the sending status must be untouched.
+        const duringSend = db.get<{ status: string; updated_at: string; text: string }>(
+          "select status, updated_at, text from prompt_stashes where id = ?",
+          [created.id],
+        );
+        expect(duringSend).toEqual({
+          status: "sending",
+          updated_at: claimToken,
+          text: "Original text",
+        });
+
+        // Delivery finishes and records sent using the original claim token.
+        releaseDelivery();
+        const outcome = await inFlight;
+        expect(outcome.status).toBe("sent");
+        expect(setDraftStatusIfSending(db, created.id, {
+          status: "sent",
+          firedAt: outcome.status === "sent" ? outcome.firedAt : null,
+        }, claimToken!)).toBe(true);
+        expect(getDraft(db, created.id)?.status).toBe("sent");
+
+        // Simulated restart + stale sweep finds nothing stuck and delivers nothing again.
+        const recover = createDraftClaimRecovery(db, () => null);
+        expect(recover.releaseStale(t900 + 20 * 60_000)).toBe(0);
+        expect(listDueScheduledDrafts(db, null, t930 + 60_000)).toEqual([]);
+        expect(deliveries).toEqual(["delivered"]);
+      });
+
+      it("enforces guards atomically across SELECT/UPDATE interleaving and fallback DB adapters without runChanged", () => {
+        const created = createDraft(db, { text: "race window", schedule: schedule() });
+        let injectedClaim: string | null = null;
+        const racingDb: DraftDb = {
+          get: (sql, params) => db.get(sql, params),
+          all: (sql, params) => db.all(sql, params),
+          run: (sql, params) => db.run(sql, params),
+          sync: db.sync,
+          runChanged: (sql, params) => {
+            if (!injectedClaim && sql.startsWith("update prompt_stashes set")) {
+              injectedClaim = claimScheduledDraft(db, created.id);
+            }
+            return db.runChanged(sql, params);
+          },
+        };
+
+        expect(() => updateDraft(racingDb, {
+          id: created.id,
+          text: "late write",
+          expectedUpdatedAt: created.updatedAt,
+          expectedStatus: "scheduled",
+        })).toThrow(/currently being sent/i);
+        expect(injectedClaim).toBeTruthy();
+        expect(setDraftStatusIfSending(db, created.id, {
+          status: "sent",
+          firedAt: new Date().toISOString(),
+        }, injectedClaim!)).toBe(true);
+        expect(getDraft(db, created.id)).toMatchObject({ text: "race window", status: "sent" });
+
+        // Narrow DraftDb without runChanged still enforces normal guarded edit, unschedule, and missing rows.
+        const noRunChangedDb: DraftDb = {
+          get: (sql, params) => db.get(sql, params),
+          all: (sql, params) => db.all(sql, params),
+          run: (sql, params) => db.run(sql, params),
+          sync: db.sync,
+        };
+        const editable = createDraft(db, { text: "initial", schedule: schedule() });
+        const edited = updateDraft(noRunChangedDb, {
+          id: editable.id,
+          text: "edited",
+          expectedUpdatedAt: editable.updatedAt,
+          expectedStatus: "scheduled",
+        });
+        expect(edited).toMatchObject({ text: "edited", status: "scheduled" });
+        expect(updateDraft(noRunChangedDb, {
+          id: editable.id,
+          unschedule: true,
+          expectedUpdatedAt: edited!.updatedAt,
+          expectedStatus: "scheduled",
+        })).toMatchObject({ kind: "draft", status: "draft", scheduledAt: null });
+        expect(updateDraft(noRunChangedDb, {
+          id: "missing-draft",
+          text: "nope",
+          expectedUpdatedAt: edited!.updatedAt,
+          expectedStatus: "draft",
+        })).toBeNull();
+      });
+
+      it("handles unversioned old-client / iOS unschedule and resend payloads safely while preserving explicit resend", () => {
+        // 1. Already-sent row: unversioned iOS Unschedule (WorkDrafts.swift:585) and
+        //    unversioned iOS Resend / stale old-client reschedule (WorkDrafts.swift:630)
+        //    are both rejected so an already-sent row is neither reverted nor re-armed.
+        const sentDraft = createDraft(db, { text: "already delivered", schedule: schedule() });
+        const claim = claimScheduledDraft(db, sentDraft.id)!;
+        expect(setDraftStatusIfSending(db, sentDraft.id, {
+          status: "sent",
+          firedAt: new Date().toISOString(),
+        }, claim)).toBe(true);
+        const sentSnapshot = getDraft(db, sentDraft.id)!;
+
+        expect(() => updateDraft(db, { id: sentDraft.id, unschedule: true })).toThrow(/already sent/i);
+        expect(() => updateDraft(db, { id: sentDraft.id, schedule: schedule() })).toThrow(/already sent/i);
+        expect(getDraft(db, sentDraft.id)).toMatchObject({
+          kind: "scheduled",
+          status: "sent",
+          firedAt: sentSnapshot.firedAt,
+        });
+
+        // 2. Explicit intentional reschedule of an already-sent row succeeds when the
+        //    caller proves it observed `status: "sent"` and the current `updatedAt`.
+        const later = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+        const intentionallyRearmed = updateDraft(db, {
+          id: sentDraft.id,
+          schedule: schedule({ scheduledAt: later }),
+          expectedStatus: "sent",
+          expectedUpdatedAt: sentSnapshot.updatedAt,
+        });
+        expect(intentionallyRearmed).toMatchObject({
+          kind: "scheduled",
+          status: "scheduled",
+          scheduledAt: later,
+        });
+
+        // 3. Unversioned iOS explicit Resend and Unschedule on missed/blocked rows
+        //    (the only rows where iOS renders Resend) continue to work.
+        for (const terminalStatus of ["missed", "blocked"] as const) {
+          const needsYou = createDraft(db, { text: `retry ${terminalStatus}`, schedule: schedule() });
+          setDraftStatus(db, needsYou.id, { status: terminalStatus, lastError: "Needs you" });
+          const resent = updateDraft(db, { id: needsYou.id, schedule: schedule({ scheduledAt: later }) });
+          expect(resent).toMatchObject({ kind: "scheduled", status: "scheduled", scheduledAt: later, lastError: null });
+
+          setDraftStatus(db, needsYou.id, { status: terminalStatus, lastError: "Needs you" });
+          const unscheduled = updateDraft(db, { id: needsYou.id, unschedule: true });
+          expect(unscheduled).toMatchObject({ kind: "draft", status: "draft", scheduledAt: null });
+        }
+      });
+
+      it("detects second-editor conflicts even within the same millisecond and after same-ms delivery", () => {
+        const pinnedMs = Date.parse("2026-12-29T10:00:00.000Z");
+        vi.useFakeTimers();
+        vi.setSystemTime(pinnedMs);
+
+        const created = createDraft(db, { text: "v1" });
+        const editorAVersion = { expectedUpdatedAt: created.updatedAt!, expectedStatus: created.status! };
+        const editorBVersion = { expectedUpdatedAt: created.updatedAt!, expectedStatus: created.status! };
+
+        // Editor A saves within the exact same millisecond.
+        const afterA = updateDraft(db, { id: created.id, text: "v2 by A", ...editorAVersion });
+        expect(afterA?.text).toBe("v2 by A");
+        expect(afterA?.updatedAt).not.toBe(created.updatedAt);
+
+        // Editor B still holds the initial timestamp and must be rejected.
+        expect(() => updateDraft(db, {
+          id: created.id,
+          text: "v2 by B",
+          ...editorBVersion,
+        })).toThrow(/updated elsewhere/i);
+        expect(getDraft(db, created.id)?.text).toBe("v2 by A");
+
+        // Claim + outcome in the exact same millisecond must also strictly advance updated_at
+        // (never falling back to the pre-claim timestamp).
+        const scheduled = createDraft(db, {
+          text: "fast delivery",
+          schedule: schedule({ scheduledAt: new Date(pinnedMs + 60_000).toISOString() }),
+        });
+        const preClaimUpdatedAt = scheduled.updatedAt!;
+        const claim = claimScheduledDraft(db, scheduled.id)!;
+        expect(claim).not.toBe(preClaimUpdatedAt);
+        expect(setDraftStatusIfSending(db, scheduled.id, {
+          status: "sent",
+          firedAt: new Date(pinnedMs).toISOString(),
+        }, claim)).toBe(true);
+        const sent = getDraft(db, scheduled.id)!;
+        expect(sent.updatedAt).not.toBe(preClaimUpdatedAt);
+        expect(sent.updatedAt).not.toBe(claim);
+        expect(Date.parse(sent.updatedAt!)).toBeGreaterThan(Date.parse(claim));
+      });
+
+      it("supports optimistic guards on legacy rows with null updated_at and status", () => {
+        const createdAt = "2026-01-15T12:00:00.000Z";
+        insertSyncedDrafts(db, { id: "legacy-row", createdAt });
+
+        const loaded = getDraft(db, "legacy-row")!;
+        expect(loaded.updatedAt).toBe(createdAt);
+        expect(loaded.status).toBe("draft");
+
+        // Wrong version or status is rejected without mutating the legacy row.
+        expect(() => updateDraft(db, {
+          id: "legacy-row",
+          text: "wrong version",
+          expectedUpdatedAt: "2026-01-15T11:59:59.000Z",
+          expectedStatus: "draft",
+        })).toThrow(/updated elsewhere/i);
+        expect(() => updateDraft(db, {
+          id: "legacy-row",
+          text: "wrong status",
+          expectedUpdatedAt: createdAt,
+          expectedStatus: "scheduled",
+        })).toThrow(/changed while you were editing/i);
+
+        // Matching legacy guard succeeds and stamps a strictly newer updated_at.
+        const updated = updateDraft(db, {
+          id: "legacy-row",
+          text: "edited legacy",
+          expectedUpdatedAt: createdAt,
+          expectedStatus: "draft",
+        });
+        expect(updated?.text).toBe("edited legacy");
+        expect(updated?.updatedAt).not.toBe(createdAt);
+
+        // A second editor holding the original legacy created_at is now rejected.
+        expect(() => updateDraft(db, {
+          id: "legacy-row",
+          text: "stale legacy edit",
+          expectedUpdatedAt: createdAt,
+          expectedStatus: "draft",
+        })).toThrow(/updated elsewhere/i);
+      });
+
+      it("skips a second due draft edited or moved into the future while the first dispatch awaits", async () => {
+        const t858 = Date.parse("2026-12-29T08:58:00.000Z");
+        const t900 = Date.parse("2026-12-29T09:00:00.000Z");
+        const t1000 = Date.parse("2026-12-29T10:00:00.000Z");
+        vi.useFakeTimers();
+        vi.setSystemTime(t858);
+
+        // Case A: Second due draft is rescheduled into the future (+1h) while first awaits.
+        const firstA = createDraft(db, {
+          text: "first A",
+          schedule: schedule({ scheduledAt: new Date(t900).toISOString() }),
+        });
+        const secondA = createDraft(db, {
+          text: "second A",
+          schedule: schedule({ scheduledAt: new Date(t900).toISOString() }),
+        });
+
+        vi.setSystemTime(t900);
+        const deliveredA: string[] = [];
+        let releaseFirstA!: () => void;
+        const cycleA = runScheduledCycle(db, () => Date.now(), async ({ text }) => {
+          deliveredA.push(text);
+          if (text === "first A") {
+            await new Promise<void>((resolve) => {
+              releaseFirstA = resolve;
+            });
+          }
+        }, { useVersionedClaim: true });
+        await vi.waitFor(() => { expect(deliveredA).toEqual(["first A"]); });
+
+        // Move secondA to 10:00 while firstA is in flight.
+        updateDraft(db, {
+          id: secondA.id,
+          schedule: schedule({ scheduledAt: new Date(t1000).toISOString() }),
+          expectedUpdatedAt: secondA.updatedAt,
+          expectedStatus: "scheduled",
+        });
+        releaseFirstA();
+        await cycleA;
+
+        // secondA must NOT have been delivered at 9:00; it stays armed for 10:00.
+        expect(deliveredA).toEqual(["first A"]);
+        expect(getDraft(db, firstA.id)?.status).toBe("sent");
+        expect(getDraft(db, secondA.id)).toMatchObject({
+          status: "scheduled",
+          scheduledAt: new Date(t1000).toISOString(),
+        });
+
+        // At 10:00, secondA fires cleanly.
+        vi.setSystemTime(t1000);
+        await runScheduledCycle(db, () => Date.now(), async ({ text }) => {
+          deliveredA.push(text);
+        }, { useVersionedClaim: true });
+        expect(deliveredA).toEqual(["first A", "second A"]);
+        expect(getDraft(db, secondA.id)?.status).toBe("sent");
+
+        // Case B: Second due draft's text is edited while first awaits; stale v1 must NOT be delivered.
+        db.run("delete from prompt_stashes");
+        vi.setSystemTime(t858);
+        const firstB = createDraft(db, {
+          text: "first B",
+          schedule: schedule({ scheduledAt: new Date(t900).toISOString() }),
+        });
+        const secondB = createDraft(db, {
+          text: "second B v1",
+          schedule: schedule({ scheduledAt: new Date(t900).toISOString() }),
+        });
+
+        vi.setSystemTime(t900);
+        const deliveredB: string[] = [];
+        let releaseFirstB!: () => void;
+        const cycleB = runScheduledCycle(db, () => Date.now(), async ({ text }) => {
+          deliveredB.push(text);
+          if (text === "first B") {
+            await new Promise<void>((resolve) => {
+              releaseFirstB = resolve;
+            });
+          }
+        }, { useVersionedClaim: true });
+        await vi.waitFor(() => { expect(deliveredB).toEqual(["first B"]); });
+
+        updateDraft(db, {
+          id: secondB.id,
+          text: "second B v2",
+          expectedUpdatedAt: secondB.updatedAt,
+          expectedStatus: "scheduled",
+        });
+        releaseFirstB();
+        await cycleB;
+
+        // Stale v1 was skipped; next tick delivers fresh v2.
+        expect(deliveredB).toEqual(["first B"]);
+        expect(getDraft(db, firstB.id)?.status).toBe("sent");
+        expect(getDraft(db, secondB.id)).toMatchObject({ text: "second B v2", status: "scheduled" });
+
+        await runScheduledCycle(db, () => Date.now(), async ({ text }) => {
+          deliveredB.push(text);
+        }, { useVersionedClaim: true });
+        expect(deliveredB).toEqual(["first B", "second B v2"]);
+        expect(getDraft(db, secondB.id)?.status).toBe("sent");
+      });
     });
   });
 });

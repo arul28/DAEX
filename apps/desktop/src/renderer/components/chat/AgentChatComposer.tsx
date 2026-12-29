@@ -397,6 +397,7 @@ import {
   type DraftScheduleConfig,
   type DraftScheduleTargets,
 } from "./DraftSchedulePopover";
+import { draftVersionGuard } from "./draftUpdateGuard";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { isPromptSearchShortcut, type AgentChatPromptHistoryEntry } from "./chatPromptHistory";
 import { PromptHistorySearch } from "./PromptHistorySearch";
@@ -9388,10 +9389,11 @@ function AgentChatComposerImpl({
     try {
       if (request.mode === "draft") {
         const draftsApi = agentChatApiRef.current?.drafts;
+        const update = { id: request.entry.id, schedule: input, ...draftVersionGuard(request.entry) };
         const updated = draftsApi && typeof draftsApi.update === "function"
-          ? await withChatPin(composerMachineBinding, (chatPin) => draftsApi.update({ id: request.entry.id, schedule: input }, chatPin))
+          ? await withChatPin(composerMachineBinding, (chatPin) => draftsApi.update(update, chatPin))
           : await withChatPin(composerMachineBinding, (chatPin) => window.ade.agentChat.drafts.update(
-            { id: request.entry.id, schedule: input },
+            update,
             chatPin,
           ));
         if (!updated) throw new Error("That draft was taken on another machine.");
