@@ -1047,20 +1047,31 @@ export function updateCloudTranscriptDiskCacheModel(
 ): void {
   if (!sessionId || !model) return;
   const existing = hotCache.get(sessionId);
-  if (!existing) return;
-  if (expectedRouteKey !== undefined) {
-    const expected = typeof expectedRouteKey === "string" && expectedRouteKey.trim() ? expectedRouteKey.trim() : null;
-    const existingRoute = typeof existing.routeKey === "string" && existing.routeKey.trim() ? existing.routeKey.trim() : null;
-    if (!expected || !existingRoute || existingRoute !== expected) return;
+  const pendingStreaming = pendingStreamingWrites.get(sessionId);
+  if (!existing && !pendingStreaming) return;
+  const routeScoped = expectedRouteKey !== undefined;
+  const expected = routeScoped && typeof expectedRouteKey === "string" && expectedRouteKey.trim()
+    ? expectedRouteKey.trim()
+    : null;
+  if (routeScoped && !expected) return;
+  const matchesRoute = (routeKey: string | null | undefined): boolean => {
+    if (!routeScoped) return true;
+    const normalized = typeof routeKey === "string" && routeKey.trim() ? routeKey.trim() : null;
+    return normalized !== null && normalized === expected;
+  };
+  if (pendingStreaming && matchesRoute(pendingStreaming.routeKey)) {
+    const mergedPending = routeScoped
+      ? normalizeModel(model)
+      : normalizeModel({ ...pendingStreaming.model, ...model });
+    if (mergedPending) {
+      pendingStreamingWrites.set(sessionId, { ...pendingStreaming, model: mergedPending });
+    }
   }
-  const merged = expectedRouteKey !== undefined
+  if (!existing || !matchesRoute(existing.routeKey)) return;
+  const merged = routeScoped
     ? normalizeModel(model)
     : normalizeModel({ ...existing.model, ...model });
   if (!merged) return;
-  const pendingStreaming = pendingStreamingWrites.get(sessionId);
-  if (pendingStreaming) {
-    pendingStreamingWrites.set(sessionId, { ...pendingStreaming, model: merged });
-  }
   const updated: CloudTranscriptDiskCacheEntry = {
     ...existing,
     model: merged,

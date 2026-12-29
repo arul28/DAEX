@@ -108647,6 +108647,11 @@ export function createAgentChatService(args: {
               const hasCli = effectiveModels.some((model) => model.cursorAvailability?.cli === true);
               if (hasSdk) {
                 currentReads.emptyCursorSourceSeq.delete("sdk");
+                latestProviderModelReads.set(
+                  "cursor:sdk",
+                  effectiveModels.filter((model) => model.cursorAvailability?.sdk === true),
+                );
+                currentReads.activeCursorKeys.add("cursor:sdk");
               } else {
                 if (!currentReads.emptyCursorSourceSeq.has("sdk")) {
                   currentReads.cursorOpSeq += 1;
@@ -108661,6 +108666,11 @@ export function createAgentChatService(args: {
               }
               if (hasCli) {
                 currentReads.emptyCursorSourceSeq.delete("cli");
+                latestProviderModelReads.set(
+                  "cursor:cli",
+                  effectiveModels.filter((model) => model.cursorAvailability?.cli === true),
+                );
+                currentReads.activeCursorKeys.add("cursor:cli");
               } else {
                 if (!currentReads.emptyCursorSourceSeq.has("cli")) {
                   currentReads.cursorOpSeq += 1;
@@ -108760,13 +108770,6 @@ export function createAgentChatService(args: {
     if (modelCatalogCache && publishedModelsGeneration > modelsGenerationAtStart) {
       return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale(refreshProvider, catalogArgs?.cursorSource));
     }
-    const effectiveConfigAtPublish = projectConfigService.get().effective;
-    const inputsKeyAtBuild = [
-      modelsGenerationAtStart,
-      openCodeInvGenAtBuild,
-      openCodeInstalledAtBuild ? "oc" : "-",
-      [...(effectiveConfigAtPublish.ai?.disabledProviders ?? [])].sort().join(","),
-    ].join("|");
     // Builds run side by side, and a Refresh waiting on a provider's discovery
     // can finish after another build already read some provider again. Source-
     // specific Cursor requests (`"sdk"` / `"cli"`) stay scoped to their own
@@ -108783,6 +108786,28 @@ export function createAgentChatService(args: {
             models: latestProviderModelReads.get("cursor:all") ?? [],
             source: "all",
           };
+    const effectiveConfigAtPublish = projectConfigService.get().effective;
+    // Keep the fingerprint aligned with the providers this build actually read
+    // (plus Cursor when recovered from a mid-flight re-enable probe). If a
+    // provider was disabled at build start and re-enabled before publication
+    // without recorded models, keep it in the build's disabled set so the next
+    // `refresh-stale` sees the mismatch and rebuilds instead of serving an
+    // incomplete catalog as fresh.
+    const readProviderSet = new Set<ModelProviderGroup>(catalogProviders);
+    const effectiveDisabledAtBuild = new Set<string>(effectiveConfigAtPublish.ai?.disabledProviders ?? []);
+    for (const provider of (["claude", "codex", "cursor", "pi", "copilot", "grok", "droid", "muse", "kimi", "qwen", "devin", "antigravity"] as ModelProviderGroup[])) {
+      if (readProviderSet.has(provider)) continue;
+      if (provider === "cursor" && !providerIsDisabled("cursor") && publishedCursorRead.models.length > 0) {
+        continue;
+      }
+      effectiveDisabledAtBuild.add(provider);
+    }
+    const inputsKeyAtBuild = [
+      modelsGenerationAtStart,
+      openCodeInvGenAtBuild,
+      openCodeInstalledAtBuild ? "oc" : "-",
+      [...effectiveDisabledAtBuild].sort().join(","),
+    ].join("|");
     const latestRead = (provider: ModelProviderGroup): AgentChatModelInfo[] =>
       provider === "cursor"
         ? publishedCursorRead.models

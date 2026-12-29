@@ -115,6 +115,7 @@ type HeldSnapshotComments = {
 type ChatOpening = {
   snapshotStart: number | null;
   historyEnd: number | null;
+  deliveredApprovalItemIds: Set<string>;
   activeReads: number;
   burstHadFailure: boolean;
   readStartedBeforeFollow: boolean;
@@ -330,6 +331,29 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     followChat(sessionId, firstMaxBytes ? { firstMaxBytes } : {});
   }
 
+  function approvalEventItemId(payload: { event?: { type?: unknown; itemId?: unknown } }): string | null {
+    const event = payload.event;
+    if (!event || (event.type !== "approval_request" && event.type !== "structured_question")) return null;
+    const itemId = typeof event.itemId === "string" ? event.itemId.trim() : "";
+    return itemId || null;
+  }
+
+  function shouldSkipOpeningSnapshotRow(opening: ChatOpening, payload: SyncChatEventPayload): boolean {
+    if (
+      opening.historyEnd == null
+      || typeof payload.sequence !== "number"
+      || payload.sequence > opening.historyEnd
+    ) {
+      return false;
+    }
+    const itemId = approvalEventItemId(payload);
+    if (itemId && !opening.deliveredApprovalItemIds.has(itemId)) {
+      opening.deliveredApprovalItemIds.add(itemId);
+      return false;
+    }
+    return true;
+  }
+
   function followChat(sessionId: string, first: { firstMaxBytes?: number; fromStart?: boolean }): void {
     const replaced = chatSubscriptions.get(sessionId);
     if (replaced) abortFollow(replaced);
@@ -349,6 +373,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       ? {
           snapshotStart: null,
           historyEnd: null,
+          deliveredApprovalItemIds: new Set<string>(),
           activeReads: 0,
           burstHadFailure: false,
           readStartedBeforeFollow: true,
@@ -422,13 +447,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
               }
               opening.initialSnapshotHandled = true;
               for (const payload of snapshot.events) {
-                if (
-                  opening.historyEnd != null
-                  && typeof payload.sequence === "number"
-                  && payload.sequence <= opening.historyEnd
-                ) {
-                  continue;
-                }
+                if (shouldSkipOpeningSnapshotRow(opening, payload)) continue;
                 emitChatEvent(payload);
               }
               // After `openBundle` settled, `syncHostService`'s subscribe ack
@@ -541,7 +560,18 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       if (gotHistory && opening) {
         const nextComments = options?.bundledCommentsOf?.(result);
         if (nextComments !== undefined) opening.bundledComments = nextComments;
-        const lastRow = (history.events as AgentChatEventEnvelope[]).findLast((row) => typeof row.sequence === "number");
+        const historyEvents = history.events as AgentChatEventEnvelope[];
+        for (const row of historyEvents) {
+          const itemId = approvalEventItemId(row);
+          if (itemId) opening.deliveredApprovalItemIds.add(itemId);
+        }
+        if (Array.isArray(history.pinnedEvents)) {
+          for (const row of history.pinnedEvents as AgentChatEventEnvelope[]) {
+            const itemId = approvalEventItemId(row);
+            if (itemId) opening.deliveredApprovalItemIds.add(itemId);
+          }
+        }
+        const lastRow = historyEvents.findLast((row) => typeof row.sequence === "number");
         // Host sequences start at 1, so a read with no numbered rows (empty or
         // unnumbered child approvals only) has effective end 0: count it toward
         // the burst min so overlapping reads never drop rows starting at 1 or
@@ -579,13 +609,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
             const heldEvents = opening.heldEvents;
             opening.heldEvents = [];
             for (const payload of heldEvents) {
-              if (
-                opening.historyEnd != null
-                && typeof payload.sequence === "number"
-                && payload.sequence <= opening.historyEnd
-              ) {
-                continue;
-              }
+              if (shouldSkipOpeningSnapshotRow(opening, payload)) continue;
               emitChatEvent(payload);
             }
             const heldComments = opening.heldThreadComments;

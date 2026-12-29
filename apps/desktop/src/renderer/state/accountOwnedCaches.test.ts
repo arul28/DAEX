@@ -914,6 +914,35 @@ describe("persisted lane cache of another machine's copy", () => {
       expect(isThisComputersChatScope({ ...baseScope, kind: "bot", home: pin }, localPin)).toBe(false);
       expect(isThisComputersChatScope({ ...baseScope, kind: "bot", home: null, cloudMachine: { machineKey: "cloud-1", targetId: "cloud-1" } }, localPin)).toBe(false);
       expect(isThisComputersChatScope({ ...baseScope, kind: "lane_share_guest" }, localPin)).toBe(false);
+
+      // 7) Rejected older provider `refresh-stale` response preserves `stale: true`
+      //    for ModelPicker without rolling back the newer display catalog.
+      const staleOverlapScope = "personal:stale-overlap";
+      const sSerial = catalogCache.reserveRuntimeCatalogScope(staleOverlapScope);
+      const sInv = catalogCache.runtimeCatalogScopeInvalidationGeneration(staleOverlapScope);
+      const codexSeq = catalogCache.beginRuntimeCatalogRead(staleOverlapScope);
+      const copilotSeq = catalogCache.beginRuntimeCatalogRead(staleOverlapScope);
+      const copilotFresh = { ...makeCatalog("copilot-fresh", ["copilot"]), stale: false };
+      catalogCache.rememberRuntimeCatalog(copilotFresh, {
+        mode: "force",
+        refreshProvider: "copilot",
+        scopeKey: staleOverlapScope,
+        scopeSerial: sSerial,
+        invalidationGeneration: sInv,
+        readSeq: copilotSeq,
+      });
+      const codexStale = { ...makeCatalog("codex-old", ["codex"]), stale: true };
+      const returnedForCodex = catalogCache.rememberRuntimeCatalog(codexStale, {
+        mode: "refresh-stale",
+        refreshProvider: "codex",
+        scopeKey: staleOverlapScope,
+        scopeSerial: sSerial,
+        invalidationGeneration: sInv,
+        readSeq: codexSeq,
+      });
+      expect(returnedForCodex.stale).toBe(true);
+      expect(returnedForCodex.groups?.map((g) => g.key)).toEqual(["copilot"]);
+      expect(catalogCache.getSharedRuntimeCatalog(staleOverlapScope)?.stale).toBe(false);
     } finally {
       unregister();
       win.ade = prevAde;

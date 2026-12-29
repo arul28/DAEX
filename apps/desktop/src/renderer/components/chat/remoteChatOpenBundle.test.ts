@@ -785,4 +785,91 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
       adapter.dispose();
     }
   });
+
+  it("preserves unresolved approval/question rows from opening snapshot when omitted from history read (held and non-held)", async () => {
+    const { createAdeWebAdapter } = await import("../../webclient/adapter");
+    const snapHandlers = new Map<string, (snapshot: Record<string, unknown>) => void>();
+    let releaseBundle!: (val: unknown) => void;
+    let deferBundle = false;
+    let bundleReply: unknown = null;
+    const fakeSync = {
+      getStatus: () => ({ state: "connected", readiness: "ready", envId: "target-1", hostDeviceId: "h1", activeProjectId: "project-1", selectedEnvId: "target-1" }),
+      subscribe: () => () => {},
+      getCommandDescriptors: () => ["chat.openBundle", "chat.getChatEventHistory"].map((action) => ({ action, scope: "project", policy: { viewerAllowed: true } })),
+      getSnapshot: () => ({}),
+      getTable: () => new Map(),
+      requestTableRefresh: async () => {},
+      sendCommand: async (_action: string) => (deferBundle ? new Promise((r) => { releaseBundle = r; }) : bundleReply),
+      subscribeChat: (sessionId: string, _opts: unknown, handlers: { snapshot?: (s: Record<string, unknown>) => void }) => {
+        if (handlers.snapshot) snapHandlers.set(sessionId, handlers.snapshot);
+        return () => { snapHandlers.delete(sessionId); };
+      },
+      hasChatSubscription: (sessionId: string) => snapHandlers.has(sessionId),
+      subscribeTerminal: () => () => {},
+      sendTerminalInput: () => {},
+      sendTerminalResize: () => {},
+      requestTerminalHistory: async () => ({ sessionId: "", data: "", startOffset: 0, endOffset: 0, atStart: true }),
+      getProjectCatalog: async () => ({ projects: [] }),
+      switchProject: async () => ({ ok: true }),
+      onBrainStatus: () => () => {},
+      onTablesChanged: () => () => {},
+      onChatEvent: () => () => {},
+      onProjectCatalog: () => () => {},
+    };
+    const adapter = createAdeWebAdapter(fakeSync as never);
+    adapter.bindProject({ rootPath: "/repo", displayName: "Repo", baseRef: "main" }, "project-1");
+    const received: Array<{ event?: { type?: string; itemId?: string } }> = [];
+    adapter.ade.agentChat.onEvent((ev) => received.push(ev as never), REMOTE_PIN);
+    const mkApp = (sid: string, seq: number, itemId: string, type: "approval_request" | "structured_question" = "approval_request") => ({
+      sessionId: sid,
+      sequence: seq,
+      timestamp: "2026-12-29T00:00:00.000Z",
+      event: { type, itemId, tool: "Bash", input: {} },
+    });
+    const mkRow = (sid: string, seq: number) => ({
+      sessionId: sid,
+      sequence: seq,
+      timestamp: "2026-12-29T00:00:00.000Z",
+      event: { type: "text", text: `r${seq}` },
+    });
+    try {
+      // 1) Held snapshot path: snapshot arrives before openBundle settles.
+      deferBundle = true;
+      const pHeld = adapter.ade.agentChat.openBundle!({ sessionId: "app-held" } as never, REMOTE_PIN);
+      snapHandlers.get("app-held")?.({
+        sessionId: "app-held",
+        capturedAt: "2026-12-29T00:00:01.000Z",
+        truncated: false,
+        resumed: false,
+        events: [mkApp("app-held", 2, "missing-1"), mkApp("app-held", 3, "present-1"), mkRow("app-held", 10)],
+        threadComments: [],
+      });
+      releaseBundle({
+        history: { sessionId: "app-held", events: [mkApp("app-held", 3, "present-1"), mkRow("app-held", 10)], truncated: false },
+        threadComments: [],
+      });
+      await pHeld;
+      expect(received.map((e) => e.event?.itemId)).toEqual(["missing-1"]);
+
+      // 2) Non-held snapshot path: openBundle settles before snapshot arrives.
+      received.length = 0;
+      deferBundle = false;
+      bundleReply = {
+        history: { sessionId: "app-late", events: [mkApp("app-late", 3, "present-2", "structured_question"), mkRow("app-late", 10)], truncated: false },
+        threadComments: [],
+      };
+      await adapter.ade.agentChat.openBundle!({ sessionId: "app-late" } as never, REMOTE_PIN);
+      snapHandlers.get("app-late")?.({
+        sessionId: "app-late",
+        capturedAt: "2026-12-29T00:00:01.000Z",
+        truncated: false,
+        resumed: false,
+        events: [mkApp("app-late", 2, "missing-2", "structured_question"), mkApp("app-late", 3, "present-2", "structured_question"), mkRow("app-late", 10)],
+        threadComments: [],
+      });
+      expect(received.map((e) => e.event?.itemId)).toEqual(["missing-2"]);
+    } finally {
+      adapter.dispose();
+    }
+  });
 });

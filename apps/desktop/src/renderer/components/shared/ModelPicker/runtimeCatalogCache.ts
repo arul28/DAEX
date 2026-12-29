@@ -636,11 +636,30 @@ export function rememberRuntimeCatalog(
     return catalog;
   }
   const scope = runtimeCatalogScope(scopeKey);
+  // When returning the newer display catalog instead of an older/pre-invalidation
+  // `refresh-stale` response, preserve `stale: true` if the caller's provider is
+  // still unfresh so ModelPicker still runs its follow-up `force` read without
+  // rolling back the displayed catalog.
+  const displayPreservingRefreshNeed = (): AgentChatModelCatalog => {
+    const display = scope.catalog ?? catalog;
+    const needsRefresh =
+      catalog.stale === true
+      && args.mode === "refresh-stale"
+      && (
+        !args.refreshProvider
+        || !runtimeCatalogProviderIsFresh(
+          args.refreshProvider,
+          args.refreshProvider === "cursor" ? args.cursorSource : undefined,
+          scopeKey,
+        )
+      );
+    return needsRefresh && display.stale !== true ? { ...display, stale: true } : display;
+  };
   if (args.invalidationGeneration !== undefined && scope.invalidationGeneration !== args.invalidationGeneration) {
     // Read before the machine changed: it may be the very list the change
     // made out of date, and a newer read may already have landed. Keep the
     // bucket (and its `invalidated` mark) as it is.
-    return scope.catalog ?? catalog;
+    return displayPreservingRefreshNeed();
   }
   const blockingReadSeq = args.mode === "force"
     ? scope.appliedFullForceReadSeq
@@ -650,7 +669,7 @@ export function rememberRuntimeCatalog(
   if (args.readSeq !== undefined && args.readSeq < blockingReadSeq) {
     // A newer authoritative read already landed in this bucket: never roll back
     // to an older response.
-    return scope.catalog ?? catalog;
+    return displayPreservingRefreshNeed();
   }
   if (args.mode === "cached" && scope.catalog) {
     for (const provider of MODEL_CATALOG_REFRESH_PROVIDERS) {

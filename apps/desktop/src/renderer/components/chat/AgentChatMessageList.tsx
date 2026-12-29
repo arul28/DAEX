@@ -7602,6 +7602,18 @@ function AgentChatMessageListMain({
   const scrollSettleKeyRef = useRef<string | null>(null);
   /** The rows the saved scroll memory was last written for. */
   const scrollMemoryRowKeysRef = useRef<readonly string[] | null>(null);
+  const programmaticScrollVersionRef = useRef(0);
+  const scrollMemoryCaptureStampRef = useRef<{
+    key: string | null;
+    rowKeys: readonly string[] | null;
+    heightsVersion: number;
+    programmaticScrollVersion: number;
+  }>({
+    key: null,
+    rowKeys: null,
+    heightsVersion: -1,
+    programmaticScrollVersion: -1,
+  });
   const scrollMemoryKeyRef = useRef(resolvedScrollMemoryKey);
   const scrollMemorySnapshotByKeyRef = useRef(new Map<string, ChatScrollMemory>());
   useLayoutEffect(() => {
@@ -7716,6 +7728,7 @@ function AgentChatMessageListMain({
     el.scrollTop = top;
     const landed = el.scrollTop;
     if (landed !== before) {
+      programmaticScrollVersionRef.current += 1;
       programmaticScrollTargetRef.current = landed;
       lastScrollTopRef.current = landed;
       liveScrollTopRef.current = landed;
@@ -7743,19 +7756,18 @@ function AgentChatMessageListMain({
   const [seed] = useState(() => {
     const geometry = collapseCacheState.cache.events === events ? collapseCacheState.cache.geometry : undefined;
     const matches = geometry && geometry.gap === timelineRowGapPx && geometry.fontSize === fontSize;
-    return { width: geometry?.width, heights: new Map(matches ? geometry.heights : undefined) };
-  });
-  const measuredHeights = useRef(seed.heights);
-  // Per-kind height guesses for rows never measured (see
-  // `estimateTranscriptRowHeight`), cached per key and per column-width step.
-  const rowEstimatesRef = useRef<{ widthStep: number; byKey: Map<string, number> }>(
-    collapseCacheState.cache.events === events && collapseCacheState.cache.estimates
+    const estimates = collapseCacheState.cache.events === events && collapseCacheState.cache.estimates
       ? {
           widthStep: collapseCacheState.cache.estimates.widthStep,
           byKey: new Map(collapseCacheState.cache.estimates.byKey),
         }
-      : { widthStep: -1, byKey: new Map() },
-  );
+      : { widthStep: -1, byKey: new Map<string, number>() };
+    return { width: geometry?.width, heights: new Map(matches ? geometry.heights : undefined), estimates };
+  });
+  const measuredHeights = useRef(seed.heights);
+  // Per-kind height guesses for rows never measured (see
+  // `estimateTranscriptRowHeight`), cached per key and per column-width step.
+  const rowEstimatesRef = useRef<{ widthStep: number; byKey: Map<string, number> }>(seed.estimates);
   /** Bumped on every `measuredHeights` write; keys the row-offset cache. */
   const measuredHeightsVersionRef = useRef(0);
   const rowOffsetsCacheRef = useRef<{
@@ -11140,15 +11152,24 @@ function AgentChatMessageListMain({
     // The distance from the last scroll event holds only while the rows are the
     // same: a row that arrived below the reader makes it too short.
     const sameRowKeys = scrollMemoryRowKeysRef.current === groupedRowKeys;
+    const captureStamp = scrollMemoryCaptureStampRef.current;
+    const sameLayoutSnapshot =
+      sameRowKeys
+      && captureStamp.key === resolvedScrollMemoryKey
+      && captureStamp.rowKeys === groupedRowKeys
+      && captureStamp.heightsVersion === measuredHeightsVersionRef.current
+      && captureStamp.programmaticScrollVersion === programmaticScrollVersionRef.current;
     const previousMemory = sameRowKeys
       ? scrollMemorySnapshotByKeyRef.current.get(resolvedScrollMemoryKey)
       : undefined;
     scrollMemoryRowKeysRef.current = groupedRowKeys;
-    // Fast path when settled away from bottom on unchanged rows: reuse the
-    // already-captured DOM anchor and distance without forcing layout.
+    // Fast path when settled away from bottom on unchanged rows AND unchanged
+    // layout/scroll corrections: reuse the already-captured DOM anchor and
+    // distance without forcing layout.
     if (
       !pinned
       && !activelyScrolling
+      && sameLayoutSnapshot
       && previousMemory
       && !previousMemory.wasPinnedToBottom
       && previousMemory.anchorRowKey != null
@@ -11166,8 +11187,9 @@ function AgentChatMessageListMain({
     }
     // Skip DOM reads when pinned to bottom or mid-scroll (`armScrollSettle`
     // refines from DOM once scrolling pauses). When settled away from bottom
-    // and rows changed (prepend, new arrivals, or missing anchor), read the
-    // real DOM anchor, top-padding offset, and distance-from-bottom fallback.
+    // and rows or layout changed (prepend, new arrivals, row height growth, or
+    // anchor correction), read the real DOM anchor, top-padding offset, and
+    // distance-from-bottom fallback.
     const skipDomRead = pinned || activelyScrolling;
     const scrollTopAtExit = skipDomRead ? lastScrollTopRef.current : (el?.scrollTop ?? lastScrollTopRef.current);
     const existingDistance = previousMemory?.distanceFromBottomPx
@@ -11187,6 +11209,14 @@ function AgentChatMessageListMain({
           : undefined,
       ),
     );
+    if (!skipDomRead) {
+      scrollMemoryCaptureStampRef.current = {
+        key: resolvedScrollMemoryKey,
+        rowKeys: groupedRowKeys,
+        heightsVersion: measuredHeightsVersionRef.current,
+        programmaticScrollVersion: programmaticScrollVersionRef.current,
+      };
+    }
   }, [captureScrollMemory, groupedRowKeys, measurementTick, resolvedScrollMemoryKey, scrollTop, stickToBottom]);
 
   /**
@@ -11329,6 +11359,14 @@ function AgentChatMessageListMain({
       resolvedScrollMemoryKey,
       captureScrollMemory(groupedRowKeys, pinned, el, scrollTopAtExit, pinned ? { skipDomRead: true } : undefined),
     );
+    if (!pinned) {
+      scrollMemoryCaptureStampRef.current = {
+        key: resolvedScrollMemoryKey,
+        rowKeys: groupedRowKeys,
+        heightsVersion: measuredHeightsVersionRef.current,
+        programmaticScrollVersion: programmaticScrollVersionRef.current,
+      };
+    }
   }, [
     applyScrollRestore,
     captureScrollMemory,
@@ -11376,6 +11414,12 @@ function AgentChatMessageListMain({
           settledMemoryKey,
           captureScrollMemory(groupedRowKeysRef.current, stickToBottomRef.current, el, settledScrollTop),
         );
+        scrollMemoryCaptureStampRef.current = {
+          key: settledMemoryKey,
+          rowKeys: groupedRowKeysRef.current,
+          heightsVersion: measuredHeightsVersionRef.current,
+          programmaticScrollVersion: programmaticScrollVersionRef.current,
+        };
       }
     }, SCROLL_SETTLE_COMMIT_MS);
   }, [captureReaderAnchor, captureScrollMemory]);

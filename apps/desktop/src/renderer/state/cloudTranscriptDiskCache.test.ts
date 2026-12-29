@@ -726,6 +726,25 @@ describe("cloudTranscriptDiskCache", () => {
     expect(reloaded.cache.peekCloudTranscriptDiskCache(sid)?.routeKey).toBe(scopeB);
     expect(reloaded.cache.peekCloudTranscriptDiskCache(sid)?.model?.model).toBe("gpt-5.2");
 
+    // Pending streaming write for route A while hot entry is route B: validate routes independently.
+    reloaded.cache.scheduleCloudTranscriptDiskCacheStreamingWrite(sid, {
+      events: [makeEvent(sid, "streaming A", 1)],
+      turnActive: true,
+      routeKey: scopeA,
+      source: "live",
+      model: { provider: "claude", model: "claude-stream-A", title: "Stream A" },
+    });
+    // Route B summary updates hot entry B without mutating pending streaming write for route A.
+    reloaded.cache.updateCloudTranscriptDiskCacheModel(sid, { provider: "codex", model: "gpt-5.3", title: "Title B2" }, scopeB);
+    expect(reloaded.cache.peekCloudTranscriptDiskCache(sid)?.model?.model).toBe("gpt-5.3");
+    // Route A summary updates pending streaming write for route A without mutating hot entry B.
+    reloaded.cache.updateCloudTranscriptDiskCacheModel(sid, { provider: "claude", model: "claude-stream-A2", title: "Stream A2" }, scopeA);
+    expect(reloaded.cache.peekCloudTranscriptDiskCache(sid)?.routeKey).toBe(scopeB);
+    expect(reloaded.cache.peekCloudTranscriptDiskCache(sid)?.model?.model).toBe("gpt-5.3");
+    reloaded.cache.flushPendingCloudTranscriptStreamingWrites();
+    expect(reloaded.cache.peekCloudTranscriptDiskCache(sid)?.routeKey).toBe(scopeA);
+    expect(reloaded.cache.peekCloudTranscriptDiskCache(sid)?.model?.model).toBe("claude-stream-A2");
+
     // 3) Personal chat scope persists & restores under personal scope without leaking across machines.
     const personalA = "personal:mac-A";
     const personalB = "personal:mac-B";

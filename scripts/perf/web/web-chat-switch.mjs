@@ -605,6 +605,12 @@ function createFakeSyncHost({
   const bundleCommentsOverride = new Map();
   let personalCreateDelayMs = 0;
   let personalCreateCounter = 0;
+  let personalCreateStartedCount = 0;
+  let personalCreateSettledCount = 0;
+  const personalCreateListeners = new Set();
+  const notifyPersonalCreate = () => {
+    for (const fn of [...personalCreateListeners]) fn();
+  };
   for (const idx of [0, 1, 3, 6, 9]) {
     const tr = workChats[idx];
     if (!tr) continue;
@@ -1106,8 +1112,13 @@ function createFakeSyncHost({
         stats.inFlight += 1;
         stats.lastActivityAt = performance.now();
         stats.byAction[action] = (stats.byAction[action] || 0) + 1;
+        const isPersonalCreate = action === "personalChats.create";
+        if (isPersonalCreate) {
+          personalCreateStartedCount += 1;
+          notifyPersonalCreate();
+        }
         try {
-          await sleep(rttMs / 2 + (action === "personalChats.create" ? personalCreateDelayMs : 0));
+          await sleep(rttMs / 2 + (isPersonalCreate ? personalCreateDelayMs : 0));
           const result = handleCommand(action, args || {});
           await sendWithPipe(ws, {
             type: "command_result",
@@ -1121,6 +1132,10 @@ function createFakeSyncHost({
           });
         } finally {
           stats.inFlight = Math.max(0, stats.inFlight - 1);
+          if (isPersonalCreate) {
+            personalCreateSettledCount += 1;
+            notifyPersonalCreate();
+          }
         }
       }
     });
@@ -1212,6 +1227,13 @@ function createFakeSyncHost({
     setPersonalCreateDelayMs(ms) {
       personalCreateDelayMs = ms;
     },
+    getPersonalCreateCounts() {
+      return { started: personalCreateStartedCount, settled: personalCreateSettledCount };
+    },
+    onPersonalCreateChange(fn) {
+      personalCreateListeners.add(fn);
+      return () => personalCreateListeners.delete(fn);
+    },
     ready: new Promise((resolve) => wss.once("listening", () => resolve(wss.address().port))),
     close: () => {
       if (streamTimer) clearInterval(streamTimer);
@@ -1225,10 +1247,31 @@ function createFakeSyncHost({
 // Static server + CDP helper
 // ---------------------------------------------------------------------------
 
+function isPathWithinRoot(rootDir, candidatePath) {
+  const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+  const normCandidate = process.platform === "win32" ? candidatePath.toLowerCase() : candidatePath;
+  const rel = path.relative(normRoot, normCandidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 async function startStaticServer() {
+  const distRoot = fs.realpathSync(path.resolve(DIST_DIR));
+  const indexHtmlPath = path.join(distRoot, "index.html");
   const server = http.createServer((req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
-    const pathname = decodeURIComponent(url.pathname);
+    let pathname;
+    try {
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+      res.end("Bad Request");
+      return;
+    }
+    if (pathname.includes("\0") || pathname.includes("\\")) {
+      res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+      res.end("Bad Request");
+      return;
+    }
     if (pathname.startsWith("/_r")) {
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ gravityMeasure: false }));
@@ -1239,15 +1282,42 @@ async function startStaticServer() {
       res.end(JSON.stringify({ status: 1 }));
       return;
     }
-    const staticCandidate = path.join(DIST_DIR, pathname.replace(/^\/+/, ""));
-    if (pathname !== "/" && fs.existsSync(staticCandidate) && fs.statSync(staticCandidate).isFile()) {
-      const ext = path.extname(staticCandidate);
-      res.writeHead(200, { "content-type": MIME[ext] || "application/octet-stream", "cache-control": "no-store" });
-      fs.createReadStream(staticCandidate).pipe(res);
+    const stripped = pathname.replace(/^\/+/, "");
+    const segments = stripped.split("/").filter(Boolean);
+    if (segments.some((seg) => seg === "..")) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+      res.end("Forbidden");
       return;
     }
+    const staticCandidate = path.resolve(distRoot, stripped);
+    if (!isPathWithinRoot(distRoot, staticCandidate)) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+      res.end("Forbidden");
+      return;
+    }
+    if (pathname !== "/" && fs.existsSync(staticCandidate)) {
+      let realCandidate;
+      try {
+        realCandidate = fs.realpathSync(staticCandidate);
+      } catch {
+        res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+        res.end("Not Found");
+        return;
+      }
+      if (!isPathWithinRoot(distRoot, realCandidate)) {
+        res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+        res.end("Forbidden");
+        return;
+      }
+      if (fs.statSync(realCandidate).isFile()) {
+        const ext = path.extname(realCandidate);
+        res.writeHead(200, { "content-type": MIME[ext] || "application/octet-stream", "cache-control": "no-store" });
+        fs.createReadStream(realCandidate).pipe(res);
+        return;
+      }
+    }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" });
-    fs.createReadStream(path.join(DIST_DIR, "index.html")).pipe(res);
+    fs.createReadStream(indexHtmlPath).pipe(res);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return { server, port: server.address().port };
@@ -1257,17 +1327,37 @@ class CdpClient {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);
     this.seq = 0;
+    this.closed = false;
     this.pending = new Map();
     this.listeners = new Map();
+    const rejectAll = (reason) => {
+      this.closed = true;
+      for (const entry of this.pending.values()) {
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.reject(reason);
+      }
+      this.pending.clear();
+    };
     this.ready = new Promise((resolve, reject) => {
       this.ws.addEventListener("open", resolve, { once: true });
-      this.ws.addEventListener("error", reject, { once: true });
+      this.ws.addEventListener("error", (err) => {
+        const error = err instanceof Error ? err : new Error("CDP WebSocket error");
+        rejectAll(error);
+        reject(error);
+      }, { once: true });
+    });
+    this.ws.addEventListener("close", (event) => {
+      rejectAll(new Error(`CDP WebSocket closed (code=${event?.code ?? "unknown"})`));
+    });
+    this.ws.addEventListener("error", () => {
+      rejectAll(new Error("CDP WebSocket error"));
     });
     this.ws.addEventListener("message", (event) => {
       const msg = JSON.parse(String(event.data));
       if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
+        const { resolve, reject, timer } = this.pending.get(msg.id);
         this.pending.delete(msg.id);
+        if (timer) clearTimeout(timer);
         if (msg.error) reject(new Error(`${msg.error.code}: ${msg.error.message}`));
         else resolve(msg.result);
       } else if (msg.method) {
@@ -1275,11 +1365,27 @@ class CdpClient {
       }
     });
   }
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = 30_000) {
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`CDP WebSocket is not open for ${method}`));
+    }
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const timer = timeoutMs > 0
+        ? setTimeout(() => {
+            if (!this.pending.has(id)) return;
+            this.pending.delete(id);
+            reject(new Error(`CDP request timed out after ${timeoutMs}ms: ${method}`));
+          }, timeoutMs)
+        : null;
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        this.pending.delete(id);
+        if (timer) clearTimeout(timer);
+        reject(err);
+      }
     });
   }
   on(method, fn) {
@@ -1288,7 +1394,10 @@ class CdpClient {
     set.add(fn);
     return () => set.delete(fn);
   }
-  close() { try { this.ws.close(); } catch {} }
+  close() {
+    this.closed = true;
+    try { this.ws.close(); } catch {}
+  }
 }
 
 function launchChrome(chromeBin, profileDir) {
@@ -2349,12 +2458,18 @@ async function main() {
     // CHATS (PersonalChatsPage) — connect machine 2 as well, then navigate to /chats
     // -----------------------------------------------------------------------
     // Connect host-m2 so both machines' personal chats appear in Chats
-    await evalJs(cdp, `(async () => {
-      if (window.ade?.remoteRuntime?.connect) {
-        try { await window.ade.remoteRuntime.connect("env-m2"); } catch {}
+    const m2Connect = await evalJs(cdp, `(async () => {
+      if (!window.ade?.remoteRuntime?.connect) return { ok: false, error: 'remoteRuntime.connect unavailable' };
+      try {
+        await window.ade.remoteRuntime.connect("env-m2");
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
-      return true;
     })()`);
+    if (!m2Connect?.ok) {
+      throw new Error(`Failed to connect env-m2 before personal-chat benchmark: ${m2Connect?.error ?? "unknown error"}`);
+    }
     // Navigate via SPA router (history + popstate or link click) to /chats
     await evalJs(cdp, `(() => {
       const link = [...document.querySelectorAll('a, button')].find((el) => {
@@ -2368,7 +2483,23 @@ async function main() {
       return 'pushed';
     })()`);
 
-    await waitFor(cdp, `document.querySelectorAll('[data-chat-row-id]').length >= 6`, 20_000, 50);
+    const expectedM1Ids = fixtures.personalM1.map((tr) => tr.sessionId);
+    const expectedM2Ids = fixtures.personalM2.map((tr) => tr.sessionId);
+    await waitFor(
+      cdp,
+      `(() => {
+        const ids = new Set(
+          [...document.querySelectorAll('[data-chat-row-id]')]
+            .map((el) => (el.getAttribute('data-chat-row-id') || '').split(':').at(-1))
+            .filter(Boolean)
+        );
+        const m1 = ${JSON.stringify(expectedM1Ids)};
+        const m2 = ${JSON.stringify(expectedM2Ids)};
+        return m1.every((id) => ids.has(id)) && m2.every((id) => ids.has(id));
+      })()`,
+      20_000,
+      50,
+    );
     await new Promise((r) => setTimeout(r, 800));
 
     const visiblePersonalRowIds = await evalJs(cdp, `[...document.querySelectorAll('[data-chat-row-id]')].map((el) => el.getAttribute('data-chat-row-id'))`);
@@ -2386,6 +2517,11 @@ async function main() {
         return tr ? { rowId, ...tr } : null;
       })
       .filter(Boolean);
+    const foundM1 = availablePersonalRows.filter((r) => r.machineId === "env-m1").length;
+    const foundM2 = availablePersonalRows.filter((r) => r.machineId === "env-m2").length;
+    if (foundM1 < expectedM1Ids.length || foundM2 < expectedM2Ids.length) {
+      throw new Error(`Missing personal chat fixtures before benchmark (env-m1: ${foundM1}/${expectedM1Ids.length}, env-m2: ${foundM2}/${expectedM2Ids.length})`);
+    }
 
     function resetBothHostStats() {
       host1.stats.reset();
@@ -2719,64 +2855,146 @@ async function main() {
       })()`);
 
       // (c) Clicking "New chat" while a first send (personalChats.create) is pending protects the new draft on late create
-      host1.setPersonalCreateDelayMs(500);
-      host2.setPersonalCreateDelayMs(500);
-      const pendingSendNewChatSafe = await evalJs(cdp, `(async () => {
-        const scope = document.querySelector('[data-testid="personal-chats-page"]') || document;
-        const findComposer = () => [...scope.querySelectorAll('[data-chat-composer-text]')].find((el) => el.offsetParent !== null && !el.closest('[data-ade-surface-hidden]'));
-        const readVal = (el) => (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement ? el.value : (el.textContent || ''));
-        const writeVal = (el, val) => {
-          el.focus();
-          if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
-            Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set?.call(el, val);
-            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: val, inputType: 'insertText' }));
-          } else {
-            const sel = window.getSelection();
-            const range = document.createRange();
-            range.selectNodeContents(el);
-            sel?.removeAllRanges();
-            sel?.addRange(range);
-            document.execCommand('insertText', false, val);
+      const waitForTotalPersonalCreate = (field, targetCount, timeoutMs) =>
+        new Promise((resolve) => {
+          const totalNow = () => host1.getPersonalCreateCounts()[field] + host2.getPersonalCreateCounts()[field];
+          if (totalNow() >= targetCount) {
+            resolve(true);
+            return;
           }
-        };
-        const c1 = findComposer();
-        if (!c1) return { ok: false, reason: 'no composer before send' };
-        writeVal(c1, 'FIRST_PENDING_SEND_TEXT');
-        await new Promise((r) => requestAnimationFrame(r));
-        c1.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-        await new Promise((r) => setTimeout(r, 80));
-        // While personalChats.create is still in flight (500ms delay), click New chat!
-        const newBtn = document.querySelector('[data-testid="rail-new-button"]');
-        if (newBtn) {
-          const r = newBtn.getBoundingClientRect();
-          const opts = { bubbles: true, cancelable: true, button: 0, buttons: 1, isPrimary: true, pointerType: 'mouse', clientX: r.left + 6, clientY: r.top + 6 };
-          newBtn.dispatchEvent(new PointerEvent('pointerdown', opts));
-          newBtn.dispatchEvent(new MouseEvent('mousedown', opts));
-          newBtn.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 }));
-          newBtn.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
-          newBtn.click();
+          let done = false;
+          const finish = (ok) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            off1();
+            off2();
+            resolve(ok);
+          };
+          const checkNow = () => {
+            if (totalNow() >= targetCount) finish(true);
+          };
+          const off1 = host1.onPersonalCreateChange(checkNow);
+          const off2 = host2.onPersonalCreateChange(checkNow);
+          const timer = setTimeout(() => finish(false), timeoutMs);
+        });
+      const createStartedBefore = host1.getPersonalCreateCounts().started + host2.getPersonalCreateCounts().started;
+      const createSettledBefore = host1.getPersonalCreateCounts().settled + host2.getPersonalCreateCounts().settled;
+      const createSyncTimeoutMs = Math.max(5_000, RTT_MS * 4 + 2_000);
+      const createDelayMs = Math.max(500, RTT_MS + 300);
+      host1.setPersonalCreateDelayMs(createDelayMs);
+      host2.setPersonalCreateDelayMs(createDelayMs);
+      let pendingSendNewChatSafe;
+      try {
+        const startSend = await evalJs(cdp, `(async () => {
+          const scope = document.querySelector('[data-testid="personal-chats-page"]') || document;
+          const findComposer = () => [...scope.querySelectorAll('[data-chat-composer-text]')].find((el) => el.offsetParent !== null && !el.closest('[data-ade-surface-hidden]'));
+          const writeVal = (el, val) => {
+            el.focus();
+            if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+              Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set?.call(el, val);
+              el.dispatchEvent(new InputEvent('input', { bubbles: true, data: val, inputType: 'insertText' }));
+            } else {
+              const sel = window.getSelection();
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              sel?.removeAllRanges();
+              sel?.addRange(range);
+              document.execCommand('insertText', false, val);
+            }
+          };
+          const c1 = findComposer();
+          if (!c1) return { ok: false, reason: 'no composer before send' };
+          window.__benchPendingDraftC1 = c1;
+          writeVal(c1, 'FIRST_PENDING_SEND_TEXT');
+          await new Promise((r) => requestAnimationFrame(r));
+          c1.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+          return { ok: true };
+        })()`);
+        if (!startSend?.ok) {
+          pendingSendNewChatSafe = startSend;
+        } else {
+          const createStarted = await waitForTotalPersonalCreate("started", createStartedBefore + 1, createSyncTimeoutMs);
+          if (!createStarted) {
+            pendingSendNewChatSafe = { ok: false, reason: "personalChats.create never started on fake host", createStarted: false, createSettled: false };
+          } else {
+            const openedNewDraft = await evalJs(cdp, `(async () => {
+              const scope = document.querySelector('[data-testid="personal-chats-page"]') || document;
+              const findComposer = () => [...scope.querySelectorAll('[data-chat-composer-text]')].find((el) => el.offsetParent !== null && !el.closest('[data-ade-surface-hidden]'));
+              const writeVal = (el, val) => {
+                el.focus();
+                if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+                  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set?.call(el, val);
+                  el.dispatchEvent(new InputEvent('input', { bubbles: true, data: val, inputType: 'insertText' }));
+                } else {
+                  const sel = window.getSelection();
+                  const range = document.createRange();
+                  range.selectNodeContents(el);
+                  sel?.removeAllRanges();
+                  sel?.addRange(range);
+                  document.execCommand('insertText', false, val);
+                }
+              };
+              const newBtn = document.querySelector('[data-testid="rail-new-button"]');
+              if (!newBtn) return { ok: false, reason: 'no rail-new-button' };
+              const r = newBtn.getBoundingClientRect();
+              const opts = { bubbles: true, cancelable: true, button: 0, buttons: 1, isPrimary: true, pointerType: 'mouse', clientX: r.left + 6, clientY: r.top + 6 };
+              newBtn.dispatchEvent(new PointerEvent('pointerdown', opts));
+              newBtn.dispatchEvent(new MouseEvent('mousedown', opts));
+              newBtn.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 }));
+              newBtn.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+              newBtn.click();
+              await new Promise((r) => setTimeout(r, 120));
+              const item = [...document.querySelectorAll('[role="menuitem"]')].find((el) => (el.textContent || '').includes('New chat'));
+              if (!item) return { ok: false, reason: 'no New chat menu item' };
+              item.click();
+              await new Promise((r) => setTimeout(r, 150));
+              const c2 = findComposer();
+              if (!c2) return { ok: false, reason: 'no composer after New chat' };
+              window.__benchPendingDraftC2 = c2;
+              writeVal(c2, 'SECOND_PROTECTED_DRAFT');
+              return { ok: true, remountedPane: window.__benchPendingDraftC1 !== c2 };
+            })()`);
+            const createSettled = await waitForTotalPersonalCreate("settled", createSettledBefore + 1, createSyncTimeoutMs + createDelayMs);
+            if (!openedNewDraft?.ok || !createSettled) {
+              pendingSendNewChatSafe = {
+                ok: false,
+                reason: !openedNewDraft?.ok ? openedNewDraft?.reason : "personalChats.create never settled on fake host",
+                createStarted,
+                createSettled,
+              };
+            } else {
+              await new Promise((r) => setTimeout(r, Math.max(200, Math.ceil(RTT_MS / 2) + 150)));
+              const afterState = await evalJs(cdp, `(async () => {
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const scope = document.querySelector('[data-testid="personal-chats-page"]') || document;
+                const findComposer = () => [...scope.querySelectorAll('[data-chat-composer-text]')].find((el) => el.offsetParent !== null && !el.closest('[data-ade-surface-hidden]'));
+                const readVal = (el) => (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement ? el.value : (el.textContent || ''));
+                const activeRow = document.querySelector('[data-chat-row-id][data-active="true"]');
+                const cAfter = findComposer();
+                const textAfter = cAfter ? readVal(cAfter) : '';
+                const remountedPane = window.__benchPendingDraftC1 !== window.__benchPendingDraftC2;
+                delete window.__benchPendingDraftC1;
+                delete window.__benchPendingDraftC2;
+                return {
+                  stayedOnFreshDraft: !activeRow,
+                  freshDraftIntact: textAfter.includes('SECOND_PROTECTED_DRAFT'),
+                  remountedPane,
+                };
+              })()`);
+              pendingSendNewChatSafe = {
+                ok: Boolean(afterState?.stayedOnFreshDraft && afterState?.freshDraftIntact && afterState?.remountedPane && createStarted && createSettled),
+                ...afterState,
+                createStarted,
+                createSettled,
+              };
+            }
+          }
         }
-        await new Promise((r) => setTimeout(r, 120));
-        const item = [...document.querySelectorAll('[role="menuitem"]')].find((el) => (el.textContent || '').includes('New chat'));
-        item?.click();
-        await new Promise((r) => setTimeout(r, 150));
-        const c2 = findComposer();
-        if (!c2) return { ok: false, reason: 'no composer after New chat' };
-        writeVal(c2, 'SECOND_PROTECTED_DRAFT');
-        // Wait for the late personalChats.create (500ms + RTT) to resolve
-        await new Promise((r) => setTimeout(r, 800));
-        const activeRow = document.querySelector('[data-chat-row-id][data-active="true"]');
-        const cAfter = findComposer();
-        const textAfter = cAfter ? readVal(cAfter) : '';
-        return {
-          ok: !activeRow && textAfter.includes('SECOND_PROTECTED_DRAFT') && c1 !== c2,
-          stayedOnFreshDraft: !activeRow,
-          freshDraftIntact: textAfter.includes('SECOND_PROTECTED_DRAFT'),
-          remountedPane: c1 !== c2,
-        };
-      })()`);
-      host1.setPersonalCreateDelayMs(0);
-      host2.setPersonalCreateDelayMs(0);
+      } finally {
+        host1.setPersonalCreateDelayMs(0);
+        host2.setPersonalCreateDelayMs(0);
+      }
 
       verifyResults.personalDraftSafety = {
         personalRemountedOnSwitch: Boolean(personalRemountedOnSwitch),
@@ -2870,10 +3088,8 @@ async function main() {
     check("rapidWork.finalClickToReadyMs", rapidWork?.finalClickToReadyMs != null);
     check("rapidWork.stayedOnTarget", rapidWork?.stayedOnTarget === true);
     check("evictedChangedWork.updatedVisible", evictedChangedWork?.updatedVisible === true);
-    if (rapidChats) {
-      check("rapidChats.finalClickToReadyMs", rapidChats.finalClickToReadyMs != null);
-      check("rapidChats.stayedOnTarget", rapidChats.stayedOnTarget === true);
-    }
+    check("rapidChats.finalClickToReadyMs", rapidChats?.finalClickToReadyMs != null);
+    check("rapidChats.stayedOnTarget", rapidChats?.stayedOnTarget === true);
     if (RUN_VERIFY) {
       const tc = verifyResults.threadCommentsConvergence;
       check("verify.threadCommentsConvergence.editedConverged", tc?.editedConverged === true);
@@ -2896,17 +3112,13 @@ async function main() {
       check("verify.resizeDiscardsStaleHeights.columnNarrowed", rz?.columnNarrowed === true);
       check("verify.resizeDiscardsStaleHeights.scrollHeightAdapted", rz?.scrollHeightAdapted === true);
       check("verify.resizeDiscardsStaleHeights.keptScrolledUp", rz?.keptScrolledUp === true);
-      if (verifyResults.personalDraftSafety) {
-        const pd = verifyResults.personalDraftSafety;
-        check("verify.personalDraftSafety.personalRemountedOnSwitch", pd.personalRemountedOnSwitch === true);
-        check("verify.personalDraftSafety.dragDraftSafe", pd.dragDraftSafe?.ok === true);
-        check("verify.personalDraftSafety.pendingSendNewChatSafe", pd.pendingSendNewChatSafe?.ok === true);
-      }
-      if (verifyResults.warmPersonalSlashAndCatalog) {
-        const sc = verifyResults.warmPersonalSlashAndCatalog;
-        check("verify.warmPersonalSlashAndCatalog.slashMenuImmediate", sc.slashMenuImmediate === true);
-        check("verify.warmPersonalSlashAndCatalog.pickerOpened", sc.pickerOpened === true);
-      }
+      const pd = verifyResults.personalDraftSafety;
+      check("verify.personalDraftSafety.personalRemountedOnSwitch", pd?.personalRemountedOnSwitch === true);
+      check("verify.personalDraftSafety.dragDraftSafe", pd?.dragDraftSafe?.ok === true);
+      check("verify.personalDraftSafety.pendingSendNewChatSafe", pd?.pendingSendNewChatSafe?.ok === true);
+      const sc = verifyResults.warmPersonalSlashAndCatalog;
+      check("verify.warmPersonalSlashAndCatalog.slashMenuImmediate", sc?.slashMenuImmediate === true);
+      check("verify.warmPersonalSlashAndCatalog.pickerOpened", sc?.pickerOpened === true);
     }
 
     const summaries = [
@@ -2969,11 +3181,46 @@ async function main() {
     }
   } finally {
     cdp?.close();
-    try { proc.kill(); } catch {}
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const waitForExit = (timeoutMs) => new Promise((resolve) => {
+        if (proc.exitCode !== null || proc.signalCode !== null) {
+          resolve(true);
+          return;
+        }
+        const onExit = () => {
+          clearTimeout(timer);
+          resolve(true);
+        };
+        const timer = setTimeout(() => {
+          proc.off("exit", onExit);
+          resolve(false);
+        }, timeoutMs);
+        proc.once("exit", onExit);
+      });
+      try { proc.kill(); } catch {}
+      const exited = await waitForExit(3_000);
+      if (!exited && proc.exitCode === null && proc.signalCode === null) {
+        try { proc.kill("SIGKILL"); } catch {}
+        await waitForExit(2_000);
+      }
+    }
     host1.close();
     host2.close();
     server.close();
-    try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
+    let rmError = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        fs.rmSync(profileDir, { recursive: true, force: true });
+        rmError = null;
+        break;
+      } catch (err) {
+        rmError = err;
+        await sleep(100 * (attempt + 1));
+      }
+    }
+    if (rmError) {
+      console.warn(`[web-chat-switch] Failed to remove Chrome profile ${profileDir}:`, rmError instanceof Error ? rmError.message : String(rmError));
+    }
   }
 }
 

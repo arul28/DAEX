@@ -988,6 +988,71 @@ describe("Cursor approval cards", () => {
           const disableUnrelated = await pDisableUnrelated;
           expect(cursorModelsOf(disableUnrelated)).toEqual([]);
           expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: "sdk" })).stale).toBe(true);
+
+          // Part 9: OpenCode refresh starts while Cursor is disabled, Cursor is
+          // re-enabled mid-flight WITHOUT any Cursor probe -> fingerprint keeps
+          // Cursor unread so next unscoped refresh-stale still marks stale: true.
+          let ocStarted3!: () => void;
+          let ocRelease3!: () => void;
+          const ocProbing3 = new Promise<void>((r) => { ocStarted3 = r; });
+          const ocBlocked3 = new Promise<void>((r) => { ocRelease3 = r; });
+          vi.mocked(probeOpenCodeProviderInventory).mockImplementationOnce(async () => {
+            ocStarted3();
+            await ocBlocked3;
+            return { modelIds: [], providers: [], descriptors: [], error: null };
+          });
+          const reenableNoProbe = createService();
+          reenableNoProbe.projectConfigService.get.mockImplementation(() => ({
+            effective: {
+              ai: {
+                disabledProviders,
+                permissions: { cli: { mode: "edit" }, inProcess: { mode: "edit" } },
+              },
+            },
+          }));
+          try {
+            disabledProviders = ["cursor"];
+            const pOc = reenableNoProbe.service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+            await ocProbing3;
+            disabledProviders = [];
+            ocRelease3();
+            const ocCat = await pOc;
+            expect(cursorModelsOf(ocCat)).toEqual([]);
+            const followUp = await reenableNoProbe.service.getModelCatalog({ mode: "refresh-stale" });
+            expect(followUp.stale).toBe(true);
+          } finally {
+            ocRelease3?.();
+            reenableNoProbe.service.forceDisposeAll();
+          }
+
+          // Part 10: All-source Cursor probe updates cursor:sdk and cursor:cli
+          // entries so a subsequent scoped cached/non-refresh read sees the newer rows.
+          const allToScoped = createService();
+          allToScoped.projectConfigService.get.mockImplementation(() => ({
+            effective: {
+              ai: {
+                disabledProviders: [],
+                permissions: { cli: { mode: "edit" }, inProcess: { mode: "edit" } },
+              },
+            },
+          }));
+          try {
+            sdkState = [makeDesc("cursor/sdk-v1", true, false)];
+            cliState = [makeDesc("cursor/cli-v1", false, true)];
+            await allToScoped.service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+            await allToScoped.service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "cli" });
+            sdkState = [makeDesc("cursor/sdk-v2", true, false)];
+            cliState = [makeDesc("cursor/cli-v2", false, true)];
+            await allToScoped.service.getModelCatalog({ mode: "force", refreshProvider: "cursor" });
+            const sdkAfterAll = await allToScoped.service.getModelCatalog({ mode: "force", refreshProvider: "copilot", cursorSource: "sdk" });
+            expect(cursorModelsOf(sdkAfterAll).map((m) => m.id)).toContain("cursor/sdk-v2");
+            expect(cursorModelsOf(sdkAfterAll).map((m) => m.id)).not.toContain("cursor/sdk-v1");
+            const cliAfterAll = await allToScoped.service.getModelCatalog({ mode: "force", refreshProvider: "copilot", cursorSource: "cli" });
+            expect(cursorModelsOf(cliAfterAll).map((m) => m.id)).toContain("cursor/cli-v2");
+            expect(cursorModelsOf(cliAfterAll).map((m) => m.id)).not.toContain("cursor/cli-v1");
+          } finally {
+            allToScoped.service.forceDisposeAll();
+          }
         } finally {
           ocRelease?.();
           vi.mocked(probeOpenCodeProviderInventory).mockResolvedValue({ modelIds: [], providers: [], descriptors: [], error: null });

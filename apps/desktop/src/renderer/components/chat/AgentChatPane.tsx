@@ -6202,7 +6202,11 @@ function AgentChatPaneContent({
   const accountDropEpochRef = useRef(accountDropEpoch);
   accountDropEpochRef.current = accountDropEpoch;
   const initialAccountDropEpochRef = useRef(accountDropEpoch);
-  const lockedSummaryScopeKey = chatScope?.modelCatalogScopeKey ?? hostRuntimePin?.key ?? projectBinding?.key ?? null;
+  const lockedSummaryScopeKey = chatScope?.modelCatalogScopeKey
+    ?? hostRuntimePin?.key
+    ?? chatMachineRouter.pinForLane(initialSessionSummary?.laneId ?? laneId)?.key
+    ?? projectBinding?.key
+    ?? null;
   const lockedSummaryScopeKeyRef = useRef(lockedSummaryScopeKey);
   lockedSummaryScopeKeyRef.current = lockedSummaryScopeKey;
   const [confirmedMissingSummaryKey, setConfirmedMissingSummaryKeyRaw] = useState<string | null>(null);
@@ -7871,6 +7875,9 @@ function AgentChatPaneContent({
     availableLanes,
     pinOverride: hostRuntimePin,
   });
+  lockedSummaryScopeKeyRef.current = chatScope?.modelCatalogScopeKey
+    ?? chatRuntimePin?.key
+    ?? lockedSummaryScopeKey;
   /** The draft's machine, named in a launch that could not reach it. */
   const draftMachineDisplayNameRef = useRef<string | null>(null);
   // The send's failure note names the chat's machine without a callback dependency.
@@ -12900,7 +12907,9 @@ function AgentChatPaneContent({
     const historyPin = options && "pin" in options
       ? options.pin ?? null
       : chatRuntimePinRef.current;
-    const summaryScopeKey = lockedSummaryScopeKeyRef.current;
+    const summaryScopeKey = isBoundScopePaneRef.current
+      ? lockedSummaryScopeKeyRef.current
+      : (historyPin?.key ?? lockedSummaryScopeKeyRef.current);
     const historyRouteKey = isBoundScopePaneRef.current
       ? (summaryScopeKey ?? historyPin?.key ?? activeProjectBindingKeyRef.current)
       : (historyPin?.key ?? activeProjectBindingKeyRef.current);
