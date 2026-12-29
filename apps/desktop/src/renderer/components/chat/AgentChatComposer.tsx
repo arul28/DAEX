@@ -355,7 +355,7 @@ import { PaneTooltip } from "../ui/PaneTooltip";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { useProjectPageShown } from "../../lib/projectPageShown";
-import { isReadStillOwned } from "../../state/accountOwnedCaches";
+import { isReadStillOwned, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
 import {
   accountReadStamp,
   sameReadStamp,
@@ -397,6 +397,7 @@ import { useAgentToolPrefetch } from "../../hooks/useAgentToolPrefetch";
 import { useVoiceModelInstalled } from "../../hooks/useVoiceModelInstalled";
 import {
   ComposerDrafts,
+  isDraftOperationSupersededError,
   type ComposerDraftsHandle,
 } from "./ComposerDrafts";
 import {
@@ -3438,6 +3439,7 @@ function AgentChatComposerImpl({
     laneId: string | null;
     bindingKey: string | null;
     accountStamp: AccountReadStamp;
+    accountEpoch: number;
   };
   type PendingScheduleRequest = (
     | { mode: "composer" }
@@ -3451,10 +3453,11 @@ function AgentChatComposerImpl({
   const [scheduleRequest, setScheduleRequest] = useState<PendingScheduleRequest | null>(null);
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
-  const [deferredScheduleFailure, setDeferredScheduleFailure] = useState<{
-    owner: ScheduleOwner;
-    message: string;
-  } | null>(null);
+  // Bounded per-owner map so a late schedule failure on Owner A is preserved
+  // even if Owner B later fails, and never leaks across owners or accounts.
+  const [deferredScheduleFailures, setDeferredScheduleFailures] = useState<
+    Record<string, { owner: ScheduleOwner; message: string }>
+  >({});
   const scheduleRequestIdRef = useRef(0);
   const [attachmentPickerOpen, setAttachmentPickerOpen] = useState(false);
   const [attachmentQuery, setAttachmentQuery] = useState("");
@@ -3809,24 +3812,58 @@ function AgentChatComposerImpl({
   const composerVisibleRef = useRef(composerVisible);
   composerVisibleRef.current = composerVisible;
   const currentAccountScope = useAccountScope();
+  const scheduleAccountEpoch = useAccountOwnedReadEpoch(composerMachineBinding?.key ?? null);
   const currentScheduleOwner = useMemo((): ScheduleOwner => ({
     sessionId: sessionId ?? null,
     draftScopeKey: dictationDraftKey ?? null,
     laneId: scheduledSendContext?.laneId ?? null,
     bindingKey: composerMachineBinding?.key ?? null,
     accountStamp: accountReadStamp(),
+    accountEpoch: scheduleAccountEpoch,
     // Re-snapshot `accountReadStamp()` whenever account scope moves.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [composerMachineBinding?.key, currentAccountScope, dictationDraftKey, scheduledSendContext?.laneId, sessionId]);
+  }), [composerMachineBinding?.key, currentAccountScope, dictationDraftKey, scheduleAccountEpoch, scheduledSendContext?.laneId, sessionId]);
   const latestScheduleOwnerRef = useRef<ScheduleOwner>(currentScheduleOwner);
   latestScheduleOwnerRef.current = currentScheduleOwner;
+  const scheduleOwnerKey = (owner: Pick<ScheduleOwner, "bindingKey" | "sessionId" | "draftScopeKey" | "laneId">): string => (
+    `${owner.bindingKey ?? ""}\0${owner.sessionId ?? ""}\0${owner.draftScopeKey ?? ""}\0${owner.laneId ?? ""}`
+  );
   const sameScheduleOwner = (a: ScheduleOwner, b: ScheduleOwner): boolean => (
     a.sessionId === b.sessionId
     && a.draftScopeKey === b.draftScopeKey
     && a.laneId === b.laneId
     && a.bindingKey === b.bindingKey
+    && a.accountEpoch === b.accountEpoch
     && sameReadStamp(a.accountStamp, b.accountStamp)
   );
+  const currentOwnerScheduleKey = scheduleOwnerKey(currentScheduleOwner);
+  const currentDeferredScheduleFailure = (() => {
+    const candidate = deferredScheduleFailures[currentOwnerScheduleKey];
+    if (!candidate) return null;
+    if (!sameScheduleOwner(candidate.owner, currentScheduleOwner)) return null;
+    if (!isReadStillOwned(candidate.owner.bindingKey, candidate.owner.accountStamp)) return null;
+    return candidate;
+  })();
+  const setDeferredScheduleFailureForOwner = useCallback((owner: ScheduleOwner, message: string | null) => {
+    const key = scheduleOwnerKey(owner);
+    setDeferredScheduleFailures((prev) => {
+      if (message === null) {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }
+      const next = { ...prev };
+      delete next[key];
+      next[key] = { owner, message };
+      const keys = Object.keys(next);
+      while (keys.length > 16) {
+        const oldest = keys.shift();
+        if (oldest !== undefined) delete next[oldest];
+      }
+      return next;
+    });
+  }, []);
   const attachmentTrayRef = useRef<HTMLDivElement | null>(null);
   const composerFooterRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -3857,12 +3894,21 @@ function AgentChatComposerImpl({
       setScheduleError(null);
     }
   }, [composerVisible, currentScheduleOwner, scheduleRequest, setMachineChipPopover]);
-  // Drop any retained deferred schedule failure if the account changes/signs out.
+  // Drop any retained deferred schedule failures whose account ownership ended.
   useEffect(() => {
-    setDeferredScheduleFailure((prev) => (
-      prev && isReadStillOwned(prev.owner.bindingKey, prev.owner.accountStamp) ? prev : null
-    ));
-  }, [currentAccountScope]);
+    setDeferredScheduleFailures((prev) => {
+      let changed = false;
+      const next: Record<string, { owner: ScheduleOwner; message: string }> = {};
+      for (const [key, entry] of Object.entries(prev)) {
+        if (isReadStillOwned(entry.owner.bindingKey, entry.owner.accountStamp)) {
+          next[key] = entry;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [currentAccountScope, scheduleAccountEpoch]);
   const richSelectionRef = useRef<Range | null>(null);
   const richInitializedRef = useRef(false);
   // Which DOM node the editor was last seeded into. The editor has two homes —
@@ -8679,9 +8725,38 @@ function AgentChatComposerImpl({
     draftStore ? draftStore.get() : latestDraftRef.current
   ), [draftStore]);
   const hasDraftText = draft.trim().length > 0;
-  const stableHandleRemoveAttachment = useLatestCallback(handleRemoveAttachment);
-  const stableOnDraftChange = useLatestCallback(onDraftChange);
-  const stableOnAddAttachment = useLatestCallback(onAddAttachment);
+  // Monotonic content edit revision: advances on every draft text edit (even
+  // delete + retype of identical text) and every attachment add/remove/replace.
+  const composerContentEditRevRef = useRef(0);
+  const prevComposerDraftPropRef = useRef(draft);
+  const prevComposerAttachmentsPropRef = useRef(attachments);
+  if (prevComposerDraftPropRef.current !== draft) {
+    prevComposerDraftPropRef.current = draft;
+    composerContentEditRevRef.current += 1;
+  }
+  if (prevComposerAttachmentsPropRef.current !== attachments) {
+    prevComposerAttachmentsPropRef.current = attachments;
+    composerContentEditRevRef.current += 1;
+  }
+  useEffect(() => {
+    if (!draftStore) return undefined;
+    return draftStore.subscribe(() => {
+      composerContentEditRevRef.current += 1;
+    });
+  }, [draftStore]);
+  const getComposerContentEditRev = useCallback(() => composerContentEditRevRef.current, []);
+  const stableHandleRemoveAttachment = useLatestCallback((path: string) => {
+    composerContentEditRevRef.current += 1;
+    return handleRemoveAttachment(path);
+  });
+  const stableOnDraftChange = useLatestCallback((value: string) => {
+    composerContentEditRevRef.current += 1;
+    return onDraftChange(value);
+  });
+  const stableOnAddAttachment = useLatestCallback((attachment: AgentChatFileRef) => {
+    composerContentEditRevRef.current += 1;
+    return onAddAttachment(attachment);
+  });
   const questionOwnerId = sessionId ?? null;
   const questionOwnerSeenRef = useRef<string | null>(null);
   const questionSeenOpenRef = useRef(false);
@@ -9459,13 +9534,17 @@ function AgentChatComposerImpl({
     permissionMode: schedulePermissionMode,
     thinking: reasoningEffort ?? null,
   }), [modelId, reasoningEffort, schedulePermissionMode, sessionProvider, slot?.sessionProvider]);
+  const latestScheduleConfigRef = useRef(scheduleConfig);
+  latestScheduleConfigRef.current = scheduleConfig;
+  const latestScheduledSendContextRef = useRef(scheduledSendContext);
+  latestScheduledSendContextRef.current = scheduledSendContext;
 
   const openComposerSchedule = useCallback(() => {
     const owner = latestScheduleOwnerRef.current;
     scheduleRequestIdRef.current += 1;
     setScheduleError(null);
     setScheduleBusy(false);
-    setDeferredScheduleFailure((prev) => (prev && sameScheduleOwner(prev.owner, owner) ? null : prev));
+    setDeferredScheduleFailureForOwner(owner, null);
     setScheduleRequest({
       mode: "composer",
       owner,
@@ -9473,14 +9552,14 @@ function AgentChatComposerImpl({
       config: scheduleConfig,
       binding: composerMachineBinding ?? null,
     });
-  }, [composerMachineBinding, scheduleConfig, scheduleTargets]);
+  }, [composerMachineBinding, scheduleConfig, scheduleTargets, setDeferredScheduleFailureForOwner]);
 
   const openDraftSchedule = useCallback((entry: DraftEntry) => {
     const owner = latestScheduleOwnerRef.current;
     scheduleRequestIdRef.current += 1;
     setScheduleError(null);
     setScheduleBusy(false);
-    setDeferredScheduleFailure((prev) => (prev && sameScheduleOwner(prev.owner, owner) ? null : prev));
+    setDeferredScheduleFailureForOwner(owner, null);
     setScheduleRequest({
       mode: "draft",
       entry,
@@ -9489,12 +9568,14 @@ function AgentChatComposerImpl({
       config: scheduleConfig,
       binding: composerMachineBinding ?? null,
     });
-  }, [composerMachineBinding, scheduleConfig, scheduleTargets]);
+  }, [composerMachineBinding, scheduleConfig, scheduleTargets, setDeferredScheduleFailureForOwner]);
 
   const submitSchedule = useCallback(async (input: DraftScheduleInput) => {
     const request = scheduleRequest;
     if (!request) return;
     const liveOwner = latestScheduleOwnerRef.current;
+    const liveConfig = latestScheduleConfigRef.current;
+    const liveContext = latestScheduledSendContextRef.current;
     // Hard ownership gate: never submit a stale schedule across chat A -> B,
     // draft scope, lane, binding, or account changes.
     if (
@@ -9508,12 +9589,40 @@ function AgentChatComposerImpl({
       setScheduleError(null);
       return;
     }
+    // Revalidate selected lane for new-chat schedules against the live lanes list.
+    if (input.targetKind === "new") {
+      const laneValid = Boolean(
+        liveContext
+        && input.targetLaneId
+        && (liveContext.lanes.length === 0 || liveContext.lanes.some((lane) => lane.id === input.targetLaneId)),
+      );
+      if (!laneValid) {
+        setScheduleError("That lane is no longer available.");
+        return;
+      }
+    }
+    // Revalidate effort/model/permission against the live composer config so
+    // an elevated permission change or model/effort switch never submits stale settings.
+    if (
+      (input.provider ?? null) !== (liveConfig.provider ?? null)
+      || (input.modelId ?? null) !== (liveConfig.modelId ?? null)
+      || (input.permissionMode ?? null) !== (liveConfig.permissionMode ?? null)
+      || (input.thinking ?? null) !== (liveConfig.thinking ?? null)
+    ) {
+      setScheduleRequest((prev) => (prev ? { ...prev, config: liveConfig } : prev));
+      setScheduleError("Composer settings changed. Review and schedule again.");
+      return;
+    }
     const submitSeq = scheduleRequestIdRef.current;
     const submitOwner = request.owner;
+    const editRevAtSubmit = composerContentEditRevRef.current;
     setScheduleBusy(true);
     setScheduleError(null);
     try {
       if (request.mode === "draft") {
+        if (!isReadStillOwned(submitOwner.bindingKey, submitOwner.accountStamp)) {
+          return;
+        }
         const draftsApi = agentChatApiRef.current?.drafts;
         const updated = draftsApi && typeof draftsApi.update === "function"
           ? await withChatPin(request.binding, (chatPin) => draftsApi.update({ id: request.entry.id, schedule: input }, chatPin))
@@ -9524,15 +9633,20 @@ function AgentChatComposerImpl({
         if (!updated) throw new Error("That draft was taken on another machine.");
       } else {
         const created = await draftsRef.current?.activateScheduled(input, {
-          bindingKey: submitOwner.bindingKey,
+          sessionId: submitOwner.sessionId,
           draftScopeKey: submitOwner.draftScopeKey,
+          laneId: submitOwner.laneId,
+          bindingKey: submitOwner.bindingKey,
           accountStamp: submitOwner.accountStamp,
+          accountEpoch: submitOwner.accountEpoch,
+          contentEditRev: editRevAtSubmit,
         });
         if (!created) throw new Error("There was nothing to schedule.");
       }
       if (
         isReadStillOwned(submitOwner.bindingKey, submitOwner.accountStamp)
         && latestScheduleOwnerRef.current.bindingKey === submitOwner.bindingKey
+        && latestScheduleOwnerRef.current.accountEpoch === submitOwner.accountEpoch
       ) {
         draftsRef.current?.reload();
       }
@@ -9540,6 +9654,9 @@ function AgentChatComposerImpl({
         setScheduleRequest(null);
       }
     } catch (scheduleFailure) {
+      if (isDraftOperationSupersededError(scheduleFailure)) {
+        return;
+      }
       if (!isReadStillOwned(submitOwner.bindingKey, submitOwner.accountStamp)) {
         return;
       }
@@ -9554,16 +9671,16 @@ function AgentChatComposerImpl({
         setScheduleError(message);
       } else {
         // The popover was dismissed while the save was in flight (parked or
-        // switched chats): retain an owner-scoped inline error so the right
-        // owner sees it on return without reopening any portal over another tab.
-        setDeferredScheduleFailure({ owner: submitOwner, message });
+        // switched chats): retain a per-owner inline error so the right owner
+        // sees it on return without reopening any portal over another tab.
+        setDeferredScheduleFailureForOwner(submitOwner, message);
       }
     } finally {
       if (scheduleRequestIdRef.current === submitSeq) {
         setScheduleBusy(false);
       }
     }
-  }, [scheduleRequest]);
+  }, [scheduleRequest, setDeferredScheduleFailureForOwner]);
 
   // A model with a context window choice (Copilot's long tier): the hint may
   // suggest the window too. Read from the model, so any provider that lists
@@ -10996,7 +11113,7 @@ function AgentChatComposerImpl({
         </>
       ) : undefined}
       trays={
-        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || attachError || attachNotice || (composerVisible && deferredScheduleFailure && sameScheduleOwner(deferredScheduleFailure.owner, currentScheduleOwner) && isReadStillOwned(deferredScheduleFailure.owner.bindingKey, deferredScheduleFailure.owner.accountStamp)) || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
+        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || attachError || attachNotice || (composerVisible && currentDeferredScheduleFailure) || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
           <div className="space-y-2 px-1 py-2">
             {promptSearchOpen ? (
               <PromptHistorySearch entries={promptHistory} onPick={pickPromptFromSearch} onClose={closePromptSearch} />
@@ -11233,20 +11350,17 @@ function AgentChatComposerImpl({
                 />
               );
             })() : null}
-            {composerVisible
-              && deferredScheduleFailure
-              && sameScheduleOwner(deferredScheduleFailure.owner, currentScheduleOwner)
-              && isReadStillOwned(deferredScheduleFailure.owner.bindingKey, deferredScheduleFailure.owner.accountStamp) ? (
+            {composerVisible && currentDeferredScheduleFailure ? (
               <Banner
                 layout="inline"
                 style={{ margin: "0 12px" }}
                 model={{
                   id: "chat-composer-schedule-error",
                   tone: "error",
-                  title: deferredScheduleFailure.message,
+                  title: currentDeferredScheduleFailure.message,
                   dismiss: {
                     label: "Dismiss error",
-                    onDismiss: () => setDeferredScheduleFailure(null),
+                    onDismiss: () => setDeferredScheduleFailureForOwner(currentDeferredScheduleFailure.owner, null),
                   },
                 }}
               />
@@ -11462,7 +11576,10 @@ function AgentChatComposerImpl({
             modelId={modelId}
             active={isActive}
             isVisible={composerVisible}
+            sessionId={sessionId ?? null}
             draftScopeKey={dictationDraftKey ?? null}
+            laneId={scheduledSendContext?.laneId ?? null}
+            getContentEditRev={getComposerContentEditRev}
             buttonVisible={draftsButtonEnabled && !parallelChatMode}
             shortcutLabel={`${modifierKeyLabel}+S`}
             disabled={hasPendingAttachments}
@@ -11497,7 +11614,7 @@ function AgentChatComposerImpl({
                   <DraftSchedulePopover
                     key={schedulePopoverKey}
                     targets={scheduleRequest.targets}
-                    config={scheduleRequest.config}
+                    config={scheduleConfig}
                     lanes={scheduledSendContext.lanes}
                     busy={scheduleBusy}
                     error={scheduleError}
