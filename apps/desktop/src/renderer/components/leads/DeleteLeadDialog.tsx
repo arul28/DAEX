@@ -376,9 +376,11 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       }
       const childKey = chatKey(row, chat.id);
       const childIndividual = row.kind === "chats" || (row.own && !state.ticked);
-      const childDeleted = (row.kind !== "chats" && state.ticked && !state.choices.keepChats.on)
-        || (childIndividual && !state.choices.keepChats.on && (ticks[childKey] ?? true));
-      if (!childDeleted) {
+      const childCascadesCleanly = !state.choices.keepChats.on && (
+        (row.kind !== "chats" && state.ticked)
+        || (childIndividual && (row.kind !== "chats" || state.ticked))
+      );
+      if (!childCascadesCleanly) {
         conflict = `A saved chat in ${row.laneName} goes with its parent. Keep the parent too or turn off Keep chats here.`;
       }
       locked.set(childKey, id);

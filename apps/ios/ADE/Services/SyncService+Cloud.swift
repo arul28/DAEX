@@ -3060,23 +3060,33 @@ func cloudSavedChatFamily(
   cascadeMachineKey: String? = nil,
   liveMachineKeys: Set<String>? = nil
 ) -> Set<String> {
-  let normalizedOrigin = cascadeMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  var family: Set<String> = [chatId]
+  // Traverse the complete descendant graph first (matching account-directory
+  // `withSubagents`), then omit only descendants protected on other existing
+  // cloud computers so grandchildren back on the deleting or a gone computer
+  // are still included.
+  var allDescendants: Set<String> = [chatId]
   var grew = true
   while grew {
     grew = false
     for row in chats where row.spawnKind == "subagent" || row.spawnKind == "native_subagent" {
-      if let normalizedOrigin, let liveMachineKeys {
-        let rowMachine = row.machineKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        // Protected descendants live on another existing (live or sleeping) cloud computer.
-        if rowMachine != normalizedOrigin && liveMachineKeys.contains(rowMachine) {
-          continue
-        }
+      if let parent = row.parentChatId, allDescendants.contains(parent), allDescendants.insert(row.chatId).inserted {
+        grew = true
       }
-      if let parent = row.parentChatId, family.contains(parent), family.insert(row.chatId).inserted { grew = true }
     }
   }
-  return family
+  guard let normalizedOrigin = cascadeMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        let liveMachineKeys
+  else {
+    return allDescendants
+  }
+  var unprotectedIds: Set<String> = [chatId]
+  for row in chats where row.chatId != chatId && allDescendants.contains(row.chatId) {
+    let rowMachine = row.machineKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if rowMachine == normalizedOrigin || !liveMachineKeys.contains(rowMachine) {
+      unprotectedIds.insert(row.chatId)
+    }
+  }
+  return unprotectedIds
 }
 
 /// The saved copies of every chat under `chatId` (the chats it started, and
