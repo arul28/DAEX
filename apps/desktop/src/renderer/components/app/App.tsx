@@ -1194,10 +1194,10 @@ const ProjectSurface = React.memo(function ProjectSurface({
   }, [readGate.epoch, readGate.shownRef]);
 
   React.useEffect(() => {
-    if (!active) {
-      store.getState().cancelPendingLaneStatusRead();
+    if (!active && store.getState().cancelPendingLaneStatusRead()) {
+      readGate.noteSkipped();
     }
-  }, [active, store]);
+  }, [active, readGate, store]);
 
   useParkedSurfaceFocus(surfaceRef, !active);
 

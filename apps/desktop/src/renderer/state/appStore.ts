@@ -2320,7 +2320,7 @@ export type AppState = {
    * show lane status and the branch may have moved.
    */
   requestLaneStatusRead: (options?: { maxAgeMs?: number }) => void;
-  cancelPendingLaneStatusRead: () => void;
+  cancelPendingLaneStatusRead: () => boolean;
   openRepo: () => Promise<ProjectInfo | null>;
   /**
    * Opens a folder of this computer in front. `carryWorkView`: the same tab
@@ -4232,14 +4232,18 @@ const createAppState: StateCreator<AppState> = (set, get) => {
   },
 
   cancelPendingLaneStatusRead: () => {
+    let cancelled = false;
     if (laneStatusReadTimer != null) {
       window.clearTimeout(laneStatusReadTimer);
       laneStatusReadTimer = null;
+      cancelled = true;
     }
     if (warmupTimer != null) {
       window.clearTimeout(warmupTimer);
       warmupTimer = null;
+      cancelled = true;
     }
+    return cancelled;
   },
 
   refreshProviderMode: async () => {

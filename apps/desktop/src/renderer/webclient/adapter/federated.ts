@@ -574,6 +574,9 @@ export function createFederatedWebAdapter({
   const unconfirmedFront = (): UnconfirmedFront | null => {
     if (failedFront) return { binding: failedFront.binding, failed: failedFront };
     if (pendingFront) return { binding: pendingFront.binding, failed: null };
+    if (pendingOpen != null && pendingOpen.seq === openSeq && pendingOpen.replaced != null) {
+      return pendingOpen.replaced;
+    }
     return null;
   };
 
@@ -1049,6 +1052,12 @@ export function createFederatedWebAdapter({
   };
 
   const restoreReplacedFront = (replaced: UnconfirmedFront): void => {
+    const stillOpen = workspace.openBindings.some((entry) => entry.key === replaced.binding.key);
+    if (!stillOpen) {
+      setFailedFront(null);
+      setCurrentAdapter(fallbackAdapter);
+      return;
+    }
     if (replaced.failed) {
       preserveUnconfirmedFront(replaced.binding, replaced.failed);
       return;
@@ -1064,10 +1073,19 @@ export function createFederatedWebAdapter({
     if (!targetId || failedFront?.binding.targetId === targetId) {
       setFailedFront(null);
     }
+    // Clear any saved replacement belonging to a forgotten/disconnected target
+    // EVEN when the currently active open targets a different machine, so a
+    // later failure or cancel of that other open never revives or dials it.
+    if (pendingOpen?.replaced && (targetId ? pendingOpen.replaced.binding.targetId === targetId : !preserveReplaced)) {
+      pendingOpen.replaced = null;
+    }
     const current = pendingOpen?.seq === openSeq ? pendingOpen : null;
     if (targetId && current?.targetId !== targetId && pendingFront?.binding.targetId !== targetId) return;
     const replaced = current?.replaced ?? null;
-    if (current) pendingOpen = null;
+    if (current) {
+      current.replaced = null;
+      pendingOpen = null;
+    }
     ++openSeq;
     clearPendingFront();
     if (preserveReplaced && replaced && (!targetId || replaced.binding.targetId !== targetId)) {
@@ -1362,6 +1380,8 @@ export function createFederatedWebAdapter({
       return binding;
     } catch (error) {
       if (choice.isCurrent()) {
+        const liveReplaced = attempt.replaced ?? null;
+        attempt.replaced = null;
         if (pendingFront === ownPendingFront) pendingFront = null;
         if (!restoreAttempt && pendingOpen === attempt) pendingOpen = null;
         if (warmFront) {
@@ -1369,8 +1389,8 @@ export function createFederatedWebAdapter({
             ? error.message
             : `Could not open ${warmFront.displayName}.`;
           preserveUnconfirmedFront(warmFront, { binding: warmFront, message });
-        } else if (replaced) {
-          restoreReplacedFront(replaced);
+        } else if (liveReplaced) {
+          restoreReplacedFront(liveReplaced);
         }
       }
       throw error;
@@ -1463,6 +1483,9 @@ export function createFederatedWebAdapter({
         && !remoteBindings.some((entry) => entry.key === openingKey)) cancelPendingOpen();
       if (failedFront && !remoteBindings.some((entry) => entry.key === failedFront?.binding.key)) {
         setFailedFront(null);
+      }
+      if (pendingOpen?.replaced && !remoteBindings.some((entry) => entry.key === pendingOpen?.replaced?.binding.key)) {
+        pendingOpen.replaced = null;
       }
       workspace = {
         ...workspace,
@@ -2689,7 +2712,9 @@ export function createFederatedWebAdapter({
       }
       if (workspace.activeSurface !== "project" || !activeBinding) return;
       if (!isAccountAnsweredPin(activeBinding) && !manager.getClient(activeBinding.targetId)) return;
-      setCurrentAdapter(adapterForBinding(activeBinding));
+      const targetAdapter = adapterForBinding(activeBinding);
+      setCurrentAdapter(targetAdapter);
+      replayDesiredPtyDataSubscriptions(activeBinding, targetAdapter, openSeq);
     } catch {
       // The machine went away between the lookup and the bind; the next
       // snapshot retries.
@@ -2723,6 +2748,23 @@ export function createFederatedWebAdapter({
     // Covers both the reconnect that just replaced a client above and a later
     // snapshot in which a machine we were parked off of comes back.
     if (currentAdapter === fallbackAdapter) restoreCurrentAdapterForDisplayedSurface();
+    // Replay desired PTY subscriptions onto newly replaced clients so visible
+    // terminals on reconnected machines recover output automatically once their
+    // new adapter's registry fills.
+    for (const desired of desiredPtyDataSubscriptions.values()) {
+      if (desired.ptyIds.length === 0) continue;
+      if (pendingFront != null && desired.binding.targetId === pendingFront.binding.targetId) continue;
+      if (failedFront?.binding.key === desired.binding.key) continue;
+      if (isAccountAnsweredPin(desired.binding) || !routableClientFor(desired.binding.targetId)) continue;
+      try {
+        const targetAdapter = adapterForBinding(desired.binding);
+        if (desired.appliedAdapter !== targetAdapter) {
+          replayDesiredPtyDataSubscriptions(desired.binding, targetAdapter, openSeq);
+        }
+      } catch {
+        // Machine went away before replay; the next snapshot retries.
+      }
+    }
     // A pinned feed follows its own machine's client: off while it is gone,
     // on again through the new client after a reconnect.
     for (const entry of pinnedSubscriptions) followPinnedSubscription(entry);
@@ -2848,9 +2890,11 @@ export function createFederatedWebAdapter({
       } catch (error) {
         // The person has moved on: a replaced choice has no failure to show.
         if (!choice.isCurrent()) return false;
+        const liveReplaced = attempt.replaced ?? null;
+        attempt.replaced = null;
         if (pendingOpen === attempt) pendingOpen = null;
-        if (replaced && workspace.activeSurface === "project") {
-          restoreReplacedFront(replaced);
+        if (liveReplaced && workspace.activeSurface === "project") {
+          restoreReplacedFront(liveReplaced);
         }
         throw error;
       } finally {

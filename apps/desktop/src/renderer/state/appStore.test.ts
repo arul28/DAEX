@@ -620,5 +620,34 @@ describe("appStore", () => {
       expect(useAppStore.getState().crossMachineLaneCatalogByMachineId["cloud-gone-1"]?.computerGone).toBe(true);
       expect(useAppStore.getState().crossMachineMetaByMachineId["cloud-gone-1"]?.computerGone).toBe(true);
     });
+
+    it("reports whether cancelPendingLaneStatusRead cancelled a pending stale lane status timer", () => {
+      vi.useFakeTimers();
+      try {
+        const binding = {
+          kind: "remote" as const,
+          key: "remote:target-a:project-lane-status",
+          targetId: "target-a",
+          runtimeName: "Studio A",
+          projectId: "project-lane-status",
+          rootPath: "/srv/lane-status",
+          displayName: "Lane Status",
+        };
+        const store = createProjectAppStore(
+          { rootPath: binding.rootPath, displayName: binding.displayName, baseRef: "main" },
+          binding,
+        );
+        expect(store.getState().cancelPendingLaneStatusRead()).toBe(false);
+        store.getState().requestLaneStatusRead();
+        expect(store.getState().laneStatusStale).toBe(true);
+        // Parking before the 1.2 s delay cancels the timer and reports true so readGate.noteSkipped() runs.
+        expect(store.getState().cancelPendingLaneStatusRead()).toBe(true);
+        // A second cancel has nothing left to cancel.
+        expect(store.getState().cancelPendingLaneStatusRead()).toBe(false);
+        releaseProjectAppStore(store, binding);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

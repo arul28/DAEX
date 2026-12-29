@@ -13,9 +13,14 @@ const adapters = vi.hoisted(() => new Map<object, {
   dispose: ReturnType<typeof vi.fn>;
 }>());
 
-vi.mock("../index", () => ({
-  createAdeWebAdapter: (client: object) => adapters.get(client) ?? fakeAdapter("fallback").adapter,
-}));
+vi.mock("../index", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../index")>();
+  return {
+    ...actual,
+    createAdeWebAdapter: (client: object, ...rest: unknown[]) =>
+      adapters.get(client) ?? actual.createAdeWebAdapter(client as never, ...(rest as [never, never])),
+  };
+});
 
 function fakeAdapter(label: string) {
   const laneListeners = new Set<(event: unknown) => void>();
@@ -89,18 +94,22 @@ function makeFixture(options?: { liveReadyTargets?: ReadonlySet<string> }) {
   const clientA = makeClient("machine-a", "project-machine-a");
   const clientB = makeClient("machine-b", "project-machine-b");
   const clientC = makeClient("machine-c", "project-machine-c");
+  const clientD = makeClient("machine-d", "project-machine-d");
   const fallback = fakeAdapter("fallback");
   const targetA = fakeAdapter("machine-a");
   const targetB = fakeAdapter("machine-b");
   const targetC = fakeAdapter("machine-c");
+  const targetD = fakeAdapter("machine-d");
   adapters.set(fallbackClient, fallback.adapter);
   adapters.set(clientA, targetA.adapter);
   adapters.set(clientB, targetB.adapter);
   adapters.set(clientC, targetC.adapter);
+  adapters.set(clientD, targetD.adapter);
   const clients = new Map([
     ["machine-a", clientA],
     ["machine-b", clientB],
     ["machine-c", clientC],
+    ["machine-d", clientD],
   ]);
   const makeProjectSummary = (id: string, isOpen: boolean) => ({
     id,
@@ -137,6 +146,13 @@ function makeFixture(options?: { liveReadyTargets?: ReadonlySet<string> }) {
       state: "live" as const,
       projects: [makeProjectSummary("project-machine-c", true)],
       activeProjectId: "project-machine-c",
+    },
+    {
+      targetId: "machine-d",
+      environment: { envId: "machine-d", machineName: "machine-d", addressCandidates: [] },
+      state: "live" as const,
+      projects: [makeProjectSummary("project-machine-d", true)],
+      activeProjectId: "project-machine-d",
     },
   ];
   const snapshotListeners = new Set<(snapshot: { sessions: typeof sessions }) => void>();
@@ -177,17 +193,24 @@ function makeFixture(options?: { liveReadyTargets?: ReadonlySet<string> }) {
     endChoice() {},
     setProtectedTargetId: vi.fn(),
     subscribeEnvironmentInvalidation: vi.fn(() => () => {}),
-    listEnvironments: vi.fn(() => []),
+    forgetEnvironment: vi.fn(async (targetId: string) => {
+      clients.delete(targetId);
+      const idx = sessions.findIndex((s) => s.targetId === targetId);
+      if (idx >= 0) sessions.splice(idx, 1);
+    }),
+    listEnvironments: vi.fn(() => sessions.map((s) => s.environment)),
   } as unknown as WebMachineSessionManager;
   return {
     manager,
     sessions,
+    clients,
     accountClient,
     fallbackClient,
     fallback,
     targetA,
     targetB,
     targetC,
+    targetD,
     emitSnapshot: () => {
       for (const listener of snapshotListeners) listener({ sessions });
     },
@@ -631,6 +654,250 @@ describe("federated web warm project switching contracts", () => {
     await expect((federated.ade.git as unknown as { stageFile: () => Promise<{ operationId: string }> }).stageFile()).resolves.toMatchObject({
       operationId: "machine-b",
     });
+
+    federated.dispose();
+  });
+
+  it("preserves original warm front B across chained cold opens C -> D on failure, cancellation, and subsequent snapshots", async () => {
+    const fixture = makeFixture();
+    const federated = createFederatedWebAdapter({
+      manager: fixture.manager,
+      accountClient: fixture.accountClient,
+      accountKey: "warm-chain-c-d",
+      fallbackClient: fixture.fallbackClient,
+    });
+    await federated.openProject("machine-a", "project-machine-a");
+    const bindingB = remoteBinding("machine-b");
+
+    const originalOpen = fixture.manager.openProject;
+    let failB = true;
+    const coldResolvers: { c: ((v: unknown) => void) | null } = { c: null };
+    fixture.manager.openProject = vi.fn(async (targetId: string, projectId: string, opts) => {
+      if (targetId === "machine-b" && failB) throw new Error("Machine B down");
+      if (targetId === "machine-c") {
+        return await new Promise<unknown>((resolve) => { coldResolvers.c = resolve; }) as never;
+      }
+      if (targetId === "machine-d") throw new Error("Machine D down");
+      return await originalOpen(targetId, projectId, opts);
+    });
+
+    // 1) Failed warm B -> cold C (stalled) -> cold D (fails): original failed B is preserved across chain and snapshots.
+    await expect(federated.openProject("machine-b", "project-machine-b", null, { frontOnFailure: bindingB })).rejects.toThrow("Machine B down");
+    const coldC = federated.openProject("machine-c", "project-machine-c").catch(() => undefined);
+    await Promise.resolve();
+    await Promise.resolve();
+    await expect(federated.openProject("machine-d", "project-machine-d")).rejects.toThrow("Machine D down");
+    coldResolvers.c?.({ session: fixture.sessions[2], project: fixture.sessions[2].projects[0] });
+    await coldC;
+
+    expect(federated.getActiveBinding()?.key).toBe(bindingB.key);
+    expect(federated.ade.remoteRuntime.failedFront!()).toEqual({ bindingKey: bindingB.key, message: "Machine B down" });
+    fixture.emitSnapshot();
+    expect(federated.getActiveBinding()?.key).toBe(bindingB.key);
+    expect(federated.ade.remoteRuntime.failedFront!()).toEqual({ bindingKey: bindingB.key, message: "Machine B down" });
+
+    // 2) Stalled warm B -> cold C -> cold D cancelled via cancelOpen(): original stalled B retries and binds when B recovers.
+    failB = false;
+    let bCalls = 0;
+    const chainResolvers: { b: ((v: unknown) => void) | null; c: ((v: unknown) => void) | null; d: ((v: unknown) => void) | null } = { b: null, c: null, d: null };
+    fixture.manager.openProject = vi.fn(async (targetId: string, projectId: string, opts) => {
+      if (targetId === "machine-b") {
+        bCalls += 1;
+        if (bCalls === 1) return await new Promise<unknown>((resolve) => { chainResolvers.b = resolve; }) as never;
+        return await originalOpen(targetId, projectId, opts);
+      }
+      if (targetId === "machine-c") return await new Promise<unknown>((resolve) => { chainResolvers.c = resolve; }) as never;
+      if (targetId === "machine-d") return await new Promise<unknown>((resolve) => { chainResolvers.d = resolve; }) as never;
+      return await originalOpen(targetId, projectId, opts);
+    });
+    const stalledB = federated.openProject("machine-b", "project-machine-b", null, { frontOnFailure: bindingB }).catch(() => undefined);
+    await Promise.resolve();
+    await Promise.resolve();
+    const c2 = federated.openProject("machine-c", "project-machine-c").catch(() => undefined);
+    await Promise.resolve();
+    await Promise.resolve();
+    const d2 = federated.openProject("machine-d", "project-machine-d").catch(() => undefined);
+    await Promise.resolve();
+    await Promise.resolve();
+    federated.ade.remoteRuntime.cancelOpen!();
+    chainResolvers.b?.({ session: fixture.sessions[1], project: fixture.sessions[1].projects[0] });
+    chainResolvers.c?.({ session: fixture.sessions[2], project: fixture.sessions[2].projects[0] });
+    chainResolvers.d?.({ session: fixture.sessions[3], project: fixture.sessions[3].projects[0] });
+    await Promise.all([stalledB, c2, d2]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(bCalls).toBe(2);
+    expect(federated.getActiveBinding()?.key).toBe(bindingB.key);
+    expect(federated.ade.remoteRuntime.failedFront!()).toBeNull();
+
+    federated.dispose();
+  });
+
+  it("clears replacement when B is forgotten/unpaired while cold C or activateChats is in flight so C failing or cancelling never revives or dials B", async () => {
+    const fixture = makeFixture();
+    const federated = createFederatedWebAdapter({
+      manager: fixture.manager,
+      accountClient: fixture.accountClient,
+      accountKey: "warm-forget-while-c",
+      fallbackClient: fixture.fallbackClient,
+    });
+    await federated.openProject("machine-a", "project-machine-a");
+    const bindingB = remoteBinding("machine-b");
+
+    let bOpenCalls = 0;
+    const cDeferred: { reject: ((err: Error) => void) | null } = { reject: null };
+    const originalOpen = fixture.manager.openProject;
+    fixture.manager.openProject = vi.fn(async (targetId: string, projectId: string, opts) => {
+      if (targetId === "machine-b") {
+        bOpenCalls += 1;
+        throw new Error("Machine B offline");
+      }
+      if (targetId === "machine-c") {
+        return await new Promise((_, reject) => { cDeferred.reject = reject; }) as never;
+      }
+      return await originalOpen(targetId, projectId, opts);
+    });
+
+    // B warm fails -> cold C starts -> forgetEnvironment("machine-b") runs while C is in flight -> C fails!
+    await expect(federated.openProject("machine-b", "project-machine-b", null, { frontOnFailure: bindingB })).rejects.toThrow("Machine B offline");
+    expect(bOpenCalls).toBe(1);
+    const openingC = federated.openProject("machine-c", "project-machine-c");
+    await Promise.resolve();
+    await Promise.resolve();
+    await federated.forgetEnvironment("machine-b");
+    cDeferred.reject?.(new Error("Machine C failed"));
+    await expect(openingC).rejects.toThrow("Machine C failed");
+
+    // Forgotten B must NEVER be revived as activeBinding/failedFront or re-dialed.
+    expect(bOpenCalls).toBe(1);
+    expect(federated.getActiveBinding()).toBeNull();
+    expect(federated.ade.remoteRuntime.failedFront!()).toBeNull();
+    expect(federated.getOpenBindings().some((entry) => entry.targetId === "machine-b")).toBe(false);
+
+    // Same check when activateChats fails after B was forgotten while activateChats was in flight.
+    const fixture2 = makeFixture();
+    const federated2 = createFederatedWebAdapter({
+      manager: fixture2.manager,
+      accountClient: fixture2.accountClient,
+      accountKey: "warm-forget-while-chats",
+      fallbackClient: fixture2.fallbackClient,
+    });
+    await federated2.openProject("machine-a", "project-machine-a");
+    let bCalls2 = 0;
+    const chatsDeferred: { reject: ((err: Error) => void) | null } = { reject: null };
+    fixture2.manager.openProject = vi.fn(async (targetId: string, projectId: string, opts) => {
+      if (targetId === "machine-b") {
+        bCalls2 += 1;
+        throw new Error("B offline");
+      }
+      return await fixture2.manager.openProject(targetId, projectId, opts);
+    });
+    fixture2.manager.activateLiveSession = vi.fn(() => false);
+    fixture2.manager.connectEnvironment = vi.fn(async () => await new Promise((_, reject) => { chatsDeferred.reject = reject; }) as never);
+    await expect(federated2.openProject("machine-b", "project-machine-b", null, { frontOnFailure: bindingB })).rejects.toThrow("B offline");
+    const openingChats = federated2.activateChats("machine-c");
+    await Promise.resolve();
+    await Promise.resolve();
+    await federated2.forgetEnvironment("machine-b");
+    chatsDeferred.reject?.(new Error("Chats failed"));
+    await expect(openingChats).rejects.toThrow("Chats failed");
+    expect(bCalls2).toBe(1);
+    expect(federated2.getActiveBinding()).toBeNull();
+    expect(federated2.ade.remoteRuntime.failedFront!()).toBeNull();
+
+    federated.dispose();
+    federated2.dispose();
+  });
+
+  it("replays desired PTY subscriptions onto a newly replaced real sessionsPty adapter on reconnect, retries pending ids on registry fill, and isolates ids across projects", async () => {
+    const makeRealSyncClient = (envId: string, projectId: string, terminalRows: Array<{ id: string; ptyId: string }>) => {
+      const subscribedSessions: string[] = [];
+      const activeSubs = new Set<string>();
+      const client = {
+        getStatus: () => ({
+          state: "connected",
+          readiness: "ready",
+          selectedEnvId: envId,
+          activeProjectId: projectId,
+          endpoint: `wss://${envId}.example`,
+          envId,
+          hostDeviceId: `dev-${envId}`,
+          hostName: envId,
+          connectedAt: "2026-12-28T10:00:00.000Z",
+          lastSeenAt: "2026-12-28T10:00:00.000Z",
+          error: null,
+        }),
+        getCommandDescriptors: () => [
+          { action: "terminal.list", scope: "project", policy: { viewerAllowed: true, controllerAllowed: true } },
+        ],
+        getFeatures: () => ({}),
+        subscribe: () => () => {},
+        onStatus: () => () => {},
+        onBrainStatus: () => () => {},
+        onTablesChanged: () => () => {},
+        onProjectCatalog: () => () => {},
+        onInvalidation: () => () => {},
+        onChatEvent: () => () => {},
+        onActiveProjectChanged: () => () => {},
+        sendCommand: vi.fn(async (action: string) => {
+          if (action === "terminal.list") return terminalRows;
+          return null;
+        }),
+        subscribeTerminal: vi.fn((sessionId: string) => {
+          subscribedSessions.push(sessionId);
+          activeSubs.add(sessionId);
+          return () => {
+            activeSubs.delete(sessionId);
+          };
+        }),
+        hasTerminalSubscription: (sessionId: string) => activeSubs.has(sessionId),
+        sendTerminalInput: vi.fn(async () => {}),
+        sendTerminalResize: vi.fn(async () => {}),
+        requestTerminalHistory: vi.fn(async () => ({ sessionId: "", data: "", endOffset: 0 })),
+      };
+      return { client: client as unknown as AdeSyncClient, subscribedSessions, activeSubs };
+    };
+
+    const fixture = makeFixture();
+    // Do NOT register these real sync clients in `adapters`, so `createAdeWebAdapter` uses the REAL implementation!
+    const realA = makeRealSyncClient("machine-a", "project-machine-a", [{ id: "term-a-shared", ptyId: "pty-shared" }]);
+    const realB1 = makeRealSyncClient("machine-b", "project-machine-b", [{ id: "term-b1", ptyId: "pty-b1" }]);
+    const realB2 = makeRealSyncClient("machine-b", "project-machine-b", [
+      { id: "term-b1-reconnected", ptyId: "pty-b1" },
+      { id: "term-b-shared", ptyId: "pty-shared" },
+    ]);
+    fixture.clients.set("machine-a", realA.client);
+    fixture.clients.set("machine-b", realB1.client);
+
+    const federated = createFederatedWebAdapter({
+      manager: fixture.manager,
+      accountClient: fixture.accountClient,
+      accountKey: "warm-real-pty-registry",
+      fallbackClient: fixture.fallbackClient,
+    });
+    const bindingA = await federated.openProject("machine-a", "project-machine-a");
+    const bindingB = await federated.openProject("machine-b", "project-machine-b");
+
+    // Populate Project A's real TerminalRegistry with pty-shared -> term-a-shared.
+    await (federated.ade.terminal as unknown as { list: (args: unknown, pin: OpenProjectBinding) => Promise<unknown> }).list({}, bindingA);
+    // Subscribe pty-b1 on Project B (first client).
+    await (federated.ade.terminal as unknown as { list: (args: unknown, pin: OpenProjectBinding) => Promise<unknown> }).list({}, bindingB);
+    await (federated.ade.pty as unknown as { setDataSubscriptions: (args: { ptyIds: string[] }, pin: OpenProjectBinding) => Promise<unknown> }).setDataSubscriptions({ ptyIds: ["pty-b1", "pty-shared"] }, bindingB);
+    expect(realB1.subscribedSessions).toEqual(["term-b1"]);
+    // Project B MUST NOT reuse Project A's "term-a-shared" mapping for "pty-shared"!
+    expect(realB1.subscribedSessions).not.toContain("term-a-shared");
+
+    // Machine B reconnects with a BRAND-NEW AdeSyncClient (empty TerminalRegistry!).
+    fixture.clients.set("machine-b", realB2.client);
+    fixture.emitSnapshot();
+    await Promise.resolve();
+    // Before terminal.list populates realB2's registry, nothing could subscribe yet (and A's id was never reused).
+    expect(realB2.subscribedSessions).toEqual([]);
+
+    // As soon as terminal.list populates realB2's TerminalRegistry, BOTH pending ptyIds subscribe automatically!
+    await (federated.ade.terminal as unknown as { list: (args: unknown, pin: OpenProjectBinding) => Promise<unknown> }).list({}, bindingB);
+    expect(realB2.subscribedSessions).toEqual(["term-b1-reconnected", "term-b-shared"]);
+    expect(realB2.subscribedSessions).not.toContain("term-a-shared");
 
     federated.dispose();
   });

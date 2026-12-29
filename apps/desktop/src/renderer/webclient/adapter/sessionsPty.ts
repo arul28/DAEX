@@ -79,6 +79,14 @@ const rosterLists = new Set<string>();
 export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNamespaces {
   const { client, commands, events, state, terminalRegistry } = infra;
   const terminalSubscriptions = new Map<string, () => void>();
+  /**
+   * Latest desired PTY IDs requested on this adapter instance (scoped to this
+   * single account/project-copy/client). When `pty.setDataSubscriptions`
+   * replays onto a freshly reconnected adapter before `terminal.list` /
+   * `work.listSessions` has populated `terminalRegistry`, pending IDs subscribe
+   * automatically as soon as their session mapping arrives in this registry.
+   */
+  const desiredPtyIds = new Set<string>();
   const lifecycle = new SessionLifecycleOverlay();
   /** Lists whose saved copy a roster looked at already: only the first read may show it. */
   const savedListsTried = new Set<string>();
@@ -175,6 +183,28 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     terminalSubscriptions.get(sessionId)?.();
     terminalSubscriptions.delete(sessionId);
   }
+
+  function reconcileDesiredPtySubscriptions(): void {
+    if (disposed) return;
+    const wanted = new Set<string>();
+    for (const ptyId of desiredPtyIds) {
+      const sessionId = terminalRegistry.sessionForPty(ptyId);
+      if (!sessionId) continue;
+      wanted.add(sessionId);
+      subscribeSession(sessionId, ptyId);
+    }
+    for (const sessionId of Array.from(terminalSubscriptions.keys())) {
+      if (!wanted.has(sessionId)) unsubscribeSession(sessionId);
+    }
+  }
+
+  infra.addDispose(terminalRegistry.onPtyRegistered((sessionId, ptyId) => {
+    if (disposed || !desiredPtyIds.has(ptyId)) return;
+    subscribeSession(sessionId, ptyId);
+  }));
+  infra.addDispose(() => {
+    desiredPtyIds.clear();
+  });
 
   if (typeof client.onActiveProjectChanged === "function") {
     infra.addDispose(client.onActiveProjectChanged(() => {
@@ -972,16 +1002,12 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     setDataSubscriptions: async (args: unknown, pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("pty.setDataSubscriptions", pin, infra);
       const ptyIds = Array.isArray(asRecord(args).ptyIds) ? (asRecord(args).ptyIds as unknown[]) : [];
-      const wanted = new Set<string>();
+      desiredPtyIds.clear();
       for (const ptyId of ptyIds) {
-        const sessionId = terminalRegistry.sessionForPty(String(ptyId));
-        if (!sessionId) continue;
-        wanted.add(sessionId);
-        subscribeSession(sessionId, String(ptyId));
+        const id = String(ptyId);
+        if (id) desiredPtyIds.add(id);
       }
-      for (const sessionId of Array.from(terminalSubscriptions.keys())) {
-        if (!wanted.has(sessionId)) unsubscribeSession(sessionId);
-      }
+      reconcileDesiredPtySubscriptions();
     },
     onData: (listener: (event: unknown) => void, pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("pty.onData", pin, infra);

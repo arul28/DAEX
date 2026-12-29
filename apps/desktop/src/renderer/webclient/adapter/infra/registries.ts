@@ -15,12 +15,30 @@ export class TerminalRegistry {
   private readonly ptyToSession = new Map<string, string>();
   private readonly sessionToPty = new Map<string, string>();
   private readonly summaries = new Map<string, SessionLike>();
+  private readonly ptyListeners = new Set<(sessionId: string, ptyId: string) => void>();
+
+  onPtyRegistered(listener: (sessionId: string, ptyId: string) => void): () => void {
+    this.ptyListeners.add(listener);
+    return () => {
+      this.ptyListeners.delete(listener);
+    };
+  }
 
   register(sessionId: string | null | undefined, ptyId: string | null | undefined): void {
     if (!sessionId) return;
     if (ptyId) {
+      const changed = this.ptyToSession.get(ptyId) !== sessionId;
       this.ptyToSession.set(ptyId, sessionId);
       this.sessionToPty.set(sessionId, ptyId);
+      if (changed) {
+        for (const listener of [...this.ptyListeners]) {
+          try {
+            listener(sessionId, ptyId);
+          } catch {
+            // Isolate listener errors from registry writes.
+          }
+        }
+      }
     }
   }
 
@@ -75,6 +93,7 @@ export class TerminalRegistry {
     this.ptyToSession.clear();
     this.sessionToPty.clear();
     this.summaries.clear();
+    this.ptyListeners.clear();
   }
 }
 
