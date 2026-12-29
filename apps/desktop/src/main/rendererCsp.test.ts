@@ -10,14 +10,27 @@ describe("buildRendererCspPolicy", () => {
     const policy = buildRendererCspPolicy(false);
 
     expect(policy).toContain("connect-src 'self' daex-ui: file: app: http://localhost:* http://127.0.0.1:* ws://127.0.0.1:*");
-    expect(policy).not.toContain("connect-src 'self' daex-ui: file: app: http://localhost:* http://127.0.0.1:* ws://127.0.0.1:* https:");
+    const connect = policy.split("; ").find((directive) => directive.startsWith("connect-src "))!.split(" ");
+    for (const blanket of ["https:", "http:", "wss:", "ws:", "*"]) expect(connect).not.toContain(blanket);
   });
 
   it("keeps dev websocket sources for Vite while allowing local fetches", () => {
     const policy = buildRendererCspPolicy(true);
 
     expect(policy).toContain("connect-src 'self' http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*");
-    expect(policy).not.toContain("connect-src 'self' http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:* https:");
+    const connect = policy.split("; ").find((directive) => directive.startsWith("connect-src "))!.split(" ");
+    for (const blanket of ["https:", "http:", "wss:", "ws:", "*"]) expect(connect).not.toContain(blanket);
+  });
+
+  it.each([false, true])("dials a cloud iPhone's own servers, and only dials them (dev: %s)", (isDevMode) => {
+    for (const directive of buildRendererCspPolicy(isDevMode).split("; ")) {
+      const sources = directive.split(" ");
+      const phone = ["https://*.revyl.ai", "https://*.cloudflarestream.com", "wss://*.revyl.ai"];
+      if (sources[0] === "connect-src") expect(sources).toEqual(expect.arrayContaining(phone));
+      else expect(directive).not.toMatch(/revyl|cloudflarestream/);
+      // Whole subdomains only for these; never the socket host of the video's CDN.
+      expect(sources.filter((source) => /^(?:https|wss):\/\/\*/.test(source) && !phone.includes(source) && sources[0] === "connect-src")).toEqual([]);
+    }
   });
 
   it("plays proof videos from the loopback media server in both modes, over http only", () => {

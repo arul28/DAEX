@@ -1532,10 +1532,11 @@ export const IPC = {
   cloudSignInChanged: "cloud:cloudSignInChanged",
 
   /**
-   * The ADE Cloud iPhone's live view (`cloudPhoneViewHost.ts`). Desktop-only:
-   * an offscreen window in this process paints NoMac's control page, and its
-   * cropped frames come back over `cloudPhoneViewFrame`. No pin: the view is a
-   * window on this computer, not a lane on another machine.
+   * The DAEX Cloud iPhone's page view (`cloudPhoneViewHost.ts`). Desktop-only:
+   * the page is a view over the pane or a hidden window in this process. The
+   * hidden one's frames have no channel: they are lent as GPU textures
+   * (`sharedTexture`). No pin: the view is on this computer, not a lane on
+   * another machine.
    */
   cloudPhoneViewOpen: "ade.cloudPhoneView.open",
   cloudPhoneViewClose: "ade.cloudPhoneView.close",
@@ -1544,8 +1545,11 @@ export const IPC = {
   cloudPhoneViewKey: "ade.cloudPhoneView.key",
   cloudPhoneViewHome: "ade.cloudPhoneView.home",
   cloudPhoneViewSetHidden: "ade.cloudPhoneView.setHidden",
-  /** One painted phone frame (`CloudPhoneViewFrame`), to the renderer that opened the view. */
-  cloudPhoneViewFrame: "ade.cloudPhoneView.frame",
+  /** Where a `native` view goes, and one still of it for the moment something covers it. */
+  cloudPhoneViewSetBounds: "ade.cloudPhoneView.setBounds",
+  cloudPhoneViewStill: "ade.cloudPhoneView.still",
+  /** The person touched or typed in a `native` view, to the renderer that opened it. */
+  cloudPhoneViewActivity: "ade.cloudPhoneView.activity",
   /** A view's lifecycle (`CloudPhoneViewStateEvent`), to the renderer that opened it. */
   cloudPhoneViewState: "ade.cloudPhoneView.state",
   /** Cloud iPhone lifecycle/build status changed on this brain; re-read immediately instead of waiting for poll cadence. */
