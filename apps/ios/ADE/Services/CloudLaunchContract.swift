@@ -558,8 +558,16 @@ extension CloudServerClient {
   static let cloudLaunchZenQuery = "zenFreeModel"
   /// The query field `CLOUD_LAUNCH_CODEX_TERMINAL_QUERY` in the server's contract.
   static let cloudLaunchCodexTerminalQuery = "codexTerminal"
-  /// Chat message calls send it too: a queued message can wait on a launch's sign-in step.
-  static let codexTerminalQuery = [URLQueryItem(name: cloudLaunchCodexTerminalQuery, value: "1")]
+  /// The query field `CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY` in the server's contract.
+  static let cloudLaunchAntigravityRemoteQuery = "antigravityRemote"
+  /// The sign-in steps this app can show: Codex's private terminal and
+  /// Antigravity's Google page with a pasted code. Without a field, the server
+  /// sends that step as one for the desktop. Chat message calls send them too:
+  /// a queued message can wait on a launch's sign-in step.
+  static let signInStepQuery = [
+    URLQueryItem(name: cloudLaunchCodexTerminalQuery, value: "1"),
+    URLQueryItem(name: cloudLaunchAntigravityRemoteQuery, value: "1"),
+  ]
 
   /// The query field `CLOUD_KNOWN_FREE_MODELS_QUERY` in the server's contract:
   /// the DAEX Free Models this app knows. The server leaves any other out.
@@ -568,14 +576,13 @@ extension CloudServerClient {
   }
 
   /// A launch call's query: every launch call says this app knows OpenCode
-  /// Zen's free model at the sign-in step (`cloudLaunchZenQuery`), knows
-  /// Codex's private terminal sign-in sheet (`cloudLaunchCodexTerminalQuery`),
-  /// and names the DAEX Free Models it knows.
+  /// Zen's free model at the sign-in step (`cloudLaunchZenQuery`), knows the
+  /// sign-in steps in `signInStepQuery`, and names the DAEX Free Models it knows.
   private static func launchQuery(_ extra: URLQueryItem...) -> [URLQueryItem] {
     extra + [
       URLQueryItem(name: cloudLaunchZenQuery, value: "1"),
       knownFreeModels,
-    ] + codexTerminalQuery
+    ] + signInStepQuery
   }
 
   func modelCatalog() async throws -> CloudModelCatalog {

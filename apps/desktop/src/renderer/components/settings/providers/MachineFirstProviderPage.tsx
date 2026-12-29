@@ -1,9 +1,9 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { CaretDown, Desktop } from "@phosphor-icons/react";
+import { CaretDown, Desktop, SignIn } from "@phosphor-icons/react";
 import { useSearchParams } from "react-router-dom";
 import { BRAND } from "../../../../shared/brand";
 import type { UsageSnapshot } from "../../../../shared/types";
-import { providerInstanceHasAccount, type ProviderInstance, type ProviderInstanceProvider } from "../../../../shared/types/providerInstances";
+import { isProviderInstanceProvider, providerInstanceHasAccount, type ProviderInstance, type ProviderInstanceProvider } from "../../../../shared/types/providerInstances";
 import { isClaudePassAccountId } from "../../../../shared/types/providerLogins";
 import { useAccountOwnedDropEpoch } from "../../../state/accountOwnedCaches";
 import { CloudLogo } from "../../remoteTargets/cloudBrand";
@@ -15,16 +15,18 @@ import { PROVIDER_COMPUTER_PARAM, useSettingsMachineScope } from "../SettingsMac
 import { ProviderAccountsView, useMachineAccounts } from "./accounts/ProviderAccountsPanel";
 import { accountSignedOut } from "./accounts/accountPresentation";
 import { subscribeProviderAccounts } from "./accounts/useProviderInstances";
+import { AntigravitySignIn } from "./bodies/AntigravitySignIn";
 import { ComputerFace, ComputerMenuItem } from "./computers/ComputerMenus";
+import { SignOutHere } from "./computers/SignOutHere";
 import { computerLabel, computerRow, type SignInComputer } from "./computers/computerSignInsModel";
 import { useComputerSignIns, type ComputerSignIns } from "./computers/useComputerSignIns";
 import { CloudComputerList, useProviderCloudLanes } from "./cloud/CloudComputerList";
-import { providerDescriptor } from "./descriptors";
+import { providerDescriptor, providerStatusFor } from "./descriptors";
 import { useAddAccountLink, useFocusAccountLink, useReplaceSearch, type ProviderOnComputerView } from "./ProviderDetailPage";
 import { ProviderDetailsBody } from "./ProviderDetails";
 import { ProviderLogo3d } from "./ProviderHero";
 import { providerBrand, providerThemeVars } from "./providerBrand";
-import { providerComputerRoute } from "./providerPageModel";
+import { providerComputerRoute, type MachineFirstSettingsProvider } from "./providerPageModel";
 import { useHasActiveSignIn } from "./signInTransport";
 import type { ProviderDescriptor, ProvidersViewContext } from "./types";
 import "./machineFirst.css";
@@ -43,12 +45,31 @@ function machineLogins(provider: ProviderInstanceProvider, instances: readonly P
   return { signedIn, broken, text };
 }
 
-function computerSummary(provider: ProviderInstanceProvider, computer: SignInComputer, signIns: ComputerSignIns) {
+function computerSummary(provider: MachineFirstSettingsProvider, computer: SignInComputer, signIns: ComputerSignIns) {
   if (!computer.online) return "Offline";
   const read = signIns.reads.get(computer.id);
   if (!read || read.state === "loading") return "Checking…";
-  if (read.state !== "ok" || !read.instances) return "Online";
-  return machineLogins(provider, read.instances, null).text;
+  if (read.state !== "ok") return "Online";
+  if (isProviderInstanceProvider(provider)) {
+    if (!read.instances) return "Online";
+    return machineLogins(provider, read.instances, null).text;
+  }
+  const row = read.status.providers.find((entry) => entry.provider === provider);
+  if (!row) return "Online";
+  switch (row.local.state) {
+    case "os_store":
+    case "captured":
+    case "from_account":
+    case "written_back":
+    case "other_owner_newer":
+      return row.keychain?.account?.trim() || "Signed in";
+    case "unreadable":
+      return "Unknown";
+    case "not_signed_in":
+      return "Not signed in";
+    default:
+      return "Online";
+  }
 }
 
 function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }: {
@@ -108,12 +129,13 @@ function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }
 }
 
 /** Only the selected computer mounts a settings subtree. A missing link target must never run an add here. */
-export function MachineFirstProviderPage({ provider, OnComputer }: { provider: ProviderInstanceProvider; OnComputer: ProviderOnComputerView }) {
+export function MachineFirstProviderPage({ provider, OnComputer }: { provider: MachineFirstSettingsProvider; OnComputer: ProviderOnComputerView }) {
   const descriptor = providerDescriptor(provider)!;
   const brand = providerBrand(provider);
   const epoch = useAccountOwnedDropEpoch();
   const { machines } = useSettingsMachines();
-  const signIns = useComputerSignIns({ accounts: true });
+  const multiAccount = isProviderInstanceProvider(provider);
+  const signIns = useComputerSignIns({ accounts: multiAccount });
   const [params] = useSearchParams();
   const replaceSearch = useReplaceSearch();
   const tab = params.get("tab");
@@ -152,7 +174,7 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: P
   const { askAgain, reach } = signIns;
   const pinKey = selectedId ? reach(selectedId)?.pin?.key : null;
   useEffect(() => {
-    if (!selectedId) return;
+    if (!selectedId || !isProviderInstanceProvider(provider)) return;
     const target = reach(selectedId);
     if (target) return subscribeProviderAccounts(target.pin, provider, () => void askAgain([selectedId]));
   }, [askAgain, pinKey, provider, reach, selectedId]);
@@ -192,9 +214,23 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: P
   );
 }
 
-/** The same scoped accounts view is also used on an awake cloud computer, without the project settings. */
+/** The same scoped body is also used on an awake cloud computer, without the project settings. */
 export function MachineProviderBody({ descriptor, ctx }: { descriptor: ProviderDescriptor; ctx: ProvidersViewContext }) {
-  const provider = descriptor.id as ProviderInstanceProvider;
+  if (isProviderInstanceProvider(descriptor.id)) {
+    return <MultiAccountMachineProviderBody descriptor={descriptor} provider={descriptor.id} ctx={ctx} />;
+  }
+  return <AntigravityMachineProviderBody descriptor={descriptor} ctx={ctx} />;
+}
+
+function MultiAccountMachineProviderBody({
+  descriptor,
+  provider,
+  ctx,
+}: {
+  descriptor: ProviderDescriptor;
+  provider: ProviderInstanceProvider;
+  ctx: ProvidersViewContext;
+}) {
   const onAddOpened = useAddAccountLink();
   const focus = useFocusAccountLink();
   const accounts = useMachineAccounts(provider);
@@ -229,6 +265,51 @@ export function MachineProviderBody({ descriptor, ctx }: { descriptor: ProviderD
         onSignInChanged={() => void ctx.actions.refreshStatus({ force: true, silent: true, refreshProvider: provider })}
         onAddOpened={onAddOpened} focusInstanceId={focus?.instanceId} onFocusHandled={focus?.onHandled} />
       <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineAccounts={logins} />
+    </>
+  );
+}
+
+function AntigravityMachineProviderBody({ descriptor, ctx }: { descriptor: ProviderDescriptor; ctx: ProvidersViewContext }) {
+  const status = providerStatusFor(descriptor, ctx);
+  const report = useContext(ReportSummary);
+  const { machineId } = useSettingsMachineScope();
+  const summary = status.state === "checking"
+    ? null
+    : status.state === "connected"
+      ? status.account?.trim() || "Signed in"
+      : status.state === "unknown"
+        ? "Unknown"
+        : status.state === "not-installed"
+          ? "Not downloaded"
+          : "Not signed in";
+  useEffect(() => {
+    if (!summary || !report) return;
+    report({ id: machineId, text: summary });
+    return () => report(null);
+  }, [machineId, report, summary]);
+  const signedIn = status.state === "connected";
+  const signInTitle = signedIn ? `${descriptor.label} account` : `Sign in to ${descriptor.label}`;
+  return (
+    <>
+      <section aria-label={signInTitle} data-testid="provider-sign-in" className="kit-card ade-pv-signin">
+        <header className="kit-card-head">
+          <SignIn size={14} />
+          {signInTitle}
+          {signedIn ? (
+            <span className="ade-pv-accounts-actions">
+              <SignOutHere
+                provider="antigravity"
+                label={descriptor.label}
+                onDone={() => void ctx.actions.refreshStatus({ force: true, silent: true, refreshProvider: "antigravity" })}
+              />
+            </span>
+          ) : null}
+        </header>
+        <div className="kit-card-body ade-pv-signin-body">
+          <AntigravitySignIn ctx={ctx} />
+        </div>
+      </section>
+      <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineFirst />
     </>
   );
 }

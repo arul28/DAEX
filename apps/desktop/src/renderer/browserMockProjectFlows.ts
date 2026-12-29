@@ -260,22 +260,40 @@ function mockCloudLaunches() {
       return { provider: row.provider, label: row.label, remoteSignIn: row.remoteSignIn, defaultModelId: models[0]?.id ?? null, models };
     }),
   };
-  const key = (id: "cursor" | "openrouter" | "qwen", label: string, providers: string[], keyName: string): CloudAccountSignIns["signIns"][number] =>
-    ({ id, label, providers, method: "key", keyName, keyUrl: null, saved: false, savedAt: null });
-  const signIns: CloudAccountSignIns = {
-    signIns: [key("cursor", "Cursor", ["cursor"], "Cursor API key"), key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key"), key("qwen", "Qwen Code", ["qwen"], "DashScope API key")],
+  const key = (id: "antigravity" | "cursor" | "openrouter" | "qwen", label: string, providers: string[], keyName: string, keyUrl: string | null = null): CloudAccountSignIns["signIns"][number] =>
+    ({ id, label, providers, method: "key", keyName, keyUrl, saved: false, savedAt: null });
+  let signIns: CloudAccountSignIns = {
+    signIns: [
+      key("antigravity", "Antigravity", ["antigravity"], "Gemini API key", "https://aistudio.google.com/apikey"),
+      key("cursor", "Cursor", ["cursor"], "Cursor API key"),
+      key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key"),
+      key("qwen", "Qwen Code", ["qwen"], "DashScope API key"),
+    ],
     unknown: false,
   };
-  // A sign-in on a cloud computer: a link after a moment, a code to paste for Claude and Devin, and done a few reads later.
+  // A sign-in on a cloud computer: a link after a moment, a code to paste for Claude, Devin and Antigravity, and done a few reads later.
   let reads = 0;
   const jobOf = (provider: string) => {
-    const paste = provider === "claude" || provider === "devin";
-    return { jobId: `preview-${provider}`, url: `https://example.com/${provider}/device`, userCode: paste ? null : "WXYZ-1234", needsPastedCode: paste };
+    const paste = provider === "claude" || provider === "devin" || provider === "antigravity";
+    const jobId = provider === "antigravity" ? "a_preview-antigravity" : `preview-${provider}`;
+    return { jobId, url: `https://example.com/${provider}/device`, userCode: paste ? null : "WXYZ-1234", needsPastedCode: paste };
   };
   return {
     signIns: async () => signIns,
-    saveSignIn: async () => signIns,
-    removeSignIn: async () => signIns,
+    saveSignIn: async (id: string) => {
+      signIns = {
+        ...signIns,
+        signIns: signIns.signIns.map((entry) => entry.id === id ? { ...entry, saved: true, savedAt: Date.now() } : entry),
+      };
+      return signIns;
+    },
+    removeSignIn: async (id: string) => {
+      signIns = {
+        ...signIns,
+        signIns: signIns.signIns.map((entry) => entry.id === id ? { ...entry, saved: false, savedAt: null } : entry),
+      };
+      return signIns;
+    },
     models: async () => catalog,
     startSignIn: async (_instanceId: string, provider: string) => {
       reads = 0;
@@ -285,8 +303,13 @@ function mockCloudLaunches() {
     },
     signInStatus: async (_instanceId: string, jobId: string) => {
       reads += 1;
-      const done = reads > 5 && params.get("mockCloudSignIn") !== "wait";
-      return { ...jobOf(jobId.replace("preview-", "")), state: done ? "done" as const : "pending" as const, reason: null };
+      const provider = jobId.replace(/^a_/, "").replace("preview-", "");
+      const hold = params.get("mockCloudSignIn") === "wait";
+      const state = hold ? "pending" as const
+        : reads > 5 ? "done" as const
+        : reads >= 4 && provider === "antigravity" ? "verifying" as const
+        : "pending" as const;
+      return { ...jobOf(provider), state, reason: null };
     },
   };
 }

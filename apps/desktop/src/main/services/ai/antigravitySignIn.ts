@@ -30,6 +30,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
 import type { Logger } from "../logging/logger";
 import type {
   AntigravityAuthMethod,
@@ -567,6 +568,7 @@ export async function startAntigravitySignIn(args: AntigravitySignInStartArgs): 
         const { storeApiCredential } = await import("./apiKeyStore");
         storeApiCredential({
           provider: ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL,
+          credentialId: DEFAULT_API_CREDENTIAL_ID,
           label: "Antigravity Agent Platform",
           key: apiKey,
           envVar: "GOOGLE_API_KEY",

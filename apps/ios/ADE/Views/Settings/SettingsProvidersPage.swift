@@ -500,10 +500,14 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 
   var readyOnCloud: Bool { signedInPlaces.contains { $0.computer.kind == .cloud } }
 
+  /// Its login stays on each computer: Claude and Codex accounts, and
+  /// Antigravity's one sign-in. A computer without it needs nothing.
+  var isPerComputer: Bool { ProviderAccountProvider(rawValue: id) != nil || id == "antigravity" }
+
   /// The one live computer that wants a sign-in, the workspace owner first: that
   /// is the computer this phone can sign in on.
   var liveProblem: Place? {
-    let perComputer = ProviderAccountProvider(rawValue: id) != nil
+    let perComputer = isPerComputer
     let problems = places.filter {
       $0.computer.isLive && !$0.lastKnown
         && ($0.state == .attention || (!perComputer && $0.state == .signIn))
@@ -546,7 +550,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 
   /// The amber line under the name: what the person has to do, and where.
   var problemLine: (text: String, tone: ADEKitTone)? {
-    if liveProblem == nil && (ProviderAccountProvider(rawValue: id) != nil || cloudDetail != nil) { return nil }
+    if liveProblem == nil && (isPerComputer || cloudDetail != nil) { return nil }
     if let problem = liveProblem {
       let word = signsInAgain ? "Sign in again on" : "Sign in on"
       return ("\(word) \(problem.computer.name)", problem.state == .attention ? .crit : .warn)
@@ -585,7 +589,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
         let fact: String?
         if connected { fact = "API connected" }
         else if saved { fact = "Key saved" }
-        else if item.remoteSignIn == "terminal" || ProviderAccountProvider(rawValue: entry.id) != nil { fact = "Per computer" }
+        else if item.remoteSignIn == "terminal" || item.remoteSignIn == "url_paste" || provider.isPerComputer { fact = "Per computer" }
         else if item.remoteSignIn == "desktop" { fact = "Desktop sign-in" }
         else if item.remoteSignIn == "api_key" { fact = "API key" }
         else { fact = nil }
@@ -806,6 +810,16 @@ struct SettingsEverywhereProvidersList: View {
         }
       }
     }
+    // On the list, which never leaves: a dropped link redraws the rows below
+    // and must not close a sign-in that runs.
+    .sheet(item: $signingIn) { provider in
+      makeProviderSignInSheet(
+        provider: provider,
+        machineName: projectLink?.name ?? syncService.machineDisplayName,
+        syncService: syncService,
+        onDone: { reload() }
+      )
+    }
     .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { listWidth = $0 }
     // The tile's count. The store keeps a recent answer and reads nothing while signed out.
     .task { await connections.load(using: syncService) }
@@ -841,14 +855,6 @@ struct SettingsEverywhereProvidersList: View {
         SettingsCustomProvidersSection(model: model, retry: reload)
       }
     }
-      .sheet(item: $signingIn) { provider in
-        makeProviderSignInSheet(
-          provider: provider,
-          machineName: projectLink?.name ?? syncService.machineDisplayName,
-          syncService: syncService,
-          onDone: { reload() }
-        )
-      }
   }
 
   /// Two cards across, each row as tall as its taller card.
@@ -1447,6 +1453,8 @@ struct SettingsProviderDetailPage: View {
   @State private var accountsComputer: SettingsProviderComputer?
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @State private var signingIn = false
+  /// Antigravity's open sheet, with the connection it started on.
+  @State private var antigravityRoute: AntigravitySheetRoute?
   @State private var usage: SettingsProviderHeroUsage?
   @State private var modelsExpanded = false
   @State private var modelQuery = ""
@@ -1469,14 +1477,17 @@ struct SettingsProviderDetailPage: View {
   /// Claude and Codex keep several logins on one computer, with one of them
   /// taking new chats. Every other provider has one.
   private var multiAccount: ProviderAccountProvider? { ProviderAccountProvider(rawValue: provider.id) }
+  /// The page is about one chosen computer: Claude and Codex, and Antigravity
+  /// with its one sign-in on each computer.
+  private var machineFirst: Bool { provider.isPerComputer }
   private var offForProject: Bool { model.disabled.contains(provider.id) }
 
   var body: some View {
     // The banner carries the name, so the bar shows none: no second, plain
     // copy of it above the banner. VoiceOver and the back button keep it.
     ADESettingsPage(title: provider.label, showsBarTitle: false) {
-      if let account = multiAccount {
-        machineDetails(account)
+      if machineFirst {
+        machineDetails(multiAccount)
       } else {
         hero
         if provider.id == "opencode" {
@@ -1499,7 +1510,7 @@ struct SettingsProviderDetailPage: View {
     .tint(brand.accent)
     .adeToast($toast)
     .task(id: provider.id) {
-      if projectLink != nil && multiAccount == nil { await loadUsage() }
+      if projectLink != nil && !machineFirst { await loadUsage() }
     }
     .sheet(isPresented: $signingIn) {
       makeProviderSignInSheet(
@@ -1509,6 +1520,8 @@ struct SettingsProviderDetailPage: View {
         onDone: onChanged
       )
     }
+    // On the page: neither a reconnect nor another chosen computer closes it.
+    .sheet(item: $antigravityRoute) { AntigravitySheet(route: $0) }
   }
 
   @ViewBuilder
@@ -1988,7 +2001,7 @@ struct SettingsProviderDetailPage: View {
   }
 
   @ViewBuilder
-  private func machineDetails(_ account: ProviderAccountProvider) -> some View {
+  private func machineDetails(_ account: ProviderAccountProvider?) -> some View {
     let selected = selectedComputer
     SettingsProviderHeroBanner(
       providerId: provider.id, title: provider.label, subtitle: selected?.name ?? "Choose a computer"
@@ -2001,18 +2014,28 @@ struct SettingsProviderDetailPage: View {
       machineBar
     }
     if let selected, selected.kind == .cloud {
-      SettingsProviderCloudComputers(syncService: syncService, provider: account)
-      if let item = provider.catalog, item.provider == "codex" {
+      SettingsProviderCloudComputers(
+        syncService: syncService, provider: account, antigravityRoute: $antigravityRoute, onChanged: onChanged
+      )
+      if let item = provider.catalog, item.provider == "codex" || item.provider == "antigravity" {
         SettingsCloudProviderAccess(syncService: syncService, provider: item)
       }
       modelsSection(models: catalogModels)
     } else if let selected {
       let host = accountHost(for: selected)
-      let live = host?.supportsProviderAccounts == true ? host : nil
+      let live = host.flatMap { host in
+        (account == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) : host.supportsProviderAccounts)
+          ? host : nil
+      }
       let identity = accountsComputer?.identityColorKey ?? selected.identityColorKey
       let known = live.map { directory.machine(id: identity, name: selected.name, host: $0) }
         ?? directory.lastKnown(id: identity)
-      if let machine = known {
+      if account == nil {
+        if known != nil {
+          AntigravityComputerSection(machineName: selected.name, host: live, route: $antigravityRoute, onChanged: onChanged)
+            .id(identity)
+        }
+      } else if let account, let machine = known {
         ProviderAccountsInlineSection(
           provider: account, machine: machine, store: machine.store(for: account),
           machineName: selected.name, canChange: live?.canChangeProviderAccounts == true
@@ -2021,11 +2044,14 @@ struct SettingsProviderDetailPage: View {
         .disabled(live == nil)
       }
       if !selected.isLive {
-        ADESettingsNotice(message: "\(selected.name) is offline. Accounts will be available when it reconnects.", tone: .neutral)
-      } else if let host, !host.supportsProviderAccounts {
+        ADESettingsNotice(message: account == nil
+          ? "\(selected.name) is offline. You can sign in when it reconnects."
+          : "\(selected.name) is offline. Accounts will be available when it reconnects.", tone: .neutral)
+      } else if host != nil, live == nil {
         ADESettingsNotice(message: SettingsPageCopy.updateADE(on: selected.name), tone: .neutral)
       } else if live == nil {
-        ADESettingsNotice(message: "Checking accounts on \(selected.name)…", tone: .neutral)
+        ADESettingsNotice(message: account == nil
+          ? "Connecting to \(selected.name)…" : "Checking accounts on \(selected.name)…", tone: .neutral)
       }
       if selected.kind == .projectLink { projectSection }
       if selected.isLive, let status = model.read(for: selected.id)?.status {
@@ -2033,7 +2059,7 @@ struct SettingsProviderDetailPage: View {
       }
     } else {
       ADESettingsNotice(message: choices.isEmpty
-        ? "Connect a computer to manage \(provider.label) accounts."
+        ? "Connect a computer to manage \(provider.label)\(account == nil ? "" : " accounts")."
         : "This computer is unavailable. Choose another computer above.", tone: .neutral)
     }
   }
@@ -2068,6 +2094,13 @@ struct SettingsProviderDetailPage: View {
     guard computer.isLive else { return "Offline" }
     guard let place = provider.places.first(where: { $0.id == computer.id }) else { return "Checking…" }
     if place.state == .attention { return "Sign-in expired" }
+    if multiAccount == nil {
+      switch place.state {
+      case .connected: return "Signed in"
+      case .unknown: return "\(Brand.name) can't tell"
+      default: return "Not signed in"
+      }
+    }
     if let count = place.inventoryAccounts, count > 0 { return count == 1 ? "1 account" : "\(count) accounts" }
     return place.state == .connected ? "Signed in" : "No accounts"
   }

@@ -1478,7 +1478,7 @@ struct CloudServerClient {
     let body = try JSONSerialization.data(withJSONObject: payload)
     return try decode(
       CloudChatQueueResult.self,
-      from: try await send("POST", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", query: Self.codexTerminalQuery, body: body, timeout: 30)
+      from: try await send("POST", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", query: Self.signInStepQuery, body: body, timeout: 30)
     )
   }
 
@@ -1486,13 +1486,13 @@ struct CloudServerClient {
   func queuedMessages(machineKey: String, chatId: String) async throws -> [CloudChatQueuedMessage] {
     try decode(
       QueuedMessageList.self,
-      from: try await send("GET", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", query: Self.codexTerminalQuery)
+      from: try await send("GET", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", query: Self.signInStepQuery)
     ).messages
   }
 
   /// Cancels a held message while it still waits.
   func cancelQueuedMessage(machineKey: String, chatId: String, messageId: String) async throws {
-    _ = try await send("DELETE", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages/\(segment(messageId))")
+    _ = try await send("DELETE", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages/\(segment(messageId))", query: Self.signInStepQuery)
   }
 
   // MARK: Moves to the other kind (standard ↔ full computer)

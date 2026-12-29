@@ -6,6 +6,7 @@ import type { CloudSignInStatus } from "../../../../../shared/cloudSignIns";
 import { expectedErrorKind } from "../../../../../shared/expectedError";
 import { isProviderLoginProvider, type ProviderLoginProvider, type ProviderLoginStatus } from "../../../../../shared/types/providerLogins";
 import {
+  ANTIGRAVITY_CLOUD_SIGN_IN,
   CLAUDE_CLOUD_SIGN_IN,
   CODEX_CLOUD_SIGN_IN,
   adeCloudTile,
@@ -42,6 +43,12 @@ export function adeCloudProviderSignIn(
     return hasKey
       ? { state: "signed_in", provider: "codex", via: "saved_key", line: "Copied key" }
       : { state: "unknown", provider, line: CODEX_CLOUD_SIGN_IN };
+  }
+  if (provider === "antigravity") {
+    const hasKey = parts.saved?.some((entry) => entry.id === "antigravity" && entry.saved) === true;
+    return hasKey
+      ? { state: "signed_in", provider: "antigravity", via: "saved_key", line: "Copied key" }
+      : { state: "unknown", provider, line: ANTIGRAVITY_CLOUD_SIGN_IN };
   }
   if (!isProviderLoginProvider(provider)) {
     return { state: "unknown", provider, line: `${BRAND.CLOUD_NAME} doesn't keep a sign-in for this provider.` };

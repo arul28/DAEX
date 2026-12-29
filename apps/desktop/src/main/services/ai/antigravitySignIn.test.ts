@@ -4,12 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as auth from "./antigravityAuth";
+import { initApiKeyStore, listApiCredentials } from "./apiKeyStore";
 import {
   cancelAntigravitySignIn, completeAntigravitySignIn, disposeAntigravitySignIn,
   getAntigravitySignInState, startAntigravitySignIn,
 } from "./antigravitySignIn";
 
-// No CLI, browser, account store or keyring access. Only the CLI settings are real.
+// No CLI, browser, account vault or keyring access.
 const fake = vi.hoisted(() => ({
   spawn: vi.fn(), kill: vi.fn(() => ({ unref() {} })), probe: vi.fn(), changed: vi.fn(),
 }));
@@ -24,7 +25,7 @@ vi.mock("./pinnedProviderTools", () => ({
 }));
 vi.mock("../chat/acpHost/acpConnection", () => ({
   AcpRpcError: class extends Error {},
-  createAcpConnection: () => ({ onExit() {}, dispose() {} }),
+  createAcpConnection: () => ({ onExit() {}, dispose() {}, async request() {} }),
   initializeAcpConnection: async () => ({ agentCapabilities: {} }),
 }));
 vi.mock("../chat/acpHost/acpProbeSession", () => ({ openAcpProbeSession: fake.probe }));
@@ -37,7 +38,7 @@ const childProcess = () => Object.assign(new EventEmitter(), {
   stdout: new EventEmitter(), stderr: new EventEmitter(), exitCode: null, signalCode: null,
 });
 
-describe("Antigravity Google sign-in", () => {
+describe("Antigravity sign-in", () => {
   let child: ReturnType<typeof childProcess>;
   let home: string;
   let settings: string;
@@ -69,6 +70,28 @@ describe("Antigravity Google sign-in", () => {
     await vi.waitFor(() => expect(fake.spawn).toHaveBeenCalledOnce());
     return { flowId: state.flowId!, args: fake.spawn.mock.calls[0]![1], env: fake.spawn.mock.calls[0]![2].env as NodeJS.ProcessEnv };
   }
+
+  it("reads back the latest Agent Platform key after saving and replacing it", async () => {
+    vi.stubEnv("ADE_HOME", home);
+    vi.stubEnv("ADE_API_KEY_STORE_DISABLE_KEYCHAIN", "1");
+    const values = new Map<string, string>();
+    const credentialStore = {
+      getSync: (key: string) => values.get(key) ?? null,
+      setSync(key: string, value: string) { values.set(key, value); },
+      deleteSync(key: string) { values.delete(key); },
+      async get(key: string) { return this.getSync(key); },
+      async set(key: string, value: string) { this.setSync(key, value); },
+      async delete(key: string) { this.deleteSync(key); },
+    };
+    initApiKeyStore(home, { credentialStore });
+    for (const apiKey of ["first-test-key", "replacement-test-key"]) {
+      await startAntigravitySignIn({ method: "agent-platform", agentPlatform: { apiKey } });
+      await vi.waitFor(async () => expect((await getAntigravitySignInState()).phase).toBe("succeeded"));
+      initApiKeyStore(home, { credentialStore });
+      expect(auth.storedAntigravityAgentPlatformKey()).toBe(apiKey);
+    }
+    expect(listApiCredentials(auth.ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL)).toHaveLength(1);
+  });
 
   it("lets agy own loopback and verifies on exit without a paste, switching only auth.type", async () => {
     fs.writeFileSync(settings, JSON.stringify({ auth: { type: "gemini-api-key" }, theme: "dark" }));

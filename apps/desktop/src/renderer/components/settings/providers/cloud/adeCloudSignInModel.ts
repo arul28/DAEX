@@ -345,11 +345,6 @@ function carriedTile(input: AdeCloudTileInput, row: ProviderLoginProviderStatus 
   }
   if (signIns.length > 0) return notSignedIn("T9", `Off for ${BRAND.CLOUD_NAME}`, switchFor(only));
   if (pickGone) return notSignedIn("T14", PICK_GONE_TEXT, { kind: "sign-in-here" });
-  // Only a sign-in known to be there (or an older ADE that cannot say) offers Allow.
-  const keyringHasIt = row?.keychain?.present === true || row?.keychain?.present === undefined;
-  if (provider === "antigravity" && input.keyringIsThisComputer && row?.keychain?.canAllow && keyringHasIt) {
-    return notSignedIn("T11", `It is in ${keyringWords(row.keychain.store).where}`, { kind: "allow-keychain" });
-  }
   // Copilot signs in with the account's GitHub login.
   if (provider === "copilot") {
     return row?.gitHubLogin ? signedIn("T13", [{ text: "Uses your GitHub login" }]) : notSignedIn("T10", "Connect GitHub to use it here", { kind: "connect-github" });
@@ -390,6 +385,7 @@ function fallbackTile(input: AdeCloudTileInput): Omit<AdeCloudTile, "provider"> 
 
 export const CLAUDE_CLOUD_SIGN_IN = "Signs in on each cloud computer";
 export const CODEX_CLOUD_SIGN_IN = "Signs in on each cloud computer";
+export const ANTIGRAVITY_CLOUD_SIGN_IN = "Signs in on each cloud computer";
 
 /** One provider's tile on ADE Cloud. */
 export function adeCloudTile(input: AdeCloudTileInput): AdeCloudTile {
@@ -401,6 +397,10 @@ export function adeCloudTile(input: AdeCloudTileInput): AdeCloudTile {
     if (provider === "codex") {
       if (hasSavedKey("codex", input.saved)) return savedKeyTile("C2");
       return { row: "C1", state: "unknown", chipLabel: CODEX_CLOUD_SIGN_IN, chipTone: undefined, facts: [], action: null };
+    }
+    if (provider === "antigravity") {
+      if (hasSavedKey("antigravity", input.saved)) return savedKeyTile("C2");
+      return { row: "C1", state: "unknown", chipLabel: ANTIGRAVITY_CLOUD_SIGN_IN, chipTone: undefined, facts: [], action: null };
     }
     if (!cloudSignInsOn(account)) return notSignedIn("T1", `Sign-ins are off for ${BRAND.CLOUD_NAME}`);
     if (accountUnreadable(account)) return unknown("T2", `Couldn't read your ${BRAND.NAME} account`);

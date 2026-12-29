@@ -32,6 +32,9 @@ import { signInFinishesHere } from "../../../../../shared/signInReach";
 import { isWebClientMode } from "../../../../lib/webClientMode";
 
 const POLL_MS = 1_000;
+const SIGN_IN_TIMEOUT_MS = 300_000;
+
+type GoogleTransport = "browser-loopback" | "paste";
 
 /** The suggested way first. */
 const METHODS: ReadonlyArray<{ id: AntigravityAuthMethod; label: string; line: string; icon: React.ReactNode }> = [
@@ -119,6 +122,7 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
 
 function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
+  const defaultGoogleTransport: GoogleTransport = isThisMachine && !isWebClientMode() ? "browser-loopback" : "paste";
   /** The machine inside a sentence: "this computer" here, else its name. */
   const where = signInMachineWords(isThisMachine, machineName);
   const pinRef = useRef(pin);
@@ -133,6 +137,7 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const [readAttempt, setReadAttempt] = useState(0);
   /** The way picked last, so "Try again" runs the same one. */
   const [picked, setPicked] = useState<AntigravityAuthMethod | null>(null);
+  const [pickedTransport, setPickedTransport] = useState<GoogleTransport>(defaultGoogleTransport);
   const [platformOpen, setPlatformOpen] = useState(false);
   const [platform, setPlatform] = useState<AgentPlatformInputs>({ project: "", location: "", apiKey: "" });
   /**
@@ -164,10 +169,11 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
     if (project || location) {
       setPlatform((current) => ({ ...current, project: current.project || project || "", location: current.location || location || "" }));
     }
-    // Open Google's page once per flow, only when the browser is on that machine.
+    // Open Google's page once per flow in paste mode on this desktop;
+    // browser-loopback leaves opening the browser to the CLI (`authorizationUrl === null`).
     if (next.phase === "waiting" && next.authorizationUrl && next.flowId && openedFlowRef.current !== next.flowId) {
       openedFlowRef.current = next.flowId;
-      if (isThisMachine) void window.ade?.app?.openExternal?.(next.authorizationUrl);
+      if (isThisMachine && !isWebClientMode()) void window.ade?.app?.openExternal?.(next.authorizationUrl);
     }
     if (next.flowId && isAntigravitySignInRunning(next)) watchedFlowRef.current = next.flowId;
     if (next.phase === "succeeded" && next.flowId && finishedFlowRef.current !== next.flowId) {
@@ -220,12 +226,19 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
     },
   });
 
-  const start = useCallback((method: AntigravityAuthMethod) => runAction("start", async () => {
+  const start = useCallback((method: AntigravityAuthMethod, transport?: GoogleTransport) => runAction("start", async () => {
     setPollError(null);
     const begin = window.ade?.ai?.antigravitySignInStart;
     if (!begin) throw new Error(`${BRAND.NAME} on ${where} cannot sign in to Antigravity yet. Update ${BRAND.NAME} there and try again.`);
+    const resolvedTransport = transport ?? defaultGoogleTransport;
     apply(await begin({
       method,
+      ...(method === "oauth-personal"
+        ? {
+            transport: resolvedTransport,
+            timeoutMs: SIGN_IN_TIMEOUT_MS,
+          }
+        : {}),
       ...(method === "agent-platform"
         ? {
             agentPlatform: {
@@ -237,7 +250,7 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
         : {}),
     }, pinRef.current));
     setPlatform((current) => ({ ...current, apiKey: "" }));
-  }), [runAction, apply, platform, where]);
+  }), [runAction, apply, defaultGoogleTransport, platform, where]);
 
   const cancel = useCallback(() => runAction("cancel", async () => {
     const flowId = state?.flowId;
@@ -256,11 +269,29 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
     ));
   }), [runAction, apply, state?.flowId]);
 
-  const openSheetAndStart = useCallback((method: AntigravityAuthMethod) => {
+  const openSheetAndStart = useCallback((method: AntigravityAuthMethod, transport: GoogleTransport = defaultGoogleTransport) => {
     setPicked(method);
+    setPickedTransport(transport);
     setSheet({ fresh: true, since: state });
-    void start(method);
-  }, [start, state]);
+    void start(method, transport);
+  }, [defaultGoogleTransport, start, state]);
+
+  const switchToPasteCode = useCallback(() => {
+    const flowId = state?.flowId;
+    const stop = window.ade?.ai?.antigravitySignInCancel;
+    setPicked("oauth-personal");
+    setPickedTransport("paste");
+    setSheet({ fresh: true, since: state });
+    void runAction("start", async () => {
+      if (flowId && isAntigravitySignInRunning(state) && stop) {
+        await stop({ flowId }, pinRef.current).catch(() => undefined);
+      }
+      setPollError(null);
+      const begin = window.ade?.ai?.antigravitySignInStart;
+      if (!begin) throw new Error(`${BRAND.NAME} on ${where} cannot sign in to Antigravity yet. Update ${BRAND.NAME} there and try again.`);
+      apply(await begin({ method: "oauth-personal", transport: "paste", timeoutMs: SIGN_IN_TIMEOUT_MS }, pinRef.current));
+    });
+  }, [apply, runAction, state, where]);
 
   const closeSheet = useCallback(() => {
     if (isAntigravitySignInRunning(state)) void cancel();
@@ -277,13 +308,18 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   // so it can't finish from here for another computer.
   const enterpriseHere = signInFinishesHere("own-browser", { isWeb: isWebClientMode(), remote: !isThisMachine });
   const current = state?.signedIn ? state.recordedMethod : null;
+  const authUnknown = state?.authUnknown === true && !state.signedIn;
   const rows = available.map((entry): SignInMethodRow => ({
     id: entry.id,
     icon: entry.icon,
     name: entry.label,
-    line: entry.line,
+    line: entry.id === "oauth-personal" && defaultGoogleTransport === "browser-loopback"
+      ? "Opens Google sign-in in your browser on this computer."
+      : entry.line,
     tag: current === entry.id ? "In use" : null,
-    action: entry.id === "oauth-personal" && !platformOpen ? (current === entry.id ? "Sign in again" : "Sign in") : null,
+    action: entry.id === "oauth-personal" && !platformOpen
+      ? (current === entry.id || authUnknown ? "Sign in again" : "Sign in")
+      : null,
     blocked: entry.id === "oauth-business" && !enterpriseHere
       ? `Sign in on ${where} itself: Antigravity opens the browser there.`
       : null,
@@ -324,10 +360,24 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
     : sheet.fresh
       ? state && state !== sheet.since ? state : null
       : state;
+  const activeMethod = picked ?? sheetState?.method ?? state?.method ?? "oauth-personal";
+  const isLoopbackFlow = activeMethod === "oauth-personal"
+    && (sheet?.fresh ? pickedTransport === "browser-loopback" : defaultGoogleTransport === "browser-loopback" && !sheetState?.authorizationUrl && !sheetState?.acceptsCallbackUrl);
 
   return (
     <div className="ade-sis" style={{ gap: 10 }}>
       {signedInLine && !busy ? <p className="ade-sif-hint">{signedInLine}</p> : null}
+      {authUnknown && !busy ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: "antigravity-sign-in-unknown",
+            tone: "info",
+            title: `Antigravity sign-in status on ${where} is unknown.`,
+            detail: `The OS credential store on ${where} could not be read. You may already be signed in — use Re-check below, or sign in again.`,
+          }}
+        />
+      ) : null}
 
       {!state && pollError ? (
         <Banner
@@ -383,9 +433,11 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
           starting={action.busy === "start" || (sheet.fresh && !sheetState && !action.error && !pollError)}
           machine={{ pin, isThisMachine, machineName }}
           submitting={action.busy === "complete"}
+          loopback={isLoopbackFlow}
           onSubmitAddress={(address) => void complete(address)}
           onClose={closeSheet}
-          onTryAgain={() => openSheetAndStart(picked ?? state?.method ?? "oauth-personal")}
+          onTryAgain={() => openSheetAndStart(activeMethod, activeMethod === "oauth-personal" ? pickedTransport : defaultGoogleTransport)}
+          onUseCodeInstead={isLoopbackFlow ? switchToPasteCode : undefined}
           error={action.error ?? pollError}
         />
       ) : null}

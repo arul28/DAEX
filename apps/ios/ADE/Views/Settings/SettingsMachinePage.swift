@@ -472,11 +472,12 @@ struct SettingsMachinePageContent<Screens: View>: View {
         )
 
         if machine.isLive, let claudeHost {
-          ForEach(["claude", "codex"], id: \.self) { signInProvider in
+          let antigravity = claudeHost.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) ? ["antigravity"] : []
+          ForEach(["claude", "codex"] + antigravity, id: \.self) { signInProvider in
             let signedIn = (machine.account?.inventory?.providers.first { $0.provider == signInProvider }?.accounts ?? 0) > 0
             HStack {
               WorkProviderLogo(provider: signInProvider, tint: providerTint(signInProvider), size: 22)
-              Text(signInProvider == "codex" ? "Codex" : "Claude")
+              Text(signInProvider == "claude" ? "Claude" : workProviderSignInLabel(signInProvider))
               Spacer()
               Button(signedIn ? "Sign in again" : "Sign in") {
                 terminalSignIn = MachineTerminalSignInItem(provider: signInProvider, host: claudeHost)
@@ -531,8 +532,13 @@ struct SettingsMachinePageContent<Screens: View>: View {
       if let onRefresh { await onRefresh() }
     }
     .sheet(item: $terminalSignIn) { item in
-      ClaudeTerminalSignInSheet(provider: item.provider, host: item.host, machineName: machine.title) { _ in
-        Task { await onRefresh?() }
+      if item.provider == "antigravity" {
+        AntigravitySheet(route: .init(step: .google, host: item.host, machineName: machine.title))
+          .onDisappear { Task { await onRefresh?() } }
+      } else {
+        ClaudeTerminalSignInSheet(provider: item.provider, host: item.host, machineName: machine.title) { _ in
+          Task { await onRefresh?() }
+        }
       }
     }
     .onChange(of: machine.id) { _, _ in

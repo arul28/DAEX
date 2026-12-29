@@ -42,7 +42,7 @@ import { useOpenOnComputer } from "./computers/AccountPlaces";
 import { useProviderComputers } from "./computers/providerComputers";
 import { ComputerFace } from "./computers/ComputerMenus";
 import { FreshSignInContext } from "./signInFresh";
-import { acpLoginCommand } from "./acpProviders";
+import { isAcpChatProvider } from "../../../../shared/types/chat";
 import { multiAccountOf, scopeComputerIn, showsAuthActions, signInLivesInDetails } from "./providerPageModel";
 
 /**
@@ -335,13 +335,16 @@ export function ProviderDetailsBody({
   descriptor,
   ctx,
   machineAccounts,
+  machineFirst: machineFirstProp,
 }: {
   descriptor: ProviderDescriptor;
   ctx: ProvidersViewContext;
   /** On a machine-first page, the logins on this computer. Null until the registry answers. */
   machineAccounts?: MachineAccounts | null;
+  /** Render the machine-first column layout (also for single-account machine-first providers like Antigravity). */
+  machineFirst?: boolean;
 }) {
-  const machineFirst = machineAccounts !== undefined;
+  const machineFirst = machineFirstProp ?? machineAccounts !== undefined;
   const { machineId, pin, isThisMachine, machineName } = useSettingsMachineScope();
   const page = useProviderComputers();
   const reported = providerStatusFor(descriptor, ctx);
@@ -374,7 +377,7 @@ export function ProviderDetailsBody({
 
   // The CLI's own facts (version, config home) start its CLI, so they are
   // read only once the computer's Details are on screen, one CLI at a time.
-  const acpProvider = acpLoginCommand(descriptor.id) ? (descriptor.id as AcpSettingsProviderId) : null;
+  const acpProvider = isAcpChatProvider(descriptor.id) ? (descriptor.id as AcpSettingsProviderId) : null;
   const loadAcpDiagnostics = ctx.actions.loadAcpDiagnostics;
   const acpLoaded = acpProvider ? ctx.acpDiagnostics[acpProvider] != null : true;
   useEffect(() => {

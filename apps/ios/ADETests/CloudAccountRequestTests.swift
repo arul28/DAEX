@@ -571,8 +571,20 @@ extension CloudAccountRequestTests {
       // The confirm is the request's `deleteComputer`: there only with the person's yes (other items may ride along).
       let items = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
       XCTAssertEqual(items.filter { $0.name == "deleteComputer" }.map(\.value), c.confirm ? ["1"] : [], c.name)
+      // Without these two the server sends a Codex or Antigravity sign-in step as one for the desktop.
+      XCTAssertTrue(items.contains(URLQueryItem(name: "codexTerminal", value: "1")), c.name)
+      XCTAssertTrue(items.contains(URLQueryItem(name: "antigravityRemote", value: "1")), c.name)
       XCTAssertEqual(record.keptComputerId, c.keptId, c.name)
     }
+
+    // A held message's step comes from the chat calls.
+    CloudAccountStubProtocol.reset()
+    CloudAccountStubProtocol.answer = Data(#"{"messages":[]}"#.utf8)
+    _ = try await client.queuedMessages(machineKey: "m-1", chatId: "c-1")
+    let held = try XCTUnwrap(CloudAccountStubProtocol.request?.url)
+    XCTAssertEqual(URLComponents(url: held, resolvingAgainstBaseURL: false)?.queryItems, [
+      URLQueryItem(name: "codexTerminal", value: "1"), URLQueryItem(name: "antigravityRemote", value: "1"),
+    ])
   }
 }
 

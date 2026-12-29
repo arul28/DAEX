@@ -175,7 +175,7 @@ enum CloudNoComputerFixtureData {
       {"provider":"claude","label":"Claude","remoteSignIn":"terminal","defaultModelId":"anthropic/claude-sonnet-4-5","models":[{"id":"anthropic/claude-haiku-4-5","displayName":"Claude Haiku 4.5"},{"id":"anthropic/claude-sonnet-4-5","displayName":"Claude Sonnet 4.5"}]},
       {"provider":"codex","label":"Codex","remoteSignIn":"terminal","defaultModelId":"openai/gpt-5.1-codex","models":[{"id":"openai/gpt-5.1-codex","displayName":"GPT-5.1 Codex"}]},
       {"provider":"qwen","label":"Qwen","remoteSignIn":"api_key","defaultModelId":"qwen/qwen3-coder","models":[{"id":"qwen/qwen3-coder","displayName":"Qwen3 Coder"}]},
-      {"provider":"antigravity","label":"Antigravity","remoteSignIn":"desktop","defaultModelId":"antigravity/gemini-3-pro","models":[{"id":"antigravity/gemini-3-pro","displayName":"Gemini 3 Pro"}]}
+      {"provider":"antigravity","label":"Antigravity","remoteSignIn":"url_paste","defaultModelId":"antigravity/gemini-3-pro","models":[{"id":"antigravity/gemini-3-pro","displayName":"Gemini 3 Pro"}]}
     ]}
     """#)
   }
@@ -533,12 +533,14 @@ private struct CloudNewChatFixture: View {
             Spacer(minLength: 0)
           }
           .padding(.horizontal, 10)
-          Text(refusal ?? cloudDesktopSignInSentence(label: "Antigravity"))
-            .font(.caption)
-            .foregroundStyle(refusal != nil ? ADEColor.warning : ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14)
+          if let refusal {
+            Text(refusal)
+              .font(.caption)
+              .foregroundStyle(ADEColor.warning)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 14)
+          }
           HStack {
             Text("Fix the README typo")
               .foregroundStyle(ADEColor.textPrimary)

@@ -678,6 +678,13 @@ extension WorkSessionDestinationContent {
     syncService.isCloudFleetKey(sessionCloudMachineKey)
   }
 
+  /// That computer's id while the account still lists it, for the card's Wake.
+  var providerSignInCloudInstanceId: String? {
+    guard providerSignInIsAdeCloud,
+          let instance = syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey), !instance.isGone else { return nil }
+    return instance.id
+  }
+
   /// The chat's machine, by name, for the sign-in card.
   var providerSignInMachineName: String {
     if let remote = syncService.remoteChatConnection(for: sessionId) { return remote.hostName ?? "its computer" }

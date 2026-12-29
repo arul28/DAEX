@@ -289,7 +289,7 @@ export function AdeCloudProvidersView({
           {withApiKeysTile(tiles.map(({ descriptor, tile }) => {
             const brand = providerBrand(descriptor.id);
             const claudeOnly = descriptor.id === "claude";
-            const perComputer = claudeOnly || (descriptor.id === "codex" && tile.state !== "connected");
+            const perComputer = claudeOnly || ((descriptor.id === "codex" || descriptor.id === "antigravity") && tile.state !== "connected");
             return (
               <ProviderTileView
                 key={descriptor.id}
