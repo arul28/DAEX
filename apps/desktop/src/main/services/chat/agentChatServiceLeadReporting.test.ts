@@ -1122,3 +1122,179 @@ describe("bounded child reports and self-declared quiet Lead turns", () => {
     expect(leadWakeEndsQuiet(reopened, () => true)).toBe(false);
   });
 });
+
+describe("late Codex helper wakes", () => {
+  it("batches late Codex results, retries a refused wake and cancels results on Stop", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let blocked = false;
+    const turnStartRefusal = vi.fn(() => blocked ? "Restart pending" : null);
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      turnStartRefusal,
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    });
+    const session = await service.createSession({
+      laneId: "lane-1",
+      provider: "codex",
+      model: "gpt-5.4",
+    });
+    const turnStarts = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start");
+    const turnStarted = (turnId: string) => waitForEvent(
+      events,
+      (event): event is AgentChatEventEnvelope =>
+        event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === turnId,
+    );
+    const endParentTurn = async (turnId: string) => {
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: { turn: { id: turnId, status: "completed" } },
+      });
+      await waitForEvent(
+        events,
+        (event): event is AgentChatEventEnvelope => event.event.type === "done" && event.event.turnId === turnId,
+      );
+    };
+    const spawnHelper = (parentTurnId: string, name: string) => {
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "item/started",
+        params: {
+          turnId: parentTurnId,
+          item: {
+            id: `call-spawn-${name}`,
+            type: "collabAgentToolCall",
+            tool: "spawn_agent",
+            receiverThreadIds: [`agent-thread-${name}`],
+            prompt: `Inspect area ${name}`,
+          },
+        },
+      });
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "turn/started",
+        params: { threadId: `agent-thread-${name}`, turn: { id: `agent-turn-${name}`, status: "inProgress" } },
+      });
+    };
+    const endHelper = async (name: string) => {
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: {
+          threadId: `agent-thread-${name}`,
+          turn: {
+            id: `agent-turn-${name}`,
+            status: "completed",
+            items: [{ id: `agent-message-${name}`, type: "agentMessage", text: `Result of helper ${name}.` }],
+          },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event): event is AgentChatEventEnvelope =>
+          event.event.type === "subagent_result" && event.event.taskId === `agent-thread-${name}`,
+      );
+    };
+    const resultsOf = (name: string) => events.filter((event) =>
+      event.event.type === "subagent_result" && event.event.taskId === `agent-thread-${name}`
+    );
+
+    await service.sendMessage({ sessionId: session.id, text: "Run two parallel scans." }, { awaitDispatch: true });
+    await turnStarted("turn-1");
+    spawnHelper("turn-1", "a");
+    spawnHelper("turn-1", "b");
+    await endParentTurn("turn-1");
+
+    // Both helpers end with no parent turn: one wake names both.
+    await endHelper("a");
+    expect(turnStarts()).toHaveLength(1);
+    blocked = true;
+    turnStartRefusal.mockClear();
+    await endHelper("b");
+    await vi.waitFor(() => expect(turnStartRefusal).toHaveReturnedWith("Restart pending"));
+    expect(turnStarts()).toHaveLength(1);
+    blocked = false;
+    await vi.advanceTimersByTimeAsync(15_000);
+    await vi.waitFor(() => expect(turnStarts()).toHaveLength(2));
+    const wake = JSON.stringify(turnStarts()[1]?.params);
+    expect(wake).toContain("Result of helper a.");
+    expect(wake).toContain("Result of helper b.");
+    await turnStarted("turn-2");
+
+    // The parent reads both with `wait` in the wake turn: no second report.
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: {
+        turnId: "turn-2",
+        item: {
+          id: "call-wait-1",
+          type: "collabAgentToolCall",
+          tool: "wait",
+          agentsStates: [
+            { threadId: "agent-thread-a", status: "completed", summary: "Result of helper a." },
+            { threadId: "agent-thread-b", status: "completed", summary: "Result of helper b." },
+          ],
+        },
+      },
+    });
+    expect(resultsOf("a")).toHaveLength(1);
+    expect(resultsOf("b")).toHaveLength(1);
+
+    // A helper that a Stop interrupted wakes nobody, even if Codex reports it completed.
+    spawnHelper("turn-2", "c");
+    spawnHelper("turn-2", "pending");
+    await endParentTurn("turn-2");
+    await endHelper("pending");
+    await service.interrupt({ sessionId: session.id });
+    await endHelper("c");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(turnStarts()).toHaveLength(2);
+
+    // A helper that ends while the parent turn runs is the parent's to read.
+    await service.sendMessage({ sessionId: session.id, text: "Run one more scan." }, { awaitDispatch: true });
+    await turnStarted("turn-3");
+    spawnHelper("turn-3", "d");
+    await endHelper("d");
+    spawnHelper("turn-3", "early");
+    spawnHelper("turn-3", "late");
+    await endParentTurn("turn-3");
+
+    expect(turnStarts()).toHaveLength(3);
+    // A sibling takes longer than a poll interval. Its result arrives in
+    // the first wake turn and must survive until that turn ends.
+    await endHelper("early");
+    await vi.advanceTimersByTimeAsync(15_000);
+    await turnStarted("turn-4");
+    expect(JSON.stringify(turnStarts()[3]?.params)).toContain("Result of helper early.");
+    await endHelper("late");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(turnStarts()).toHaveLength(4);
+    await endParentTurn("turn-4");
+    await vi.advanceTimersByTimeAsync(15_000);
+    await turnStarted("turn-5");
+    const last = JSON.stringify(turnStarts()[4]?.params);
+    expect(last).toContain("Result of helper late.");
+    expect(last).not.toContain("Result of helper early.");
+    const sent = JSON.stringify(mockState.codexRequestPayloads.filter((payload) =>
+      payload.method === "turn/start" || payload.method === "turn/steer"
+    ));
+    expect(sent).not.toContain("Result of helper pending.");
+    expect(sent).not.toContain("Result of helper c.");
+    expect(sent).not.toContain("Result of helper d.");
+    expect(events.some((event) =>
+      event.event.type === "user_message" && /Result of helper [cd]\./.test(event.event.text)
+    )).toBe(false);
+
+    // Archive yields before cancelling scheduled work. A result arriving
+    // in that window must not start a turn or get replayed on unarchive.
+    spawnHelper("turn-5", "archive");
+    await endParentTurn("turn-5");
+    const archiving = service.archiveSession({ sessionId: session.id });
+    await endHelper("archive");
+    await archiving;
+    await service.unarchiveSession({ sessionId: session.id });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(turnStarts()).toHaveLength(5);
+  });
+});
