@@ -380,6 +380,9 @@ function CloudPhoneRunningStrip({ control }: { control: CloudPhoneControl }) {
   const minutesPart = (left != null && live.status?.minutes ? ` · ${cloudPhoneLeftText(left, words, price?.text)}` : price ? ` · ${price.text}` : "")
     + (price?.reason ? ` · ${price.reason}` : "");
   const onFor = phone?.readyAt ? ` · on ${formatPhoneSpan(now - phone.readyAt, false)}` : "";
+  // The boot screen is gone once the picture is up: a job still running is said here.
+  const build = status?.build ?? null;
+  const buildPart = build ? `${cloudPhoneJobLabel(build.tool)} for ${formatPhoneSpan(now - readAt + build.seconds * 1_000, false)} · ` : "";
   if (warn && stopAt != null) {
     // The deadline is this window's estimate (another machine's calls don't
     // reach it): Keep on stays while the phone reads ready, and never starts one.
@@ -387,8 +390,8 @@ function CloudPhoneRunningStrip({ control }: { control: CloudPhoneControl }) {
     return (
       <AppleDeviceNoticeStrip
         sentence={keepError ?? (remaining > 0
-          ? `Stops in ${formatPhoneSpan(remaining, true)} with no command or input${minutesPart}.`
-          : `Stopping soon: nothing here used it for ${cloudPhoneIdleMinutesOf(phone)} minutes.`)}
+          ? `${buildPart}Stops in ${formatPhoneSpan(remaining, true)} with no command or input${minutesPart}.`
+          : `${buildPart}Stopping soon: nothing here used it for ${cloudPhoneIdleMinutesOf(phone)} minutes.`)}
         actionLabel={keeping ? "Keeping on" : "Keep on"}
         busy={keeping}
         onAction={keepOn}
@@ -397,9 +400,6 @@ function CloudPhoneRunningStrip({ control }: { control: CloudPhoneControl }) {
       />
     );
   }
-  // The boot screen is gone once the picture is up: a job still running is said here.
-  const build = status?.build ?? null;
-  const buildPart = build ? `${cloudPhoneJobLabel(build.tool)} for ${formatPhoneSpan(now - readAt + build.seconds * 1_000, false)} · ` : "";
   const idlePart = stopAt != null && !build ? ` · idle stop in ${formatPhoneSpan(stopAt - now, false)}` : "";
   return (
     <AppleDeviceNoticeStrip
