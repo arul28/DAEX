@@ -1445,7 +1445,8 @@ extension WorkSessionDestinationContent {
         break
       }
       await existing.wait()
-      guard scope.isActive, !Task.isCancelled,
+      // Stopped for a copy on another computer: its own card reads that one.
+      guard scope.isActive, !Task.isCancelled, !existing.isCancelled,
             currentProofOwnerKey == expectedOwnerKey,
             isCurrentArtifact(artifact, registerLookup: true)
       else { return }

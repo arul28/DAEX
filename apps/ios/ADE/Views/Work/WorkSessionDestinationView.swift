@@ -5753,6 +5753,19 @@ struct WorkSessionDestinationContent: View {
     artifacts.contains { $0.id == artifactId && $0.fileIsGone != true }
   }
 
+  /// Shows the copy of a proof that another computer has.
+  @MainActor
+  private func citeProofElsewhere(_ owner: WorkProofOwner) {
+    let id = owner.artifact.id
+    // The Proof sheet can have asked the chat's own computer, which has only
+    // the record: that read, or its error, is not this copy's.
+    if citedProofArtifacts[id] == nil {
+      artifactContentLoadTasks.removeValue(forKey: id)?.cancel()
+      if case .error = artifactContent[id] { removeArtifactContent(for: id) }
+    }
+    citedProofArtifacts[id] = owner.artifact
+  }
+
   /// The computer that held a cited proof has it no more: its card starts over.
   @MainActor
   private func searchAgainForProof(_ artifactId: String) {
@@ -5884,7 +5897,7 @@ struct WorkSessionDestinationContent: View {
     // Another computer is known to hold it: nobody is asked.
     if let owner = syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: trimmedId) {
       missingProofErrors.removeValue(forKey: trimmedId)
-      citedProofArtifacts[trimmedId] = owner.artifact
+      citeProofElsewhere(owner)
       return
     }
 
@@ -5993,11 +6006,7 @@ struct WorkSessionDestinationContent: View {
     if let owner = answer.owner {
       missingProofErrors.removeValue(forKey: artifactId)
       refreshTimestamps.proofIdsNotFound.remove(artifactId)
-      if !ownsProofFile(artifactId) {
-        // The Proof sheet can have tried the record here, which has no file.
-        if case .error = artifactContent[artifactId] { removeArtifactContent(for: artifactId) }
-        citedProofArtifacts[artifactId] = owner.artifact
-      }
+      if !ownsProofFile(artifactId) { citeProofElsewhere(owner) }
       return
     }
     switch ownAnswer {
