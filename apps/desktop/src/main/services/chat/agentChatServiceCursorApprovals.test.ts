@@ -11,7 +11,15 @@ import {
   waitForEvent,
 } from "./agentChatService.testHarness";
 import { describe, expect, it, vi } from "vitest";
+import { loadQwenUserSettings } from "../ai/qwenUserSettings";
 import { clearCursorCliModelsCache } from "./cursorModelsDiscovery";
+import {
+  beginRuntimeCatalogRead,
+  getSharedRuntimeCatalog,
+  rememberRuntimeCatalog,
+  reserveRuntimeCatalogScope,
+  resetModelPickerRuntimeCatalogForTests,
+} from "../../../renderer/components/shared/ModelPicker/runtimeCatalogCache";
 
 describe("Cursor approval cards", () => {
   it("keeps Cursor SDK approvals live when preview persistence fails", async () => {
@@ -447,6 +455,121 @@ describe("Cursor approval cards", () => {
       expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: "sdk" })).stale).toBe(true);
     } finally {
       release?.();
+      service.forceDisposeAll();
+    }
+  });
+
+  it("keeps newer Cursor SDK probe when an unrelated build stalls on mergeQwenSettingsModels or passes explicit cursorSource:all", async () => {
+    process.env.CURSOR_API_KEY = "crsr_test";
+    clearCursorCliModelsCache();
+    resetModelPickerRuntimeCatalogForTests();
+    const cursorIdsOf = (catalog: Awaited<ReturnType<ReturnType<typeof createService>["service"]["getModelCatalog"]>> | null) =>
+      catalog?.groups
+        ?.find((group) => group.key === "cursor")
+        ?.providers.flatMap((p) => p.subsections.flatMap((s) => s.models.map((m) => m.id))) ?? [];
+    const emptyQwen = {
+      authenticated: false,
+      models: [],
+      defaultModelId: null,
+      selectedType: null,
+      baseUrlOrigin: null,
+    };
+
+    const { service } = createService();
+    let qwenStallStarted!: () => void;
+    let releaseQwenStall!: () => void;
+    const qwenStalling = new Promise<void>((resolve) => { qwenStallStarted = resolve; });
+    const qwenBlocked = new Promise<void>((resolve) => { releaseQwenStall = resolve; });
+    let explicitAllStarted!: () => void;
+    let releaseExplicitAll!: () => void;
+    const explicitAllProbing = new Promise<void>((resolve) => { explicitAllStarted = resolve; });
+    const explicitAllBlocked = new Promise<void>((resolve) => { releaseExplicitAll = resolve; });
+    try {
+      cursorModelsListMock.mockResolvedValue([
+        { id: "composer-old", displayName: "Composer Old" },
+      ]);
+      await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+
+      // Defer the second loadQwenUserSettings() call (the post-probe mergeQwenSettingsModels await
+      // inside buildModelCatalog) while an unrelated refresh is about to publish.
+      let qwenCalls = 0;
+      vi.mocked(loadQwenUserSettings).mockImplementation(async () => {
+        qwenCalls += 1;
+        if (qwenCalls === 2) {
+          qwenStallStarted();
+          await qwenBlocked;
+        }
+        return emptyQwen;
+      });
+      vi.mocked(probeOpenCodeProviderInventory).mockResolvedValueOnce({
+        modelIds: [],
+        providers: [],
+        descriptors: [],
+        error: null,
+      });
+
+      const stalledUnrelated = service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+      await qwenStalling;
+
+      // While unrelated build is stalled on mergeQwenSettingsModels, Cursor SDK discovers composer-new.
+      cursorModelsListMock.mockResolvedValue([
+        { id: "composer-old", displayName: "Composer Old" },
+        { id: "composer-new", displayName: "Composer New" },
+      ]);
+      const freshSdk = await service.getModelCatalog({
+        mode: "force",
+        refreshProvider: "cursor",
+        cursorSource: "sdk",
+      });
+      expect(cursorIdsOf(freshSdk)).toContain("cursor/composer-new");
+
+      // Release mergeQwenSettingsModels: host cache and a brand-new client must still see composer-new.
+      releaseQwenStall();
+      const stalledResult = await stalledUnrelated;
+      expect(cursorIdsOf(stalledResult)).toContain("cursor/composer-new");
+      const hostCachedAfterQwen = await service.getModelCatalog({ mode: "cached" });
+      expect(cursorIdsOf(hostCachedAfterQwen)).toContain("cursor/composer-new");
+      const newClientScope = "new-client-after-qwen-stall";
+      const scopeSerial = reserveRuntimeCatalogScope(newClientScope);
+      const readSeq = beginRuntimeCatalogRead(newClientScope);
+      rememberRuntimeCatalog(hostCachedAfterQwen, { mode: "cached", scopeKey: newClientScope, scopeSerial, readSeq });
+      expect(cursorIdsOf(getSharedRuntimeCatalog(newClientScope))).toContain("cursor/composer-new");
+
+      // Explicit cursorSource: "all" on an unrelated refresh must also preserve a newer cursor:sdk probe
+      // rather than falling back to its stale passive cursor:all read.
+      vi.mocked(loadQwenUserSettings).mockResolvedValue(emptyQwen);
+      vi.mocked(probeOpenCodeProviderInventory).mockImplementationOnce(async () => {
+        explicitAllStarted();
+        await explicitAllBlocked;
+        return { modelIds: [], providers: [], descriptors: [], error: null };
+      });
+      const slowExplicitAll = service.getModelCatalog({
+        mode: "force",
+        refreshProvider: "opencode",
+        cursorSource: "all",
+      });
+      await explicitAllProbing;
+
+      cursorModelsListMock.mockResolvedValue([
+        { id: "composer-old", displayName: "Composer Old" },
+        { id: "composer-new", displayName: "Composer New" },
+        { id: "composer-v3", displayName: "Composer V3" },
+      ]);
+      await service.getModelCatalog({
+        mode: "force",
+        refreshProvider: "cursor",
+        cursorSource: "sdk",
+      });
+
+      releaseExplicitAll();
+      const explicitAllResult = await slowExplicitAll;
+      expect(cursorIdsOf(explicitAllResult)).toContain("cursor/composer-v3");
+      const hostCachedAfterAll = await service.getModelCatalog({ mode: "cached" });
+      expect(cursorIdsOf(hostCachedAfterAll)).toContain("cursor/composer-v3");
+    } finally {
+      releaseQwenStall?.();
+      releaseExplicitAll?.();
+      vi.mocked(loadQwenUserSettings).mockResolvedValue(emptyQwen);
       service.forceDisposeAll();
     }
   });

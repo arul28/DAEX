@@ -107698,6 +107698,7 @@ export function createAgentChatService(args: {
     generation: providerModelsGeneration(),
     models: new Map<string, AgentChatModelInfo[]>(),
     latestCursor: null as CursorModelReadRecord | null,
+    activeCursorKeys: new Set<string>(),
   };
   let publishedModelsGeneration = -1;
   /** One entry per read that lists different models: Cursor's differ by source. */
@@ -108490,13 +108491,22 @@ export function createAgentChatService(args: {
     const modelsGenerationAtStart = providerModelsGeneration();
     const mode = catalogArgs?.mode ?? "refresh-stale";
     const refreshProvider = catalogArgs?.refreshProvider;
+    const requestedCursorSource: "sdk" | "cli" | undefined =
+      catalogArgs?.cursorSource === "sdk" || catalogArgs?.cursorSource === "cli"
+        ? catalogArgs.cursorSource
+        : undefined;
     if (mode === "cached" && modelCatalogCache) {
       return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale());
     }
     // Concurrent builds share discoveries only within the same sign-in.
     // Late replies from the previous login still write to their original map.
     if (providerModelReads.generation !== modelsGenerationAtStart) {
-      providerModelReads = { generation: modelsGenerationAtStart, models: new Map(), latestCursor: null };
+      providerModelReads = {
+        generation: modelsGenerationAtStart,
+        models: new Map(),
+        latestCursor: null,
+        activeCursorKeys: new Set(),
+      };
     }
     const currentReads = providerModelReads;
     const latestProviderModelReads = currentReads.models;
@@ -108563,22 +108573,32 @@ export function createAgentChatService(args: {
           }
         })();
         // Recorded as it lands, so the map holds the last read to complete.
-        latestProviderModelReads.set(providerModelReadKey(provider, catalogArgs?.cursorSource), read.models);
-        // Track the latest active Cursor probe separately so unrelated provider
-        // refreshes (which read passive `cursor:all`) never roll back a newer
-        // `cursor:sdk` / `cursor:cli` probe or mix sources. An empty probe from
-        // the other Cursor source (e.g. CLI not installed while SDK is active)
-        // must not wipe the working source's cached models.
-        if (provider === "cursor" && shouldRefreshProvider("cursor")) {
-          const source = catalogArgs?.cursorSource ?? "all";
-          if (
-            read.models.length > 0
-            || !currentReads.latestCursor
-            || currentReads.latestCursor.source === source
-            || source === "all"
-          ) {
-            currentReads.latestCursor = { models: read.models, source };
+        // Passive Cursor reads only seed a key before any active Cursor probe
+        // lands, so a slow passive read cannot overwrite an active probe; and
+        // active probes update `latestCursor` so unrelated provider refreshes
+        // (including explicit `cursorSource: "all"`) preserve the newest Cursor
+        // result without mixing sources. An empty probe from the other Cursor
+        // source (e.g. CLI not installed while SDK is active) never wipes the
+        // working source's cached models.
+        if (provider === "cursor") {
+          const cursorKey = providerModelReadKey("cursor", requestedCursorSource);
+          if (shouldRefreshProvider("cursor")) {
+            latestProviderModelReads.set(cursorKey, read.models);
+            currentReads.activeCursorKeys.add(cursorKey);
+            const source: AgentChatCursorModelSource = requestedCursorSource ?? "all";
+            if (
+              read.models.length > 0
+              || !currentReads.latestCursor
+              || currentReads.latestCursor.source === source
+              || source === "all"
+            ) {
+              currentReads.latestCursor = { models: read.models, source };
+            }
+          } else if (!currentReads.activeCursorKeys.has(cursorKey)) {
+            latestProviderModelReads.set(cursorKey, read.models);
           }
+        } else {
+          latestProviderModelReads.set(providerModelReadKey(provider, requestedCursorSource), read.models);
         }
         return { provider, models: read.models, copilotLive: read.copilotLive };
       }),
@@ -108607,19 +108627,32 @@ export function createAgentChatService(args: {
 
     const descriptorInfo = new Map<string, { provider: ModelProviderGroup; info: AgentChatModelInfo }>();
     const descriptors: ModelDescriptor[] = [];
+    // Qwen's settings are the one await left (they name its models), so they
+    // are read first. Everything after is taken with no await before the
+    // publish below: the latest completed read of every provider (including
+    // `currentReads.latestCursor`) and each listed ACP provider's rows from the
+    // registry, so a read or a discovery that lands while this build waited is
+    // what this build publishes.
+    const qwenConfiguredIds = readModelsByProvider.some(
+      ({ provider }) => provider === "qwen" && (latestProviderModelReads.get("qwen")?.length ?? 0) > 0,
+    )
+      ? await mergeQwenSettingsModels().catch(() => [])
+      : [];
+    // No awaits from here through publication. A later login may already
+    // have published a different set of enabled providers while we waited.
+    if (modelCatalogCache && publishedModelsGeneration > modelsGenerationAtStart) {
+      return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale(refreshProvider, catalogArgs?.cursorSource));
+    }
     // Builds run side by side, and a Refresh waiting on a provider's discovery
-    // can finish after another build already read some provider again. So each
-    // provider publishes its last completed read across builds, and an ACP
-    // provider that listed models takes its rows again from the registry now:
-    // whichever build publishes last carries the newest lists for that login.
-    // Source-specific Cursor requests stay scoped to their own source; builds
-    // without a `cursorSource` reuse the latest active Cursor probe so a slow
-    // unrelated refresh cannot roll Cursor back to its initial passive `all`
-    // snapshot.
-    const publishedCursorRead: CursorModelReadRecord = catalogArgs?.cursorSource
+    // can finish after another build already read some provider again. Source-
+    // specific Cursor requests (`"sdk"` / `"cli"`) stay scoped to their own
+    // source; builds without a source-specific Cursor target (absent or
+    // explicit `"all"`) reuse the latest active Cursor probe so a slow
+    // unrelated refresh cannot roll Cursor back to an older passive snapshot.
+    const publishedCursorRead: CursorModelReadRecord = requestedCursorSource
       ? {
-          models: latestProviderModelReads.get(providerModelReadKey("cursor", catalogArgs.cursorSource)) ?? [],
-          source: catalogArgs.cursorSource,
+          models: latestProviderModelReads.get(providerModelReadKey("cursor", requestedCursorSource)) ?? [],
+          source: requestedCursorSource,
         }
       : currentReads.latestCursor
         ?? {
@@ -108629,20 +108662,7 @@ export function createAgentChatService(args: {
     const latestRead = (provider: ModelProviderGroup): AgentChatModelInfo[] =>
       provider === "cursor"
         ? publishedCursorRead.models
-        : latestProviderModelReads.get(providerModelReadKey(provider, catalogArgs?.cursorSource)) ?? [];
-    // Qwen's settings are the one await left (they name its models), so they
-    // are read first. Everything after is taken with no await before the
-    // publish below: the latest completed read of every provider and each
-    // listed ACP provider's rows from the registry, so a read or a discovery
-    // that lands while this build waited is what this build publishes.
-    const qwenConfiguredIds = readModelsByProvider.some(({ provider }) => provider === "qwen" && latestRead(provider).length)
-      ? await mergeQwenSettingsModels().catch(() => [])
-      : [];
-    // No awaits from here through publication. A later login may already
-    // have published a different set of enabled providers while we waited.
-    if (modelCatalogCache && publishedModelsGeneration > modelsGenerationAtStart) {
-      return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale(refreshProvider, catalogArgs?.cursorSource));
-    }
+        : latestProviderModelReads.get(providerModelReadKey(provider, requestedCursorSource)) ?? [];
     const modelsByProvider = readModelsByProvider.map(({ provider }) => {
       const models = latestRead(provider);
       if (!isAcpChatProvider(provider) || !models.length) return { provider, models };
