@@ -117,7 +117,8 @@ import {
   type BotsCallRequest,
   type BotSummary,
 } from "../../../../shared/types/bots";
-import { defaultBotLookFor, firstFreeBotSkin, newBotId, normalizeBotName } from "../../../../shared/botRegistry";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentials";
+import { keepBotApiKey, defaultBotLookFor, firstFreeBotSkin, newBotId, normalizeBotName } from "../../../../shared/botRegistry";
 import { BRAND } from "../../../../shared/brand";
 import { accountRepoScopeKey } from "../../../../shared/accountSettingsScope";
 import { settleAbortMessage } from "../../sessions/settleTerminalSession";
@@ -4065,7 +4066,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         const writes: BotRegistryWrite[] = [];
         const applied: Array<Record<string, unknown>> = [];
         const refused: Array<{ botId: string; error: string; validModelIds?: string[] }> = [];
-        const brainMoves: Array<{ botId: BotId; modelId: string; reasoningEffort: string | null }> = [];
+        const brainMoves: Array<{ useApiKey: boolean; botId: BotId; modelId: string; reasoningEffort: string | null }> = [];
         for (const change of changes) {
           const bot = live.find((entry) => entry.id === change.botId) ?? null;
           if (!isBotId(change.botId) || !bot) {
@@ -4107,8 +4108,9 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
               refused.push({ botId: bot.id, error: `${wanted} takes effort ${levels.join(", ")}, not ${effort}.` });
               continue;
             }
-            own.push({ part: "brain", botId: bot.id, value: { modelId: wanted, reasoningEffort: effort } });
-            brainMoves.push({ botId: bot.id, modelId: wanted, reasoningEffort: effort });
+            const useApiKey = keepBotApiKey(bot.brain, wanted);
+            own.push({ part: "brain", botId: bot.id, value: { modelId: wanted, reasoningEffort: effort, ...(useApiKey ? { useApiKey: true } : {}) } });
+            brainMoves.push({ botId: bot.id, modelId: wanted, reasoningEffort: effort, useApiKey });
             done.modelId = wanted;
             done.reasoningEffort = effort;
           }
@@ -4140,7 +4142,12 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         for (const move of brainMoves) {
           if (!scouts.call) break;
           try {
-            await scouts.call({ botId: move.botId, method: "updateIdentity", args: { patch: { modelPreferences: { modelId: move.modelId, reasoningEffort: move.reasoningEffort } } } });
+            const modelPreferences = { modelId: move.modelId, reasoningEffort: move.reasoningEffort, ...(move.useApiKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}) };
+            await scouts.call({ botId: move.botId, method: "updateIdentity", args: { patch: { modelPreferences } } });
+            if (move.useApiKey) {
+              await scouts.call({ botId: move.botId, method: "ensureSession", args: {} });
+              continue;
+            }
             await scouts.call({ botId: move.botId, method: "chat.updateSession", args: { modelId: move.modelId, reasoningEffort: move.reasoningEffort } }).catch(() => undefined);
           } catch {
             notApplied.push(move.botId);

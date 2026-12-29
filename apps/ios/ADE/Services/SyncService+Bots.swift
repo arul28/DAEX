@@ -145,10 +145,120 @@ struct BotProjectNote: Hashable {
 struct BotBrain: Hashable {
   var modelId: String?
   var reasoningEffort: String?
+  /// The person chose the home's default API key for this native Claude or
+  /// Codex model. Only `true` is ever stored; nil runs on the subscription.
+  var useApiKey: Bool? = nil
 
   var json: [String: Any] {
-    ["modelId": modelId as Any? ?? NSNull(), "reasoningEffort": reasoningEffort as Any? ?? NSNull()]
+    var out: [String: Any] = ["modelId": modelId as Any? ?? NSNull(), "reasoningEffort": reasoningEffort as Any? ?? NSNull()]
+    if useApiKey == true { out["useApiKey"] = true }
+    return out
   }
+}
+
+/// The two providers whose own models run on a subscription or the default API
+/// key. The raw value is also the account sign-in's id.
+enum BotNativeProvider: String {
+  case claude, codex
+
+  var keyVendor: String { self == .claude ? "Anthropic" : "OpenAI" }
+  var subscription: String { self == .claude ? "Claude" : "ChatGPT or Codex" }
+}
+
+/// What a scout's model may run on when its home is DAEX Cloud. A scout there is
+/// Chat only, so a Claude or Codex subscription can't run it: the person picks
+/// the API key, or another model.
+enum BotCloudRoute: Equatable {
+  /// Not a native Claude or Codex model, or none picked.
+  case open
+  /// The person chose the API key and it works there.
+  case onKey(BotNativeProvider)
+  /// A working key is there, and the person hasn't chosen it.
+  case offersKey(BotNativeProvider)
+  /// No key can run it: missing, rejected, or not known.
+  case blocked(BotNativeProvider, CloudSignInKeyState)
+
+  init(_ brain: BotBrain?, keyState: (BotNativeProvider) -> CloudSignInKeyState) {
+    guard let brain, let provider = BotRegistry.nativeProvider(modelId: brain.modelId) else {
+      self = .open
+      return
+    }
+    switch keyState(provider) {
+    case .automatic, .explicit: self = brain.useApiKey == true ? .onKey(provider) : .offersKey(provider)
+    case .rejected: self = .blocked(provider, .rejected)
+    case .absent: self = .blocked(provider, .absent)
+    case .unknown: self = .blocked(provider, .unknown)
+    }
+  }
+
+  /// Why the scout can't live on DAEX Cloud with this model, or nil when it can.
+  var refusal: String? {
+    switch self {
+    case .open, .onKey: return nil
+    case .offersKey(let provider):
+      return "\(Self.subscriptionLine(provider)) Use your \(provider.keyVendor) API key, billed separately, or pick another model."
+    case .blocked(let provider, .rejected):
+      return "\(provider.keyVendor) rejected your API key. Replace it in Provider settings or pick another model."
+    case .blocked(let provider, .unknown):
+      return "Couldn't check your \(provider.keyVendor) API key. Try again or pick another model."
+    case .blocked(let provider, _):
+      return "\(Self.subscriptionLine(provider)) Add an \(provider.keyVendor) API key in Provider settings or pick another model."
+    }
+  }
+
+  var keyUnknown: Bool {
+    if case .blocked(_, .unknown) = self { return true }
+    return false
+  }
+
+  private static func subscriptionLine(_ provider: BotNativeProvider) -> String {
+    "\(Brand.botsTabLabel) on \(Brand.cloudName) can't use a \(provider.subscription) subscription."
+  }
+}
+
+/// A registry write refused by `BotCloudRoute`, before any row was written.
+struct BotCloudRouteRefusal: LocalizedError {
+  let route: BotCloudRoute
+  var errorDescription: String? { route.refusal }
+}
+
+/// The account's DAEX Cloud keys, as the scout screens and writes read them:
+/// whether one works, never the key.
+@MainActor
+enum BotCloudKeys {
+  static func state(_ provider: BotNativeProvider) -> CloudSignInKeyState {
+    #if DEBUG
+    if let fixture { return fixture }
+    #endif
+    let store = AccountCloudLaunchStore.shared
+    guard store.hasCurrentAccountSignIns else { return .unknown }
+    return store.accountSignIns?.launchKeyState(provider.rawValue) ?? .unknown
+  }
+
+  static func route(_ brain: BotBrain?) -> BotCloudRoute { BotCloudRoute(brain, keyState: { state($0) }) }
+
+  /// `again`: also when an answer is held, which another device may have made old.
+  static func load(again: Bool = false) async {
+    #if DEBUG
+    if fixture != nil { return }
+    #endif
+    if again { AccountCloudLaunchStore.shared.signInsMayHaveChanged() }
+    guard let sync = SyncService.shared else { return }
+    await AccountCloudLaunchStore.shared.loadCatalogIfNeeded(using: sync)
+  }
+
+  #if DEBUG
+  /// Preview screens: `-scoutKey <eligible|on|missing|rejected|unknown>` stands for the account's answer.
+  static let fixtureName: String? = ADEPreviewScreen.requested == nil ? nil : UserDefaults.standard.string(forKey: "scoutKey")
+  private static let fixture: CloudSignInKeyState? = fixtureName.map { name in
+    switch name {
+    case "eligible", "on": return .explicit
+    case "rejected": return .rejected
+    case "missing": return .absent
+    default: return .unknown
+    }
+  }
+  #endif
 }
 
 /// `bots.status.<id>`, written by the home brain only.
@@ -759,7 +869,47 @@ enum BotRegistry {
     let model = stringOrNull(object["modelId"])
     let effort = stringOrNull(object["reasoningEffort"])
     guard model.ok, effort.ok else { return nil }
-    return BotBrain(modelId: model.value, reasoningEffort: effort.value)
+    let useApiKey = isBool(object["useApiKey"]) == true && nativeProvider(modelId: model.value) != nil
+    return BotBrain(modelId: model.value, reasoningEffort: effort.value, useApiKey: useApiKey ? true : nil)
+  }
+
+  // MARK: The API key choice
+
+  /// The id of a provider's default stored key (desktop `DEFAULT_API_CREDENTIAL_ID`).
+  static let defaultCredentialId = "default"
+
+  /// The provider whose subscription or default key runs this model, or nil for
+  /// any other model and for another stored key's route (desktop
+  /// `botBrainNativeProvider`): `claude:<key id>:<model>` names its key.
+  static func nativeProvider(modelId: String?) -> BotNativeProvider? {
+    guard let id = nonEmptyTrimmed(modelId) else { return nil }
+    let parts = id.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+    if parts.count == 3, !parts[1].isEmpty, !parts[2].isEmpty {
+      return parts[1] == defaultCredentialId ? BotNativeProvider(rawValue: parts[0]) : nil
+    }
+    if let slash = id.firstIndex(of: "/") {
+      switch id[..<slash].lowercased() {
+      case "anthropic": return .claude
+      case "openai": return .codex
+      default: return nil
+      }
+    }
+    // "unknown", not empty: an empty provider reads as Claude there.
+    return BotNativeProvider(rawValue: providerFamilyKey(workComposerRuntimeProvider(forModelId: id, currentProvider: "unknown")))
+  }
+
+  /// A model change keeps the chosen key only within the same provider (desktop `keepBotApiKey`).
+  static func keepsApiKey(_ brain: BotBrain?, next modelId: String?) -> Bool {
+    guard brain?.useApiKey == true, let provider = nativeProvider(modelId: brain?.modelId) else { return false }
+    return provider == nativeProvider(modelId: modelId)
+  }
+
+  /// Whether a home's own model choice names the default key (desktop `botBrainPreferencesUseApiKey`).
+  static func usesApiKey(_ preferences: CtoModelPreferences?) -> Bool {
+    guard let preferences, nonEmptyTrimmed(preferences.presetId) == nil,
+          nonEmptyTrimmed(preferences.credentialId) == defaultCredentialId,
+          let provider = nativeProvider(modelId: preferences.modelId) else { return false }
+    return provider.rawValue == providerFamilyKey(preferences.provider)
   }
 
   /// The status row's `activity` (desktop `botActivityLine`): spaces folded,
@@ -986,6 +1136,10 @@ enum BotRegistry {
       if parsed.skipped.contains(where: { $0.key == key }) {
         throw BotRegistryRefusal(message: "That \(write.part.rawValue) can't be saved for a \(Brand.botNoun): \(Brand.name) can't read it back.")
       }
+      // Only what every client reads: a key choice goes with a native model or not at all.
+      if write.part == .brain, let brain = readBrain(write.value) {
+        return BotRegistryWrite(part: .brain, botId: write.botId, value: brain.json)
+      }
       return write
     }
   }
@@ -1052,6 +1206,66 @@ enum BotRegistry {
       }
     }
     return rows
+  }
+
+  /// The rows a batch puts on the account, in order (desktop
+  /// `planBotRegistryBatch`). Each change is planned against what the earlier
+  /// ones leave, and a refusal of any of them returns no row at all.
+  ///
+  /// A scout that ends on DAEX Cloud must pass `BotCloudRoute` when the batch
+  /// sets its model, makes it, or moves it there. Resizing its existing
+  /// computer, clearing a dead computer and personal homes need no key check.
+  static func planBatch(
+    _ writes: [BotRegistryWrite],
+    rows: [BotRegistryRowInput],
+    now: String = nowISO(),
+    expecting expected: BotSummary? = nil,
+    keyState: (BotNativeProvider) -> CloudSignInKeyState
+  ) throws -> [BotRegistryRowWrite] {
+    // A move or a key choice belongs to the home and model the person saw.
+    // Recheck on every plan, including after refreshing Cloud sign-ins.
+    let previous = parse(rows)
+    if let expected {
+      guard let latest = previous.bots.first(where: { $0.id == expected.id }),
+            latest.home == expected.home, latest.brain == expected.brain else {
+        throw BotRegistryRefusal(message: "This \(Brand.botNoun)'s computer or model changed. Check it before saving.")
+      }
+    }
+    var current = rows
+    var planned: [BotRegistryRowWrite] = []
+    for write in writes {
+      for row in try plan(write, registry: parse(current), now: now) {
+        planned.append(row)
+        current.removeAll { $0.key == row.key && $0.scope == row.scope }
+        current.append(BotRegistryRowInput(scope: row.scope, key: row.key, value: row.value, updatedAt: now))
+      }
+    }
+
+    func value(_ part: BotRegistryPart, _ id: String, in rows: [BotRegistryRowInput]) -> Any? {
+      let key = settingKey(part, id)
+      guard let newest = rows.filter({ $0.scope == scope && $0.key == key }).max(by: { stamp($0) < stamp($1) }), !newest.deleted else { return nil }
+      return newest.value
+    }
+    func ids(_ part: BotRegistryPart) -> Set<String> {
+      let prefix = settingKey(part, "")
+      return Set(planned.filter { $0.scope == scope && $0.key.hasPrefix(prefix) }.map { String($0.key.dropFirst(prefix.count)) })
+    }
+    let before = Set(previous.bots.map(\.id))
+    let after = Set(parse(current).bots.map(\.id))
+    let brained = ids(.brain)
+    let moved = ids(.home)
+    let made = after.subtracting(before)
+    for id in brained.union(moved).union(made).sorted() {
+      guard case let .cloud(instance, device, machine, _, _, _)? = readHome(value(.home, id, in: current)) else { continue }
+      if !brained.contains(id), !made.contains(id),
+         case let .cloud(oldInstance, oldDevice, oldMachine, _, _, _)? = readHome(value(.home, id, in: rows)),
+         instance == nil || instance == oldInstance,
+         device == nil || device == oldDevice,
+         machine == nil || machine == oldMachine { continue }
+      let route = BotCloudRoute(readBrain(value(.brain, id, in: current)), keyState: keyState)
+      if route.refusal != nil { throw BotCloudRouteRefusal(route: route) }
+    }
+    return planned
   }
 }
 
@@ -2230,28 +2444,59 @@ final class BotsStore: ObservableObject {
 
   /// One registry write with the desktop's rules, then the rows written are
   /// shown at once (their stamp is now, so they read as the newest).
-  func write(_ raw: BotRegistryWrite) async throws {
+  func write(_ raw: BotRegistryWrite) async throws { try await write([raw]) }
+
+  /// A move and its billing choice must reach the account in the same request.
+  func write(_ raws: [BotRegistryWrite], expecting expected: BotSummary? = nil) async throws {
     let started = generation
-    let write = try BotRegistry.validate(raw)
-    // A plan that checks the registry reads it fresh first.
-    if write.part == .bot || write.part == .deleted || (write.part == .home && write.botId.hasPrefix("cto_")) {
-      await reload()
+    let writes = try raws.map(BotRegistry.validate)
+    func readForWrite() async throws {
+      await reloadAfterChange()
+      guard started == generation else { throw BotRegistryClient.ClientError.signedOut }
+      if let lastError { throw BotRegistryRefusal(message: lastError) }
     }
-    let planned = try BotRegistry.plan(write, registry: registry)
-    // In order: a delete's tombstone lands before its record.
-    for row in planned {
+    if expected != nil || writes.contains(where: needsFreshRead) { try await readForWrite() }
+    let planned: [BotRegistryRowWrite]
+    do {
+      // A cached key may have been removed or rejected on another device.
+      // Only a plan that needs a Cloud key triggers a fresh sign-in read.
+      planned = try BotRegistry.planBatch(writes, rows: rows, expecting: expected, keyState: { _ in .unknown })
+    } catch let refusal as BotCloudRouteRefusal where refusal.route.keyUnknown {
+      await BotCloudKeys.load(again: true)
+      guard started == generation else { throw BotRegistryClient.ClientError.signedOut }
+      try await readForWrite()
+      planned = try BotRegistry.planBatch(writes, rows: rows, expecting: expected, keyState: { BotCloudKeys.state($0) })
+    }
+    guard !planned.isEmpty else { return }
+    do {
       #if DEBUG
-      if !fixtureMode { try await client.write([row]) }
+      if !fixtureMode { try await client.write(planned) }
       #else
-      try await client.write([row])
+      try await client.write(planned)
       #endif
-      guard started == generation else { return }
+    } catch {
+      // The relay may have committed before the connection failed.
+      if started == generation { await reloadAfterChange() }
+      throw error
+    }
+    guard started == generation else { throw BotRegistryClient.ClientError.signedOut }
+    for row in planned {
       // One row per key: the list never grows with each write.
       rows.removeAll { $0.key == row.key && $0.scope == row.scope }
       rows.append(BotRegistryRowInput(scope: row.scope, key: row.key, value: row.value, updatedAt: BotRegistry.nowISO()))
     }
     registry = BotRegistry.parse(rows)
     scheduleCacheSave()
+  }
+
+  private func needsFreshRead(_ write: BotRegistryWrite) -> Bool {
+    switch write.part {
+    case .bot, .deleted: return true
+    // The model or home another device set decides whether this one may be saved.
+    case .brain: return BotRegistry.nativeProvider(modelId: (write.value as? [String: Any])?["modelId"] as? String) != nil
+    case .home: return write.botId.hasPrefix("cto_") || (write.value as? [String: Any])?["kind"] as? String == "cloud"
+    default: return false
+    }
   }
 
   // MARK: Opening a scout from a link (`daex://bot/<id>`, a scout's push)
@@ -3531,20 +3776,6 @@ extension CloudServerClient {
 /// OpenCode included: checked live in the bots scope on 2026-12-03.
 func botProviderAllowed(_ provider: String) -> Bool {
   providerSupportsLiveRedirect(providerFamilyKey(provider))
-}
-
-func botUnattendedSubscriptionNotice(modelId: String?, provider: String? = nil) -> String? {
-  guard let id = nonEmptyTrimmed(modelId) else { return nil }
-  // Pass a non-empty sentinel when provider is unknown so unprefixed models
-  // like Droid's `kimi-k2.5` never hit `workModelCatalogGroupKey`'s empty-provider "claude" fallback.
-  let resolved = workComposerRuntimeProvider(forModelId: id, currentProvider: nonEmptyTrimmed(provider) ?? "unknown")
-  switch providerFamilyKey(resolved) {
-  case "claude":
-    return "Always-on Scouts can’t use a Claude subscription. Use an Anthropic API key, Bedrock, Vertex AI, a custom endpoint or another provider."
-  case "codex":
-    return "Always-on Scouts can’t use a ChatGPT or Codex subscription. Use an OpenAI API key, a custom endpoint or another provider."
-  default: return nil
-  }
 }
 
 /// Why a scout can't run on this model, as one plain sentence, or nil when it

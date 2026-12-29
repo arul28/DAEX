@@ -166,7 +166,7 @@ import {
   type WorkNesting,
 } from "../../../shared/sessionSpawnNesting";
 import { WorkLeadsShelf, type WorkLeadShelfItem } from "../leads/WorkLeadsShelf";
-import { childIndexOfSessions, crewOf, isEffectiveLeadSession, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
+import { childIndexOfMachines, childIndexOfSessions, crewAsksOnGoneComputers, crewOf, isEffectiveLeadSession, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
 import { QUIET_LABEL_CLASS } from "./sessionListStyles";
 import { usePendingChatLaunchLaneIds } from "../../state/chatLaunchStore";
 import { openPrInChatToolsPane } from "../chat/chatPrPaneRequests";
@@ -3187,11 +3187,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     void optimisticLeadVersion;
     const items: WorkLeadShelfItem[] = [];
     const seenIds = new Set<string>();
-    const childIndexes = [childIndexOfSessions(clockSessions)];
-    const laneMachineBySessionId = new Map<string, string | null>();
-    for (const row of foreignRows) {
-      for (const s of row.sessions) laneMachineBySessionId.set(s.id, row.machineId);
-    }
+    const childIndexes = [childIndexOfSessions(allSessionsUnfiltered), childIndexOfMachines(foreignRows)];
 
     const buildItem = (
       session: TerminalSessionSummary,
@@ -3203,6 +3199,8 @@ export const SessionListPane = React.memo(function SessionListPane({
       seenIds.add(session.id);
 
       const children = crewOf(session.id, childIndexes);
+      const goneAsks = crewAsksOnGoneComputers(children, foreignRows);
+      const statusCrew = goneAsks.length ? children.filter((child) => !goneAsks.includes(child)) : children;
       const prIds = new Set<string>();
 
       const addLanePrs = (laneId: string, machineId: string | null) => {
@@ -3213,10 +3211,10 @@ export const SessionListPane = React.memo(function SessionListPane({
       };
       addLanePrs(session.laneId, meta?.machineId ?? null);
 
-      for (const child of children) addLanePrs(child.laneId, laneMachineBySessionId.get(child.id) ?? null);
+      for (const child of children) addLanePrs(child.laneId, foreignRowBySessionId.get(child.id)?.machineId ?? null);
 
       return {
-        ...summarizeLeadCrew(session, children, stallNowMs),
+        ...summarizeLeadCrew(session, statusCrew, stallNowMs),
         session,
         lead,
         binding: meta?.binding ?? null,
@@ -3257,8 +3255,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     return { activeLeadShelfItems: items, activeLeadIdSet: idSet };
   }, [
     allSessions,
-    clockSessions,
+    allSessionsUnfiltered,
     filingBucketsForForeignSessions,
+    foreignRowBySessionId,
     foreignRows,
     optimisticLeadVersion,
     prsByLaneId,

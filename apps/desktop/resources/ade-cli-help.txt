@@ -921,6 +921,9 @@ Work chats
                                                     here and resumes its own conversation there (Claude Code,
                                                     Codex), else starts fresh there with a brief (other agents, or
                                                     --brief). --all includes CLIs.
+                                                    chat move only moves: it refuses --model and keeps each chat's
+                                                    model. To move AND switch model in one command, use
+                                                    chat handoff <session> --to <machine> --model <id> (above).
     $ daex chat move --status <batch-id>             Show batch progress and per-item state
     $ daex chat move --retry <batch-id>              Resume remaining batch items
     $ daex chat fork <session> --model openai/gpt-5.6-sol [--target-lane <lane-id>]
@@ -1324,6 +1327,11 @@ Automations
 
   Agents: create one only when the person asks for it. A saved automation runs
   without asking and can start cloud computers.
+
+  Billing guard: an automation, including one run with --cloud, can't use a Claude
+  or ChatGPT/Codex subscription. Its run is refused and names the fix. Give the rule
+  a model on an API key or another provider (daex harness routes --text), and check
+  a subscription's limits with daex usage limits --text.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule

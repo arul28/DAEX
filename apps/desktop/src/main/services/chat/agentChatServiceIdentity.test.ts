@@ -1018,25 +1018,25 @@ describe("createAgentChatService", () => {
       return { db, ctoStateService, ctoMemoryService };
     }
 
-    it("persists a CTO model switch back into identity model preferences", async () => {
+    it("refuses missing keys before persisting a successful CTO model switch", async () => {
       const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
       const { service } = createService({ ctoStateService, ctoMemoryService });
-
-      const session = await service.ensureIdentitySession({
-        identityKey: "cto",
-        laneId: "lane-1",
-      });
-
-      await service.updateSession({
-        sessionId: session.id,
-        modelId: "openai/gpt-5.5",
-      });
-
-      const prefs = ctoStateService.getIdentity().modelPreferences;
-      expect(prefs?.modelId).toBe("openai/gpt-5.5");
-      expect(prefs?.provider).toBe("codex");
-
-      db.close();
+      const base = { identityKey: "cto" as const, laneId: "lane-1" };
+      const modelId = "openai/gpt-5.5";
+      const pick = { ...base, modelId, credentialId: "default" };
+      try {
+        await expect(service.ensureIdentitySession(pick)).rejects.toThrow(/API key/i);
+        const { id: sessionId, provider } = await service.ensureIdentitySession(base);
+        await expect(service.ensureIdentitySession(pick)).rejects.toThrow(/API key/i);
+        const summary = await service.getSessionSummary(sessionId);
+        expect(summary?.provider).toBe(provider);
+        expect(summary?.credentialId ?? null).toBeNull();
+        await service.updateSession({ sessionId, modelId });
+        expect(ctoStateService.getIdentity().modelPreferences).toMatchObject({ modelId, provider: "codex" });
+      } finally {
+        service.forceDisposeAll();
+        db.close();
+      }
     });
 
     // Race: several scouts live in one runtime. Ensures that land at once must

@@ -203,7 +203,7 @@ import {
   resolveWindowsShellKind,
 } from "../../../shared/cliLaunch";
 import { buildAdeRuntimeSocketEnv } from "../../../shared/adeCliGuidance";
-import { harnessPreflightEnv, resolveTrackedCliPreset } from "../chat/harnessPresetLaunch";
+import { cloudCliNeedsOriginalRoute, harnessPreflightEnv, resolveTrackedCliPreset } from "../chat/harnessPresetLaunch";
 import { prepareHarnessLaunch } from "../chat/harnessLaunchPrepare";
 import {
   cmdLineCannotCarryArg,
@@ -234,6 +234,7 @@ import {
   type CliHookReport,
 } from "./cliHookHttpServer";
 import { stripAnsi } from "../../../shared/ansiStrip";
+import { claudeSetupOutput } from "../../../shared/claudeTerminalSetup";
 import {
   buildCliStatusRequest,
   classifyCliStatus,
@@ -322,7 +323,7 @@ import {
 import { listDevinSessionCandidates, readDevinLastAssistantMessage, selectDevinLaunchSession, selectDevinSoleSession } from "./devinSessionCapture";
 import { copilotLastReplyFromEvents, copilotPermissionStateFromEvents, readCopilotEventsTail } from "./copilotSessionState";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
-import { antigravityCredentialEnv, readAntigravitySettings } from "../ai/antigravityAuth";
+import { antigravityCredentialEnv, antigravityMachineLaunchMethod } from "../ai/antigravityAuth";
 import {
   antigravityConversationFile,
   findAntigravityTerminalConversation,
@@ -340,6 +341,8 @@ import {
   withDevinAskFirst,
   type ProviderLaunchParts,
 } from "./cliLaunchArgs";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { stripUnboundCloudKeys } from "../adeCloud/cloudSignInBoot";
 import { readCliLaunchSignIn, signedOutScreenIn, SIGN_IN_REFUSALS, SIGNED_OUT_SCREENS } from "./cliSignInGate";
 import { reportProviderRuntimeAuthFailure } from "../ai/providerRuntimeHealth";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
@@ -408,6 +411,7 @@ export function materializeRuntimeCliLaunch(
   const trackedPreset = resolveTrackedCliPreset(provider, {
     presetId: runtimeCliLaunch.presetId ?? null,
     credentialId: runtimeCliLaunch.credentialId ?? null,
+    cloudKeyVersion: runtimeCliLaunch.cloudKeyVersion,
   });
   assertCliModelAllowed(runtimeCliLaunch.model, trackedPreset?.model);
   return buildTrackedCliLaunchCommand({
@@ -1201,7 +1205,7 @@ type PtyEntry = CliPromptDraft & {
   /** When that screen was last looked for, so a spinner's frames do not each read the screen. */
   cliDeviceSignInCheckedAt?: number;
   /** A vendor's first-run question is up (`trackVendorFirstRunPrompt`): the row waits on the person. */
-  vendorPromptShown?: boolean;
+  vendorPromptMessage?: string | null;
   /** When that question was last looked for. */
   vendorPromptCheckedAt?: number;
   /** One look after output goes quiet, for a question drawn inside the once-a-second window. */
@@ -1272,7 +1276,7 @@ type PtyEntry = CliPromptDraft & {
    * with the generation before it, so a key that answers a launch dialog
    * does not count as taking over (`launchDialogVisible`).
    */
-  initialInputUserKey: ((generationBefore: number) => void) | null;
+  initialInputUserKey: ((generationBefore: number, data: string) => void) | null;
   /** While a typed first message is pending: says in the terminal that it was not sent, when the CLI exits first. */
   initialInputExitNotice: (() => void) | null;
   cliUserTitleLineBuffer: string;
@@ -3984,7 +3988,7 @@ export function createPtyService({
       // A vendor's own question (consent, first run, sign-in, launch dialog)
       // is no turn's question: the reopened CLI asks it again.
       const vendorPrompt = waiting && !turnQuestion && (
-        entry.vendorPromptShown === true
+        entry.vendorPromptMessage
         || vendorQuestionOnScreen(entry, provider)
         || (provider != null && launchDialogVisible(entry, provider))
       );
@@ -4246,10 +4250,10 @@ export function createPtyService({
    * with the question up. That look is a single debounced timer, never a poll.
    */
   const trackVendorFirstRunPrompt = (entry: PtyEntry, options: { trailing?: boolean } = {}): boolean => {
-    if (!entry.tracked || entry.disposed || !entry.cliTurn) return false;
+    if (!entry.tracked || entry.disposed || !entry.cliTurn || entry.signInHold) return false;
     const provider = providerFromTool(entry.toolTypeHint);
     if (!hasVendorFirstRunPrompts(provider)) return false;
-    if (entry.cliTurnSeenThisLaunch === true && entry.vendorPromptShown !== true) return false;
+    if (entry.cliTurnSeenThisLaunch === true && !entry.vendorPromptMessage) return false;
     if (cliTurnInProgress(entry)) return false;
     const now = Date.now();
     if (!options.trailing) {
@@ -4261,7 +4265,7 @@ export function createPtyService({
       }, VENDOR_PROMPT_TRAILING_LOOK_MS);
       entry.vendorPromptTrailingTimer.unref?.();
       if (entry.vendorPromptCheckedAt != null && now - entry.vendorPromptCheckedAt < CLI_DEVICE_SIGN_IN_CHECK_MS) {
-        return entry.vendorPromptShown === true;
+        return Boolean(entry.vendorPromptMessage);
       }
     }
     entry.vendorPromptCheckedAt = now;
@@ -4269,9 +4273,9 @@ export function createPtyService({
       ? visiblePlainScreenText(entry.terminalSnapshot.terminal)
       : cliStatusScreenTextFromOutputTail(readRecentOutputTail(entry));
     const message = vendorFirstRunPromptOnScreen(provider, screen);
-    const shown = message != null;
-    if (shown === (entry.vendorPromptShown === true)) return shown;
-    entry.vendorPromptShown = shown;
+    // One menu can replace another without an intervening blank frame.
+    if (message === (entry.vendorPromptMessage ?? null)) return Boolean(message);
+    entry.vendorPromptMessage = message;
     if (!message) {
       resolveCliTurnAttention(entry);
       // Answered: back at the prompt. The output that follows reads as usual
@@ -4279,16 +4283,7 @@ export function createPtyService({
       if (runtimeStates.get(entry.sessionId)?.state === "waiting-input") setRuntimeState(entry.sessionId, "idle");
       return false;
     }
-    const session = sessionService.get(entry.sessionId);
-    if (session?.status === "running" && !session.attentionRequestedAt) {
-      const raised = onSessionAttentionRequested
-        ? onSessionAttentionRequested({ sessionId: entry.sessionId, message, source: "cli_prompt" })
-        : sessionService.requestAttention(entry.sessionId, message, "cli_prompt");
-      if (raised) {
-        entry.attentionRequested = true;
-        entry.cliPromptAttentionRaised = true;
-      }
-    }
+    raiseCliTurnAttention(entry, message);
     // The row only: no turn signal, since a question before the first prompt
     // is no turn (the row must still read Ready once it is answered).
     clearIdleTimer(entry.sessionId);
@@ -7992,6 +7987,13 @@ export function createPtyService({
     if (transition.announce && transition.to !== "idle") {
       entry.cliTurnRan = true;
       entry.cliTurnSeenThisLaunch = true;
+      // A real turn can start before the debounced screen read sees the
+      // onboarding menu disappear. Its output is no longer a login screen.
+      if (turn.source === "claude-hooks") entry.signInScreenWatchStop?.();
+      if (entry.vendorPromptMessage) {
+        entry.vendorPromptMessage = null;
+        resolveCliTurnAttention(entry);
+      }
     }
     // The CLI started the turn the held line asked for: now it was sent.
     if (transition.announce && transition.to !== "idle" && entry.cliPendingSubtitlePrompt) {
@@ -8121,7 +8123,7 @@ export function createPtyService({
     }
     const sentLine = menuKey ? null : noteCliPromptTyping(entry, data, inputSource);
     noteCliActivityInput(turn, entry, inputSource, data, sentLine, () => {
-      if (entry.signInHold || entry.vendorPromptShown || entry.cliDeviceSignInShown) return null;
+      if (entry.signInHold || entry.vendorPromptMessage || entry.cliDeviceSignInShown) return null;
       const provider = providerFromTool(entry.toolTypeHint);
       const screen = agentCliReadinessText(entry);
       if (vendorQuestionOnScreen(entry, provider, screen)
@@ -8935,9 +8937,7 @@ export function createPtyService({
   /** The screen readiness is read from: the visible rows, or the output tail before any. */
   const agentCliReadinessText = (entry: PtyEntry): string => {
     const visibleText = entry.terminalSnapshot
-      ? visibleRowsFromTerminal(entry.terminalSnapshot.terminal)
-        .map((row) => row.text)
-        .join("\n")
+      ? visiblePlainScreenText(entry.terminalSnapshot.terminal)
       : "";
     return visibleText.trim().length > 0
       ? visibleText
@@ -9132,6 +9132,7 @@ export function createPtyService({
       }
       // Open anyway: the person signs in on the CLI's own screen, and the
       // first message goes in once its prompt opens.
+      if (reason === "signed-out-screen") trackVendorFirstRunPrompt(entry, { trailing: true });
       const retry = entry.refusedSubmit;
       if (retry) {
         // Let the person use the terminal to sign in. A timeout restores
@@ -9264,12 +9265,12 @@ export function createPtyService({
    * A launch dialog is up now, and the CLI is not reporting a turn: a key
    * pressed now answers the dialog, not the CLI's prompt.
    */
-  const launchDialogVisible = (entry: PtyEntry, provider: TerminalResumeProvider): boolean => {
+  const launchDialogVisible = (entry: PtyEntry, provider: TerminalResumeProvider, screen?: string): boolean => {
     const screens = LAUNCH_DIALOG_SCREENS[provider];
     if (!screens || entry.disposed) return false;
     // `blocked` is the dialog itself (Qwen); any other report but idle is a turn.
     if (entry.agentCliState != null && !["idle", "done", "blocked"].includes(entry.agentCliState)) return false;
-    const text = agentCliReadinessText(entry);
+    const text = screen ?? agentCliReadinessText(entry);
     if (lastIndexOfAny(text.toLowerCase(), screens) < 0) return false;
     return !providerReadyMarkerVisible(provider, text) && !providerLaunchReadyMarkerVisible(provider, text);
   };
@@ -9292,7 +9293,18 @@ export function createPtyService({
     if (entry.cliDeviceSignInShown === true) return true;
     if (!provider) return false;
     if (provider === "muse") return museSandboxSetupOnScreen(text);
-    return hasVendorFirstRunPrompts(provider) && vendorFirstRunPromptOnScreen(provider, text) != null;
+    return hasVendorFirstRunPrompts(provider) && vendorFirstRunPromptOnScreen(provider, text, !entry.cliTurnSeenThisLaunch) != null;
+  };
+
+  // The legacy immediate-send path bypasses readiness. Other sends can wait
+  // in a queue or between typing and Enter while Claude opens a new dialog.
+  // Guard message writes only. Raw terminal keys still belong to the person.
+  const checkClaudeMessageInput = (entry: PtyEntry): void => {
+    if (!isClaudeTrackedCliToolType(entry.toolTypeHint)) return;
+    const screen = agentCliReadinessText(entry);
+    if (entry.signInHold || launchDialogVisible(entry, "claude", screen) || vendorQuestionOnScreen(entry, "claude", screen)) {
+      throw new AdeExpectedError("Answer Claude’s question in the terminal before sending a message.", "user");
+    }
   };
 
   const agentCliInputReadiness = (
@@ -9732,9 +9744,8 @@ export function createPtyService({
   /**
    * Re-resolve the preset a tracked CLI launched under, for a resume.
    *
-   * Gated harnesses never get one (see `harnessPresetCliGate.ts`), and a preset
-   * that has since been deleted resolves to nothing — in both cases the
-   * terminal comes back on the harness's native sign-in rather than failing.
+   * A personal computer can fall back to native sign-in for a deleted
+   * preset. A Cloud Claude or Codex session must keep its selected route.
    */
   const resolveResumePresetLaunch = (
     provider: string,
@@ -9752,7 +9763,8 @@ export function createPtyService({
     }
     try {
       return resolveTrackedCliPreset(provider, { presetId, credentialId })?.preset ?? null;
-    } catch {
+    } catch (error) {
+      if (cloudCliNeedsOriginalRoute(provider)) throw error;
       return null;
     }
   };
@@ -10222,16 +10234,21 @@ export function createPtyService({
   };
 
   const markPtyUserInput = (entry: PtyEntry, data: string, inputSource: CliInputSource = "programmatic"): void => {
+    entry.lastUserInputAt = Date.now();
+    entry.cliReportOrigin = undefined;
+    entry.userInputGeneration += 1;
+    entry.initialInputUserKey?.(entry.userInputGeneration - 1, data);
+    // Arrows and Enter can answer one onboarding menu and open another.
+    // Keep the hand up until the screen changes and never count it as a turn.
     const submitted = typeof data === "string" && isTurnSubmitWrite(data);
+    // A quick choice can beat the trailing screen check.
+    if ((entry.vendorPromptMessage || (submitted && isClaudeTrackedCliToolType(entry.toolTypeHint)))
+      && trackVendorFirstRunPrompt(entry, { trailing: true })) return;
     // A line sent while a CLI's turn runs (Claude queues it) is no new turn:
     // the row's elapsed keeps that turn's start.
     if (submitted && !cliTurnInProgress(entry)) {
       anchorTurnStart(entry.sessionId);
     }
-    entry.lastUserInputAt = Date.now();
-    entry.cliReportOrigin = undefined;
-    entry.userInputGeneration += 1;
-    entry.initialInputUserKey?.(entry.userInputGeneration - 1);
     if (submitted) {
       entry.submittedInputGeneration = entry.userInputGeneration;
       // The reply text held so far answered the line before this one.
@@ -10375,6 +10392,7 @@ export function createPtyService({
       .then(() => withCliNotes(entry, clean, async (line) => {
         const needsPaste = line.includes("\n") || line.includes("\t");
         if (entry.disposed) return false;
+        checkClaudeMessageInput(entry);
         const written = await writeAgentCliText((data) => {
           if (entry.disposed) return false;
           // A write that throws is not a delivered line: the caller puts it
@@ -10388,6 +10406,7 @@ export function createPtyService({
         }
         await delay(agentCliSubmitDelayMs(provider, needsPaste));
         if (entry.disposed) return false;
+        checkClaudeMessageInput(entry);
         return service.write({ ptyId, data: AGENT_CLI_LINE_SUBMIT_KEY, inputOrigin });
       }));
     submitInputFlights.set(entry.sessionId, flight);
@@ -10535,6 +10554,7 @@ export function createPtyService({
             presetEnv: resolveTrackedCliPreset(String(runtimeCliLaunch.provider), {
               presetId: runtimeCliLaunch.presetId ?? null,
               credentialId: runtimeCliLaunch.credentialId ?? null,
+              cloudKeyVersion: runtimeCliLaunch.cloudKeyVersion,
             })?.preset?.env ?? null,
           })
         : null;
@@ -10603,7 +10623,11 @@ export function createPtyService({
         provider === runtimeCliLaunch?.provider || provider === providerFromTool(args.toolType)
         || provider === providerFromTool(existingSession?.toolType) || provider === metadata?.provider
         || launchNamesProviderCli(parts, pinnedCliBinaries(provider)));
-      const automated = args.automationId || runtimeCliLaunch?.automationId || internal.wake?.automationRun;
+      const automated = args.inheritedUnattended || runtimeCliLaunch?.inheritedUnattended
+        || metadata?.inheritedUnattended || existingSession?.inheritedUnattended || existingSession?.resumeMetadata?.inheritedUnattended
+        || args.automationId || args.automationRunId || args.surface === "automation"
+        || runtimeCliLaunch?.automationId || runtimeCliLaunch?.automationRunId || runtimeCliLaunch?.surface === "automation"
+        || internal.wake?.automationRun;
       // The materialized launch already carries its own named home or preset.
       // A bare command inherits the shell environment, never the Settings default.
       const checkRoute = async (env: NodeJS.ProcessEnv) => {
@@ -10773,6 +10797,9 @@ export function createPtyService({
           toolType: toolTypeHint,
           startupCommand: requestedStartupCommand,
         });
+      if (automated && !existingSession && initialResumeMetadata) {
+        initialResumeMetadata = { ...initialResumeMetadata, inheritedUnattended: true };
+      }
       // Passive lineage rides on whichever record the launch resolved, so the
       // command-parsed launch fields (Codex sandbox, Claude permission mode)
       // are kept rather than replaced by a launcher-only record.
@@ -11162,12 +11189,11 @@ export function createPtyService({
           ?? undefined;
         Object.assign(launchEnv, museCredentialEnv(launchEnv, museCredentialId));
       }
-      // An Antigravity API key saved in ADE reaches the terminal as it does a
-      // chat (env only): the method agy is set to picks the key. A Google
-      // login needs nothing, so the shell keeps its own environment.
+      // Cloud terminals cannot select a chat's Gemini key. Also strip ambient
+      // keys for a Google login, even when no method has been recorded yet.
       if (toolTypeHint === "antigravity") {
-        const method = readAntigravitySettings(launchEnv).method;
-        if (method === "gemini-api-key" || method === "agent-platform") {
+        const method = antigravityMachineLaunchMethod(launchEnv);
+        if (method === "gemini-api-key" || method === "agent-platform" || isAdeCloudComputer() || isAdeCloudComputer(launchEnv)) {
           launchEnv = antigravityCredentialEnv(launchEnv, method);
         }
         // agy reports its turn state over OSC 7501 only after a terminal
@@ -11838,8 +11864,19 @@ export function createPtyService({
           || initialResumeMetadata?.launch?.credentialId?.trim()
           || initialResumeMetadata?.launch?.routeHomeId?.trim(),
         );
+        const cloudLogin = !launchBringsOwnSignIn && (isAdeCloudComputer() || isAdeCloudComputer(launchEnv));
+        if (cloudLogin && (pinnedCliProvider === "claude" || pinnedCliProvider === "codex")) {
+          stripUnboundCloudKeys(pinnedCliProvider, launchEnv, cwd || projectRoot);
+          // A removed ambient key cannot authorize the subscription left behind.
+          if (automated) await checkRoute(launchEnv);
+        }
+        if (cloudLogin && pinnedCliProvider === "codex") {
+          const { cloudCodexKeyFileRefusal } = await import("../ai/providerConnectionStatus");
+          const reason = await cloudCodexKeyFileRefusal(launchEnv);
+          if (reason) throw new AdeExpectedError(reason, "user");
+        }
         const launchSignIn = gateProvider && !launchBringsOwnSignIn
-          ? await readCliLaunchSignIn(gateProvider, launchEnv, { projectRoot })
+          ? await readCliLaunchSignIn(gateProvider, launchEnv, { projectRoot: cloudLogin ? (cwd || projectRoot) : projectRoot })
           : null;
         const signInHoldProvider = launchSignIn === "signed-out" ? gateProvider : null;
         if (signInHoldProvider && (effectiveArgs.awaitInitialInput || internal.wake?.automationRun)) {
@@ -12601,9 +12638,11 @@ export function createPtyService({
       // A trust dialog or Antigravity's first-run wizard gets DAEX's answer
       // (LAUNCH_DIALOG_ANSWERS), read once its output settles.
       armLaunchDialogAnswers(entry);
+      const setupOutput = tracked && isClaudeTrackedCliToolType(toolTypeHint) && !existingSession
+        ? claudeSetupOutput() : null;
       pty.onData((rawData) => {
         if (entry.disposed) return;
-        const data = takeCanonicalPtyOutput(entry, rawData);
+        const data = takeCanonicalPtyOutput(entry, setupOutput ? setupOutput(rawData) : rawData);
         if (data) processOutputData(data);
         if (data) scheduleLaunchDialogStep(entry);
       });
@@ -12879,12 +12918,21 @@ export function createPtyService({
         // Judged at the key, from the screen it was pressed on: the dialog may
         // be gone before the next readiness poll.
         let initialInputUserGeneration = entry.userInputGeneration;
-        entry.initialInputUserKey = provider
-          ? (generationBefore) => {
+        const observeInitialInputKey: PtyEntry["initialInputUserKey"] = provider
+          ? (generationBefore, data) => {
             if (generationBefore !== initialInputUserGeneration) return;
-            if (launchDialogVisible(entry, provider)) initialInputUserGeneration = entry.userInputGeneration;
+            if (provider === "claude") {
+              // Arrow keys and Enter answer setup choices. Text, pastes and
+              // keys at the composer still cancel the queued first message.
+              if (!/^(?:\x1b(?:\[|O)[ABCD]|\r\n?|\n)+$/.test(data)) return;
+              const screen = agentCliReadinessText(entry);
+              if (!vendorFirstRunPromptOnScreen(provider, screen, !entry.cliTurnSeenThisLaunch)
+                && !launchDialogVisible(entry, provider, screen)) return;
+            } else if (!launchDialogVisible(entry, provider)) return;
+            initialInputUserGeneration = entry.userInputGeneration;
           }
           : null;
+        entry.initialInputUserKey = observeInitialInputKey;
         // Said in the terminal itself: the launch already returned, so a log
         // line alone would leave an empty prompt with no reason.
         const showInitialInputNotSent = (reason: string): void => {
@@ -12922,6 +12970,10 @@ export function createPtyService({
                   signInHold.resumeFirstMessage = () => {
                     if (resumed || entry.disposed) return;
                     resumed = true;
+                    if (provider === "claude") {
+                      entry.initialInputUserKey = observeInitialInputKey;
+                      armInitialInputExitNotice();
+                    }
                     void writeInitialInput().catch(failInitialInputLaunch);
                   };
                   logger.info("pty.initial_input_held_for_sign_in", { ptyId, sessionId, provider });
@@ -13003,10 +13055,15 @@ export function createPtyService({
                 // message (a reopen) is not theirs and stays off it.
                 const personPrompt = (runtimeCliLaunch?.initialPrompt ?? effectiveArgs.firstPrompt)?.trim();
                 if (personPrompt) noteSentPromptForSubtitle(entry, personPrompt, entry.cliTurn?.phase ?? "idle");
+                // From the first clearing key onwards, any input belongs to the person.
+                if (provider === "claude") entry.initialInputUserKey = null;
                 const wrote = await writeAgentCliInput((data) => {
+                  if (provider === "claude" && userTookControl()) return false;
+                  checkClaudeMessageInput(entry);
                   pty.write(data);
                   return true;
                 }, submittedInitialInput, provider);
+                if (provider === "claude" && userTookControl()) return;
                 if (!wrote) throw new Error("PTY rejected initial input writes.");
                 if (provider === "codex") {
                   let submitNoted = false;
@@ -13027,6 +13084,8 @@ export function createPtyService({
                   }
                 } else {
                   await delay(agentCliSubmitDelayMs(provider, agentCliTextNeedsPaste(provider, submittedInitialInput)));
+                  if (provider === "claude" && userTookControl()) return;
+                  checkClaudeMessageInput(entry);
                   noteOpeningSubmit();
                   if (entry.cliTurn) noteCliTurnSubmit(entry.cliTurn, entry.cliTurn.phase);
                   watchFirstMessageRefusal(entry, ptyId, provider, submittedInitialInput);
@@ -13366,6 +13425,7 @@ export function createPtyService({
               let pureWake = wake && !cliTurnInProgress(entry) ? wake : undefined;
               let generation = entry.userInputGeneration;
               const write = (data: string) => {
+                checkClaudeMessageInput(entry);
                 if (entry.userInputGeneration !== generation) pureWake = undefined;
                 if (provider && data === submitKey) {
                   entry.signInScreenWatchStop?.();
@@ -13623,6 +13683,8 @@ export function createPtyService({
          * provider's own files say.
          */
         neverPrompted?: boolean;
+        /** Only a Cloud restore with an already placed conversation sets this. */
+        requireResume?: boolean;
         signInHold?: CliReopenEntry["signInHold"];
       },
     ): Promise<PtyResumeSessionResult & { neverPrompted?: boolean }> {
@@ -13698,6 +13760,9 @@ export function createPtyService({
       }
 
       const reopensNeverPrompted = neverPrompted || options?.neverPrompted === true;
+      if (options?.requireResume && reopensNeverPrompted) {
+        throw new Error("The saved CLI conversation is missing from the selected sign-in.");
+      }
       const { flight } = getOrCreateResumeFlight(resumableSession, resumeLaunch, args, false, reopensNeverPrompted, undefined, undefined, held ? held.prompt : undefined);
       const created = await flight;
       return {
@@ -14042,7 +14107,7 @@ export function createPtyService({
         logger.warn("pty.write_failed", { ptyId, err: String(err) });
         return false;
       }
-      if (!terminalReport) {
+      if (!terminalReport && !entry.vendorPromptMessage) {
         // The bytes are out. What follows is bookkeeping, and a database or
         // title failure here must not report the user's line as not sent.
         try {
@@ -14588,6 +14653,7 @@ export function createPtyService({
           markPtyUserInput(target, data);
           if (args.fromUser === true) claimAgentShellForUser(target, data);
           target.pty.write(data);
+          if (target.vendorPromptMessage) return true;
           clearCommittedCliActivity(target, data, args.fromUser === true);
           tryCliUserTitleFromWrite(target, data);
           setRuntimeState(target.sessionId, "running");
@@ -14726,6 +14792,7 @@ export function createPtyService({
         markPtyUserInput(entry, data, source === "host" ? "programmatic" : source);
         claimAgentShellForUser(entry, data);
         entry.pty.write(data);
+        if (entry.vendorPromptMessage) return true;
         clearCommittedCliActivity(entry, data, source !== "host");
         tryCliUserTitleFromWrite(entry, data);
         setRuntimeState(entry.sessionId, "running");

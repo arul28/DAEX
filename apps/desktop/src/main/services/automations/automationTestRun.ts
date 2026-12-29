@@ -32,6 +32,8 @@ import { isRecord, nowIso } from "../shared/utils";
 import type { AutomationPrLaneService } from "./automationPrBranchLane";
 import type { TriggerContext } from "./automationService";
 import { automationRunNeedsLane } from "../../../shared/automationRunLane";
+import { isAdeCloudHome } from "../../../shared/automationHome";
+import { usesCloudAutomationKey } from "./automationModelRoute";
 import { BRAND } from "../../../shared/brand";
 
 /** `resolvePlaceholders` from automationService, passed in so this module does not import it back. */
@@ -312,6 +314,10 @@ export function createAutomationTestRuns({
     const steps = testRuleSteps(rule);
     if (steps && steps.length === 0) problems.push("This automation has no steps to test.");
     if (!steps && !(rule.prompt ?? "").trim()) problems.push("This automation has no prompt for its agent.");
+    if (!steps && usesCloudAutomationKey(rule.modelConfig)
+      && (rule.execution?.cloud || isAdeCloudHome(rule.home)) && (mode === "safe" || !rule.execution?.cloud)) {
+      problems.push(`This test runs on this computer and can't use the API key selected for ${BRAND.CLOUD_NAME}. Use Run now to start it on Cloud.`);
+    }
     if (rule.execution?.laneMode === "pr-branch" && !trigger.pr?.number && !trigger.laneId) {
       problems.push("This automation works in a pull request's branch. Pick a pull request to test with.");
     }

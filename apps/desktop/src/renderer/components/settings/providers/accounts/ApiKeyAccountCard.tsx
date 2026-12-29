@@ -6,7 +6,6 @@
 import { useId, useState, type ReactNode } from "react";
 import { Key, Plus, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
-import { providerKeyEligible } from "../../../../../shared/types/apiCredentials";
 import { confirmDialog } from "../../../ui/dialog";
 import { Banner } from "../../../ui/notice/Banner";
 import { NoticeBadge } from "../../../ui/notice/NoticeParts";
@@ -16,7 +15,7 @@ import { AddApiKeySheet, type ApiKeyDraft } from "../keys/AddApiKeySheet";
 import { KeyTestStatus, TestConnectionButton, useKeyConnectionTest } from "../keys/KeyConnectionTest";
 import { ApiKeySheetView } from "../keys/ProviderApiKeySheet";
 import { endpointHost, providerKeySpec, resolveKeyEnvVar } from "../keys/providerKeySpecs";
-import { keyWhereLabel, rejectionText, savedKeyIsHere, useKeySuggestionDismissed, whereWith, type ProviderKeyState } from "../keys/useAccountProviderKeys";
+import { keyStartsChats, keyWhereLabel, ONLY_CLOUD, rejectionText, sameWhere, savedKeyIsHere, useKeySuggestionDismissed, whereWith, type ProviderKeyState } from "../keys/useAccountProviderKeys";
 import { providerActionMessage } from "../providerErrorMessage";
 import type { MachineFirstSettingsProvider } from "../providerPageModel";
 
@@ -125,7 +124,7 @@ export function useApiKeySheet(keys: ProviderKeyState | null, placeName: string,
     replace: () => setOpen("replace"),
     element: open === "key" || open === "replace" ? (
       <ApiKeySheetView keys={keys} placeName={placeName} startReplacing={open === "replace"} onClose={() => setOpen(null)}
-        onSaved={(saved) => onSaved?.(savedKeyIsHere(keys.place, saved), providerKeyEligible(saved))}
+        onSaved={(saved) => onSaved?.(savedKeyIsHere(keys.place, saved), keyStartsChats(keys.place, saved))}
         onDeleted={() => onSaved?.(false, false)}
         onCustomEndpoint={endpoints ? () => setOpen("endpoint") : undefined} />
     ) : open === "endpoint" ? (
@@ -136,7 +135,7 @@ export function useApiKeySheet(keys: ProviderKeyState | null, placeName: string,
 
 /** "Add API key" in the header. Gone once the place has the key (its row has Manage), or while a saved one is offered (`offered`: "Use here"). */
 export function AddApiKeyButton({ keys, offered = false, onOpen }: { keys: ProviderKeyState; offered?: boolean; onOpen: () => void }) {
-  if (keys.loading || keys.saved?.here || offered) return null;
+  if (keys.loading || keys.error || keys.saved?.here || offered) return null;
   return (
     <button type="button" className="kit-btn" data-size="sm" onClick={onOpen}>
       <Plus size={11} weight="bold" /> Add API key
@@ -145,12 +144,12 @@ export function AddApiKeyButton({ keys, offered = false, onOpen }: { keys: Provi
 }
 
 /** The key the place has: whether new chats use it, where else it is, and Manage. A key the provider refused is never the one in use. */
-export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = false, onSelect, onManage, onReplace, note = "Billed per use" }: {
+export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = false, onSelect, onManage, onReplace, note }: {
   keys: ProviderKeyState;
   inUse: boolean;
   blockedReason?: string | null;
   busy?: boolean;
-  /** Null where there is nothing to choose (DAEX Cloud as a whole, or the key is in use). */
+  /** Null where there is nothing to choose: the key is in use, or on DAEX Cloud, where Manage has the setting. */
   onSelect: (() => void) | null;
   onManage: () => void;
   onReplace: () => void;
@@ -162,26 +161,32 @@ export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = fa
   if (!saved?.here) return null;
   const rejected = saved.rejectedAt !== null;
   const active = inUse && !rejected;
-  const manual = !rejected && !active && !saved.useWhenSignedOut && !saved.endpoint;
+  const onCloud = place.kind !== "computer";
+  const manual = !onCloud && !rejected && !active && !saved.useWhenSignedOut && !saved.endpoint;
+  const line = manual ? "Used only when you choose it"
+    : !onCloud ? note ?? "Billed per use"
+      : active ? `Billed per use to your ${keys.spec.billing}` : "New Cloud chats don't start on it";
   return (
     <SignInCard
       name={saved.label}
       tail={saved.maskedTail}
       icon={<Key size={14} aria-hidden />}
       inUse={active}
-      badge={rejected ? "Key rejected" : active ? "New chats" : manual ? "Manual only" : null}
+      badge={rejected ? "Key rejected" : active ? (onCloud ? "New Cloud chats" : "New chats") : manual ? "Manual only" : onCloud ? "Available" : null}
       badgeTone={rejected ? "warning" : active ? "accent" : "neutral"}
       busy={busy}
-      onSelect={active ? null : onSelect}
-      blockedReason={!onSelect || active ? null
+      onSelect={active || onCloud ? null : onSelect}
+      blockedReason={!onSelect || active || onCloud ? null
         : rejected ? "Test or replace this key before you use it for new chats."
           : saved.endpoint ? "A key with its own endpoint can't be the one new chats use." : blockedReason}
       reasonSaid={rejected}
       tags={(
         <>
-          <span className="kit-tag" data-ph-mask="">{saved.where ? keyWhereLabel(saved.where, machines) : place.kind === "cloud-computer" ? "Only this cloud computer" : "Only this computer"}</span>
+          {onCloud && saved.where && sameWhere(saved.where, ONLY_CLOUD) ? null : (
+            <span className="kit-tag" data-ph-mask="">{saved.where ? keyWhereLabel(saved.where, machines) : onCloud ? "Only this cloud computer" : "Only this computer"}</span>
+          )}
           {saved.endpoint ? <span className="kit-tag">{endpointHost(saved.endpoint)}</span> : null}
-          {rejected ? null : <span className="ade-pv-signcard-note">{manual ? "Used only when you choose it" : note}</span>}
+          {rejected ? null : <span className="ade-pv-signcard-note">{line}</span>}
           {saved.otherKeyWhere ? <span className="ade-pv-signcard-note">Your account has a different key.</span> : null}
         </>
       )}
@@ -228,7 +233,7 @@ export function ApiKeySuggestionCard({ keys, onDismiss, placeName, onManage, onA
     setBusy(true);
     setError(null);
     try {
-      await keys.setWhere(whereWith(saved.where!, place.whereKey));
+      await keys.setWhere(whereWith(saved.where!, place.whereKey), place.kind === "computer" ? {} : { useForCloudChats: false });
       onAdded?.();
     } catch (err) {
       setError(providerActionMessage(err, `The key could not be added to ${placeName}.`));
@@ -261,21 +266,24 @@ export function ApiKeySuggestionCard({ keys, onDismiss, placeName, onManage, onA
 }
 
 /** A key or token the computer's environment supplies. DAEX shows it and can't change it. */
-export function EnvironmentKeyCard({ name, envVar, tail, inUse, onSelect = null, blockedReason = null }: {
+export function EnvironmentKeyCard({ name, envVar, tail, inUse, detectedOnCloud = false, onSelect = null, blockedReason = null }: {
   name: string;
   envVar?: string | null;
   tail?: string | null;
   inUse: boolean;
+  /** A key seen on a Cloud computer cannot be selected as a provider account. */
+  detectedOnCloud?: boolean;
   onSelect?: (() => void) | null;
   blockedReason?: string | null;
 }) {
   return (
-    <SignInCard name={name} tail={tail} icon={<Key size={14} aria-hidden />} inUse={inUse} badge={inUse ? "New chats" : null}
-      onSelect={inUse ? null : onSelect} blockedReason={inUse ? null : blockedReason}
+    <SignInCard name={name} tail={tail} icon={<Key size={14} aria-hidden />} inUse={inUse && !detectedOnCloud} badge={inUse && !detectedOnCloud ? "New chats" : null}
+      onSelect={inUse || detectedOnCloud ? null : onSelect} blockedReason={inUse || detectedOnCloud ? null : blockedReason}
       tags={(
         <>
-          <span className="kit-tag">Set outside {BRAND.NAME}</span>
+          <span className="kit-tag">{detectedOnCloud ? "Detected on this computer" : `Set outside ${BRAND.NAME}`}</span>
           {envVar ? <code className="ade-pv-signcard-note">{envVar}</code> : null}
+          {detectedOnCloud ? <span className="ade-pv-signcard-note">To use a key by default for new chats, enable it under {BRAND.CLOUD_NAME} API key.</span> : null}
         </>
       )}
     />

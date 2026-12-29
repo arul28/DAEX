@@ -331,8 +331,6 @@ struct ProviderAccountsInlineSection: View {
   var isCloudComputer = false
   /// Options for the computer scope picker in the unified API key sheet.
   var machineOptions: [IntegrationMachineOption] = []
-  /// Reports whether this computer currently has a signed-in subscription account (for Cloud badge accuracy).
-  var onSubscriptionStateChange: ((Bool) -> Void)? = nil
   /// The computer menu's line while nobody is signed in here and a key decides
   /// it; nil when the accounts do.
   var onSummaryChange: ((String?) -> Void)? = nil
@@ -382,13 +380,13 @@ struct ProviderAccountsInlineSection: View {
   }
   /// New chats are set to use a key that the provider refused, so they stop.
   private func stoppedOnRejectedKey(_ choice: ProviderApiKeyChoice) -> Bool {
-    choice.rejected && store.settings?.prefersApiKey == true
+    !isCloudComputer && choice.rejected && store.settings?.prefersApiKey == true
   }
   /// Opens on the account's key when there is one.
   private func openKeySheet() {
     if let existing = apiKeys.summary(for: nativeKeyProvider) {
       keySheetMode = .manage(existing)
-    } else {
+    } else if apiKeys.canAddKey(nativeKeyProvider, using: machine.host) {
       keySheetMode = .add
     }
   }
@@ -399,11 +397,14 @@ struct ProviderAccountsInlineSection: View {
       settings: store.settings,
       keyAvailableHere: keyAvailableHere,
       keysLoading: apiKeys.loading,
-      keysError: apiKeys.errorMessage,
+      keysError: apiKeys.keyReadError(for: nativeKeyProvider),
       useWhenSignedOut: keySummary?.useWhenSignedOut ?? true,
-      isRejected: keySummary?.isRejected == true
+      isRejected: keySummary?.isRejected == true,
+      isCloudComputer: isCloudComputer,
+      useForCloudChats: keySummary?.cloudChatsSettingOn == true
     )
   }
+  private var cloudKeyStartsChats: Bool { isCloudComputer && keyChoice.inUse }
   private var smartBalanceOn: Bool { keyChoice.smartBalance }
   private var keySummaryLine: String? {
     guard store.loaded, let keySummary, keyAvailableHere,
@@ -434,7 +435,8 @@ struct ProviderAccountsInlineSection: View {
           addApiKeyDisabled: apiKeys.busy || machine.host == nil,
           headerPlacement: true,
           onAddAccount: { addAccount() },
-          onAddApiKey: isCloudComputer || keyRowShown ? nil : { openKeySheet() }
+          onAddApiKey: isCloudComputer || keyRowShown
+            || (keySummary == nil && !apiKeys.canAddKey(nativeKeyProvider, using: machine.host)) ? nil : { openKeySheet() }
         )
       }
       if let error = store.errorMessage {
@@ -457,12 +459,8 @@ struct ProviderAccountsInlineSection: View {
           tone: .warn
         )
       }
-      if let keyError = apiKeys.errorMessage {
-        ADESettingsNotice(
-          message: keyError,
-          tone: .crit,
-          dismiss: { apiKeys.errorMessage = nil }
-        )
+      if let keyError = apiKeys.keyReadError(for: nativeKeyProvider) {
+        ProviderKeyReadNotice(store: apiKeys, provider: nativeKeyProvider, host: machine.host, message: keyError)
       }
       ADESettingsRows {
         if !store.loaded {
@@ -478,10 +476,11 @@ struct ProviderAccountsInlineSection: View {
               summary: keySummary,
               whereLabel: whereLabel,
               activeBadge: choice.inUse ? "New chats" : nil,
-              smartBalanceBlocksSelection: choice.smartBalance,
-              canSelect: canChange && !choice.smartBalance && !choice.inUse && !choice.rejected,
+              smartBalanceBlocksSelection: !isCloudComputer && choice.smartBalance,
+              canSelect: !isCloudComputer && canChange && !choice.smartBalance && !choice.inUse && !choice.rejected,
               busy: apiKeys.busy || store.loading,
               canManage: canChange,
+              showsManualOnly: !isCloudComputer,
               onSelect: { selectApiKeyForNewChats(keySummary) },
               onTestConnection: machine.host?.supportsProviderAccountsAction("ai.testProviderApiKey") == true ? {
                 testApiKey()
@@ -539,18 +538,10 @@ struct ProviderAccountsInlineSection: View {
       if !store.loaded && !store.loading { await store.load() }
       if machine.quota == nil { await machine.loadQuota() }
       await apiKeys.load(using: machine.host)
-      if store.loaded {
-        onSubscriptionStateChange?(store.accounts.contains(where: \.canTakeChats))
-      }
     }
     .onAppear { onSummaryChange?(keySummaryLine) }
     .onChange(of: keySummaryLine) { _, line in onSummaryChange?(line) }
     .onDisappear { onSummaryChange?(nil) }
-    .onChange(of: store.accounts) { _, next in
-      if store.loaded {
-        onSubscriptionStateChange?(next.contains(where: \.canTakeChats))
-      }
-    }
     .adeToast($toast)
     .sheet(item: $keySheetMode) { mode in
       if let host = machine.host {
@@ -639,6 +630,7 @@ struct ProviderAccountsInlineSection: View {
           store: store,
           accountId: account.id,
           canChange: canChange,
+          canChooseForNewChats: canUse(account),
           routingBadge: routingBadge(account),
           onSignIn: { signIn = ProviderAccountSignInRoute(account: $0) },
           onRestoreReplaced: { restoreReplaced(account) }
@@ -659,7 +651,7 @@ struct ProviderAccountsInlineSection: View {
       }
       .buttonStyle(ADEKitRowButtonStyle())
 
-      if apiKeySelectedForNewChats, canChange, account.canTakeChats {
+      if !isCloudComputer, apiKeySelectedForNewChats, canChange, account.canTakeChats {
         Button("Use") { useForNewChats(account) }
           .buttonStyle(ADEKitButtonStyle())
           .disabled(store.busyAccountId == account.id)
@@ -696,7 +688,7 @@ struct ProviderAccountsInlineSection: View {
   /// Smart switching means something for Claude with two logins to spread chats over.
   /// Disabled for Codex (OpenAI Terms §3.1).
   private var showsSmartBalance: Bool {
-    provider != .codex && (providerAccountLoginCount(store.accounts) >= 2 || store.settings?.smartBalance == true)
+    !cloudKeyStartsChats && provider != .codex && (providerAccountLoginCount(store.accounts) >= 2 || store.settings?.smartBalance == true)
   }
 
   private var smartBalanceHint: String {
@@ -750,9 +742,9 @@ struct ProviderAccountsInlineSection: View {
 
   /// The account can become where new chats go, and is not already.
   private func canUse(_ account: ProviderAccount) -> Bool {
-    account.canTakeChats && (
+    !cloudKeyStartsChats && account.canTakeChats && (
       (provider != .codex && store.settings?.smartBalance == true)
-      || store.settings?.prefersApiKey == true
+      || (!isCloudComputer && store.settings?.prefersApiKey == true)
       || !account.isDefault
     )
   }
@@ -809,10 +801,11 @@ struct ProviderAccountsInlineSection: View {
   }
 
   private func routingBadge(_ account: ProviderAccount) -> String? {
-    providerAccountRoutingBadge(
+    guard !cloudKeyStartsChats else { return nil }
+    return providerAccountRoutingBadge(
       account,
       smartBalance: provider != .codex && store.settings?.smartBalance == true,
-      preferApiKey: keyChoice.inUse || store.settings?.prefersApiKey == true,
+      preferApiKey: !isCloudComputer && (keyChoice.inUse || store.settings?.prefersApiKey == true),
       isNext: isBalanceNext(account)
     )
   }

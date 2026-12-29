@@ -573,8 +573,11 @@ describe("changes to a chat whose cloud computer is not awake", () => {
       expect(response.status).toBe(200);
     };
 
+    await putSession("cli-current", { kind: "cli", toolType: "claude", cliHistoryRevision: "a".repeat(32) });
     await putSession("cli-sub-1", {
       kind: "cli",
+      cliHistoryRevision: "1".repeat(32),
+      cliRoute: { credentialId: "default", inheritedUnattended: true, extra: "ignored" },
       title: "impl:fix",
       toolType: "codex",
       parentChatId: "main",
@@ -583,7 +586,7 @@ describe("changes to a chat whose cloud computer is not awake", () => {
       startedAt: "2026-07-01T00:00:00.000Z",
       statusNote: "Reading",
     });
-    // An older version saves it again, with no word of its group, its start or its note.
+    // An older version saves it again without the route, group, start or note.
     await putSession("cli-sub-1", { kind: "cli", title: "impl:fix", toolType: "codex", parentChatId: "main", spawnKind: "subagent" });
     // A newer one says there is no note any more.
     const noted = { kind: "shell", title: "Noted", toolType: null, parentChatId: null };
@@ -618,6 +621,9 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const { sessions } = await listResponse.json() as { sessions: CloudSessionRow[] };
     const byId = new Map(sessions.map((entry) => [entry.sessionId, entry]));
 
+    expect(byId.get("cli-current")?.cliHistoryRevision).toBe("a".repeat(32));
+    expect(byId.get("cli-sub-1")?.cliHistoryRevision).toBeUndefined();
+    expect(byId.get("cli-sub-1")?.cliRoute).toEqual({ credentialId: "default", inheritedUnattended: true });
     expect(byId.get("cli-sub-1")).toMatchObject({
       kind: "cli",
       parentChatId: "main",

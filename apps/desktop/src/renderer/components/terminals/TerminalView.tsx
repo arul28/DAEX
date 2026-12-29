@@ -1,3 +1,4 @@
+import { withoutClaudeThemeRedraw, withoutDuplicateClaudeWelcome } from "../../../shared/claudeTerminalSetup";
 import { useEffect, useRef, useState } from "react";
 import { useMachineSlotHold } from "../../lib/machineSlotHolds";
 import { Terminal, type ILink, type ILinkProvider } from "@xterm/xterm";
@@ -455,7 +456,8 @@ function computeSuffixPrefixOverlap(left: string, right: string, maxChars = 12_0
   return 0;
 }
 
-function trimToLikelyTerminalFrameBoundary(raw: string): string {
+function trimToLikelyTerminalFrameBoundary(text: string): string {
+  const raw = withoutClaudeThemeRedraw(text);
   if (!raw.length) return raw;
   const markers = ["\x1b[H\x1b[2J", "\x1b[2J", "\x1b[3J", "\x1bc", "\x1b[?1049h", "\x1b[?1049l"];
   let idx = -1;
@@ -476,7 +478,7 @@ function trimToLikelyTerminalFrameBoundary(raw: string): string {
 // the ANSI colors and text layout match the live render.
 export function stripFullScreenRedrawSequences(raw: string): string {
   if (!raw.length) return raw;
-  return raw
+  return withoutClaudeThemeRedraw(raw)
     // Alt-screen enter/leave (1049 + the older 47 variant). Removing these
     // forces xterm to stay in the main buffer for the whole replay so the
     // scrollback captures every redraw.
@@ -711,7 +713,7 @@ function serializeSnapshotForHydration(snapshot: TerminalSerializedSnapshot): st
   // the main process). Prefer it over the viewport-only repaint so attaching to
   // a running shell starts with scrollable history; retain the structured rows
   // as the fallback for legacy/empty serialized snapshots.
-  return snapshot.serialized || serializeSnapshotVisibleRows(snapshot);
+  return snapshot.serialized ? withoutDuplicateClaudeWelcome(snapshot.serialized) : serializeSnapshotVisibleRows(snapshot);
 }
 
 function configureParkedRoot(root: HTMLDivElement): void {

@@ -308,7 +308,7 @@ import {
 } from "../../desktop/src/shared/deeplinks";
 import { temporaryFolderWarning } from "../../desktop/src/shared/temporaryFolder";
 import { isChatToolType } from "../../desktop/src/shared/sessionSpawnNesting";
-import { formatProviderSignIns, providerSignInRows } from "./cliProviderSignIns";
+import { cloudCliCommands, formatProviderSignIns, providerSignInRows } from "./cliProviderSignIns";
 import { agentHasElementTarget } from "../../desktop/src/shared/agentObservationNormalizers";
 import { APP_CONTROL_SCROLL_MAX_PX } from "../../desktop/src/shared/types/appControl";
 import { laneIsOnBaseBranch } from "../../desktop/src/shared/laneBaseResolution";
@@ -2218,16 +2218,25 @@ function remoteMcpHelpScope(): "read" | "write" | undefined {
 /** Whether this account has ADE Cloud, answered by this machine's brain; false until it does. */
 let cliCloudEnabled = false;
 
-const NEW_CLOUD_HELP = `    --machine cloud        Start the chat in a new lane on its own new ${BRAND.CLOUD_NAME}
+const NEW_CLOUD_HELP = `    --machine cloud        Start it in a new lane on its own new ${BRAND.CLOUD_NAME}
                            computer, from the pushed code. --size small | medium |
                            large | xlarge, or --type standard | full with
                            --memory <GB>, or --os mac. --lane-name names the lane.
                            --no-wait answers once it started, so several can start at
                            once. From an agent's chat it reports back when it is done.
-                           Chats only. Everything else: daex help chat.
+                           --mode cli runs a tracked CLI session there. On ${BRAND.CLOUD_NAME}
+                           a Claude or ChatGPT/Codex subscription runs only as a CLI
+                           session; a chat needs an API key or another model.
+                           Everything else: daex help chat.
 `;
 
-const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --provider <p> --model <id> --prompt "…"
+/** The `new` help lines that name DAEX Cloud: hidden with the rest of the Cloud help when it is off. */
+const NEW_CLOUD_EXAMPLE_HELP = `    $ daex new cli --machine cloud --provider claude --model anthropic/claude-opus-5 --size medium --prompt "Review the diff"
+`;
+const NEW_CLOUD_WHERE_HELP = `    --machine cloud        A new ${BRAND.CLOUD_NAME} computer for a new lane (flags below).
+`;
+
+const CHAT_CLOUD_HELP =`    $ daex chat create --machine cloud --size medium --provider <p> --model <id> --prompt "…"
                                                     A new lane on its own new ${BRAND.CLOUD_NAME} computer: ${BRAND.NAME} makes the
                                                     computer, gets the repository there (the pushed branch) and
                                                     starts the chat there. --size small, medium, large, xlarge,
@@ -2245,6 +2254,9 @@ const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --
                                                     same --launch-id <id> again follows it or goes on from a
                                                     failed step. daex chat launch-status|launch-cancel <id>
                                                     --machine cloud checks it or stops it.
+                                                    Claude and ChatGPT subscriptions require a CLI session here.
+                                                    To start one on a new computer, use daex new cli --machine cloud.
+                                                    For an existing computer, use daex new cli --machine "<computer>" --lane <lane-id>.
 `;
 
 const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medium|large|xlarge | --type standard|full --memory <GB> | --os mac] [--launch-id <id>] --name <name> [...]
@@ -2263,7 +2275,9 @@ const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medi
 function withoutHiddenCloudHelp(text: string): string;
 function withoutHiddenCloudHelp(text: string | undefined): string | undefined;
 function withoutHiddenCloudHelp(text: string | undefined): string | undefined {
-  return text && !cliCloudEnabled ? text.replace(NEW_CLOUD_HELP, "").replace(CHAT_CLOUD_HELP, "").replace(LANES_CLOUD_HELP, "") : text;
+  return text && !cliCloudEnabled
+    ? text.replace(NEW_CLOUD_HELP, "").replace(NEW_CLOUD_EXAMPLE_HELP, "").replace(NEW_CLOUD_WHERE_HELP, "").replace(CHAT_CLOUD_HELP, "").replace(LANES_CLOUD_HELP, "")
+    : text;
 }
 
 function helpPagesWithoutCloud(): Record<string, string> {
@@ -3085,6 +3099,13 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex new chat --mode chat --auto-create-lane --provider codex --model openai/gpt-5.6-sol --prompt "Fix login"
     $ daex new chat --mode chat --lane <lane> --custom-provider "DeepSeek on Claude" --model deepseek-v4.1-flash --prompt "Fix login"
     $ daex new cli --lane <lane> --provider claude --model anthropic/claude-opus-5 --effort high --prompt "Review the diff"
+${NEW_CLOUD_EXAMPLE_HELP}
+  Where it runs:
+    (no --machine)         This computer, in the lane you name (--lane) or a new one (--auto-create-lane).
+    --machine <name>       Another of your machines (daex machines list). It starts there.
+${NEW_CLOUD_WHERE_HELP}  Billing follows the route. A subscription (Claude, ChatGPT or Codex) uses its plan's
+  limits: daex usage limits --text shows what's left. An API key bills per token to its
+  provider. Choose the route with --via or --credential (daex harness routes --text).
 
   Flags:
     --mode <chat|cli>      Select a persistent ${BRAND.NAME} chat or tracked provider CLI session.
@@ -3854,6 +3875,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     here and resumes its own conversation there (Claude Code,
                                                     Codex), else starts fresh there with a brief (other agents, or
                                                     --brief). --all includes CLIs.
+                                                    chat move only moves: it refuses --model and keeps each chat's
+                                                    model. To move AND switch model in one command, use
+                                                    chat handoff <session> --to <machine> --model <id> (above).
     $ daex chat move --status <batch-id>             Show batch progress and per-item state
     $ daex chat move --retry <batch-id>              Resume remaining batch items
     $ daex chat fork <session> --model openai/gpt-5.6-sol [--target-lane <lane-id>]
@@ -5880,8 +5904,16 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
     $ daex providers status --text                  Every provider here: signed in, needs sign-in, not installed
                                                     or unknown, with the link that opens its sign-in page.
+                                                    Also its method (subscription), its saved API key (refused,
+                                                    or saved and not tested here) and its DAEX Cloud route.
                                                     "initializing 42%": its agent downloads now.
                                                     Read-only; starts no provider. --provider <p>, --machine <name>
+                                                    --json includes authMethod, apiKey, cloudChat and cloudWorker.
+    $ daex new cli --machine "<computer>" --lane <lane-id> --provider codex --model <id> --prompt "…"
+                                                    Start a CLI session in an existing lane on that computer.
+                                                    Claude and ChatGPT subscriptions require CLI sessions on DAEX Cloud.
+    $ daex new cli --machine cloud --provider codex --model <id> --prompt "…"
+                                                    Create a new Cloud computer and lane for the CLI session.
     $ daex providers accounts list --text           All accounts, both providers
     $ daex providers accounts list --provider claude --text
     $ daex providers accounts add --provider claude --text
@@ -5940,7 +5972,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   See the accounts, OpenCode sign-ins and keys available to each harness.
   A Claude account works only in Claude Code, on the computer signed in.
-  On DAEX Cloud, use a CLI session for a Claude subscription.
+  On DAEX Cloud, a Claude or ChatGPT subscription runs only as a CLI session.
+  Use daex new cli --machine "<computer>" --lane <lane-id> --provider claude --model <id> --prompt "…".
+  Use --machine cloud only to create a new computer. Chats, automations and
+  Cloud scouts there use an API key or another provider.
     $ daex harness routes --provider claude --text
 
   Launch any of them with nothing saved (chat or CLI):
@@ -6462,6 +6497,11 @@ ${ASC_HELP}`,
 
   Agents: create one only when the person asks for it. A saved automation runs
   without asking and can start cloud computers.
+
+  Billing guard: an automation, including one run with --cloud, can't use a Claude
+  or ChatGPT/Codex subscription. Its run is refused and names the fix. Give the rule
+  a model on an API key or another provider (daex harness routes --text), and check
+  a subscription's limits with daex usage limits --text.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
@@ -15107,7 +15147,7 @@ export function formatChatLaunch(value: unknown): string {
   const queued = Array.isArray(snapshot.queuedMessages) ? snapshot.queuedMessages.length : 0;
   const machine = wrapper && isRecord(wrapper.machine) ? wrapper.machine : null;
   // A lane launch (`ade lanes create --machine cloud`) starts no chat.
-  const noun = snapshot.kind === "lane" ? "lane" : "chat";
+  const noun = snapshot.kind === "lane" ? "lane" : snapshot.kind === "cli" ? "CLI session" : "chat";
   // What the running stage says now ("…running again after the disk grew (restart 2)").
   const live = (Array.isArray(snapshot.stages) ? snapshot.stages.filter(isRecord) : []).find((stage) => stage.status === "running");
   const liveDetail = live ? asString(live.detail) : null;
@@ -15120,7 +15160,7 @@ export function formatChatLaunch(value: unknown): string {
     ["approve", wrapper?.approvalUrl],
     ["base", snapshot.baseRef],
     ["branch", snapshot.branchRef],
-    ["chat", snapshot.sessionId],
+    [snapshot.kind === "cli" ? "CLI session" : "chat", snapshot.sessionId],
     ["model", snapshot.modelId],
     ["template", snapshot.templateName],
     ["stages", formatChatLaunchStages(snapshot)],
@@ -15144,9 +15184,10 @@ export function formatChatLaunch(value: unknown): string {
 export function formatChatLaunches(value: unknown): string {
   const launches = firstArray(value, ["launches", "result", "items"]);
   return renderTable(
-    ["launch", "phase", "lane", "stages", "title"],
+    ["launch", "kind", "phase", "lane", "stages", "title"],
     launches.map((launch) => [
       launch.launchId,
+      launch.kind === "cli" ? "CLI session" : launch.kind,
       launch.phase,
       launch.laneName,
       formatChatLaunchStages(launch),
@@ -27760,10 +27801,19 @@ function buildProvidersPlan(args: string[], machineName: string | null = null): 
     return {
       kind: "execute",
       label: "providers status",
-      steps: [actionStep("result", "ai", "getStatus", {})],
+      steps: [
+        actionStep("result", "ai", "getStatus", {}),
+        // The saved API keys. Optional: when the key list does not answer, each key reads "unknown", and the sign-ins still show.
+        { ...actionStep("apiKeys", "ai", "listAccountProviderApiKeys", {}), optional: true, timeoutMs: 10_000 },
+      ],
       shapeResult: (values) => {
-        const rows = providerSignInRows(unwrapActionEnvelope(values.result));
-        return { machine: machineName, providers: only ? rows.filter((row) => row.provider === only) : rows };
+        const apiKeys = values.apiKeys === undefined ? undefined : unwrapActionEnvelope(values.apiKeys);
+        const rows = providerSignInRows(unwrapActionEnvelope(values.result), apiKeys);
+        return {
+          machine: machineName,
+          ...cloudCliCommands(machineName),
+          providers: only ? rows.filter((row) => row.provider === only) : rows,
+        };
       },
       formatText: (result) => formatProviderSignIns(result, machineName),
     };
@@ -36612,15 +36662,13 @@ async function runServe(
           + `(signed out; the old identity is kept in ${hostGuard.movedTo}).\n`,
       );
     }
-    // A cloud machine an older ADE made with the person's sign-ins in its env
-    // (new machines get none: the account vault carries them): Codex reads its
-    // key only from its auth file, so it is written before any chat starts, and
-    // the sign-in variables stay in the env. On an ADE Cloud computer the
-    // sign-in sync takes them out at its first apply, once the account's
-    // vault can give each key back (fix B1, providerLoginBoot.ts).
-    const { applyCloudSignIns } = await import("../../desktop/src/main/services/adeCloud/cloudSignInBoot");
-    if (applyCloudSignIns() === "failed") {
-      process.stderr.write(`${BRAND.NAME}: couldn't write Codex's sign-in on this machine; Codex asks to sign in here instead.\n`);
+    // Retire old provisioning keys before any child process inherits them.
+    if (isAdeCloudComputer()) {
+      const { applyCloudSignIns } = await import("../../desktop/src/main/services/adeCloud/cloudSignInBoot");
+      const applied = process.env.OPENAI_API_KEY || process.env.CODEX_API_KEY
+        ? (await import("../../desktop/src/main/services/providerLogins/providerLoginApply")).readAppliedState(copiedHomeGuardAdeDir)
+        : null;
+      applyCloudSignIns({ applied });
     }
   }
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
@@ -39231,15 +39279,20 @@ async function runServe(
       : devAccountStoresDir
         ? (devAccountStores ??= getMachineAccountStores(headlessProjectLogger, { adeDir: devAccountStoresDir }))
         : null);
+    const localDeviceId = () => readMachineIdFile(localDeviceIdPath);
     const registry = createBotRegistryStore({
       settings: () => accountStores()?.settings ?? null,
+      localCloud: isAdeCloudComputer() ? () => ({
+        deviceId: localDeviceId(), machineKey: thisMachineKey(), instanceId: process.env.DAEX_CLOUD_INSTANCE_ID?.trim() || cloudInstanceId || null,
+      }) : undefined,
+      readCloudKeys: async () => await (await accountCloudApi())?.accountSignIns() ?? null,
+      accountUserId: () => brainAccountAuthService.getStatus().userId ?? null,
       standalone: Boolean(devAccountStoresDir),
       logger: headlessProjectLogger,
     });
     const vault = () => accountStores()?.vault ?? null;
     const aboutYou = createAboutYouStore({ vault, logger: headlessProjectLogger });
     const skillShelf = createSkillShelf({ vault, logger: headlessProjectLogger });
-    const localDeviceId = () => readMachineIdFile(localDeviceIdPath);
     const stateDir = path.join(layout.adeDir, "bots");
     // A scout's phone push (`botPush.ts`): the relay's account notify, the path
     // `daex notify` takes. Through the projects' push publisher when one runs
@@ -40657,6 +40710,7 @@ async function runServe(
       instanceId: cloudInstanceId,
       machineKey: machineCloudRelayStore.getMachineIdentity().machineKey,
       logger: headlessProjectLogger,
+      preflightChat: (modelId, route) => chat.preflightSavedCloudChat(modelId, route),
       restore: (restoreArgs) => chat.restoreSavedCloudChat(restoreArgs),
       restoreCli: (restoreArgs) => chat.restoreSavedCloudCli(restoreArgs),
       adopt: adoptRestoredCloudChat,

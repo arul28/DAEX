@@ -211,7 +211,7 @@ export function buildClaudeSessionQuotaCard(args: {
       state: "live",
       title: "Claude refused this account's billing",
       subtitle: args.isScout
-        ? "Fix its billing (claude.ai for a subscription, the Claude Console for API credits), or switch this scout's brain in Settings."
+        ? "Fix its billing (claude.ai for a subscription, the Claude Console for API credits), or change this scout's model in Settings › General."
         : "Fix its billing (claude.ai for a subscription, the Claude Console for API credits), or move this chat to another account.",
       rows: [{
         icon: "info",
@@ -229,7 +229,7 @@ export function buildClaudeSessionQuotaCard(args: {
             }],
           }),
       fallbackText: args.isScout
-        ? "Claude refused this account's billing. Fix its billing (claude.ai for a subscription, the Claude Console for API credits), or switch this scout's brain in Settings."
+        ? "Claude refused this account's billing. Fix its billing (claude.ai for a subscription, the Claude Console for API credits), or change this scout's model in Settings › General."
         : "Claude refused this account's billing. Fix its billing (claude.ai for a subscription, the Claude Console for API credits), or move this chat to another account.",
       ...(args.turnId ? { turnId: args.turnId } : {}),
     };
@@ -254,7 +254,7 @@ export function buildClaudeSessionQuotaCard(args: {
     state: "live",
     title,
     subtitle: args.isScout
-      ? "Send again after reset, or switch this scout's brain in Settings."
+      ? "Send again after reset, or change this scout's model in Settings › General."
       : "Send again after reset, or fork this chat.",
     ...(percent != null
       ? { metrics: [{ label: "used", value: `${percent}%`, tone: "warning" as const }] }
@@ -263,7 +263,7 @@ export function buildClaudeSessionQuotaCard(args: {
     rows: [{
       icon: "info",
       text: args.isScout
-        ? "Same Claude login after reset, or pick another brain in this scout's settings."
+        ? "Same Claude login after reset, or pick another model in Settings › General."
         : "Same Claude login after reset. Fork keeps this chat's history.",
     }],
     ...(args.isScout
@@ -277,8 +277,8 @@ export function buildClaudeSessionQuotaCard(args: {
         }),
     fallbackText: args.isScout
       ? (resetLabel
-          ? `${limitLabel} · resets ${resetLabel}. Send again after reset, or switch this scout's brain in Settings.`
-          : `${limitLabel}. Send again after reset, or switch this scout's brain in Settings.`)
+          ? `${limitLabel} · resets ${resetLabel}. Send again after reset, or change this scout's model in Settings › General.`
+          : `${limitLabel}. Send again after reset, or change this scout's model in Settings › General.`)
       : (resetLabel
           ? `${limitLabel} · resets ${resetLabel}. Send again after reset, or fork this chat.`
           : `${limitLabel}. Send again after reset, or fork this chat.`),
@@ -300,14 +300,14 @@ export function sanitizeClaudeSessionQuotaCardForScout<T extends AdeCardPayload>
   const filteredActions = actions.filter((action) => action.id !== CLAUDE_SESSION_QUOTA_CARD_ACTION);
   const nextSubtitle = typeof card.subtitle === "string"
     ? card.subtitle
-        .replace(/or fork this (?:chat|thread)\.?$/i, "or switch this scout's brain in Settings.")
-        .replace(/or move this chat to another account\.?$/i, "or switch this scout's brain in Settings.")
+        .replace(/or fork this (?:chat|thread)\.?$/i, "or change this scout's model in Settings › General.")
+        .replace(/or move this chat to another account\.?$/i, "or change this scout's model in Settings › General.")
     : card.subtitle;
   const nextRows = Array.isArray(card.rows)
     ? card.rows.map((row) => ({
         ...row,
         text: row.text
-          .replace(/Same Claude login after reset\. Fork keeps this (?:chat|thread)'s history\./, "Same Claude login after reset, or pick another brain in this scout's settings.")
+          .replace(/Same Claude login after reset\. Fork keeps this (?:chat|thread)'s history\./, "Same Claude login after reset, or pick another model in Settings › General.")
           .replace(/\s*Fork keeps this (?:chat|thread)'s history\.?$/, ""),
       }))
     : card.rows;

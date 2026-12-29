@@ -76,7 +76,7 @@ func ctoChainReadAccounts(
   return try? await ProviderAccountsClient(host: host).list(provider)
 }
 
-/// The machine the Brain page's pickers read models from: the CTO's home,
+/// The machine General's model pickers read models from: the CTO's home,
 /// as `ctoChainLoadAccounts` reads its accounts. None while that home is
 /// another machine that is not connected, never the workspace owner's models.
 @MainActor
@@ -86,7 +86,7 @@ func ctoModelCatalogMachine(owner: FallbackChainOwner = .cto) -> WorkFreeModelsM
   return .host(host)
 }
 
-/// The fixture's model list for the Brain page's pickers; nil off the fixture
+/// The fixture's model list for General's model pickers; nil off the fixture
 /// (the picker then asks the CTO's machine).
 @MainActor
 func ctoFixtureModelCatalog(isFixture: Bool) -> CloudModelCatalog? {
@@ -157,7 +157,7 @@ struct CtoFallbackChainStatus: View {
   }
 }
 
-/// One step on the Brain page (read-only).
+/// One backup in Settings › General (read-only).
 struct CtoFallbackStepSummaryRow: View {
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   let step: AgentChatFallbackStep

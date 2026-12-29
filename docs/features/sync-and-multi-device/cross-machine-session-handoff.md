@@ -289,6 +289,11 @@ own machine key, holds uploads, then restores under the **same** id:
 | OpenCode | Fork capsule (`session.import`) | Starts fresh |
 | Every other provider | Replays the saved transcript | Starts fresh |
 
+A fork capsule is used only when it covers the saved transcript's newest turn
+(`capsuleOlderThanTranscript`); an older one, or one that cannot be read, falls
+back to replay. Subscription rules for these routes:
+[Claude and Codex subscriptions on DAEX Cloud](../ade-cloud/README.md#claude-and-codex-subscriptions-on-daex-cloud-cli-only).
+
 A replayed transcript is written once (`restoreSavedCloudChat`); a fresh CLI gets
 an info line and the message as its first prompt (`restoreSavedCloudCli`). The
 server marks a CLI continue with `continueChat.kind: "cli"`. Server side:

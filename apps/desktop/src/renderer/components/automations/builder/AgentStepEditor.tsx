@@ -1,8 +1,13 @@
-import { useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { CaretDown, Timer } from "@phosphor-icons/react";
-import { defaultUnattendedModelId as defaultModelId, unattendedSubscriptionNotice } from "../../../../shared/unattendedModel";
-import type { ModelConfig, ThinkingLevel } from "../../../../shared/types";
-import { ModelPicker } from "../../shared/ModelPicker/ModelPicker";
+import { defaultUnattendedModelId as defaultModelId } from "../../../../shared/unattendedModel";
+import type { ModelConfig, OpenProjectBinding, ThinkingLevel } from "../../../../shared/types";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentials";
+import { useAccountScope } from "../../../state/accountScopedStorage";
+import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../../state/cloudModelCatalog";
+import { useAppStore } from "../../../state/appStore";
+import { AutomationKeyLine, UnattendedKeySheet, unattendedProviderOf, type UnattendedProvider } from "../../shared/UnattendedSignIn";
+import { ModelPicker, type ModelPickerOpenTarget } from "../../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../../shared/ModelPicker/ReasoningEffortPicker";
 import { labelCls } from "../designTokens";
 import { permissionControlsForModel } from "../permissionControls";
@@ -23,7 +28,7 @@ function PermissionPicker({
   const modelId = step.modelConfig?.modelId ?? defaultModelId();
   if (!permissionControlsForModel(modelId)) return null;
   return (
-    <div className="block space-y-1">
+    <div className="flex min-w-0 flex-col gap-1">
       <span className={labelCls}>Permissions</span>
       <RulePermissionPicker
         modelId={modelId}
@@ -109,14 +114,40 @@ function AgentLimits({
 export function AgentStepEditor({
   step,
   triggerType,
+  runtimePin,
+  onCloud = false,
   onChange,
 }: {
   step: WorkflowStep;
   triggerType: string;
+  /** The computer the automation runs on. Without it, the window's own. */
+  runtimePin?: OpenProjectBinding | null;
+  onCloud?: boolean;
   onChange: (next: WorkflowStep) => void;
 }) {
   const modelId = step.modelConfig?.modelId ?? defaultModelId();
+  const fieldId = useId();
 
+  const tabPin = useAppStore(state => state.projectBinding);
+  const home = onCloud ? "cloud" : runtimePin ?? tabPin;
+  const { catalog } = useCloudModelCatalog(onCloud);
+  const cloudModelIds = useMemo(() => onCloud ? resolveAdeCloudDraftModelIds(catalog) : [], [catalog, onCloud]);
+  // A lane named by a trigger variable is known only when the rule runs.
+  const laneId = step.targetLaneId && !step.targetLaneId.includes("{{") ? step.targetLaneId : null;
+  const credentialId = step.modelConfig?.credentialId;
+  const usesDefaultKey = credentialId === DEFAULT_API_CREDENTIAL_ID;
+  // A custom setup or a named key is its own route and needs nothing here.
+  const keyProvider = step.modelConfig?.presetId || (credentialId && !usesDefaultKey) ? null : unattendedProviderOf(modelId);
+  const [keySheet, setKeySheet] = useState<{ provider: UnattendedProvider; scope: string; fromPicker: boolean } | null>(null);
+  // An open sheet and a chosen key belong to one account and computer: neither follows the step to another.
+  const keyScope = JSON.stringify([useAccountScope(), home === "cloud" ? home : home?.key ?? null]);
+  const [chosenKeys, setChosenKeys] = useState<{ scope: string; providers: readonly UnattendedProvider[] }>({ scope: keyScope, providers: [] });
+  const keysInUse = [...new Set([
+    ...(chosenKeys.scope === keyScope ? chosenKeys.providers : []),
+    ...(usesDefaultKey && keyProvider ? [keyProvider] : []),
+  ])];
+  const [pickerRequest, setPickerRequest] = useState<{ key: number; target: ModelPickerOpenTarget } | null>(null);
+  const pickerRequestCount = useRef(0);
   const setModel = (nextId: string, selection?: Pick<ModelConfig, "credentialId" | "presetId">) => {
     // A new selection replaces the previous route, even for the same model.
     const next: ModelConfig = {
@@ -126,6 +157,12 @@ export function AgentStepEditor({
       ...(selection?.credentialId ? { credentialId: selection.credentialId } : {}),
     };
     onChange({ ...step, modelConfig: next });
+  };
+  // Only this puts the job on a key: saving one does not. It covers the model
+  // the step already has, and the provider's others until the computer changes.
+  const chooseKey = (provider: UnattendedProvider) => {
+    setChosenKeys({ scope: keyScope, providers: [...new Set([...keysInUse, provider])] });
+    if (provider === keyProvider && !usesDefaultKey) setModel(modelId, { credentialId: DEFAULT_API_CREDENTIAL_ID });
   };
   const setEffort = (effort: string | null) => {
     const next: ModelConfig = {
@@ -138,46 +175,89 @@ export function AgentStepEditor({
 
   return (
     <div className="space-y-3">
-      <VariableInput
-        value={step.sessionTitle ?? ""}
-        onChange={(v) => onChange({ ...step, sessionTitle: v })}
-        triggerType={triggerType}
-        placeholder="Chat title (optional)"
-        showVariables={false}
-      />
-      <VariableTextarea
-        value={step.prompt ?? ""}
-        onChange={(v) => onChange({ ...step, prompt: v })}
-        triggerType={triggerType}
-        placeholder="What should the agent do? Reference issue and PR fields with variables."
-        rows={5}
-      />
+      <div className="space-y-1">
+        <label htmlFor={`${fieldId}-title`} className={labelCls}>Chat title (optional)</label>
+        <VariableInput
+          id={`${fieldId}-title`}
+          value={step.sessionTitle ?? ""}
+          onChange={(v) => onChange({ ...step, sessionTitle: v })}
+          triggerType={triggerType}
+          showVariables={false}
+        />
+      </div>
+      <div className="space-y-1">
+        <label htmlFor={`${fieldId}-prompt`} className={labelCls}>Prompt</label>
+        <VariableTextarea
+          id={`${fieldId}-prompt`}
+          value={step.prompt ?? ""}
+          onChange={(v) => onChange({ ...step, prompt: v })}
+          triggerType={triggerType}
+          placeholder="What should the agent do? Reference issue and PR fields with variables."
+          rows={5}
+        />
+      </div>
 
-      <div className="grid gap-2 sm:grid-cols-3">
-        <div className="space-y-1">
+      {/* Columns follow the card's own width: the builder is narrow in a wide window too. */}
+      <div className="grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr))]">
+        <div className="flex min-w-0 flex-col gap-1">
           <span className={labelCls}>Model</span>
           <ModelPicker
             value={modelId}
             onChange={setModel}
             hidePermissionRail
-            triggerClassName="w-full justify-between"
+            {...(onCloud ? {
+              modelsFromAccount: true, skipRuntimeCatalogFilter: true,
+              availableModelIds: cloudModelIds, constrainToAvailableModelIds: cloudModelIds.length > 0,
+            } : runtimePin ? { runtimePin } : {})}
+            unattendedKeys={{
+              home,
+              laneId,
+              keysInUse,
+              onUseKey: chooseKey,
+              onOpenKey: (provider) => setKeySheet({ provider, scope: keyScope, fromPicker: true }),
+            }}
+            {...(pickerRequest ? { openRequestKey: pickerRequest.key, openRequestTarget: pickerRequest.target } : {})}
+            onOpenRequestHandled={() => setPickerRequest(null)}
+            className="flex min-w-0"
+            triggerClassName="w-full [&>svg:last-child]:ml-auto"
           />
         </div>
-        <div className="space-y-1">
+        <div className="flex min-w-0 flex-col gap-1">
           <span className={labelCls}>Reasoning</span>
           <ReasoningEffortPicker
             modelId={modelId}
             reasoningEffort={step.modelConfig?.thinkingLevel ?? null}
             onChange={setEffort}
-            triggerClassName="w-full justify-between"
+            triggerClassName="w-full [&>svg:last-child]:ml-auto"
           />
         </div>
         <PermissionPicker step={step} onChange={onChange} />
       </div>
 
-      {!step.modelConfig?.credentialId && !step.modelConfig?.presetId && unattendedSubscriptionNotice(modelId) && (
-        <p className="text-xs text-muted-fg">{unattendedSubscriptionNotice(modelId)}</p>
-      )}
+      {keyProvider ? (
+        <AutomationKeyLine
+          key={`${keyProvider}:${keyScope}`}
+          provider={keyProvider}
+          home={home}
+          laneId={laneId}
+          selected={usesDefaultKey}
+          onUse={() => chooseKey(keyProvider)}
+          onOpenKey={() => setKeySheet({ provider: keyProvider, scope: keyScope, fromPicker: false })}
+        />
+      ) : null}
+      {keySheet && home && keySheet.scope === keyScope ? (
+        <UnattendedKeySheet
+          provider={keySheet.provider}
+          home={home}
+          // Back to the list the key was added from, which now offers it.
+          onSaved={() => {
+            if (!keySheet.fromPicker) return;
+            pickerRequestCount.current += 1;
+            setPickerRequest({ key: pickerRequestCount.current, target: { kind: "provider", rail: keySheet.provider === "claude" ? "anthropic" : "openai" } });
+          }}
+          onClose={() => setKeySheet(null)}
+        />
+      ) : null}
       <AgentLimits step={step} onChange={onChange} />
     </div>
   );

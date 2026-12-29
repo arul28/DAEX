@@ -104,9 +104,9 @@ import {
 import { EXTERNAL_SESSION_PROVIDERS as EXTERNAL_SESSION_PROVIDER_LIST } from "../../../../desktop/src/shared/types/externalSessions";
 import { isAgentChatStopMode } from "../../../../desktop/src/shared/chatStopModes";
 import { ACCOUNT_SCOPE_ALL, accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
-import { ctoHomeKeys, readCtoHomeAcross, settleCtoHome } from "../../../../desktop/src/main/services/cto/ctoHomeAcrossAddresses";
+import { ctoHomeKeys, readCtoHomeAcross, saveCtoHomeChoice } from "../../../../desktop/src/main/services/cto/ctoHomeAcrossAddresses";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
-import { getSharedAccountAuthService } from "../account/sharedAccountAuthService";
+import { getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl } from "../account/sharedAccountAuthService";
 import {
   ANNOUNCEMENTS_SEEN_SETTING_KEY,
   mergeSeenAnnouncements,
@@ -119,11 +119,7 @@ import {
   isFastModeEnabledSetting,
 } from "../../../../desktop/src/shared/fastModePolicy";
 import { sessionStatusBucket } from "../../../../desktop/src/shared/sessionCanonicalState";
-import {
-  CTO_HOME_SETTING_KEY,
-  isCtoHomeMachineRecord,
-  type CtoHomeMachineRecord,
-} from "../../../../desktop/src/shared/ctoHomeMachine";
+import type { CtoHomeMachineRecord } from "../../../../desktop/src/shared/ctoHomeMachine";
 import { runWithAbortSignal } from "./abortSignal";
 import {
   readMachineConnectionRoutes,
@@ -491,6 +487,7 @@ import {
   parseAgentChatCreateFields,
   parseAgentChatFileRefs,
   parseAgentChatSendArgs,
+  requireCloudKeyVersion,
   excludedThreadCommentsField,
   guestCommentsField,
   parseChatLaunchArgs,
@@ -2400,6 +2397,25 @@ function phoneLaneSummary(lane: LaneSummary): PhoneLaneSummary {
  * rather than passed through as whatever the peer sent.
  */
 function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatLaunchCliArgs {
+  let transcriptChat: AgentChatLaunchCliArgs["transcriptChat"];
+  if (value.transcriptChat !== undefined) {
+    const route = value.transcriptChat;
+    if (!isRecord(route) || value.nativeChat !== undefined || value.kickoffPrompt !== "") {
+      throw new Error("Choose one chat to continue in the CLI.");
+    }
+    transcriptChat = {
+      sessionId: requireString(route.sessionId, "Choose a chat."),
+      message: requireString(route.message, "Enter the first message to send with the chat history."),
+    };
+  }
+  let nativeChat: AgentChatLaunchCliArgs["nativeChat"];
+  if (value.nativeChat !== undefined) {
+    const route = value.nativeChat;
+    if (!isRecord(route) || (route.mode !== "resume" && route.mode !== "fork") || value.kickoffPrompt !== "") {
+      throw new Error("A native CLI launch needs a chat and no prompt.");
+    }
+    nativeChat = { sessionId: requireString(route.sessionId, "Choose a chat."), mode: route.mode };
+  }
   const model = asTrimmedString(value.model);
   const reasoningEffort = asTrimmedString(value.reasoningEffort);
   const permissionMode = asTrimmedString(value.permissionMode);
@@ -2413,7 +2429,9 @@ function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatL
     // None named: a DAEX Cloud computer has one lane for it (`laneForNewWork`); any other asks for one.
     laneId: asTrimmedString(value.laneId) ?? "",
     provider: requireString(value.provider, "chat.launchCli requires provider.") as AgentChatLaunchCliArgs["provider"],
-    kickoffPrompt: requireString(value.kickoffPrompt, "chat.launchCli requires kickoffPrompt."),
+    ...(transcriptChat ? { transcriptChat, kickoffPrompt: "" }
+      : nativeChat ? { nativeChat, kickoffPrompt: "" } : { kickoffPrompt: requireString(value.kickoffPrompt, "chat.launchCli requires kickoffPrompt.") }),
+    ...(value.continuationRequestId !== undefined ? { continuationRequestId: requireString(value.continuationRequestId, "Choose a continuation to retry.") } : {}),
     ...(model ? { model } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(fastMode !== undefined ? { fastMode } : {}),
@@ -3437,6 +3455,11 @@ function parseAgentChatUpdateSessionArgs(value: Record<string, unknown>) {
   if ("pinned" in value) parsed.pinned = asOptionalBoolean(value.pinned);
 
   if ("title" in value) parsed.title = value.title == null ? null : asTrimmedString(value.title) ?? null;
+  if (value.cloudApiKey !== undefined) {
+    if (value.cloudApiKey !== "claude" && value.cloudApiKey !== "codex") throw new Error("Invalid Cloud key provider.");
+    parsed.cloudApiKey = value.cloudApiKey;
+    parsed.cloudKeyVersion = requireCloudKeyVersion(value.cloudKeyVersion);
+  }
   if ("modelId" in value) parsed.modelId = value.modelId == null ? undefined : asTrimmedString(value.modelId) as AgentChatUpdateSessionArgs["modelId"];
   if ("presetId" in value) parsed.presetId = value.presetId == null ? null : asTrimmedString(value.presetId) ?? null;
   if ("reasoningEffort" in value) parsed.reasoningEffort = value.reasoningEffort == null ? null : asTrimmedString(value.reasoningEffort) ?? null;
@@ -6183,6 +6206,8 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.launchCli", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const agentChatService = args.agentChatService;
     return launchAgentChatCli(parseAgentChatLaunchCliArgs(payload), {
+      resolveNativeChat: agentChatService?.resolveNativeCliChat,
+      resolveChatHistory: agentChatService?.resolveCliChatHistory,
       ...trustedCliOpening(context),
       laneService: args.laneService,
       ptyService: args.ptyService,
@@ -8567,8 +8592,17 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
       chosenAt: new Date().toISOString(),
       ...(asTrimmedString(record?.cloudInstanceId) ? { cloudInstanceId: asTrimmedString(record?.cloudInstanceId) } : {}),
     };
-    store.set(keys.write, CTO_HOME_SETTING_KEY, value);
-    settleCtoHome(store, keys);
+    const account = getSharedAccountAuthService({ secretsDir: resolveMachineAdeLayout().secretsDir });
+    const saved = await saveCtoHomeChoice(store, keys, value, {
+      expectedAccountUserId: account.getStatus().userId ?? undefined,
+      readCloudKeys: async () => {
+        const baseUrl = getSharedAccountDirectoryBaseUrl();
+        if (!baseUrl || !account.getStatus().signedIn) return null;
+        const { createCloudApiClient } = await import("../../../../desktop/src/shared/cloudApiClient");
+        return await createCloudApiClient({ baseUrl, accessToken: (options) => account.getAccessToken(options) }).accountSignIns();
+      },
+    });
+    if (!saved) throw new Error("The account changed while saving the CTO's home. Try again.");
     return { ok: true, value };
   });
   register("cto.getAttention", { viewerAllowed: true }, async () => {

@@ -1484,6 +1484,9 @@ struct WorkSessionDestinationContent: View {
   @State var leadDeletePlan: WorkLeadDeletePlan?
   @State var leadErrorMessage: String?
   /// The GitHub issue picker opened from the composer's Issue context menu.
+  @State private var cloudKeySettingsOpen = false
+  @State private var cloudKeyReview: (hold: WorkCloudBillingHold, user: String, version: CloudKeyVersion?, confirmationId: UUID?)?
+  @State private var cloudKeyRepair: (hold: WorkCloudBillingHold, user: String, version: CloudKeyVersion)?
   @State var githubIssueAttachPresented = false
   @State var expandedSubagentDetailIds: Set<String> = []
   @State var remoteSubagentRefreshInFlight = false
@@ -2017,6 +2020,7 @@ struct WorkSessionDestinationContent: View {
       if !saved.model.isEmpty { summary.model = saved.model }
     }
     if settings["presetId"] != nil { summary.presetId = saved.presetId }
+    if settings["credentialId"] != nil { summary.credentialId = saved.credentialId }
     if settings["reasoningEffort"] != nil { summary.reasoningEffort = saved.reasoningEffort }
     if settings["fastMode"] != nil { summary.fastMode = saved.fastMode }
     return summary
@@ -2119,8 +2123,74 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
+  private var cloudBillingHold: WorkCloudBillingHold? {
+    guard !personalChat, providerSignInIsAdeCloud, liveTurnActiveHint != true,
+          let summary = composerChatSummary, summary.sessionId == sessionId,
+          nonEmptyTrimmed(summary.presetId) == nil,
+          summary.credentialId == nil || summary.credentialId == "default" else { return nil }
+    let onKey = summary.credentialId == "default"
+    // A different model held for this chat travels with its next send. Keep
+    // the old hold for effort-only changes, steers and unresolved providers.
+    if !shouldSteerActiveTurn, let pick = heldModelPick(for: sessionId),
+       pick.sessionId == sessionId, let model = nonEmptyTrimmed(pick.modelId),
+       !workModelIdsEquivalent(model, summary.modelId ?? summary.model),
+       let target = nonEmptyTrimmed(cloudPicksForSend(pick).provider), target != summary.provider {
+      if target == "claude" || target == "codex" {
+        return WorkCloudBillingHold(sessionId: sessionId, provider: target, failureId: "held-model",
+                                    reason: .subscription, onKey: false)
+      }
+      return nil
+    }
+    guard summary.provider == "codex" || summary.provider == "claude" || (onKey && summary.provider == "antigravity") else { return nil }
+    let store = AccountCloudLaunchStore.shared
+    let failure = WorkCloudBillingHold.latest(in: transcript, sessionId: sessionId, provider: summary.provider, onKey: onKey)
+    if onKey, store.hasCurrentAccountSignIns, let state = store.accountSignIns?.keyState(summary.provider) {
+      if state == .rejected || state == .absent {
+        return WorkCloudBillingHold(sessionId: sessionId, provider: summary.provider, failureId: failure?.failureId ?? "key",
+                                    reason: state == .absent ? .missingKey : .rejectedKey, onKey: true)
+      }
+    }
+    // An old unbound chat can still use a configured machine route. Never
+    // mistake a known CLI login (or a legacy ambient key) for that route.
+    if !onKey, failure == nil, let host = providerSignInHost,
+       let status = syncService.cachedBundledAiStatus(for: host, sessionId: sessionId),
+       let connections = status["providerConnections"] as? [String: Any],
+       let connection = connections[summary.provider] as? [String: Any],
+       let method = connection["authMethod"] as? String, ["subscription", "api_key"].contains(method) {
+      return WorkCloudBillingHold(sessionId: sessionId, provider: summary.provider, failureId: "cli-only",
+                                  reason: .subscription, onKey: false)
+    }
+    guard let hold = failure else { return nil }
+    // The same failed turn can read as "missing" while the rejected key
+    // is being replaced. Match its identity, not the changing explanation.
+    if let repair = cloudKeyRepair, hold.onKey, repair.hold.onKey,
+       repair.hold.sessionId == hold.sessionId, repair.hold.provider == hold.provider,
+       repair.hold.failureId == hold.failureId, repair.user == AccountService.shared.identity?.userId,
+       repair.version == store.launchKeyVersion(hold.provider) {
+      return nil
+    }
+    return hold
+  }
+
+  private func recheckCloudKey() async {
+    guard let review = cloudKeyReview else { return }
+    cloudKeyReview = nil
+    let store = AccountCloudLaunchStore.shared
+    store.signInsMayHaveChanged()
+    await store.loadCatalogIfNeeded(using: syncService)
+    // Closing settings never sends. Release only the same chat's explicit
+    // route after a successful test or replacement, never an unbound chat.
+    guard review.hold.sessionId == sessionId, review.hold.onKey,
+          review.user == AccountService.shared.identity?.userId,
+          let version = store.launchKeyVersion(review.hold.provider) else { return }
+    let confirmation = store.keyConfirmations[review.hold.provider]
+    let confirmed = confirmation?.id != review.confirmationId && confirmation?.version == version
+    guard confirmed || (review.version != nil && review.version != version) else { return }
+    cloudKeyRepair = (review.hold, review.user, version)
+  }
+
   var canSendChatMessages: Bool {
-    if cloudNewComputerBlockedReason != nil || importedCopyBlockedReason != nil { return false }
+    if cloudNewComputerBlockedReason != nil || importedCopyBlockedReason != nil || cloudBillingHold != nil { return false }
     // A chat on a sleeping ADE Cloud computer: the account holds the send and
     // wakes the computer, so there is no live link to require.
     if !personalChat, syncService.chatSendsThroughCloudAccount(sessionId: sessionId) { return true }
@@ -3821,6 +3891,9 @@ struct WorkSessionDestinationContent: View {
             await refreshRemoteSubagentSnapshots()
           }
       }
+      .sheet(isPresented: $cloudKeySettingsOpen, onDismiss: { Task { await recheckCloudKey() } }) {
+        NavigationStack { SettingsProvidersPage(syncService: syncService) }
+      }
       .sheet(isPresented: $githubIssueAttachPresented) {
         WorkGitHubIssuePickerSheet(syncService: syncService) { issue, repo in
           githubIssueAttachPresented = false
@@ -5058,6 +5131,16 @@ struct WorkSessionDestinationContent: View {
     actions.onWakeCloudComputer = sessionCloudWakeAction
     actions.onMakeLead = makeLead
 
+    let billingHold = cloudBillingHold
+    actions.onReviewCloudKey = {
+      guard let billingHold, billingHold.reason != .subscription else { return }
+      let store = AccountCloudLaunchStore.shared
+      if let user = AccountService.shared.identity?.userId {
+        cloudKeyReview = (billingHold, user, store.launchKeyVersion(billingHold.provider),
+                          store.keyConfirmations[billingHold.provider]?.id)
+      }
+      cloudKeySettingsOpen = true
+    }
     var chatView = WorkChatSessionView(
       session: WorkChatSessionRenderContext(session),
       chatSummaryContext: summaryContext,
@@ -5137,6 +5220,9 @@ struct WorkSessionDestinationContent: View {
       toolsRelay: toolsRelay
     )
     chatView.composerSync = syncInputs.composer
+    chatView.providerSignInIsAdeCloud = providerSignInIsAdeCloud
+    chatView.cloudChatUsesKey = summaryContext.provider == composerChatSummary?.provider
+      && composerChatSummary?.credentialId == "default"
     chatView.providerSignInCloudInstanceId = providerSignInCloudInstanceId
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
@@ -5188,6 +5274,10 @@ struct WorkSessionDestinationContent: View {
     chatView.modelPickerCatalogProject = syncInputs.modelPickerCatalogProject
     chatView.modelPickerUsesPersonalScope = syncInputs.modelPickerUsesPersonalScope
     chatView.sendBlockedReason = cloudNewComputerBlockedReason ?? importedCopyBlockedReason ?? unreadCloudChatNotice
+    if chatView.sendBlockedReason == nil, let billingHold {
+      chatView.sendBlockedReason = billingHold.message
+      chatView.cloudBillingFailure = billingHold.reason
+    }
     chatView.cloudLaneState = sessionCloudLaneState
     chatView.scoutTextedAt = syncInputs.scoutTextedAt
     chatView.cloudComputerWords = sessionCloudComputerWords

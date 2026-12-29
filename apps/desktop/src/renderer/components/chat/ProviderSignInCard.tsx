@@ -39,6 +39,7 @@ import { invalidateAiDiscoveryCache } from "../../lib/aiDiscoveryCache";
 import { openExternalUrl } from "../../lib/openExternal";
 import { adeCloudLaneMachineKey } from "../../state/adeCloudLaneWake";
 import { watchedCloudMachines } from "../remoteTargets/useCloudMachines";
+import { useCloudComputerName } from "../remoteTargets/useCloudComputerName";
 import { confirmDialog } from "../ui/dialog/confirm";
 import { wakeUsesCredits } from "../settings/providers/cloud/CloudProviderSignInSheet";
 import { ProviderTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
@@ -693,9 +694,10 @@ export function ProviderSignInComposer({
   onOpenSettings: () => void;
 }) {
   const spec = providerSignInSpec(need.provider) ?? { label: need.provider, via: need.provider, kind: "settings" as const };
+  const computerName = useCloudComputerName({ pin }, machineName);
   // The machine inside a sentence or the chip: "this computer" for the local
   // one (never its stored "This computer"), else its own name.
-  const where = signInMachineWords(runsHere || machineName === THIS_MACHINE_NAME, machineName);
+  const where = signInMachineWords(runsHere || machineName === THIS_MACHINE_NAME, computerName);
   const { flow, submitError, submitting, reconnecting, waking, start, submitCode, cancel } = useProviderSignInFlow({
     provider: need.provider,
     kind: spec.kind,
@@ -1023,7 +1025,7 @@ export function ProviderSignInComposer({
             <span className="ade-sis-footer-status" role="status">
               <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" />
               {waking
-                ? `Waking ${BRAND.CLOUD_NAME}\u2026`
+                ? `Waking ${where}\u2026`
                 : reconnecting
                   ? `Reconnecting to ${where}\u2026`
                   : stage === "starting"
@@ -1042,7 +1044,7 @@ export function ProviderSignInComposer({
           <ProviderTerminalSignInSheet
             provider={terminalProvider}
             pin={pin}
-            machineName={machineName}
+            machineName={computerName}
             instanceId={instanceId}
             expectedEmail={accountEmail}
             fallbackToDefaultAccount

@@ -237,8 +237,9 @@ describe("provider settings pin routing", () => {
 
   it("rejects unreachable computers and mismatched project reads before dispatch", async () => {
     const { infra, call } = namespaceFixture();
-    const { ai } = createMiscNamespaces(infra);
+    const { ai, providerInstances } = createMiscNamespaces(infra);
     for (const pin of [machineScopePin({ kind: "this", name: "Local" }), machineScopePin({ kind: "remote", targetId: "env-2", name: "Other" })]) {
+      await expect(providerInstances.list!(claude, pin)).rejects.toThrow(WebRuntimePinUnroutableError);
       await expect(ai.getStatus!({}, pin)).rejects.toThrow(WebRuntimePinUnroutableError);
       await expect(ai.getProviderMachineSettings!(pin)).rejects.toThrow(WebRuntimePinUnroutableError);
       await expect(ai.setProviderMachineSettings!(update, pin)).rejects.toThrow(WebRuntimePinUnroutableError);

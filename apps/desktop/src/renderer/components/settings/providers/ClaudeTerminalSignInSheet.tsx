@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowSquareOut, CaretRight, Check, ClipboardText, Copy, SpinnerGap } from "@phosphor-icons/react";
+import { ArrowSquareOut, CaretRight, Check, ClipboardText, Copy } from "@phosphor-icons/react";
 import type { Terminal } from "@xterm/xterm";
 import {
   claudeLoginUrl,
@@ -13,7 +13,6 @@ import {
   translateAuthTerminalStartError,
 } from "./signInTransport";
 import type { AuthTerminalProvider, AuthTerminalRequest, OpenProjectBinding } from "../../../../shared/types";
-import { BRAND } from "../../../../shared/brand";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { useStreamerMode } from "../../../lib/streamerMode";
 import { useMachineSlotHold } from "../../../lib/machineSlotHolds";
@@ -21,6 +20,7 @@ import { SignInMismatch, SignInSheetDialog, SignInSuccess, signInAccountMismatch
 import { useSuccessHold } from "./signInSheetFrame";
 import { invalidateAiDiscoveryCache } from "../../../lib/aiDiscoveryCache";
 import { useSignInApiKey } from "./keys/SignInApiKey";
+import { useCloudComputerName } from "../../remoteTargets/useCloudComputerName";
 import "./signInSheet.css";
 
 const TerminalView = React.lazy(() => import("../../terminals/TerminalView").then(m => ({ default: m.AuthTerminalView })));
@@ -52,6 +52,7 @@ export function ProviderTerminalSignInSheet({
   const isCodex = provider === "codex";
   const providerLabel = isCodex ? "Codex" : "Claude";
   const streamerMode = useStreamerMode();
+  const computerName = useCloudComputerName({ pin }, machineName);
   const key = useSignInApiKey(provider, providerLabel, pin, () => {
     invalidateAiDiscoveryCache();
     onClose(false, true);
@@ -278,13 +279,13 @@ export function ProviderTerminalSignInSheet({
       testId={isCodex ? "codex-terminal-sign-in" : "claude-terminal-sign-in"}
       providerId={provider}
       title={`Sign in to ${providerLabel}`}
-      place={`on ${machineName}`}
+      place={`on ${computerName}`}
       width={730}
       turn={!!success && !mismatch}
       running={!failure && !success}
       onClose={dismiss}
       closeLabel={`Close ${providerLabel} sign-in`}
-      footerStatus={failure || success ? null : waking ? `Waking ${BRAND.CLOUD_NAME}…` : reconnecting ? "Reconnecting…" : !ready ? `Starting ${providerLabel}…` : notice || `Waiting for ${providerLabel}…`}
+      footerStatus={failure || success ? null : waking ? `Waking ${computerName}…` : reconnecting ? "Reconnecting…" : !ready ? `Starting ${providerLabel}…` : notice || `Waiting for ${providerLabel}…`}
       actions={success ? [] : [...(allowApiKey ? key.actions : []),
         ...(isCodex && !failure && ready ? [{ label: "Restart", onClick: restart }] : []),
         ...(failure ? [{ label: "Restart sign-in", variant: "solid" as const, onClick: restart }] : [])]}
@@ -310,10 +311,8 @@ export function ProviderTerminalSignInSheet({
             )}
           </>
         ) : !ready ? (
-          <div className="flex items-center gap-2 py-3 text-xs text-muted-fg" role="status">
-            <SpinnerGap size={14} className="animate-spin motion-reduce:animate-none" aria-hidden />
-            <span>{waking ? `Waking ${BRAND.CLOUD_NAME}…` : `Starting ${providerLabel}…`}</span>
-          </div>
+          // The footer has the spinner and says what runs now.
+          <p className="ade-sis-hint">The sign-in link{isCodex ? " and code show" : " shows"} here when the computer is ready.</p>
         ) : (
           <>
             {expectedEmail && <p className="ade-sis-hint" data-ph-mask="">Use {expectedEmail} when {providerLabel} asks.</p>}

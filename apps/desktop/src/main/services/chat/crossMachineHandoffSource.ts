@@ -566,6 +566,10 @@ export type CrossMachineBatchChatState = {
     provider?: string | null;
     model?: string | null;
     modelId?: string | null;
+    presetId?: string | null;
+    credentialId?: string | null;
+    instanceId?: string | null;
+    inheritedUnattended?: true;
     crossMachineOrigin?: AgentChatCrossMachineHandoffOrigin | null;
     crossMachineArrival?: AgentChatCrossMachineArrival | null;
   } | null;
@@ -637,6 +641,10 @@ export function createCrossMachineBatchSource(deps: {
         provider: lineage?.provider ?? "",
         model: lineage?.model ?? row.model ?? "",
         modelId: lineage?.modelId ?? null,
+        presetId: lineage?.presetId,
+        credentialId: lineage?.credentialId,
+        instanceId: lineage?.instanceId,
+        inheritedUnattended: lineage?.inheritedUnattended,
         title: row.title ?? null,
         crossMachineOrigin: lineage?.crossMachineOrigin ?? null,
         crossMachineArrival: lineage?.crossMachineArrival ?? null,

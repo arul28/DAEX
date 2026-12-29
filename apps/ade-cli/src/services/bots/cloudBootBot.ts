@@ -332,7 +332,9 @@ export function startCloudBotHome(deps: {
       };
       if (!homeIsThis(currentBot.home)) {
         deps.botsScope.expectMoveIn(botId, adoptArgs);
-        await registry.write([{ part: "home", botId, value: claimedHome }]);
+        // Recovery of a Cloud home whose previous instance is gone is a
+        // transfer, not a new model choice. Its next turn still checks auth.
+        await registry.write([{ part: "home", botId, value: claimedHome }], null, { cloudTransfer: currentBot.home?.kind === "cloud" });
       }
       const { set } = await deps.botsScope.hostScout(botId, adoptArgs);
       let adoptFailed = false;

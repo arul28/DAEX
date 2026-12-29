@@ -642,13 +642,26 @@ export async function findCodexRolloutPathBySessionIdAsync(
   sessionId: string,
   args: ExternalSessionDiscoveryArgs = {},
 ): Promise<string | null> {
+  return lookupCodexRollout(sessionId, codexHomeDir(args));
+}
+
+async function lookupCodexRollout(
+  sessionId: string,
+  home: string,
+  resume?: { createdAt: number | null },
+): Promise<string | null> {
   const lookupId = sessionId.trim();
   if (!lookupId) return null;
-  const sessionsDir = path.join(codexHomeDir(args), "sessions");
+  const sessionsDir = path.join(home, "sessions");
+  // UUIDv7 gives the earliest possible creation day (allow a timezone
+  // boundary). A restore can put another copy on any later day.
+  const firstDay = resume?.createdAt == null ? null
+    : new Date(resume.createdAt - 86_400_000).toISOString().slice(0, 10);
   const readDir = async (directory: string): Promise<fs.Dirent[]> => {
     try {
       return await fs.promises.readdir(directory, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (resume) throw error;
       return [];
     }
   };
@@ -663,10 +676,13 @@ export async function findCodexRolloutPathBySessionIdAsync(
   const matches: Array<{ filePath: string; mtimeMs: number }> = [];
   let scannedEntries = 0;
   for (const year of await sortedDirs(sessionsDir, /^\d{4}$/u)) {
+    if (firstDay && year < firstDay.slice(0, 4)) break;
     const yearDir = path.join(sessionsDir, year);
     for (const month of await sortedDirs(yearDir, /^\d{2}$/u)) {
+      if (firstDay && `${year}-${month}` < firstDay.slice(0, 7)) break;
       const monthDir = path.join(yearDir, month);
       for (const day of await sortedDirs(monthDir, /^\d{2}$/u)) {
+        if (firstDay && `${year}-${month}-${day}` < firstDay) break;
         const dayDir = path.join(monthDir, day);
         for (const entry of await readDir(dayDir)) {
           scannedEntries += 1;
@@ -680,8 +696,9 @@ export async function findCodexRolloutPathBySessionIdAsync(
           try {
             const stat = await fs.promises.stat(filePath);
             matches.push({ filePath, mtimeMs: stat.mtimeMs });
-          } catch {
+          } catch (error) {
             // A rollout can be pruned while its directory is being scanned.
+            if (resume) throw error;
           }
         }
         if (scannedEntries > 10_000) break;
@@ -691,7 +708,58 @@ export async function findCodexRolloutPathBySessionIdAsync(
     if (scannedEntries > 10_000) break;
   }
   matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  // An incomplete search or a tie has no safe winner. Let the caller
+  // recover from the transcript instead of reviving an arbitrary copy.
+  if (resume && (scannedEntries > 10_000 || (matches.length > 1 && matches[0]!.mtimeMs === matches[1]!.mtimeMs))) return null;
   return matches[0]?.filePath ?? null;
+}
+
+export function codexRolloutStartsWithThread(prefix: string, threadId: string): boolean {
+  const first = safeParseJson(prefix.split("\n", 1)[0] ?? "");
+  return parseCodexSessionMetaFromRecord(first)?.id === threadId;
+}
+
+/**
+ * Codex's id lookup can miss a restored rollout even when the file is intact.
+ * A resume by path takes precedence over threadId, so neither the filename nor
+ * a path returned by another account is sufficient. Check the first record
+ * (forks can contain the parent's metadata later) in this launch's own home.
+ */
+export async function verifiedCodexResumePath(
+  threadId: string,
+  codexHome: string,
+  createdAt: number | null,
+): Promise<string | null> {
+  try {
+    const file = await lookupCodexRollout(threadId, codexHome, { createdAt });
+    if (!file || !matchesCodexLookup(path.basename(file), threadId)) return null;
+    const [root, actual, stat] = await Promise.all([
+      fs.promises.realpath(codexHome), fs.promises.realpath(file), fs.promises.lstat(file),
+    ]);
+    // Accept a symlinked config home, never a file or folder redirected out of it.
+    const relative = path.relative(codexHome, file);
+    if (!stat.isFile() || !relative.startsWith(`sessions${path.sep}`) || path.join(root, relative) !== actual) return null;
+    const max = 512 * 1024;
+    let prefix: string;
+    if (actual.endsWith(".zst")) {
+      const decompressed = await readZstdPrefix(actual, stat.size, max, max);
+      if (!decompressed) return null;
+      prefix = decompressed.text;
+    } else {
+      const handle = await fs.promises.open(actual, "r");
+      try {
+        const buffer = Buffer.alloc(Math.min(max, stat.size));
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+        prefix = buffer.toString("utf8", 0, bytesRead);
+      } finally {
+        await handle.close();
+      }
+    }
+    return codexRolloutStartsWithThread(prefix, threadId) ? actual : null;
+  } catch {
+    // An unreadable or concurrently removed rollout is never a resume target.
+    return null;
+  }
 }
 
 function asDbEpochMs(value: unknown): number | null {

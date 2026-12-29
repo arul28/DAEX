@@ -9,7 +9,7 @@ import { createProviderLoginSync } from "../providerLogins/providerLoginSync";
 import { readCliLaunchSignIn } from "../pty/cliSignInGate";
 import {
   antigravityCliDir, antigravityKeyringReadsQuietly, inspectAntigravityCredentials, invalidateAntigravityAuthCache,
-  peekAntigravityKeyringPresent, pointAntigravitySettingsAtGoogle, probeAntigravityKeyringStatus,
+  peekAntigravityKeyringPresent, probeAntigravityKeyringStatus,
 } from "./antigravityAuth";
 import { signOutOfOwnLogin } from "./providerOwnSignOut";
 
@@ -61,7 +61,7 @@ describe("Antigravity local sign-out", () => {
     return { adeDir, brain, file, read, pass: () => sync.pass(["antigravity"]), remove: () => { key = null; } };
   }
 
-  it("applies and removes only the Gemini selector, preserving other settings and strict JSON", async () => {
+  it("never installs a saved Cloud key over agy's own settings or into a shared environment", async () => {
     const { adeDir, brain, file, read, pass, remove } = cloudKeyFixture();
     fs.writeFileSync(file, "{broken");
     await pass();
@@ -71,57 +71,41 @@ describe("Antigravity local sign-out", () => {
     fs.writeFileSync(file, JSON.stringify(settings));
     await pass();
     await pass();
-    expect(read()).toEqual({ ...settings, auth: { other: "kept", type: "gemini-api-key" } });
-    expect(brain.GEMINI_API_KEY).toBe("test-cloud-gemini");
-    expect(JSON.stringify(readAppliedState(adeDir))).not.toContain("test-cloud-gemini");
-    fs.writeFileSync(file, JSON.stringify({ ...read(), theme: "dark" }));
-    remove();
-    await pass();
-    expect(read()).toEqual({ ...settings, theme: "dark" });
+    expect(read()).toEqual(settings);
     expect(brain.GEMINI_API_KEY).toBeUndefined();
     expect(readAppliedState(adeDir)?.applied.antigravity).toBeUndefined();
-  });
-
-  it("keeps an applied Gemini key during a keyring timeout but does not install a new one", async () => {
-    const { adeDir, brain, file, read, pass, remove } = cloudKeyFixture();
-    command.mockResolvedValueOnce({ timedOut: true });
-    await pass();
-    expect(fs.existsSync(file)).toBe(false);
-    expect(brain.GEMINI_API_KEY).toBeUndefined();
-    invalidateAntigravityAuthCache();
-    await pass();
-    const entry = readAppliedState(adeDir)?.applied.antigravity;
-    expect(entry?.antigravity).toBeDefined();
-    command.mockResolvedValue({ timedOut: true });
-    await pass();
-    expect(read().auth.type).toBe("gemini-api-key");
-    expect(readAppliedState(adeDir)?.applied.antigravity).toEqual(entry);
-    expect(brain.GEMINI_API_KEY).toBe("test-cloud-gemini");
     remove();
     await pass();
-    expect(read()).toEqual({});
+    expect(read()).toEqual(settings);
     expect(brain.GEMINI_API_KEY).toBeUndefined();
   });
 
-  it.each(["file", "unified", "keyring"])("keeps the native %s sign-in ahead of a synced key", async store => {
-    const { brain, file, read, pass, remove } = cloudKeyFixture();
-    await pass();
-    expect(read().auth.type).toBe("gemini-api-key");
-    if (store === "keyring") {
-      command.mockResolvedValue({ exitCode: 0, stdout: "" });
-    } else {
-      fs.writeFileSync(path.join(dir, "antigravity-oauth-token" + (store === "unified" ? "-unified" : "")), "native");
-    }
-    if (store === "file") expect(pointAntigravitySettingsAtGoogle()).toBe("switched");
-    await pass();
-    expect(brain.GEMINI_API_KEY).toBeUndefined();
-    expect(read()).toEqual(store === "file" ? { auth: { type: "oauth-personal" } } : {});
-    const nativeSettings = fs.readFileSync(file, "utf8");
-    await pass();
-    remove();
-    await pass();
-    expect(fs.readFileSync(file, "utf8")).toBe(nativeSettings);
-  });
+  it.each(["absent", "locked", "file", "unified", "keyring"])(
+    "retires only the legacy Gemini selector and env even when the native login is %s", async store => {
+      const { adeDir, brain, file, read, pass } = cloudKeyFixture();
+      const applied = emptyAppliedState("user");
+      const contentHash = shortHash("test-cloud-gemini");
+      applied.applied.antigravity = {
+        provider: "antigravity", source: "key:antigravity", contentHash, appliedAt: Date.now(),
+        accessOnly: false, renewalSafe: true, loginHashes: [], files: [],
+        antigravity: { path: file, createdAuth: false, previousType: "oauth-personal" },
+      };
+      applied.env.GEMINI_API_KEY = contentHash;
+      brain.GEMINI_API_KEY = "test-cloud-gemini";
+      writeAppliedState(adeDir, applied);
+      fs.writeFileSync(file, JSON.stringify({ theme: "dark", auth: { type: "gemini-api-key", other: "kept" } }));
+      const token = path.join(dir, "antigravity-oauth-token" + (store === "unified" ? "-unified" : ""));
+      if (store === "keyring") command.mockResolvedValue({ exitCode: 0, stdout: "" });
+      if (store === "locked") command.mockResolvedValue({ timedOut: true });
+      if (store === "file" || store === "unified") fs.writeFileSync(token, "native");
+      await pass();
+      await pass();
+      expect(read()).toEqual({ theme: "dark", auth: { type: "oauth-personal", other: "kept" } });
+      expect(brain.GEMINI_API_KEY).toBeUndefined();
+      expect(readAppliedState(adeDir)?.applied.antigravity).toBeUndefined();
+      if (store === "file" || store === "unified") expect(fs.readFileSync(token, "utf8")).toBe("native");
+    },
+  );
 
   it.each([
     { cloudComputer: true, changed: false, enabled: true },
@@ -201,22 +185,31 @@ describe("Antigravity local sign-out", () => {
     expect(await readCliLaunchSignIn("antigravity", env)).toBe("signed-out");
   });
 
-  it.each([false, true])("rechecks the macOS item before sign-out without reading its secret (cached present = %s)", async (cached) => {
-    Object.defineProperty(process, "platform", { value: "darwin" });
-    const absent = { exitCode: 44, stdout: "" };
-    const present = { exitCode: 0, stdout: "" };
-    command.mockResolvedValueOnce(cached ? present : absent).mockResolvedValueOnce(present).mockResolvedValueOnce(present).mockResolvedValueOnce(absent);
-    expect(await antigravityKeyringReadsQuietly({ fresh: true })).toBe(cached);
-    fs.writeFileSync(path.join(dir, "antigravity-oauth-token-unified"), "mirror");
-    expect(await signOutOfOwnLogin("antigravity")).toEqual({ next: null });
-    expect(fs.readdirSync(dir)).toEqual([]);
-    const target = ["-s", "gemini", "-a", "antigravity"];
-    expect(command.mock.calls.map(([, args]) => args)).toEqual([
-      ["find-generic-password", ...target], ["find-generic-password", ...target],
-      ["delete-generic-password", ...target], ["find-generic-password", ...target],
-    ]);
-    expect(peekAntigravityKeyringPresent()).toBeNull();
-  });
+  it.each([["antigravity-unified"], ["antigravity"], ["antigravity-unified", "antigravity"]])(
+    "recognizes the macOS %s login after an earlier absence and signs out of all its copies",
+    async (...users) => {
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      const entries = new Set(["another-app"]);
+      command.mockImplementation(async (program: string, args: string[]) => {
+        expect(program).toBe("/usr/bin/security");
+        const [operation, , , , account] = args;
+        expect(args).toEqual([operation, "-s", "gemini", "-a", account]);
+        const found = operation === "delete-generic-password" ? entries.delete(account!) : entries.has(account!);
+        return { exitCode: found ? 0 : 44, stdout: "" };
+      });
+      expect(await antigravityKeyringReadsQuietly({ fresh: true })).toBe(false);
+      for (const user of users) entries.add(user);
+      invalidateAntigravityAuthCache();
+      expect(await inspectAntigravityCredentials({})).toMatchObject({ authenticated: true, effectiveMethod: "oauth-personal" });
+      expect(await readCliLaunchSignIn("antigravity", env)).toBe("signed-in");
+      fs.writeFileSync(path.join(dir, "antigravity-oauth-token-unified"), "mirror");
+      expect(await signOutOfOwnLogin("antigravity")).toEqual({ next: null });
+      expect(fs.readdirSync(dir)).toEqual([]);
+      expect([...entries]).toEqual(["another-app"]);
+      expect(peekAntigravityKeyringPresent()).toBeNull();
+      expect(await readCliLaunchSignIn("antigravity", env)).toBe("signed-out");
+    },
+  );
 
   it("keeps a locked keyring unknown and refuses to report a successful sign-out", async () => {
     Object.defineProperty(process, "platform", { value: "darwin" });

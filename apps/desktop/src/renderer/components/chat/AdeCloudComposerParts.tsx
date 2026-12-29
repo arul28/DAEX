@@ -1,12 +1,9 @@
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { openExternalUrl } from "../../lib/openExternal";
-import { ProviderLogo } from "../shared/ProviderLogos";
-import { providerColor } from "../usage/providerColors";
-import { AppleLogo, ArrowsLeftRight, ArrowSquareOut, CaretDown, Info, Laptop, Question, SlidersHorizontal, TerminalWindow, Warning } from "@phosphor-icons/react";
+import { AppleLogo, CaretDown, Info, SlidersHorizontal, Warning } from "@phosphor-icons/react";
 import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
 import { useSponsoredCardOnScreen } from "./sponsored/sponsoredOnScreen";
 import * as Popover from "@radix-ui/react-popover";
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties } from "react";
 
 import { cloudSizeShortLabel, cloudTierFacts, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { CLOUD_CREDIT_WORDS, type CloudUnitWords } from "../../../shared/cloudUnitWords";
@@ -25,6 +22,7 @@ import { cloudLaneWithoutComputerForBinding, useCloudLanesWithoutComputer } from
 import { CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
 import { noticeTone } from "../ui/notice/noticeTones";
+import { CloudDraftSignInStrip } from "./CloudChatRecovery";
 import { ComposerStrip } from "./ProviderSignInSlot";
 import { MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { usePortalContainer } from "../ui/portalContainer";
@@ -559,54 +557,8 @@ export function CloudTurnCutShortStrip({ kind }: { kind: "slept" | "stopped" }) 
   );
 }
 
-export function ClaudeCloudCliNote({ provider = "claude", paused, onCli, onOffload, onSwitchModel }: {
+export function ClaudeCloudCliNote({ provider = "claude", ...props }: Omit<ComponentProps<typeof CloudDraftSignInStrip>, "provider"> & {
   provider?: "claude" | "codex";
-  paused: boolean;
-  onCli: () => void;
-  onOffload: () => void;
-  onSwitchModel: () => void;
 }) {
-  const isCodex = provider === "codex";
-  const label = isCodex ? "Codex" : "Claude";
-  const details = isCodex
-    ? `OpenAI doesn't allow ChatGPT subscriptions in hosted App Server services, so Codex runs in a CLI session on ${BRAND.CLOUD_NAME}. You can also use an OpenAI API key or run on your own computer.`
-    : "Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.";
-  const [explaining, setExplaining] = useState(false);
-  return (
-    <ComposerStrip
-      accent={providerColor(provider)}
-      logo={<ProviderLogo family={provider} size={13} />}
-      long={`${label} can only run as CLI on ${BRAND.CLOUD_NAME}`}
-      short={`${label}: CLI only on Cloud`}
-      dataAttributes={{ "data-cloud-cli": paused ? "paused" : "active" }}
-      testId={isCodex ? "codex-cloud-cli" : "claude-cloud-cli"}
-      announce
-    >
-      <Popover.Root open={explaining} onOpenChange={setExplaining}>
-        <SmartTooltip forceEnabled={!explaining} content={{ label: `${label} on Cloud`, description: details }} wrapperClassName="mr-auto shrink-0">
-          <Popover.Trigger asChild>
-            <button type="button" aria-label={`Why does ${label} run as CLI on Cloud?`} className="ade-psi-dismiss ade-psi-why">
-              <Question size={13} />
-            </button>
-          </Popover.Trigger>
-        </SmartTooltip>
-        <Popover.Portal>
-          <Popover.Content side="top" sideOffset={6} collisionPadding={10} style={{ zIndex: Z_LAYERS.dialogPopover }} className={cn(POPOVER_SURFACE_CLASS, "max-w-72 p-3 text-xs leading-relaxed text-fg")}>
-            {details}
-            {!isCodex && (
-              <button type="button" className="mt-2 flex items-center gap-1 font-medium text-accent hover:underline"
-                onClick={() => void openExternalUrl("https://code.claude.com/docs/en/legal-and-compliance")}>
-                Anthropic Legal &amp; Compliance <ArrowSquareOut size={12} />
-              </button>
-            )}
-          </Popover.Content>
-        </Popover.Portal>
-      </Popover.Root>
-      <div className="ade-psi-cloud-actions">
-        {paused && <button type="button" className="ade-psi-action" data-primary onClick={onCli}><TerminalWindow />Switch to CLI</button>}
-        <button type="button" className="ade-psi-action" onClick={onOffload}><Laptop />Run locally + Cloud</button>
-        <button type="button" className="ade-psi-action" onClick={onSwitchModel}><ArrowsLeftRight />Switch model</button>
-      </div>
-    </ComposerStrip>
-  );
+  return <CloudDraftSignInStrip provider={provider} {...props} />;
 }

@@ -154,8 +154,8 @@ export type ModelMentionModelInfo = {
   displayName: string;
   /** Chat provider that runs it: claude, codex, opencode, cursor, ... */
   provider: string;
-  /** Reasoning levels this model accepts. Empty when it has none. */
-  reasoningTiers: readonly string[];
+  /** Empty when there are none. Null when this machine has not loaded the catalog. */
+  reasoningTiers: readonly string[] | null;
 };
 
 /** Short chip label: `DeepSeek V4.1 Flash · High · Full auto`. */
@@ -197,7 +197,8 @@ export function buildModelMentionDetail(
         + "Do not guess a replacement. Ask the user which model to use.",
     };
   }
-  const effort = mention.effort && info.reasoningTiers.includes(mention.effort) ? mention.effort : null;
+  const effort = mention.effort && (info.reasoningTiers === null || info.reasoningTiers.includes(mention.effort))
+    ? mention.effort : null;
   // The chip stores the provider's own mode (`bypassPermissions`, `auto-high`).
   // `--permissions` speaks the generic vocabulary, so map it back for the flags.
   const nativePermission = resolveModelPermissionValue(info.provider, mention.permission);
@@ -229,6 +230,9 @@ export function buildModelMentionDetail(
     ],
     hint: [
       "The user picked this model, thinking level, and permission mode. Use these exact values.",
+      effort && info.reasoningTiers === null
+        ? `- Before starting, verify the requested effort with \`daex chat models --provider ${shellQuote(info.provider)} --json\`. The catalog has not loaded here. If the effort is unavailable, report that instead of dropping it.`
+        : null,
       `- To have this model do work (the default): \`ade new chat --mode chat ${flags} --prompt "<task>"\`. It runs as your subagent in this lane and reports back to you when it finishes.`,
       info.provider === "claude"
         ? "- If you are a Claude chat, use your native Agent tool with this model instead; it is a subagent in the same chat."

@@ -11,17 +11,78 @@ func workLaunchCredential(_ modelId: String, option: WorkModelOption?, catalog: 
   (option?.id == modelId ? option?.credentialId : nil) ?? catalog?.models.first { $0.id == modelId }?.credentialId
 }
 
-func workCloudClaudeRequiresCli(
-  onCloud: Bool,
-  provider: String,
-  credentialId: String?,
-  presetId: String? = nil,
-  hasSavedCloudCodexKey: Bool = false
-) -> Bool {
-  guard onCloud, credentialId == nil, presetId == nil else { return false }
-  if provider == "claude" { return true }
-  if provider == "codex" { return !hasSavedCloudCodexKey }
-  return false
+/// Used by the picker, both composers and the final Send check. A person who
+/// picked a particular key never starts a subscription session by accident.
+enum WorkCloudChatRoute: Equatable {
+  case ready, cliOnly, chooseKey, rejected, missing, unknown
+
+  /// A named account and a one-chat key are mutually exclusive. A catalog
+  /// default cannot override the account the person just picked.
+  static func credential(
+    onCloud: Bool, provider: String, cli: Bool, modelCredential: String?,
+    accountId: String? = nil, choseKey: Bool, choseGoogle: Bool
+  ) -> String? {
+    guard onCloud, ["claude", "codex", "antigravity"].contains(provider) else { return modelCredential }
+    if cli || accountId != nil || (provider == "antigravity" && choseGoogle) {
+      return modelCredential == "default" ? nil : modelCredential
+    }
+    return choseKey ? "default" : modelCredential
+  }
+
+  static func resolve(
+    onCloud: Bool, provider: String, credentialId: String?, presetId: String? = nil,
+    keyState: CloudSignInKeyState, cli: Bool = false, accountId: String? = nil
+  ) -> Self {
+    guard onCloud, presetId == nil else { return .ready }
+    // A Google sign-in remains available independently of any saved Gemini key.
+    if provider == "antigravity" {
+      guard credentialId == "default" else { return .ready }
+      return picked(keyState)
+    }
+    guard provider == "codex" || provider == "claude" else { return .ready }
+    if let credentialId {
+      guard credentialId == "default" else { return .ready }
+      return picked(keyState)
+    }
+    // Subscription CLI runs on the subscription, whatever the saved key's state.
+    if cli { return .ready }
+    switch keyState {
+    case .automatic: return accountId == nil ? .ready : .chooseKey
+    case .explicit: return .chooseKey
+    case .rejected: return .rejected
+    case .absent: return .cliOnly
+    case .unknown: return .unknown
+    }
+  }
+
+  /// A key the person picked for this start: it runs only if it is usable now.
+  private static func picked(_ keyState: CloudSignInKeyState) -> Self {
+    switch keyState {
+    case .automatic, .explicit: return .ready
+    case .rejected: return .rejected
+    case .absent: return .missing
+    case .unknown: return .unknown
+    }
+  }
+
+  var issue: String? {
+    switch self {
+    case .rejected: return "This API key was rejected. Test or replace it in Provider settings."
+    case .missing: return "This API key isn’t enabled for \(Brand.cloudName). Check Provider settings."
+    case .unknown: return "Couldn’t check this sign-in. Check the connection and try again."
+    default: return nil
+    }
+  }
+
+  var badge: String? {
+    switch self {
+    case .ready, .unknown: return nil
+    case .chooseKey: return "CLI or API key"
+    case .cliOnly: return "CLI on Cloud"
+    case .rejected: return "Key rejected"
+    case .missing: return "Check key"
+    }
+  }
 }
 
 /// Shared single-line Cloud CLI notice strip + info popover used by both
@@ -30,12 +91,13 @@ struct WorkCloudCliNoteView: View {
   let provider: String
   let paused: Bool
   let onSwitchToCli: () -> Void
+  var onUseKey: (() -> Void)? = nil
   var onRunLocallyAndCloud: (() -> Void)? = nil
   let onSwitchModel: () -> Void
   @State private var showDetails = false
 
   private var isCodex: Bool { provider == "codex" }
-  private var label: String { isCodex ? "Codex" : "Claude" }
+  private var label: String { isCodex ? "ChatGPT" : "Claude" }
   private var tint: Color { providerTint(isCodex ? "codex" : "claude") }
 
   var body: some View {
@@ -43,8 +105,8 @@ struct WorkCloudCliNoteView: View {
       HStack(spacing: 5) {
         WorkProviderBareLogo(provider: isCodex ? "codex" : "claude", fallbackSymbol: "terminal", tint: tint, size: 13)
         ViewThatFits(in: .horizontal) {
-          Text("\(label) can only run as CLI on \(Brand.cloudName)").fixedSize()
-          Text("\(label): CLI only on Cloud")
+          Text("\(label) sign-in uses the CLI on \(Brand.cloudName)").fixedSize()
+          Text("\(label) sign-in uses the CLI on Cloud")
         }
         .foregroundStyle(ADEColor.textPrimary)
         Button { showDetails = true } label: {
@@ -55,8 +117,8 @@ struct WorkCloudCliNoteView: View {
         .popover(isPresented: $showDetails) {
           VStack(alignment: .leading, spacing: 10) {
             Text(isCodex
-              ? "OpenAI doesn't allow ChatGPT subscriptions in hosted App Server services, so Codex runs in a CLI session on \(Brand.cloudName). You can also use an OpenAI API key or run on your own computer."
-              : "Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.")
+              ? "On \(Brand.cloudName), your ChatGPT subscription works in Codex CLI. You can also use Chat on a computer of your own."
+              : "On \(Brand.cloudName), your Claude subscription works in Claude Code. You can also use Chat on a computer of your own.")
             if paused { Text("Switch to CLI or pick another model to use Chat.").foregroundStyle(ADEColor.textSecondary) }
             if !isCodex {
               Link("Anthropic Legal & Compliance ↗", destination: URL(string: "https://code.claude.com/docs/en/legal-and-compliance")!)
@@ -90,6 +152,9 @@ struct WorkCloudCliNoteView: View {
     if paused {
       actionButton("Switch to CLI", symbol: showIcons ? "terminal" : nil, primary: true, action: onSwitchToCli)
     }
+    if let onUseKey {
+      actionButton("Use API key · Billed separately", symbol: showIcons ? "key" : nil, action: onUseKey)
+    }
     if let onRunLocallyAndCloud {
       actionButton("Run locally + Cloud", symbol: showIcons ? "laptopcomputer" : nil, action: onRunLocallyAndCloud)
     }
@@ -111,8 +176,54 @@ struct WorkCloudCliNoteView: View {
   }
 }
 
-/// Compact inline retry notice shown when checking the account's saved Cloud OpenAI API key failed.
-struct WorkCloudCodexKeyRetryView: View {
+/// Keep billing visible for a one-time choice and for a provider default.
+struct WorkCloudChatBillingNote: View {
+  let provider: String
+  let keyPicked: Bool
+  var onUseKey: (() -> Void)? = nil
+  var onUsePlan: (() -> Void)? = nil
+
+  private var vendor: String { provider == "antigravity" ? "Gemini" : provider == "claude" ? "Anthropic" : "OpenAI" }
+  private var tint: Color { providerTint(provider) }
+
+  var body: some View {
+    HStack(spacing: 8) {
+      WorkProviderBareLogo(provider: provider, fallbackSymbol: "key", tint: tint, size: 13)
+      Text(keyPicked
+        ? "\(vendor) API key · Billed separately"
+        : "Chat uses Google sign-in on \(Brand.cloudName)")
+        .font(.caption.weight(.medium))
+        .foregroundStyle(ADEColor.textPrimary)
+        .fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 4)
+      if keyPicked, let onUsePlan {
+        actionButton(provider == "antigravity" ? "Use Google sign-in" : "Switch to CLI", action: onUsePlan)
+      } else if !keyPicked, let onUseKey {
+        actionButton("Use Gemini API key · Billed separately", action: onUseKey)
+      }
+    }
+    .padding(.horizontal, 8).padding(.vertical, 6)
+    .background(ADEColor.surfaceBackground.opacity(0.72), in: UnevenRoundedRectangle(topLeadingRadius: 12, topTrailingRadius: 12))
+    .modifier(WorkComposerTabSurface(tint: tint))
+  }
+
+  private func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Text(title)
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(keyPicked ? ADEColor.textSecondary : tint)
+        .frame(minHeight: 32)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+}
+
+/// A failed key is a different problem from a subscription-only Chat.
+struct WorkCloudKeyIssue: View {
+  let message: String
+  let onSwitchModel: () -> Void
+  var onSwitchToCli: (() -> Void)? = nil
   let onRetry: () -> Void
 
   var body: some View {
@@ -120,15 +231,19 @@ struct WorkCloudCodexKeyRetryView: View {
       Image(systemName: "exclamationmark.triangle.fill")
         .font(.caption)
         .foregroundStyle(ADEColor.warning)
-      Text("Couldn't check your saved OpenAI API key.")
+      Text(message)
         .font(.caption.weight(.medium))
         .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(2)
+        .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 4)
-      Button("Try again", action: onRetry)
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(ADEColor.accent)
-        .buttonStyle(.plain)
+      VStack(alignment: .trailing, spacing: 8) {
+        Button("Check again", action: onRetry)
+        if let onSwitchToCli { Button("Switch to CLI", action: onSwitchToCli) }
+        Button("Switch model", action: onSwitchModel)
+      }
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(ADEColor.accent)
+      .buttonStyle(.plain)
     }
     .padding(.horizontal, 10)
     .padding(.vertical, 7)
@@ -154,7 +269,9 @@ extension WorkChatStartRequest {
     copilotAutoTier: String?,
     modelOption: WorkModelOption?,
     presetId: String?,
-    credentialId: String? = nil,
+    credentialId: String?,
+    cloudKeyVersion: CloudKeyVersion? = nil,
+    disableAutomaticApiKey: Bool = false,
     accountId: String?,
     issues: [WorkLaunchIssue],
     rawText: String,
@@ -184,8 +301,12 @@ extension WorkChatStartRequest {
         piModelId: modelOption?.piModelId
       ),
       presetId: presetId,
-      credentialId: presetId == nil ? credentialId ?? workLaunchCredential(modelId, option: modelOption, catalog: nil) : nil,
-      accountId: accountId,
+      // The composer already resolved the route. Nil can be an explicit switch
+      // back to subscription CLI or Google sign-in on a key-capable model.
+      credentialId: presetId == nil ? credentialId : nil,
+      cloudKeyVersion: cloudKeyVersion,
+      disableAutomaticApiKey: disableAutomaticApiKey,
+      accountId: credentialId == nil ? accountId : nil,
       issues: issues,
       rawText: rawText,
       opener: opener,
@@ -274,6 +395,8 @@ struct WorkChatStartCalls {
       presetId: request.presetId,
       instanceId: request.accountId,
       credentialId: request.credentialId,
+      cloudKeyVersion: request.cloudKeyVersion,
+      disableAutomaticApiKey: request.disableAutomaticApiKey,
       lead: request.lead,
       commandId: commandId
     )
@@ -339,6 +462,7 @@ struct WorkChatStartCalls {
       attachments: refs.isEmpty ? nil : refs,
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.projectRootPath,
+      cloudKeyVersion: request.cloudKeyVersion,
       clientSendId: clientSendId
     )
     noteOpenerSent(sessionId: sessionId, target: target, laneId: laneId)

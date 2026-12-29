@@ -4,10 +4,12 @@
  * to the chat before the message goes.
  *
  * A setting the chat refuses never loses the message: it goes on the chat's
- * current settings. The one exception is required controls
- * (`CloudChatMessageSettings.controlsRequired`): they change the chat's
- * access level, so a message whose controls were not applied is not sent.
- * It fails with a sentence that says so, and the person sends it again.
+ * current settings. Exceptions are a change of the chat's model or custom
+ * provider (`modelId`/`presetId`), which would run the message on the wrong
+ * agent, and required controls (`CloudChatMessageSettings.controlsRequired`),
+ * which change the chat's access level: a message whose model/preset or
+ * controls were not applied is not sent. It fails with a sentence that says
+ * so, and the person sends it again.
  */
 
 import {
@@ -71,10 +73,16 @@ export function controlsNotAppliedSentence(reason: string): string {
   return `The access level you picked couldn't be set on this chat (${reason}), so the message wasn't sent. Send it again.`;
 }
 
+/** Why a message whose explicit model or custom provider was refused was not sent. */
+export function modelNotAppliedSentence(reason: string): string {
+  return `The model or custom provider you picked couldn't be set on this chat (${reason}), so the message wasn't sent. Send it again.`;
+}
+
 /**
  * Applies a message's picked settings (with its model) to the chat. Returns
- * "Compact first", which goes with the send only. Refusing required controls
- * or the requested restore route stops delivery on the previous settings.
+ * "Compact first", which goes with the send only. Throws, so the message is
+ * not sent, when its explicit model or custom provider change was not
+ * applied, or when required controls were not applied.
  */
 export async function applyPickedChatSettings(args: {
   apply: ApplyChatSettings | undefined;
@@ -92,11 +100,16 @@ export async function applyPickedChatSettings(args: {
   // Older servers send no settings; the same checks as the server's.
   const { compactFirst, ...chatSettings } = cloudChatMessageSettingsOf(args.settings) ?? {};
   const required = chatSettings.controlsRequired === true;
-  if (Object.keys(chatSettings).length > 0 || (args.modelId && args.modelAloneApplies !== false)) {
-    const routeRequired = args.requireRoute && (args.modelId || chatSettings.presetId !== undefined);
+  const pickedModel = typeof args.modelId === "string" ? args.modelId.trim() : "";
+  const explicitModel = pickedModel.length > 0;
+  const explicitPreset = chatSettings.presetId !== undefined;
+  const explicitSwitch = explicitModel || explicitPreset;
+  if (Object.keys(chatSettings).length > 0 || (explicitModel && args.modelAloneApplies !== false)) {
+    const routeRequired = args.requireRoute && explicitSwitch;
     if (!args.apply) {
       if (routeRequired) throw new Error("This computer cannot apply the selected chat route.");
       if (required) throw new Error(controlsNotAppliedSentence("this computer can't change a chat's settings"));
+      if (explicitSwitch) throw new Error(modelNotAppliedSentence("this computer can't change a chat's settings"));
     } else {
       try {
         await args.apply(args.projectId, args.sessionId, { ...chatSettings, modelId: args.modelId ?? null });
@@ -105,6 +118,7 @@ export async function applyPickedChatSettings(args: {
         args.logger.warn(args.logEvent, { ...args.logMeta, required, error: reason });
         if (routeRequired) throw error;
         if (required) throw new Error(controlsNotAppliedSentence(reason.slice(0, 160)));
+        if (explicitSwitch) throw new Error(modelNotAppliedSentence(reason.slice(0, 160)));
       }
     }
   }

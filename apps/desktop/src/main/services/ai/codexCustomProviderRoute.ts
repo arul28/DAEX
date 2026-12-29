@@ -24,6 +24,35 @@ export function isNonOpenAiEndpointUrl(raw: string | undefined): boolean {
   }
 }
 
+function selectedProvider(config: Record<string, unknown>) {
+  const profile = typeof config.profile === "string" && isRecord(config.profiles)
+    ? config.profiles[config.profile] : null;
+  return (isRecord(profile) && profile.model_provider) || config.model_provider;
+}
+
+/** A custom provider can need no key at all. Preserve only the native
+ * variables consumed by the selected gateway, never an unrelated login. */
+export function codexGatewayKeys(env: NodeJS.ProcessEnv): readonly ("OPENAI_API_KEY" | "CODEX_API_KEY")[] {
+  if (!env.OPENAI_API_KEY && !env.CODEX_API_KEY) return [];
+  let config: Record<string, unknown> = {};
+  try {
+    const raw = fs.readFileSync(path.join(codexConfigHome({ env }), "config.toml"), "utf8");
+    if (raw.trim()) config = parseProviderConfigToml(raw);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return [];
+  }
+  const selected = selectedProvider(config);
+  if (!selected || selected === "openai") {
+    return isNonOpenAiEndpointUrl(env.OPENAI_BASE_URL) ? ["OPENAI_API_KEY", "CODEX_API_KEY"] : [];
+  }
+  if (typeof selected !== "string" || CODEX_BUILTIN_NON_OPENAI_PROVIDERS.has(selected) || !isRecord(config.model_providers)) return [];
+  const provider = config.model_providers[selected];
+  if (!isRecord(provider) || provider.requires_openai_auth === true || provider.experimental_bearer_token
+    || typeof provider.base_url !== "string" || !isNonOpenAiEndpointUrl(provider.base_url)) return [];
+  const name = typeof provider.env_key === "string" ? provider.env_key.trim() : "";
+  return name === "OPENAI_API_KEY" || name === "CODEX_API_KEY" ? [name] : [];
+}
+
 /**
  * Whether a parsed Codex `config.toml` routes the active profile to a local or
  * custom non-OpenAI provider that does not require an OpenAI ChatGPT/API login.
@@ -32,9 +61,7 @@ export function codexConfigUsesCustomProvider(
   config: Record<string, unknown>,
   env: NodeJS.ProcessEnv,
 ): boolean {
-  const profile = typeof config.profile === "string" && isRecord(config.profiles)
-    ? config.profiles[config.profile] : null;
-  const selected = (isRecord(profile) && profile.model_provider) || config.model_provider;
+  const selected = selectedProvider(config);
   if (typeof selected === "string" && CODEX_BUILTIN_NON_OPENAI_PROVIDERS.has(selected)) return true;
   if (typeof selected === "string" && selected !== "openai" && isRecord(config.model_providers)) {
     const provider = config.model_providers[selected];
@@ -83,12 +110,12 @@ export async function codexCustomProviderRouteConfigured(
 }
 
 /** Runtime environment assembly is synchronous. Use the same profile rules as the async preflight. */
-export function codexCustomProviderRouteConfiguredSync(env: NodeJS.ProcessEnv): boolean {
+export function codexCustomProviderRouteConfiguredSync(env: NodeJS.ProcessEnv, preserveOnReadError = true): boolean {
   if (isNonOpenAiEndpointUrl(env.OPENAI_BASE_URL)) return true;
   try {
     return codexConfigTomlUsesCustomProvider(fs.readFileSync(path.join(codexConfigHome({ env }), "config.toml"), "utf8"), env);
   } catch (error) {
     // Preserve credentials if the selected route could not be read.
-    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+    return preserveOnReadError && (error as NodeJS.ErrnoException).code !== "ENOENT";
   }
 }

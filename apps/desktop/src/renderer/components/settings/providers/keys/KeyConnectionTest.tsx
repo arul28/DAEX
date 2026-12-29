@@ -19,7 +19,7 @@ export type KeyConnectionTest = {
   clear: () => void;
 };
 
-export function useKeyConnectionTest(keys: Pick<ProviderKeyState, "testConnection" | "provider" | "place" | "pin">): KeyConnectionTest {
+export function useKeyConnectionTest(keys: Pick<ProviderKeyState, "testConnection" | "provider" | "place" | "pin">, onPassed?: (keyVersion: string) => void): KeyConnectionTest {
   // This computer and DAEX Cloud as a whole both have no pin, so the kind of place counts too.
   const subject = `${keys.provider}:${keys.place.kind}:${keys.pin?.key ?? ""}`;
   const [testing, setTesting] = useState(false);
@@ -44,6 +44,7 @@ export function useKeyConnectionTest(keys: Pick<ProviderKeyState, "testConnectio
     runningRef.current = false;
     setTesting(false);
     setResult(next);
+    if (next.ok) onPassed?.(next.keyVersion);
   };
   return { testing, result, run, clear: () => setResult(null) };
 }

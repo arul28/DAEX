@@ -2,7 +2,7 @@ import { DEFAULT_CTO_AVATAR_LOOK, type CtoAvatarLook } from "../../../../shared/
 import { normalizeCtoAvatarLook, normalizeHexColor } from "../../../../shared/ctoAvatarLook";
 
 /**
- * The ten body colours offered in Settings › Look, lower case like every stored colour.
+ * The ten body colours offered in Settings › General, lower case like every stored colour.
  *
  * Mid-tone and fairly saturated on purpose: each one has to read as a filled
  * body on a near-black page and on a white one, and each one also becomes the

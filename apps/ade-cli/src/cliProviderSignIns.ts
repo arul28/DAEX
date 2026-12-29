@@ -3,21 +3,67 @@
  * this machine (or `--machine`): signed in, needs a sign-in, not installed, or
  * unknown, each with the deeplink that opens its Settings page to sign in.
  *
- * Read from `ai.getStatus`, the status Settings shows. That read never starts
- * an agent, an SDK process or a login: it reads saved logins from disk, and
- * its cache serves repeat reads. A saved login nothing can renew past its
- * expiry is not a sign-in. A provider whose login ADE cannot read without a
+ * Read from `ai.getStatus`, the status Settings shows, plus `ai.listAccountProviderApiKeys`
+ * for the saved API keys. Neither starts an agent, an SDK process or a login: they read saved
+ * logins and keys from disk, and the status cache serves repeat reads. A saved login nothing can
+ * renew past its expiry is not a sign-in. A provider whose login ADE cannot read without a
  * process (an OS keychain that did not answer, Droid's encrypted login until
  * `droid doctor` answers in the background) is "unknown", never guessed.
  * A provider whose agent downloads right now also reads "initializing", with
  * the percentage when the download reports its size.
+ *
+ * A saved API key is never a sign-in. It is reported under `apiKey` as rejected (the provider
+ * refused it) or saved (held here, not tested here). Nothing here calls a key verified: DAEX
+ * records a refusal, but not a passed test. The Cloud rule: on DAEX Cloud a Claude or Codex
+ * subscription runs only as a CLI session (`cloudChat: "cli_only"`); a chat there needs a key
+ * the person turned on for Cloud chats.
  */
 import { CHAT_PROVIDER_IDS } from "../../desktop/src/shared/types/chat";
+import { nativeKeyProvider } from "../../desktop/src/shared/types/apiCredentials";
 import { buildDeeplink } from "../../desktop/src/shared/deeplinks";
 import { settingsEntryById } from "../../desktop/src/shared/settingsManifest";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { quoteShellArg } from "../../desktop/src/shared/shell";
 
-export type ProviderSignInState = "signed_in" | "needs_sign_in" | "not_installed" | "unknown";
+export type ProviderSignInState = "configured" | "signed_in" | "needs_sign_in" | "not_installed" | "unknown";
+
+/**
+ * How a sign-in works. `subscription`: the provider's plan login on this computer
+ * (Claude, Codex). `unknown`: signed in, and the status cannot tell the method.
+ * Null when there is no sign-in (`state` is not signed_in).
+ */
+export type ProviderAuthMethod = "subscription" | "api_key" | "custom" | "google" | "unknown";
+
+/** A saved API key for this provider. It is never a verified sign-in. */
+export type ProviderApiKeyStatus = {
+  /** `rejected`: the provider refused it. `saved`: held here, not tested here. `unknown`: the account's key list did not answer. */
+  state: "rejected" | "saved" | "unknown";
+  availableOnCloud: boolean | null;
+  /** On for new interactive DAEX Cloud chats. Off unless the person turned it on. Null when unknown. */
+  useForCloudChats: boolean | null;
+  /** Whether this computer may use the key (the account's where setting). Null when unknown. */
+  availableHere: boolean | null;
+};
+
+/**
+ * How a new DAEX Cloud chat for this provider can run. `cli_only`: a subscription
+ * runs there only as a CLI session. `api_key`: a saved key the person turned on
+ * for Cloud chats, not refused (saved, not tested here). `unknown`: not enough to
+ * say. `none`: no route yet. Null for a provider this status does not cover.
+ */
+export type ProviderCloudChatRoute = "cli_only" | "api_key" | "unknown" | "none";
+
+/** Keep the existing target on the usual command. Only the second form provisions a computer. */
+export function cloudCliCommands(machineName: string | null) {
+  const target = machineName && machineName.toLowerCase() !== "cloud"
+    ? quoteShellArg(machineName, { platform: process.platform })
+    : '"<computer>"';
+  const worker = '--provider <claude|codex> --model <id> --prompt "…"';
+  return {
+    cloudCliCommand: `daex new cli --machine ${target} --lane <lane-id> ${worker}`,
+    newCloudComputerCliCommand: `daex new cli --machine cloud --no-wait ${worker}`,
+  };
+}
 
 export type ProviderSignInRow = {
   provider: string;
@@ -31,7 +77,18 @@ export type ProviderSignInRow = {
   account: string | null;
   /** Opens the provider's Settings page (sign in there). Null when ADE has no page for it. */
   signInLink: string | null;
+  /** How the sign-in works. Null when there is no sign-in. */
+  authMethod: ProviderAuthMethod | null;
+  /** The saved API key, or null when none is saved (or the provider takes no key). */
+  apiKey: ProviderApiKeyStatus | null;
+  /** The Cloud route for a new chat, or null when this status does not cover the provider. */
+  cloudChat: ProviderCloudChatRoute | null;
+  /** What a Lead can do with the subscription, regardless of interactive defaults. */
+  cloudWorker: "cli_only" | "google_chat" | "check_sign_in" | null;
 };
+
+/** The providers whose subscription is CLI-only on DAEX Cloud. */
+const SUBSCRIPTION_PROVIDERS: ReadonlySet<string> = new Set(["claude", "codex"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -100,10 +157,63 @@ function openCodeState(status: Record<string, unknown>): { state: ProviderSignIn
   };
 }
 
-/** Every provider of `CHAT_PROVIDER_IDS`, from an `ai.getStatus` answer. A provider the answer leaves out is unknown. */
-export function providerSignInRows(status: unknown): ProviderSignInRow[] {
+function authMethodFor(
+  provider: string,
+  state: ProviderSignInState,
+  connection: Record<string, unknown> | null,
+): ProviderAuthMethod | null {
+  if (state !== "signed_in") return null;
+  const method = connection?.authMethod;
+  if (method === "subscription" || method === "api_key" || method === "custom" || method === "google" || method === "unknown") return method;
+  // Older hosts report the same presence bit for OAuth, keys and helpers.
+  return SUBSCRIPTION_PROVIDERS.has(provider) && text(connection?.accountPlan) ? "subscription" : "unknown";
+}
+
+/**
+ * The saved key for `provider`, from the account's key list (`ai.listAccountProviderApiKeys`).
+ * A list that did not answer reads "unknown", never "no key". Null when the provider takes no key
+ * or none is saved.
+ */
+function apiKeyFor(provider: string, apiKeys: Record<string, unknown>[] | null): ProviderApiKeyStatus | null {
+  const vendor = nativeKeyProvider(provider);
+  if (!vendor) return null;
+  if (!apiKeys) return { state: "unknown", availableOnCloud: null, useForCloudChats: null, availableHere: null };
+  const row = apiKeys.find((key) => key.provider === vendor);
+  if (!row) return null;
+  // A separate Cloud slot wins on the server. Its settings cannot be
+  // inferred from the key this computer uses.
+  if (row.settingsIssue) return { state: "unknown", availableOnCloud: null, useForCloudChats: null, availableHere: null };
+  return {
+    state: text(row.rejectedAt) ? "rejected" : "saved",
+    availableOnCloud: row.availableOnCloud === true,
+    useForCloudChats: row.useForCloudChats === true,
+    availableHere: row.availableHere === true,
+  };
+}
+
+/** The Cloud route. A subscription is CLI-only there; a key counts only when the person turned it on and it was not refused. */
+function cloudChatFor(
+  provider: string,
+  state: ProviderSignInState,
+  authMethod: ProviderAuthMethod | null,
+  apiKey: ProviderApiKeyStatus | null,
+): ProviderCloudChatRoute | null {
+  if (!SUBSCRIPTION_PROVIDERS.has(provider) && provider !== "antigravity") return null;
+  if (apiKey?.state === "unknown") return "unknown";
+  if (apiKey?.state === "saved" && apiKey.availableOnCloud && apiKey.useForCloudChats === true) return "api_key";
+  if (state === "signed_in" && authMethod === "subscription") return "cli_only";
+  return state === "signed_in" ? "unknown" : "none";
+}
+
+/**
+ * Every provider of `CHAT_PROVIDER_IDS`, from an `ai.getStatus` answer. A provider the answer leaves
+ * out is unknown. `apiKeys` is the unwrapped `ai.listAccountProviderApiKeys` answer; omit it (or
+ * pass a non-list) and each key-taking provider reads its key as unknown.
+ */
+export function providerSignInRows(status: unknown, apiKeys?: unknown): ProviderSignInRow[] {
   const record = isRecord(status) ? status : {};
   const connections = isRecord(record.providerConnections) ? record.providerConnections : {};
+  const keyRows = Array.isArray(apiKeys) ? apiKeys.filter(isRecord) : null;
   return CHAT_PROVIDER_IDS.map((provider) => {
     const connection = isRecord(connections[provider]) ? connections[provider] as Record<string, unknown> : null;
     const initializing = initializingFor(record, provider);
@@ -116,23 +226,38 @@ export function providerSignInRows(status: unknown): ProviderSignInRow[] {
     // cached reason from before the download) would both be wrong.
     const state = initializing && read.state === "not_installed" ? "unknown" : read.state;
     const detail = initializing ? "Chats with it start when it is ready." : read.detail;
+    const authMethod = authMethodFor(provider, state, connection);
+    const apiKey = apiKeyFor(provider, keyRows);
     return {
       provider,
       label: settingsEntryById(`agents.provider.${provider}`)?.label ?? provider,
-      state,
+      state: authMethod === "api_key" || authMethod === "custom" ? "configured" : state,
       detail,
       ...(initializing ? { initializing } : {}),
       account: connection ? text(connection.accountEmail) : null,
       signInLink: signInLinkFor(provider),
+      authMethod,
+      apiKey,
+      cloudChat: cloudChatFor(provider, state, authMethod, apiKey),
+      cloudWorker: SUBSCRIPTION_PROVIDERS.has(provider) ? (authMethod === "subscription" ? "cli_only" : "check_sign_in")
+        : provider === "antigravity" ? (authMethod === "google" ? "google_chat" : "check_sign_in") : null,
     };
   });
 }
 
 const STATE_WORDS: Record<ProviderSignInState, string> = {
+  configured: "configured",
   signed_in: "signed in",
   needs_sign_in: "needs sign-in",
   not_installed: "not installed",
   unknown: "unknown",
+};
+
+const CLOUD_CHAT_WORDS: Record<ProviderCloudChatRoute, string> = {
+  cli_only: "CLI session only",
+  api_key: "new interactive chats use the saved API key (not tested here)",
+  unknown: "unknown",
+  none: "no route yet",
 };
 
 /** "initializing 42%, signed in". */
@@ -141,25 +266,46 @@ function initializingWords(percent: unknown, signIn: string | null): string {
   return signIn ? `${progress}, ${signIn}` : progress;
 }
 
-/** `--text`: one line per provider, the link on the rows a person has to act on. */
+/** The key's own line under its provider. It never says a saved key is verified, and never prints a refusal's text (a provider may echo the key). */
+function apiKeyLine(apiKey: Record<string, unknown>): string {
+  const key = "API key";
+  if (apiKey.state === "rejected") return `${key} refused by the provider. Not used. Replace it in Settings › Providers.`;
+  if (apiKey.state === "unknown") return "Couldn’t confirm the Cloud API key. Check Settings › Providers.";
+  return `${key} saved, not tested here · ${!apiKey.availableOnCloud ? "not on Cloud" : apiKey.useForCloudChats ? "default for new interactive Cloud chats" : "Cloud use requires a selection"}`;
+}
+
+/** `--text`: one line per provider, the link on the rows a person has to act on, and the Cloud rule once. */
 export function formatProviderSignIns(value: unknown, machineName: string | null): string {
   const rows = isRecord(value) && Array.isArray(value.providers) ? value.providers.filter(isRecord) : [];
-  const lines = rows.map((row) => {
+  const lines = rows.flatMap((row) => {
     const signIn = STATE_WORDS[row.state as ProviderSignInState] ?? String(row.state);
     const state = isRecord(row.initializing) ? initializingWords(row.initializing.percent, row.state === "unknown" ? null : signIn) : signIn;
     const account = text(row.account) ? ` (${text(row.account)})` : "";
+    const method = row.authMethod === "subscription" ? " · subscription" : row.authMethod === "api_key" ? " · API key"
+      : row.authMethod === "custom" ? " · custom provider" : row.authMethod === "google" ? " · Google sign-in" : "";
+    const cloudRoute = typeof row.cloudChat === "string" ? CLOUD_CHAT_WORDS[row.cloudChat as ProviderCloudChatRoute] : null;
+    const cloud = cloudRoute ? ` · on DAEX Cloud: ${cloudRoute}` : "";
     const detail = text(row.detail) ? `  ${text(row.detail)}` : "";
     const waits = row.state === "signed_in" || (row.state === "unknown" && isRecord(row.initializing));
     const link = !waits && text(row.signInLink) ? `  ${text(row.signInLink)}` : "";
-    return `${String(row.label).padEnd(16)} ${state}${account}${detail}${link}`;
+    const head = `${String(row.label).padEnd(16)} ${state}${account}${method}${cloud}${detail}${link}`;
+    return isRecord(row.apiKey) ? [head, `${" ".repeat(17)}${apiKeyLine(row.apiKey)}`] : [head];
   });
   const where = machineName ? `on ${machineName}` : "on this machine";
   const needs = rows.filter((row) => row.state === "needs_sign_in").length;
+  const cliOnly = rows.some((row) => SUBSCRIPTION_PROVIDERS.has(String(row.provider)));
+  const commands = cloudCliCommands(machineName);
   return [
     `Providers ${where}:`,
     ...lines,
     needs > 0
       ? `A link opens that provider's page in ${BRAND.NAME} Settings (pick the machine there when it is not this one); the person signs in there.`
       : "",
+    ...(cliOnly ? [
+      "On DAEX Cloud, Claude and ChatGPT subscriptions require a CLI session. Sign in on the computer that runs it.",
+      `  Existing computer and lane    ${commands.cloudCliCommand}`,
+      `  Create a new Cloud computer   ${commands.newCloudComputerCliCommand}`,
+      "Workers do not inherit a personal Cloud key default. Use a key only with explicit permission. For invalid_api_key, test or replace the key instead of retrying sign-in.",
+    ] : []),
   ].filter(Boolean).join("\n");
 }

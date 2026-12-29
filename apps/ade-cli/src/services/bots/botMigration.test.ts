@@ -4,7 +4,7 @@ import { projectCtoBotId, writeProjectCtoRows } from "./botMigration";
 import { botSettingKey, ctoBotIdFor, parseBotRows } from "../../../../desktop/src/shared/botRegistry";
 import { CTO_HOME_SETTING_KEY } from "../../../../desktop/src/shared/ctoHomeMachine";
 import type { RepositoryKeys } from "../../../../desktop/src/shared/repositoryAliases";
-import { settleCtoHome } from "../../../../desktop/src/main/services/cto/ctoHomeAcrossAddresses";
+import { saveCtoHomeChoice, settleCtoHome } from "../../../../desktop/src/main/services/cto/ctoHomeAcrossAddresses";
 
 /** The account's settings rows, as the machine's cache holds them (the process boundary). */
 function accountRows(seed: Array<{ key: string; value: unknown }> = []) {
@@ -69,6 +69,49 @@ describe("a project's CTO becomes a scout once, and never again after a delete",
     settings.set(keys.write, CTO_HOME_SETTING_KEY, laptop);
     settleCtoHome(settings, keys);
     expect(registry.get(localId)?.home).toMatchObject({ kind: "machine", deviceId: "device-b", name: "Laptop" });
+  });
+
+  it("keeps both home records and the previous model if a Cloud move fails its key check", async () => {
+    const { settings, registry } = accountRows();
+    await writeProjectCtoRows({ registry, project, identity, thisMachine: { deviceId: project.deviceId, name: () => "Studio" } });
+    const oldHome = registry.get(ID)!.home;
+    const scope = "repo:github.com/acme/app";
+    const keys: RepositoryKeys = { own: scope, write: scope, read: [scope], unproven: [], aliasesKnown: true };
+    const move = { version: 1 as const, deviceId: "cloud-device", name: "Cloud", hostname: null, chosenAt: "2026-12-08T00:00:00.000Z", cloudInstanceId: "inst" };
+    const modelId = "openai/gpt-5.4";
+    await registry.write([{ part: "brain", botId: ID, value: { modelId, reasoningEffort: null } }]);
+    const before = settings.list();
+    const store = settings as unknown as BotRegistrySettings;
+    await expect(saveCtoHomeChoice(store, keys, move)).rejects.toMatchObject({ adeExpected: "user" });
+
+    let rejected = true;
+    let changeHome = false;
+    const cloud = createBotRegistryStore({
+      settings: () => store,
+      localCloud: () => ({ deviceId: move.deviceId, machineKey: "machine-key", instanceId: move.cloudInstanceId }),
+      readCloudKeys: async () => {
+        if (changeHome) settings.set("all", botSettingKey("home", ID), { ...oldHome, deviceId: "other" });
+        return { unknown: false, signIns: [{ id: "codex", method: "key", saved: true, eligibleForExplicitUse: true, rejectedAt: rejected ? move.chosenAt : null }] };
+      },
+    });
+    // As on a Cloud terminal with --home this, the caller supplies an ordinary device id.
+    const home = { part: "home", botId: ID, value: { kind: "machine", deviceId: move.deviceId, name: move.name, chosenAt: move.chosenAt } } as const;
+    const brain = { part: "brain", botId: ID, value: { modelId, reasoningEffort: null, useApiKey: true } } as const;
+    await expect(cloud.write([home])).rejects.toMatchObject({ adeExpected: "user" });
+    await expect(cloud.write([home, brain])).rejects.toMatchObject({ adeExpected: "user" });
+    expect(settings.list()).toEqual(before);
+
+    rejected = false;
+    changeHome = true;
+    await expect(cloud.write([home, brain])).rejects.toMatchObject({ adeExpected: "user" });
+    expect(cloud.get(ID)?.home?.deviceId).toBe("other");
+    expect(cloud.get(ID)?.brain?.useApiKey).toBeUndefined();
+    expect(settings.get(scope, CTO_HOME_SETTING_KEY)).toMatchObject({ deviceId: project.deviceId });
+
+    changeHome = false;
+    await cloud.write([home, brain]);
+    expect(cloud.get(ID)).toMatchObject({ home: { kind: "cloud", instanceId: "inst" }, brain: { modelId, useApiKey: true } });
+    expect(settings.get(scope, CTO_HOME_SETTING_KEY)).toMatchObject({ cloudInstanceId: "inst" });
   });
 
   it("writes its rows on the first open, homed on the computer that made it, and nothing on a later open anywhere", async () => {

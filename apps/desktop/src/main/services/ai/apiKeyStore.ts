@@ -21,9 +21,10 @@ import {
   type ApiCredentialSummary,
 } from "../../../shared/types/apiCredentials";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { isLocalMachineKeptSeparate, whereAllowsLocalMachine } from "../account/localMachineIdentity";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
-import { ACCOUNT_VAULT_NO_REVISION, isAccountVaultItemUploaded } from "../../../shared/types/accountVault";
+import { ACCOUNT_VAULT_NO_REVISION, isAccountVaultItemUploaded, type AccountVaultItem } from "../../../shared/types/accountVault";
 import {
   describeVaultFailure,
   fireAndForgetVaultWrite,
@@ -84,6 +85,8 @@ export type ApiKeyHydrationResult = {
 
 export type InitApiKeyStoreOptions = {
   credentialStore?: ApiKeyCredentialStore | null;
+  /** Desktop with a separate brain. Only explicit native key management can use this bridge. */
+  providerKeyVault?: AccountVaultBridge;
   getAccountVault?: () => AccountVaultBridge | null | undefined;
   getAccountUserId?: () => string | null;
   logger?: Pick<Logger, "info" | "warn"> | null;
@@ -199,6 +202,7 @@ type ApiKeyScopeState = {
   projectRootPath: string | null;
   launchHomeAdeDir: string | null;
   credentialStore: ApiKeyCredentialStore | null;
+  providerKeyVault?: AccountVaultBridge;
   cache: StoredKeys | null;
   summaries: ApiCredentialSummary[] | null;
   provenance: Record<string, ApiKeyProvenance> | null;
@@ -381,7 +385,7 @@ function normalizeCredentialSummaries(value: unknown): ApiCredentialSummary[] {
         ? record.updatedAt
         : LEGACY_CREDENTIAL_TIMESTAMP,
     };
-    if (typeof record.keyVersion === "string" || typeof record.useWhenSignedOut === "boolean" || record.rejectedAt) {
+    if (typeof record.keyVersion === "string" || typeof record.useWhenSignedOut === "boolean" || typeof record.useForCloudChats === "boolean" || record.rejectedAt) {
       Object.assign(summary, readProviderKeySettings(JSON.stringify(record)));
     }
     if (typeof record.envVar === "string" && record.envVar.trim().length) summary.envVar = record.envVar.trim();
@@ -425,9 +429,17 @@ function legacyCredentialSummary(provider: string, key?: string): ApiCredentialS
   return summary;
 }
 
+// A Cloud image can still have an old injected key after the user removes
+// the stored one. It must never stand in for the chosen credential, either
+// in the picker or in the final lookup that builds a launch environment.
+function fallbackKeyVariable(provider: string): string | undefined {
+  if ((provider === "anthropic" || provider === "openai") && isAdeCloudComputer()) return undefined;
+  return ENV_KEY_PROVIDERS[provider];
+}
+
 function environmentCredentialSummary(provider: string): ApiCredentialSummary | null {
   const normalizedProvider = normalizeProvider(provider);
-  const envVar = ENV_KEY_PROVIDERS[normalizedProvider];
+  const envVar = fallbackKeyVariable(normalizedProvider);
   if (!envVar) return null;
   const value = (process.env[envVar] ?? "").trim();
   if (!value) return null;
@@ -1234,6 +1246,7 @@ export function initApiKeyStore(projectRoot: string, options: InitApiKeyStoreOpt
     storePath: layout.apiKeysPath,
     legacyStorePath: layout.legacyApiKeysPath,
     credentialStore: options.credentialStore ?? null,
+    providerKeyVault: options.providerKeyVault,
   };
   getAccountVault = options.getAccountVault ?? null;
   getAccountUserId = options.getAccountUserId ?? null;
@@ -1410,7 +1423,7 @@ function storeApiCredentialIn(
         if (!written.ok || !current()) return written;
         setProvenance(projectScope, storageKey, { source: "account", accountUserId: currentUserId });
         return vault.set("all", "integration", providerKeyMetadataKey(storageKey), JSON.stringify({
-          keyVersion: summary.keyVersion, useWhenSignedOut: summary.useWhenSignedOut,
+          keyVersion: summary.keyVersion, useWhenSignedOut: summary.useWhenSignedOut, useForCloudChats: false,
           label: summary.label.includes(normalizedKey) ? storageKey : summary.label,
           maskedTail: normalizedKey.length > 4 ? summary.maskedTail : null,
           rejectedAt: null, rejectedReason: null,
@@ -1505,7 +1518,7 @@ function getApiCredentialKeyIn(
     if (!scope.macosKeychainError) scope.missingMacosKeychainProviders.add(storageKey);
   }
   if (normalizedCredentialId === DEFAULT_CREDENTIAL_ID) {
-    const envVar = ENV_KEY_PROVIDERS[normalizedProvider];
+    const envVar = fallbackKeyVariable(normalizedProvider);
     if (envVar) {
       const envValue = (process.env[envVar] ?? "").trim();
       if (envValue.length > 0) return envValue;
@@ -1712,7 +1725,7 @@ export function providerKeyAccount() {
 export function currentProviderKeyAccount() {
   const userId = getAccountUserId?.()?.trim();
   if (!userId) return null;
-  const vault = resolveAccountVault("list", "*");
+  const vault = projectScope.providerKeyVault ?? resolveAccountVault("list", "*");
   if (!vault) throw new Error("The account vault is unavailable.");
   return {
     userId, vault,
@@ -1723,14 +1736,41 @@ export function currentProviderKeyAccount() {
 }
 
 /**
+ * The older Cloud key editor saved a separate credential. The Cloud API selects
+ * that slot before the unified one, but revoking the unified key's Cloud access
+ * fences both copies. Keep the secret, opt-in and test result on the same slot.
+ */
+export function cloudNativeKeySlot(rows: readonly AccountVaultItem[], provider: string) {
+  if (provider !== "openai" && provider !== "antigravity-gemini") return null;
+  const live = (kind: string, key: string) => rows.find(row =>
+    row.scope === "all" && row.kind === kind && row.key === key && !row.deleted);
+  const dedicated = live("provider_api_key", provider + "#ade-cloud");
+  if (!dedicated) return null;
+  const primary = live("provider_api_key", provider);
+  const metadata = providerKeyMetadataKey(dedicated.key);
+  const fallback = providerKeyMetadataKey(provider);
+  return {
+    dedicated,
+    primary,
+    blocked: !!primary && (primary.withheld || !whereAllowsLocalMachine(primary.where)),
+    metadata,
+    readMetadata: !primary && !live("integration", metadata) && live("integration", fallback) ? fallback : metadata,
+  };
+}
+
+/**
  * Reconcile account copies only. A scoped replacement explicitly made on
  * this computer can also replace its former local default slot.
  */
-export async function hydrateApiKeysFromVault(options: { replacing?: string; managing?: string } = {}): Promise<ApiKeyHydrationResult> {
+export async function hydrateApiKeysFromVault(options: { replacing?: string; managing?: string; refreshing?: string } = {}): Promise<ApiKeyHydrationResult> {
   const collisions: ApiKeyHydrationCollision[] = [];
   const accountUserId = getAccountUserId?.()?.trim() || null;
   if (!accountUserId) return { collisions };
-  const vault = resolveAccountVault("list", "*");
+  // The desktop mirror only needs the key the person just managed. Opening
+  // Settings must never pull unrelated keys into Electron's credential store.
+  const managed = options.replacing ?? options.managing ?? options.refreshing;
+  const desktopVault = managed && projectScope.providerKeyVault;
+  const vault = desktopVault || resolveAccountVault("list", "*");
   if (!vault) return { collisions };
 
   let listed: Awaited<ReturnType<AccountVaultBridge["list"]>>;
@@ -1745,15 +1785,28 @@ export async function hydrateApiKeysFromVault(options: { replacing?: string; man
     return { collisions };
   }
 
+  const onCloud = isAdeCloudComputer();
   for (const item of listed.value) {
     if (item.scope !== "all" || item.kind !== "provider_api_key") continue;
-    const parsed = parseCredentialStorageKey(item.key);
+    if (desktopVault && item.key !== managed) continue;
+    let parsed = parseCredentialStorageKey(item.key);
+    if (onCloud && parsed && (parsed.credentialId === "ade-cloud" || parsed.credentialId === "default")
+      && (parsed.provider === "openai" || parsed.provider === "antigravity-gemini")) {
+      const slot = cloudNativeKeySlot(listed.value, parsed.provider);
+      // A tombstone must revoke an old Cloud-only copy, but never erase a
+      // live unified replacement that was hydrated earlier in the same pass.
+      if (slot && item !== slot.dedicated) continue;
+      if (!slot && parsed.credentialId === "ade-cloud" && listed.value.some(row =>
+        row.scope === "all" && row.kind === "provider_api_key" && row.key === parsed?.provider && !row.deleted)) continue;
+      parsed = { provider: parsed.provider, credentialId: DEFAULT_CREDENTIAL_ID };
+    }
     if (!parsed) continue;
     const storageKey = credentialStorageKey(parsed.provider, parsed.credentialId);
 
     if (getAccountUserId?.()?.trim() !== accountUserId) return { collisions };
     if (item.where && !isAccountVaultItemUploaded(item)) continue;
-    if (item.deleted || item.withheld || !whereAllowsLocalMachine(item.where)) {
+    const slot = onCloud ? cloudNativeKeySlot(listed.value, storageKey) : null;
+    if (item.deleted || item.withheld || slot?.blocked || !whereAllowsLocalMachine(item.where)) {
       // Account deletion applies only to the account-owned copy; a device-only
       // credential with the same name belongs to this machine.
       ensureStore(projectScope);
@@ -1774,7 +1827,7 @@ export async function hydrateApiKeysFromVault(options: { replacing?: string; man
     if (!value.length) {
       let fetched: Awaited<ReturnType<AccountVaultBridge["get"]>>;
       try {
-        fetched = await vault.get("all", "provider_api_key", storageKey);
+        fetched = await vault.get("all", "provider_api_key", item.key);
       } catch (error) {
         logVaultFailure("get", storageKey, error);
         continue;
@@ -1791,11 +1844,12 @@ export async function hydrateApiKeysFromVault(options: { replacing?: string; man
     try {
       let settings: ProviderKeySettings | null = null;
       if (["anthropic", "openai", "antigravity-gemini"].includes(storageKey)) {
-        const meta = await vault.get("all", "integration", providerKeyMetadataKey(storageKey));
+        const companion = slot?.readMetadata ?? providerKeyMetadataKey(storageKey);
+        const meta = await vault.get("all", "integration", companion);
         if (getAccountUserId?.()?.trim() !== accountUserId) return { collisions };
         if (!meta.ok) continue;
         const description = listed.value.find(row => row.scope === "all" && row.kind === "integration"
-          && row.key === providerKeyMetadataKey(storageKey) && !row.deleted);
+          && row.key === companion && !row.deleted);
         settings = readProviderKeySettings(meta.value, item, description);
       }
       const syncSettings = () => {

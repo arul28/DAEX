@@ -379,11 +379,13 @@ function AccountKeySection({ provider, onChanged }: { provider: MachineFirstSett
         <Key size={14} />
         API key
         <span style={{ flex: 1 }} />
-        <AddApiKeyButton keys={keys} onOpen={sheet.open} />
+        {keys.cloudReplacementId || keys.personalCloudAccess
+          ? <button type="button" className="kit-btn" data-size="sm" onClick={sheet.replace}>Cloud key settings</button>
+          : <AddApiKeyButton keys={keys} onOpen={sheet.open} />}
       </header>
       <div className="kit-card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         {keys.error ? <span role="alert" style={{ ...noteStyle, color: COLORS.danger }}>{keys.error}</span> : null}
-        <ApiKeyAccountCard keys={keys} inUse={false} onSelect={null} onManage={sheet.open} onReplace={sheet.replace} note="Used where no account is signed in" />
+        <ApiKeyAccountCard keys={keys} inUse={keys.saved?.useForCloudChats === true} onSelect={null} onManage={sheet.open} onReplace={sheet.replace} />
         {!keys.loading && !keys.error && !keys.saved?.here ? <span style={noteStyle}>No API key for {BRAND.CLOUD_NAME} yet.</span> : null}
       </div>
       {sheet.element}

@@ -1566,6 +1566,9 @@ extension RemoteRosterChat {
       default: continue
       }
     }
+    // Only the account slot can travel with a resting chat. A local key's
+    // name would identify a different credential on another computer.
+    if case .string("default")? = savedSettings?["credentialId"] { payload["credentialId"] = "default" }
     if let modelId = payload["modelId"] as? String, !modelId.isEmpty, model.isEmpty { payload["model"] = modelId }
     guard var summary = rosterDerivedChatSummary(payload) else { return nil }
     applyRestingWatch(to: &summary)

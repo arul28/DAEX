@@ -146,6 +146,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     ["a full-auto chat's cloud chat runs at full auto", "full-auto", {}, { permissionMode: "full-auto", claudePermissionMode: "bypassPermissions" }],
     ["an Auto chat's cloud chat runs on Auto", "auto", {}, { permissionMode: "auto", claudePermissionMode: "auto" }],
     ["the access it names stays", "full-auto", { permissionMode: "plan" }, { permissionMode: "plan", claudePermissionMode: undefined }],
+    ["a detached helper cannot raise its caller's access", "ask", { permissionMode: "full-auto", claudePermissionMode: "bypassPermissions", noParent: true }, { permissionMode: "default", claudePermissionMode: "default" }],
     ["a chat that asks first gives no more than the default", "ask", {}, { permissionMode: undefined, claudePermissionMode: undefined }],
   ] as const)("%s", async (_label, level, named, expected) => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -214,6 +215,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     await untrusted.actions.lane_launch!({ ...makeLaunch(), approval: agent } as never);
     expect(untrusted.cards).toHaveLength(1);
     expect(untrusted.starts[0]!.args.chat?.create).not.toHaveProperty("lead");
+    expect(untrusted.starts[0]!.args.chat?.create).toMatchObject({ inheritedUnattended: true });
 
     // `requestedAt` is stamped BEFORE async pre-start awaits (permissionLevel / approval card / planWorkGroup).
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -232,6 +234,24 @@ describe("ADE Cloud agent actions: approvals", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps a Cloud CLI helper's billing restriction without a parent and respects the caller's access", async () => {
+    const helper = (provider: string, extra = {}) => ({
+      ...laneLaunchArgs, approval: agent,
+      launch: { ...laneLaunchArgs.launch, kind: "cli", provider, cli: { noParent: true, ...extra } },
+    });
+    const automated = setup({ level: "full-auto", answer: "yes", untrustedAutomation: true });
+    for (const provider of ["claude", "codex"]) {
+      await expect(automated.actions.lane_launch!(helper(provider) as never)).rejects.toThrow(/subscription/i);
+    }
+    expect(automated.starts).toHaveLength(0);
+    expect(automated.cards).toHaveLength(0);
+    await automated.actions.lane_launch!(helper("codex", { credentialId: "default" }) as never);
+    expect(automated.starts[0]!.args).toMatchObject({ cli: { inheritedUnattended: true, credentialId: "default" } });
+    const limited = setup({ level: "ask", answer: "yes" });
+    await limited.actions.lane_launch!(helper("claude", { permissionMode: "full-auto" }) as never);
+    expect(limited.starts[0]!.args).toMatchObject({ cli: { permissionMode: "default" } });
   });
 
   describe("cloud lane launch Workstream Group propagation", () => {
@@ -266,7 +286,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         launch: { ...laneLaunchArgs.launch, kind: "cli", provider: "codex", cli: { orchestrationParentSessionId: "chat_1", spawnKind: "subagent" } },
       } as never);
       expect(cli.starts[0]).toMatchObject({ madeByAgent: "cli", madeByChat: "chat_1" });
-      expect(cli.starts[0]!.args).toMatchObject({ cli: { workGroup: mintedGroup, orchestrationParentSessionId: "chat_1" } });
+      expect(cli.starts[0]!.args).toMatchObject({ cli: { workGroup: mintedGroup, orchestrationParentSessionId: "chat_1", permissionMode: "full-auto" } });
       expect(cli.parentWorkGroupsSet).toEqual([{ chatSessionId: "chat_1", group: mintedGroup }]);
 
       // Auto-minted group on Mac launch: propagates and persists on parent once created.

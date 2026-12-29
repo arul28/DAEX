@@ -176,7 +176,7 @@ import { BOT_GROUPS_SETTING_KEY, BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSet
 import { popoutKey, readPopoutTarget, type PopoutSize, type PopoutTarget, type PopoutWindowState } from "../shared/popout";
 import { POPOUT_ROUTE_HASH } from "../shared/popoutRoute";
 import { SCREEN_CONTROL_MODES, readScreenControlState, type ScreenControlMode } from "../shared/types/screenControl";
-import type { BotEvent, BotId, BotLook, BotMachineTarget, BotRegistryChange, BotStatus, BotsCallRequest } from "../shared/types/bots";
+import type { BotEvent, BotId, BotLook, BotMachineTarget, BotRegistryRequest, BotStatus, BotsCallRequest } from "../shared/types/bots";
 import type {
   RemoteMcpAction,
   RemoteMcpActivityEntry,
@@ -11939,11 +11939,20 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           emit({ kind: "registry" });
           return { botId: id, sessionId: args.sessionId };
         },
-        registryWrite: async (write: BotRegistryChange) => {
+        registryWrite: async (write: BotRegistryRequest) => {
           const updatedAt = new Date().toISOString();
           const put = (key: string, value: unknown) => {
             rows = [...rows.filter((row) => row.key !== key), { scope: BOT_SETTING_SCOPE, key, value, updatedAt }];
           };
+          if (write.part === "create") {
+            const { record, home, brain, project } = write.value;
+            put(botSettingKey("home", write.botId), home);
+            if (project !== undefined) put(botSettingKey("project", write.botId), project);
+            if (brain) put(botSettingKey("brain", write.botId), brain);
+            put(botSettingKey("bot", write.botId), record);
+            emit({ kind: "registry" });
+            return { ok: true as const, value: true as const };
+          }
           if (write.part === "pins") {
             put(BOT_PINS_SETTING_KEY, write.value);
             emit({ kind: "registry" });

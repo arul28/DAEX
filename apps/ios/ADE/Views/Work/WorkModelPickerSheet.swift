@@ -2187,12 +2187,17 @@ struct ModelPickerContentPane: View {
           skipsBar: workDaexFreeModelSkipsBar(model.id, free: freeModels),
           barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0,
           suppressAdSupportedBadge: cheapestFirst,
-          cloudCliOnly: {
-            guard cloudChat, model.credentialId == nil else { return false }
+          cloudRouteBadge: {
+            guard cloudChat else { return nil }
             let runtime = providerFamilyKey(runtimeProvider(model))
-            if runtime == "claude" { return true }
-            return runtime == "codex"
-              && AccountCloudLaunchStore.shared.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) != true
+            let store = AccountCloudLaunchStore.shared
+            let route = WorkCloudChatRoute.resolve(
+              onCloud: true, provider: runtime, credentialId: model.credentialId,
+              keyState: store.hasCurrentAccountSignIns ? store.accountSignIns?.launchKeyState(runtime) ?? .unknown : .unknown
+            )
+            // A row the person picked to run on its API key says so: that is billed separately.
+            if route == .ready, model.credentialId == "default" { return "API key" }
+            return route.badge
           }()
         )
       }
@@ -2624,7 +2629,7 @@ struct ModelPickerListRow: View {
   /// True on the dedicated DAEX Free Models tab where the whole list is ad-supported,
   /// preventing repetitive per-row `Ads` / `Ad-supported` pills from truncating model names.
   var suppressAdSupportedBadge = false
-  var cloudCliOnly = false
+  var cloudRouteBadge: String? = nil
 
   private var meteredOut: Bool { barEmpty && adeFree != nil && !skipsBar && lockLine == nil }
   @State private var rememberedLinearEffort: String? = nil
@@ -2785,8 +2790,8 @@ struct ModelPickerListRow: View {
               .accessibilityHidden(true)
           }
         }
-        if cloudCliOnly {
-          Text("CLI only on Cloud")
+        if let cloudRouteBadge {
+          Text(cloudRouteBadge)
             .font(.system(size: 10, weight: .medium))
             .foregroundStyle(ADEColor.textSecondary)
             .padding(.horizontal, 6).padding(.vertical, 2)
@@ -2835,7 +2840,7 @@ struct ModelPickerListRow: View {
   ) -> String {
     [
       model.displayName,
-      cloudCliOnly ? "CLI only on Cloud" : nil,
+      cloudRouteBadge,
       adeFree?.isNew == true ? "New" : nil,
       badge?.label,
       newerVersionName.map { "Previous version. \($0) is the newer version" },

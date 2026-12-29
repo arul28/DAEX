@@ -15,6 +15,7 @@
  * Nothing polls here: the row's `signInNeeded` comes and goes with the
  * session list, which the machine refreshes when the wait starts and ends.
  */
+import { useCloudComputerName } from "../remoteTargets/useCloudComputerName";
 import { useCallback, useRef, useState } from "react";
 import type { OpenProjectBinding, TerminalSessionSummary, TerminalSignInNeed } from "../../../shared/types";
 import { isClaudePassAccountId } from "../../../shared/types/providerLogins";
@@ -48,7 +49,8 @@ export function CliSignInSlot({
   const need = session.signInNeeded ?? null;
   const boundBinding = useAppStore((state) => state.projectBinding);
   const binding = runtimePin ?? boundBinding ?? null;
-  const machineName = useMachineLabelForBinding(binding);
+  const fallbackName = useMachineLabelForBinding(binding);
+  const machineName = useCloudComputerName({ pin: binding }, fallbackName);
   const runsHere = !isWebClientMode() && machineIdForBinding(binding) === THIS_MACHINE_ID;
   const pinRef = useRef(binding);
   pinRef.current = binding;

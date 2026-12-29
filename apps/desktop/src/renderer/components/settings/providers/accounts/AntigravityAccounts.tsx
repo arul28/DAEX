@@ -6,7 +6,7 @@
 import { useEffect, useId, useState } from "react";
 import { ArrowsClockwise, CaretDown, CircleNotch, Cloud, GoogleLogo, Key, Plus } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
-import { providerKeyEligible } from "../../../../../shared/types/apiCredentials";
+import { cloudProviderKeyEligible, providerKeyEligible } from "../../../../../shared/types/apiCredentials";
 import type { AntigravityAuthMethod, AntigravitySignInState } from "../../../../../shared/types/config";
 import type { OpenProjectBinding, UsageSnapshot } from "../../../../../shared/types";
 import { usePrefersReducedMotion } from "../../../../hooks/usePrefersReducedMotion";
@@ -134,7 +134,7 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
   const settle = async (keyReady: boolean) => {
     const next = await signIn.recheck();
     onChanged?.();
-    if (keyReady && next && !next.signedIn && !next.authUnknown) signIn.switchTo("gemini-api-key");
+    if (!inCloudLane && keyReady && next && !next.signedIn && !next.authUnknown) signIn.switchTo("gemini-api-key");
   };
   const keySheet = useApiKeySheet(keys, where, (here, automatic) => void settle(here && automatic));
 
@@ -149,10 +149,13 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
   const google = method === "oauth-personal" || method === "oauth-business";
   const email = state?.accountEmail?.trim() || null;
   const keyHere = keys.saved?.here === true;
-  const keyAutomatic = keys.saved !== null && providerKeyEligible(keys.saved);
+  const keyAutomatic = keys.saved !== null && (inCloudLane
+    ? keys.saved.where !== null && cloudProviderKeyEligible(keys.saved)
+    : providerKeyEligible(keys.saved));
   // Picked by a person, not only reported because nothing else is signed in.
   const keyPicked = state?.recordedMethod === "gemini-api-key" && !inCloudLane;
-  const keyInUse = method === "gemini-api-key" && (!keyHere || (keys.saved !== null && providerKeyEligible(keys.saved, keyPicked)));
+  const keyInUse = inCloudLane ? keyHere && keyAutomatic
+    : method === "gemini-api-key" && (!keyHere || (keys.saved !== null && providerKeyEligible(keys.saved, keyPicked)));
   const environmentKey = keys.environment[0] ?? null;
   const known = state !== null && !unsupported;
   const offers = (entry: AntigravityAuthMethod) => state?.supportedMethods?.includes(entry) ?? true;
@@ -180,8 +183,8 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
         note="No quota for API key"
       />
       {!keyHere && !keys.loading && (method === "gemini-api-key" || environmentKey) ? (
-        <EnvironmentKeyCard name="Gemini API key" envVar={environmentKey?.envVar ?? "GEMINI_API_KEY"} tail={environmentKey?.maskedTail ?? null}
-          inUse={method === "gemini-api-key"} />
+        <EnvironmentKeyCard name="Gemini API key" envVar={environmentKey?.envVar ?? (inCloudLane ? null : "GEMINI_API_KEY")} tail={environmentKey?.maskedTail ?? null}
+          inUse={keyInUse} detectedOnCloud={inCloudLane} />
       ) : null}
       <ExtraKeyCards keys={keys} placeName={where} onChanged={onChanged} />
     </>
@@ -258,16 +261,20 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
         {keys.error ? (
           <Banner layout="inline" model={{
             id: "antigravity-key-read", tone: "warning", title: keys.error,
-            actions: [{ label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
+            actions: [keys.cloudReplacementId || keys.personalCloudAccess
+              ? { label: "Cloud key settings", variant: "secondary", onClick: keySheet.replace }
+              : { label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
           }} />
         ) : null}
 
-        {known && !method && !state.authUnknown && !running ? (
+        {known && !method && !keyInUse && !state.authUnknown && !running ? (
           <span className="ade-pv-signcard-note">{`Not signed in on ${where}. Add a Google account${inCloudLane ? "" : " or a Gemini API key"} to start chats.`}</span>
         ) : null}
 
-        {known && method === "gemini-api-key" && !keyInUse && !keys.saved?.rejectedAt && !running ? (
-          <span className="ade-pv-signcard-note">Nothing is signed in for new chats. Choose the key, or add a Google account.</span>
+        {known && method === "gemini-api-key" && !keyInUse && !keys.saved?.rejectedAt && !running && (!inCloudLane || keyHere) ? (
+          <span className="ade-pv-signcard-note">{inCloudLane
+            ? "Nothing is signed in for new chats. Add a Google account, or turn on the key for new Cloud chats above."
+            : "Nothing is signed in for new chats. Choose the key, or add a Google account."}</span>
         ) : null}
 
         <div className="ade-pv-signcards">
@@ -277,8 +284,8 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
               name={email ?? (signIn.readingEmail ? "Reading the account…" : "Google account")}
               mask={email !== null}
               icon={<GoogleLogo size={14} weight="bold" aria-hidden />}
-              inUse
-              badge="New chats"
+              inUse={!keyInUse}
+              badge={keyInUse ? null : "New chats"}
               tags={method === "oauth-business" ? <span className="kit-tag">{METHOD_LABEL[method]}</span> : undefined}
               actions={(
                 <>
@@ -295,8 +302,8 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
             <SignInCard
               name="Agent Platform"
               icon={<Cloud size={14} aria-hidden />}
-              inUse
-              badge="New chats"
+              inUse={!keyInUse}
+              badge={keyInUse ? null : "New chats"}
               tags={(
                 <>
                   {state.agentPlatform.project ? <span className="kit-tag" data-ph-mask="">{state.agentPlatform.project}</span> : null}

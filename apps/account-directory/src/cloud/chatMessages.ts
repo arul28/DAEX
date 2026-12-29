@@ -1342,7 +1342,8 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
     // Its later messages carry no settings, as with a launch found running above.
     if (controlsRequired) return fail("controls_need_computer", CONTROLS_MOVING_MESSAGE, 409);
     const latest = await env.DB.prepare("select * from cloud_launches where launch_id = ?").bind(record.launchId).first<LaunchRow>();
-    if (latest) return await addToLaunch(env, keys, userId, chat, input, latest, deps);
+    if (!latest) return fail("launch_closed", "This launch isn't running. Check the chat and send again.", 409);
+    return await addToLaunch(env, keys, userId, chat, input, latest, deps);
   }
   const { row, created } = await insertRow(env, keys, userId, chat, input, { instanceId: null, launchId: record.launchId, viaLaunch: true }, now);
   logCloud("cloud.chat_message_launch", { userId, launchId: record.launchId });
@@ -1356,6 +1357,18 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
 async function addToLaunch(env: CloudEnv, keys: UserKeys, userId: string, chat: QueueTarget, input: SendInput, launch: LaunchRow, deps: ChatMessageDeps): Promise<Response> {
   if (input.attachments.length) return badRequest("Files can't be added while the chat moves to its new computer. Send them once it is ready.");
   const { now } = deps;
+  // Later messages run on the opening route. Never queue a different pick
+  // under that route's billing. An explicit null leaves a preset, whereas
+  // omission keeps the saved chat's preset, which may still be unknown here.
+  if (chat.kind !== "cli") {
+    const request = recordOf(launch, now).request;
+    const preset = input.settings?.presetId;
+    if ((input.provider != null && input.provider !== request?.chat?.provider)
+      || (input.modelId != null && input.modelId !== request?.chat?.modelId)
+      || (preset !== undefined && preset !== request?.continueChat?.settings?.presetId)) {
+      return fail("route_needs_computer", "Your message wasn't sent. Wait for the chat to finish moving, then send it with the model or provider you picked.", 409);
+    }
+  }
   const added = await addLaunchMessage(env, launch, input.messageId, input.text, now);
   if (added instanceof Response) return added;
   const { row, created } = await insertRow(env, keys, userId, chat, input, { instanceId: null, launchId: launch.launch_id, viaLaunch: true }, now);

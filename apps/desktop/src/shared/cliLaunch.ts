@@ -3253,7 +3253,7 @@ export function trackedCliResumeRouteHomeId(
 
 type ResumeLaunchOptions = {
   platform?: NodeJS.Platform;
-  /** Droid and Pi only: start a copy of the session (`--fork <id>`) with the settings a resume has. */
+  /** Codex, Droid and Pi: start a copy of the session (`--fork <id>`) with the settings a resume has. */
   fork?: boolean;
 };
 
@@ -3410,7 +3410,7 @@ function buildProviderResumeLaunchCommand(
         configSource: codexConfigSource,
       }),
     ];
-    parts.push("resume");
+    parts.push(options.fork ? "fork" : "resume");
     if (targetId) parts.push(targetId);
     if (prompt) parts.push(prompt);
     return {

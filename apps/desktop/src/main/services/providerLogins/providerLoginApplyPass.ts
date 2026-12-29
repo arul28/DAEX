@@ -1,4 +1,4 @@
-import { providerKeyEligible, providerKeyErrorName, providerKeyMetadataKey, readProviderKeySettings } from "../../../shared/types/apiCredentials";
+import { legacyCloudCodexKeyHash } from "../adeCloud/cloudSignInBoot";
 /**
  * Apply (P5): bring the files and env keys here in line with what the
  * account picked for ADE Cloud. The capture pass runs first in the same
@@ -32,8 +32,6 @@ import { whereAllowsMachine } from "../../../shared/whereScope";
 import { isRecord } from "../shared/utils";
 import {
   adoptOldCodexKeyFile,
-  applyAntigravityKey,
-  applyCodexKey,
   applyQwenKey,
   appliedEntryState,
   appliedEntryUnchanged,
@@ -341,31 +339,11 @@ export function createApplyPass(s: SyncShared) {
     });
   }
 
-  /** One ADE Cloud key: the one API key store first, then the older `cloud-key-<id>` item (`readCloudKeyToken`). */
   function savedKeyToken(id: string, vault: ProviderLoginVault): string | null {
-    // An explicit native scope supersedes legacy Cloud mirrors, including
-    // when the user has removed Cloud from the scope.
-    const own = id === "codex" ? "openai" : id === "antigravity" ? "antigravity-gemini" : null;
-    if (own) {
-      const rows = vault.list(ACCOUNT_SCOPE_ALL);
-      const row = rows.find(item => item.kind === "provider_api_key" && item.key === own && !item.deleted);
-      if (row?.withheld || (row?.where && !whereAllowsMachine(row.where, null, true))) return null;
-      const dedicated = rows.find(item => item.kind === "provider_api_key" && item.key === own + "#ade-cloud" && !item.deleted);
-      if (dedicated?.withheld || (dedicated?.where && !whereAllowsMachine(dedicated.where, null, true))) return null;
-      const selected = dedicated ?? row;
-      const metadata = (name: string) => rows.find(item => item.kind === "integration" && item.key === providerKeyMetadataKey(name) && !item.deleted);
-      const meta = dedicated ? metadata(dedicated.key) ?? (!row ? metadata(own) : undefined) : metadata(own);
-      if (meta?.withheld) return null;
-      try {
-        const settings = readProviderKeySettings(meta ? vault.get(ACCOUNT_SCOPE_ALL, "integration", meta.key) : null, selected, meta);
-        if (!providerKeyEligible(settings)) return null;
-      } catch (error) {
-        deps.logger.warn("provider_login.key_settings_unreadable", { reason: "invalid_metadata", name: providerKeyErrorName(error) });
-        return null;
-      }
-      // Never fall through to another key after checking this one's metadata.
-      if (selected) return vault.get(ACCOUNT_SCOPE_ALL, "provider_api_key", selected.key);
-    }
+    // A native key belongs to one chosen chat. Never install it in a shared
+    // login file or process environment, even if new chats default to it.
+    // Reconciliation below retires only unchanged copies from older versions.
+    if (id === "codex" || id === "antigravity" || id === "claude") return null;
     return readCloudKeyToken(id, (kind, key) => vault.get(ACCOUNT_SCOPE_ALL, kind, key));
   }
 
@@ -768,13 +746,14 @@ export function createApplyPass(s: SyncShared) {
     // The boot's env and the old Codex key file are a cloud computer's only.
     const takeover = policy.savedKeysAndEnv && !envTaken;
     if (takeover) {
-      envTaken = takeCloudSignInEnv(env);
+      envTaken = takeCloudSignInEnv(env, state);
       deps.logger.info("provider_login.env_taken", { names: Object.keys(envTaken) });
     }
     if (policy.savedKeysAndEnv && !state.applied.codex && !state.env.OPENAI_API_KEY) {
       // The Codex file the old cloud boot wrote from the computer's instance env: managed from now on.
       const bootKey = envTaken?.OPENAI_API_KEY;
-      const adopted = bootKey ? adoptOldCodexKeyFile(bootKey, ctx, now()) : null;
+      const legacyHash = bootKey ? shortHash(bootKey) : legacyCloudCodexKeyHash(env);
+      const adopted = legacyHash ? adoptOldCodexKeyFile(legacyHash, ctx, now()) : null;
       if (adopted) {
         state.applied.codex = adopted;
         deps.logger.info("provider_login.adopted", { provider: "codex", source: "old_cloud_boot" });
@@ -872,11 +851,9 @@ export function createApplyPass(s: SyncShared) {
         if (policy.copilot && applyCopilot(vault, state, place, want, have, pickedBefore, noteSwitch)) changed.add(provider);
         continue;
       }
-      // Finish retiring an old token before considering a key for this place.
-      // A native token (including a changed copy) wins on the next pass.
-      if (provider === "antigravity" && have && !isSavedKeySource(have.source)) want = null;
-      // Codex, Qwen and Antigravity each require a file or a method selector.
-      const fileLess = want?.kind === "key" && want.provider !== "codex" && want.provider !== "qwen" && want.provider !== "antigravity";
+      // Qwen is the only saved key installed into a provider settings file.
+      // Old Codex and Gemini installations flow through removal below.
+      const fileLess = want?.kind === "key" && want.provider !== "qwen";
       if (!want || fileLess) {
         applyStates.set(place, { state: want ? "key" : "none", key: want ? "key" : null });
         if (!have) continue;
@@ -911,7 +888,6 @@ export function createApplyPass(s: SyncShared) {
       const haveDiskState = have && hasAppliedTargets(have) ? appliedEntryState(have) : null;
       if (
         have
-        && provider !== "antigravity" // An OAuth login can appear without changing settings.json.
         && have.source === wantSource
         && have.contentHash === want.contentHash
         && Boolean(have.owned) === owned
@@ -956,34 +932,9 @@ export function createApplyPass(s: SyncShared) {
       }
       let result: Awaited<ReturnType<typeof applySignIn>>;
       if (want.kind === "key") {
-        if (want.provider === "antigravity") {
-          const applied = await applyAntigravityKey(wantSource, want.token, ctx, have, now());
-          if (!applied) {
-            // A native login takes precedence. An unreadable keyring alone
-            // never displaces an existing key selection.
-            // Withdraw only our selector, never the CLI's own sign-in.
-            applyStates.set(place, { state: "kept_local", key: "key" });
-            if (have) {
-              try {
-                await removeCopy(have, place, "local_sign_in");
-                delete state.applied[place];
-                changed.add(provider);
-              } catch (error) {
-                deps.logger.warn("provider_login.remove_failed", { provider, place, code: (error as NodeJS.ErrnoException).code });
-              }
-            }
-            continue;
-          }
-          if (applied.ok && applied.entry === have) {
-            applyStates.set(place, { state: "key", key: "key" });
-            continue;
-          }
-          result = applied;
-        } else {
-          result = want.provider === "qwen"
-            ? applyQwenKey(wantSource, want.token, ctx, have, now())
-            : applyCodexKey(wantSource, want.token, ctx, have, now());
-        }
+        result = want.provider === "qwen"
+          ? applyQwenKey(wantSource, want.token, ctx, have, now())
+          : { ok: false, reason: "refused_path" };
       } else {
         const payload = readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, want.key));
         result = payload && payload.provider === provider
@@ -1053,7 +1004,7 @@ export function createApplyPass(s: SyncShared) {
         // An old value apply set here leaves.
         // Qwen's key is only in Qwen's settings.json (`applyQwenKey`): never in the brain's env.
         const token = spec.id === "copilot" || spec.id === "qwen"
-          || (spec.id === "antigravity" && applyStates.get("antigravity")?.state !== "key") ? null
+          || spec.id === "codex" || spec.id === "antigravity" || spec.id === "claude" ? null
           : spec.provider
             ? (want?.kind === "key" && want.id === spec.id ? want.token : null)
             : savedKeyToken(spec.id, vault);

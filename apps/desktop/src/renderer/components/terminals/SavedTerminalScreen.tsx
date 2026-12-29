@@ -1,3 +1,4 @@
+import { withoutDuplicateClaudeWelcome } from "../../../shared/claudeTerminalSetup";
 import { useLayoutEffect, useMemo, useRef } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
@@ -68,7 +69,7 @@ export function SavedTerminalScreen({ screen, title }: { screen: string; title: 
       fit.fit();
       if (!written) {
         written = true;
-        term.write("\x1b[?25l" + screen, () => {
+        term.write("\x1b[?25l" + withoutDuplicateClaudeWelcome(screen), () => {
           if (!disposed) term.scrollToBottom();
         });
       } else if (baseY === viewportY) {

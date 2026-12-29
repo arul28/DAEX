@@ -392,7 +392,7 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
 }
 
 /** Who launched a CLI session, and as what. Stored with the session's metadata. */
-type SessionSpawnLineage = Pick<TerminalResumeMetadata, "orchestrationParentSessionId" | "launchedBySessionId" | "spawnKind"> & { reportingTakenOver?: boolean };
+type SessionSpawnLineage = Pick<TerminalResumeMetadata, "orchestrationParentSessionId" | "launchedBySessionId" | "spawnKind" | "inheritedUnattended"> & { reportingTakenOver?: boolean };
 
 /**
  * The spawn lineage in a stored metadata record, whether or not the record is
@@ -414,6 +414,7 @@ function normalizeSpawnLineage(raw: unknown): SessionSpawnLineage {
     ? record.spawnKind
     : null;
   return {
+    ...(record.inheritedUnattended === true ? { inheritedUnattended: true } : {}),
     ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),
     ...(launchedBySessionId ? { launchedBySessionId } : {}),
     ...(spawnKind ? { spawnKind } : {}),

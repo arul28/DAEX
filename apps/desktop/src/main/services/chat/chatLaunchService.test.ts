@@ -852,11 +852,18 @@ describe("chatLaunchService", () => {
     reloaded.dispose();
   });
 
-  it("Retry resends an opening prompt the provider never answered", async () => {
+  it("Retry resends an unanswered opening prompt with the same Cloud key revision after restart", async () => {
     const h = harness();
     const send = deferred<void>();
     vi.mocked(h.deps.agentChatService.sendMessage).mockImplementationOnce(async () => send.promise);
-    await h.service.start(chatArgs());
+    const args = chatArgs();
+    const chat = args.chat!;
+    chat.create.credentialId = "default";
+    const cloudKeyVersion = "a".repeat(32);
+    // Only the revision arrives during setup. The slot and model stay the same.
+    await h.service.start(args, async () => ({
+      ...args, chat: { ...chat, create: { ...chat.create, cloudKeyVersion } },
+    }));
     await vi.waitFor(() => expect(h.laneCreateOptions).toBeDefined());
     h.laneCreate.resolve(laneSummary());
     await vi.waitFor(() => expect(h.deps.agentChatService.sendMessage).toHaveBeenCalledTimes(1));
@@ -870,6 +877,10 @@ describe("chatLaunchService", () => {
     await reloaded.retry({ launchId: LAUNCH_ID });
     await vi.waitFor(() => expect(reloaded.get({ launchId: LAUNCH_ID })?.phase).toBe("completed"));
     expect(h.deps.agentChatService.sendMessage).toHaveBeenCalledTimes(2);
+    expect(h.deps.agentChatService.createSession).toHaveBeenCalledWith(expect.objectContaining({ cloudKeyVersion }));
+    for (const [message] of vi.mocked(h.deps.agentChatService.sendMessage).mock.calls) {
+      expect(message).toMatchObject({ sessionId: LAUNCH_ID, cloudKeyVersion });
+    }
     expect(reloaded.get({ launchId: LAUNCH_ID })?.agentStarted).toBe(true);
     reloaded.dispose();
   });

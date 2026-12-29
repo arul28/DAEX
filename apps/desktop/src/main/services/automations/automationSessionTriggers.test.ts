@@ -441,7 +441,11 @@ describe("unattended session approval", () => {
         listDomains: () => [], listActions: () => [],
       },
       rules: [
-        actionRule("cloud", "lane_launch", { launch: { chat: { create: { provider: "claude", model: "sonnet" } } } }),
+        actionRule("cloud", "lane_launch", { launch: { chat: { create: { provider: "claude", model: "sonnet", credentialId: "default" } } } }),
+        makeRule({
+          id: "registered", prompt: "Review", execution: { kind: "agent-session", laneMode: "create", cloud: {} },
+          modelConfig: { modelId: "openai/gpt-6.3-astra", credentialId: "default" },
+        }),
         actionRule("chat", "startLaunch", { chat: { create: { provider: "codex", instanceId: account.id } } }),
         actionRule("chat", "launchCli", { provider: "opencode", model: "fable-5-2" }),
         actionRule("chat", "createSession", { provider: "claude", model: "custom-model", credentialId: "work" }),
@@ -452,6 +456,12 @@ describe("unattended session approval", () => {
       agentChatService: { createSession, runSessionTurn: async () => ({ status: "completed" }) },
     });
     try {
+      expect(service.cloudHomeSpec("registered", "https://github.com/example/project")).toMatchObject({
+        spec: { chat: { provider: "codex", credentialId: "default" } },
+      });
+      expect((await service.planTest({ id: "registered", mode: "live" })).problems).toEqual([]);
+      await expect(service.runTest({ id: "registered", mode: "safe" })).rejects.toThrow(/API key/);
+      expect(key).not.toHaveBeenCalled();
       await service.triggerManually({ id: "native", laneId: "lane-1" });
       expect(createSession).not.toHaveBeenCalled();
       for (const id of ["key", "custom"]) {
@@ -463,7 +473,7 @@ describe("unattended session approval", () => {
       expect(JSON.stringify(createSession.mock.calls)).not.toContain("test-api-key");
       await service.triggerManually({ id: "lane_launch", laneId: "lane-1" });
       expect(launch.mock.calls[0]?.[0]).toMatchObject({ launch: { chat: { create: {
-        inheritedUnattended: true, automationId: "lane_launch", automationRunId: expect.any(String),
+        credentialId: "default", inheritedUnattended: true, automationId: "lane_launch", automationRunId: expect.any(String),
       } } } });
       await service.triggerManually({ id: "startLaunch", laneId: "lane-1" });
       expect(launch.mock.calls[1]?.[0]).toMatchObject({ chat: { create: { instanceId: account.id, automationId: "startLaunch" } } });
@@ -482,10 +492,17 @@ describe("unattended session approval", () => {
 
   it("refuses subscription-backed automation saves, including Cloud rules and inherited agent steps", async () => {
     const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "automation-helper-"));
+    const cloudKey = {
+      id: "codex" as const, method: "key" as const, saved: true, eligibleForExplicitUse: true,
+      useForCloudChats: false, rejectedAt: null as string | null,
+    };
     const planner = createAutomationPlannerService({
       logger: createLogger(),
       projectRoot,
-      projectConfigService: { get: () => ({ effective: { testSuites: [] } }) } as never,
+      readCloudKeys: async () => ({ unknown: false, signIns: [cloudKey] }),
+      projectConfigService: { get: () => ({ effective: {
+        testSuites: [], automations: [{ id: "registered", home: { deviceId: "ade-cloud" } }],
+      } }) } as never,
       laneService: {} as never,
       automationService: { list: () => [], syncFromConfig: vi.fn() },
     });
@@ -548,7 +565,26 @@ describe("unattended session approval", () => {
         (await planner.validateDraft({ draft: {
           ...codexChain, actions: [{ type: "ade-action", adeAction: { domain, action, args } }],
         } })).ok;
-      expect(await validateAction("cloud", "lane_launch", { launch: { chat: { create } } })).toBe(true);
+      expect(await validateAction("cloud", "lane_launch", { launch: { chat: { create } } })).toBe(false);
+      const picked = { ...create, credentialId: "default" };
+      expect(await validateAction("cloud", "lane_launch", { launch: { chat: { create: picked } } })).toBe(true);
+      const cloudLane: AutomationRuleDraft = {
+        ...codexDraft, execution: { kind: "agent-session", laneMode: "create", cloud: {} }, modelConfig: picked,
+      };
+      const cloudHome: AutomationRuleDraft = {
+        ...codexDraft, execution: { kind: "agent-session", laneMode: "create" }, modelConfig: picked, home: "ade-cloud",
+      };
+      const edit = { ...cloudHome, id: "registered", home: undefined };
+      for (const rule of [cloudLane, cloudHome, edit]) {
+        expect((await planner.validateDraft({ draft: rule })).ok).toBe(true);
+      }
+      cloudKey.rejectedAt = "2026-01-01T00:00:00Z";
+      for (const rule of [cloudLane, cloudHome, edit]) {
+        await expect(planner.saveDraft({ draft: rule })).rejects.toThrow(/OpenAI API key/);
+      }
+      cloudKey.rejectedAt = null;
+      cloudKey.eligibleForExplicitUse = false;
+      expect((await planner.validateDraft({ draft: cloudLane })).ok).toBe(false);
       expect(await validateAction("chat", "createSession", create)).toBe(false);
       expect(await validateAction("chat", "launchCli", { provider: "opencode", model: "fable-5-2" })).toBe(true);
       for (const provider of ["claude", "codex"]) {
@@ -575,6 +611,8 @@ describe("unattended session approval", () => {
       }
       vi.stubEnv("OPENAI_API_KEY", "sk-proj-test");
       expect((await planner.validateDraft({ draft: codexDraft })).ok).toBe(true);
+      expect((await planner.validateDraft({ draft: { ...cloudLane, modelConfig: codexDraft.modelConfig } })).ok).toBe(false);
+      expect((await planner.validateDraft({ draft: { ...edit, modelConfig: codexDraft.modelConfig, home: "this-computer" } })).ok).toBe(true);
       vi.stubEnv("OPENAI_API_KEY", "");
       vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
       vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");

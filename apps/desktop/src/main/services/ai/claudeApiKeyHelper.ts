@@ -2,6 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { claudeConfigHome } from "../shared/providerConfigHomes";
 
+export function customAnthropicEndpoint(raw: string | undefined): boolean {
+  if (!raw?.trim()) return false;
+  try {
+    const url = new URL(raw.trim());
+    return ["http:", "https:"].includes(url.protocol) && !/(^|\.)anthropic\.com\.?$/i.test(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 /** A settings file is a few kilobytes; anything far larger is not one to parse. */
 const CLAUDE_SETTINGS_MAX_BYTES = 1024 * 1024;
 
@@ -42,7 +52,7 @@ function inspectSettings(contents: string, result: ClaudeRouteSettings): void {
   }
 }
 
-type ClaudeRouteSettings = { helper?: boolean; env: NodeJS.ProcessEnv };
+export type ClaudeRouteSettings = { helper?: boolean; env: NodeJS.ProcessEnv };
 
 function readableSettings(stat: fs.Stats): boolean {
   return stat.isFile() && stat.size > 0 && stat.size <= CLAUDE_SETTINGS_MAX_BYTES;

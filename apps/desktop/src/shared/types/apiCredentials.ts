@@ -3,7 +3,10 @@ import type { WhereScope } from "../whereScope";
 /** The account-wide native key is always the default credential. */
 export type NativeKeyProvider = "anthropic" | "openai" | "antigravity-gemini";
 export type ProviderKeySettings = {
+  /** Fallback for new chats on personal computers only. */
   useWhenSignedOut: boolean;
+  /** Separate opt-in for new DAEX Cloud chats. Older records are manual only. */
+  useForCloudChats?: boolean;
   keyVersion?: string;
   rejectedAt?: string | null;
   rejectedReason?: string | null;
@@ -34,6 +37,11 @@ export function providerKeyErrorName(error: unknown): string {
   }
 }
 
+/** Match only a provider error. A 401 alone can also mean a login expired. */
+export function isInvalidProviderKey(text: string): boolean {
+  return /\binvalid_api_key\b|\bincorrect api key provided\b|\binvalid x-api-key\b|\bAPI_KEY_INVALID\b|\bapi key not valid\b|\brejected (?:the |this |your )?(?:[a-z]+ )?api key\b/i.test(text);
+}
+
 export const providerKeyMetadataKey = (provider: string) => "native-key-summary-" + provider;
 export function readProviderKeySettings(
   raw: string | null | undefined,
@@ -60,6 +68,7 @@ export function readProviderKeySettings(
     ? row.keyVersion : revision ? "vault:" + revision : undefined;
   return {
     useWhenSignedOut: row.useWhenSignedOut !== false,
+    useForCloudChats: !stale && row.useForCloudChats === true,
     ...(version ? { keyVersion: version } : {}),
     rejectedAt: !stale && typeof row.rejectedAt === "string" ? row.rejectedAt : null,
     rejectedReason: !stale && typeof row.rejectedReason === "string" ? row.rejectedReason : null,
@@ -70,7 +79,19 @@ export function providerKeyEligible(settings: Partial<ProviderKeySettings>, expl
   return !settings.rejectedAt && (explicit || settings.useWhenSignedOut !== false);
 }
 
+/** Availability on Cloud never grants automatic API billing. */
+export function cloudProviderKeyEligible(settings: Partial<ProviderKeySettings>, explicit = false): boolean {
+  return !settings.rejectedAt && (explicit || settings.useForCloudChats === true);
+}
+
 export type AccountProviderKeySummary = ProviderKeySettings & {
+  /** A key exists, but this host cannot safely present it as a single editable key. */
+  settingsIssue?: "unreadable" | "separate_cloud_key";
+  /** Opaque account and revision check for a separate, replaceable Cloud slot. */
+  cloudReplacementId?: string;
+  /** Controls only the Cloud entry on the personal key's computer list. */
+  personalCloudAccess?: { id: string; allowed: boolean };
+  cloudSlotExcluded?: boolean;
   provider: NativeKeyProvider;
   credentialId: "default";
   label: string;
@@ -83,13 +104,21 @@ export type AccountProviderKeySummary = ProviderKeySettings & {
   /** Masked tail of that local default, never the credential. */
   localKeyHint?: string | null;
 };
-export type AccountProviderKeyWhereArgs = {
+type SharedProviderKeyWhereArgs = {
   useWhenSignedOut?: boolean;
+  useForCloudChats?: boolean;
+  /** Required when enabling Cloud billing for an existing key. */
+  expectedKeyVersion?: string;
   provider: NativeKeyProvider;
   credentialId?: "default";
   where: WhereScope;
 };
-export type AccountProviderKeySaveArgs = AccountProviderKeyWhereArgs & { key: string; label?: string };
+export type AccountProviderKeyWhereArgs = SharedProviderKeyWhereArgs
+  | { provider: NativeKeyProvider; credentialId: "personal-cloud-access"; expectedAccessId: string; allowCloud: boolean };
+export type AccountProviderKeySaveArgs =
+  | (Omit<SharedProviderKeyWhereArgs, "expectedKeyVersion"> & { key: string; label?: string })
+  // A distinct id makes an older host reject this request before any default-key write.
+  | { provider: NativeKeyProvider; credentialId: "cloud-only"; expectedCloudReplacementId: string; key: string };
 
 /** The id used by the legacy one-key-per-provider store. */
 export const DEFAULT_API_CREDENTIAL_ID = "default";

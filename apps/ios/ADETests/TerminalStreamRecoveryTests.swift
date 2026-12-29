@@ -167,7 +167,7 @@ final class TerminalStreamRecoveryTests: XCTestCase {
     XCTAssertFalse(isCodexDeviceSettingsHintRelevant(failureKind: "cli-exit", message: "Error logging in: error sending request for url (https://auth.openai.com/api/accounts/deviceauth/usercode)"))
     XCTAssertFalse(isCodexDeviceSettingsHintRelevant(failureKind: "host-error", message: "The computer is asleep."))
     XCTAssertFalse(isCodexDeviceSettingsHintRelevant(failureKind: "host-error", message: "That computer runs an older DAEX"))
-    XCTAssertTrue(workCloudClaudeRequiresCli(onCloud: true, provider: "codex", credentialId: nil, hasSavedCloudCodexKey: false))
-    XCTAssertFalse(workCloudClaudeRequiresCli(onCloud: true, provider: "codex", credentialId: nil, hasSavedCloudCodexKey: true))
+    XCTAssertEqual(WorkCloudChatRoute.resolve(onCloud: true, provider: "codex", credentialId: nil, keyState: .absent), .cliOnly)
+    XCTAssertEqual(WorkCloudChatRoute.resolve(onCloud: true, provider: "codex", credentialId: nil, keyState: .automatic), .ready)
   }
 }
