@@ -1,0 +1,2 @@
+import{AZt as e,MXt as t,h$t as n,m$t as r,yQt as i}from"./demo-shared-Cy16d4Fj.js";var a={parse:r(async e=>{let r=await t(`info`,e);n.debug(r)},`parse`)},o={version:`11.15.0`},s={parser:a,db:{getVersion:r(()=>o.version,`getVersion`)},renderer:{draw:r((t,r,a)=>{n.debug(`rendering info diagram
+`+t);let o=e(r);i(o,100,400,!0),o.append(`g`).append(`text`).attr(`x`,100).attr(`y`,40).attr(`class`,`version`).attr(`font-size`,32).style(`text-anchor`,`middle`).text(`v${a}`)},`draw`)}};export{s as diagram};
