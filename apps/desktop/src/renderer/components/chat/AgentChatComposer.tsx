@@ -7334,7 +7334,7 @@ function AgentChatComposerImpl({
       // removal from the tray, a machine switch). Bring the chips in step
       // first, so that draft reads as the editor's own text and the editor
       // keeps its nodes and caret instead of being rebuilt from text.
-      syncAttachmentChipNodes(editor);
+      const chipsSynced = syncAttachmentChipNodes(editor);
       const currentText = serializeRichEditor();
       let isStaleLocalDraft = false;
       if (draft === currentText) {
@@ -7346,10 +7346,17 @@ function AgentChatComposerImpl({
           isStaleLocalDraft = true;
         }
       }
-      const externalDraftChange = !isStaleLocalDraft
-        && shouldReconcileSmartLinkDraft(draft, currentText, lastSerializedDraftRef.current);
+      const hasUnackedLocalEdits = unackedLocalDraftsRef.current.length > 0;
+      const draftAuthoritativeAfterChipSync = chipsSynced
+        && draft !== currentText
+        && draft === lastSerializedDraftRef.current
+        && !hasUnackedLocalEdits;
+      const externalDraftChange = (!isStaleLocalDraft
+        && shouldReconcileSmartLinkDraft(draft, currentText, lastSerializedDraftRef.current))
+        || draftAuthoritativeAfterChipSync;
       if (externalDraftChange) {
         editor.textContent = draft;
+        lastSerializedDraftRef.current = draft;
         richSelectionRef.current = null;
         setSelectedSmartLinkNode(null);
         unackedLocalDraftsRef.current = [];

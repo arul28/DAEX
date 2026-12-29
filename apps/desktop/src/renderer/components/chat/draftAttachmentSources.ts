@@ -70,6 +70,13 @@ export function forgetBrowserAttachment(path: string): void {
   if (source?.kind === "browser") dropSource(path, source);
 }
 
+/** Drop any cached bytes/source and machine tag for a path whose owner is no longer known. */
+export function forgetDraftAttachmentSource(path: string): void {
+  const source = draftAttachmentSource(path);
+  if (source) dropSource(path, source);
+  savedOn.delete(path);
+}
+
 export function draftAttachmentSource(path: string): DraftAttachmentSource | null {
   return sources.get(path)?.source ?? null;
 }

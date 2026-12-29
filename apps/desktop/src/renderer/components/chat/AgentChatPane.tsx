@@ -778,7 +778,7 @@ import {
   type AttachmentOrdinalIds,
 } from "../../../shared/attachmentLabels";
 import { parsePendingAttachmentTokens, stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
-import { attachmentMachine, draftAttachmentImageMimeType, draftAttachmentSource, forgetBrowserAttachment, clearDraftAttachmentOriginal, rememberAttachmentMachine } from "./draftAttachmentSources";
+import { attachmentMachine, draftAttachmentImageMimeType, draftAttachmentSource, forgetBrowserAttachment, forgetDraftAttachmentSource, clearDraftAttachmentOriginal, rememberAttachmentMachine } from "./draftAttachmentSources";
 import { carriedMachineFiles, draftContentFor, isSameMachine, type ComposerDraftContent, type ComposerFileRoom } from "./composerDraftCarry";
 import { useDraftAttachmentAnnotation } from "./draftAttachmentAnnotation";
 import { prepareDeviceHeldForSend } from "./deviceHeldSend";
@@ -5166,6 +5166,79 @@ function draftTextWithUnsent(current: string, unsent: string): string {
  * naming its own picture. Saved files keep their ids; each put-back file
  * brings its own. The result is no longer one send's content (`restoredFor`).
  */
+function reconcileConflictingDraftAttachments(args: {
+  keptAttachments: readonly AgentChatFileRef[];
+  keptOwner: OpenProjectBinding | null;
+  incomingText: string;
+  incomingAttachments: readonly AgentChatFileRef[];
+  incomingIds: readonly string[];
+  incomingOwner: OpenProjectBinding | null;
+  targetLabel: "the saved draft" | "the current draft";
+}): {
+  text: string;
+  attachments: AgentChatFileRef[];
+  ids: string[];
+  unmergedNotice: string | null;
+} {
+  const keptPaths = new Set(
+    args.keptAttachments
+      .filter((file) => !isPortableDraftAttachment(file))
+      .map((file) => file.path),
+  );
+  const keptAttachments: AgentChatFileRef[] = [];
+  const keptIds: string[] = [];
+  const unmergedNames: string[] = [];
+  const collidingPaths = new Set<string>();
+  args.incomingAttachments.forEach((file, index) => {
+    const draftId = args.incomingIds[index] ?? createDraftAttachmentId();
+    if (isPortableDraftAttachment(file)) {
+      keptAttachments.push(file);
+      keptIds.push(draftId);
+      return;
+    }
+    const collides = keptPaths.has(file.path);
+    if (collides) collidingPaths.add(file.path);
+    const src = draftAttachmentSource(file.path);
+    const srcMachine = attachmentMachine(file.path);
+    // Only promote cached bytes proven to belong to the incoming owner: on a
+    // colliding path `attachmentMachine` must match `incomingOwner`; on a
+    // distinct path reject bytes explicitly tagged to another machine.
+    const srcBelongsToIncoming = src?.kind === "bytes" && (
+      args.incomingOwner != null && srcMachine?.key === args.incomingOwner.key
+        ? true
+        : !collides && srcMachine == null
+    );
+    const heldPath = srcBelongsToIncoming
+      ? holdAttachmentBytes({ data: src.data, filename: src.filename, mimeType: draftAttachmentImageMimeType(src.filename) })
+      : null;
+    if (heldPath) {
+      keptAttachments.push({ ...file, path: heldPath });
+      keptIds.push(draftId);
+    } else {
+      unmergedNames.push(file.path.split(/[\\/]/).pop() || "attachment");
+    }
+  });
+  for (const path of collidingPaths) {
+    if (args.keptOwner) {
+      if (attachmentMachine(path)?.key !== args.keptOwner.key) forgetDraftAttachmentSource(path);
+      rememberAttachmentMachine(path, args.keptOwner);
+    } else {
+      forgetDraftAttachmentSource(path);
+    }
+  }
+  const unmergedNotice = unmergedNames.length === 0
+    ? null
+    : unmergedNames.length === 1
+      ? `"${unmergedNames[0]}" could not be merged with ${args.targetLabel} because the files belong to different computers. Reattach it if needed.`
+      : `${unmergedNames.length} files (${unmergedNames.join(", ")}) could not be merged with ${args.targetLabel} because the files belong to different computers. Reattach them if needed.`;
+  return {
+    text: renumberAttachmentTokensByIds(args.incomingText, args.incomingAttachments, args.incomingIds, keptAttachments, keptIds),
+    attachments: keptAttachments,
+    ids: keptIds,
+    unmergedNotice,
+  };
+}
+
 function draftWithUnsent(saved: ComposerDraftStorageSnapshot, unsent: UnsentSendRestore): ComposerDraftStorageSnapshot {
   const attachments = unsent.attachments.length ? mergeAttachments(saved.attachments, unsent.attachments) : saved.attachments;
   const savedIdByPath = new Map(saved.attachments.map((attachment, index) => [attachment.path, saved.attachmentDraftIds[index]]));
@@ -17832,12 +17905,19 @@ function AgentChatPaneContent({
     const saved = readComposerDraftSnapshot(storageKey, initialNativeControls)
       ?? normalizeStoredComposerDraft({ text: "" }, initialNativeControls);
     if (!saved) return false;
+    const savedHasMachineFiles = saved.attachments.some((file) => !isPortableDraftAttachment(file));
+    const restoreHasMachineFiles = restore.attachments.some((file) => !isPortableDraftAttachment(file));
+    const savedOwner = saved.attachmentOwnerBinding ?? null;
+    const restoreOwner = restore.attachmentOwnerBinding ?? null;
+    const attachmentOwnersDiffer = savedHasMachineFiles && restoreHasMachineFiles
+      && (!savedOwner || !restoreOwner || savedOwner.key !== restoreOwner.key);
     // A newer draft is never replaced. Content the send itself left behind (the
     // device and browser selections are cleared only on success) is the same
     // content and does not count as newer.
     const hasNewerContent =
       (saved.text.trim().length > 0 && saved.text !== restore.text)
       || (saved.attachments.length > 0 && JSON.stringify(saved.attachments) !== JSON.stringify(restore.attachments))
+      || attachmentOwnersDiffer
       || (saved.contextAttachments.length > 0
         && JSON.stringify(saved.contextAttachments) !== JSON.stringify(restore.contextAttachments))
       || (saved.iosContextItems.length > 0
@@ -17847,56 +17927,30 @@ function AgentChatPaneContent({
       || (saved.builtInBrowserContextItems.length > 0
         && JSON.stringify(saved.builtInBrowserContextItems) !== JSON.stringify(restore.builtInBrowserContextItems));
     if (hasNewerContent && !joinsNewerDraft) return false;
-    const savedHasMachineFiles = saved.attachments.some((file) => !isPortableDraftAttachment(file));
-    const restoreHasMachineFiles = restore.attachments.some((file) => !isPortableDraftAttachment(file));
-    const savedOwner = saved.attachmentOwnerBinding ?? null;
-    const restoreOwner = restore.attachmentOwnerBinding ?? null;
-    const ownersConflict = hasNewerContent && savedHasMachineFiles && restoreHasMachineFiles
-      && (!savedOwner || !restoreOwner || savedOwner.key !== restoreOwner.key);
+    const ownersConflict = hasNewerContent && attachmentOwnersDiffer;
     let effectiveRestore = restore;
     if (ownersConflict) {
-      const keptAttachments: AgentChatFileRef[] = [];
-      const keptIds: string[] = [];
-      const unmergedNames: string[] = [];
-      const collidingPaths = new Set<string>();
-      restore.attachments.forEach((file, index) => {
-        const draftId = restore.attachmentDraftIds[index] ?? createDraftAttachmentId();
-        if (isPortableDraftAttachment(file)) {
-          keptAttachments.push(file);
-          keptIds.push(draftId);
-          return;
-        }
-        collidingPaths.add(file.path);
-        const src = draftAttachmentSource(file.path);
-        const heldPath = src?.kind === "bytes"
-          ? holdAttachmentBytes({ data: src.data, filename: src.filename, mimeType: draftAttachmentImageMimeType(src.filename) })
-          : null;
-        if (heldPath) {
-          keptAttachments.push({ ...file, path: heldPath });
-          keptIds.push(draftId);
-        } else {
-          unmergedNames.push(file.path.split(/[\\/]/).pop() || "attachment");
-        }
+      const reconciled = reconcileConflictingDraftAttachments({
+        keptAttachments: saved.attachments,
+        keptOwner: savedOwner,
+        incomingText: restore.text,
+        incomingAttachments: restore.attachments,
+        incomingIds: restore.attachmentDraftIds,
+        incomingOwner: restoreOwner,
+        targetLabel: "the saved draft",
       });
-      if (savedOwner) {
-        for (const file of saved.attachments) {
-          if (!isPortableDraftAttachment(file) && collidingPaths.has(file.path)) rememberAttachmentMachine(file.path, savedOwner);
-        }
-      }
-      if (unmergedNames.length > 0) {
+      if (reconciled.unmergedNotice) {
         showToast({
           tone: "warning",
           title: "Some attachments couldn't be restored",
-          message: unmergedNames.length === 1
-            ? `"${unmergedNames[0]}" could not be merged with the saved draft because the files belong to different computers. Reattach it if needed.`
-            : `${unmergedNames.length} files (${unmergedNames.join(", ")}) could not be merged with the saved draft because the files belong to different computers. Reattach them if needed.`,
+          message: reconciled.unmergedNotice,
         });
       }
       effectiveRestore = {
         ...restore,
-        text: renumberAttachmentTokensByIds(restore.text, restore.attachments, restore.attachmentDraftIds, keptAttachments, keptIds),
-        attachments: keptAttachments,
-        attachmentDraftIds: keptIds,
+        text: reconciled.text,
+        attachments: reconciled.attachments,
+        attachmentDraftIds: reconciled.ids,
       };
     }
     const effectiveRestoreHasMachineFiles = effectiveRestore.attachments.some((file) => !isPortableDraftAttachment(file));
@@ -17999,46 +18053,25 @@ function AgentChatPaneContent({
       let nextDetailAttachments = detailAttachments;
       let nextDetailIds = detailIds;
       if (detailOwnersConflict) {
-        const keptAttachments: AgentChatFileRef[] = [];
-        const keptIds: string[] = [];
-        const unmergedNames: string[] = [];
-        const collidingPaths = new Set<string>();
-        detailAttachments.forEach((file, index) => {
-          const draftId = detailIds[index] ?? createDraftAttachmentId();
-          if (isPortableDraftAttachment(file)) {
-            keptAttachments.push(file);
-            keptIds.push(draftId);
-            return;
-          }
-          collidingPaths.add(file.path);
-          const src = draftAttachmentSource(file.path);
-          const heldPath = src?.kind === "bytes"
-            ? holdAttachmentBytes({ data: src.data, filename: src.filename, mimeType: draftAttachmentImageMimeType(src.filename) })
-            : null;
-          if (heldPath) {
-            keptAttachments.push({ ...file, path: heldPath });
-            keptIds.push(draftId);
-          } else {
-            unmergedNames.push(file.path.split(/[\\/]/).pop() || "attachment");
-          }
+        const reconciled = reconcileConflictingDraftAttachments({
+          keptAttachments: attachmentsRef.current,
+          keptOwner: liveOwner,
+          incomingText: detail.text ?? "",
+          incomingAttachments: detailAttachments,
+          incomingIds: detailIds,
+          incomingOwner: detailOwner,
+          targetLabel: "the current draft",
         });
-        if (liveOwner) {
-          for (const file of attachmentsRef.current) {
-            if (!isPortableDraftAttachment(file) && collidingPaths.has(file.path)) rememberAttachmentMachine(file.path, liveOwner);
-          }
-        }
-        if (unmergedNames.length > 0) {
+        if (reconciled.unmergedNotice) {
           showToast({
             tone: "warning",
             title: "Some attachments couldn't be restored",
-            message: unmergedNames.length === 1
-              ? `"${unmergedNames[0]}" could not be merged with the current draft because the files belong to different computers. Reattach it if needed.`
-              : `${unmergedNames.length} files (${unmergedNames.join(", ")}) could not be merged with the current draft because the files belong to different computers. Reattach them if needed.`,
+            message: reconciled.unmergedNotice,
           });
         }
-        nextDetailText = renumberAttachmentTokensByIds(detail.text ?? "", detailAttachments, detailIds, keptAttachments, keptIds);
-        nextDetailAttachments = keptAttachments;
-        nextDetailIds = keptIds;
+        nextDetailText = reconciled.text;
+        nextDetailAttachments = reconciled.attachments;
+        nextDetailIds = reconciled.ids;
       }
       if (detail.attachmentOwnerBinding !== undefined
         && !liveHasMachineFiles
@@ -18245,48 +18278,19 @@ function AgentChatPaneContent({
         let mergeUnknownAttachments = unknownPersonalDraft.attachments;
         let mergeUnknownIds = unknownPersonalDraft.attachmentDraftIds;
         if (ownersConflict) {
-          const keptAttachments: AgentChatFileRef[] = [];
-          const keptIds: string[] = [];
-          const unmergedNames: string[] = [];
-          const collidingPaths = new Set<string>();
-          unknownPersonalDraft.attachments.forEach((file, index) => {
-            const draftId = unknownPersonalDraft.attachmentDraftIds[index] ?? createDraftAttachmentId();
-            if (isPortableDraftAttachment(file)) {
-              keptAttachments.push(file);
-              keptIds.push(draftId);
-              return;
-            }
-            collidingPaths.add(file.path);
-            const src = draftAttachmentSource(file.path);
-            const heldPath = src?.kind === "bytes"
-              ? holdAttachmentBytes({ data: src.data, filename: src.filename, mimeType: draftAttachmentImageMimeType(src.filename) })
-              : null;
-            if (heldPath) {
-              keptAttachments.push({ ...file, path: heldPath });
-              keptIds.push(draftId);
-            } else {
-              unmergedNames.push(file.path.split(/[\\/]/).pop() || "attachment");
-            }
+          const reconciled = reconcileConflictingDraftAttachments({
+            keptAttachments: storedDraft.attachments,
+            keptOwner: storedOwner,
+            incomingText: unknownPersonalDraft.text,
+            incomingAttachments: unknownPersonalDraft.attachments,
+            incomingIds: unknownPersonalDraft.attachmentDraftIds,
+            incomingOwner: unknownOwner,
+            targetLabel: "the saved draft",
           });
-          if (storedOwner) {
-            for (const file of storedDraft.attachments) {
-              if (!isPortableDraftAttachment(file) && collidingPaths.has(file.path)) rememberAttachmentMachine(file.path, storedOwner);
-            }
-          }
-          mergeUnknownText = renumberAttachmentTokensByIds(
-            unknownPersonalDraft.text,
-            unknownPersonalDraft.attachments,
-            unknownPersonalDraft.attachmentDraftIds,
-            keptAttachments,
-            keptIds,
-          );
-          mergeUnknownAttachments = keptAttachments;
-          mergeUnknownIds = keptIds;
-          if (unmergedNames.length > 0) {
-            startupAttachmentConflictNotice = unmergedNames.length === 1
-              ? `"${unmergedNames[0]}" could not be merged with the saved draft because the files belong to different computers. Reattach it if needed.`
-              : `${unmergedNames.length} files (${unmergedNames.join(", ")}) could not be merged with the saved draft because the files belong to different computers. Reattach them if needed.`;
-          }
+          mergeUnknownText = reconciled.text;
+          mergeUnknownAttachments = reconciled.attachments;
+          mergeUnknownIds = reconciled.ids;
+          startupAttachmentConflictNotice = reconciled.unmergedNotice;
         }
         const mergedUnknownHasMachineFiles = mergeUnknownAttachments.some((file) => !isPortableDraftAttachment(file));
         mergedFirstIdentityDraft = {
@@ -24391,46 +24395,25 @@ function AgentChatPaneContent({
       let restoreAttachmentsForBox = attachmentsSnapshot;
       let restoreIdsForBox = attachmentDraftIdsAtSend;
       if (restoreOwnersConflict) {
-        const keptAttachments: AgentChatFileRef[] = [];
-        const keptIds: string[] = [];
-        const unmergedNames: string[] = [];
-        const collidingPaths = new Set<string>();
-        attachmentsSnapshot.forEach((file, index) => {
-          const draftId = attachmentDraftIdsAtSend[index] ?? createDraftAttachmentId();
-          if (isPortableDraftAttachment(file)) {
-            keptAttachments.push(file);
-            keptIds.push(draftId);
-            return;
-          }
-          collidingPaths.add(file.path);
-          const src = draftAttachmentSource(file.path);
-          const heldPath = src?.kind === "bytes"
-            ? holdAttachmentBytes({ data: src.data, filename: src.filename, mimeType: draftAttachmentImageMimeType(src.filename) })
-            : null;
-          if (heldPath) {
-            keptAttachments.push({ ...file, path: heldPath });
-            keptIds.push(draftId);
-          } else {
-            unmergedNames.push(file.path.split(/[\\/]/).pop() || "attachment");
-          }
+        const reconciled = reconcileConflictingDraftAttachments({
+          keptAttachments: attachmentsRef.current,
+          keptOwner: liveOwner,
+          incomingText: draftSnapshot,
+          incomingAttachments: attachmentsSnapshot,
+          incomingIds: attachmentDraftIdsAtSend,
+          incomingOwner: restoreOwner,
+          targetLabel: "the current draft",
         });
-        if (liveOwner) {
-          for (const file of attachmentsRef.current) {
-            if (!isPortableDraftAttachment(file) && collidingPaths.has(file.path)) rememberAttachmentMachine(file.path, liveOwner);
-          }
-        }
-        if (unmergedNames.length > 0) {
+        if (reconciled.unmergedNotice) {
           showToast({
             tone: "warning",
             title: "Some attachments couldn't be restored",
-            message: unmergedNames.length === 1
-              ? `"${unmergedNames[0]}" could not be merged with the current draft because the files belong to different computers. Reattach it if needed.`
-              : `${unmergedNames.length} files (${unmergedNames.join(", ")}) could not be merged with the current draft because the files belong to different computers. Reattach them if needed.`,
+            message: reconciled.unmergedNotice,
           });
         }
-        restoreTextForBox = renumberAttachmentTokensByIds(draftSnapshot, attachmentsSnapshot, attachmentDraftIdsAtSend, keptAttachments, keptIds);
-        restoreAttachmentsForBox = keptAttachments;
-        restoreIdsForBox = keptIds;
+        restoreTextForBox = reconciled.text;
+        restoreAttachmentsForBox = reconciled.attachments;
+        restoreIdsForBox = reconciled.ids;
       }
       if ((joinsDraft || !attachmentsRef.current.length)
         && !liveHasMachineFiles
