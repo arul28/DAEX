@@ -736,7 +736,7 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
       Object.assign(env, { GRAVITY_ADS: "all" });
       setSetting("gravity_ads", "all");
       db.exec("insert or replace into cloud_free_model_chats (user_id, chat_id, first_at, last_at, requests) values (?, 'chat-geo-1', ?, ?, 1)", OWNER, NOW, NOW);
-      db.exec("insert into cloud_sponsored_turns (user_id, chat_id, turn_id, ad_json, reason, created_at, format, placement_id, shown_by) values (?, 'chat-geo-1', 'turn-1', ?, null, ?, 'below_reply', 'p', '')",
+      db.exec("insert into cloud_sponsored_turns (user_id, chat_id, turn_id, ad_json, reason, created_at, format, placement_id, shown_by) values (?, 'chat-geo-1', 'turn-1', ?, 'prefetched:||1', ?, 'below_reply', 'p', '')",
         OWNER, JSON.stringify({ impUrl: "https://api.trygravity.ai/ack?p=1" }), NOW);
       expect(await (await sendAsPerson("POST", "/cloud/sponsored/feedback", { chatId: "chat-geo-1", turnId: "turn-1", sentiment: "thumbs_up" }, TEXAS)).json()).toEqual({ ok: true, recorded: false });
       expect(answers()).toMatchObject([{ consent: "declined", email_hash: null, terms_version: CLOUD_FREE_MODELS_TERMS_VERSION }]);

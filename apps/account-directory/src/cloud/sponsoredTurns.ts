@@ -70,7 +70,8 @@ const decodePrefetchReason = (reason: string | null): { prefetched: boolean; pre
  * prefetched card with no targets is the server's own cover request (`askFreeModelCoverage`), always theirs.
  */
 export const askedForFreeModels = (reason: string | null): boolean =>
-  reason === FREE_MODELS_AD || reason === SEND_DEFERRED_TARGETS || reason === PREFETCHED_AD || reason?.endsWith(FREE_MODELS_SUFFIX) === true;
+  reason === FREE_MODELS_AD || reason === SEND_DEFERRED_TARGETS || reason === PREFETCHED_AD || reason?.endsWith(FREE_MODELS_SUFFIX) === true
+  || decodePrefetchReason(reason).prefetchTargets?.free === true;
 
 export const IS_PREFETCHED_SQL = `(coalesce(reason, '') = '${PREFETCHED_AD}' or substr(coalesce(reason, ''), 1, ${PREFETCHED_PREFIX.length}) = '${PREFETCHED_PREFIX}')`;
 
