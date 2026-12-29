@@ -2,7 +2,8 @@ import { DEFAULT_ATTACHMENT_ONLY_PROMPT } from "../../../shared/types/chat";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { draftWithPutBack } from "../chat/CloudQueuedMessages";
 import { CliSponsoredOverlay } from "../chat/sponsored/CliSponsoredOverlay";
-import { lazy, memo, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject } from "react";
+import { lazy, memo, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject, type SyntheticEvent } from "react";
+import { useLocation } from "react-router-dom";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
 import { AnimatePresence, motion, useIsPresent, usePresenceData } from "motion/react";
@@ -38,6 +39,7 @@ const NEW_CHAT_PAGE_MENU: ContextMenuEntry[] = [
   { kind: "item", key: "edit-page", label: "Edit page", icon: SlidersHorizontal, onSelect: () => useProjectDashboardStore.getState().setEditing(true) },
 ];
 import { isWebClientMode } from "../../lib/webClientMode";
+import { noteWorkDraftVisible } from "../../webclient/adapter/infra/bootPriority";
 import { useStableBinding } from "../../state/laneMachineRouting";
 // xterm loads with the first terminal, not with the Work page (LazyTerminalView).
 import { scheduleTerminalViewPreload, TerminalView } from "./LazyTerminalView";
@@ -1285,7 +1287,7 @@ type ParkedDraftLayerProps = {
   draftBoxRef: RefObject<AgentChatPaneComposerHandle>;
   draftBackgroundMenuOnContextMenu: MouseEventHandler<HTMLDivElement>;
   draftBackgroundMenuNode: ReactNode;
-  claimDraftWhileChatLoads: (() => void) | undefined;
+  claimDraftWhileChatLoads: ((event: SyntheticEvent) => void) | undefined;
   lanes: LaneSummary[];
   theme: ReturnType<typeof useAppStore.getState>["theme"];
   draftKind: WorkDraftKind;
@@ -1293,7 +1295,7 @@ type ParkedDraftLayerProps = {
   draftLaneId: string | null;
   draftMachineId: string | null;
   draftContextTargetId: string | null;
-  onPickStartMode: (kind: StartDraftMode) => void;
+  onPickStartMode: (kind: StartDraftMode, options?: { automatic?: boolean }) => void;
   onSelectItem: (id: string) => void;
   onGoToLane?: (laneId: string) => void;
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
@@ -1389,7 +1391,7 @@ const ParkedDraftLayer = memo(
               onOpenChatSession={onOpenChatSession}
               onLaunchPtySession={onLaunchPtySession}
               onShowChatDraft={showChatDraft}
-              onShowCliDraft={() => onPickStartMode("cli")}
+              onShowCliDraft={(options) => onPickStartMode("cli", options)}
               onImportedSession={onImportedSession}
               onOpenExistingImportedSession={onOpenExistingImportedSession}
               onDraftLaneChange={onDraftLaneChange}
@@ -1487,7 +1489,7 @@ function WorkViewAreaUnmemoized({
   ) => void;
   onDraftLaneChange?: (laneId: string) => void;
   onDraftMachineChange?: (machineId: string | null) => void;
-  onShowDraftKind: (kind: WorkDraftKind) => void;
+  onShowDraftKind: (kind: WorkDraftKind, options?: { automatic?: boolean }) => void;
   closingPtyIds: Set<string>;
   onContextMenu?: (session: TerminalSessionSummary, e: React.MouseEvent) => void;
   onContinueCliSession?: ContinueCliSession;
@@ -1557,6 +1559,12 @@ function WorkViewAreaUnmemoized({
 
   const showingDraft = activeItemId == null;
   const projectKey = useAppStore(selectActiveProjectStateKey);
+  const locationSearch = useLocation().search;
+  const hasPendingSessionLink = Boolean(new URLSearchParams(locationSearch).get("sessionId")?.trim());
+  const hasRememberedSelection = useAppStore((s) => {
+    const view = projectKey ? s.workViewByProject[projectKey] : undefined;
+    return Boolean(view?.selectedItemId || view?.activeGridSetId);
+  });
   const draftRootRef = useRef<HTMLDivElement | null>(null);
   const draftLayerRef = useRef<HTMLDivElement | null>(null);
   const singleLayerRef = useRef<HTMLDivElement | null>(null);
@@ -1569,9 +1577,9 @@ function WorkViewAreaUnmemoized({
   const parkedSingleChatRef = useRef<TerminalSessionSummary | null>(null);
   // Stable, so the draft pane's launch callback keeps its identity across renders.
   const showChatDraft = useCallback(() => onShowDraftKind("chat"), [onShowDraftKind]);
-  const pickStartMode = useCallback((kind: StartDraftMode) => {
+  const pickStartMode = useCallback((kind: StartDraftMode, options?: { automatic?: boolean }) => {
     setLeadDraftMode(projectKey, kind === "lead");
-    onShowDraftKind(kind === "lead" ? "chat" : kind);
+    onShowDraftKind(kind === "lead" ? "chat" : kind, options);
   }, [onShowDraftKind, projectKey]);
   const listedActiveSession = showingDraft ? null : sessionsById.get(activeItemId) ?? null;
   // The open chat, with its machine, as the list last had it. While that
@@ -1642,8 +1650,22 @@ function WorkViewAreaUnmemoized({
   // draft: the view stays on it. Otherwise the swap takes the field away
   // mid-word (an open IME composition is lost, and the keyboard with it) and
   // the text turns up in the draft on the next launch.
-  const claimDraftWhileChatLoads = activeItemId != null && !activeSession
-    ? () => onShowDraftKind(draftKind)
+  const claimDraftWhileChatLoads = (activeItemId != null && !activeSession) || (isWebClientMode() && hasPendingSessionLink)
+    ? (event: SyntheticEvent) => {
+        if (isWebClientMode()) {
+          // Only real prompt editor input/IME (including rich-text descendants)
+          // should claim the draft and supersede a pending session link; model
+          // search, dropdowns, and portaled inputs must not.
+          const target = event.target;
+          const el = target instanceof Element
+            ? target
+            : target instanceof Node
+              ? target.parentElement
+              : null;
+          if (!el?.closest("[data-chat-composer-text]")) return;
+        }
+        onShowDraftKind(draftKind);
+      }
     : undefined;
   const workAreaMode: "grid" | "single" | "empty" = activeGridSet
     ? "grid"
@@ -1679,6 +1701,9 @@ function WorkViewAreaUnmemoized({
   // live terminal session or grid reveals immediately here.
   useEffect(() => {
     if (!pageActive) return;
+    if (projectKey && showingDraft && workAreaMode === "empty" && !hasRememberedSelection && !hasPendingSessionLink && isWebClientMode()) {
+      noteWorkDraftVisible();
+    }
     if (
       workAreaMode === "grid"
       || (
@@ -1690,7 +1715,7 @@ function WorkViewAreaUnmemoized({
     ) {
       notifyDesktopWindowReady();
     }
-  }, [activeSession, pageActive, workAreaMode]);
+  }, [activeSession, hasPendingSessionLink, hasRememberedSelection, pageActive, projectKey, showingDraft, workAreaMode]);
 
   // Drop focus synchronously from whichever persistent layer just parked before
   // `useWorkInputFocusOnChatSwitch` places focus into the newly active layer.

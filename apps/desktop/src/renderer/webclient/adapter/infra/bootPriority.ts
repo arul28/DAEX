@@ -10,6 +10,9 @@
  *
  * On such a page, the reads in DEFERRED_READS wait until one of these:
  *  - the chat's history has arrived and the page has painted and gone idle;
+ *  - the Work page has settled onto a blank New Thread draft (releases only
+ *    `chat.modelCatalog`, `ai.getStatus`, and `chat.getSlashCommands`; other
+ *    heavy reads and `whenBootPriorityOpen()` keep the original gate);
  *  - the Work page has its session list and no chat started to load its
  *    history within NO_CHAT_MS (the page shows a terminal, or no session);
  *  - the hard cap.
@@ -49,6 +52,17 @@ const DEFERRED_READS: readonly string[] = [
 ];
 
 /**
+ * Deferred reads required immediately by a selected blank Work New Thread
+ * draft (model catalog, provider auth status, slash commands). Every other
+ * deferred read and `whenBootPriorityOpen()` remain under the original gate.
+ */
+const WORK_DRAFT_READS = new Set<string>([
+  "chat.modelCatalog",
+  "ai.getStatus",
+  "chat.getSlashCommands",
+]);
+
+/**
  * After the Work page has its session list, this long without a chat history
  * read means no chat is on screen. It covers the download of the chat pane's
  * code on a slow link (about 280 KB compressed).
@@ -77,12 +91,20 @@ function opensOnChat(): boolean {
   return false;
 }
 
+type GateWaiter = {
+  /** Null for `whenBootPriorityOpen()` (background work); action name for a deferred read. */
+  action: string | null;
+  resolve: () => void;
+};
+
 type Gate = {
   open: boolean;
-  waiters: Array<() => void>;
+  draftReadsOpen: boolean;
+  waiters: GateWaiter[];
   historyStarted: boolean;
   noChatTimer: ReturnType<typeof setTimeout> | null;
-  opening: boolean;
+  hardCapTimer: ReturnType<typeof setTimeout> | null;
+  openingKind: "none" | "no_chat" | "history_settled";
 };
 
 let gate: Gate | null = null;
@@ -92,12 +114,14 @@ function getGate(): Gate {
   const active = opensOnChat();
   gate = {
     open: !active,
+    draftReadsOpen: !active,
     waiters: [],
     historyStarted: false,
     noChatTimer: null,
-    opening: false,
+    hardCapTimer: null,
+    openingKind: "none",
   };
-  if (active) setTimeout(openNow, HARD_CAP_MS);
+  if (active) gate.hardCapTimer = setTimeout(openNow, HARD_CAP_MS);
   return gate;
 }
 
@@ -105,9 +129,12 @@ function openNow(): void {
   const current = getGate();
   if (current.open) return;
   current.open = true;
+  current.draftReadsOpen = true;
   if (current.noChatTimer) clearTimeout(current.noChatTimer);
   current.noChatTimer = null;
-  for (const resolve of current.waiters.splice(0)) resolve();
+  if (current.hardCapTimer) clearTimeout(current.hardCapTimer);
+  current.hardCapTimer = null;
+  for (const waiter of current.waiters.splice(0)) waiter.resolve();
 }
 
 function afterPaintThenIdle(run: () => void): void {
@@ -126,10 +153,24 @@ function afterPaintThenIdle(run: () => void): void {
   }
 }
 
-function openWhenSettled(): void {
+function openWhenSettled(kind: "no_chat" | "history_settled"): void {
   const current = getGate();
-  if (current.open || current.opening) return;
-  current.opening = true;
+  if (current.open) return;
+  if (kind === "no_chat") {
+    if (current.openingKind !== "none" || current.historyStarted) return;
+    current.openingKind = "no_chat";
+    afterPaintThenIdle(() => {
+      if (current.open) return;
+      // Reject the stale no-chat idle callback once history starts or
+      // openingKind changes — even if history already settled before this
+      // callback runs — so history's own two-frame paint sequence owns opening.
+      if (current.openingKind !== "no_chat" || current.historyStarted) return;
+      openNow();
+    });
+    return;
+  }
+  if (current.openingKind === "history_settled") return;
+  current.openingKind = "history_settled";
   afterPaintThenIdle(openNow);
 }
 
@@ -140,13 +181,15 @@ function openWhenSettled(): void {
 export function waitForBootPriority(action: string): Promise<void> | null {
   const current = getGate();
   if (current.open || !isDeferredBootRead(action)) return null;
-  // The person left the chat (for example, to Home) before it painted: the
-  // page they look at now needs these reads, so nothing waits any more.
+  // The person left the chat (for example, to Home or Bots) before it painted:
+  // the page they look at now needs these reads, so open the full gate FIRST
+  // before checking the draft-only shortcut.
   if (!opensOnChat()) {
     openNow();
     return null;
   }
-  return new Promise<void>((resolve) => current.waiters.push(resolve));
+  if (current.draftReadsOpen && WORK_DRAFT_READS.has(action)) return null;
+  return new Promise<void>((resolve) => current.waiters.push({ action, resolve }));
 }
 
 /**
@@ -157,7 +200,7 @@ export function waitForBootPriority(action: string): Promise<void> | null {
 export function whenBootPriorityOpen(): Promise<void> {
   const current = getGate();
   if (current.open) return Promise.resolve();
-  return new Promise<void>((resolve) => current.waiters.push(resolve));
+  return new Promise<void>((resolve) => current.waiters.push({ action: null, resolve }));
 }
 
 /**
@@ -172,7 +215,7 @@ export function noteBootCriticalRead(action: string): () => void {
     if (current.open || current.historyStarted || current.noChatTimer) return;
     current.noChatTimer = setTimeout(() => {
       current.noChatTimer = null;
-      if (!current.historyStarted) openWhenSettled();
+      if (!current.historyStarted) openWhenSettled("no_chat");
     }, NO_CHAT_MS);
   };
 }
@@ -185,9 +228,63 @@ export function noteChatHistoryStarted(): void {
     clearTimeout(current.noChatTimer);
     current.noChatTimer = null;
   }
+  if (current.openingKind === "no_chat") {
+    current.openingKind = "none";
+  }
 }
 
 /** A chat's history read settled (with an answer or not): open after it paints. */
 export function noteChatHistorySettled(): void {
-  openWhenSettled();
+  openWhenSettled("history_settled");
+}
+
+/**
+ * Release only the three draft-essential reads (`chat.modelCatalog`,
+ * `ai.getStatus`, `chat.getSlashCommands`) — both already queued and future
+ * reads — once Work is on an actual selected blank New Thread draft.
+ *
+ * `whenBootPriorityOpen()` (background chunk downloads) and all other heavy
+ * deferred reads (`prs.`, `github.`, `usage.`, `git.*`, `cloud.`, etc.) stay
+ * under the original `NO_CHAT_MS` / `openWhenSettled` / `HARD_CAP_MS` gate.
+ *
+ * Without `{ deliberate: true }`, this is a no-op if a chat already started
+ * loading its history (preserving chat-first priority for remembered or linked
+ * chats). With `{ deliberate: true }` (explicit `+ New` / `Cmd+Shift+N` /
+ * typing to claim the draft), draft reads are released even if an abandoned
+ * chat's history read is still pending.
+ */
+export function noteWorkDraftVisible(options?: { deliberate?: boolean }): void {
+  const current = getGate();
+  if (current.open || current.draftReadsOpen) return;
+  if (current.historyStarted && !options?.deliberate) return;
+  current.draftReadsOpen = true;
+  const remaining: GateWaiter[] = [];
+  const released: GateWaiter[] = [];
+  for (const waiter of current.waiters) {
+    if (waiter.action != null && WORK_DRAFT_READS.has(waiter.action)) {
+      released.push(waiter);
+    } else {
+      remaining.push(waiter);
+    }
+  }
+  current.waiters = remaining;
+  for (const waiter of released) waiter.resolve();
+}
+
+/**
+ * Called when the Work view deactivates or unmounts. If the browser has left
+ * chat routes (`!opensOnChat()`), opens the full gate immediately so queued or
+ * coalesced heavy waiters (`prs.*`, `github.*`, `usage.*`, `whenBootPriorityOpen`)
+ * unblock even if the destination route makes no new deferred read.
+ */
+export function noteLeftWorkSurface(): void {
+  const current = getGate();
+  if (!current.open && !opensOnChat()) openNow();
+}
+
+/** Test-only reset for unit tests covering the boot priority state machine. */
+export function resetBootPriorityForTests(): void {
+  if (gate?.noChatTimer) clearTimeout(gate.noChatTimer);
+  if (gate?.hardCapTimer) clearTimeout(gate.hardCapTimer);
+  gate = null;
 }

@@ -5839,7 +5839,7 @@ function AgentChatPaneContent({
   draftIsLead?: boolean;
   onLaunchCliSession?: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>;
   onShowChatDraft?: () => void;
-  onShowCliDraft?: () => void;
+  onShowCliDraft?: (options?: { automatic?: boolean }) => void;
   onOpenShellSession?: (
     laneId: string,
     pin?: OpenProjectBinding | null,
@@ -26898,7 +26898,7 @@ function AgentChatPaneContent({
     if (!isTileVisible) return;
     if (cloudCodexKeyUnresolved) return;
     const key = cloudClaudeCli ? effectiveCloudSubscriptionProvider : null;
-    if (key && wasCloudClaude.current !== key && cloudClaudePaused) onShowCliDraft?.();
+    if (key && wasCloudClaude.current !== key && cloudClaudePaused) onShowCliDraft?.({ automatic: true });
     wasCloudClaude.current = key;
   }, [cloudClaudeCli, cloudClaudePaused, cloudCodexKeyUnresolved, effectiveCloudSubscriptionProvider, isTileVisible, onShowCliDraft]);
   // A new chat bound for DAEX Cloud, in Chat mode: its free default comes from
