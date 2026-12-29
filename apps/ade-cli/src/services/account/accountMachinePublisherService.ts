@@ -45,6 +45,7 @@ import {
   type MachineInventoryProviderInput,
   type MachineInventorySummary,
 } from "../../../../desktop/src/shared/types/machineInventory";
+import { readRelayMachineScope } from "../sync/syncCloudRelayStore";
 import type { ProviderInstance } from "../../../../desktop/src/shared/types/providerInstances";
 import type { ProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import {
@@ -128,6 +129,7 @@ export const PUBLISH_FAILURE_DIAGNOSTICS_THRESHOLD_MS = 5 * 60_000;
 
 export type AccountMachineRegistration = {
   machineKey: string;
+  keptSeparate?: boolean;
   deviceId: string;
   /**
    * A per-account hash of this computer's OS-level machine identifier, when one
@@ -780,6 +782,7 @@ function readBrainShellIdentity(): { shellVersion: string | null; layerApplied: 
 
 export function buildAccountMachineRegistration(args: {
   machineKey: string;
+  keptSeparate?: boolean;
   snapshot: AccountMachineRegistrationSnapshot;
   packageChannel?: string | null;
   publicKeyRawBase64?: string | null;
@@ -862,6 +865,7 @@ export function buildAccountMachineRegistration(args: {
   const identity = connectInfo.hostIdentity;
   return withMachinePowerPublication({
     machineKey,
+    ...(args.keptSeparate !== undefined ? { keptSeparate: args.keptSeparate } : {}),
     deviceId: identity.deviceId,
     name: publishedMachineName(
       args.snapshot.runtimeName?.trim() || identity.name,
@@ -913,6 +917,7 @@ export function relayPublishStateSignature(
     relayEndToEndVerified: Boolean(relay.relayEndToEndVerifiedAt)
       && relay.relayEndToEndFailure == null,
     relayEndToEndFailure: relay.relayEndToEndFailure ?? null,
+    keptSeparate: registration.keptSeparate,
     pubkey: registration.pubkey,
     reachableEndpoints,
   });
@@ -1019,6 +1024,7 @@ export function createAccountMachinePublisherService(options: {
   readUpdateTrack?: () => UpdateTrack | null;
   /** The running DAEX version sent on every machine heartbeat. */
   readRunningVersion?: () => string | null;
+  readKeptSeparate?: (machineKey: string) => boolean | undefined;
   /** Whether a chat turn has run on this install; read on every publish, null sends none. */
   readChatStarted?: () => boolean | null;
   /**
@@ -1757,6 +1763,7 @@ export function createAccountMachinePublisherService(options: {
     }
     const observedRegistration = buildAccountMachineRegistration({
       machineKey,
+      keptSeparate: options.readKeptSeparate?.(machineKey),
       snapshot,
       packageChannel: process.env.ADE_PACKAGE_CHANNEL,
       publicKeyRawBase64,
@@ -2351,6 +2358,7 @@ export function createAccountMachinePublisherService(options: {
     if (options.getMachineIdentitySigningPublicKey && !publicKeyRawBase64) return;
     const registration = buildAccountMachineRegistration({
       machineKey,
+      keptSeparate: options.readKeptSeparate?.(machineKey),
       snapshot,
       packageChannel: process.env.ADE_PACKAGE_CHANNEL,
       publicKeyRawBase64,
@@ -2659,6 +2667,10 @@ export function createBrainAccountMachinePublisherService(options: {
     isSyncEnabled: options.isSyncEnabled,
     getSnapshot: options.getSnapshot,
     getMachineKey: options.getMachineKey,
+    readKeptSeparate: (machineKey) => {
+      const local = readRelayMachineScope(options.secretsDir);
+      return local?.machineKey === machineKey ? local.keptSeparate : undefined;
+    },
     getInventorySummary: options.getInventorySummary,
     readUpdateAnnouncement: () => {
       const updating = readHostUpdatingState();

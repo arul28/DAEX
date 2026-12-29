@@ -74,6 +74,7 @@ type MachineRow = {
   custom_name: string | null;
   platform: string | null;
   device_type: string | null;
+  kept_separate: number | null;
   pubkey: string | null;
   reachable_endpoints: string | null;
   power: string | null;
@@ -97,7 +98,7 @@ type MachineRow = {
  * as a field that is present on the register response and missing from the
  * list.
  */
-const MACHINE_ROW_COLUMNS = `user_id, machine_key, device_id, name, custom_name, platform, device_type,
+const MACHINE_ROW_COLUMNS = `user_id, machine_key, device_id, name, custom_name, platform, device_type, kept_separate,
            pubkey, reachable_endpoints, power, sleep_state, sleep_state_at,
            update_state, update_target_version, update_state_at,
            channel, ade_home, running_version, last_seen_at, created_at`;
@@ -163,6 +164,7 @@ type RegisterInput = {
   name: string;
   platform: string;
   deviceType: string;
+  keptSeparate: number | null;
   pubkey: string | null;
   reachableEndpoints: ReachableEndpoint[];
   power: MachinePowerState | null;
@@ -239,6 +241,7 @@ type MachineRecord = {
   customName: string | null;
   platform: string | null;
   deviceType: string | null;
+  keptSeparate?: boolean;
   pubkey: string | null;
   reachableEndpoints: ReachableEndpoint[];
   power: MachinePowerState | null;
@@ -560,6 +563,7 @@ function parseRegisterInput(value: unknown): RegisterInput | null {
     name,
     platform,
     deviceType,
+    keptSeparate: typeof value.keptSeparate === "boolean" ? Number(value.keptSeparate) : null,
     pubkey,
     reachableEndpoints,
     power,
@@ -631,6 +635,7 @@ function machineRecord(row: MachineRow, now: number): MachineRecord {
     customName: row.custom_name,
     platform: row.platform,
     deviceType: row.device_type,
+    ...(row.kept_separate != null ? { keptSeparate: row.kept_separate === 1 } : {}),
     pubkey: row.pubkey,
     reachableEndpoints: parseStoredEndpoints(row.reachable_endpoints),
     power: parseStoredPower(row.power),
@@ -971,6 +976,7 @@ async function touchUnchangedMachine(
        and (? is null or channel is ?)
        and (? is null or ade_home is ?)
        and (? is null or running_version is ?)
+       and (? is null or kept_separate is ?)
        -- The upsert's sticky yes: a stored 1 stays whatever comes in.
        and (? is null or chat_started = 1 or chat_started is ?)
        and update_track is ?
@@ -995,6 +1001,7 @@ async function touchUnchangedMachine(
     input.channel, input.channel,
     input.adeHome, input.adeHome,
     input.runningVersion, input.runningVersion,
+    input.keptSeparate, input.keptSeparate,
     input.chatStarted, input.chatStarted,
     input.updateTrack,
     input.updateState,
@@ -1069,7 +1076,7 @@ function upsertMachineStatement(
       reachable_endpoints, power, sleep_state, sleep_state_at,
       last_seen_at, created_at, hardware_id, channel, ade_home,
       update_state, update_target_version, update_state_at, custom_name, update_track, running_version,
-      chat_started
+      chat_started, kept_separate
     )
     -- A new row for an ADE Cloud computer lists under the computer's name
     -- (its lane), not its host name. The computer's metadata names the row
@@ -1079,7 +1086,7 @@ function upsertMachineStatement(
       (select nullif(trim(c.name), '') from cloud_computers c
         where c.user_id = ? and c.machine_key = ? and c.deleted_at is null
         order by c.created_at desc limit 1),
-      ?, ?, ?
+      ?, ?, ?, ?
      where (exists (select 1 from machines where user_id = ? and machine_key = ?)
         or (select count(*) from machines where user_id = ?) < ?)
        ${unlessForgotten ? "and not exists (select 1 from forgotten_machines where user_id = ? and machine_key = ?)" : ""}
@@ -1113,6 +1120,7 @@ function upsertMachineStatement(
       update_track = excluded.update_track,
       -- Coalesced like channel/ade_home: older hosts omit it; newer beats update it.
       running_version = coalesce(excluded.running_version, machines.running_version),
+      kept_separate = coalesce(excluded.kept_separate, machines.kept_separate),
       -- Once yes, always yes: a reinstall's fresh marker, or a beat from an
       -- older build, must not make an active computer read as unused again.
       chat_started = case
@@ -1171,6 +1179,7 @@ function upsertMachineStatement(
     input.updateTrack,
     input.runningVersion,
     input.chatStarted,
+    input.keptSeparate,
     args.userId,
     input.machineKey,
     args.userId,
@@ -1317,6 +1326,7 @@ function registerInputRow(userId: string, input: RegisterInput, nowMs: number): 
     custom_name: null,
     platform: input.platform,
     device_type: input.deviceType,
+    kept_separate: input.keptSeparate,
     pubkey: input.pubkey,
     reachable_endpoints: JSON.stringify(input.reachableEndpoints),
     power: input.power ? JSON.stringify(input.power) : null,

@@ -11,6 +11,10 @@ type Deferred = { resolve: (result: ReapedCommandResult) => void };
 
 const mockState = vi.hoisted(() => ({
   generation: 1,
+  itemAt: null as number | null,
+  method: "oauth-personal",
+  fingerprint: null as string | null,
+  unlock: "unlocked",
   calls: [] as Deferred[],
   notify: vi.fn(),
 }));
@@ -21,10 +25,16 @@ vi.mock("../shared/runReapedCommand", () => ({
 vi.mock("./acpExecutables", () => ({
   resolveAcpExecutable: () => ({ source: "pinned", path: "/tools/agy", args: [] }),
 }));
-vi.mock("./antigravityAuth", () => ({
+vi.mock("./providerLoginChanged", () => ({ noteProviderIdentityChanged: vi.fn() }));
+vi.mock("./providerCredentialSources", () => ({ probeMacosLoginKeychainUnlockState: async () => mockState.unlock }));
+vi.mock("./antigravityAuth", async (original) => ({
+  ...await original<typeof import("./antigravityAuth")>(),
+  peekAntigravityKeyringPresent: () => true,
+  readAntigravityTokenFileEmail: () => ({ exists: false, email: null }),
+  antigravityTokenFileFingerprint: () => mockState.fingerprint,
   antigravityAuthGeneration: () => mockState.generation,
-  peekAntigravityKeyringCreatedAtMs: () => null,
-  readAntigravitySettings: () => ({ method: "google-oauth" }),
+  peekAntigravityKeyringCreatedAtMs: () => mockState.itemAt,
+  readAntigravitySettings: () => ({ method: mockState.method }),
   antigravityCredentialEnv: (env: NodeJS.ProcessEnv) => env,
   antigravityKeyringReadsQuietly: async () => true,
 }));
@@ -46,11 +56,53 @@ describe("antigravityStatusEmail", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     mockState.generation = 1;
+    mockState.itemAt = null;
+    mockState.method = "oauth-personal";
+    mockState.fingerprint = null;
+    mockState.unlock = "unlocked";
     mockState.calls.length = 0;
     mockState.notify.mockReset();
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it.each(["locked", "unreadable"])("never starts agy while the login keychain is %s", async (lock) => {
+    mockState.unlock = lock;
+    const lookup = await load();
+    expect(await lookup({ fresh: true })).toBeNull();
+    const { canProbeAntigravityLogin } = await import("./antigravityStatusEmail");
+    for (const method of ["gemini-api-key", "agent-platform"]) {
+      mockState.method = method;
+      expect(await canProbeAntigravityLogin()).toBe(true);
+    }
+    expect(mockState.calls).toHaveLength(0);
+  });
+
+  it("warms once, announces the first address and invalidates it on external changes", async () => {
+    mockState.itemAt = 123;
+    const lookup = await load();
+    const { warmAntigravityStatusEmail: warm, peekAntigravityStatusEmailCache: peek } = await import("./antigravityStatusEmail");
+    expect(peek()).toBeNull();
+    warm();
+    warm();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mockState.calls).toHaveLength(1);
+    mockState.calls[0].resolve({ ...signedInAs(""), stdout: "Logged in as: first@example.com." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mockState.notify).toHaveBeenCalledTimes(1);
+    expect(peek()).toBe("first@example.com");
+    const fresh = lookup({ fresh: true });
+    await vi.advanceTimersByTimeAsync(0);
+    mockState.calls[1].resolve(signedInAs("second@example.com"));
+    expect(await fresh).toBe("second@example.com");
+    mockState.method = "gemini-api-key";
+    expect(peek()).toBeNull();
+    expect(await lookup()).toBeNull();
+    mockState.method = "oauth-personal";
+    mockState.fingerprint = "another-token";
+    expect(peek()).toBeNull();
+    expect(mockState.calls).toHaveLength(2);
   });
 
   it("drops an answer about a login that a sign-in here replaced while agy ran", async () => {
@@ -69,7 +121,7 @@ describe("antigravityStatusEmail", () => {
     expect(mockState.calls).toHaveLength(2);
     mockState.calls[1].resolve(signedInAs("new@example.com"));
     expect(await second).toBe("new@example.com");
-    expect(mockState.notify).not.toHaveBeenCalled();
+    expect(mockState.notify).toHaveBeenCalledTimes(1);
   });
 
   it("tells open pages once when agy answers after a read stopped waiting", async () => {
@@ -93,10 +145,16 @@ describe("antigravityStatusEmail", () => {
 
   it("doesn't hold a status read again once agy gave no answer for this login", async () => {
     const antigravityStatusEmail = await load();
+    const { antigravityAccountLabel } = await import("./antigravityStatusEmail");
+    const label = () => antigravityAccountLabel(true, "oauth-personal", true);
+    expect(label().accountEmailPending).toBe(true);
     const first = antigravityStatusEmail();
     await vi.advanceTimersByTimeAsync(0);
     mockState.calls[0].resolve(noAnswer);
     expect(await first).toBeNull();
+    expect(label()).toEqual({ accountEmail: null, accountEmailPending: false });
+    expect(mockState.notify).toHaveBeenCalledOnce();
+    mockState.notify.mockClear();
 
     // Past the short retry time: agy is asked again, and the read answers at once.
     await vi.advanceTimersByTimeAsync(61_000);
@@ -136,17 +194,16 @@ describe("antigravityStatusEmail", () => {
     mockState.calls[2].resolve(noAnswer);
     expect(await third).toBeNull();
 
-    // Fresh lookup must not reuse an older in-flight call started before an external switch.
+    // A fresh caller joins the same login’s active lookup without reusing its cached answer.
     await vi.advanceTimersByTimeAsync(61_000);
     const older = antigravityStatusEmail();
     await vi.advanceTimersByTimeAsync(0);
     expect(mockState.calls).toHaveLength(4);
     const fourth = antigravityStatusEmail({ fresh: true });
-    mockState.calls[3].resolve(signedInAs("stale@example.com"));
+    mockState.calls[3].resolve(signedInAs("switched@example.com"));
     await vi.advanceTimersByTimeAsync(0);
     expect(await older).toBe("new@example.com");
-    expect(mockState.calls).toHaveLength(5);
-    mockState.calls[4].resolve(signedInAs("switched@example.com"));
     expect(await fourth).toBe("switched@example.com");
+    expect(mockState.calls).toHaveLength(4);
   });
 });

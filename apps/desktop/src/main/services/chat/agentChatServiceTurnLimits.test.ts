@@ -666,18 +666,20 @@ describe("createAgentChatService", () => {
       });
 
       it("refuses to cancel an auto-resume that replaced the one the person saw", async () => {
-        const id = "auto-resume:test-uuid-1";
+        const scheduledWork = createBootGatedScheduledWorkDb();
+        const { service } = createService({ db: scheduledWork.db });
+        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4-codex" });
+        const id = `auto-resume:${session.id}`;
         const fireAt = Date.now() + 3_600_000;
-        const scheduledWork = createScheduledWorkDb({
+        scheduledWork.seed({
           version: 1,
           schedules: [{
-            id, sessionId: "test-uuid-1", kind: "wakeup", prompt: "Continue.", fireAt, createdAt: Date.now(),
+            id, sessionId: session.id, kind: "wakeup", prompt: "Continue.", fireAt, createdAt: Date.now(),
             status: "scheduled", pausedFlag: false, lateFlag: false, durable: true, source: "auto_resume_limit",
           }],
           pausedSessionIds: [],
         });
-        const { service } = createService({ db: scheduledWork.db });
-        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4-codex" });
+        scheduledWork.releaseBoot();
         const [current] = await service.listScheduledWork({ sessionId: session.id });
         expect(current?.id).toBe(id);
         const cancel = (seenFireAt: number) => service.cancelScheduledWork({

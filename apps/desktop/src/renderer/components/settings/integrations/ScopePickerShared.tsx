@@ -51,6 +51,8 @@ export type ScopeMenuShellProps<TMode extends string> = {
   searchPlaceholder?: string;
   searchAriaLabel?: string;
   inDialog?: boolean;
+  /** The edge of the chip the menu lines up with: "start" for a chip at the left of its form. */
+  menuAlign?: "start" | "end";
   /** Changes when content height changes so `AnchoredMenu` re-places immediately. */
   remeasureKey?: unknown;
   children: ReactNode;
@@ -86,6 +88,7 @@ export function ScopeMenuShell<TMode extends string>({
   searchPlaceholder = "Search…",
   searchAriaLabel = "Search",
   inDialog = false,
+  menuAlign = "end",
   remeasureKey,
   children,
   removedKeys,
@@ -322,8 +325,8 @@ export function ScopeMenuShell<TMode extends string>({
         open={open}
         anchorRef={chipRef}
         onClose={onClose}
-        placement="bottom-end"
-        offset={6}
+        placement={menuAlign === "start" ? "bottom-start" : "bottom-end"}
+        offset={menuAlign === "start" ? 4 : 6}
         zIndex={effectiveInDialog ? Z_LAYERS.dialogPopover : Z_LAYERS.popover}
         remeasureKey={remeasureKey ?? `${activeMode ?? "none"}:${removedKeys.length}:${showSearch ? 1 : 0}`}
         className="ade-where-menu ade-scope-menu"

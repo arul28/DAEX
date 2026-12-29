@@ -80,7 +80,9 @@ import { createProviderAccountsNamespace } from "./providerAccounts";
 import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
 import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWrites";
-import type { ApiCredentialStoreArgs } from "../../../shared/types/apiCredentials";
+import { codedError, parseCodedErrorMessage } from "../../../shared/codedError";
+import { UnsupportedRemoteCommandError } from "./infra/commandCaller";
+import { DEFAULT_API_CREDENTIAL_ID, isAntigravityKeyProvider, type AccountProviderKeySummary, type ApiCredentialRemoveResult, type ApiCredentialStoreArgs, type ApiCredentialSummary } from "../../../shared/types/apiCredentials";
 import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, guardPinnedMembers, resolveWebPinScope, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
 import type { ExportHistoryArgs, ExportHistoryResult, ListOperationsArgs, OperationRecord } from "../../../shared/types/git";
 import { buildHistoryExport } from "../../../shared/historyExport";
@@ -92,6 +94,7 @@ export type MiscNamespaces = {
   onboarding: AdeNamespace<"onboarding">;
   modelPicker: AdeNamespace<"modelPicker">;
   ai: AdeNamespace<"ai">;
+  apiCredentials: Window["ade"]["apiCredentials"];
   github: AdeNamespace<"github">;
   projectConfig: AdeNamespace<"projectConfig">;
   zoom: AdeNamespace<"zoom">;
@@ -176,6 +179,84 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       ? commands.call<T>(action, asRecord(args), { fallback })
       : commands.call<T>(action, asRecord(args), mutation);
   }
+
+  // A populated command catalog can establish version skew. Before the
+  // handshake, or after a null reply, the computer simply hasn't answered.
+  async function providerRead<T>(action: string, args: unknown): Promise<T> {
+    const unanswered = (): never => { throw codedError("The computer did not answer.", "host_unavailable"); };
+    if (!commands.hasAction(action) && !commands.knowsActions()) return unanswered();
+    try {
+      const result = await commands.call<T>(action, asRecord(args), { authoritative: true, retainLastRead: false, fallback: unanswered });
+      return result ?? unanswered();
+    } catch (error) {
+      if (action === "ai.listProviderApiKeys" && /^Choose Anthropic or OpenAI\.?$/.test(parseCodedErrorMessage(error).message)) {
+        throw new UnsupportedRemoteCommandError(action);
+      }
+      throw error;
+    }
+  }
+
+  async function saveProviderKey(args: ApiCredentialStoreArgs, pin?: RuntimePinArg): Promise<string | null> {
+    assertWebMachinePinRoutable("ai.addProviderApiKey", pin, client);
+    // Earlier hosts accepted a replacement but ignored its id and wrote an
+    // unused second key. The remove action shipped with id-aware writes.
+    if (!commands.hasAction("ai.removeProviderApiKey")) {
+      const provider = args.provider;
+      if (args.credentialId && args.credentialId !== DEFAULT_API_CREDENTIAL_ID) {
+        throw codedError("Update DAEX on that computer to replace a saved key.", "unsupported_action");
+      }
+      if (provider === "anthropic" || provider === "openai") {
+        const rows = await providerRead<ApiCredentialSummary[]>("ai.listProviderApiKeys", { provider });
+        if (rows.some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID)) {
+          throw codedError("Update DAEX on that computer to replace a saved key.", "unsupported_action");
+        }
+      }
+    }
+    const result = await commands.call<{ saved: boolean; credentialId?: string }>("ai.addProviderApiKey", asRecord(args), mutation);
+    if (!result?.saved) throw new Error("The computer couldn’t save this key.");
+    return result.credentialId ?? null;
+  }
+
+  const apiCredentials: Window["ade"]["apiCredentials"] = {
+    async testConnection(args, pin) {
+      assertWebMachinePinRoutable("ai.testProviderApiKey", pin, client);
+      return commands.call("ai.testProviderApiKey", asRecord(args), mutation);
+    },
+    async setWhere(args, pin) {
+      assertWebMachinePinRoutable("ai.setProviderApiKeyWhere", pin, client);
+      return commands.call<AccountProviderKeySummary>("ai.setProviderApiKeyWhere", asRecord(args), mutation);
+    },
+    async saveAccount(args, pin) {
+      assertWebMachinePinRoutable("ai.saveAccountProviderApiKey", pin, client);
+      return commands.call<AccountProviderKeySummary>("ai.saveAccountProviderApiKey", asRecord(args), mutation);
+    },
+    async listAccount(pin) {
+      assertWebMachinePinRoutable("ai.listAccountProviderApiKeys", pin, client);
+      return providerRead<AccountProviderKeySummary[]>("ai.listAccountProviderApiKeys", {});
+    },
+    async list(args = {}, pin) {
+      assertWebMachinePinRoutable("ai.listProviderApiKeys", pin, client);
+      return providerRead<ApiCredentialSummary[]>("ai.listProviderApiKeys", args);
+    },
+    async get({ provider, credentialId = DEFAULT_API_CREDENTIAL_ID }, pin) {
+      const rows = await apiCredentials.list({ provider }, pin);
+      return rows.find(row => row.provider === provider && row.credentialId === credentialId) ?? null;
+    },
+    async store(args, pin) {
+      const credentialId = await saveProviderKey(args, pin);
+      // Legacy hosts can save a single Antigravity key but cannot list it.
+      if (isAntigravityKeyProvider(args.provider) && !commands.hasAction("ai.removeProviderApiKey")) return null;
+      if (!credentialId) throw new Error("Update DAEX on that computer to confirm which key was saved.");
+      return apiCredentials.get({ provider: args.provider, credentialId }, pin);
+    },
+    async remove({ provider, credentialId = DEFAULT_API_CREDENTIAL_ID, accountOnly }, pin) {
+      assertWebMachinePinRoutable("ai.removeProviderApiKey", pin, client);
+      const result = await commands.call<ApiCredentialRemoveResult>("ai.removeProviderApiKey", {
+        provider, credentialId, ...(accountOnly !== undefined ? { accountOnly } : {}),
+      }, mutation);
+      return { removed: result?.removed === true, credentialId };
+    },
+  };
 
   function syncSnapshot(): SyncRoleSnapshot {
     const status = client.getStatus();
@@ -733,8 +814,10 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     // that machine, not in this browser.
     getProviderContextInventory: async (args: GetProviderContextInventoryArgs, pin?: RuntimePinArg) => {
       // A machine-only binding has no project folder to inventory.
-      if (resolveWebPinScope("ai.getProviderContextInventory", pin, infra) === "machine") return null;
-      return await call<ProviderContextInventory | null>("ai.getProviderContextInventory", args, null);
+      if (resolveWebPinScope("ai.getProviderContextInventory", pin, infra) === "machine") {
+        throw new UnsupportedRemoteCommandError("ai.getProviderContextInventory");
+      }
+      return providerRead<ProviderContextInventory>("ai.getProviderContextInventory", args);
     },
     pinnedToolDownload: async (args: { provider: string }, pin?: RuntimePinArg) => {
       resolveWebPinScope("ai.pinnedToolDownload", pin, infra);
@@ -744,19 +827,19 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     // client is always "another computer", so it shows the URL and the
     // paste field.
     antigravitySignInStatus: async (pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.antigravitySignInStatus", pin, infra);
-      return await call<AntigravitySignInState | null>("ai.antigravitySignInStatus", {}, null);
+      resolveWebPinScope("ai.antigravitySignInStatus", pin, infra);
+      return providerRead<AntigravitySignInState>("ai.antigravitySignInStatus", {});
     },
     antigravitySignInStart: async (args: AntigravitySignInStartArgs, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.antigravitySignInStart", pin, infra);
+      resolveWebPinScope("ai.antigravitySignInStart", pin, infra);
       return await call<AntigravitySignInState | null>("ai.antigravitySignInStart", { ...args, transport: "paste" }, null, false);
     },
     antigravitySignInComplete: async (args: AntigravitySignInCompleteArgs, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.antigravitySignInComplete", pin, infra);
+      resolveWebPinScope("ai.antigravitySignInComplete", pin, infra);
       return await call<AntigravitySignInState | null>("ai.antigravitySignInComplete", args, null, false);
     },
     antigravitySignInCancel: async (args: AntigravitySignInCancelArgs, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.antigravitySignInCancel", pin, infra);
+      resolveWebPinScope("ai.antigravitySignInCancel", pin, infra);
       return await call<AntigravitySignInState | null>("ai.antigravitySignInCancel", args, null, false);
     },
     // An agent CLI's sign-in runs on the connected brain's machine; the web
@@ -816,14 +899,9 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       assertWebMachinePinRoutable("ai.listClaudeApiKeys", pin, client);
       return commands.call("ai.listClaudeApiKeys", {}, { fallback: () => { throw new Error("Key summaries unavailable."); } });
     },
-    listProviderApiKeys: async (provider: "anthropic" | "openai", pin?: RuntimePinArg) => {
-      assertWebMachinePinRoutable("ai.listProviderApiKeys", pin, client);
-      return commands.call("ai.listProviderApiKeys", { provider }, { fallback: () => { throw new Error("Key summaries unavailable."); } });
-    },
+    listProviderApiKeys: (provider: string, pin?: RuntimePinArg) => apiCredentials.list({ provider }, pin),
     addProviderApiKey: async (args: ApiCredentialStoreArgs, pin?: RuntimePinArg) => {
-      assertWebMachinePinRoutable("ai.addProviderApiKey", pin, client);
-      const result = await commands.call<{ saved: boolean }>("ai.addProviderApiKey", asRecord(args), mutation);
-      if (!result?.saved) throw new Error("The computer couldn’t save this key.");
+      await saveProviderKey(args, pin);
     },
     // The legacy single-key replacement is desktop-only.
     storeApiKey: async () => {
@@ -835,17 +913,8 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     listApiKeys: async () => [],
     verifyApiKey: async () => ({ ok: false, error: "unsupported" }),
     verifyProviderSignIn: async (args: { provider: string }, pin?: RuntimePinArg) => {
-      if (args.provider === "claude" || args.provider === "codex" || args.provider === "antigravity") {
-        assertWebMachinePinRoutable("ai.verifyProviderSignIn", pin, client);
-        return commands.call("ai.verifyProviderSignIn", args, mutation);
-      }
-      return {
-        provider: args.provider,
-        state: "unknown" as const,
-        reason: `Checking a sign-in needs the ${BRAND.NAME} desktop app.`,
-        account: null,
-        checkedAt: new Date().toISOString(),
-      };
+      assertWebMachinePinRoutable("ai.verifyProviderSignIn", pin, client);
+      return commands.call("ai.verifyProviderSignIn", args, mutation);
     },
     updateConfig: async (config: Partial<AiConfig>) => {
       await call("ai.updateConfig", config, undefined, false);
@@ -1146,6 +1215,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     onboarding: onboarding as AdeNamespace<"onboarding">,
     modelPicker: modelPicker as AdeNamespace<"modelPicker">,
     ai: ai as AdeNamespace<"ai">,
+    apiCredentials,
     github: guardPinnedMembers(createGithubNamespace({
       call,
       onStatusChanged: (listener) => events.on("githubStatusChanged", listener as never),

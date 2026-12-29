@@ -32,6 +32,7 @@ export type AccountVaultItem = {
    * `isAccountVaultItemUploaded`. Absent from an older brain.
    */
   revision?: string;
+  keyRevision?: string;
   /** Optional list metadata. A change in computer access can leave the revision unchanged. */
   readable?: boolean;
   withheld?: true;

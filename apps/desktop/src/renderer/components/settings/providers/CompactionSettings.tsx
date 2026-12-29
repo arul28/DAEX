@@ -3,13 +3,12 @@ import { claudeSubagentWindowIneffective, compactionIdleModeDefault, type Provid
 import { compactFirstSupportedProvider } from "../../../../shared/compactFirst";
 import { providerSupportsManualCompact } from "../../../../shared/contextCompaction";
 import { HintDot } from "./accounts/HintDot";
+import { SettingsSelect } from "../primitives/SettingsControls";
 import { ModernRow, ModernRows } from "../primitives/SettingsModern";
 import { showToast } from "../../app/toast/toastStore";
 import { plainErrorText } from "../../../lib/plainError";
 import { BRAND } from "../../../../shared/brand";
 
-const FIELD_CLASS = "rounded border border-border bg-background px-2 py-1 text-xs";
-const NUMBER_INPUT_CLASS = `w-28 ${FIELD_CLASS}`;
 /** Claude's compaction windows, in the 100k steps it accepts. */
 const CLAUDE_WINDOW_STEPS = Array.from({ length: 10 }, (_, i) => (i + 1) * 100_000);
 
@@ -59,7 +58,8 @@ export function CompactionSettings({ provider, value, account = false, onChange 
   const settings = value ?? {};
   const control = (key: "atTokens" | "reserveTokens" | "keepRecentTokens", label: string, max?: number) => (
     <input aria-label={label} type="number" min={1} max={max} disabled={saving} key={settings[key] ?? "default"} defaultValue={settings[key] ?? ""} placeholder={key === "atTokens" ? "Auto" : "Default"}
-      className={NUMBER_INPUT_CLASS}
+      className="kit-input w-28"
+      data-size="sm"
       onBlur={(event) => {
         const parsed = parsePositiveTokenInput(event.target.value, max);
         if (parsed === "invalid") {
@@ -72,13 +72,11 @@ export function CompactionSettings({ provider, value, account = false, onChange 
       }} />
   );
   const windowSelect = (key: "atTokens" | "subagentAtTokens", label: string, autoLabel: string) => (
-    <select aria-label={label} disabled={saving} value={settings[key] ?? "auto"}
-      className={FIELD_CLASS}
-      onChange={(event) => void save({ ...settings, [key]: event.target.value === "auto" ? null : Number(event.target.value) })}>
-      <option value="auto">{autoLabel}</option>{CLAUDE_WINDOW_STEPS.map((n) => <option key={n} value={n}>{n / 1000}k</option>)}
-    </select>
+    <SettingsSelect ariaLabel={label} disabled={saving} value={String(settings[key] ?? "auto")}
+      options={[{ value: "auto", label: autoLabel }, ...CLAUDE_WINDOW_STEPS.map((n) => ({ value: String(n), label: `${n / 1000}k` }))]}
+      onChange={(next) => void save({ ...settings, [key]: next === "auto" ? null : Number(next) })} />
   );
-  const compact = provider === "claude" && !account;
+  const compact = !account;
   const explain = (title: string, help: string) => compact
     ? { title: <>{title} <HintDot label={title} text={help} /></> }
     : { title, hint: help };
@@ -97,7 +95,7 @@ export function CompactionSettings({ provider, value, account = false, onChange 
         return null;
       case "codex":
       case "copilot":
-        return <ModernRow title="Compact at" hint="Token count, capped at the active model window. Empty is Auto." control={control("atTokens", "Compact at")} />;
+        return <ModernRow {...explain("Compact at", "Token count, capped at the active model window. Empty is Auto.")} control={control("atTokens", "Compact at")} />;
       default:
         return <>
           <ModernRow title={provider === "opencode" ? "Compaction buffer" : "Reserve tokens"} control={control("reserveTokens", "Reserve tokens")} />
@@ -106,21 +104,19 @@ export function CompactionSettings({ provider, value, account = false, onChange 
     }
   };
   return <ModernRows>
-    {account ? <ModernRow title="This account" control={<select aria-label="Account compaction setting" disabled={saving} value={value ? "custom" : "inherit"}
-      className={FIELD_CLASS}
-      onChange={(event) => void save(event.target.value === "inherit" ? null : {})}>
-      <option value="inherit">Same as provider default</option><option value="custom">Custom</option>
-    </select>} /> : null}
+    {account ? <ModernRow title="This account" control={<SettingsSelect ariaLabel="Account compaction setting" disabled={saving} value={value ? "custom" : "inherit"}
+      options={[{ value: "inherit", label: "Same as provider default" }, { value: "custom", label: "Custom" }]}
+      onChange={(next) => void save(next === "inherit" ? null : {})} />} /> : null}
     {(!account || value) ? <>
       {thresholdRows()}
       {compactFirstSupportedProvider(provider) ? <ModernRow {...explain("After the cache expires", compactFirstIdleHint(provider))}
-        control={<select aria-label="After the cache expires" disabled={saving} value={settings.idleMode ?? compactionIdleModeDefault(provider)}
-          className={FIELD_CLASS}
-          onChange={(event) => void save({ ...settings, idleMode: event.target.value as "ask" | "always" | "never" })}>
-          <option value="ask">Ask (pill)</option>
-          <option value="always">{provider === "claude" ? "Always compact first" : "On by default"}</option>
-          <option value="never">Never</option>
-        </select>} /> : null}
+        control={<SettingsSelect<"ask" | "always" | "never"> ariaLabel="After the cache expires" disabled={saving} value={settings.idleMode ?? compactionIdleModeDefault(provider)}
+          options={[
+            { value: "ask", label: "Ask (pill)" },
+            { value: "always", label: provider === "claude" ? "Always compact first" : "On by default" },
+            { value: "never", label: "Never" },
+          ]}
+          onChange={(idleMode) => void save({ ...settings, idleMode })} />} /> : null}
     </> : null}
   </ModernRows>;
 }

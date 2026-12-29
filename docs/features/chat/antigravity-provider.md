@@ -55,9 +55,11 @@ groups on 2026-12-11. Re-verify when the pin moves.
   wrapping agy is not supported on consumer plans; the owner chose to read
   usage anyway (2026-11-30). DAEX runs no `agy models` and never accepts
   Google's terms for the person.
-- **The login is the user's own.** DAEX never passes `--gemini-dir` or
-  `--app-data-dir`; sign-in and conversations are shared with `agy` in a
-  terminal.
+- **Google sign-in is shared with the terminal.** Chats bound to a saved
+  Gemini API key use a private per-chat `--gemini-dir`. Automatic key use on
+  a signed-out new chat leaves the computer’s login and later chats unchanged.
+  DAEX reads that chat’s history and errors there, copies its history on
+  fork, and removes the private directory when the chat is deleted.
 - **Ambient Google keys never pick the account.** Google credential variables
   are stripped; only the recorded method's come back
   (`antigravityCredentialEnv`).

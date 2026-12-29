@@ -5395,6 +5395,8 @@ export type AgentChatPermissionPolicy = {
 };
 
 export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
+  /** Retry, restore, or unattended work must keep the original billing route. */
+  disableAutomaticApiKey?: boolean;
   /** Who made the call; see `AgentChatRuntimeActor`. Absent means a person. */
   runtimeActor?: AgentChatRuntimeActor;
   /**

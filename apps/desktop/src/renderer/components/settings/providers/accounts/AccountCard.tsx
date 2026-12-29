@@ -20,7 +20,7 @@ import {
   type ProviderInstanceSettingsPatch,
 } from "../../../../../shared/types/providerInstances";
 import type { OpenProjectBinding } from "../../../../../shared/types/core";
-import { accountIdentityLine } from "./accountPresentation";
+import { accountIdentityLine, providerInstanceUsesOutsideLogin } from "./accountPresentation";
 import { BRAND } from "../../../../../shared/brand";
 
 export type RowMenuAction = "signIn" | "signOut" | "remove" | "removeLogin";
@@ -108,8 +108,10 @@ export function AccountCard({
     setMenuOpen(false);
     setMenuView("main");
   }, []);
-  const signedOut = state.kind === "signedOut";
-  const signInLabel = signedOut && (!machineFirst || !providerInstanceHasAccount(instance)) ? "Sign in" : "Sign in again";
+  // A key or a token set outside DAEX: it works, and it has no account to name.
+  const outsideLogin = providerInstanceUsesOutsideLogin(instance);
+  const signedOut = state.kind === "signedOut" && !outsideLogin;
+  const signInLabel = outsideLogin || (signedOut && (!machineFirst || !providerInstanceHasAccount(instance))) ? "Sign in" : "Sign in again";
   const isCopy = state.kind === "copy";
   const inUse = badge !== null;
   // The registry's copy of the email, else the one the usage poll read.
@@ -119,7 +121,8 @@ export function AccountCard({
   // signed in: the registry's signed-in state decides, not the plan.
   const nickname = machineFirst ? instance.nickname : undefined;
   const name = nickname || email?.trim()
-    || (providerInstanceHasAccount(instance) ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL : PROVIDER_ACCOUNT_NOT_SIGNED_IN);
+    || (providerInstanceHasAccount(instance) ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL
+      : outsideLogin ? (instance.apiKeyLogin ? "API key" : "Login token") : PROVIDER_ACCOUNT_NOT_SIGNED_IN);
   // The usage row carries its own signed-out pill when the poller saw the
   // broken login on this computer; the header says it only when the row cannot.
   const rowSaysSignedOut = limitRow?.account?.login === "signed_out" && !limitRow?.account?.notSignedInHere;
@@ -286,6 +289,7 @@ export function AccountCard({
               the id `--instance` takes. Never shown as visible text. */}
           <span
             title={email?.trim() || `${name} · account id ${instance.id}`}
+            data-ph-mask={email ? "" : undefined}
             style={{
               fontSize: 13,
               fontWeight: 500,
@@ -319,7 +323,8 @@ export function AccountCard({
             aria-pressed={false}
             aria-label={`Use ${name} for new chats`}
             onClick={onSelect}
-            style={outlineButton({ height: 26, padding: "0 10px", fontSize: 12 })}
+            className="kit-btn"
+            data-size="sm"
           >
             Use
           </button>
@@ -444,7 +449,8 @@ export function AccountCard({
           {/* The header badge already says "Not signed in". */}
           <span style={{ fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textSecondary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {/* The title already says "Not signed in". */}
-            {providerInstanceHasAccount(instance) ? accountIdentityLine(instance, false) : "Sign in to use it for chats."}
+            {providerInstanceHasAccount(instance) ? accountIdentityLine(instance, false)
+              : outsideLogin ? `Set outside ${BRAND.NAME} on this computer.${instance.apiKeyLogin ? " Billed per use." : ""}` : "Sign in to use it for chats."}
           </span>
           {instance.signedIn ? (
             <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>No usage yet</span>

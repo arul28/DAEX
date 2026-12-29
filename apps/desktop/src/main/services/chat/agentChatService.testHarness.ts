@@ -1762,6 +1762,7 @@ function createMockLaneService() {
     },
   ];
   return {
+    projectId: "project-1",
     getPrimaryLane: () => ({ laneId: "lane-1", worktreePath: tmpRoot, branchRef: "main" }),
     getLaneBaseAndBranch: vi.fn((laneId: string) => {
       const lane = lanes.find((entry) => entry.id === laneId);

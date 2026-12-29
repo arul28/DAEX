@@ -302,6 +302,16 @@ describe.skipIf(process.platform !== "darwin")("runProjectMove", () => {
     const source = path.join(tmp, "Proj#;");
     const { outsideLane } = await makeProject(source);
     const destination = path.join(tmp, "drive", "Proj");
+    const { prepareAntigravityChatHome, sweepAntigravityChatHomes } = await import(
+      "../../../../../desktop/src/main/services/chat/antigravityChatHome"
+    );
+    const machine = path.join(tmp, "ade-home");
+    const projectIdAt = (root: string) => queryDb<{ id: string }>(path.join(root, ".ade", "ade.db"), "select id from projects")[0]!.id;
+    const privateHome = prepareAntigravityChatHome(machine, "chat-1", projectIdAt(source));
+    const marker = path.join(privateHome, fs.readdirSync(privateHome)[0]!);
+    fs.utimesSync(marker, 1, 1);
+    fs.mkdirSync(path.join(privateHome, "antigravity-cli"));
+    fs.writeFileSync(path.join(privateHome, "antigravity-cli", "history"), "before move");
     const codexConfig = writeCodexConfig(`model = "gpt-5"\n\n[projects."${source}"]\ntrust_level = "trusted"\n`);
     // ADE's Claude history: a lane ADE has since closed, whose folder holds no
     // session that records where it ran, beside another project whose name
@@ -335,6 +345,13 @@ describe.skipIf(process.platform !== "darwin")("runProjectMove", () => {
 
     expect(record.state, record.error).toBe("done");
     expect(record.problems).toEqual([]);
+
+    const movedId = projectIdAt(destination);
+    await sweepAntigravityChatHomes(machine, movedId, () => ["chat-1"]);
+    const reopened = prepareAntigravityChatHome(machine, "chat-1", movedId);
+    expect(fs.readFileSync(path.join(reopened, "antigravity-cli", "history"), "utf8")).toBe("before move");
+    await sweepAntigravityChatHomes(machine, movedId, () => []);
+    expect(fs.existsSync(privateHome)).toBe(false);
 
     // Dependencies git tracks travel. On the same drive installed ones come
     // along too (as clones), so nothing needs reinstalling.

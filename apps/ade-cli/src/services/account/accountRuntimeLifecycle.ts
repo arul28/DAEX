@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { providerKeyErrorName } from "../../../../desktop/src/shared/types/apiCredentials";
 
 import { createPasswordService, getSharedPasswordService, passwordsCloudSwitch, type PasswordService, type PasswordsRelay } from "../passwords/passwordService";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -34,7 +35,7 @@ import {
 import type { AccountVaultItemKind } from "../push/accountRelayRows";
 import { createPushRegistrationStore } from "../push/pushRegistrationStore";
 import { createPushRelayClient } from "../push/pushRelayClient";
-import { purgeAccountApiKeys } from "../../../../desktop/src/main/services/ai/apiKeyStore";
+import { hydrateApiKeysFromVault, purgeAccountApiKeys } from "../../../../desktop/src/main/services/ai/apiKeyStore";
 import {
   purgeOpenCodeApiConnections,
   syncOpenCodeApiConnections,
@@ -105,6 +106,7 @@ export function createHeadlessAccountVaultBridge(
           ...(item.withheld ? { withheld: true as const } : {}),
           ...(item.where ? { where: item.where } : {}),
           ...(item.deleted === true ? { deleted: true } : {}),
+          ...(item.keyRevision ? { keyRevision: item.keyRevision } : {}),
           revision: item.revision,
         })),
       };
@@ -363,6 +365,12 @@ export function createAccountRuntimeLifecycle(options: AccountRuntimeLifecycleOp
             error: error instanceof Error ? error.message : String(error),
           });
         }
+      }
+      try {
+        await hydrateApiKeysFromVault();
+      } catch (error) {
+        options.logger.warn("account.vault_hydrate_failed", { source: "provider_api_keys",
+          reason: "store_error", name: providerKeyErrorName(error) });
       }
     })().finally(() => {
       hydrationInFlight = null;

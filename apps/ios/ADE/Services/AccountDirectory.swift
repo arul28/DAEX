@@ -304,6 +304,9 @@ struct AccountMachine: Codable, Equatable, Identifiable, Hashable {
   let inventory: AccountMachineInventorySummary?
   /// Authoritative DAEX Cloud marker returned by `/account/machines` and `/cloud/bootstrap`.
   let cloud: AccountMachineCloud?
+  /// The person keeps this computer separate: only a scope that names it
+  /// reaches it. Absent from an older directory.
+  let keptSeparate: Bool?
   let lastSeenAt: Double?
   let createdAt: Double?
   let online: Bool
@@ -341,6 +344,7 @@ struct AccountMachine: Codable, Equatable, Identifiable, Hashable {
     updateStateAt = (try? container.decodeIfPresent(Double.self, forKey: .updateStateAt)) ?? nil
     inventory = (try? container.decodeIfPresent(AccountMachineInventorySummary.self, forKey: .inventory)) ?? nil
     cloud = (try? container.decodeIfPresent(AccountMachineCloud.self, forKey: .cloud)) ?? nil
+    keptSeparate = (try? container.decodeIfPresent(Bool.self, forKey: .keptSeparate)) ?? nil
     lastSeenAt = try container.decodeIfPresent(Double.self, forKey: .lastSeenAt)
     createdAt = try container.decodeIfPresent(Double.self, forKey: .createdAt)
     online = try container.decodeIfPresent(Bool.self, forKey: .online) ?? false
@@ -349,7 +353,7 @@ struct AccountMachine: Codable, Equatable, Identifiable, Hashable {
   private enum CodingKeys: String, CodingKey {
     case machineKey, deviceId, name, customName, channel, adeHome, platform, deviceType, pubkey, reachableEndpoints
     case power, sleepState, sleepStateAt, updateState, updateTargetVersion, updateStateAt
-    case inventory, cloud, lastSeenAt, createdAt, online
+    case inventory, cloud, keptSeparate, lastSeenAt, createdAt, online
   }
 
   /// Human display name — falls back to the platform or a generic label so a

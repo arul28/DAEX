@@ -121,6 +121,7 @@ export type AcpLoadPolicy = "resume_preferred" | "load_only" | "never";
 // ── Behavior signatures ──────────────────────────────────────────────────────
 
 export type AcpSpawnPlan = {
+  cliDir?: string;
   command: string;
   args: string[];
   env: NodeJS.ProcessEnv;
@@ -134,6 +135,8 @@ export type AcpSpawnPlan = {
 };
 
 export type AcpSpawnContext = {
+  /** Private agy data for a chat explicitly bound to the Gemini credential. */
+  geminiKeyDir?: string;
   /** Absolute path of ADE's pinned agent entry (or the dev/test override). */
   binaryPath: string;
   /**
@@ -799,6 +802,7 @@ export type AcpSubagentTranscript = (args: {
  * it names nothing this reader serves.
  */
 export type AcpStoredSubagentTranscript = (args: {
+  cliDir?: string;
   subagentId: string;
   /** Parent ACP session id when known (lets Antigravity verify swarm workers via `members.json`). */
   parentSessionId?: string | null;
@@ -995,6 +999,7 @@ export type AcpDialectBase = {
    * agent's evidence cannot be read; the turn is then judged as usual.
    */
   readonly turnOutcome?: (args: {
+    cliDir?: string;
     sessionId: string;
     /** The spawn env, for an agent whose log lives under a configurable home (`KIMI_CODE_HOME`). */
     env?: NodeJS.ProcessEnv;
@@ -1030,6 +1035,7 @@ export type AcpDialectBase = {
    * that ADE learns of outside ACP. Created once per runtime.
    */
   readonly backgroundWork?: (args: {
+    cliDir?: string;
     sessionId: string;
     emit: (events: AcpBackgroundEvent[]) => void;
   }) => AcpBackgroundWork;

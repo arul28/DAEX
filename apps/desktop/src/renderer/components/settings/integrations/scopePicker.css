@@ -234,6 +234,8 @@
 .ade-scope-menu .ade-scope-face {
   flex: none;
   display: inline-flex;
+  justify-content: center;
+  width: 21px;
   align-items: center;
 }
 

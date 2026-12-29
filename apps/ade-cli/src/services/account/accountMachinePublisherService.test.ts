@@ -1801,8 +1801,9 @@ describe("account machine registration publisher", () => {
     expect(buildAccountMachineRegistration({
       machineKey: "machine-studio",
       snapshot: routeSnapshot(),
+      keptSeparate: true,
       install: { channel: "alpha", adeHome: "~/.ade-alpha" },
-    })).toMatchObject({ channel: "alpha", adeHome: "~/.ade-alpha" });
+    })).toMatchObject({ channel: "alpha", adeHome: "~/.ade-alpha", keptSeparate: true });
   });
 
   it("publishes health-validated routes without honoring the legacy relay toggle bit", () => {

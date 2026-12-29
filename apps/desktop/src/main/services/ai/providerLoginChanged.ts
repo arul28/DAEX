@@ -52,6 +52,11 @@ export function providerLoginGeneration(provider?: string): number {
   return provider ? providerGenerations.get(provider) ?? 0 : generation;
 }
 
+/** Refresh status labels without invalidating the login that supplied them. */
+export function noteProviderIdentityChanged(): void {
+  generation += 1;
+}
+
 /**
  * Moves only when some provider's model list may have changed
  * (`noteProviderModelsChanged`), never on a Re-check that keeps the lists

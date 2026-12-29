@@ -312,6 +312,7 @@ export function createAdeWebAdapter(
     keybindings: misc.keybindings,
     projectSecrets: misc.projectSecrets,
     ai: misc.ai,
+    apiCredentials: misc.apiCredentials,
     transcription: misc.transcription,
     modelPicker: misc.modelPicker,
     agentTools: misc.agentTools,

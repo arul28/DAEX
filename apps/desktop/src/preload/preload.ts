@@ -486,8 +486,14 @@ import type {
 import { isRemoteRuntimeEventCategory } from "../shared/types/remoteRuntime";
 import type {
   ApiCredentialGetArgs,
+  AccountProviderKeySummary,
+  AccountProviderKeySaveArgs,
+  AccountProviderKeyWhereArgs,
+  ProviderKeyTestArgs,
+  ProviderKeyTestResult,
   ApiCredentialListArgs,
   ApiCredentialRemoveArgs,
+  ApiCredentialRemoveResult,
   ApiCredentialStoreArgs,
   ApiCredentialSummary,
 } from "../shared/types/apiCredentials";
@@ -13750,6 +13756,22 @@ const adeBridge = {
    * `store`.
    */
   apiCredentials: {
+    testConnection: (args: ProviderKeyTestArgs, pin?: OpenProjectBinding | null): Promise<ProviderKeyTestResult> =>
+      pin
+        ? callPinnedRuntimeAction<ProviderKeyTestResult>(pin, "ai", "testProviderApiKey", { args })
+        : ipcRenderer.invoke(IPC.apiCredentialsTestConnection, args),
+    setWhere: (args: AccountProviderKeyWhereArgs, pin?: OpenProjectBinding | null): Promise<AccountProviderKeySummary> =>
+      pin
+        ? callPinnedRuntimeAction<AccountProviderKeySummary>(pin, "ai", "setProviderApiKeyWhere", { args })
+        : ipcRenderer.invoke(IPC.apiCredentialsSetWhere, args),
+    saveAccount: (args: AccountProviderKeySaveArgs, pin?: OpenProjectBinding | null): Promise<AccountProviderKeySummary> =>
+      pin
+        ? callPinnedRuntimeAction<AccountProviderKeySummary>(pin, "ai", "saveAccountProviderApiKey", { args })
+        : ipcRenderer.invoke(IPC.apiCredentialsSaveAccount, args),
+    listAccount: (pin?: OpenProjectBinding | null): Promise<AccountProviderKeySummary[]> =>
+      pin
+        ? callPinnedRuntimeAction<AccountProviderKeySummary[]>(pin, "ai", "listAccountProviderApiKeys", {})
+        : ipcRenderer.invoke(IPC.apiCredentialsListAccount),
     list: (
       args: ApiCredentialListArgs = {},
       pin?: OpenProjectBinding | null,
@@ -13771,9 +13793,9 @@ const adeBridge = {
       pin
         ? callPinnedRuntimeAction<ApiCredentialSummary | null>(pin, "ai", "storeApiCredential", { args })
         : ipcRenderer.invoke(IPC.apiCredentialsStore, args),
-    remove: (args: ApiCredentialRemoveArgs, pin?: OpenProjectBinding | null): Promise<void> =>
+    remove: (args: ApiCredentialRemoveArgs, pin?: OpenProjectBinding | null): Promise<ApiCredentialRemoveResult> =>
       pin
-        ? callPinnedRuntimeAction<void>(pin, "ai", "removeApiCredential", { args })
+        ? callPinnedRuntimeAction<ApiCredentialRemoveResult>(pin, "ai", "removeApiCredential", { args })
         : ipcRenderer.invoke(IPC.apiCredentialsRemove, args),
   },
   proxy: {
@@ -15831,7 +15853,7 @@ const adeBridge = {
     /** A launch waiting in its sign-in step starts on DAEX Free Models instead: account-level, by its id, no pin. */
     launchFreeModel: (args: { launchId: string; modelId?: string }): Promise<CloudLaunchFreeModelResult> => ipcRenderer.invoke(IPC.cloudLaunchFreeModel, args),
     /** A launch waiting in its sign-in step switches to any available provider/model on the same computer. */
-    launchSwitchModel: (args: { launchId: string; provider: string; modelId: string }): Promise<CloudLaunchSwitchModelResult> =>
+    launchSwitchModel: (args: { launchId: string; provider: string; modelId: string; credentialId?: "default"; preferApiKey?: boolean }): Promise<CloudLaunchSwitchModelResult> =>
       ipcRenderer.invoke(IPC.cloudLaunchSwitchModel, args),
     /** The account's message queue for an existing ADE Cloud chat: account-level, by the chat's machine key, so no pin. */
     sendChatMessage: (args: CloudChatSendRequest): Promise<CloudChatSendAnswer> => ipcRenderer.invoke(IPC.cloudChatMessageSend, args),

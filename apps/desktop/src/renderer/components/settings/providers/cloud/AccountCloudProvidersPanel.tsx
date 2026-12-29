@@ -17,7 +17,9 @@ import { extractError } from "../../../../lib/format";
 import { Banner } from "../../../ui/notice";
 import { Dialog, confirmDialog } from "../../../ui/dialog";
 import { availableProviderDescriptors } from "../descriptors";
+import { ONLY_CLOUD, ProviderApiKeySheet } from "../keys/ProviderApiKeySheet";
 import { providerBrand } from "../providerBrand";
+import { nativeKeyProvider } from "../../../../../shared/types/apiCredentials";
 import { NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL } from "../providerSignInView";
 import { ProviderTileView, withApiKeysTile, type ProviderTileAction } from "../ProviderTileView";
 import { refreshCloudMachines, useCloudMachines, watchedCloudMachines, watchedCloudMachinesError } from "../../../remoteTargets/useCloudMachines";
@@ -216,6 +218,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
   };
   const active = tiles.find(({ descriptor }) => descriptor.id === signingIn?.provider);
   const edited = tiles.find(({ descriptor }) => descriptor.id === editing);
+  const editedKey = edited ? nativeKeyProvider(edited.descriptor.id) : null;
 
   return (
     <div className="ade-pv-page">
@@ -327,7 +330,17 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
           onClose={() => setSigningIn(null)}
         />
       ) : null}
-      {edited?.signIn ? (
+      {edited?.signIn && editedKey ? (
+        // The account's own key: the same sheet as on the provider's page, with DAEX Cloud picked.
+        <ProviderApiKeySheet
+          provider={editedKey}
+          open
+          defaultWhere={ONLY_CLOUD}
+          onSaved={() => beginChange()(null)}
+          onDeleted={() => beginChange()(null)}
+          onClose={() => setEditing(null)}
+        />
+      ) : edited?.signIn ? (
         <ProviderKeyDialog
           key={edited.descriptor.id}
           label={edited.descriptor.label}
@@ -429,7 +442,7 @@ function accountTile(
     : { state: "sign-in", chipLabel: NOT_SIGNED_IN_LABEL, chipTone: "warn", fact, key, signsIn: false };
 }
 
-/** Add, replace or remove one provider's key in the account vault. */
+/** Add, replace or remove one provider's DAEX Cloud key. Codex and Antigravity use `ProviderApiKeySheet`: their key can go to every computer. */
 function ProviderKeyDialog({
   label,
   signIn,
@@ -467,12 +480,9 @@ function ProviderKeyDialog({
     if (key) void change(`Couldn't save the key for ${label}`, (api) => api.saveSignIn(signIn.id, key));
   };
   const remove = async () => {
-    const message = signIn.id === "antigravity"
-      ? `${BRAND.CLOUD_NAME} computers signed in with Google keep working; computers without a Google sign-in will ask you to sign in.`
-      : `${BRAND.CLOUD_NAME} chats can't use this provider until you add a key again.`;
     const ok = await confirmDialog({
       title: `Remove your ${label} key?`,
-      message,
+      message: `${BRAND.CLOUD_NAME} chats can't use this provider until you add a key again.`,
       confirmLabel: "Remove",
       destructive: true,
     });

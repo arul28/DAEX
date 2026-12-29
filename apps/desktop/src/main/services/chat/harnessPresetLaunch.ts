@@ -733,6 +733,15 @@ export function resolveHarnessPresetPlan(
     };
   }
 
+  if (preset.source.kind === "key") {
+    const provider = preset.source.provider.trim() || credentialStoreProviderForHarness(harness);
+    const summary = (deps.getCredentialSummary ?? getApiCredentialSummary)(provider, preset.source.credentialId.trim());
+    if (summary?.rejectedAt) {
+      return { status: "unsupported", provider: harness, presetId: preset.id,
+        unsupported: "Test or replace the rejected API key before using this preset." };
+    }
+  }
+
   // A key that only signs its own tool in (a Copilot or Cursor key) keeps the
   // plain key path below; any other key on a harness that takes an endpoint
   // routes, Copilot and Kimi included.

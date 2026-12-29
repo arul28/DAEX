@@ -183,7 +183,7 @@ export function storedAgentsOf(raw: unknown): Record<string, unknown> | null {
 
 /** One vault row as the relay returns it. `value` is null for a tombstone or a row the relay can't open. */
 /** `updatedAt` is the row's revision. `refreshOwner`: the device that renews a rotating grant (rotatingCredentialOwner.ts). */
-export type VaultRecord = { scope: string; kind: string; key: string; value: string | null; updatedAt: string; refreshOwner?: string | null; deleted?: boolean; withheld?: boolean };
+export type VaultRecord = { where?: unknown; keyRevision?: string; scope: string; kind: string; key: string; value: string | null; updatedAt: string; refreshOwner?: string | null; deleted?: boolean; withheld?: boolean };
 /** One live key with no value (`GET vault/keys`). */
 export type VaultKeyRecord = { scope: string; kind: string; key: string; updatedAt: string };
 /** `no_route`: a relay from before the narrow reads (it answers 404), so the caller reads the old way. */
@@ -225,6 +225,8 @@ function vaultRecordOf(raw: unknown, scope?: string): VaultRecord | null {
     kind: item.kind,
     key: item.key,
     value: typeof item.value === "string" ? item.value : null,
+    ...(item.where ? { where: item.where } : {}),
+    ...(typeof item.keyRevision === "string" ? { keyRevision: item.keyRevision } : {}),
     updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : "",
     refreshOwner: typeof item.refreshOwner === "string" && item.refreshOwner.trim() ? item.refreshOwner.trim() : null,
     ...(item.deleted === true ? { deleted: true } : {}),

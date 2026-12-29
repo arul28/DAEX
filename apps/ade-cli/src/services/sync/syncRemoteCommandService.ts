@@ -452,7 +452,10 @@ import {
 } from "../../../../desktop/src/main/services/chat/draftService";
 import { launchAgentChatCli } from "../../../../desktop/src/main/services/chat/agentChatCliLaunch";
 import { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, DEFAULT_API_CREDENTIAL_ID, isAntigravityKeyProvider } from "../../../../desktop/src/shared/types/apiCredentials";
-import { deleteApiKey, listApiCredentials, storeApiCredential } from "../../../../desktop/src/main/services/ai/apiKeyStore";
+import { PROVIDER_CONTEXT_PROVIDER_IDS } from "../../../../desktop/src/shared/types/providerContext";
+import { HARNESS_CREDENTIAL_STORE_PROVIDER } from "../../../../desktop/src/shared/harnessCredentialProviders";
+import { listAccountProviderApiKeys, removeProviderApiKey, saveAccountProviderApiKey, setProviderApiKeyWhere } from "../../../../desktop/src/main/services/ai/accountProviderKeys";
+import { credentialStorageKey, deleteApiKey, listApiCredentials, storeApiCredential } from "../../../../desktop/src/main/services/ai/apiKeyStore";
 import type { AgentCliLoginStartArgs } from "../../../../desktop/src/shared/types/agentCliLogin";
 import type { AntigravitySignInStartArgs } from "../../../../desktop/src/shared/types/config";
 import { resolveCodexComputerUseMcpConfig } from "../../../../desktop/src/main/utils/codexComputerUse";
@@ -9439,14 +9442,17 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     }
     return updateProviderMachineSettings({ patch });
   }, "runtime");
+  function requireSettingsProvider(value: unknown) {
+    const provider = PROVIDER_CONTEXT_PROVIDER_IDS.find(id => id === value);
+    if (!provider) throw codedError(encodeCodedErrorMessage("invalid_provider", "Choose a supported provider."), "invalid_provider");
+    return provider;
+  }
   register("ai.verifyProviderSignIn", claudeController, async payload => {
-    const provider = payload.provider;
-    if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") throw new Error("Choose Claude Code, Codex or Antigravity.");
+    const provider = requireSettingsProvider(payload.provider);
     return requireService(args.aiIntegrationService, "AI integration service not available.").verifyProviderSignIn(provider);
   }, "runtime");
   register("ai.getProviderContextInventory", claudeController, async payload => {
-    const provider = payload.provider;
-    if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") throw new Error("Choose Claude Code, Codex or Antigravity.");
+    const provider = requireSettingsProvider(payload.provider);
     const { getProviderContextInventory } = await import("../../../../desktop/src/main/services/ai/providerContextInventory");
     return getProviderContextInventory({
       projectRoot: requireProjectRoot(args, "ai.getProviderContextInventory"),
@@ -9455,13 +9461,49 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     }, { provider });
   });
   register("ai.listClaudeApiKeys", claudeController, async () => listApiCredentials("anthropic"), "runtime");
-  register("ai.listProviderApiKeys", claudeController, async payload => {
-    const provider = payload.provider === "anthropic" || payload.provider === "openai" ? payload.provider : null;
-    if (!provider) throw new Error("Choose Anthropic or OpenAI.");
-    return listApiCredentials(provider);
+  const keyProviders = new Set<string>([...Object.values(HARNESS_CREDENTIAL_STORE_PROVIDER), "meta", "devin-cli"]);
+  const supportedKeyProvider = (provider: string) => keyProviders.has(provider) || isAntigravityKeyProvider(provider);
+  function requireKeyProvider(value: unknown) {
+    const provider = requireString(value, "Choose a provider.").toLowerCase();
+    if (!supportedKeyProvider(provider)) throw codedError("Choose a supported key provider.", "invalid_provider");
+    return provider;
+  }
+  function requireCredentialId(provider: string, value: unknown) {
+    const id = requireString(value, "Choose a credential.");
+    if (id.length > 256 || !credentialStorageKey(provider, id)) throw codedError("Invalid credential id.", "invalid_credential_id");
+    return id;
+  }
+  register("ai.listAccountProviderApiKeys", claudeController, async () => {
+    return listAccountProviderApiKeys();
   }, "runtime");
-  register("ai.addProviderApiKey", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async payload => {
-    const provider = requireString(payload.provider, "Choose a provider.");
+  register("ai.saveAccountProviderApiKey", claudeController, async (payload) => {
+    const result = await saveAccountProviderApiKey(payload);
+    invalidateReadinessAfterSignIn();
+    return result;
+  }, "runtime");
+  register("ai.testProviderApiKey", claudeController, async payload =>
+    (await import("../../../../desktop/src/main/services/ai/testProviderApiKey")).testProviderApiKey(payload), "runtime");
+  register("ai.setProviderApiKeyWhere", claudeController, async (payload) => {
+    const result = await setProviderApiKeyWhere(payload);
+    invalidateReadinessAfterSignIn();
+    return result;
+  }, "runtime");
+  register("ai.listProviderApiKeys", claudeController, async payload => {
+    if (payload.provider === undefined) return listApiCredentials().filter(row => supportedKeyProvider(row.provider));
+    return listApiCredentials(requireKeyProvider(payload.provider));
+  }, "runtime");
+  register("ai.removeProviderApiKey", claudeController, async payload => {
+    const provider = requireKeyProvider(payload.provider);
+    const credentialId = requireCredentialId(provider, payload.credentialId);
+    const result = await removeProviderApiKey(provider, credentialId, typeof payload.accountOnly === "boolean" ? payload.accountOnly : undefined);
+    invalidateReadinessAfterSignIn();
+    return result;
+  }, "runtime");
+  register("ai.addProviderApiKey", claudeController, async payload => {
+    // OpenCode also accepts custom provider ids. Keep those distinct from the
+    // built-in providers whose default credentials this action can replace.
+    const provider = requireString(payload.provider, "Choose a provider.").toLowerCase();
+    if (!credentialStorageKey(provider)) throw codedError("Invalid key provider.", "invalid_provider");
     const key = requireString(payload.key, "Enter an API key.");
     const label = requireString(payload.label, "Name this key.");
     const envVar = asTrimmedString(payload.envVar);
@@ -9470,14 +9512,21 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
       && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CURSOR_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
       throw new Error("Unsupported provider key.");
     }
+    const requestedId = payload.credentialId === undefined ? undefined : requireCredentialId(provider, payload.credentialId);
     const singleKey = isAntigravityKeyProvider(provider);
-    const hasDefault = !singleKey && listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
+    // iOS through v1.1.27 and ProviderSignInKeySheet omit credentialId on replacement.
+    // Keep those saves on the native default slot so older phones can still rotate a key.
+    const defaultSlot = singleKey || provider === "anthropic" || provider === "openai";
+    const hasDefault = !defaultSlot && listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
     if (hasDefault && provider === "cursor") throw new Error("Replace the saved Cursor key in Settings on that computer.");
+    const baseUrl = asTrimmedString(payload.baseUrl);
+    const target = baseUrl ? requestedId : singleKey ? DEFAULT_API_CREDENTIAL_ID : requestedId ?? (hasDefault ? undefined : DEFAULT_API_CREDENTIAL_ID);
     const credentialId = storeApiCredential({
       provider, label, key,
-      ...(!hasDefault ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
+      ...(target ? { credentialId: target } : {}),
+      ...(baseUrl || payload.deviceOnly === true ? { deviceOnly: true } : {}),
       ...(envVar ? { envVar } : {}),
-      ...(typeof payload.baseUrl === "string" ? { baseUrl: payload.baseUrl } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
       ...(protocol === "anthropic" || protocol === "openai-compatible" || protocol === "openai-responses" ? { protocol } : {}),
       ...(Array.isArray(payload.models) ? { models: payload.models.filter((model): model is string => typeof model === "string") } : {}),
     });

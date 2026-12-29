@@ -5,6 +5,8 @@ import { baseClaudeLoginHome } from "../shared/providerConfigHomes";
 import { droidSavedLoginVerdict, type CliAuthStatus } from "./authDetector";
 import { checkKimiWindowsPrerequisites, type CopilotSdkRuntimeResolution } from "./acpExecutables";
 import {
+  claudeCredentialsFile,
+  claudeCredentialsFileHasLogin,
   probeClaudeKeychainLogin,
   readClaudeFileLogin,
 } from "./providerCredentialSources";
@@ -14,6 +16,8 @@ import {
   resolveProviderAccounts,
   type ProviderAccountIdentity,
 } from "../usage/providerAccountIdentity";
+import { antigravityAccountLabel } from "./antigravityStatusEmail";
+import { readAntigravitySettings } from "./antigravityAuth";
 import { getAllApiKeys } from "./apiKeyStore";
 import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
@@ -33,7 +37,7 @@ import {
   type AcpProviderId,
 } from "../../../shared/acpProviderMetadata";
 import { codexConfigHome, COPILOT_TOKEN_ENV_KEYS } from "../shared/providerConfigHomes";
-import { claudeApiKeyHelperConfigured } from "./claudeApiKeyHelper";
+import { claudeApiKeyHelperConfigured, claudeRouteSettings, claudeRouteSettingsSync } from "./claudeApiKeyHelper";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { isLiveLockTimeout, pinnedToolForProvider, pinnedToolState } from "./pinnedProviderTools";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
@@ -229,6 +233,55 @@ export async function probeSavedCodexLogin(
       : keyring;
   }
   return (await codexAuthFilePresent(env)) ? "present" : "absent";
+}
+
+function customAnthropicEndpoint(raw: string | undefined): boolean {
+  if (!raw?.trim()) return false;
+  try {
+    const url = new URL(raw.trim());
+    return ["http:", "https:"].includes(url.protocol) && !/(^|\.)anthropic\.com\.?$/i.test(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** A configured route must never be replaced by a stored key, even if its login is broken. */
+export async function claudeRouteConfigured(env: NodeJS.ProcessEnv, projectRoot?: string): Promise<boolean> {
+  if (claudeAuthEnvPresent(env) || customAnthropicEndpoint(env.ANTHROPIC_BASE_URL)) return true;
+  const settings = await claudeRouteSettings(env, projectRoot);
+  return settings.helper === true || claudeAuthEnvPresent(settings.env) || customAnthropicEndpoint(settings.env.ANTHROPIC_BASE_URL);
+}
+
+/** A shell token may belong to a settings-defined gateway. OAuth itself
+ * identifies a subscription and must never exempt ambient keys from stripping. */
+export function claudeCustomRouteConfiguredSync(
+  env: NodeJS.ProcessEnv, projectRoot: string, settings = claudeRouteSettingsSync(env, projectRoot).env,
+): boolean {
+  return customAnthropicEndpoint(env.ANTHROPIC_BASE_URL) || customAnthropicEndpoint(settings.ANTHROPIC_BASE_URL)
+    || claudeAuthEnvPresent({ ...settings, CLAUDE_CODE_OAUTH_TOKEN: undefined });
+}
+
+export function stripAmbientClaudeKeysForSubscription(
+  env: NodeJS.ProcessEnv, subscription: boolean, laneRoot: string, projectRoot: string,
+): void {
+  if (!env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN) return;
+  let signedIn = subscription || Boolean(env.CLAUDE_CODE_OAUTH_TOKEN?.trim());
+  for (const root of new Set([laneRoot, projectRoot])) {
+    const settings = claudeRouteSettingsSync(env, root).env;
+    if (claudeCustomRouteConfiguredSync(env, root, settings)) return;
+    signedIn ||= Boolean(settings.CLAUDE_CODE_OAUTH_TOKEN?.trim());
+  }
+  if (signedIn) {
+    delete env.ANTHROPIC_API_KEY;
+    delete env.ANTHROPIC_AUTH_TOKEN;
+  }
+}
+
+/** Only a confirmed absence permits automatic pay-as-you-go billing. */
+export async function probeSavedClaudeLogin(env: NodeJS.ProcessEnv = process.env): Promise<"absent" | "present" | "unreadable"> {
+  const home = baseClaudeLoginHome(env);
+  if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || claudeCredentialsFileHasLogin(claudeCredentialsFile(home))) return "present";
+  return process.platform === "darwin" ? probeClaudeKeychainLogin(home) : "absent";
 }
 
 /** Check local files, OS credential stores and the environment without starting either provider CLI. */
@@ -795,6 +848,10 @@ export async function buildProviderConnections(
         ? "signed-out"
         : authAvailable ? "signed-in" : "signed-out",
     };
+    if (provider === "antigravity" && authAvailable) {
+      const { accountEmail } = antigravityAccountLabel(true, readAntigravitySettings().method, true);
+      if (accountEmail) status.accountEmail = accountEmail;
+    }
     applyRuntimeHealth(status, health);
     // Kimi's Windows binary runs every command through Git Bash, and its chat
     // and terminal refuse to start without it (the same check). Said here, the

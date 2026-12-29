@@ -9,6 +9,7 @@
  */
 
 /** The providers ADE knows how to talk about here, carried or not. */
+import type { AntigravityAuthMethod } from "./config";
 import type { WhereScope } from "../whereScope";
 import type { AgentChatProviderLoginNotice } from "./chat";
 
@@ -249,8 +250,13 @@ export type ProviderLoginProviderStatus = {
   gitHubLogin?: boolean;
   /** Copilot only, on a person's own computer: this computer's GitHub CLI login. Absent elsewhere. */
   ghCli?: ProviderLoginGhCliStatus;
-  /** Copilot and Muse, whose login stays on this computer: whether it has one. Copilot uses it before the GitHub CLI's. Absent from an older DAEX. */
-  ownLogin?: { signedIn: boolean; account: string | null };
+  /** Copilot, Muse and Antigravity on an own computer. Absent on older hosts. */
+  ownLogin?: {
+    signedIn: boolean;
+    account: string | null;
+    authUnknown?: boolean;
+    effectiveMethod?: AntigravityAuthMethod | null;
+  };
 };
 
 /**

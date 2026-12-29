@@ -27,41 +27,55 @@ function claudeSettingsFiles(env: NodeJS.ProcessEnv, projectRoot: string | null 
   ];
 }
 
-// Inspect the setting only. Claude Code owns running the command. A higher
-// priority file that explicitly clears the helper overrides a lower one.
-function helperSetting(contents: string): boolean | undefined {
+// Inspect settings only. Claude Code owns executing the helper and applying env.
+// Files are ordered highest priority first, including explicit clears.
+function inspectSettings(contents: string, result: ClaudeRouteSettings): void {
   const settings: unknown = JSON.parse(contents);
-  if (!settings || typeof settings !== "object" || !("apiKeyHelper" in settings)) return undefined;
-  return typeof settings.apiKeyHelper === "string" && settings.apiKeyHelper.trim().length > 0;
+  if (!settings || typeof settings !== "object") return;
+  if (result.helper === undefined && "apiKeyHelper" in settings) {
+    result.helper = typeof settings.apiKeyHelper === "string" && settings.apiKeyHelper.trim().length > 0;
+  }
+  if ("env" in settings && settings.env && typeof settings.env === "object") {
+    for (const [name, value] of Object.entries(settings.env)) {
+      if (typeof value === "string" && !Object.hasOwn(result.env, name)) result.env[name] = value;
+    }
+  }
 }
+
+type ClaudeRouteSettings = { helper?: boolean; env: NodeJS.ProcessEnv };
 
 function readableSettings(stat: fs.Stats): boolean {
   return stat.isFile() && stat.size > 0 && stat.size <= CLAUDE_SETTINGS_MAX_BYTES;
 }
 
-export async function claudeApiKeyHelperConfigured(env: NodeJS.ProcessEnv, projectRoot?: string | null): Promise<boolean> {
+export async function claudeRouteSettings(env: NodeJS.ProcessEnv, projectRoot?: string | null): Promise<ClaudeRouteSettings> {
+  const result: ClaudeRouteSettings = { env: Object.create(null) };
   for (const file of claudeSettingsFiles(env, projectRoot)) {
     try {
-      if (!readableSettings(await fs.promises.stat(file))) continue;
-      const configured = helperSetting(await fs.promises.readFile(file, "utf8"));
-      if (configured !== undefined) return configured;
+      if (readableSettings(await fs.promises.stat(file))) inspectSettings(await fs.promises.readFile(file, "utf8"), result);
     } catch {
-      // Missing, unreadable or invalid settings supply no helper.
+      // Missing, unreadable or invalid settings supply no route.
     }
   }
-  return false;
+  return result;
 }
 
-/** Automation validation and save are synchronous. Read only on the no-key path. */
-export function claudeApiKeyHelperConfiguredSync(env: NodeJS.ProcessEnv, projectRoot?: string | null): boolean {
+export function claudeRouteSettingsSync(env: NodeJS.ProcessEnv, projectRoot?: string | null): ClaudeRouteSettings {
+  const result: ClaudeRouteSettings = { env: Object.create(null) };
   for (const file of claudeSettingsFiles(env, projectRoot)) {
     try {
-      if (!readableSettings(fs.statSync(file))) continue;
-      const configured = helperSetting(fs.readFileSync(file, "utf8"));
-      if (configured !== undefined) return configured;
+      if (readableSettings(fs.statSync(file))) inspectSettings(fs.readFileSync(file, "utf8"), result);
     } catch {
-      // Missing, unreadable or invalid settings supply no helper.
+      // Missing, unreadable or invalid settings supply no route.
     }
   }
-  return false;
+  return result;
+}
+
+export async function claudeApiKeyHelperConfigured(env: NodeJS.ProcessEnv, projectRoot?: string | null): Promise<boolean> {
+  return (await claudeRouteSettings(env, projectRoot)).helper === true;
+}
+
+export function claudeApiKeyHelperConfiguredSync(env: NodeJS.ProcessEnv, projectRoot?: string | null): boolean {
+  return claudeRouteSettingsSync(env, projectRoot).helper === true;
 }

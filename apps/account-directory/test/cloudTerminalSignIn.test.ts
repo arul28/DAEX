@@ -43,6 +43,31 @@ describe("Claude CLI launch sign-in", () => {
     globalThis.fetch = originalFetch;
   });
 
+  it("retains the computer's selected key after a failure before chat creation", async () => {
+    const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
+    const url = "/cloud/launches/" + launchId;
+    const body = {
+      launchId, kind: "chat", sizeId: "medium", project: request.project,
+      lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "Retry test" },
+      chat: { provider: "codex", modelId: "gpt-5.5", permissions: "default", prompt: "Hi", messageId: launchId },
+    };
+    for (const retry of [false, true]) {
+      const made = { id: retry ? "retrybox0002" : "retrybox0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
+      harness.net.instances.set(made.id, made);
+      harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
+      const response = await harness.send(OWNER, "POST", "/cloud/launches", { ...body, retry });
+      expect(response.status).toBe(201);
+      if (retry) {
+        const status = await harness.send(OWNER, "GET", url);
+        expect(await status.json()).toMatchObject({ request: { disableAutomaticApiKey: true, chat: { credentialId: "default" } } });
+      } else {
+        const chosen = await harness.send(OWNER, "PUT", url + "/stages", { selectedKey: { provider: "codex", credentialId: "default" } });
+        expect(chosen.status).toBe(200);
+        expect((await harness.send(OWNER, "PUT", url + "/stages", { state: "failed", error: "Clone failed" })).status).toBe(200);
+      }
+    }
+  });
+
   it("gives retries a fresh wait only while a daily slot remains", async () => {
     for (let attempt = 2; attempt <= 4; attempt++) {
       clock += MINUTE;
@@ -224,8 +249,17 @@ describe("Claude CLI launch sign-in", () => {
           const url = new URL(String(input));
           const method = (init?.method ?? "GET").toUpperCase();
           if (method === "PUT" && url.pathname === "/attention/account/vault") {
-            for (const item of JSON.parse(String(init?.body)).items) store.set(rowId(item.kind, item.key), item);
-            return Response.json({ ok: true });
+            const results = [];
+            for (const item of JSON.parse(String(init?.body)).items) {
+              const name = rowId(item.kind, item.key);
+              if (item.ifRevision && item.ifRevision !== store.get(name)?.updatedAt) {
+                results.push({ status: "stale" });
+              } else {
+                store.set(name, { ...item, updatedAt: item.writtenAt });
+                results.push({ status: "written" });
+              }
+            }
+            return Response.json({ ok: true, results });
           }
           if (method === "GET" && url.pathname === "/attention/account/vault/keys") {
             const kind = url.searchParams.get("kind");
@@ -266,12 +300,65 @@ describe("Claude CLI launch sign-in", () => {
     expect(JSON.parse(text).signIns).toContainEqual(expect.objectContaining({ id: "antigravity", saved: true }));
     const cloudRow = rowId("provider_api_key", "antigravity-gemini#ade-cloud");
     expect(store.get(cloudRow)?.value).toBe("test-gemini-key");
+    const description = store.get(rowId("integration", "native-key-summary-antigravity-gemini#ade-cloud"))!;
+    const prior = JSON.parse(description.value);
+    description.value = JSON.stringify({ ...prior, rejectedAt: "2026-12-01", rejectedReason: "invalid" });
+    expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", "antigravity", true)).toBe(false);
     expect((await harness.send(OWNER, "PUT", path, { key: "replacement-key" })).status).toBe(200);
+    const next = JSON.parse(store.get(rowId("integration", "native-key-summary-antigravity-gemini#ade-cloud"))!.value);
+    expect(next).toMatchObject({ rejectedAt: null, rejectedReason: null });
+    expect(next.keyVersion).not.toBe(prior.keyVersion);
     expect(store.get(cloudRow)?.value).toBe("replacement-key");
     expect(store.has(rowId("provider_api_key", "antigravity-gemini"))).toBe(false);
     expect(store.has(rowId("integration", "cloud-key-antigravity"))).toBe(true);
     expect((await harness.send(OWNER, "DELETE", path)).status).toBe(200);
     expect(store.size).toBe(0);
+  });
+
+  it.each([["codex", "openai"], ["antigravity", "antigravity-gemini"]] as const)(
+    "checks a separate %s Cloud key independently of a rejected computer key", async (id, native) => {
+      const { store, rowId } = signInVault();
+      const updatedAt = "2026-12-01T00:00:00.000Z";
+      const key = "native-key-summary-" + native;
+      const value = JSON.stringify({ rejectedAt: updatedAt, useWhenSignedOut: false });
+      store.set(rowId("provider_api_key", native), { scope: "all", kind: "provider_api_key", key: native, value: "computer-key", updatedAt });
+      store.set(rowId("integration", key), { scope: "all", kind: "integration", key, value, updatedAt });
+      expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", id, true)).toBe(false);
+      const response = await harness.send(OWNER, "PUT", "/cloud/sign-ins/" + id, { key: "separate-cloud-key" });
+      expect(response.status).toBe(200);
+      expect(JSON.parse(await response.text()).signIns).toContainEqual(expect.objectContaining({ id, eligibleForAutomaticUse: true, rejectedAt: null }));
+      expect(store.get(rowId("integration", key))?.value).toBe(value);
+      expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", id)).toBe(true);
+      // Removing Cloud from the unified scope must also fence the
+      // dedicated key and the integration fallback left by older clients.
+      const primary = store.get(rowId("provider_api_key", native))!;
+      Object.assign(primary, { withheld: true, value: null });
+      const status = await harness.send(OWNER, "GET", "/cloud/sign-ins");
+      expect(JSON.parse(await status.text()).signIns).toContainEqual(expect.objectContaining({
+        id, saved: false, eligibleForAutomaticUse: false, eligibleForExplicitUse: false,
+      }));
+      expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", id, true)).toBe(false);
+      Object.assign(primary, { withheld: false, value: "computer-key" });
+      expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", id)).toBe(true);
+      const cloud = store.get(rowId("integration", key + "#ade-cloud"))!;
+      cloud.value = JSON.stringify({ ...JSON.parse(cloud.value), rejectedAt: updatedAt });
+      expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", id, true)).toBe(false);
+    },
+  );
+
+  it("replaces the original Cloud Codex mirror without retaining its rejected version", async () => {
+    const { store, rowId } = signInVault();
+    const url = "/cloud/sign-ins/codex";
+    expect((await harness.send(OWNER, "PUT", url, { key: "original-codex" })).status).toBe(200);
+    const name = rowId("integration", "native-key-summary-openai");
+    const first = store.get(name)!;
+    const prior = JSON.parse(first.value);
+    first.value = JSON.stringify({ ...prior, rejectedAt: "2026-12-01" });
+    expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", "codex", true)).toBe(false);
+    expect((await harness.send(OWNER, "PUT", url, { key: "replaced-codex" })).status).toBe(200);
+    expect(store.get(rowId("provider_api_key", "openai"))?.value).toBe("replaced-codex");
+    expect(JSON.parse(store.get(name)!.value).keyVersion).not.toBe(prior.keyVersion);
+    expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", "codex")).toBe(true);
   });
 
   it("handles DELETE /cloud/sign-ins/codex honestly across own-shared, cloud-mirrored, and empty vault states", async () => {
@@ -318,6 +405,9 @@ describe("Claude CLI launch sign-in", () => {
           if (url.pathname === "/attention/account/vault/item") {
             const kind = url.searchParams.get("kind") ?? "";
             const key = url.searchParams.get("key") ?? "";
+            if (kind === "provider_api_key" && key === "anthropic") {
+              return Response.json({ ok: true, item: { scope: "all", kind, key, value: "pay-as-you-go" } });
+            }
             if (kind === "provider_api_key" && key === "openai") {
               return new Response(JSON.stringify({
                 ok: true,
@@ -332,11 +422,12 @@ describe("Claude CLI launch sign-in", () => {
     });
     const saved = await hasSavedCloudSignInKey(harness.env, "Bearer test-token", "codex");
     expect(saved).toBe(false);
-    expect(seenHeaders.length).toBeGreaterThanOrEqual(3);
+    expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", "claude")).toBe(true);
+    expect(seenHeaders.length).toBeGreaterThanOrEqual(2);
     expect(seenHeaders.every((entry) => entry.machineKind === "cloud" && entry.vaultWhere === "1")).toBe(true);
   });
 
-  it("refuses switching a non-CLI chat launch to codex unless a Cloud OpenAI API key is saved", async () => {
+  it.each(["claude", "codex"] as const)("checks the %s key and preserves explicit billing on a waiting chat switch", async provider => {
     const chatId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
     const chatPath = "/cloud/launches/" + chatId;
     const made = { id: "chatbox0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
@@ -355,9 +446,32 @@ describe("Claude CLI launch sign-in", () => {
       stages: [{ id: "sign_in", status: "running", detail: "Cursor" }],
     });
     expect(waiting.status).toBe(200);
-    const refused = await harness.send(OWNER, "POST", chatPath + "/model", { provider: "codex", modelId: "gpt-5.4" });
-    expect(refused.status).toBe(400);
-    expect(await refused.json()).toMatchObject({ error: { code: "invalid_model" } });
+    const choice = { provider, modelId: provider === "codex" ? "gpt-5.4" : "claude-opus-5" };
+    const change = (explicit = false) => harness.send(OWNER, "POST", chatPath + "/model",
+      { ...choice, ...(explicit ? { credentialId: "default" } : {}) });
+    expect((await change()).status).toBe(400);
+    const vendor = provider === "codex" ? "openai" : "anthropic";
+    const rejectedAt = "2026-11-01T00:00:00.000Z";
+    let keyRevision = "old";
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: {
+        fetch: async (input: RequestInfo | URL) => {
+          const url = new URL(String(input));
+          const kind = url.searchParams.get("kind");
+          const key = url.searchParams.get("key");
+          const value = key === vendor ? "test-key" : key === "native-key-summary-" + vendor
+            ? JSON.stringify({ useWhenSignedOut: false, rejectedAt, keyRevision: "old" }) : null;
+          return Response.json({ ok: true, item: value ? { scope: "all", kind, key, value, keyRevision } : null });
+        },
+      },
+    });
+    expect((await change(true)).status).toBe(400);
+    keyRevision = "replacement";
+    expect((await change()).status).toBe(400);
+    const switched = await change(true);
+    expect(switched.status).toBe(200);
+    expect(await switched.json()).toMatchObject({ request: { chat: { ...choice, credentialId: "default" } } });
   });
 
   it("switches Claude models on a lane CLI without ending its terminal wait", async () => {
