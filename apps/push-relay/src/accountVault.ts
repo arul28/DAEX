@@ -1046,8 +1046,9 @@ async function readCloudConnections(env: VaultEnv, userId: string, key: CryptoKe
   const refs = await env.DB.prepare(`
     select item_key, updated_at, where_scope from account_vault_items
     where user_id = ? and scope_key = 'all' and item_kind = 'integration'
-      and deleted = 0 and item_key glob ? order by updated_at desc, item_key limit ?
-  `).bind(userId, apiConnectionPrefix + "*", MAX_ITEMS_PER_ACCOUNT).all<Pick<VaultRowRecord, "item_key" | "updated_at" | "where_scope">>();
+      and deleted = 0 and substr(item_key, 1, ?) = ?
+    order by updated_at desc, item_key limit ?
+  `).bind(userId, apiConnectionPrefix.length, apiConnectionPrefix, MAX_ITEMS_PER_ACCOUNT).all<Pick<VaultRowRecord, "item_key" | "updated_at" | "where_scope">>();
   const allowed = refs.results.flatMap(row => {
     const where = storedWhere(row.where_scope);
     if (!where || !whereAllowsMachine(where, null, true)) return [];
@@ -1104,11 +1105,17 @@ async function readAccountConnections(env: VaultEnv, userId: string, id: string 
   const key = await vaultKey(env);
   if (!key) return vaultUnavailable();
   if (cloud) return readCloudConnections(env, userId, key);
-  const rows = await env.DB.prepare(`
-    select ${VAULT_ROW_COLUMNS} from account_vault_items
-    where user_id = ? and scope_key = 'all' and item_kind = 'integration'
-      and deleted = 0 and item_key glob ? order by item_key
-  `).bind(userId, apiConnectionPrefix + (id ?? "*")).all<VaultRowRecord>();
+  const rows = id !== null
+    ? await env.DB.prepare(`
+        select ${VAULT_ROW_COLUMNS} from account_vault_items
+        where user_id = ? and scope_key = 'all' and item_kind = 'integration'
+          and deleted = 0 and item_key = ? order by item_key
+      `).bind(userId, apiConnectionPrefix + id).all<VaultRowRecord>()
+    : await env.DB.prepare(`
+        select ${VAULT_ROW_COLUMNS} from account_vault_items
+        where user_id = ? and scope_key = 'all' and item_kind = 'integration'
+          and deleted = 0 and substr(item_key, 1, ?) = ? order by item_key
+      `).bind(userId, apiConnectionPrefix.length, apiConnectionPrefix).all<VaultRowRecord>();
   const entries = [];
   // Decrypt a bounded batch at a time. A damaged entry must not hide unrelated
   // connections or cause the directory to fall back to a general vault read.
