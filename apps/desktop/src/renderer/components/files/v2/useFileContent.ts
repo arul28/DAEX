@@ -14,6 +14,7 @@ import { accountReadStamp } from "../../../state/accountScopedStorage";
 type CachedFileEntry = {
   content: FileContent;
   bytes: number;
+  revision: number;
 };
 
 /** Small byte-bounded LRU of the initial readFile payload, scoped by `${scopeKey}::${workspaceId}::${path}`. */
@@ -122,13 +123,16 @@ export function primeFileContent(
   workspaceId: string,
   path: string,
   content: FileContent,
+  revision?: number,
 ): void {
   const key = cacheKey(scope, workspaceId, path);
+  const existingRevision = cache.get(key)?.revision ?? 0;
+  const nextRevision = revision ?? existingRevision;
   const bytes = estimateContentBytes(content);
   deleteCacheEntry(key);
   // Don't blow the entire LRU cache for a single payload larger than the budget.
   if (bytes > MAX_CACHE_BYTES) return;
-  cache.set(key, { content, bytes });
+  cache.set(key, { content, bytes, revision: nextRevision });
   totalCachedBytes += bytes;
   while (cache.size > MAX_CACHE || (totalCachedBytes > MAX_CACHE_BYTES && cache.size > 1)) {
     const oldest = cache.keys().next().value;
@@ -137,12 +141,48 @@ export function primeFileContent(
   }
 }
 
-// Mounted hooks subscribe so a save reaches them even when their state came
-// from a forced reload (reloadToken > 0 bypasses the cache) or the LRU entry
-// was evicted.
+// Mounted hooks subscribe so a save or background revalidation reaches them
+// without issuing a duplicate `readFile` round trip.
 const savedTextListeners = new Set<(key: string, text: string) => void>();
+const revalidatedContentListeners = new Set<(key: string, content: FileContent, revision: number) => void>();
 let savedTextVersionSeq = 0;
 const lastSavedByKey = new Map<string, { version: number; text: string }>();
+
+export function getSavedFileTextVersion(
+  scope: PinnedFilesApi | string,
+  workspaceId: string,
+  path: string,
+): number {
+  return lastSavedByKey.get(cacheKey(scope, workspaceId, path))?.version ?? 0;
+}
+
+/**
+ * Apply a background revalidation payload to the cache and any mounted
+ * `useFileContent` subscribers in place (no duplicate `readFile` round trip).
+ * Rejects stale reads when a save completed after `savedVersionAtStart` BEFORE
+ * touching the cache.
+ */
+export function applyRevalidatedFileContent(
+  scope: PinnedFilesApi | string,
+  workspaceId: string,
+  path: string,
+  content: FileContent,
+  savedVersionAtStart: number,
+): { applied: boolean; changed: boolean } {
+  const key = cacheKey(scope, workspaceId, path);
+  const latestSaved = lastSavedByKey.get(key);
+  if ((latestSaved?.version ?? 0) !== savedVersionAtStart) {
+    return { applied: false, changed: false };
+  }
+  const existing = cache.get(key);
+  if (existing && sameFileContent(existing.content, content) && provesUnchanged(content)) {
+    return { applied: true, changed: false };
+  }
+  const nextRevision = (existing?.revision ?? 0) + 1;
+  primeFileContent(scope, workspaceId, path, content, nextRevision);
+  for (const listener of revalidatedContentListeners) listener(key, content, nextRevision);
+  return { applied: true, changed: true };
+}
 
 registerAccountOwnedCache("files: file content cache", () => {
   for (const key of [...cache.keys()]) {
@@ -236,9 +276,9 @@ export function useFileContent(
     const key = cacheKey(scopeKey, workspaceId, path);
     const tag = { key, epoch: accountReadEpoch };
     const isThisFile = (prev: KeyedFileContentState) => prev.key === key && prev.epoch === accountReadEpoch;
-    const cached = reloadToken === 0 ? cache.get(key)?.content : undefined;
-    if (cached) {
-      setState({ status: "ready", content: cached, revision: 0, ...tag });
+    const cachedEntry = reloadToken === 0 ? cache.get(key) : undefined;
+    if (cachedEntry) {
+      setState({ status: "ready", content: cachedEntry.content, revision: cachedEntry.revision, ...tag });
       return;
     }
     const savedVersionAtStart = lastSavedByKey.get(key)?.version ?? 0;
@@ -291,11 +331,22 @@ export function useFileContent(
           : prev
       ));
     };
+    const onRevalidatedContent = (updatedKey: string, content: FileContent, revision: number) => {
+      if (updatedKey !== key) return;
+      setState((prev) => {
+        if (prev.key === key && prev.epoch === accountReadEpoch && prev.status === "ready" && sameFileContent(prev.content, content) && provesUnchanged(content)) {
+          return prev;
+        }
+        return { status: "ready", content, revision: Math.max(revision, prev.status === "ready" ? prev.revision + 1 : revision), key, epoch: accountReadEpoch };
+      });
+    };
     savedTextListeners.add(onSavedText);
+    revalidatedContentListeners.add(onRevalidatedContent);
     return () => {
       savedTextListeners.delete(onSavedText);
+      revalidatedContentListeners.delete(onRevalidatedContent);
     };
-  }, [scopeKey, workspaceId, path]);
+  }, [accountReadEpoch, scopeKey, workspaceId, path]);
 
   // Synchronous cache short-circuit: when the active path changes, the effect
   // hasn't updated `state` yet for the new path. If the content is already
@@ -305,8 +356,8 @@ export function useFileContent(
   if (!path) return state;
   const currentKey = cacheKey(scopeKey, workspaceId, path);
   if (reloadToken === 0) {
-    const cached = cache.get(currentKey)?.content;
-    if (cached) return { status: "ready", content: cached, revision: 0 };
+    const cachedEntry = cache.get(currentKey);
+    if (cachedEntry) return { status: "ready", content: cachedEntry.content, revision: cachedEntry.revision };
   }
   // State left from another file (the effect for this one has not run yet)
   // is never shown as this file's.

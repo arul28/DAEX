@@ -87,6 +87,10 @@ export function useAttachedTerminalShells(
 
   useEffect(() => {
     if (!active || !owner) {
+      // Discarding titles on brief offline/owner clear must also clear
+      // freshness so a reconnect within 5s re-reads instead of staying null.
+      lastReadRef.current = null;
+      detachedWhileParkedRef.current = false;
       setTitlesState(null);
       return undefined;
     }

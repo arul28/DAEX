@@ -24,8 +24,8 @@ const mockLocalStorage = {
 // Must be set before the module is imported so readInitialTheme() works.
 (globalThis as any).window = {
   localStorage: mockLocalStorage,
-  setTimeout: globalThis.setTimeout,
-  clearTimeout: globalThis.clearTimeout,
+  setTimeout: (...args: Parameters<typeof globalThis.setTimeout>) => globalThis.setTimeout(...args),
+  clearTimeout: (...args: Parameters<typeof globalThis.clearTimeout>) => globalThis.clearTimeout(...args),
   ade: {
     app: { getProject: vi.fn(async () => null) },
     lanes: { list: vi.fn(async () => []), listSnapshots: vi.fn(async () => []) },
@@ -621,8 +621,10 @@ describe("appStore", () => {
       expect(useAppStore.getState().crossMachineMetaByMachineId["cloud-gone-1"]?.computerGone).toBe(true);
     });
 
-    it("reports whether cancelPendingLaneStatusRead cancelled a pending stale lane status timer", () => {
+    it("preserves strictest pending lane status threshold across park and blocks late status-less reads after suspend or release", async () => {
       vi.useFakeTimers();
+      const origSnapshots = window.ade.lanes.listSnapshots;
+      const origList = window.ade.lanes.list;
       try {
         const binding = {
           kind: "remote" as const,
@@ -637,15 +639,92 @@ describe("appStore", () => {
           { rootPath: binding.rootPath, displayName: binding.displayName, baseRef: "main" },
           binding,
         );
-        expect(store.getState().cancelPendingLaneStatusRead()).toBe(false);
+        const makeSnap = (id: string) => ({
+          lane: { id, name: id, branch: id, aheadCount: 0, behindCount: 0, uncommittedChanges: 0 },
+          runtime: { bucket: "idle", runningCount: 0, awaitingInputCount: 0, endedCount: 0, sessionCount: 0 },
+          conflictStatus: null,
+          stateSnapshot: null,
+        });
+
+        let statusCalls = 0;
+        let pendingStatuslessResolve: ((rows: unknown[]) => void) | null = null;
+        let phase: "initial" | "new-lane" | "late-suspended" | "late-released" = "initial";
+        (window.ade.lanes.listSnapshots as any) = vi.fn(async (args: { includeStatus?: boolean }) => {
+          if (args?.includeStatus) {
+            statusCalls += 1;
+            return phase === "initial" ? [makeSnap("lane-1")] : [makeSnap("lane-1"), makeSnap("lane-2")];
+          }
+          return [makeSnap("lane-1")];
+        });
+        (window.ade.lanes.list as any) = vi.fn(async (args: { includeStatus?: boolean }) => {
+          if (args?.includeStatus) {
+            statusCalls += 1;
+            return [makeSnap("lane-1").lane, makeSnap("lane-2").lane];
+          }
+          if (phase === "new-lane") {
+            return [makeSnap("lane-1").lane, makeSnap("lane-2").lane];
+          }
+          if (phase === "late-suspended" || phase === "late-released") {
+            return new Promise((resolve) => {
+              pendingStatuslessResolve = resolve;
+            });
+          }
+          return [makeSnap("lane-1").lane];
+        });
+
+        // 1. Fresh measured read stamps laneStatusReadAt (< 30 s old).
+        await store.getState().refreshLanes({ includeStatus: true });
+        expect(statusCalls).toBe(1);
+
+        // 2. Status-less read discovers a brand-new lane -> schedules maxAgeMs: 0.
+        phase = "new-lane";
+        await store.getState().refreshLanes({ includeStatus: false });
+        // Park before the 1.2 s timer fires.
+        expect(store.getState().cancelPendingLaneStatusRead({ suspend: true })).toBe(true);
+        expect(store.getState().cancelPendingLaneStatusRead({ suspend: true })).toBe(false);
+        await vi.advanceTimersByTimeAsync(5_000);
+        // Suspended: nothing fired while parked.
+        expect(statusCalls).toBe(1);
+
+        // 3. Return within 5 s (status is still < 30 s old): strictest maxAgeMs: 0 is preserved!
+        store.getState().resumeLaneStatusReads();
+        // A looser request (default 30 s) must not weaken the preserved 0 ms threshold.
         store.getState().requestLaneStatusRead();
-        expect(store.getState().laneStatusStale).toBe(true);
-        // Parking before the 1.2 s delay cancels the timer and reports true so readGate.noteSkipped() runs.
-        expect(store.getState().cancelPendingLaneStatusRead()).toBe(true);
-        // A second cancel has nothing left to cancel.
-        expect(store.getState().cancelPendingLaneStatusRead()).toBe(false);
+        await vi.advanceTimersByTimeAsync(1_500);
+        expect(statusCalls).toBe(2);
+
+        // 4. Late status-less response lands AFTER park: must NOT schedule while suspended,
+        //    but must record the 0 ms threshold and fire once resumed.
+        phase = "late-suspended";
+        const suspendedRefresh = store.getState().refreshLanes({ includeStatus: false, fresh: true });
+        await Promise.resolve();
+        expect(pendingStatuslessResolve).not.toBeNull();
+        store.getState().cancelPendingLaneStatusRead({ suspend: true });
+        const resolveSuspended = pendingStatuslessResolve!;
+        pendingStatuslessResolve = null;
+        resolveSuspended([makeSnap("lane-1").lane, makeSnap("lane-2").lane, makeSnap("lane-3").lane]);
+        await suspendedRefresh;
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(statusCalls).toBe(2);
+        store.getState().resumeLaneStatusReads();
+        await vi.advanceTimersByTimeAsync(1_500);
+        expect(statusCalls).toBe(3);
+
+        // 5. Late status-less response lands AFTER releaseProjectAppStore: must schedule NOTHING.
+        phase = "late-released";
+        const releasedRefresh = store.getState().refreshLanes({ includeStatus: false, fresh: true });
+        await Promise.resolve();
+        expect(pendingStatuslessResolve).not.toBeNull();
         releaseProjectAppStore(store, binding);
+        const resolveReleased = pendingStatuslessResolve!;
+        pendingStatuslessResolve = null;
+        resolveReleased([makeSnap("lane-1").lane, makeSnap("lane-2").lane, makeSnap("lane-3").lane, makeSnap("lane-4").lane]);
+        await releasedRefresh;
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(statusCalls).toBe(3);
       } finally {
+        window.ade.lanes.listSnapshots = origSnapshots;
+        window.ade.lanes.list = origList;
         vi.useRealTimers();
       }
     });

@@ -2320,7 +2320,8 @@ export type AppState = {
    * show lane status and the branch may have moved.
    */
   requestLaneStatusRead: (options?: { maxAgeMs?: number }) => void;
-  cancelPendingLaneStatusRead: () => boolean;
+  cancelPendingLaneStatusRead: (options?: { suspend?: boolean; release?: boolean }) => boolean;
+  resumeLaneStatusReads: () => void;
   openRepo: () => Promise<ProjectInfo | null>;
   /**
    * Opens a folder of this computer in front. `carryWorkView`: the same tab
@@ -2660,7 +2661,9 @@ function clearStaleLanesLoadErrorForLocalRoot(rootPath: string): void {
   }
 }
 
-const createAppState: StateCreator<AppState> = (set, get) => {
+const _reattachSurfaceStore = new WeakMap<AppStoreApi, () => void>();
+
+const createAppState: StateCreator<AppState> = (set, get, api) => {
   // The sync stamps of reads that published nothing (`CROSS_MACHINE_SYNC_STAMP_PUBLISH_MS`),
   // so the next publish of that machine's slice carries when it was really last read.
   const unpublishedSyncStamps = new Map<string, { lastSyncedAtMs: number | null; lanesSyncedAtMs: number | null }>();
@@ -2734,6 +2737,22 @@ const createAppState: StateCreator<AppState> = (set, get) => {
    * re-read is never swallowed by a timer armed for the default window.
    */
   let laneStatusReadThresholdMs = LANE_STATUS_MAX_AGE_MS;
+  /**
+   * Parked surface: do not arm status-read timers while hidden, but remember
+   * the strictest threshold requested (e.g. `maxAgeMs: 0` for newly discovered
+   * lanes) so returning resumes with that threshold instead of dropping it.
+   */
+  let laneStatusReadsSuspended = false;
+  /**
+   * Released/evicted surface: never arm timers or process late status-less
+   * responses after teardown.
+   */
+  let laneStatusReadsReleased = false;
+  let suspendedLaneStatusThresholdMs: number | null = null;
+  let laneStatusRequestSeq = 0;
+  _reattachSurfaceStore.set(api, () => {
+    laneStatusReadsReleased = false;
+  });
 
   const laneStatusAgeMs = (projectKey: string | null): number => {
     const atMs = laneStatusReadAt.get(projectKey);
@@ -2741,12 +2760,20 @@ const createAppState: StateCreator<AppState> = (set, get) => {
   };
 
   const scheduleLaneStatusRead = (maxAgeMs: number) => {
+    if (laneStatusReadsReleased) return;
     const projectKey = normalizeProjectKey(selectActiveProjectStateKey(get()));
     if (!projectKey || laneStatusAgeMs(projectKey) < maxAgeMs) return;
+    ++laneStatusRequestSeq;
     // Numbers older than the window are not current while this read is out.
     // A read asked for sooner (History reload) leaves fresh numbers fresh.
     if (laneStatusAgeMs(projectKey) >= LANE_STATUS_MAX_AGE_MS && !get().laneStatusStale) {
       set({ laneStatusStale: true });
+    }
+    if (laneStatusReadsSuspended) {
+      suspendedLaneStatusThresholdMs = suspendedLaneStatusThresholdMs == null
+        ? maxAgeMs
+        : Math.min(suspendedLaneStatusThresholdMs, maxAgeMs);
+      return;
     }
     if (laneStatusReadTimer != null) {
       laneStatusReadThresholdMs = Math.min(laneStatusReadThresholdMs, maxAgeMs);
@@ -2755,6 +2782,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     laneStatusReadThresholdMs = maxAgeMs;
     laneStatusReadTimer = window.setTimeout(() => {
       laneStatusReadTimer = null;
+      if (laneStatusReadsReleased || laneStatusReadsSuspended) return;
       const threshold = laneStatusReadThresholdMs;
       const currentKey = normalizeProjectKey(selectActiveProjectStateKey(get()));
       if (!currentKey || laneStatusAgeMs(currentKey) < threshold) return;
@@ -2765,12 +2793,20 @@ const createAppState: StateCreator<AppState> = (set, get) => {
   };
 
   const scheduleProjectHydration = () => {
+    if (laneStatusReadsReleased) return;
+    if (laneStatusReadsSuspended) {
+      suspendedLaneStatusThresholdMs = suspendedLaneStatusThresholdMs == null
+        ? LANE_STATUS_MAX_AGE_MS
+        : Math.min(suspendedLaneStatusThresholdMs, LANE_STATUS_MAX_AGE_MS);
+      return;
+    }
     if (warmupTimer != null) {
       window.clearTimeout(warmupTimer);
     }
     const delay = Math.max(1_200, 1_800);
     warmupTimer = window.setTimeout(() => {
       warmupTimer = null;
+      if (laneStatusReadsReleased || laneStatusReadsSuspended) return;
       // A git status read of every lane, only when this project's status is
       // older than the freshness window. The status-less read the switch
       // started has already asked for one when its numbers were stale.
@@ -3915,6 +3951,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       activeLaneRefreshProjectKey = requestedProjectKey;
       const token = ++laneRefreshVersion;
       activeLaneRefreshToken = token;
+      const statusRequestSeqAtStart = laneStatusRequestSeq;
       const previousLanesById = new Map(get().lanes.map((lane) => [lane.id, lane] as const));
       const previousSnapshotsById = new Map(get().laneSnapshots.map((snapshot) => [snapshot.lane.id, snapshot] as const));
       const snapshotArgs = {
@@ -3944,7 +3981,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       const statusUnknownForSomeLane = !currentRequest.includeStatus
         && rawLanes.some((lane) => !previousLanesById.has(lane.id) && !previousSnapshotsById.has(lane.id));
       // Discard stale response: a newer refresh was issued while this one was in-flight
-      if (token !== laneRefreshVersion) {
+      if (laneStatusReadsReleased || token !== laneRefreshVersion) {
         return;
       }
       const projectKey = normalizeProjectKey(selectActiveProjectStateKey(get()));
@@ -4074,6 +4111,13 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       });
       if (currentRequest.includeStatus) {
         laneStatusReadAt.set(requestedProjectKey, Date.now());
+        if (laneStatusRequestSeq === statusRequestSeqAtStart) {
+          suspendedLaneStatusThresholdMs = null;
+          if (laneStatusReadTimer != null) {
+            window.clearTimeout(laneStatusReadTimer);
+            laneStatusReadTimer = null;
+          }
+        }
       } else {
         // This read carried the previous status forward (or the brain's 0/0
         // placeholder when there was none). Measure it unless that was recent.
@@ -4231,19 +4275,46 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     scheduleLaneStatusRead(Math.max(0, options?.maxAgeMs ?? LANE_STATUS_MAX_AGE_MS));
   },
 
-  cancelPendingLaneStatusRead: () => {
+  cancelPendingLaneStatusRead: (options) => {
     let cancelled = false;
+    let cancelledThreshold: number | null = null;
     if (laneStatusReadTimer != null) {
       window.clearTimeout(laneStatusReadTimer);
       laneStatusReadTimer = null;
+      cancelledThreshold = laneStatusReadThresholdMs;
       cancelled = true;
     }
     if (warmupTimer != null) {
       window.clearTimeout(warmupTimer);
       warmupTimer = null;
+      cancelledThreshold = cancelledThreshold == null
+        ? LANE_STATUS_MAX_AGE_MS
+        : Math.min(cancelledThreshold, LANE_STATUS_MAX_AGE_MS);
       cancelled = true;
     }
+    if (options?.release) {
+      laneStatusReadsReleased = true;
+      laneStatusReadsSuspended = true;
+      suspendedLaneStatusThresholdMs = null;
+    } else if (options?.suspend) {
+      laneStatusReadsSuspended = true;
+      if (cancelledThreshold != null) {
+        suspendedLaneStatusThresholdMs = suspendedLaneStatusThresholdMs == null
+          ? cancelledThreshold
+          : Math.min(suspendedLaneStatusThresholdMs, cancelledThreshold);
+      }
+    }
     return cancelled;
+  },
+
+  resumeLaneStatusReads: () => {
+    if (laneStatusReadsReleased) return;
+    laneStatusReadsSuspended = false;
+    if (suspendedLaneStatusThresholdMs != null) {
+      const pendingThreshold = suspendedLaneStatusThresholdMs;
+      suspendedLaneStatusThresholdMs = null;
+      scheduleLaneStatusRead(pendingThreshold);
+    }
   },
 
   refreshProviderMode: async () => {
@@ -5292,6 +5363,7 @@ function openSurfaceStores(): AppStoreApi[] {
 export function registerProjectSurfaceStore(projectKey: string, store: AppStoreApi): void {
   const key = normalizeProjectKey(projectKey);
   if (!key) return;
+  _reattachSurfaceStore.get(store)?.();
   // It comes in front again: its old place goes first, so no store covers itself.
   unregisterProjectSurfaceStore(key, store);
   const covered = _projectSurfaceStores.get(key);
@@ -5472,7 +5544,7 @@ export function releaseProjectAppStore(
   store: AppStoreApi,
   binding: OpenProjectBinding,
 ): void {
-  store.getState().cancelPendingLaneStatusRead();
+  store.getState().cancelPendingLaneStatusRead({ release: true });
   unregisterProjectSurfaceStore(projectStateKeyForBinding(binding), store);
 }
 

@@ -321,7 +321,9 @@ import {
   createProjectAppStore,
   hasKnownProjectInfo,
   hydrateProjectAppStore,
+  projectStateKeyForBinding,
   projectSurfacePreferences,
+  registerProjectSurfaceStore,
   releaseProjectAppStore,
   retainProjectAppStoreState,
   selectActiveProjectRoot,
@@ -897,7 +899,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
           >
             <PageErrorBoundary active={workShown}>
               <React.Suspense fallback={<div className="h-full w-full bg-bg" role="status" aria-label="Loading Work" />}>
-                <ProjectSidebarHold held={heldWork} onShowPage={showHeldPage}>
+                <ProjectSidebarHold held={active && heldWork} onShowPage={showHeldPage}>
                   <CloudViewsShownContext.Provider value={workShown}>
                     <ProjectPageShownContext.Provider value={workShown}>
                       <TerminalsPage
@@ -936,7 +938,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
           >
             <PageErrorBoundary active={lanesShown}>
               <React.Suspense fallback={LazyFallback}>
-                <ProjectSidebarHold held={heldLanes} onShowPage={showHeldPage}>
+                <ProjectSidebarHold held={active && heldLanes} onShowPage={showHeldPage}>
                   <CloudViewsShownContext.Provider value={lanesShown}>
                     <ProjectPageScope shown={lanesShown}>
                       <LanesPage active={lanesShown} />
@@ -949,7 +951,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
         } />
       </Routes>
     </ProjectSurfaceRouterScope>
-  ) : null), [heldLanes, isLanesRoute, lanesShown, shouldRenderLanes, showHeldPage, visibleLanesRoute]);
+  ) : null), [active, heldLanes, isLanesRoute, lanesShown, shouldRenderLanes, showHeldPage, visibleLanesRoute]);
 
   return (
     <ProjectSidebarSlotProvider>
@@ -968,7 +970,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
                 className="ade-project-page h-full min-h-0 w-full"
                 {...parkedSurfaceProps(overlayOpen)}
               >
-                <ProjectSidebarHold held={overlayOpen}>
+                <ProjectSidebarHold held={active && overlayOpen}>
                   <ProjectPageScope shown={pageActive}>
                   <Routes location={pageLocation ?? undefined}>
                     <Route path="/" element={<Navigate to="/work" replace />} />
@@ -1179,6 +1181,16 @@ const ProjectSurface = React.memo(function ProjectSurface({
   const showReadsRef = React.useRef({ store, remote: projectBinding.kind === "remote" });
   showReadsRef.current = { store, remote: projectBinding.kind === "remote" };
   React.useEffect(() => {
+    if (active) {
+      store.getState().resumeLaneStatusReads();
+      return;
+    }
+    if (store.getState().cancelPendingLaneStatusRead({ suspend: true })) {
+      readGate.noteSkipped();
+    }
+  }, [active, readGate, store]);
+
+  React.useEffect(() => {
     if (!readGate.shownRef.current) return;
     const { store: surfaceStore, remote } = showReadsRef.current;
     const state = surfaceStore.getState();
@@ -1192,12 +1204,6 @@ const ProjectSurface = React.memo(function ProjectSurface({
     void state.refreshKeybindings().catch(() => {});
     void state.refreshProviderMode().catch(() => {});
   }, [readGate.epoch, readGate.shownRef]);
-
-  React.useEffect(() => {
-    if (!active && store.getState().cancelPendingLaneStatusRead()) {
-      readGate.noteSkipped();
-    }
-  }, [active, readGate, store]);
 
   useParkedSurfaceFocus(surfaceRef, !active);
 
@@ -1583,24 +1589,39 @@ function ProjectTabHost() {
     }
   }, [mountedProjects, projectEntries]);
 
+  const activeSurfaceKeyRef = React.useRef<string | null>(activeSurfaceKey);
+  activeSurfaceKeyRef.current = activeSurfaceKey;
+  const releasedHostStoresRef = React.useRef(false);
   React.useEffect(() => {
     const stores = storesRef.current;
     const bindings = bindingsRef.current;
     const filesCacheKeys = filesCacheKeysRef.current;
+    if (releasedHostStoresRef.current) {
+      // React Strict Mode remount: re-register the still-mounted surface stores
+      // that our simulated unmount cleanup released, and resume the front one.
+      releasedHostStoresRef.current = false;
+      for (const [key, store] of stores.entries()) {
+        const binding = bindings.get(key);
+        if (!binding) continue;
+        registerProjectSurfaceStore(projectStateKeyForBinding(binding), store);
+        if (key === activeSurfaceKeyRef.current) {
+          store.getState().resumeLaneStatusReads();
+          store.getState().requestLaneStatusRead();
+        }
+      }
+    }
     return () => {
       // Tear down every mounted project surface store and files cache when the
       // host unmounts (sign-out, LaunchGate swap, or account switch remount) so
       // module-level registries never retain another account's warm surfaces.
+      releasedHostStoresRef.current = true;
       for (const [key, store] of stores.entries()) {
         const binding = bindings.get(key);
         if (binding) releaseProjectAppStore(store, binding);
       }
-      stores.clear();
-      bindings.clear();
       for (const cacheKey of filesCacheKeys.values()) {
         releaseFilesProjectCaches(cacheKey);
       }
-      filesCacheKeys.clear();
     };
   }, []);
 

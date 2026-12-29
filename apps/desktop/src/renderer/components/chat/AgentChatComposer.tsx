@@ -354,6 +354,7 @@ import { countCommentsForNextSend } from "./threadCommentsSend";
 import { PaneTooltip } from "../ui/PaneTooltip";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { VoiceDictationButton } from "./VoiceDictationButton";
 import { DictationDune } from "../ui/dictation-dune";
 import { openChatInWork } from "../../lib/workSessionRequests";
@@ -2079,10 +2080,15 @@ function ActiveTurnSendIcon({ mode, size = 14 }: { mode: ActiveTurnSendMode; siz
 }
 
 function useComposerSplitMenu(menuSelector: string) {
+  const pageShown = useProjectPageShown();
   const [menuOpen, setMenuOpen] = useState(false);
   const caretRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!pageShown) setMenuOpen(false);
+  }, [pageShown]);
+  const visibleMenuOpen = pageShown && menuOpen;
+  useEffect(() => {
+    if (!visibleMenuOpen) return;
     const handleDown = (event: MouseEvent) => {
       const target = event.target as Element | null;
       if (caretRef.current?.contains(target as Node)) return;
@@ -2098,8 +2104,8 @@ function useComposerSplitMenu(menuSelector: string) {
       window.removeEventListener("mousedown", handleDown);
       window.removeEventListener("keydown", handleKey);
     };
-  }, [menuOpen, menuSelector]);
-  return { caretRef, menuOpen, setMenuOpen };
+  }, [menuSelector, visibleMenuOpen]);
+  return { caretRef, menuOpen: visibleMenuOpen, setMenuOpen };
 }
 
 /** A composer menu whose top edge would land closer than this to the window's top opens below its anchor instead. */
@@ -2634,6 +2640,7 @@ function AgentChatComposerImpl({
   layoutVariant = "standard",
   composerMaxHeightPx = null,
   isActive = false,
+  isVisible = true,
   shouldAutofocus = isActive,
   caretToEndRequest = 0,
   focusRequest = 0,
@@ -2875,6 +2882,8 @@ function AgentChatComposerImpl({
   layoutVariant?: "standard" | "grid-tile";
   composerMaxHeightPx?: number | null;
   isActive?: boolean;
+  /** False while this composer is parked behind another project or open chat. */
+  isVisible?: boolean;
   shouldAutofocus?: boolean;
   /**
    * Bumped when something outside the composer adds to the draft for the user
@@ -3769,6 +3778,8 @@ function AgentChatComposerImpl({
 
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const composerPageShown = useProjectPageShown();
+  const composerVisible = composerPageShown && isVisible;
   const attachmentTrayRef = useRef<HTMLDivElement | null>(null);
   const composerFooterRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -3779,6 +3790,14 @@ function AgentChatComposerImpl({
   useEffect(() => {
     setMachineChipPopover(null);
   }, [draft, setMachineChipPopover]);
+  // Dismiss body-portaled transient popovers when parked so a hidden project's
+  // scheduled-send menu can never stay actionable over another project (draft stays).
+  useEffect(() => {
+    if (composerVisible) return;
+    setScheduleRequest(null);
+    setAttachmentPickerOpen(false);
+    setMachineChipPopover(null);
+  }, [composerVisible, setMachineChipPopover]);
   const richSelectionRef = useRef<Range | null>(null);
   const richInitializedRef = useRef(false);
   // Which DOM node the editor was last seeded into. The editor has two homes —
@@ -11303,7 +11322,7 @@ function AgentChatComposerImpl({
             onRequestSchedule={scheduledSendContext ? openDraftSchedule : undefined}
           /> : null}
 
-          {scheduleRequest && scheduledSendContext ? (() => {
+          {composerVisible && scheduleRequest && scheduledSendContext ? (() => {
             // Anchored to this composer's own send caret (never a global query
             // that could hit an earlier parked project surface).
             const footer = composerFooterRef.current;

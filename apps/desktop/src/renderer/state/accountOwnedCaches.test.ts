@@ -305,4 +305,55 @@ describe("persisted lane cache of another machine's copy", () => {
   ])("$name", async ({ run }) => {
     await run();
   });
+
+  it("rejects stale file revalidation before cache publication after a newer save and clears on account change", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    (await import("./accountScopedStorage")).accountScope();
+    publishAccountStatus(status("user-a"));
+    const fc = await import("../components/files/v2/useFileContent");
+    const scope = `${REMOTE_KEY}::/repo`;
+    const base = {
+      path: "notes.txt",
+      content: "v1-initial",
+      size: 10,
+      truncated: false,
+      isBinary: false,
+      encoding: "utf-8" as const,
+      languageId: "plaintext",
+      nextOffset: null,
+    };
+    fc.primeFileContent(scope, "ws-1", "notes.txt", base);
+    const savedBefore = fc.getSavedFileTextVersion(scope, "ws-1", "notes.txt");
+    // User edits & saves while delayed revalidation read is in flight.
+    fc.updateCachedFileContentText(scope, "ws-1", "notes.txt", "v2-saved-by-user");
+    expect(fc.getSavedFileTextVersion(scope, "ws-1", "notes.txt")).toBeGreaterThan(savedBefore);
+
+    // Delayed pre-save revalidation lands: must be rejected BEFORE primeFileContent.
+    const staleRes = fc.applyRevalidatedFileContent(
+      scope,
+      "ws-1",
+      "notes.txt",
+      { ...base, content: "v1-stale-from-disk", size: 18 },
+      savedBefore,
+    );
+    expect(staleRes.applied).toBe(false);
+    expect(fc.getCachedFileContent(scope, "ws-1", "notes.txt")?.content).toBe("v2-saved-by-user");
+
+    // A fresh revalidation started AFTER the save applies cleanly.
+    const savedAfter = fc.getSavedFileTextVersion(scope, "ws-1", "notes.txt");
+    const freshRes = fc.applyRevalidatedFileContent(
+      scope,
+      "ws-1",
+      "notes.txt",
+      { ...base, content: "v3-external-after-save", size: 22 },
+      savedAfter,
+    );
+    expect(freshRes).toEqual({ applied: true, changed: true });
+    expect(fc.getCachedFileContent(scope, "ws-1", "notes.txt")?.content).toBe("v3-external-after-save");
+
+    // Account switch drops the remote file cache entry.
+    publishAccountStatus(status("user-b"));
+    expect(fc.getCachedFileContent(scope, "ws-1", "notes.txt")).toBeNull();
+  });
 });
