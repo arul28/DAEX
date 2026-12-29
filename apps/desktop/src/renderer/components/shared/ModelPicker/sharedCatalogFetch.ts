@@ -17,10 +17,11 @@ import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
 import type { AgentChatModelCatalogRefreshProvider, OpenProjectBinding } from "../../../../shared/types";
 import { MODEL_CATALOG_REFRESH_PROVIDERS } from "../../../../shared/types/chat";
 import { getAiStatusCached } from "../../../lib/aiDiscoveryCache";
-import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
+import { accountReadStamp, accountScopeGeneration, isAccountReadCurrent } from "../../../state/accountScopedStorage";
 import { noteLiveCloudComputerCatalog } from "../../../state/cloudComputerModels";
 import { requestModelCatalog } from "./modelCatalog";
 import {
+  beginRuntimeCatalogRead,
   clearRuntimeCatalogRequest,
   getRuntimeCatalogRequest,
   invalidateRuntimeCatalogScope,
@@ -75,14 +76,20 @@ export async function fetchSharedRuntimeCatalog(
   // The account answers this pin, not a computer: there is no catalog to read.
   if (!isPersonalChatCatalogScopeKey(scopeKey) && isAccountAnsweredPin(pin)) return { status: "unavailable" };
 
-  // A read started before the machine's last change is not joined: its
-  // answer may predate the change (`rememberRuntimeCatalog` drops it).
+  // A read started before the machine's last change or under an earlier account
+  // is never joined: its answer may predate the change (`rememberRuntimeCatalog`
+  // and the account-stamp guard below drop it).
+  const readStamp = accountReadStamp();
   const invalidationGeneration = runtimeCatalogScopeInvalidationGeneration(scopeKey);
-  const requestKey = `${scopeKey}|${mode}:${refreshProvider ?? "all"}:${cursorSource ?? "all"}${userRefresh ? ":user" : ""}#${invalidationGeneration}`;
+  const requestKey = `${scopeKey}|${mode}:${refreshProvider ?? "all"}:${cursorSource ?? "all"}${userRefresh ? ":user" : ""}#${invalidationGeneration}@${accountScopeGeneration()}`;
   const existing = getRuntimeCatalogRequest(requestKey);
-  if (existing) return await existing;
+  if (existing) {
+    const joined = await existing;
+    return isAccountReadCurrent(readStamp) ? joined : { status: "error" };
+  }
 
   const scopeSerial = reserveRuntimeCatalogScope(scopeKey);
+  const readSeq = beginRuntimeCatalogRead(scopeKey);
   noteRuntimeCatalogScopePin(scopeKey, pin);
   const fetchArgs = {
     mode,
@@ -96,7 +103,10 @@ export async function fetchSharedRuntimeCatalog(
         catalogScopeKey: scopeKey,
         ...(pin ? { pin } : {}),
       });
-      const visible = rememberRuntimeCatalog(next, { ...fetchArgs, scopeKey, scopeSerial, invalidationGeneration });
+      // Reject responses that outlived an account change (preserving initial
+      // unknown -> known account hydration via `isAccountReadCurrent`).
+      if (!isAccountReadCurrent(readStamp)) return { status: "error" };
+      const visible = rememberRuntimeCatalog(next, { ...fetchArgs, scopeKey, scopeSerial, invalidationGeneration, readSeq });
       noteLiveCloudComputerCatalog(pin, visible, { askedAll: mode === "force" && !refreshProvider });
       return { status: "ok", catalog: visible };
     } catch {

@@ -359,14 +359,26 @@ show first, but the machine is always asked behind it.
   project switch on the same socket refreshes only the project it opens, once
   and before the switch resolves; the other projects' adapters stay quiet. Real
   hints and reconnects still reach every adapter.
-- **Chats**: a chat opens on a 128 KiB tail; older pages load on demand. At most
-  eight chat streams. The host holds live events while it captures a
-  `chat_subscribe` snapshot, so none arrive early or get lost.
-- **Opening a chat** follows it first and reads its history second. The
-  snapshot of that first follow is 16 KiB, because the read brings the same
-  rows. The computer answers both at the same time, so the page compares them:
-  a snapshot that starts after the read's last row gets the full 128 KiB one.
-  So does a read that fails, and a reconnect that cannot resume.
+- **Chats**: a chat opens on a 48 KiB tail (work and personal chats alike);
+  older pages load on demand (512 KiB per page). At most eight chat streams.
+  The host holds live events while it captures a `chat_subscribe` snapshot, so
+  none arrive early or get lost.
+- **Opening a chat** sends its authoritative history read (`chat.openBundle` or
+  `chat.getChatEventHistory`) synchronously before `chat_subscribe` so history
+  lands first on the downstream pipe while still overlapping in 1 RTT. The
+  first follow asks for a 16 KiB snapshot (4 KiB on `afterOffset` delta
+  resumes) and holds it while active reads are in flight, flushing held rows
+  ahead of any arriving live event and filtering only against the minimum
+  `historyEnd` across overlapping reads (treating empty or unnumbered-only pane
+  reads as `0`). Identical `threadComments` lists are suppressed, while
+  differing lists converge via the newer snapshot (or an authoritative
+  `chat.listThreadComments` check when the snapshot arrived before
+  `chat.openBundle` settled). Held payloads are dropped on replace, eviction,
+  project switch, or disposal, and empty first snapshots never swallow a
+  subsequent non-resumed reconnect. A snapshot whose first non-approval row
+  starts after the read's last row, any failed read in the burst, or a
+  reconnect that cannot resume still gets the full 128 KiB snapshot.
+  Metadata-only `chat.getSummary` reads never open a chat stream.
 - **Terminals**: recovery by byte offset; a full snapshot replaces the buffer.
 - **Activity** reads the push relay directly (`adapter/attention.ts`), fenced to
   the snapshot owner.

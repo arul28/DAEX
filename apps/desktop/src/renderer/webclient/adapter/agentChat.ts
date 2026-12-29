@@ -82,8 +82,9 @@ const WEB_CHAT_INITIAL_SNAPSHOT_MAX_BYTES = 128 * 1024;
 // The snapshot of a chat whose history is read right after: that read brings
 // the rows, so this only has to cover rows written while both are answered.
 const WEB_CHAT_OPENING_SNAPSHOT_MAX_BYTES = 16 * 1024;
+const WEB_CHAT_RESUME_SNAPSHOT_MAX_BYTES = 4 * 1024;
 const WEB_CHAT_INITIAL_HISTORY_MAX_EVENTS = 512;
-const WEB_CHAT_INITIAL_HISTORY_MAX_BYTES = 128 * 1024;
+const WEB_CHAT_INITIAL_HISTORY_MAX_BYTES = 48 * 1024;
 // Every older page is one round trip over the relay, and the renderer walks a
 // long chat to its head one page at a time. The renderer asks for 256 KB, so
 // the web client sends 512 KB pages whatever it asks for: a 2.7 MB chat takes
@@ -91,8 +92,47 @@ const WEB_CHAT_INITIAL_HISTORY_MAX_BYTES = 128 * 1024;
 const WEB_CHAT_HISTORY_PAGE_BYTES = 512 * 1024;
 const WEB_CHAT_PROJECT_SUBSCRIPTION_LIMIT = 8;
 
-/** An opened chat: the first row of its small snapshot, and the last row that its history read brought. */
-type ChatOpening = { snapshotStart: number | null; historyEnd: number | null };
+type HeldSnapshotComments = {
+  sessionId: string;
+  timestamp: string;
+  threadComments: ChatThreadComment[];
+};
+
+/**
+ * An opened chat: coordinates the authoritative history read with its
+ * companion small `chat_subscribe` snapshot so the snapshot neither races ahead
+ * of `chat.openBundle` on the downstream pipe nor emits duplicate rows or a
+ * redundant `session_meta_updated` when both carry identical `threadComments`.
+ * Tracks active concurrent reads, empty-snapshot arrival, live comment updates,
+ * and boundary aborts (replace / evict / projectBoundary / dispose).
+ */
+type ChatOpening = {
+  snapshotStart: number | null;
+  historyEnd: number | null;
+  activeReads: number;
+  burstHadFailure: boolean;
+  readStartedBeforeFollow: boolean;
+  initialSnapshotSeen: boolean;
+  initialSnapshotHandled: boolean;
+  aborted: boolean;
+  sawLiveThreadComments: boolean;
+  bundledComments: ChatThreadComment[] | undefined;
+  heldEvents: SyncChatEventPayload[];
+  heldThreadComments: HeldSnapshotComments | null;
+};
+
+function sameThreadCommentLists(
+  a: readonly ChatThreadComment[] | undefined,
+  b: readonly ChatThreadComment[] | undefined,
+): boolean {
+  if (!a || !b) return false;
+  if (a.length !== b.length) return false;
+  if (a.length === 0) return true;
+  for (let i = 0; i < a.length; i += 1) {
+    if (JSON.stringify(a[i]) !== JSON.stringify(b[i])) return false;
+  }
+  return true;
+}
 
 /**
  * Chat writes that leave the session list as it is. Any other write can change
@@ -164,9 +204,103 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     events.emit("agentChatEvent", payload);
   }
 
+  function abortFollow(unsubscribe: (() => void) | undefined): void {
+    if (!unsubscribe) return;
+    const opening = smallFollows.get(unsubscribe);
+    if (!opening) return;
+    opening.aborted = true;
+    opening.heldEvents = [];
+    opening.heldThreadComments = null;
+  }
+
+  function emitSnapshotThreadComments(
+    fallbackSessionId: string,
+    snapshotSessionId: string,
+    timestamp: string,
+    threadComments: ChatThreadComment[],
+  ): void {
+    events.emit("agentChatEvent", {
+      sessionId: snapshotSessionId || fallbackSessionId,
+      timestamp,
+      event: {
+        type: "session_meta_updated",
+        threadComments,
+      },
+    });
+  }
+
+  /**
+   * When an opening snapshot arrived while `openBundle` was still in flight AND
+   * their `threadComments` differ, ordering between the two reads on the host
+   * can be ambiguous (e.g., another device added or removed the last comment
+   * mid-open, or a host processed subscribe before openBundle). Ask the host
+   * for the authoritative comment list once so neither ordering can drop a
+   * comment or resurrect a deleted one; fall back to the snapshot when the host
+   * lacks `chat.listThreadComments` and openBundle went out first.
+   */
+  function reconcileOpeningThreadComments(
+    sessionId: string,
+    follow: () => void,
+    opening: ChatOpening,
+    heldComments: HeldSnapshotComments,
+  ): void {
+    const isStillActive = () => (
+      !disposed
+      && !opening.aborted
+      && !opening.sawLiveThreadComments
+      && chatSubscriptions.get(sessionId) === follow
+    );
+    if (!isStillActive()) return;
+    if (!commands.hasAction("chat.listThreadComments")) {
+      if (opening.readStartedBeforeFollow) {
+        emitSnapshotThreadComments(
+          sessionId,
+          heldComments.sessionId,
+          heldComments.timestamp,
+          heldComments.threadComments,
+        );
+      }
+      return;
+    }
+    void commands.call<unknown>(
+      "chat.listThreadComments",
+      { sessionId },
+      { fallback: null, authoritative: true, retainLastRead: false },
+    ).then((fresh) => {
+      if (!isStillActive()) return;
+      if (Array.isArray(fresh)) {
+        if (!sameThreadCommentLists(opening.bundledComments, fresh as ChatThreadComment[])) {
+          emitSnapshotThreadComments(
+            sessionId,
+            heldComments.sessionId,
+            new Date().toISOString(),
+            fresh as ChatThreadComment[],
+          );
+        }
+        return;
+      }
+      if (opening.readStartedBeforeFollow) {
+        emitSnapshotThreadComments(
+          sessionId,
+          heldComments.sessionId,
+          heldComments.timestamp,
+          heldComments.threadComments,
+        );
+      }
+    }).catch(() => {
+      if (!isStillActive() || !opening.readStartedBeforeFollow) return;
+      emitSnapshotThreadComments(
+        sessionId,
+        heldComments.sessionId,
+        heldComments.timestamp,
+        heldComments.threadComments,
+      );
+    });
+  }
+
   function ensureChatSubscription(
     sessionId: string | null | undefined,
-    options: { visible?: boolean; historyFollows?: boolean } = {},
+    options: { visible?: boolean; historyFollows?: boolean; resumeDelta?: boolean } = {},
   ): void {
     if (!sessionId) return;
     if (options.visible) visibleSessionId = sessionId;
@@ -181,12 +315,18 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       }
       // Client retired this stream during an in-place project switch; drop the
       // stale entry so we re-subscribe when returning to the project.
+      abortFollow(existingUnsubscribe);
       chatSubscriptions.delete(sessionId);
     }
-    followChat(sessionId, options.historyFollows ? { firstMaxBytes: WEB_CHAT_OPENING_SNAPSHOT_MAX_BYTES } : {});
+    const firstMaxBytes = options.historyFollows
+      ? (options.resumeDelta ? WEB_CHAT_RESUME_SNAPSHOT_MAX_BYTES : WEB_CHAT_OPENING_SNAPSHOT_MAX_BYTES)
+      : undefined;
+    followChat(sessionId, firstMaxBytes ? { firstMaxBytes } : {});
   }
 
   function followChat(sessionId: string, first: { firstMaxBytes?: number; fromStart?: boolean }): void {
+    const replaced = chatSubscriptions.get(sessionId);
+    if (replaced) abortFollow(replaced);
     chatSubscriptions.delete(sessionId);
     while (chatSubscriptions.size >= WEB_CHAT_PROJECT_SUBSCRIPTION_LIMIT) {
       const oldest = [...chatSubscriptions.entries()].find(([candidateId]) => (
@@ -195,16 +335,33 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       // Preserve the hard bound even if future pinning rules ever make every
       // resident stream ineligible for eviction.
       if (!oldest) return;
+      abortFollow(oldest[1]);
       chatSubscriptions.delete(oldest[0]);
       oldest[1]();
     }
-    const opening: ChatOpening | null = first.firstMaxBytes ? { snapshotStart: null, historyEnd: null } : null;
+    const opening: ChatOpening | null = first.firstMaxBytes
+      ? {
+          snapshotStart: null,
+          historyEnd: null,
+          activeReads: 0,
+          burstHadFailure: false,
+          readStartedBeforeFollow: true,
+          initialSnapshotSeen: false,
+          initialSnapshotHandled: false,
+          aborted: false,
+          sawLiveThreadComments: false,
+          bundledComments: undefined,
+          heldEvents: [],
+          heldThreadComments: null,
+        }
+      : null;
     const boundProjectId = state.getProjectId();
     const activeProjectId = client.getStatus().activeProjectId;
     const explicitProjectId = boundProjectId && activeProjectId && boundProjectId !== activeProjectId
       ? boundProjectId
       : undefined;
-    const unsubscribe = client.subscribeChat(
+    let unsubscribe: () => void = () => {};
+    unsubscribe = client.subscribeChat(
       sessionId,
       {
         maxBytes: WEB_CHAT_INITIAL_SNAPSHOT_MAX_BYTES,
@@ -217,27 +374,98 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         // emitChatEvent removes overlap with already-delivered live rows; the
         // renderer's history merge preserves chronological transcript order.
         snapshot: (snapshot) => {
+          if (disposed || opening?.aborted) return;
+          if (opening && !opening.initialSnapshotHandled && !snapshot.resumed) {
+            if (chatSubscriptions.get(sessionId) !== unsubscribe) {
+              opening.aborted = true;
+              opening.heldEvents = [];
+              opening.heldThreadComments = null;
+              return;
+            }
+            if (opening.initialSnapshotSeen) {
+              // A second non-resumed snapshot arrived before the opening read
+              // finished (disconnect + reconnect): drop the stale held first
+              // snapshot and deliver this reconnect snapshot unconditionally.
+              opening.initialSnapshotHandled = true;
+              opening.heldEvents = [];
+              opening.heldThreadComments = null;
+            } else {
+              opening.initialSnapshotSeen = true;
+              if (opening.snapshotStart == null && snapshot.truncated) {
+                // The host prepends older unresolved approval/question cards before the
+                // byte-budgeted tail; skip them so an old approval never hides a real gap.
+                const firstRow = snapshot.events.find((row) => (
+                  typeof row.sequence === "number"
+                  && row.event.type !== "approval_request"
+                  && row.event.type !== "structured_question"
+                ));
+                opening.snapshotStart = firstRow
+                  ? firstRow.sequenceStart ?? firstRow.sequence!
+                  : typeof snapshot.maxSequence === "number" ? snapshot.maxSequence + 1 : null;
+              }
+              if (opening.activeReads > 0) {
+                if (snapshot.events.length > 0) opening.heldEvents.push(...snapshot.events);
+                if (Array.isArray(snapshot.threadComments)) {
+                  opening.heldThreadComments = {
+                    sessionId: snapshot.sessionId || sessionId,
+                    timestamp: snapshot.capturedAt || new Date().toISOString(),
+                    threadComments: snapshot.threadComments,
+                  };
+                }
+                return;
+              }
+              opening.initialSnapshotHandled = true;
+              for (const payload of snapshot.events) {
+                if (
+                  opening.historyEnd != null
+                  && typeof payload.sequence === "number"
+                  && payload.sequence <= opening.historyEnd
+                ) {
+                  continue;
+                }
+                emitChatEvent(payload);
+              }
+              // After `openBundle` settled, `syncHostService`'s subscribe ack
+              // read `threadComments` right before sending, so a differing list
+              // is newer and must converge; an identical list is suppressed.
+              if (
+                Array.isArray(snapshot.threadComments)
+                && !opening.sawLiveThreadComments
+                && !sameThreadCommentLists(opening.bundledComments, snapshot.threadComments)
+              ) {
+                const snapshotComments: HeldSnapshotComments = {
+                  sessionId: snapshot.sessionId || sessionId,
+                  timestamp: snapshot.capturedAt || new Date().toISOString(),
+                  threadComments: snapshot.threadComments,
+                };
+                if (opening.bundledComments !== undefined && !opening.readStartedBeforeFollow) {
+                  reconcileOpeningThreadComments(sessionId, unsubscribe, opening, snapshotComments);
+                } else {
+                  emitSnapshotThreadComments(
+                    sessionId,
+                    snapshotComments.sessionId,
+                    snapshotComments.timestamp,
+                    snapshotComments.threadComments,
+                  );
+                }
+              }
+              fillOpeningGap(sessionId, opening);
+              return;
+            }
+          }
           snapshot.events.forEach((payload) => emitChatEvent(payload));
           // Comment mutations are transient on the host (never written to the
           // transcript log), so every subscribe/reconnect ack carries the
           // authoritative list. Emit directly so empty or unchanged-timestamp
           // snapshots still converge stale clients in zero extra RTTs.
           if (Array.isArray(snapshot.threadComments)) {
-            events.emit("agentChatEvent", {
-              sessionId: snapshot.sessionId || sessionId,
-              timestamp: snapshot.capturedAt || new Date().toISOString(),
-              event: {
-                type: "session_meta_updated",
-                threadComments: snapshot.threadComments,
-              },
-            });
+            emitSnapshotThreadComments(
+              sessionId,
+              snapshot.sessionId || sessionId,
+              snapshot.capturedAt || new Date().toISOString(),
+              snapshot.threadComments,
+            );
           }
-          if (!opening || opening.snapshotStart != null || snapshot.resumed || !snapshot.truncated) return;
-          const firstRow = snapshot.events.find((row) => typeof row.sequence === "number");
-          opening.snapshotStart = firstRow
-            ? firstRow.sequenceStart ?? firstRow.sequence!
-            : typeof snapshot.maxSequence === "number" ? snapshot.maxSequence + 1 : null;
-          fillOpeningGap(sessionId, opening);
         },
       }
     );
@@ -251,6 +479,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
    * snapshot does not reach back to the read's last row: ask for the full one.
    */
   function fillOpeningGap(sessionId: string, opening: ChatOpening): void {
+    if (disposed || opening.aborted) return;
     const { snapshotStart, historyEnd } = opening;
     if (snapshotStart == null || historyEnd == null || snapshotStart <= historyEnd + 1) return;
     const follow = chatSubscriptions.get(sessionId);
@@ -258,29 +487,141 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
   }
 
   /**
-   * Follow a chat, then read its history. The follow goes out first, and its
-   * snapshot is small, because the read brings the same rows. A read that
-   * brings none asks for the full snapshot, also when an earlier read opened
-   * the chat: that one can have filled only a cache.
+   * Read a chat's history and follow it in the same turn. Sending the history
+   * read synchronously right before `chat_subscribe` puts the authoritative
+   * history first on the downstream pipe while still overlapping both in 1 RTT.
+   * Any opening snapshot that arrives before the read finishes is held until
+   * active reads settle, filtered against `historyEnd`, and compared against
+   * `openBundle`'s `threadComments` so identical lists never trigger redundant
+   * refreshes while differing lists always converge safely. A failed or
+   * unavailable read flushes any held snapshot (while the follow is still live)
+   * and escalates to the full snapshot.
    */
-  async function followAndRead<T>(sessionId: string, read: () => Promise<T>, historyOf: (result: T) => unknown): Promise<T> {
-    ensureChatSubscription(sessionId, { visible: true, historyFollows: true });
+  async function followAndRead<T>(
+    sessionId: string,
+    read: () => Promise<T>,
+    historyOf: (result: T) => unknown,
+    options?: {
+      bundledCommentsOf?: (result: T) => ChatThreadComment[] | undefined;
+      resumeDelta?: boolean;
+    },
+  ): Promise<T> {
+    const existingFollowBefore = chatSubscriptions.get(sessionId);
+    const readPromise = read();
+    ensureChatSubscription(sessionId, {
+      visible: true,
+      historyFollows: true,
+      resumeDelta: options?.resumeDelta,
+    });
     const follow = chatSubscriptions.get(sessionId);
+    const opening = follow ? smallFollows.get(follow) : undefined;
+    const createdFollow = Boolean(follow && follow !== existingFollowBefore);
+    if (opening && !opening.aborted) {
+      if (opening.activeReads === 0) {
+        opening.burstHadFailure = false;
+      }
+      opening.activeReads += 1;
+      if (!createdFollow) {
+        // An existing follow may already have captured a snapshot before this
+        // concurrent read started; mark ordering ambiguous if comments differ.
+        opening.readStartedBeforeFollow = false;
+      }
+    }
     let gotHistory = false;
     try {
-      const result = await read();
+      const result = await readPromise;
       const history = asRecord(historyOf(result));
       gotHistory = Array.isArray(history.events) && history.unavailable !== true;
-      const opening = follow && smallFollows.get(follow);
       if (gotHistory && opening) {
+        const nextComments = options?.bundledCommentsOf?.(result);
+        if (nextComments !== undefined) opening.bundledComments = nextComments;
         const lastRow = (history.events as AgentChatEventEnvelope[]).findLast((row) => typeof row.sequence === "number");
-        opening.historyEnd = lastRow?.sequence ?? null;
-        fillOpeningGap(sessionId, opening);
+        // Host sequences start at 1, so a read with no numbered rows (empty or
+        // unnumbered child approvals only) has effective end 0: count it toward
+        // the burst min so overlapping reads never drop rows starting at 1 or
+        // mask a truncated snapshot gap.
+        const readEnd = lastRow?.sequence ?? 0;
+        opening.historyEnd = opening.historyEnd == null
+          ? readEnd
+          : Math.min(opening.historyEnd, readEnd);
+      } else if (opening) {
+        opening.burstHadFailure = true;
       }
       return result;
+    } catch (error) {
+      if (opening) opening.burstHadFailure = true;
+      throw error;
     } finally {
-      if (!gotHistory && follow && smallFollows.has(follow) && chatSubscriptions.get(sessionId) === follow) {
-        followChat(sessionId, { fromStart: true });
+      if (opening) {
+        opening.activeReads = Math.max(0, opening.activeReads - 1);
+      }
+      const isLiveFollow = Boolean(
+        follow
+        && !disposed
+        && (!opening || !opening.aborted)
+        && chatSubscriptions.get(sessionId) === follow,
+      );
+      if (opening && opening.activeReads === 0) {
+        if (!isLiveFollow) {
+          // Boundary changed (disposed, project switch, evicted, or replaced):
+          // discard held payloads and never emit across boundaries.
+          opening.heldEvents = [];
+          opening.heldThreadComments = null;
+        } else if (!opening.burstHadFailure) {
+          if (opening.initialSnapshotSeen && !opening.initialSnapshotHandled) {
+            opening.initialSnapshotHandled = true;
+            const heldEvents = opening.heldEvents;
+            opening.heldEvents = [];
+            for (const payload of heldEvents) {
+              if (
+                opening.historyEnd != null
+                && typeof payload.sequence === "number"
+                && payload.sequence <= opening.historyEnd
+              ) {
+                continue;
+              }
+              emitChatEvent(payload);
+            }
+            const heldComments = opening.heldThreadComments;
+            opening.heldThreadComments = null;
+            if (heldComments && !opening.sawLiveThreadComments) {
+              if (opening.bundledComments === undefined) {
+                emitSnapshotThreadComments(
+                  sessionId,
+                  heldComments.sessionId,
+                  heldComments.timestamp,
+                  heldComments.threadComments,
+                );
+              } else if (!sameThreadCommentLists(opening.bundledComments, heldComments.threadComments)) {
+                reconcileOpeningThreadComments(sessionId, follow!, opening, heldComments);
+              }
+            }
+          }
+          fillOpeningGap(sessionId, opening);
+        } else {
+          // Any read in this burst failed or returned unavailable: flush any
+          // held snapshot events (if still on this follow) and escalate to the
+          // full snapshot so a failed pane read is never masked by a sibling prefetch.
+          if (opening.initialSnapshotSeen && !opening.initialSnapshotHandled) {
+            opening.initialSnapshotHandled = true;
+            const heldEvents = opening.heldEvents;
+            opening.heldEvents = [];
+            for (const payload of heldEvents) emitChatEvent(payload);
+            const heldComments = opening.heldThreadComments;
+            opening.heldThreadComments = null;
+            if (heldComments && !opening.sawLiveThreadComments) {
+              emitSnapshotThreadComments(
+                sessionId,
+                heldComments.sessionId,
+                heldComments.timestamp,
+                heldComments.threadComments,
+              );
+            }
+          }
+          if (smallFollows.has(follow!)) {
+            followChat(sessionId, { fromStart: true });
+          }
+        }
       }
     }
   }
@@ -303,14 +644,29 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     // mounted `agentChatEvent` listener (background/fallback adapters sharing
     // the same client) have nothing to deliver or deduplicate.
     if (!chatSubscriptions.has(payload.sessionId) && !events.hasListeners("agentChatEvent")) return;
+    const follow = chatSubscriptions.get(payload.sessionId);
+    const opening = follow ? smallFollows.get(follow) : undefined;
+    if (opening && !opening.aborted) {
+      // Flush held opening snapshot rows before a live event so a live row from
+      // the same millisecond (or a live `done`) never overtakes earlier held rows.
+      if (opening.heldEvents.length > 0) {
+        const heldEvents = opening.heldEvents;
+        opening.heldEvents = [];
+        for (const held of heldEvents) emitChatEvent(held);
+      }
+      if (payload.event.type === "session_meta_updated" && Array.isArray(payload.event.threadComments)) {
+        opening.sawLiveThreadComments = true;
+      }
+    }
     emitChatEvent(payload);
   }));
 
   if (typeof client.onActiveProjectChanged === "function") {
     infra.addDispose(client.onActiveProjectChanged(() => {
       if (typeof client.hasChatSubscription !== "function") return;
-      for (const sessionId of [...chatSubscriptions.keys()]) {
+      for (const [sessionId, unsubscribe] of [...chatSubscriptions.entries()]) {
         if (!client.hasChatSubscription(sessionId)) {
+          abortFollow(unsubscribe);
           chatSubscriptions.delete(sessionId);
         }
       }
@@ -319,12 +675,18 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
 
   infra.addDispose(() => {
     disposed = true;
-    for (const unsubscribe of chatSubscriptions.values()) unsubscribe();
+    for (const unsubscribe of chatSubscriptions.values()) {
+      abortFollow(unsubscribe);
+      unsubscribe();
+    }
     chatSubscriptions.clear();
   });
 
   infra.addDispose(events.on("projectBoundary", () => {
-    for (const unsubscribe of chatSubscriptions.values()) unsubscribe();
+    for (const unsubscribe of chatSubscriptions.values()) {
+      abortFollow(unsubscribe);
+      unsubscribe();
+    }
     chatSubscriptions.clear();
     visibleSessionId = null;
     deliveredEventSet.clear();
@@ -440,9 +802,11 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       guardPin("getSummary", pin);
       const scope = openDomainScope(infra);
       // No last good answer when the host is away: the pane holds its own, and
-      // takes this one for what the chat's computer says now.
+      // takes this one for what the chat's computer says now. Metadata reads
+      // do not open a chat subscription (openBundle/getEventHistory/send own
+      // live streams); subscribing here would replay 128 KiB tails for evicted
+      // or background rows.
       const result = await commands.call<AgentChatSessionSummary | null>("chat.getSummary", asRecord(args), { fallback: null, retainLastRead: false, joinInFlight: false });
-      ensureFromResult(result);
       saveChatSummary(scope, result);
       return result;
     },
@@ -1153,7 +1517,10 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         },
         // Its caller times the answer against its own send, so it takes no earlier one's.
         { fallback: null, retainLastRead: false, joinInFlight: false },
-      ), (result) => result?.history);
+      ), (result) => result?.history, {
+        bundledCommentsOf: (result) => (Array.isArray(result?.threadComments) ? result.threadComments : undefined),
+        resumeDelta: typeof record.afterOffset === "number" && Number.isFinite(record.afterOffset),
+      });
       saveChatSummary(scope, bundle?.summary);
       dropMissingChat(scope, record, bundle?.history);
       return bundle;
@@ -1191,7 +1558,9 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
           unavailable: true,
         },
         false,
-      ), (history) => history);
+      ), (history) => history, {
+        resumeDelta: typeof record.afterOffset === "number" && Number.isFinite(record.afterOffset),
+      });
       dropMissingChat(scope, record, answer);
       return answer;
     },

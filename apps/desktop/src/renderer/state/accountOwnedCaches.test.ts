@@ -333,4 +333,144 @@ describe("persisted lane cache of another machine's copy", () => {
   ])("$name", async ({ run }) => {
     await run();
   });
+
+  it("drops personal runtime catalogs and rejects out-of-order or stale-account catalog and slash-command writes", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    (await import("./accountScopedStorage")).accountScope();
+    const catalogCache = await import("../components/shared/ModelPicker/runtimeCatalogCache");
+    const slashCache = await import("../lib/agentChatSlashCommandsCache");
+    const scopeKey = catalogCache.personalChatCatalogScopeKey("machine-a");
+    const cat = (tag: string) => ({ tag, groups: [] } as unknown as import("../../shared/types").AgentChatModelCatalog);
+    const tagOf = (c: import("../../shared/types").AgentChatModelCatalog | null | undefined) => (c as { tag?: string } | null | undefined)?.tag;
+
+    publishAccountStatus(status("user-a"));
+    const scopeSerial = catalogCache.reserveRuntimeCatalogScope(scopeKey);
+    const invalidationGeneration = catalogCache.runtimeCatalogScopeInvalidationGeneration(scopeKey);
+    const seq1 = catalogCache.beginRuntimeCatalogRead(scopeKey);
+    const seq2 = catalogCache.beginRuntimeCatalogRead(scopeKey);
+
+    catalogCache.rememberRuntimeCatalog(cat("newer"), { mode: "refresh-stale", scopeKey, scopeSerial, invalidationGeneration, readSeq: seq2 });
+    expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("newer");
+    const rolled = catalogCache.rememberRuntimeCatalog(cat("older"), { mode: "refresh-stale", scopeKey, scopeSerial, invalidationGeneration, readSeq: seq1 });
+    expect(tagOf(rolled)).toBe("newer");
+    expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("newer");
+
+    let releaseSlash!: (cmds: import("../../shared/types").AgentChatSlashCommand[]) => void;
+    const pendingSlash = slashCache.getScopedSlashCommandsCached(
+      scopeKey,
+      "session:chat-a",
+      () => new Promise((resolve) => { releaseSlash = resolve; }),
+    );
+    catalogCache.rememberRuntimeCatalog(cat("default-local"), { mode: "refresh-stale", scopeKey: catalogCache.DEFAULT_RUNTIME_CATALOG_SCOPE });
+
+    publishAccountStatus(status("user-b"));
+    expect(catalogCache.getSharedRuntimeCatalog(scopeKey)).toBeNull();
+    expect(tagOf(catalogCache.getSharedRuntimeCatalog(catalogCache.DEFAULT_RUNTIME_CATALOG_SCOPE))).toBe("default-local");
+    catalogCache.rememberRuntimeCatalog(cat("pre-account"), { mode: "force", scopeKey, scopeSerial, invalidationGeneration, readSeq: seq2 });
+    expect(catalogCache.getSharedRuntimeCatalog(scopeKey)).toBeNull();
+
+    releaseSlash([{ name: "/old-a", description: "old" } as import("../../shared/types").AgentChatSlashCommand]);
+    await pendingSlash;
+    expect(slashCache.peekScopedSlashCommandsCache(scopeKey, "session:chat-a")).toBeUndefined();
+
+    // Forced scoped slash-command refresh:
+    //  a) Forced success beats older pending response in both orders;
+    //  b) Forced failure while older initial read is pending lets the older valid read populate;
+    //  c) Forced failure after a valid cached list keeps the last valid list (expired for retry).
+    let releaseEarly!: (cmds: import("../../shared/types").AgentChatSlashCommand[]) => void;
+    let releaseForced!: (cmds: import("../../shared/types").AgentChatSlashCommand[]) => void;
+    const earlyCmd = [{ name: "/early", description: "early" } as import("../../shared/types").AgentChatSlashCommand];
+    const fullCmd = [{ name: "/full", description: "full" } as import("../../shared/types").AgentChatSlashCommand];
+    const pEarly = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-b", () => new Promise((r) => { releaseEarly = r; }));
+    const pForced = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-b", () => new Promise((r) => { releaseForced = r; }), { force: true });
+    releaseForced(fullCmd);
+    expect(await pForced).toEqual(fullCmd);
+    releaseEarly(earlyCmd);
+    await pEarly;
+    expect(slashCache.peekScopedSlashCommandsCache(scopeKey, "session:chat-b")).toEqual(fullCmd);
+
+    // Forced failure preserves existing cached commands (never wipes last valid list)
+    await expect(slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-b", () => Promise.reject(new Error("boom")), { force: true })).rejects.toThrow("boom");
+    expect(slashCache.peekScopedSlashCommandsCache(scopeKey, "session:chat-b")).toEqual(fullCmd);
+
+    // Forced failure while an older initial read is still pending allows the older read to populate
+    let releaseInit!: (cmds: import("../../shared/types").AgentChatSlashCommand[]) => void;
+    let rejectForced!: (err: Error) => void;
+    const pInit = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-c", () => new Promise((r) => { releaseInit = r; }));
+    const pForcedFail = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-c", () => new Promise((_, rej) => { rejectForced = rej; }), { force: true });
+    rejectForced(new Error("transient"));
+    await expect(pForcedFail).rejects.toThrow("transient");
+    releaseInit(earlyCmd);
+    await pInit;
+    expect(slashCache.peekScopedSlashCommandsCache(scopeKey, "session:chat-c")).toEqual(earlyCmd);
+
+    // Initial pending -> forced fails (deletes empty entry) -> retry succeeds /fresh ->
+    // older initial resolves /old: monotonic request counter prevents /old overwriting /fresh on remount.
+    let releaseOld!: (cmds: import("../../shared/types").AgentChatSlashCommand[]) => void;
+    let rejectFirstForced!: (err: Error) => void;
+    const freshCmd = [{ name: "/fresh", description: "fresh" } as import("../../shared/types").AgentChatSlashCommand];
+    const oldCmd = [{ name: "/old", description: "old" } as import("../../shared/types").AgentChatSlashCommand];
+    const pOld = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-d", () => new Promise((r) => { releaseOld = r; }));
+    const pFail2 = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-d", () => new Promise((_, rej) => { rejectFirstForced = rej; }), { force: true });
+    rejectFirstForced(new Error("transient-2"));
+    await expect(pFail2).rejects.toThrow("transient-2");
+    expect(await slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-d", () => Promise.resolve(freshCmd), { force: true })).toEqual(freshCmd);
+    releaseOld(oldCmd);
+    await pOld;
+    expect(slashCache.peekScopedSlashCommandsCache(scopeKey, "session:chat-d")).toEqual(freshCmd);
+    // Remount reads cached /fresh without issuing a new read or seeing /old.
+    let remountReads = 0;
+    expect(await slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-d", () => { remountReads += 1; return Promise.resolve([]); })).toEqual(freshCmd);
+    expect(remountReads).toBe(0);
+  });
+
+  it("rejects stale-account shared runtime catalog fetches while preserving initial unknown-to-known hydration", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    (await import("./accountScopedStorage")).accountScope();
+    const catalogCache = await import("../components/shared/ModelPicker/runtimeCatalogCache");
+    const { registerPersonalCatalogReader } = await import("../components/shared/ModelPicker/modelCatalog");
+    const { fetchSharedRuntimeCatalog } = await import("../components/shared/ModelPicker/sharedCatalogFetch");
+    const scopeKey = catalogCache.personalChatCatalogScopeKey("machine-shared");
+    const cat = (tag: string) => ({ tag, groups: [] } as unknown as import("../../shared/types").AgentChatModelCatalog);
+    const tagOf = (c: import("../../shared/types").AgentChatModelCatalog | null | undefined) => (c as { tag?: string } | null | undefined)?.tag;
+
+    let callCount = 0;
+    const resolvers: Array<(value: import("../../shared/types").AgentChatModelCatalog) => void> = [];
+    const win = window as unknown as { ade?: { personalChats?: { call?: unknown } } };
+    const prevAde = win.ade;
+    win.ade = { personalChats: { call: () => Promise.resolve({}) } };
+    const unregister = registerPersonalCatalogReader(scopeKey, () => {
+      callCount += 1;
+      return new Promise((resolve) => { resolvers.push(resolve); });
+    });
+    try {
+      // 1) Initial unknown -> known account hydration is accepted.
+      const pInitial = fetchSharedRuntimeCatalog({ scopeKey, mode: "refresh-stale" });
+      publishAccountStatus(status("user-1"));
+      resolvers.shift()!(cat("hydrated-user-1"));
+      const rInitial = await pInitial;
+      expect(rInitial.status).toBe("ok");
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("hydrated-user-1");
+
+      // 2) Account change while a read is in flight: new account starts its own read (does not join)
+      //    and the late user-1 response is rejected without repopulating the bucket.
+      const pOld = fetchSharedRuntimeCatalog({ scopeKey, mode: "force" });
+      publishAccountStatus(status("user-2"));
+      expect(catalogCache.getSharedRuntimeCatalog(scopeKey)).toBeNull();
+      const pNew = fetchSharedRuntimeCatalog({ scopeKey, mode: "force" });
+      expect(callCount).toBe(3);
+      resolvers.shift()!(cat("stale-user-1"));
+      expect((await pOld).status).toBe("error");
+      expect(catalogCache.getSharedRuntimeCatalog(scopeKey)).toBeNull();
+      resolvers.shift()!(cat("fresh-user-2"));
+      const rNew = await pNew;
+      expect(rNew.status).toBe("ok");
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("fresh-user-2");
+    } finally {
+      unregister();
+      win.ade = prevAde;
+    }
+  });
 });

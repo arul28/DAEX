@@ -524,19 +524,35 @@ export function descriptorsFromAgentChatModelCatalog(
 ): { models: RuntimeCatalogModelDescriptor[]; availableModelIds: string[] } {
   if (!catalog) return { models: [], availableModelIds: [] };
   const generation = modelRegistryGeneration();
-  if (!filter) {
-    const memo = peekRuntimeCatalogScopeParse(scopeKey);
-    if (memo && memo.catalog === catalog && memo.registryGeneration === generation) {
-      // Keep the scope's descriptor map in step with the memo. Both are dropped
-      // together now, so this is cheap insurance rather than a load-bearing
-      // repair: it means a memo hit and a real parse leave identical state.
-      const scoped = runtimeCatalogScopeDescriptors(scopeKey);
+  const memo = peekRuntimeCatalogScopeParse(scopeKey);
+  if (memo && memo.catalog === catalog && memo.registryGeneration === generation) {
+    // Keep the scope's descriptor map in step with the memo. Both are dropped
+    // together, so once populated we avoid re-inserting every descriptor on
+    // every remount.
+    const scoped = runtimeCatalogScopeDescriptors(scopeKey);
+    if (scoped.size === 0) {
       for (const descriptor of memo.models) scoped.set(descriptor.id, descriptor);
+    }
+    if (!filter) {
       return { models: memo.models, availableModelIds: memo.availableModelIds };
+    }
+    // Only reuse the unfiltered memo for filtered callers when every model id
+    // in the catalog is unique; catalogs with duplicate ids fall through to the
+    // exact per-entry loop below so mixed availability/filter outcomes match.
+    if (!memo.hasDuplicateModelIds) {
+      const filteredModels: RuntimeCatalogModelDescriptor[] = [];
+      const filteredAvailable: string[] = [];
+      for (const descriptor of memo.models) {
+        if (!filter(descriptor)) continue;
+        filteredModels.push(descriptor);
+        if (descriptor.catalogAvailable) filteredAvailable.push(descriptor.id);
+      }
+      return { models: filteredModels, availableModelIds: filteredAvailable };
     }
   }
   const merged = new Map<string, RuntimeCatalogModelDescriptor>();
   const available = new Set<string>();
+  let hasDuplicateModelIds = false;
   const scopedDescriptors = runtimeCatalogScopeDescriptors(scopeKey);
   for (const group of catalog.groups ?? []) {
     for (const provider of group.providers ?? []) {
@@ -626,6 +642,7 @@ export function descriptorsFromAgentChatModelCatalog(
             ...(model.credentialId && subsection.label ? { credentialLabel: subsection.label } : {}),
           };
           if (filter && !filter(descriptor)) continue;
+          if (merged.has(descriptor.id)) hasDuplicateModelIds = true;
           merged.set(descriptor.id, descriptor);
           scopedDescriptors.set(descriptor.id, descriptor);
           if (model.isAvailable) available.add(descriptor.id);
@@ -635,7 +652,12 @@ export function descriptorsFromAgentChatModelCatalog(
   }
   const parsed = { models: [...merged.values()], availableModelIds: [...available] };
   if (!filter) {
-    rememberRuntimeCatalogScopeParse(scopeKey, { catalog, registryGeneration: generation, ...parsed });
+    rememberRuntimeCatalogScopeParse(scopeKey, {
+      catalog,
+      registryGeneration: generation,
+      hasDuplicateModelIds,
+      ...parsed,
+    });
   }
   return parsed;
 }

@@ -5,6 +5,7 @@ import {
   type OpenProjectBinding,
 } from "../../../../shared/types";
 import type { ModelDescriptor, ProviderFamily } from "../../../../shared/modelRegistry";
+import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 import type { RuntimeCatalogModelDescriptor } from "./modelCatalog";
 
 const REFRESH_PROVIDER_BY_FAMILY: Partial<Record<ProviderFamily, AgentChatModelCatalogRefreshProvider>> = {
@@ -99,6 +100,7 @@ type RuntimeCatalogScopeState = {
     registryGeneration: number;
     models: RuntimeCatalogModelDescriptor[];
     availableModelIds: string[];
+    hasDuplicateModelIds: boolean;
   } | null;
   // Identity of this bucket instance. A catalog fetch reserves the bucket and
   // remembers this value; a response that comes back after the bucket was
@@ -119,6 +121,11 @@ type RuntimeCatalogScopeState = {
   // replaces the catalog nor clears `invalidated`, and later reads never
   // join it.
   invalidationGeneration: number;
+  // Monotonic read ordering across concurrent or unmounted readers of the same
+  // bucket: an older read finishing after a newer read wrote must not roll the
+  // bucket back to stale data.
+  nextReadSeq: number;
+  appliedReadSeq: number;
 };
 
 // Scopes are bounded by the project bindings a window has open, so this cap is
@@ -266,6 +273,8 @@ function runtimeCatalogScope(scopeKey: string): RuntimeCatalogScopeState {
     pin: null,
     invalidated: false,
     invalidationGeneration: 0,
+    nextReadSeq: 0,
+    appliedReadSeq: 0,
   };
   runtimeCatalogScopes.set(scopeKey, created);
   return created;
@@ -279,6 +288,16 @@ function runtimeCatalogScope(scopeKey: string): RuntimeCatalogScopeState {
  */
 export function reserveRuntimeCatalogScope(scopeKey: string): number {
   return runtimeCatalogScope(scopeKey).serial;
+}
+
+/**
+ * Issue a monotonic read sequence for this bucket so concurrent or unmounted
+ * readers resolving out of order cannot overwrite a newer catalog write.
+ */
+export function beginRuntimeCatalogRead(scopeKey: string): number {
+  const scope = runtimeCatalogScope(scopeKey);
+  scope.nextReadSeq += 1;
+  return scope.nextReadSeq;
 }
 
 /** This machine's parsed descriptors, created on first write. */
@@ -363,6 +382,21 @@ export function resetModelPickerRuntimeCatalogForTests(): void {
   sharedRuntimeCatalogRequests.clear();
   runtimeCatalogVersions.clear();
 }
+
+registerAccountOwnedCache("runtimeCatalogScopes", () => {
+  let dropped = false;
+  for (const key of [...runtimeCatalogScopes.keys()]) {
+    if (key === DEFAULT_RUNTIME_CATALOG_SCOPE) continue;
+    runtimeCatalogScopes.delete(key);
+    dropped = true;
+  }
+  for (const key of [...sharedRuntimeCatalogRequests.keys()]) {
+    if (!key.startsWith(`${DEFAULT_RUNTIME_CATALOG_SCOPE}|`)) {
+      sharedRuntimeCatalogRequests.delete(key);
+    }
+  }
+  if (dropped) notifyRuntimeCatalogChanged(null);
+});
 
 export function getSharedRuntimeCatalog(
   scopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
@@ -465,6 +499,8 @@ export function rememberRuntimeCatalog(
     scopeSerial?: number;
     /** {@link runtimeCatalogScopeInvalidationGeneration} when the read started; omit to skip the check. */
     invalidationGeneration?: number;
+    /** Token from {@link beginRuntimeCatalogRead}; an older read never overwrites a newer write. */
+    readSeq?: number;
   },
 ): AgentChatModelCatalog {
   const scopeKey = args.scopeKey ?? DEFAULT_RUNTIME_CATALOG_SCOPE;
@@ -482,6 +518,10 @@ export function rememberRuntimeCatalog(
     // bucket (and its `invalidated` mark) as it is.
     return scope.catalog ?? catalog;
   }
+  if (args.readSeq !== undefined && args.readSeq < scope.appliedReadSeq) {
+    // A newer read already landed in this bucket: never roll back to an older response.
+    return scope.catalog ?? catalog;
+  }
   if (args.mode === "cached" && scope.catalog) {
     for (const provider of MODEL_CATALOG_REFRESH_PROVIDERS) {
       if (
@@ -495,6 +535,9 @@ export function rememberRuntimeCatalog(
   }
 
   scope.catalog = catalog;
+  if (args.readSeq !== undefined && args.readSeq > scope.appliedReadSeq) {
+    scope.appliedReadSeq = args.readSeq;
+  }
   // A cached read, or a host answer it flags stale, can be the very list the
   // invalidation was about, so only a fresh answer clears the mark.
   if (args.mode !== "cached" && catalog.stale !== true) scope.invalidated = false;

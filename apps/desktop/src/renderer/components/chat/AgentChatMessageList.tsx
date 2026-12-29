@@ -6616,7 +6616,15 @@ const ESTIMATE_WIDTH_STEP_PX = 64;
 
 function countWrappedLines(text: string, charsPerLine: number): number {
   let lines = 0;
-  for (const line of text.split("\n")) lines += Math.max(1, Math.ceil(line.length / charsPerLine));
+  let start = 0;
+  const len = text.length;
+  while (true) {
+    const nl = text.indexOf("\n", start);
+    const lineLen = nl === -1 ? len - start : nl - start;
+    lines += lineLen <= charsPerLine ? 1 : Math.ceil(lineLen / charsPerLine);
+    if (nl === -1) break;
+    start = nl + 1;
+  }
   return lines;
 }
 
@@ -6726,12 +6734,12 @@ function movedByAPixel(current: number, next: number): boolean {
 }
 /** Number of extra rows to render above/below the visible viewport. */
 /** Minimum number of rows before virtualization kicks in. */
-const VIRTUALIZATION_THRESHOLD = 24;
+const VIRTUALIZATION_THRESHOLD = 12;
 /**
- * Character budget that also triggers virtualization even with fewer than 24
- * rows (e.g., 10 long markdown/code responses totaling >24 KB of text).
+ * Character budget that also triggers virtualization even with fewer than 12
+ * rows (e.g., 3–6 long markdown/code responses totaling >8 KB of text).
  */
-const VIRTUALIZATION_CHAR_THRESHOLD = 24_000;
+const VIRTUALIZATION_CHAR_THRESHOLD = 8_000;
 /**
  * Height of the last chat scroll pane that measured above zero. A list that
  * mounts (every chat switch) sizes its first virtualized window from it until
@@ -6744,6 +6752,8 @@ const VIRTUALIZATION_CHAR_THRESHOLD = 24_000;
  * extra or missing rows, which its own measurement corrects in that commit.
  */
 let lastMeasuredChatPaneHeightPx = 0;
+let lastMeasuredColumnWidthPx = 0;
+let lastMeasuredListRootBoxPx: { width: number; height: number } = { width: 0, height: 0 };
 /**
  * Distance (px) from the bottom of the scroll container within which we
  * consider the user "stuck to bottom" and keep auto-following new content.
@@ -7053,6 +7063,7 @@ type TranscriptCollapseCache = {
   context: CollapseTranscriptResult["context"] | null;
   grouped?: TranscriptGroupedEnvelope[];
   geometry?: { width: number; gap: number; fontSize: number; heights: Map<string, number> };
+  estimates?: { widthStep: number; byKey: Map<string, number> };
 };
 
 // The event array is the immutable revision. Cap retained source bytes too:
@@ -7063,6 +7074,9 @@ const transcriptCollapseCacheBySessionId = new Map<string, TranscriptCollapseCac
 
 export function resetTranscriptCollapseCacheForTests(): void {
   transcriptCollapseCacheBySessionId.clear();
+  lastMeasuredChatPaneHeightPx = 0;
+  lastMeasuredColumnWidthPx = 0;
+  lastMeasuredListRootBoxPx = { width: 0, height: 0 };
 }
 
 registerAccountOwnedCache("chat: collapsed transcripts", () => transcriptCollapseCacheBySessionId.clear());
@@ -7532,10 +7546,19 @@ function AgentChatMessageListMain({
   );
   // Measured geometry the minimap rail needs. Kept as two pieces of state so a
   // width-only change and a height-only change don't invalidate each other.
+  // Seeded from the last measured chat pane so a remount on chat switch avoids
+  // forced synchronous layouts and cascading mount re-renders; ResizeObserver
+  // corrects immediately if the new pane has a different size.
   const [listRootBoxPx, setListRootBoxPx] = useState<{ width: number; height: number }>(
-    { width: 0, height: 0 },
+    () => lastMeasuredListRootBoxPx,
   );
-  const [columnWidthPx, setColumnWidthPx] = useState(0);
+  const [columnWidthPx, setColumnWidthPx] = useState<number>(() => (
+    collapseCacheState.cache.geometry?.width || lastMeasuredColumnWidthPx
+  ));
+  const listRootBoxPxRef = useRef(listRootBoxPx);
+  listRootBoxPxRef.current = listRootBoxPx;
+  const columnWidthPxRef = useRef(columnWidthPx);
+  columnWidthPxRef.current = columnWidthPx;
   // Track the single pending rAF handle for scroll-to-bottom writes so we
   // coalesce every source (ResizeObserver, stick-flip effect, jump button)
   // into at most one scrollTop assignment per frame.
@@ -7555,7 +7578,7 @@ function AgentChatMessageListMain({
   // latest ADE-authored scrollTop target instead of using a counter, so a real
   // user scroll never gets swallowed by stale "programmatic" credits.
   const programmaticScrollTargetRef = useRef<number | null>(null);
-  const lastScrollClientHeightRef = useRef(0);
+  const lastScrollClientHeightRef = useRef(lastMeasuredChatPaneHeightPx);
   const scrollToBottomSoonRef = useRef<((followUpFrames?: number) => void) | null>(null);
   /** Keeps a scrolled-up reader's place when the column width changes; set below, where the reader anchor lives. */
   const holdReaderThroughReflowRef = useRef<((pane: HTMLElement) => void) | null>(null);
@@ -7695,7 +7718,9 @@ function AgentChatMessageListMain({
     }
     return landed;
   }, []);
-  const [containerHeight, setContainerHeight] = useState(0);
+  const [containerHeight, setContainerHeight] = useState<number>(() => lastMeasuredChatPaneHeightPx);
+  const containerHeightRef = useRef(containerHeight);
+  containerHeightRef.current = containerHeight;
   const [measurementTick, setMeasurementTick] = useState(0);
   const [anchoredRowKey, setAnchoredRowKey] = useState<string | null>(null);
   const pendingChatEventAnchorRef = useRef<PendingChatEventAnchor | null>(null);
@@ -7717,10 +7742,14 @@ function AgentChatMessageListMain({
   const measuredHeights = useRef(seed.heights);
   // Per-kind height guesses for rows never measured (see
   // `estimateTranscriptRowHeight`), cached per key and per column-width step.
-  const rowEstimatesRef = useRef<{ widthStep: number; byKey: Map<string, number> }>({
-    widthStep: -1,
-    byKey: new Map(),
-  });
+  const rowEstimatesRef = useRef<{ widthStep: number; byKey: Map<string, number> }>(
+    collapseCacheState.cache.events === events && collapseCacheState.cache.estimates
+      ? {
+          widthStep: collapseCacheState.cache.estimates.widthStep,
+          byKey: new Map(collapseCacheState.cache.estimates.byKey),
+        }
+      : { widthStep: -1, byKey: new Map() },
+  );
   /** Bumped on every `measuredHeights` write; keys the row-offset cache. */
   const measuredHeightsVersionRef = useRef(0);
   const rowOffsetsCacheRef = useRef<{
@@ -7992,7 +8021,14 @@ function AgentChatMessageListMain({
     // A reader already inside the prefetch runway is waiting on this page, and
     // a busy frame can hold an idle slot for the whole timeout: fetch now.
     const root = scrollRef.current;
-    if (root && !scrollRestoreActiveRef.current && root.scrollTop <= resolveOlderHistoryPrefetchTriggerPx(root.clientHeight)) {
+    if (
+      root
+      && !stickToBottomRef.current
+      && !scrollRestoreActiveRef.current
+      && lastScrollTopRef.current <= resolveOlderHistoryPrefetchTriggerPx(
+        containerHeightRef.current > 0 ? containerHeightRef.current : root.clientHeight,
+      )
+    ) {
       run();
       return;
     }
@@ -8014,8 +8050,10 @@ function AgentChatMessageListMain({
     }, {
       root,
       // Same runway as the scroll-handler path, so whichever notices first
-      // starts the fetch at the same distance from the top.
-      rootMargin: `${resolveOlderHistoryPrefetchTriggerPx(root.clientHeight)}px 0px 0px`,
+      // starts the fetch at the same distance from the top. Use the tracked
+      // `containerHeight` (seeded from the last measured pane) so creating the
+      // observer on mount doesn't force a synchronous layout via `clientHeight`.
+      rootMargin: `${resolveOlderHistoryPrefetchTriggerPx(containerHeight > 0 ? containerHeight : root.clientHeight)}px 0px 0px`,
       threshold: 0,
     });
     observer.observe(sentinel);
@@ -8066,6 +8104,8 @@ function AgentChatMessageListMain({
     const nextCache: TranscriptCollapseCache = {
       events: transcript, rows: nextRows, context,
       grouped: nextRows === cached.rows ? cached.grouped : undefined,
+      geometry: nextRows === cached.rows ? cached.geometry : undefined,
+      estimates: nextRows === cached.rows ? cached.estimates : undefined,
     };
     collapseCacheState.cache = nextCache;
     writeTranscriptCollapseCache(resolvedTranscriptCollapseCacheKey, nextCache);
@@ -9401,6 +9441,7 @@ function AgentChatMessageListMain({
         }
       }
     }
+    collapseCacheState.cache.estimates = estimates;
     lastEstimateSourcesRef.current = { grouped: groupedRowKeys, presented: presentedRowKeys, widthStep: estimateWidthStep };
   }
   // A turn that just ended folds rows the reader may be looking at. Following
@@ -9776,10 +9817,15 @@ function AgentChatMessageListMain({
   useChatComposerOverlayInset((px) => {
     const el = scrollRef.current;
     if (!el) return;
-    el.style.paddingBottom = px > 0 ? `calc(var(--chat-timeline-pad-bottom) + ${px}px)` : "";
-    el.style.scrollPaddingBottom = px > 0 ? `${px}px` : "";
+    const nextPad = px > 0 ? `calc(var(--chat-timeline-pad-bottom) + ${px}px)` : "";
+    const nextScrollPad = px > 0 ? `${px}px` : "";
+    if (el.style.paddingBottom !== nextPad) el.style.paddingBottom = nextPad;
+    if (el.style.scrollPaddingBottom !== nextScrollPad) el.style.scrollPaddingBottom = nextScrollPad;
     // A taller composer must not cover the line a pinned reader is on.
-    if (stickToBottomRef.current && !isInParkedSurface(el)) pinScrollToBottomNow(el);
+    // Coalesce into rAF instead of reading `scrollTop`/`scrollHeight` right
+    // after mutating `paddingBottom`, which otherwise forces a full-tree
+    // synchronous layout inside `useLayoutEffect` on every pane mount/switch.
+    if (stickToBottomRef.current && !isInParkedSurface(el)) scrollToBottomSoonRef.current?.(1);
   });
 
   const measureScrollContainerHeight = useCallback(() => {
@@ -9795,12 +9841,12 @@ function AgentChatMessageListMain({
 
   // The minimap rail is positioned against the LIST ROOT (its offset parent), so
   // its gutter maths need that element's box — nothing else measures it.
-  const measureListRootBox = useCallback(() => {
-    const el = listRootRef.current;
-    if (!el || isInParkedSurface(el)) return;
-    const rect = el.getBoundingClientRect();
-    const width = Math.max(el.clientWidth, toLayoutPx(rect.width));
-    const height = Math.max(el.clientHeight, toLayoutPx(rect.height));
+  const applyListRootBox = useCallback((width: number, height: number) => {
+    if (width > 0 && height > 0) {
+      if (movedByAPixel(lastMeasuredListRootBoxPx.width, width) || movedByAPixel(lastMeasuredListRootBoxPx.height, height)) {
+        lastMeasuredListRootBoxPx = { width, height };
+      }
+    }
     setListRootBoxPx((current) => (
       movedByAPixel(current.width, width)
         || movedByAPixel(current.height, height)
@@ -9809,15 +9855,29 @@ function AgentChatMessageListMain({
     ));
   }, []);
 
+  const measureListRootBox = useCallback(() => {
+    const el = listRootRef.current;
+    if (!el || isInParkedSurface(el)) return;
+    const rect = el.getBoundingClientRect();
+    const width = Math.max(el.clientWidth, toLayoutPx(rect.width));
+    const height = Math.max(el.clientHeight, toLayoutPx(rect.height));
+    applyListRootBox(width, height);
+  }, [applyListRootBox]);
+
   /** Centered column width — the other half of the rail's gutter maths. */
+  const applyContentColumnWidth = useCallback((width: number) => {
+    // No box (the tools pane covers the chat at full size) is not a new width.
+    if (width <= 0) return;
+    lastMeasuredColumnWidthPx = width;
+    setColumnWidthPx((current) => (movedByAPixel(current, width) ? width : current));
+  }, []);
+
   const measureContentColumnWidth = useCallback(() => {
     const el = contentWrapperRef.current;
     if (!el || isInParkedSurface(el)) return;
     const width = Math.max(el.clientWidth, toLayoutPx(el.getBoundingClientRect().width));
-    // No box (the tools pane covers the chat at full size) is not a new width.
-    if (width <= 0) return;
-    setColumnWidthPx((current) => (movedByAPixel(current, width) ? width : current));
-  }, []);
+    applyContentColumnWidth(width);
+  }, [applyContentColumnWidth]);
 
   useEffect(() => {
     const el = listRootRef.current;
@@ -9826,11 +9886,21 @@ function AgentChatMessageListMain({
       measureListRootBox();
       return;
     }
-    const ro = new ResizeObserver(() => measureListRootBox());
+    const ro = new ResizeObserver((entries) => {
+      if (isInParkedSurface(el)) return;
+      const box = entries[0]?.borderBoxSize?.[0];
+      if (box && box.inlineSize > 0 && box.blockSize > 0) {
+        applyListRootBox(box.inlineSize, box.blockSize);
+        return;
+      }
+      measureListRootBox();
+    });
     ro.observe(el);
-    measureListRootBox();
+    if (listRootBoxPxRef.current.width <= 0 || listRootBoxPxRef.current.height <= 0) {
+      measureListRootBox();
+    }
     return () => ro.disconnect();
-  }, [measureListRootBox]);
+  }, [applyListRootBox, measureListRootBox]);
 
   // Unified stick-to-bottom autoscroll:
   // - scrollToBottomSoon coalesces every scroll-to-bottom request into a
@@ -9953,30 +10023,35 @@ function AgentChatMessageListMain({
     }
     let skippedWhileParked = false;
     let unparkFrame = 0;
-    let lastReflowWidth = wrapper.clientWidth;
-    const applyContentResize = () => {
+    let lastReflowWidth = columnWidthPxRef.current;
+    const applyContentResize = (observedWidth?: number) => {
       // One observation, three consumers: bottom-follow, the reader's place and
       // the minimap's gutter maths. The rail costs no extra observer, and the width setter has a 1px
       // deadband so streaming height churn never re-renders for it.
-      measureContentColumnWidth();
+      if (observedWidth != null && observedWidth > 0) {
+        applyContentColumnWidth(observedWidth);
+      } else {
+        measureContentColumnWidth();
+      }
       // Layout is current in an observer callback, so the pin reads the new
       // height without forcing a layout and moves the view in the same frame
       // as the growth. A pin from the next animation frame showed each
       // streamed update a frame late and kept two more frames running after it.
       const el = scrollRef.current;
       if (stickToBottomRef.current && el) pinScrollToBottomNow(el);
-      const width = wrapper.clientWidth;
+      const width = observedWidth != null && observedWidth > 0 ? observedWidth : wrapper.clientWidth;
       if (width <= 0 || !movedByAPixel(lastReflowWidth, width)) return;
       lastReflowWidth = width;
       if (el && !stickToBottomRef.current) holdReaderThroughReflowRef.current?.(el);
     };
-    const ro = new ResizeObserver(() => {
+    const ro = new ResizeObserver((entries) => {
       if (isInParkedSurface(wrapper)) {
         skippedWhileParked = true;
         return;
       }
       skippedWhileParked = false;
-      applyContentResize();
+      const boxWidth = entries[0]?.borderBoxSize?.[0]?.inlineSize ?? entries[0]?.contentRect.width ?? 0;
+      applyContentResize(boxWidth > 0 ? boxWidth : undefined);
     });
     ro.observe(wrapper);
     const stopUnpark = observeSurfaceUnparked(wrapper, () => {
@@ -9989,13 +10064,15 @@ function AgentChatMessageListMain({
         applyContentResize();
       });
     });
-    measureContentColumnWidth();
+    if (columnWidthPxRef.current <= 0) {
+      measureContentColumnWidth();
+    }
     return () => {
       if (unparkFrame) cancelAnimationFrame(unparkFrame);
       stopUnpark();
       ro.disconnect();
     };
-  }, [measureContentColumnWidth, pinScrollToBottomNow, scrollToBottomSoon]);
+  }, [applyContentColumnWidth, measureContentColumnWidth, pinScrollToBottomNow, scrollToBottomSoon]);
 
   // Observe the scroll container's size so we know the viewport height.
   useEffect(() => {
@@ -10029,7 +10106,11 @@ function AgentChatMessageListMain({
       }
       skippedWhileParked = false;
       const entry = entries[0];
-      const nextHeight = Math.max(entry?.contentRect.height ?? 0, el.clientHeight);
+      // `scrollRef` has no border and `overflow-x-hidden`, so borderBoxSize
+      // matches `clientHeight` (including the bottom composer padding) without
+      // omitting padding like `contentRect.height` does.
+      const boxHeight = entry?.borderBoxSize?.[0]?.blockSize ?? 0;
+      const nextHeight = boxHeight > 0 ? boxHeight : el.clientHeight;
       applyScrollHeight(nextHeight);
     });
     ro.observe(el);
@@ -10045,7 +10126,9 @@ function AgentChatMessageListMain({
         }
       });
     });
-    measureScrollContainerHeight();
+    if (containerHeightRef.current <= 0) {
+      measureScrollContainerHeight();
+    }
     return () => {
       if (unparkFrame) cancelAnimationFrame(unparkFrame);
       stopUnpark();
@@ -10088,9 +10171,13 @@ function AgentChatMessageListMain({
   const narrowFirstWindow = !firstWindowWidened && !firstWindowSettledRef.current && shouldVirtualize && stickToBottom;
 
   useLayoutEffect(() => {
-    measureScrollContainerHeight();
-    const raf = requestAnimationFrame(() => {
+    if (containerHeightRef.current <= 0 || typeof ResizeObserver === "undefined") {
       measureScrollContainerHeight();
+    }
+    const raf = requestAnimationFrame(() => {
+      if (containerHeightRef.current <= 0 || typeof ResizeObserver === "undefined") {
+        measureScrollContainerHeight();
+      }
       if (stickToBottomRef.current) scrollToBottomSoon(2);
     });
     return () => cancelAnimationFrame(raf);
@@ -10741,8 +10828,28 @@ function AgentChatMessageListMain({
     }
     if (endIndex <= startIndex || windowContainerHeight <= 0) return;
     const column = mountedRowsRef.current;
+    // When every mounted row already has a measured height from the same column
+    // width (and none is a previously-expanded fold/card that may remount
+    // collapsed), skip forcing a synchronous layout here; MeasuredEventRow's
+    // ResizeObserver still reconciles any height drift right after paint.
+    let allMeasuredAtSameWidth = seed.width != null && !movedByAPixel(seed.width, estimateColumnWidthPx);
+    if (allMeasuredAtSameWidth) {
+      for (let index = startIndex; index < endIndex; index += 1) {
+        const key = groupedRowKeys[index];
+        const measured = key ? measuredHeights.current.get(key) : undefined;
+        if (measured === undefined) {
+          allMeasuredAtSameWidth = false;
+          break;
+        }
+        const type = groupedRows[index]?.event.type;
+        if ((type === "turn_fold" || type === "wake_chain" || type === "task_list") && measured > 60) {
+          allMeasuredAtSameWidth = false;
+          break;
+        }
+      }
+    }
     const batch: Array<readonly [string, number]> = [];
-    if (column && !isInParkedSurface(column)) {
+    if (!allMeasuredAtSameWidth && column && !isInParkedSurface(column)) {
       const mounted = column.querySelectorAll<HTMLElement>(":scope > [data-chat-virtualized-row]");
       if (mounted.length === endIndex - startIndex) {
         mounted.forEach((el, offset) => {
@@ -10996,17 +11103,42 @@ function AgentChatMessageListMain({
     const activelyScrolling =
       scrollSettleTimerRef.current !== null
       && scrollSettleKeyRef.current === resolvedScrollMemoryKey;
-    const scrollTopAtExit = stickToBottomRef.current || activelyScrolling
-      ? lastScrollTopRef.current
-      : (el?.scrollTop ?? lastScrollTopRef.current);
+    const pinned = stickToBottomRef.current;
     // The distance from the last scroll event holds only while the rows are the
     // same: a row that arrived below the reader makes it too short.
-    const previousMemory = activelyScrolling && scrollMemoryRowKeysRef.current === groupedRowKeys
+    const sameRowKeys = scrollMemoryRowKeysRef.current === groupedRowKeys;
+    const previousMemory = sameRowKeys
       ? scrollMemorySnapshotByKeyRef.current.get(resolvedScrollMemoryKey)
       : undefined;
     scrollMemoryRowKeysRef.current = groupedRowKeys;
+    // Fast path when settled away from bottom on unchanged rows: reuse the
+    // already-captured DOM anchor and distance without forcing layout.
+    if (
+      !pinned
+      && !activelyScrolling
+      && previousMemory
+      && !previousMemory.wasPinnedToBottom
+      && previousMemory.anchorRowKey != null
+    ) {
+      rememberBoundedChatScrollMemory(
+        scrollMemorySnapshotByKeyRef.current,
+        resolvedScrollMemoryKey,
+        {
+          ...previousMemory,
+          lastSeenRowKey: groupedRowKeys.length ? groupedRowKeys[groupedRowKeys.length - 1]! : null,
+          savedAtMs: Date.now(),
+        },
+      );
+      return;
+    }
+    // Skip DOM reads when pinned to bottom or mid-scroll (`armScrollSettle`
+    // refines from DOM once scrolling pauses). When settled away from bottom
+    // and rows changed (prepend, new arrivals, or missing anchor), read the
+    // real DOM anchor, top-padding offset, and distance-from-bottom fallback.
+    const skipDomRead = pinned || activelyScrolling;
+    const scrollTopAtExit = skipDomRead ? lastScrollTopRef.current : (el?.scrollTop ?? lastScrollTopRef.current);
     const existingDistance = previousMemory?.distanceFromBottomPx
-      ?? (activelyScrolling && el && !stickToBottomRef.current
+      ?? (activelyScrolling && el && !pinned
         ? Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight)
         : undefined);
     rememberBoundedChatScrollMemory(
@@ -11014,10 +11146,10 @@ function AgentChatMessageListMain({
       resolvedScrollMemoryKey,
       captureScrollMemory(
         groupedRowKeys,
-        stickToBottomRef.current,
+        pinned,
         el,
         scrollTopAtExit,
-        activelyScrolling
+        skipDomRead
           ? { skipDomRead: true, ...(existingDistance != null ? { distanceFromBottomPx: existingDistance } : {}) }
           : undefined,
       ),
@@ -11157,11 +11289,12 @@ function AgentChatMessageListMain({
     }
     if (!resolvedScrollMemoryKey || scrollRestoreActiveRef.current) return;
     const el = scrollRef.current;
-    const scrollTopAtExit = el?.scrollTop ?? lastScrollTopRef.current;
+    const pinned = stickToBottomRef.current;
+    const scrollTopAtExit = pinned ? lastScrollTopRef.current : (el?.scrollTop ?? lastScrollTopRef.current);
     rememberBoundedChatScrollMemory(
       scrollMemorySnapshotByKeyRef.current,
       resolvedScrollMemoryKey,
-      captureScrollMemory(groupedRowKeys, stickToBottomRef.current, el, scrollTopAtExit),
+      captureScrollMemory(groupedRowKeys, pinned, el, scrollTopAtExit, pinned ? { skipDomRead: true } : undefined),
     );
   }, [
     applyScrollRestore,

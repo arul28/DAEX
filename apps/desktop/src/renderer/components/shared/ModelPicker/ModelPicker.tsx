@@ -47,6 +47,8 @@ import {
 } from "./runtimeCatalogCache";
 import { fetchSharedRuntimeCatalog } from "./sharedCatalogFetch";
 import { useRuntimeCatalogVersion } from "./useRuntimeCatalogVersion";
+import { useAccountOwnedDropEpoch } from "../../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
 import {
   ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE,
   ADE_FREE_MODELS_REPORTING_ROW_LINE,
@@ -427,29 +429,38 @@ export const ModelPicker = memo(function ModelPicker({
    * value instead of syncing it in an effect makes the pairing impossible, and
    * a late in-flight response tagged with the old machine simply never shows.
    */
+  const accountDropEpoch = useAccountOwnedDropEpoch();
   const [runtimeCatalogState, setRuntimeCatalogState] = useState<{
     scopeKey: string;
+    dropEpoch: number;
     catalog: AgentChatModelCatalog | null;
-  }>(() => ({ scopeKey: catalogScopeKey, catalog: getSharedRuntimeCatalog(catalogScopeKey) }));
-  const heldCatalog = runtimeCatalogState.scopeKey === catalogScopeKey
+  }>(() => ({ scopeKey: catalogScopeKey, dropEpoch: accountDropEpoch, catalog: getSharedRuntimeCatalog(catalogScopeKey) }));
+  const heldCatalog = runtimeCatalogState.scopeKey === catalogScopeKey && runtimeCatalogState.dropEpoch === accountDropEpoch
     ? runtimeCatalogState.catalog
     : getSharedRuntimeCatalog(catalogScopeKey);
   const runtimeCatalog = accountOnly ? null : heldCatalog;
   const setRuntimeCatalog = useCallback((catalog: AgentChatModelCatalog | null) => {
-    setRuntimeCatalogState({ scopeKey: catalogScopeKey, catalog });
-  }, [catalogScopeKey]);
+    setRuntimeCatalogState({ scopeKey: catalogScopeKey, dropEpoch: accountDropEpoch, catalog });
+  }, [accountDropEpoch, catalogScopeKey]);
   // Another surface (the "@" menu, Settings › Providers) can load or refresh
   // this machine's bucket while the picker is mounted: follow it.
   const sharedCatalogVersion = useRuntimeCatalogVersion(catalogScopeKey);
   useEffect(() => {
     const shared = getSharedRuntimeCatalog(catalogScopeKey);
-    if (!shared) return;
+    if (!shared) {
+      setRuntimeCatalogState((current) => (
+        current.scopeKey === catalogScopeKey && current.dropEpoch === accountDropEpoch && current.catalog === null
+          ? current
+          : { scopeKey: catalogScopeKey, dropEpoch: accountDropEpoch, catalog: null }
+      ));
+      return;
+    }
     setRuntimeCatalogState((current) => (
-      current.scopeKey === catalogScopeKey && current.catalog === shared
+      current.scopeKey === catalogScopeKey && current.dropEpoch === accountDropEpoch && current.catalog === shared
         ? current
-        : { scopeKey: catalogScopeKey, catalog: shared }
+        : { scopeKey: catalogScopeKey, dropEpoch: accountDropEpoch, catalog: shared }
     ));
-  }, [catalogScopeKey, sharedCatalogVersion]);
+  }, [accountDropEpoch, catalogScopeKey, sharedCatalogVersion]);
   const [refreshingProvider, setRefreshingProvider] = useState<AgentChatModelCatalogRefreshProvider | null>(null);
   const [refreshErrorProvider, setRefreshErrorProvider] = useState<AgentChatModelCatalogRefreshProvider | null>(null);
   const { recents } = useModelRecents({ hydrate: open });
@@ -496,6 +507,7 @@ export const ModelPicker = memo(function ModelPicker({
     // `sharedCatalogFetch` so the wizard's model select runs the identical
     // protocol. Only the picker's own state lands here.
     const refreshSpan = refreshSpanRef.current;
+    const readStamp = accountReadStamp();
     const result = await fetchSharedRuntimeCatalog({
       scopeKey: catalogScopeKey,
       mode: args.mode,
@@ -505,6 +517,7 @@ export const ModelPicker = memo(function ModelPicker({
       pin: runtimePinRef.current,
     });
     if (result.status === "unavailable") return null;
+    if (!isAccountReadCurrent(readStamp)) return null;
     if (catalogScopeKeyRef.current !== catalogScopeKey) {
       return result.status === "ok" ? result.catalog : null;
     }
@@ -526,7 +539,7 @@ export const ModelPicker = memo(function ModelPicker({
     refreshSpanRef.current += 1;
     setRefreshingProvider(null);
     setRefreshErrorProvider(null);
-  }, [accountOnly, catalogScopeKey]);
+  }, [accountDropEpoch, accountOnly, catalogScopeKey]);
 
   // Copilot's Auto row gets its name ("Copilot Fusion") and its profiles only
   // from the account's catalog, so a chat on it reads the list while closed.
@@ -592,12 +605,20 @@ export const ModelPicker = memo(function ModelPicker({
     }
   }, [catalogScopeKey, cursorSource, loadRuntimeCatalog, onRuntimeCatalogRefreshed, setRuntimeCatalog]);
 
-  const catalogModels = useMemo(
-    () => descriptorsFromAgentChatModelCatalog(runtimeCatalog, filter, catalogScopeKey),
-    [catalogScopeKey, filter, runtimeCatalog],
-  );
+  const catalogModels = useMemo(() => {
+    if (!runtimeCatalog) return { models: [] as ModelDescriptor[], availableModelIds: [] as string[] };
+    // Ensure descriptors for this scope are populated for `selectedModel` even
+    // while closed (O(1) memo hit when already parsed), but skip filtered popup
+    // list derivation until the popover actually opens.
+    if (!open) {
+      descriptorsFromAgentChatModelCatalog(runtimeCatalog, undefined, catalogScopeKey);
+      return { models: [] as ModelDescriptor[], availableModelIds: [] as string[] };
+    }
+    return descriptorsFromAgentChatModelCatalog(runtimeCatalog, filter, catalogScopeKey);
+  }, [catalogScopeKey, filter, open, runtimeCatalog]);
 
   const modelList = useMemo<readonly ModelDescriptor[]>(() => {
+    if (!open) return [];
     const constrainedAvailable = constrainToAvailableModelIds
       ? new Set((availableModelIds ?? []).map((id) => id.trim()).filter(Boolean))
       : null;
@@ -633,10 +654,11 @@ export const ModelPicker = memo(function ModelPicker({
     return withCopilotCatalogOrder([...merged.values()], catalogModels.models);
     // sharedCatalogVersion: the names come from module state, which the account's lists also fill.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [models, availableModelIds, value, filter, catalogMode, catalogModels.models, catalogScopeKey, constrainToAvailableModelIds, sharedCatalogVersion, skipRuntimeCatalogFilter, accountOnly]);
+  }, [open, models, availableModelIds, value, filter, catalogMode, catalogModels.models, catalogScopeKey, constrainToAvailableModelIds, sharedCatalogVersion, skipRuntimeCatalogFilter, accountOnly]);
 
   const effectiveValue = useMemo<string>(() => {
     if (value && value.length > 0) return value;
+    if (!open) return "";
     if (recents.length > 0) {
       const fromRecents = recents.find((id) => modelList.some((m) => m.id === id));
       if (fromRecents) return fromRecents;
@@ -644,7 +666,7 @@ export const ModelPicker = memo(function ModelPicker({
     }
     const firstModel = modelList[0];
     return firstModel ? firstModel.id : "";
-  }, [value, recents, modelList]);
+  }, [open, value, recents, modelList]);
 
   // `sharedCatalogVersion`: a refresh of this machine's catalog (Settings,
   // another surface) or the account's list can change the selected model's
@@ -657,12 +679,13 @@ export const ModelPicker = memo(function ModelPicker({
   }, [accountOnly, catalogScopeKey, runtimeCatalog, sharedCatalogVersion, value]);
 
   const availableSet = useMemo(() => {
+    if (!open) return null;
     const ids = constrainToAvailableModelIds || !runtimeCatalog
       ? availableModelIds
       : catalogModels.availableModelIds;
     if (!ids) return null;
     return new Set(ids.map((id) => id.trim()).filter(Boolean));
-  }, [availableModelIds, catalogModels.availableModelIds, constrainToAvailableModelIds, runtimeCatalog]);
+  }, [availableModelIds, catalogModels.availableModelIds, constrainToAvailableModelIds, open, runtimeCatalog]);
 
   const isAvailable = useCallback(
     (modelId: string): boolean => {

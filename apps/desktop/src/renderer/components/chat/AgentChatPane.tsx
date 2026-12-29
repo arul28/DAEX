@@ -578,6 +578,7 @@ import { useComposerSendStart } from "./useComposerSendStart";
 import {
   isReadStillOwned,
   registerAccountOwnedCache,
+  useAccountOwnedDropEpoch,
   useOnAccountOwnedDrop,
 } from "../../state/accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope, type AccountReadStamp } from "../../state/accountScopedStorage";
@@ -843,7 +844,12 @@ import {
   listAgentChatSessionsRead,
   nextChatReadSequence,
 } from "../../lib/agentChatSessionListCache";
-import { getAgentChatSlashCommandsCached, peekAgentChatSlashCommandsCache } from "../../lib/agentChatSlashCommandsCache";
+import {
+  getAgentChatSlashCommandsCached,
+  getScopedSlashCommandsCached,
+  peekAgentChatSlashCommandsCache,
+  peekScopedSlashCommandsCache,
+} from "../../lib/agentChatSlashCommandsCache";
 import {
   AI_STATUS_CACHE_INVALIDATED_EVENT,
   AI_STATUS_CACHE_UPDATED_EVENT,
@@ -3887,15 +3893,33 @@ const LOCKED_SUMMARY_MISSING_CONFIRM_MS = 60_000;
  * switch, a Focus grid page) starts empty; on a busy brain the first read can
  * fail for a while, which left a running chat on "Select model".
  */
+const EMPTY_SLASH_COMMANDS: import("../../../shared/types").AgentChatSlashCommand[] = [];
+const EMPTY_AGENT_CHAT_SESSIONS: AgentChatSessionSummary[] = [];
 const lastLockedSessionSummaryById = new Map<string, AgentChatSessionSummary>();
 const LAST_LOCKED_SESSION_SUMMARY_LIMIT = 200;
-function rememberLockedSessionSummary(summary: AgentChatSessionSummary): void {
-  lastLockedSessionSummaryById.delete(summary.sessionId);
-  lastLockedSessionSummaryById.set(summary.sessionId, summary);
+function lockedSessionSummaryKey(sessionId: string, scopeKey?: string | null): string {
+  const scope = typeof scopeKey === "string" && scopeKey.trim() ? scopeKey.trim() : "";
+  return scope ? `${scope}\0${sessionId}` : sessionId;
+}
+function peekRememberedLockedSessionSummary(
+  sessionId: string,
+  scopeKey?: string | null,
+): AgentChatSessionSummary | undefined {
+  if (scopeKey) return lastLockedSessionSummaryById.get(lockedSessionSummaryKey(sessionId, scopeKey));
+  return lastLockedSessionSummaryById.get(sessionId);
+}
+function rememberLockedSessionSummary(summary: AgentChatSessionSummary, scopeKey?: string | null): void {
+  const key = lockedSessionSummaryKey(summary.sessionId, scopeKey);
+  lastLockedSessionSummaryById.delete(key);
+  lastLockedSessionSummaryById.set(key, summary);
   if (lastLockedSessionSummaryById.size > LAST_LOCKED_SESSION_SUMMARY_LIMIT) {
     const oldest = lastLockedSessionSummaryById.keys().next().value;
     if (oldest != null) lastLockedSessionSummaryById.delete(oldest);
   }
+}
+function forgetRememberedLockedSessionSummary(sessionId: string, scopeKey?: string | null): void {
+  lastLockedSessionSummaryById.delete(lockedSessionSummaryKey(sessionId, scopeKey));
+  lastLockedSessionSummaryById.delete(sessionId);
 }
 
 /** Last-used model, then the app-wide default, then whatever is listed first. */
@@ -6219,17 +6243,89 @@ function AgentChatPaneContent({
     ?? (isWorkDraftComposer
       ? WORK_START_DRAFT_COMPANION_STATE_KEY
       : laneId ? `draft:${laneId}` : "draft");
-  const [sessions, setSessions] = useState<AgentChatSessionSummary[]>(() => {
-    if (!lockSessionId) return [];
-    if (initialSessionSummary?.sessionId === lockSessionId) return [initialSessionSummary];
-    const remembered = lastLockedSessionSummaryById.get(lockSessionId)
+  const accountDropEpoch = useAccountOwnedDropEpoch();
+  const accountDropEpochRef = useRef(accountDropEpoch);
+  accountDropEpochRef.current = accountDropEpoch;
+  const initialAccountDropEpochRef = useRef(accountDropEpoch);
+  const lockedSummaryScopeKey = chatScope?.modelCatalogScopeKey ?? hostRuntimePin?.key ?? projectBinding?.key ?? null;
+  const lockedSummaryScopeKeyRef = useRef(lockedSummaryScopeKey);
+  lockedSummaryScopeKeyRef.current = lockedSummaryScopeKey;
+  const [confirmedMissingSummaryKey, setConfirmedMissingSummaryKeyRaw] = useState<string | null>(null);
+  const confirmedMissingSummaryKeyRef = useRef<string | null>(null);
+  confirmedMissingSummaryKeyRef.current = confirmedMissingSummaryKey;
+  const initialSummaryCacheKey = initialSessionSummary?.sessionId
+    ? lockedSessionSummaryKey(initialSessionSummary.sessionId, lockedSummaryScopeKey)
+    : null;
+  const initialSummaryCacheKeyRef = useRef(initialSummaryCacheKey);
+  initialSummaryCacheKeyRef.current = initialSummaryCacheKey;
+  const usableInitialSessionSummary = (
+    initialSessionSummary
+    && accountDropEpoch === initialAccountDropEpochRef.current
+    && confirmedMissingSummaryKey !== initialSummaryCacheKey
+  ) ? initialSessionSummary : null;
+  const usableInitialSessionSummaryRef = useRef(usableInitialSessionSummary);
+  usableInitialSessionSummaryRef.current = usableInitialSessionSummary;
+  const setConfirmedMissingSummaryKey = useCallback(
+    (next: string | null | ((current: string | null) => string | null)) => {
+      const resolved = typeof next === "function" ? next(confirmedMissingSummaryKeyRef.current) : next;
+      confirmedMissingSummaryKeyRef.current = resolved;
+      if (resolved !== null && resolved === initialSummaryCacheKeyRef.current) {
+        usableInitialSessionSummaryRef.current = null;
+      }
+      setConfirmedMissingSummaryKeyRaw(resolved);
+    },
+    [],
+  );
+  const [sessionsState, setSessionsState] = useState<{
+    accountDropEpoch: number;
+    scopeKey: string | null;
+    rows: AgentChatSessionSummary[];
+  }>(() => {
+    if (!lockSessionId) return { accountDropEpoch, scopeKey: lockedSummaryScopeKey, rows: [] };
+    if (initialSessionSummary?.sessionId === lockSessionId) {
+      return { accountDropEpoch, scopeKey: lockedSummaryScopeKey, rows: [initialSessionSummary] };
+    }
+    const remembered = peekRememberedLockedSessionSummary(lockSessionId, lockedSummaryScopeKey)
+      ?? peekRememberedLockedSessionSummary(lockSessionId)
       ?? peekWebDomainCachedSummary(lockSessionId, hostRuntimePin ?? projectBinding);
-    return remembered ? [withoutOldEffort(remembered, lockSessionReasoningEffort)] : [];
+    return {
+      accountDropEpoch,
+      scopeKey: lockedSummaryScopeKey,
+      rows: remembered ? [withoutOldEffort(remembered, lockSessionReasoningEffort)] : [],
+    };
   });
+  const sessions = (
+    sessionsState.accountDropEpoch === accountDropEpoch
+    && (sessionsState.scopeKey === null || lockedSummaryScopeKey === null || sessionsState.scopeKey === lockedSummaryScopeKey)
+  ) ? sessionsState.rows : EMPTY_AGENT_CHAT_SESSIONS;
+  const setSessions = useCallback((
+    updater: AgentChatSessionSummary[] | ((prev: AgentChatSessionSummary[]) => AgentChatSessionSummary[]),
+  ) => {
+    const epoch = accountDropEpochRef.current;
+    const scopeKey = lockedSummaryScopeKeyRef.current;
+    setSessionsState((prev) => {
+      const matchesOwner = prev.accountDropEpoch === epoch
+        && (prev.scopeKey === null || scopeKey === null || prev.scopeKey === scopeKey);
+      const currentRows = matchesOwner ? prev.rows : EMPTY_AGENT_CHAT_SESSIONS;
+      const nextRows = typeof updater === "function" ? updater(currentRows) : updater;
+      if (matchesOwner && prev.scopeKey === scopeKey && nextRows === prev.rows) return prev;
+      return { accountDropEpoch: epoch, scopeKey, rows: nextRows };
+    });
+  }, []);
   const [archivedSessions, setArchivedSessions] = useState<AgentChatSessionSummary[]>([]);
-  // A locked pane re-selects its own chat on every streamed event.
-  const [selectedSessionId, setSelectedSessionId] = useStateSkippingSameValue<string | null>(
-    lockSessionId ?? initialSessionId ?? null,
+  // A locked pane (`lockSessionId`) always selects its locked session on
+  // render 1 so a switch never pays a synchronous 2nd render before paint or
+  // briefly disables composer controls while `selectedSessionId` catches up.
+  const [unlockedSelectedSessionId, setUnlockedSelectedSessionId] = useStateSkippingSameValue<string | null>(
+    lockSessionId ? null : (initialSessionId ?? null),
+  );
+  const selectedSessionId = lockSessionId ?? unlockedSelectedSessionId;
+  const setSelectedSessionId = useCallback(
+    (next: string | null | ((current: string | null) => string | null)) => {
+      if (lockSessionIdRef.current) return;
+      setUnlockedSelectedSessionId(next);
+    },
+    [setUnlockedSelectedSessionId],
   );
   const [draftLaunchTargetId, setDraftLaunchTargetId] = useState<string | null>(null);
   const isWorkCliLaunchDraft =
@@ -6536,14 +6632,23 @@ function AgentChatPaneContent({
   }, []);
   const draftAttachmentOwnerBindingRef = useRef<OpenProjectBinding | null>(null);
   const [contextAttachments, setContextAttachments] = useState<AgentChatContextAttachment[]>([]);
-  const [sdkSlashCommands, setSdkSlashCommandsState] = useState<import("../../../shared/types").AgentChatSlashCommand[]>([]);
-  // Re-read after every turn; an unchanged list keeps its identity.
-  // The chat the slash-command read in state belongs to (null for a lane-level
-  // read). A read for another chat always changes it, so the pane renders even
-  // when the new list equals the previous chat's.
-  const [sdkSlashCommandsChatId, setSdkSlashCommandsChatId] = useState<string | null>(null);
-  const setSdkSlashCommands = useCallback((next: import("../../../shared/types").AgentChatSlashCommand[]) => {
-    setSdkSlashCommandsState((prev) => reuseStructurallyEqualArray(next, prev));
+  const [sdkSlashCommandsState, setSdkSlashCommandsRaw] = useState<{
+    identity: string;
+    chatId: string | null;
+    commands: import("../../../shared/types").AgentChatSlashCommand[];
+  }>({ identity: "", chatId: null, commands: [] });
+  const sdkSlashCommands = sdkSlashCommandsState.commands;
+  const sdkSlashCommandsChatId = sdkSlashCommandsState.chatId;
+  const setSdkSlashCommandsScoped = useCallback((
+    identity: string,
+    chatId: string | null,
+    next: import("../../../shared/types").AgentChatSlashCommand[],
+  ) => {
+    setSdkSlashCommandsRaw((prev) => {
+      const reused = reuseStructurallyEqualArray(next, prev.commands);
+      if (prev.identity === identity && prev.chatId === chatId && reused === prev.commands) return prev;
+      return { identity, chatId, commands: reused };
+    });
   }, []);
   const [sendOnEnter, setSendOnEnter] = useState(true);
   // The composer's text lives in a store the composer reads itself: a keystroke
@@ -7699,8 +7804,25 @@ function AgentChatPaneContent({
   const launchAwaitingSessionRef = useRef(launchAwaitingSession);
   launchAwaitingSessionRef.current = launchAwaitingSession;
   const selectedSession = useMemo(
-    () => (selectedSessionId ? sessions.find((session) => session.sessionId === selectedSessionId) ?? null : null),
-    [sessions, selectedSessionId]
+    () => {
+      if (!selectedSessionId) return null;
+      const listed = sessions.find((session) => session.sessionId === selectedSessionId);
+      if (listed) return listed;
+      const currentKey = lockedSessionSummaryKey(selectedSessionId, lockedSummaryScopeKey);
+      // Never resurrect a session that an authoritative read confirmed missing,
+      // or a pre-account-switch prop summary after an account drop.
+      if (confirmedMissingSummaryKey === currentKey) return null;
+      if (usableInitialSessionSummary?.sessionId === selectedSessionId) {
+        return usableInitialSessionSummary;
+      }
+      if (lockedSingleSessionMode) {
+        const remembered = peekRememberedLockedSessionSummary(selectedSessionId, lockedSummaryScopeKey)
+          ?? peekWebDomainCachedSummary(selectedSessionId, hostRuntimePin ?? projectBinding);
+        if (remembered) return withoutOldEffort(remembered, lockSessionReasoningEffort);
+      }
+      return null;
+    },
+    [confirmedMissingSummaryKey, hostRuntimePin, lockSessionReasoningEffort, lockedSingleSessionMode, lockedSummaryScopeKey, projectBinding, selectedSessionId, sessions, usableInitialSessionSummary],
   );
   // Codex Daybreak: the selected chat's stored choice, or the draft's own
   // until it launches. Switching chats (or to a draft) re-reads it.
@@ -8146,10 +8268,10 @@ function AgentChatPaneContent({
     () => (
       renderedSessionId
         ? sessions.find((session) => session.sessionId === renderedSessionId)
-          ?? (initialSessionSummary?.sessionId === renderedSessionId ? initialSessionSummary : null)
+          ?? (usableInitialSessionSummary?.sessionId === renderedSessionId ? usableInitialSessionSummary : null)
         : null
     ),
-    [initialSessionSummary, renderedSessionId, sessions],
+    [renderedSessionId, sessions, usableInitialSessionSummary],
   );
   const foreignRenderedLaneId = useForeignSessionLaneId(
     renderedSessionId,
@@ -9556,11 +9678,11 @@ function AgentChatPaneContent({
     const open: Record<string, DerivedPendingInput[]> = {};
     for (const [sessionId, entries] of Object.entries(pendingInputsBySession)) {
       const summary = sessions.find((entry) => entry.sessionId === sessionId)
-        ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
+        ?? (usableInitialSessionSummary?.sessionId === sessionId ? usableInitialSessionSummary : null);
       open[sessionId] = resolvePendingInputs(entries, summary);
     }
     return open;
-  }, [pendingInputsBySession, sessions, initialSessionSummary]);
+  }, [pendingInputsBySession, sessions, usableInitialSessionSummary]);
   // What the chat shows: without the cards whose answer is on its way.
   const closingInputs = useSyncExternalStore(subscribeClosingPendingInputs, peekClosingPendingInputs, peekClosingPendingInputs);
   const resolvedPendingInputsBySession = useMemo(() => {
@@ -12037,13 +12159,23 @@ function AgentChatPaneContent({
     return true;
   }, []);
 
-  const lockedSummaryInFlightRef = useRef<{ sessionId: string; pinKey: string | null; generation: number; promise: Promise<AgentChatSessionSummary | null> } | null>(null);
+  const lockedSummaryInFlightRef = useRef<{
+    sessionId: string;
+    pinKey: string | null;
+    scopeKey: string | null;
+    generation: number;
+    accountStamp: AccountReadStamp;
+    promise: Promise<AgentChatSessionSummary | null>;
+  } | null>(null);
   const runLockedSessionSummaryRead = useCallback(async (options?: { force?: boolean }) => {
     if (!lockSessionId) {
       setSessions(keepEmptyArray);
       setArchivedSessions(keepEmptyArray);
       return null;
     }
+    const readStamp = accountReadStamp();
+    const scopeKeyAtRead = lockedSummaryScopeKeyRef.current;
+    const summaryCacheKey = lockedSessionSummaryKey(lockSessionId, scopeKeyAtRead);
 
     if (launchAwaitingSessionRef.current) {
       // The brain has reserved this id but not created the chat yet; asking
@@ -12062,11 +12194,17 @@ function AgentChatPaneContent({
     let answerSeq = read.seq;
     const summaryConfirmed = sessionsRef.current[0]?.sessionId === lockSessionId
       && unconfirmedSummarySessionIdRef.current !== lockSessionId;
-    if (!options?.force && !seededInitialSummaryRef.current && !summaryConfirmed && initialSessionSummary?.sessionId === lockSessionId) {
-      summary = initialSessionSummary;
+    const canSeedInitialSummary = Boolean(
+      initialSessionSummary?.sessionId === lockSessionId
+      && accountDropEpochRef.current === initialAccountDropEpochRef.current
+      && confirmedMissingSummaryKeyRef.current !== summaryCacheKey,
+    );
+    if (!options?.force && !seededInitialSummaryRef.current && !summaryConfirmed && canSeedInitialSummary) {
+      summary = initialSessionSummary!;
       seededInitialSummaryRef.current = true;
-      // The one handed in can be an old list row: ask the chat's computer too.
-      if (!read.away) void refreshLockedSessionSummaryRef.current({ force: true }).catch(() => undefined);
+      // The one handed in can be an old list row: ask the chat's computer too,
+      // reusing any in-flight openBundle summary rather than forcing a duplicate RPC.
+      if (!read.away) void refreshLockedSessionSummaryRef.current({ force: false }).catch(() => undefined);
     } else {
       try {
         summary = await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), async (chatPin) => {
@@ -12091,9 +12229,15 @@ function AgentChatPaneContent({
         readFailed = true;
       }
     }
-    // The pane moved to another chat (or unmounted) while this read was in
-    // flight; its answer belongs to nobody on screen now.
-    if (lockedSummarySessionRef.current !== lockSessionId) return summary;
+    // The pane moved to another chat, unmounted, or changed account/machine
+    // while this read was in flight; its answer belongs to nobody on screen now.
+    if (
+      lockedSummarySessionRef.current !== lockSessionId
+      || lockedSummaryScopeKeyRef.current !== scopeKeyAtRead
+      || !isAccountReadCurrent(readStamp)
+    ) {
+      return null;
+    }
     if (!takeSummaryRead(lockSessionId, { seq: answerSeq }, summary != null)) return summary;
 
     // The summary is the only source of this chat's title and model. A failed
@@ -12104,21 +12248,23 @@ function AgentChatPaneContent({
     const keepHeld = summary == null && scheduleLockedSummaryRetry(readFailed ? "failed" : "missing");
     if (summary) {
       resetLockedSummaryRetry();
-      rememberLockedSessionSummary(summary);
+      setConfirmedMissingSummaryKey((current) => (current === summaryCacheKey ? null : current));
+      rememberLockedSessionSummary(summary, scopeKeyAtRead);
       if (readLive) {
         // A hidden chat takes no live changes, so its answer is soon old.
         if (isTileVisibleRef.current) setUnconfirmedSummarySessionId(null);
         noteLiveSummary(summary, read);
       }
     } else if (!keepHeld) {
-      lastLockedSessionSummaryById.delete(lockSessionId);
+      setConfirmedMissingSummaryKey(summaryCacheKey);
+      forgetRememberedLockedSessionSummary(lockSessionId, scopeKeyAtRead);
       // Its machine says, past the confirm window, that the chat is gone: a
       // switch no longer drops a locked pane's chats, so drop this one here.
       releaseRetainedChatSession(lockSessionId);
       clearAgentChatSessionViewCacheForSessions([lockSessionId]);
       clearChatSendStart(lockSessionId);
     }
-    const remembered = keepHeld ? lastLockedSessionSummaryById.get(lockSessionId) ?? null : null;
+    const remembered = keepHeld ? peekRememberedLockedSessionSummary(lockSessionId, scopeKeyAtRead) ?? null : null;
     setSessions((prev) => {
       // A re-read that says what the held summary says keeps the list as it is.
       if (summary) return reuseStructurallyEqualArray([summary], prev);
@@ -12145,22 +12291,30 @@ function AgentChatPaneContent({
     draftSelectionLockedRef.current = false;
     setSelectedSessionId(lockSessionId);
     return summary;
-  }, [beginListRead, initialSessionSummary, lockSessionId, noteLiveSummary, resetLockedSummaryRetry, scheduleLockedSummaryRetry, setSelectedSessionId, takeSummaryRead]);
+  }, [beginListRead, initialSessionSummary, lockSessionId, noteLiveSummary, resetLockedSummaryRetry, scheduleLockedSummaryRetry, setConfirmedMissingSummaryKey, setSelectedSessionId, setSessions, takeSummaryRead]);
   const refreshLockedSessionSummary = useCallback((options?: { force?: boolean }) => {
     if (!lockSessionId || launchAwaitingSessionRef.current) return runLockedSessionSummaryRead(options);
     const pinKey = chatRuntimePinRef.current?.key ?? null;
+    const scopeKey = lockedSummaryScopeKeyRef.current;
     const { generation } = listReadRef.current;
     const inFlight = lockedSummaryInFlightRef.current;
     // Even a forced read started before a schedule notification can describe
-    // the old timer. Start a fresh read and let takeSummaryRead order replies.
-    if (!options?.force && inFlight?.sessionId === lockSessionId && inFlight.pinKey === pinKey
-      && inFlight.generation === generation) {
+    // the old timer. Never join a read started under another account or scope.
+    if (
+      !options?.force
+      && inFlight?.sessionId === lockSessionId
+      && inFlight.pinKey === pinKey
+      && inFlight.scopeKey === scopeKey
+      && inFlight.generation === generation
+      && isAccountReadCurrent(inFlight.accountStamp)
+    ) {
       return inFlight.promise;
     }
+    const accountStamp = accountReadStamp();
     const promise = runLockedSessionSummaryRead(options).finally(() => {
       if (lockedSummaryInFlightRef.current?.promise === promise) lockedSummaryInFlightRef.current = null;
     });
-    lockedSummaryInFlightRef.current = { sessionId: lockSessionId, pinKey, generation, promise };
+    lockedSummaryInFlightRef.current = { sessionId: lockSessionId, pinKey, scopeKey, generation, accountStamp, promise };
     return promise;
   }, [lockSessionId, runLockedSessionSummaryRead]);
   const refreshLockedSessionSummaryRef = useRef(refreshLockedSessionSummary);
@@ -12719,8 +12873,9 @@ function AgentChatPaneContent({
       typeof cached.historyCursor === "number" ? cached.historyCursor : null,
       cached.headTrimmed === true,
     );
+    const fallbackSummary = usableInitialSessionSummaryRef.current;
     const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
-      ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
+      ?? (fallbackSummary?.sessionId === sessionId ? fallbackSummary : null);
     commitSessionViewState(
       sessionId,
       cached.events,
@@ -12730,7 +12885,7 @@ function AgentChatPaneContent({
       sessionSummary,
     );
     return true;
-  }, [applyOlderHistoryCursor, commitSessionViewState, initialSessionSummary]);
+  }, [applyOlderHistoryCursor, commitSessionViewState, usableInitialSessionSummary]);
 
   /** Takes the bubbles of kept messages out of the view, and out of the view this window keeps for the next open. */
   const dropTakenBackMessages = useCallback((sessionId: string, messageIds: readonly string[]) => {
@@ -12750,6 +12905,7 @@ function AgentChatPaneContent({
       detachedHistorySessionsRef.current.has(sessionId),
       trimmedHeadSessionsRef.current.has(sessionId),
     );
+    const fallbackSummary = usableInitialSessionSummaryRef.current;
     commitSessionViewState(
       sessionId,
       left,
@@ -12757,9 +12913,9 @@ function AgentChatPaneContent({
       derived.pendingInputs,
       derived.pendingSteers,
       sessionsRef.current.find((entry) => entry.sessionId === sessionId)
-        ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null),
+        ?? (fallbackSummary?.sessionId === sessionId ? fallbackSummary : null),
     );
-  }, [commitSessionViewState, initialSessionSummary]);
+  }, [commitSessionViewState, usableInitialSessionSummary]);
 
   const loadHistory = useCallback(async (
     sessionId: string,
@@ -13070,8 +13226,9 @@ function AgentChatPaneContent({
       } else {
         clearHistoryCompleted(sessionId);
       }
+      const fallbackSummary = usableInitialSessionSummaryRef.current;
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
-        ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
+        ?? (fallbackSummary?.sessionId === sessionId ? fallbackSummary : null);
       if (merged === existing) {
         updateAgentChatSessionViewCacheHistoryCursor(sessionId, historyCursor, trimmedHeadSessionsRef.current.has(sessionId));
         const nextTurnActive = resolveUnchangedHistoryTurnActive(
@@ -13133,7 +13290,7 @@ function AgentChatPaneContent({
       inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, connectionMark, accountGeneration: account?.generation, promise: task });
     }
     return task;
-  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearHistoryCompleted, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, markHistoryCompleted, markLiveHistorySettled]);
+  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearHistoryCompleted, clearSessionView, commitSessionViewState, keepsSelectedResidentWindow, markHistoryCompleted, markLiveHistorySettled, usableInitialSessionSummary]);
 
   /**
    * Resolves `true` once the backoff elapses, or `false` if the wait was
@@ -13452,12 +13609,13 @@ function AgentChatPaneContent({
     writeAgentChatSessionViewCache(sessionId, events, derived, olderCursor, maxEvents, false, olderCursor == null);
     eventsBySessionRef.current = { ...eventsBySessionRef.current, [sessionId]: events };
     setEventsBySession((prev) => ({ ...prev, [sessionId]: events }));
+    const fallbackSummary = usableInitialSessionSummaryRef.current;
     const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
-      ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
+      ?? (fallbackSummary?.sessionId === sessionId ? fallbackSummary : null);
     setTurnActiveBySession((prev) => ({ ...prev, [sessionId]: resolveTurnActive(events, derived.turnActive, sessionSummary) }));
     setPendingInputsBySession((prev) => ({ ...prev, [sessionId]: derived.pendingInputs }));
     setPendingSteersBySession((prev) => ({ ...prev, [sessionId]: derived.pendingSteers }));
-  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, initialSessionSummary, noteHistoryNavigation]);
+  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, noteHistoryNavigation, usableInitialSessionSummary]);
 
   /**
    * Go to the event with persisted sequence `eventSeq`, which the held rows
@@ -13684,28 +13842,26 @@ function AgentChatPaneContent({
     };
   }, []);
 
-  // Prop-driven chat switches already render the incoming transcript from
-  // `renderedSessionId`. Apply the matching session/composer state before the
-  // browser paints so controls from the outgoing chat can never share that
-  // frame (for example, an active Stop button over a settled transcript).
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (lockSessionId) {
       pendingSelectedSessionIdRef.current = null;
       draftSelectionLockedRef.current = false;
-      setSelectedSessionId(lockSessionId);
     }
-  }, [lockSessionId, setSelectedSessionId]);
+  }, [lockSessionId]);
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (!lockedSingleSessionMode || !lockSessionId) return;
-    if (initialSessionSummary?.sessionId !== lockSessionId) {
+    const scopeKey = lockedSummaryScopeKeyRef.current;
+    const summaryKey = lockedSessionSummaryKey(lockSessionId, scopeKey);
+    if (confirmedMissingSummaryKey === summaryKey) return;
+    if (initialSessionSummary?.sessionId !== lockSessionId || accountDropEpoch !== initialAccountDropEpochRef.current) {
       // No summary handed in: show the one this chat had last time it was
       // open (from RAM or persistent Web IndexedDB cache) until the fresh read
       // lands, so its title and model paint on frame 1.
-      const remembered = lastLockedSessionSummaryById.get(lockSessionId)
+      const remembered = peekRememberedLockedSessionSummary(lockSessionId, scopeKey)
         ?? peekWebDomainCachedSummary(lockSessionId, chatRuntimePinRef.current);
       if (remembered) {
-        rememberLockedSessionSummary(remembered);
+        rememberLockedSessionSummary(remembered, scopeKey);
         if (sessionsRef.current[0]?.sessionId !== lockSessionId) holdUnconfirmedSummary(lockSessionId);
         const held = withoutOldEffort(remembered, lockSessionReasoningEffortRef.current);
         setSessions((prev) => (prev[0]?.sessionId === lockSessionId ? prev : [held]));
@@ -13717,8 +13873,7 @@ function AgentChatPaneContent({
     holdUnconfirmedSummary(lockSessionId);
     setSessions((prev) => reuseStructurallyEqualArray([initialSessionSummary], prev));
     draftSelectionLockedRef.current = false;
-    setSelectedSessionId(lockSessionId);
-  }, [holdUnconfirmedSummary, initialSessionSummary, lockSessionId, lockedSingleSessionMode, setSelectedSessionId]);
+  }, [accountDropEpoch, confirmedMissingSummaryKey, holdUnconfirmedSummary, initialSessionSummary, lockSessionId, lockedSingleSessionMode]);
 
   useLayoutEffect(() => {
     const nextInitialSessionId = initialSessionId ?? null;
@@ -13969,7 +14124,7 @@ function AgentChatPaneContent({
     let cancelled = false;
 
     const bootSessions = async () => {
-      const hasRenderableSession = Boolean(selectedSessionIdRef.current || lockSessionId || initialSessionSummary);
+      const hasRenderableSession = Boolean(selectedSessionIdRef.current || lockSessionId || usableInitialSessionSummary);
       setLoading(!hasRenderableSession);
       const bootPin = chatRuntimePinRef.current;
       if (
@@ -13994,7 +14149,7 @@ function AgentChatPaneContent({
     return () => {
       cancelled = true;
     };
-  }, [initialSessionSummary, lockSessionId, projectRoot, refreshSessions]);
+  }, [accountDropEpoch, lockSessionId, projectRoot, refreshSessions, usableInitialSessionSummary]);
 
   // "Send with Enter" applies to a chat that is already open.
   useEffect(() => {
@@ -15220,25 +15375,87 @@ function AgentChatPaneContent({
     return () => releaseHeldAttachments([...sent]);
   }, []);
 
-  // Fetch provider slash commands when session, lane, or draft provider changes.
+  // Bind displayed slash commands synchronously to (scope, account epoch, target)
+  // so switching an idle personal draft from machine A -> B with the same
+  // provider (no remount) or switching accounts never leaves A's commands visible.
+  const slashCommandsScopeKey = chatScope
+    ? chatScope.modelCatalogScopeKey
+    : (chatRuntimePin?.key ?? projectRoot ?? "");
+  const slashCommandsTargetKey = selectedSessionId ? `session:${selectedSessionId}` : `provider:${sessionProvider}`;
+  const slashCommandsIdentity = `${slashCommandsScopeKey}::${accountDropEpoch}::${slashCommandsTargetKey}`;
+  const slashCommandsPaneUnmountedRef = useRef(false);
   useEffect(() => {
+    slashCommandsPaneUnmountedRef.current = false;
+    return () => { slashCommandsPaneUnmountedRef.current = true; };
+  }, []);
+  const slashCommandsIdentityRef = useRef(slashCommandsIdentity);
+  const slashCommandsIdentityEpochRef = useRef(0);
+  const slashCommandsRequestSeqRef = useRef(0);
+  const slashCommandsAppliedSeqRef = useRef(0);
+  if (slashCommandsIdentityRef.current !== slashCommandsIdentity) {
+    slashCommandsIdentityRef.current = slashCommandsIdentity;
+    slashCommandsIdentityEpochRef.current += 1;
+    slashCommandsAppliedSeqRef.current = 0;
+  }
+
+  // Fetch provider slash commands when session, lane, machine scope, account
+  // epoch, or draft provider changes.
+  useEffect(() => {
+    const identity = slashCommandsIdentity;
     if (!isTileActive) {
-      setSdkSlashCommands([]);
-      setSdkSlashCommandsChatId(null);
+      slashCommandsIdentityEpochRef.current += 1;
+      slashCommandsAppliedSeqRef.current = 0;
+      setSdkSlashCommandsScoped(identity, null, []);
       return;
     }
+    const identityEpoch = slashCommandsIdentityEpochRef.current;
+    const requestSeq = ++slashCommandsRequestSeqRef.current;
     if (chatScope) {
       // The personal scope answers for its own chats and its own workspace.
-      let cancelledPersonal = false;
-      chatScope.agentChat.slashCommands(
-        selectedSessionId ? { sessionId: selectedSessionId } : { provider: sessionProvider },
+      // Cache per (machine scope, session or draft provider) so rapid switches
+      // and late summary hydration don't issue duplicate slashCommands RPCs.
+      const readStamp = accountReadStamp();
+      const scopeTargetKey = selectedSessionId ? `session:${selectedSessionId}` : `provider:${sessionProvider}`;
+      const scopeReadChatId = selectedSessionId ?? null;
+      getScopedSlashCommandsCached(
+        chatScope.modelCatalogScopeKey,
+        scopeTargetKey,
+        () => chatScope.agentChat.slashCommands(
+          selectedSessionId ? { sessionId: selectedSessionId } : { provider: sessionProvider },
+        ),
       )
-        .then((cmds) => { if (!cancelledPersonal) setSdkSlashCommands(cmds); })
-        .catch(() => { if (!cancelledPersonal) setSdkSlashCommands([]); });
-      return () => { cancelledPersonal = true; };
+        .then((cmds) => {
+          if (
+            slashCommandsPaneUnmountedRef.current
+            || !isAccountReadCurrent(readStamp)
+            || slashCommandsIdentityRef.current !== identity
+            || slashCommandsIdentityEpochRef.current !== identityEpoch
+            || requestSeq < slashCommandsAppliedSeqRef.current
+          ) return;
+          slashCommandsAppliedSeqRef.current = requestSeq;
+          setSdkSlashCommandsScoped(identity, scopeReadChatId, cmds);
+        })
+        .catch(() => {
+          if (
+            !slashCommandsPaneUnmountedRef.current
+            && isAccountReadCurrent(readStamp)
+            && slashCommandsIdentityRef.current === identity
+            && slashCommandsIdentityEpochRef.current === identityEpoch
+            && slashCommandsAppliedSeqRef.current === 0
+            && requestSeq === slashCommandsRequestSeqRef.current
+          ) {
+            setSdkSlashCommandsScoped(identity, scopeReadChatId, []);
+          }
+        });
+      return;
     }
-    if (!selectedSessionId && !laneId) { setSdkSlashCommands([]); return; }
-    let cancelled = false;
+    if (!selectedSessionId && !laneId) {
+      slashCommandsIdentityEpochRef.current += 1;
+      slashCommandsAppliedSeqRef.current = 0;
+      setSdkSlashCommandsScoped(identity, null, []);
+      return;
+    }
+    const readStamp = accountReadStamp();
     const pendingHandoff = isDeferredComposerModelSelection(
       modelId,
       selectedSessionModelId,
@@ -15250,23 +15467,43 @@ function AgentChatPaneContent({
       : { laneId, provider: sessionProvider, projectRoot };
     const pin = selectedSessionId ? chatRuntimePinRef.current : draftExecutionBindingRef.current;
     if (isAccountAnsweredPin(pin)) {
-      setSdkSlashCommands([]);
+      slashCommandsIdentityEpochRef.current += 1;
+      slashCommandsAppliedSeqRef.current = 0;
+      setSdkSlashCommandsScoped(identity, null, []);
       return;
     }
     if (!selectedSessionId && draftExecutionBindingRequiredRef.current && !pin) {
-      setSdkSlashCommands([]);
+      slashCommandsIdentityEpochRef.current += 1;
+      slashCommandsAppliedSeqRef.current = 0;
+      setSdkSlashCommandsScoped(identity, null, []);
       return;
     }
     const readChatId = "sessionId" in args ? args.sessionId ?? null : null;
     getAgentChatSlashCommandsCached(args, { pin })
       .then((cmds) => {
-        if (cancelled) return;
-        setSdkSlashCommands(cmds);
-        setSdkSlashCommandsChatId(readChatId);
+        if (
+          slashCommandsPaneUnmountedRef.current
+          || !isAccountReadCurrent(readStamp)
+          || slashCommandsIdentityRef.current !== identity
+          || slashCommandsIdentityEpochRef.current !== identityEpoch
+          || requestSeq < slashCommandsAppliedSeqRef.current
+        ) return;
+        slashCommandsAppliedSeqRef.current = requestSeq;
+        setSdkSlashCommandsScoped(identity, readChatId, cmds);
       })
-      .catch(() => { if (!cancelled) setSdkSlashCommands([]); });
-    return () => { cancelled = true; };
-  }, [isBoundScopePane, isTileActive, laneId, modelId, projectRoot, selectedSessionId, selectedSessionModelId, sessionProvider]);
+      .catch(() => {
+        if (
+          !slashCommandsPaneUnmountedRef.current
+          && isAccountReadCurrent(readStamp)
+          && slashCommandsIdentityRef.current === identity
+          && slashCommandsIdentityEpochRef.current === identityEpoch
+          && slashCommandsAppliedSeqRef.current === 0
+          && requestSeq === slashCommandsRequestSeqRef.current
+        ) {
+          setSdkSlashCommandsScoped(identity, readChatId, []);
+        }
+      });
+  }, [accountDropEpoch, chatScope, isBoundScopePane, isTileActive, laneId, modelId, projectRoot, selectedSessionId, selectedSessionModelId, sessionProvider, setSdkSlashCommandsScoped, slashCommandsIdentity]);
 
   // The skill names the transcript chips (`/quality`), names only so a changed
   // description re-parses nothing. After a switch the read above takes 50-300
@@ -15277,17 +15514,25 @@ function AgentChatPaneContent({
   // arrival changes nothing. Keyed on the transcript's chat, which leads the
   // selection by one render in a prop-driven switch. With nothing cached, the
   // state's list is used as before.
-  const cachedSlashCommandsForChat = !isBoundScopePane && renderedSessionId
-    && !isDeferredComposerModelSelection(modelId, selectedSessionModelId, deferredComposerSessionIdRef.current, renderedSessionId)
-    ? peekAgentChatSlashCommandsCache({ sessionId: renderedSessionId, projectRoot }, renderedChatRuntimePin)
-    : undefined;
+  const cachedSlashCommandsForChat = renderedSessionId
+    ? (isBoundScopePane && chatScope
+      ? peekScopedSlashCommandsCache(chatScope.modelCatalogScopeKey, `session:${renderedSessionId}`)
+      : !isDeferredComposerModelSelection(modelId, selectedSessionModelId, deferredComposerSessionIdRef.current, renderedSessionId)
+        ? peekAgentChatSlashCommandsCache({ sessionId: renderedSessionId, projectRoot }, renderedChatRuntimePin)
+        : undefined)
+    : (isBoundScopePane && chatScope
+      ? peekScopedSlashCommandsCache(chatScope.modelCatalogScopeKey, `provider:${sessionProvider}`)
+      : undefined);
+  const visibleSdkSlashCommands = sdkSlashCommandsState.identity === slashCommandsIdentity
+    ? sdkSlashCommands
+    : (cachedSlashCommandsForChat ?? EMPTY_SLASH_COMMANDS);
   // A read that belongs to the chat on screen is current; until it lands, the
   // cached list stands in.
   // Parking clears the composer's actions. The hidden transcript can keep
   // using its scoped names instead of rebuilding every skill link twice.
-  const skillNameSource = isTileActive && sdkSlashCommandsChatId === renderedSessionId
+  const skillNameSource = isTileActive && sdkSlashCommandsState.identity === slashCommandsIdentity && sdkSlashCommandsChatId === renderedSessionId
     ? sdkSlashCommands
-    : cachedSlashCommandsForChat ?? sdkSlashCommands;
+    : cachedSlashCommandsForChat ?? visibleSdkSlashCommands;
   const threadEntitySkillNames = useStableIdentity(
     useMemo(() => skillNameSource.map((command) => command.name.replace(/^\//, "")), [skillNameSource]),
     sameKeyList,
@@ -15458,8 +15703,9 @@ function AgentChatPaneContent({
       invalidateRecentChatHistoryEvents(liveRouteKey, sessionId);
       const derivationEvents = derivationEventsBySession.get(sessionId) ?? next[sessionId] ?? [];
       const derived = deriveRuntimeState(derivationEvents);
+      const fallbackSummary = usableInitialSessionSummaryRef.current;
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
-        ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
+        ?? (fallbackSummary?.sessionId === sessionId ? fallbackSummary : null);
       const maxEvents = keepsSelectedResidentWindow(sessionId)
         ? MAX_SELECTED_CHAT_SESSION_RESIDENT_EVENTS
         : MAX_BACKGROUND_CHAT_SESSION_EVENTS;
@@ -15524,7 +15770,7 @@ function AgentChatPaneContent({
     setTurnActiveBySession((activePrev) => patchRecord(activePrev, activePatch));
     setPendingInputsBySession((pendingPrev) => patchRecord(pendingPrev, pendingInputPatch));
     setPendingSteersBySession((steerPrev) => patchRecord(steerPrev, pendingSteerPatch));
-  }, [initialSessionSummary, keepsSelectedResidentWindow, liveEventsStore, noteOlderHistoryHeadTrim]);
+  }, [keepsSelectedResidentWindow, liveEventsStore, noteOlderHistoryHeadTrim, usableInitialSessionSummary]);
 
   const returnHistoryToLatest = useCallback((sessionId: string, pin: OpenProjectBinding | null) => {
     if (!sessionId || !detachedHistorySessionsRef.current.has(sessionId)) return;
@@ -16220,16 +16466,38 @@ function AgentChatPaneContent({
 
       if (shouldRefreshSlashCommands) {
         if (envelope.sessionId === selectedSessionIdRef.current) {
+          const readStamp = accountReadStamp();
+          const refreshSessionId = envelope.sessionId;
+          const refreshIdentity = slashCommandsIdentityRef.current;
+          const refreshIdentityEpoch = slashCommandsIdentityEpochRef.current;
+          const requestSeq = ++slashCommandsRequestSeqRef.current;
+          const projectForceRefresh = envelope.event.type === "system_notice";
           (chatScope
-            ? chatScope.agentChat.slashCommands({ sessionId: envelope.sessionId })
+            ? getScopedSlashCommandsCached(
+              chatScope.modelCatalogScopeKey,
+              `session:${refreshSessionId}`,
+              () => chatScope.agentChat.slashCommands({ sessionId: refreshSessionId }),
+              { force: true },
+            )
             : getAgentChatSlashCommandsCached(
-              { sessionId: envelope.sessionId, projectRoot },
+              { sessionId: refreshSessionId, projectRoot },
               {
-                force: envelope.event.type === "system_notice",
+                force: projectForceRefresh,
                 pin: chatRuntimePinRef.current,
               },
             ))
-            .then(setSdkSlashCommands)
+            .then((cmds) => {
+              if (
+                slashCommandsPaneUnmountedRef.current
+                || !isAccountReadCurrent(readStamp)
+                || selectedSessionIdRef.current !== refreshSessionId
+                || slashCommandsIdentityRef.current !== refreshIdentity
+                || slashCommandsIdentityEpochRef.current !== refreshIdentityEpoch
+                || requestSeq < slashCommandsAppliedSeqRef.current
+              ) return;
+              slashCommandsAppliedSeqRef.current = requestSeq;
+              setSdkSlashCommandsScoped(refreshIdentity, refreshSessionId, cmds);
+            })
             .catch(() => {});
         }
       }
@@ -16239,7 +16507,7 @@ function AgentChatPaneContent({
       liveFeedKeyRef.current = null;
       unsubscribe();
     };
-  }, [isBoundScopePane, chatScope, applyCrossMachineHandoffRecord, cancelQueuedEventFlush, chatRuntimePinKey, clearPromptSuggestionForSession, dropTakenBackMessages, isRemoteChat, isTileVisible, loadHistory, flushQueuedEvents, onChatFeedResync, patchSessionSummary, projectRoot, scheduleQueuedEventFlush, scheduleSessionsRefresh, touchSession, setSelectedSessionId]);
+  }, [isBoundScopePane, chatScope, applyCrossMachineHandoffRecord, cancelQueuedEventFlush, chatRuntimePinKey, clearPromptSuggestionForSession, dropTakenBackMessages, isRemoteChat, isTileVisible, loadHistory, flushQueuedEvents, onChatFeedResync, patchSessionSummary, projectRoot, scheduleQueuedEventFlush, scheduleSessionsRefresh, setSdkSlashCommandsScoped, touchSession, setSelectedSessionId]);
 
   useLayoutEffect(() => () => {
     syncScopedChatStreamLeaseRef.current = () => undefined;
@@ -30808,7 +31076,7 @@ function AgentChatPaneContent({
             composerMaxHeightPx={composerMaxHeightPx}
             isActive={isTileActive}
             shouldAutofocus={layoutVariant === "grid-tile" ? shouldAutofocusComposer : false}
-            sdkSlashCommands={sdkSlashCommands}
+            sdkSlashCommands={visibleSdkSlashCommands}
             modelId={subagentComposerModel?.modelId ?? (modelId || (launchProvidesComposerFallback && chatLaunch?.modelId ? chatLaunch.modelId : ""))}
             // Only a new draft asks for a pick; an existing chat's model is still being read.
             modelEmptyLabel={renderedSessionId
@@ -32073,23 +32341,21 @@ function AgentChatPaneContent({
                         hasOlderHistory={Boolean(
                           !subagentView
                           && renderedSessionId
-                          && (
-                            (olderHistoryCursorBySession[renderedSessionId] ?? 0) > 0
-                            // Position lost but older events exist: scrolling up recovers it.
-                            // Never claim "earlier messages" above a thread that has no visible
-                            // real events yet (e.g. only late control/meta events arrived while
-                            // a remote/cloud initial history read is still hydrating).
-                            || (
-                              olderHistoryCursorBySession[renderedSessionId] == null
-                              && (
-                                trimmedHeadSessionIds.has(renderedSessionId)
-                                || (
-                                  hasVisibleChatThreadEvents(eventsBySession[renderedSessionId] ?? [])
-                                  && residentHeadHasOlderEvents(eventsBySession[renderedSessionId])
-                                )
+                          && (() => {
+                            const hasLiveEvents = eventsBySession[renderedSessionId] !== undefined;
+                            const cursor = olderHistoryCursorBySession[renderedSessionId]
+                              ?? (!hasLiveEvents ? usablePeekedViewCache?.historyCursor ?? undefined : undefined);
+                            if ((cursor ?? 0) > 0) return true;
+                            if (cursor != null) return false;
+                            return (
+                              trimmedHeadSessionIds.has(renderedSessionId)
+                              || (!hasLiveEvents && usablePeekedViewCache?.headTrimmed === true)
+                              || (
+                                hasVisibleChatThreadEvents(selectedEvents)
+                                && residentHeadHasOlderEvents(selectedEvents)
                               )
-                            )
-                          ),
+                            );
+                          })(),
                         )}
                         loadingOlderHistory={Boolean(
                           !subagentView
