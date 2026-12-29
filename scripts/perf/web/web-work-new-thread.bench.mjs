@@ -6,24 +6,20 @@
  * over CDP against a local static server + synthetic local WebSocket sync host
  * + local HTTPS interception (zero external network, zero real credentials).
  *
- * Scenarios measured (default 10 samples at 100 ms WS RTT):
- *   1. work_cold_open_new_thread:
- *      Cold load `/work` directly onto New Thread -> time to focused usable
- *      composer with real models/auth ready (no "Loading models…") and work counts.
- *   2. work_click_new_from_chat:
- *      Cold load `/work` with a remembered session -> verify chat-first boot
- *      priority (`chat.openBundle` before `ai.getStatus`), then real mouse clicks
- *      on "+ New" (1 cold + N warm clicks).
- *   3. work_first_send_existing_lane:
- *      From the focused Work New Thread draft, type prompt and press Enter ->
- *      time to host accepting `chat.send`, real committed `[data-chat-row-key]`
- *      transcript row outside composer/optimistic UI, and first provider reply.
- *
- * Audit mode (`--audit`) additionally verifies:
- *   - Empty project cold open: immediate typing retained across hydration + send.
- *   - Populated project remembered-session restore + n=5 cold "+ New" clicks + send.
- *   - Early typing during delayed session restoration + return-to-New check.
- *   - Deep link `/work?sessionId=...` with no remembered chat preserves chat-first boot priority.
+ * Methodology controls:
+ *   - Strict request-arrival logging (`receivedAtMs`) recorded BEFORE the
+ *     4-concurrent-read host semaphore and BEFORE host execution.
+ *   - Realistic 4-concurrent-host-read limit with representative slow deferred
+ *     reads (`prs.*`, `github.*`, `usage.*`, `git.*`, `ai.getStatus`,
+ *     `chat.modelCatalog`, `chat.getSlashCommands`).
+ *   - Browser-side receipt timestamps via CDP `Network.webSocketFrameReceived`
+ *     (strictly after return half-RTT delivery), plus return half-RTT on pushed
+ *     `chat_event` frames.
+ *   - Matched elapsed-time window (8 s) traffic accounting (empty project,
+ *     remembered chat, session deep link), and isolated `+ New` measurement
+ *     after boot traffic settles.
+ *   - Bounded CDP calls that reject immediately on disconnect/timeout, with
+ *     guaranteed cleanup of Chrome, servers, and scratch profile dir.
  *
  * Usage:
  *   npm --prefix apps/desktop run build:webclient
@@ -58,6 +54,8 @@ const RTT_MS = Math.max(0, Number(optionValue("--rtt", "100")));
 const HTTP_RTT_MS = Math.max(0, Number(optionValue("--http-rtt", "70")));
 const PROVIDER_COLD_MS = Math.max(0, Number(optionValue("--provider-cold-ms", "350")));
 const SAMPLES = Math.max(1, Number(optionValue("--samples", "10")));
+const WINDOW_MS = Math.max(2_000, Number(optionValue("--window-ms", "8000")));
+const MAX_CONCURRENT_HOST_READS = 4;
 const AUDIT_MODE = argv.includes("--audit");
 const VERBOSE = argv.includes("--verbose");
 
@@ -88,6 +86,16 @@ const FIXTURE_PROJECT_ID = "proj-fixture-1";
 const FIXTURE_PROJECT_ROOT = "/repos/fixture-app";
 const FIXTURE_LANE_ID = "lane-primary-1";
 const FIXTURE_EXISTING_CHAT_ID = "chat-existing-1";
+
+const DRAFT_ESSENTIAL_READS = new Set(["ai.getStatus", "chat.modelCatalog", "chat.getSlashCommands"]);
+const HEAVY_NON_DRAFT_DEFERRED = new Set([
+  "usage.getAdeStats",
+  "usage.getSnapshot",
+  "git.getOriginRemote",
+  "git.getOpenPrForBranch",
+  "prs.list",
+  "github.getStatus",
+]);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 const round = (v) => Math.round(v * 10) / 10;
@@ -170,7 +178,8 @@ function makeSyntheticJwt(sub, email, expSec) {
 }
 
 async function startStaticServer() {
-  const server = http.createServer((req, res) => {
+  const throttle = { latencyMs: 0, bytesPerSec: 0 };
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     let pathname;
     try {
@@ -191,35 +200,90 @@ async function startStaticServer() {
       return;
     }
     const staticCandidate = path.join(DIST_DIR, pathname.replace(/^\/+/, ""));
-    if (pathname !== "/" && fs.existsSync(staticCandidate) && fs.statSync(staticCandidate).isFile()) {
-      const ext = path.extname(staticCandidate);
-      res.writeHead(200, { "content-type": MIME[ext] || "application/octet-stream", "cache-control": "no-store" });
-      fs.createReadStream(staticCandidate).pipe(res);
-      return;
+    const filePath = pathname !== "/" && fs.existsSync(staticCandidate) && fs.statSync(staticCandidate).isFile()
+      ? staticCandidate
+      : path.join(DIST_DIR, "index.html");
+    const ext = path.extname(filePath);
+    const data = fs.readFileSync(filePath);
+    if ((ext === ".js" || ext === ".mjs" || ext === ".css") && (throttle.latencyMs > 0 || throttle.bytesPerSec > 0)) {
+      const transferMs = throttle.bytesPerSec > 0 ? (data.byteLength / throttle.bytesPerSec) * 1000 : 0;
+      await sleep(throttle.latencyMs + transferMs);
     }
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" });
-    fs.createReadStream(path.join(DIST_DIR, "index.html")).pipe(res);
+    res.writeHead(200, { "content-type": MIME[ext] || "application/octet-stream", "cache-control": "no-store" });
+    res.end(data);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  return { server, port: server.address().port };
+  return { server, port: server.address().port, throttle };
+}
+
+/** Simple FIFO semaphore limiting concurrent host reads (matching DAEX host concurrency). */
+function createSemaphore(limit) {
+  let active = 0;
+  let peakActive = 0;
+  let queuedTotal = 0;
+  const queue = [];
+  return {
+    async run(fn) {
+      if (active >= limit) {
+        queuedTotal += 1;
+        await new Promise((resolve) => queue.push(resolve));
+      }
+      active += 1;
+      if (active > peakActive) peakActive = active;
+      try {
+        return await fn();
+      } finally {
+        active -= 1;
+        const next = queue.shift();
+        if (next) next();
+      }
+    },
+    stats() {
+      return { limit, peakActive, queuedTotal };
+    },
+    resetStats() {
+      peakActive = active;
+      queuedTotal = 0;
+    },
+  };
 }
 
 async function startSyntheticSyncHost({ rttMs }) {
   const nowIso = () => new Date().toISOString();
   const baseCreatedAt = new Date(Date.now() - 3600_000).toISOString();
+  const readSemaphore = createSemaphore(MAX_CONCURRENT_HOST_READS);
 
   const state = {
+    rttMs,
+    arrivalLog: [],
     commandLog: [],
     subscribeLog: [],
+    commandActionById: new Map(),
     wireBytesOut: 0,
     wireBytesIn: 0,
     workSessions: new Map(),
     workEvents: new Map(),
-    waiters: [],
+    arrivalWaiters: [],
+    completionWaiters: [],
     extraDelayByAction: new Map(),
+    pendingTimers: new Set(),
   };
 
-  function resetSessions({ emptyWork = false } = {}) {
+  function clearPendingTimers() {
+    for (const timer of state.pendingTimers) clearTimeout(timer);
+    state.pendingTimers.clear();
+  }
+
+  function cancelPendingWaiters() {
+    for (const w of state.arrivalWaiters) clearTimeout(w.timer);
+    state.arrivalWaiters = [];
+    for (const w of state.completionWaiters) clearTimeout(w.timer);
+    state.completionWaiters = [];
+  }
+
+  function resetSessions({ emptyWork = false, rttMs: nextRtt = rttMs } = {}) {
+    clearPendingTimers();
+    state.rttMs = nextRtt;
     state.workSessions.clear();
     state.workEvents.clear();
     state.extraDelayByAction.clear();
@@ -261,29 +325,56 @@ async function startSyntheticSyncHost({ rttMs }) {
   resetSessions();
 
   function clearMetrics() {
+    cancelPendingWaiters();
+    state.arrivalLog.length = 0;
     state.commandLog.length = 0;
     state.subscribeLog.length = 0;
+    state.commandActionById.clear();
     state.wireBytesOut = 0;
     state.wireBytesIn = 0;
+    readSemaphore.resetStats();
   }
 
-  function waitForHostAction(predicate, timeoutMs = 15_000, label = "host action") {
+  function waitForArrival(predicate, timeoutMs = 15_000, label = "host arrival") {
+    const existing = state.arrivalLog.find(predicate);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        state.arrivalWaiters = state.arrivalWaiters.filter((w) => w.timer !== timer);
+        reject(new Error(`Timeout waiting for ${label}`));
+      }, timeoutMs);
+      state.arrivalWaiters.push({ predicate, resolve: (e) => { clearTimeout(timer); resolve(e); }, timer });
+    });
+  }
+
+  function waitForHostAction(predicate, timeoutMs = 15_000, label = "host completion") {
     const existing = state.commandLog.find(predicate);
     if (existing) return Promise.resolve(existing);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        state.waiters = state.waiters.filter((w) => w.timer !== timer);
+        state.completionWaiters = state.completionWaiters.filter((w) => w.timer !== timer);
         reject(new Error(`Timeout waiting for ${label}`));
       }, timeoutMs);
-      state.waiters.push({ predicate, resolve: (e) => { clearTimeout(timer); resolve(e); }, timer });
+      state.completionWaiters.push({ predicate, resolve: (e) => { clearTimeout(timer); resolve(e); }, timer });
     });
   }
 
-  function recordCommand(entry) {
-    state.commandLog.push(entry);
-    for (const w of [...state.waiters]) {
+  function recordArrival(entry) {
+    state.arrivalLog.push(entry);
+    if (entry.commandId) state.commandActionById.set(entry.commandId, entry.action);
+    for (const w of [...state.arrivalWaiters]) {
       if (w.predicate(entry)) {
-        state.waiters = state.waiters.filter((x) => x !== w);
+        state.arrivalWaiters = state.arrivalWaiters.filter((x) => x !== w);
+        w.resolve(entry);
+      }
+    }
+  }
+
+  function recordCompletion(entry) {
+    state.commandLog.push(entry);
+    for (const w of [...state.completionWaiters]) {
+      if (w.predicate(entry)) {
+        state.completionWaiters = state.completionWaiters.filter((x) => x !== w);
         w.resolve(entry);
       }
     }
@@ -321,6 +412,8 @@ async function startSyntheticSyncHost({ rttMs }) {
     "git.getOriginRemote",
     "git.getOpenPrForBranch",
     "git.status",
+    "prs.list",
+    "github.getStatus",
     "usage.getAdeStats",
     "usage.getSnapshot",
   ];
@@ -457,17 +550,29 @@ async function startSyntheticSyncHost({ rttMs }) {
     }));
   }
 
+  // Realistic host work times: heavy deferred reads (PRs, GitHub, usage, git)
+  // are noticeably slower so they contend meaningfully on the 4-slot semaphore.
   const HOST_WORK_DELAY_MS = {
-    "lanes.list": 15,
-    "work.listSessions": 20,
-    "ai.getStatus": 35,
-    "chat.modelCatalog": 40,
-    "chat.getLaunchDefaults": 15,
-    "chat.getSlashCommands": 20,
-    "chat.listSessions": 25,
+    "lanes.list": 25,
+    "work.listSessions": 30,
+    "chat.openBundle": 35,
+    "chat.getChatEventHistory": 30,
+    "chat.getLaunchDefaults": 20,
+    "chat.listSessions": 30,
     "chat.create": 20,
     "chat.send": 15,
+    "ai.getStatus": 120,
+    "chat.modelCatalog": 150,
+    "chat.getSlashCommands": 90,
+    "git.getOriginRemote": 250,
+    "git.getOpenPrForBranch": 400,
+    "usage.getAdeStats": 350,
+    "usage.getSnapshot": 350,
+    "prs.list": 450,
+    "github.getStatus": 450,
   };
+
+  const WRITE_ACTIONS = new Set(["chat.create", "chat.send", "chat.delete", "chat.startLaunch"]);
 
   function sendEnvelope(ws, env) {
     if (ws.readyState !== 1) return;
@@ -484,8 +589,18 @@ async function startSyntheticSyncHost({ rttMs }) {
     ws.send(raw);
   }
 
+  function scheduleEventPush(ws, envelope, delayMs) {
+    const halfRtt = state.rttMs / 2;
+    const timer = setTimeout(() => {
+      state.pendingTimers.delete(timer);
+      sendEnvelope(ws, envelope);
+    }, Math.max(0, delayMs + halfRtt));
+    state.pendingTimers.add(timer);
+  }
+
   function scheduleProviderTurnEvent(ws, sessionId) {
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      state.pendingTimers.delete(timer);
       const events = state.workEvents.get(sessionId);
       if (!events) return;
       const ts = nowIso();
@@ -504,9 +619,10 @@ async function startSyntheticSyncHost({ rttMs }) {
       events.push(assistantEvent, doneEvent);
       const s = state.workSessions.get(sessionId);
       if (s) { s.status = "idle"; s.lastActivityAt = ts; }
-      sendEnvelope(ws, { type: "chat_event", projectId: FIXTURE_PROJECT_ID, payload: assistantEvent });
-      sendEnvelope(ws, { type: "chat_event", projectId: FIXTURE_PROJECT_ID, payload: doneEvent });
+      scheduleEventPush(ws, { type: "chat_event", projectId: FIXTURE_PROJECT_ID, payload: assistantEvent }, 0);
+      scheduleEventPush(ws, { type: "chat_event", projectId: FIXTURE_PROJECT_ID, payload: doneEvent }, 0);
     }, PROVIDER_COLD_MS);
+    state.pendingTimers.add(timer);
   }
 
   async function executeCommand(ws, action, args) {
@@ -608,7 +724,8 @@ async function startSyntheticSyncHost({ rttMs }) {
         };
         events.push(userEvent);
         state.workEvents.set(sessionId, events);
-        sendEnvelope(ws, { type: "chat_event", projectId: FIXTURE_PROJECT_ID, payload: userEvent });
+        // Apply realistic return half-RTT delivery delay to pushed chat_event too
+        scheduleEventPush(ws, { type: "chat_event", projectId: FIXTURE_PROJECT_ID, payload: userEvent }, 0);
         scheduleProviderTurnEvent(ws, sessionId);
         return { ok: true };
       }
@@ -638,11 +755,15 @@ async function startSyntheticSyncHost({ rttMs }) {
         return { sessionId: sid, events, truncated: false, hasOlderHistory: false, sessionFound: state.workSessions.has(sid) };
       }
       case "git.getOriginRemote":
-        return { url: "https://github.com/fixture-org/fixture-app.git", owner: "fixture-org", repo: "fixture-app" };
+        return { url: "https://github.com/fixture-org/fixture-app.git", branch: "main" };
       case "git.getOpenPrForBranch":
         return null;
       case "git.status":
         return { branch: "main", dirty: false, ahead: 0, behind: 0, files: [] };
+      case "prs.list":
+        return [];
+      case "github.getStatus":
+        return { connected: false, authenticated: false };
       case "usage.getAdeStats":
       case "usage.getSnapshot":
         return null;
@@ -662,7 +783,7 @@ async function startSyntheticSyncHost({ rttMs }) {
       let env;
       try { env = JSON.parse(text); } catch { return; }
 
-      const halfRtt = rttMs / 2;
+      const halfRtt = state.rttMs / 2;
       if (halfRtt > 0) await sleep(halfRtt);
 
       if (env.type === "hello") {
@@ -739,10 +860,14 @@ async function startSyntheticSyncHost({ rttMs }) {
       if (env.type === "command") {
         const { commandId, action, args } = env.payload ?? {};
         const receivedAtMs = performance.now();
+        // Record arrival IMMEDIATELY before semaphore queuing or host work
+        recordArrival({ action, commandId, args: args ?? {}, receivedAtMs });
+        const runWork = () => executeCommand(ws, action, args ?? {});
         try {
-          const result = await executeCommand(ws, action, args ?? {});
-          const completedAtMs = performance.now();
-          recordCommand({ action, commandId, args: args ?? {}, receivedAtMs, completedAtMs, ok: true });
+          const result = WRITE_ACTIONS.has(action)
+            ? await runWork()
+            : await readSemaphore.run(runWork);
+          const executedAtMs = performance.now();
           if (halfRtt > 0) await sleep(halfRtt);
           sendEnvelope(ws, {
             type: "command_result",
@@ -750,9 +875,9 @@ async function startSyntheticSyncHost({ rttMs }) {
             projectId: env.projectId ?? FIXTURE_PROJECT_ID,
             payload: { commandId, ok: true, result },
           });
+          recordCompletion({ action, commandId, args: args ?? {}, receivedAtMs, executedAtMs, sentAtMs: performance.now(), ok: true });
         } catch (error) {
-          const completedAtMs = performance.now();
-          recordCommand({ action, commandId, args: args ?? {}, receivedAtMs, completedAtMs, ok: false });
+          const executedAtMs = performance.now();
           if (halfRtt > 0) await sleep(halfRtt);
           sendEnvelope(ws, {
             type: "command_result",
@@ -760,41 +885,90 @@ async function startSyntheticSyncHost({ rttMs }) {
             projectId: env.projectId ?? FIXTURE_PROJECT_ID,
             payload: { commandId, ok: false, error: error instanceof Error ? error.message : String(error) },
           });
+          recordCompletion({ action, commandId, args: args ?? {}, receivedAtMs, executedAtMs, sentAtMs: performance.now(), ok: false });
         }
       }
     });
   });
 
-  return { wss, wsPort, state, clearMetrics, resetSessions, waitForHostAction, close: () => new Promise((r) => wss.close(r)) };
+  return {
+    wss,
+    wsPort,
+    state,
+    readSemaphore,
+    clearMetrics,
+    resetSessions,
+    waitForArrival,
+    waitForHostAction,
+    close: () => {
+      cancelPendingWaiters();
+      clearPendingTimers();
+      return new Promise((r) => wss.close(r));
+    },
+  };
 }
 
 class CdpClient {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);
     this.seq = 0;
+    this.closed = false;
     this.pending = new Map();
     this.listeners = new Map();
+    this.closeListeners = new Set();
+    const rejectAll = (reason) => {
+      if (this.closed) return;
+      this.closed = true;
+      const err = reason instanceof Error ? reason : new Error(String(reason));
+      for (const [, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.reject(err);
+      }
+      this.pending.clear();
+      for (const fn of [...this.closeListeners]) {
+        try { fn(err); } catch {}
+      }
+      this.closeListeners.clear();
+    };
     this.ready = new Promise((resolve, reject) => {
       this.ws.addEventListener("open", resolve, { once: true });
-      this.ws.addEventListener("error", reject, { once: true });
+      this.ws.addEventListener("error", (ev) => {
+        const err = new Error(`CDP socket error: ${ev.message || "connection failed"}`);
+        rejectAll(err);
+        reject(err);
+      }, { once: true });
     });
+    this.ws.addEventListener("close", () => rejectAll(new Error("CDP socket closed")));
     this.ws.addEventListener("message", (event) => {
       const msg = JSON.parse(String(event.data));
       if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
+        const entry = this.pending.get(msg.id);
         this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(`${msg.error.code}: ${msg.error.message}`));
-        else resolve(msg.result);
+        clearTimeout(entry.timer);
+        if (msg.error) entry.reject(new Error(`${msg.error.code}: ${msg.error.message}`));
+        else entry.resolve(msg.result);
       } else if (msg.method) {
         for (const fn of this.listeners.get(msg.method) ?? []) fn(msg.params);
       }
     });
   }
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = 15_000) {
+    if (this.closed || this.ws.readyState !== 1) {
+      return Promise.reject(new Error(`CDP send(${method}) rejected: socket disconnected`));
+    }
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(new Error(`CDP send(${method}) timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
   on(method, fn) {
@@ -803,7 +977,28 @@ class CdpClient {
     set.add(fn);
     return () => set.delete(fn);
   }
-  close() { try { this.ws.close(); } catch {} }
+  onClose(fn) {
+    if (this.closed) {
+      try { fn(new Error("CDP client already closed")); } catch {}
+      return () => {};
+    }
+    this.closeListeners.add(fn);
+    return () => this.closeListeners.delete(fn);
+  }
+  close() {
+    this.closed = true;
+    const err = new Error("CDP client closed");
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+    for (const fn of [...this.closeListeners]) {
+      try { fn(err); } catch {}
+    }
+    this.closeListeners.clear();
+    try { this.ws.close(); } catch {}
+  }
 }
 
 function launchChrome(chromeBin, profileDir) {
@@ -841,7 +1036,58 @@ async function connectToChrome(proc) {
   return cdp;
 }
 
-async function setupInterception(cdp, localPort, httpRttMs) {
+/** Browser-side WS receipt tracker via CDP `Network.webSocketFrameReceived`. */
+function createBrowserReceiptTracker(cdp, syncHost) {
+  const receipts = [];
+  let waiters = [];
+  cdp.on("Network.webSocketFrameReceived", ({ response }) => {
+    const payloadData = response?.payloadData;
+    if (typeof payloadData !== "string" || !payloadData.startsWith("{")) return;
+    let msg;
+    try { msg = JSON.parse(payloadData); } catch { return; }
+    if (msg.type !== "command_result") return;
+    const commandId = msg.payload?.commandId;
+    const action = syncHost.state.commandActionById.get(commandId);
+    if (!action) return;
+    const entry = { action, commandId, ok: Boolean(msg.payload?.ok), browserReceivedAtMs: performance.now() };
+    receipts.push(entry);
+    for (const w of [...waiters]) {
+      if (w.predicate(entry)) {
+        waiters = waiters.filter((x) => x !== w);
+        w.resolve(entry);
+      }
+    }
+  });
+  cdp.onClose((err) => {
+    for (const w of [...waiters]) {
+      clearTimeout(w.timer);
+      w.reject(err);
+    }
+    waiters = [];
+  });
+  return {
+    receipts,
+    clear() {
+      for (const w of waiters) clearTimeout(w.timer);
+      waiters = [];
+      receipts.length = 0;
+    },
+    waitForBrowserReceipt(predicate, timeoutMs = 20_000, label = "browser WS receipt") {
+      if (cdp.closed) return Promise.reject(new Error(`CDP disconnected while waiting for ${label}`));
+      const existing = receipts.find(predicate);
+      if (existing) return Promise.resolve(existing);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          waiters = waiters.filter((w) => w.timer !== timer);
+          reject(new Error(`Timeout waiting for ${label}`));
+        }, timeoutMs);
+        waiters.push({ predicate, resolve: (e) => { clearTimeout(timer); resolve(e); }, reject, timer });
+      });
+    },
+  };
+}
+
+async function setupInterception(cdp, localPort, defaultHttpRttMs) {
   const nowSec = Math.floor(Date.now() / 1000);
   const jwt = makeSyntheticJwt(FIXTURE_USER_ID, FIXTURE_EMAIL, nowSec + 3600);
   const origin = `http://127.0.0.1:${localPort}`;
@@ -854,10 +1100,12 @@ async function setupInterception(cdp, localPort, httpRttMs) {
   ];
 
   const httpRequests = [];
+  let httpRttMs = defaultHttpRttMs;
   await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "https://*" }] });
 
   const fulfillJson = async (requestId, status, body, delayMs = 0) => {
     if (delayMs > 0) await sleep(delayMs);
+    if (cdp.closed) return;
     try {
       await cdp.send("Fetch.fulfillRequest", {
         requestId,
@@ -886,19 +1134,21 @@ async function setupInterception(cdp, localPort, httpRttMs) {
       const reqHeaders = request.headers?.["Access-Control-Request-Headers"]
         || request.headers?.["access-control-request-headers"]
         || "authorization, content-type, accept, x-ade-correlation-id, x-ade-client, x-ade-client-version, if-none-match";
-      try {
-        await cdp.send("Fetch.fulfillRequest", {
-          requestId,
-          responseCode: 204,
-          responseHeaders: [
-            { name: "access-control-allow-origin", value: origin },
-            { name: "access-control-allow-methods", value: "GET, POST, PUT, PATCH, DELETE, OPTIONS" },
-            { name: "access-control-allow-headers", value: reqHeaders },
-            { name: "access-control-max-age", value: "600" },
-          ],
-          body: "",
-        });
-      } catch {}
+      if (!cdp.closed) {
+        try {
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId,
+            responseCode: 204,
+            responseHeaders: [
+              { name: "access-control-allow-origin", value: origin },
+              { name: "access-control-allow-methods", value: "GET, POST, PUT, PATCH, DELETE, OPTIONS" },
+              { name: "access-control-allow-headers", value: reqHeaders },
+              { name: "access-control-max-age", value: "600" },
+            ],
+            body: "",
+          });
+        } catch {}
+      }
       return;
     }
     httpRequests.push({ method: request.method, host: url.hostname, path: url.pathname, atMs: performance.now() });
@@ -970,14 +1220,21 @@ async function setupInterception(cdp, localPort, httpRttMs) {
     }
 
     if (VERBOSE) console.error(`[http blocked] ${request.method} ${request.url}`);
-    try { await cdp.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }); } catch {}
+    if (!cdp.closed) {
+      try { await cdp.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }); } catch {}
+    }
   });
 
-  return { jwt, httpRequests, clearHttpRequests: () => { httpRequests.length = 0; } };
+  return {
+    jwt,
+    httpRequests,
+    clearHttpRequests: () => { httpRequests.length = 0; },
+    setHttpRtt: (ms) => { httpRttMs = ms; },
+  };
 }
 
 async function evalJs(cdp, expression) {
-  const res = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+  const res = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, 10_000);
   if (res.exceptionDetails) {
     throw new Error(`Eval error: ${res.exceptionDetails.text} ${res.exceptionDetails.exception?.description || ""}`);
   }
@@ -987,10 +1244,13 @@ async function evalJs(cdp, expression) {
 async function waitForCondition(cdp, expr, timeoutMs = 20_000, pollMs = 15) {
   const start = performance.now();
   while (performance.now() - start < timeoutMs) {
+    if (cdp.closed) return { ok: false, elapsedMs: performance.now() - start, value: null, disconnected: true };
     try {
       const value = await evalJs(cdp, expr);
       if (value) return { ok: true, elapsedMs: performance.now() - start, value };
-    } catch {}
+    } catch (err) {
+      if (cdp.closed) return { ok: false, elapsedMs: performance.now() - start, value: null, disconnected: true, error: err.message };
+    }
     await sleep(pollMs);
   }
   return { ok: false, elapsedMs: performance.now() - start, value: null };
@@ -1138,10 +1398,44 @@ async function seedBrowserState(cdp, origin, jwt, wsPort, { workActiveItemId = n
   `);
 }
 
-function tallyCommands(commandLog) {
+function tallyByAction(entries) {
   const counts = {};
-  for (const e of commandLog) counts[e.action] = (counts[e.action] ?? 0) + 1;
+  for (const e of entries) counts[e.action] = (counts[e.action] ?? 0) + 1;
   return counts;
+}
+
+/**
+ * Strict arrival-order chat-first assertion:
+ * - Compares request arrival timestamps (`receivedAtMs`, logged before queue/work).
+ * - Requires BOTH history (`chat.openBundle` / `chat.getChatEventHistory`) AND
+ *   `ai.getStatus` to have arrived AND completed successfully (`ok: true`).
+ * - Verifies NO deferred read (status/catalog/slash/heavy) arrived before history.
+ */
+function evaluateChatFirstArrival(arrivalLog, completionLog, navStartMs) {
+  const firstHistory = arrivalLog.find((e) => e.action === "chat.openBundle" || e.action === "chat.getChatEventHistory");
+  const firstAi = arrivalLog.find((e) => e.action === "ai.getStatus");
+  const firstDeferred = arrivalLog.find((e) => DRAFT_ESSENTIAL_READS.has(e.action) || HEAVY_NON_DRAFT_DEFERRED.has(e.action));
+  const historySucceeded = Boolean(firstHistory && completionLog.some((c) => c.commandId === firstHistory.commandId && c.ok));
+  const aiSucceeded = Boolean(firstAi && completionLog.some((c) => c.commandId === firstAi.commandId && c.ok));
+  const chatFirstPreserved = Boolean(
+    firstHistory
+    && firstAi
+    && firstDeferred
+    && historySucceeded
+    && aiSucceeded
+    && firstHistory.receivedAtMs < firstAi.receivedAtMs
+    && firstHistory.receivedAtMs < firstDeferred.receivedAtMs,
+  );
+  return {
+    chatFirstPreserved,
+    historyAction: firstHistory?.action ?? null,
+    historyArrivalMs: firstHistory ? round(firstHistory.receivedAtMs - navStartMs) : null,
+    historySucceeded,
+    firstDeferredAction: firstDeferred?.action ?? null,
+    firstDeferredArrivalMs: firstDeferred ? round(firstDeferred.receivedAtMs - navStartMs) : null,
+    aiArrivalMs: firstAi ? round(firstAi.receivedAtMs - navStartMs) : null,
+    aiSucceeded,
+  };
 }
 
 function committedWorkRowExpr(promptText) {
@@ -1169,6 +1463,7 @@ async function runBench() {
   const origin = `http://127.0.0.1:${staticSrv.port}`;
   const proc = launchChrome(chromeBin, profileDir);
   let cdp = null;
+  let receipts = null;
 
   try {
     cdp = await connectToChrome(proc);
@@ -1176,9 +1471,23 @@ async function runBench() {
     await cdp.send("Runtime.enable");
     await cdp.send("Network.enable");
     const intercept = await setupInterception(cdp, staticSrv.port, HTTP_RTT_MS);
+    receipts = createBrowserReceiptTracker(cdp, syncHost);
 
     const report = {
-      config: { rttMs: RTT_MS, httpRttMs: HTTP_RTT_MS, providerColdMs: PROVIDER_COLD_MS, samples: SAMPLES, auditMode: AUDIT_MODE },
+      config: {
+        rttMs: RTT_MS,
+        httpRttMs: HTTP_RTT_MS,
+        providerColdMs: PROVIDER_COLD_MS,
+        maxConcurrentHostReads: MAX_CONCURRENT_HOST_READS,
+        matchedWindowMs: WINDOW_MS,
+        samples: SAMPLES,
+        auditMode: AUDIT_MODE,
+      },
+      limitations: [
+        "Synthetic local WebSocket sync host and local HTTPS interception (no production traffic or real provider API calls).",
+        "Cold browser loads reuse a single headless Chrome instance with Storage.clearDataForOrigin between runs.",
+        "4-slot FIFO host read semaphore models host concurrency; real machines also vary with disk/git/SQLite contention.",
+      ],
       scenarios: {},
     };
 
@@ -1188,9 +1497,14 @@ async function runBench() {
         syncHost.resetSessions({ emptyWork: true });
         await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: null });
         syncHost.clearMetrics();
+        receipts.clear();
         intercept.clearHttpRequests();
         const navStart = performance.now();
+        const aiRxP = receipts.waitForBrowserReceipt((r) => r.action === "ai.getStatus" && r.ok, 15_000, "Audit 1 browser ai.getStatus");
+        const catalogRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.modelCatalog" && r.ok, 15_000, "Audit 1 browser chat.modelCatalog");
+        const slashRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.getSlashCommands" && r.ok, 15_000, "Audit 1 browser chat.getSlashCommands");
         await cdp.send("Page.navigate", { url: `${origin}/work` });
+
         const mounted = await waitForCondition(cdp, `(() => {
           const root = document.querySelector('[data-work-draft-surface]');
           return Boolean(root && !root.closest('[data-ade-surface-hidden]') && root.querySelector('[data-chat-composer-text]'));
@@ -1202,14 +1516,18 @@ async function runBench() {
         await evalJs(cdp, `document.querySelector('[data-work-draft-surface] [data-chat-composer-text]')?.focus()`);
         await cdp.send("Input.insertText", { text: emptyPrompt });
 
-        const aiStatusEntry = await syncHost.waitForHostAction((e) => e.action === "ai.getStatus", 15_000, "Audit 1 ai.getStatus");
+        const [aiRx, catalogRx, slashRx] = await Promise.all([aiRxP, catalogRxP, slashRxP]);
         const modelsReady = await waitForCondition(cdp, `(() => {
           const root = document.querySelector('[data-work-draft-surface]');
           const text = root?.textContent || "";
           return Boolean(root && !text.includes("Loading models") && /Claude|Sonnet|Opus|GPT|Codex/i.test(text));
         })()`, 15_000, 15);
         if (!modelsReady.ok) throw new Error("Audit 1: models did not become ready on empty project");
-        const bootToModelsAndAuthReadyMs = round(Math.max(performance.now() - navStart, aiStatusEntry.completedAtMs - navStart));
+        const bootToBrowserReadyMs = round(Math.max(performance.now(), aiRx.browserReceivedAtMs, catalogRx.browserReceivedAtMs, slashRx.browserReceivedAtMs) - navStart);
+
+        const heavyArrivedBeforeReady = syncHost.state.arrivalLog.filter((e) => HEAVY_NON_DRAFT_DEFERRED.has(e.action)).map((e) => e.action);
+        const lanesAvailable = syncHost.state.commandLog.some((e) => e.action === "lanes.list" && e.ok);
+        const sessionsAvailable = syncHost.state.commandLog.some((e) => e.action === "work.listSessions" && e.ok);
 
         const retainedVal = await evalJs(cdp, `(() => {
           const el = document.querySelector('[data-work-draft-surface] [data-chat-composer-text]');
@@ -1217,7 +1535,7 @@ async function runBench() {
         })()`);
 
         const sendStart = performance.now();
-        const acceptPromise = syncHost.waitForHostAction((e) => e.action === "chat.send", 15_000, "Audit 1 chat.send");
+        const acceptPromise = syncHost.waitForHostAction((e) => e.action === "chat.send" && e.ok, 15_000, "Audit 1 chat.send");
         await evalJs(cdp, `document.querySelector('[data-work-draft-surface] [data-chat-composer-text]')?.focus()`);
         await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
         await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
@@ -1226,41 +1544,50 @@ async function runBench() {
         if (!committed.ok) throw new Error("Audit 1: committed transcript row did not appear on empty project");
         report.scenarios.audit_work_empty_project_typing_and_send = {
           bootToComposerMountedMs,
-          bootToModelsAndAuthReadyMs,
+          bootToBrowserReadyMs,
+          heavyDeferredArrivedBeforeDraftReady: heavyArrivedBeforeReady,
+          lanesAvailable,
+          sessionsAvailable,
           textRetainedAfterHydration: retainedVal.includes(emptyPrompt),
-          sendAcceptMs: round(accepted.completedAtMs - sendStart),
+          sendAcceptMs: round(accepted.executedAtMs - sendStart),
           exactTextSent: accepted.args?.text === emptyPrompt,
           committedTranscriptRowVisible: committed.ok,
           hostWorkSessionCount: syncHost.state.workSessions.size,
         };
       }
 
-      /* AUDIT 2: Populated project remembered-session restore (chat-first priority) + n=5 cold "+ New" clicks + send */
+      /* AUDIT 2: Populated project remembered-session restore (strict arrival order) + n=5 cold "+ New" clicks */
       {
         const coldClickSamples = [];
-        let chatFirstPreserved = true;
-        let chatFirstIndices = null;
+        let chatFirstReport = null;
         let populatedSendVerified = null;
         const coldCount = 5;
         for (let k = 0; k < coldCount; k += 1) {
           syncHost.resetSessions({ emptyWork: false });
           await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: FIXTURE_EXISTING_CHAT_ID });
           syncHost.clearMetrics();
+          receipts.clear();
+          const navStart = performance.now();
+          const aiRxP = receipts.waitForBrowserReceipt((r) => r.action === "ai.getStatus" && r.ok, 15_000, `Audit 2 run ${k} browser ai.getStatus`);
+          const catalogRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.modelCatalog" && r.ok, 15_000, `Audit 2 run ${k} browser chat.modelCatalog`);
+          const slashRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.getSlashCommands" && r.ok, 15_000, `Audit 2 run ${k} browser chat.getSlashCommands`);
           await cdp.send("Page.navigate", { url: `${origin}/work` });
+
           const onExisting = await waitForCondition(cdp, `(() => {
             const draft = document.querySelector('[data-work-draft-surface]');
             const parked = !draft || Boolean(draft.closest('[data-ade-surface-hidden]'));
             return parked && (document.body.textContent || '').includes('Summarize the project');
           })()`, 15_000, 15);
           if (!onExisting.ok) throw new Error(`Audit 2 run ${k}: remembered chat did not render`);
+          // Require all boot reads to settle before measuring arrival order & isolated +New
+          await Promise.all([aiRxP, catalogRxP, slashRxP]);
           if (k === 0) {
-            const log = syncHost.state.commandLog;
-            const histIdx = log.findIndex((e) => e.action === "chat.openBundle" || e.action === "chat.getChatEventHistory");
-            const aiIdx = log.findIndex((e) => e.action === "ai.getStatus");
-            chatFirstPreserved = histIdx >= 0 && (aiIdx === -1 || histIdx < aiIdx);
-            chatFirstIndices = { histIdx, aiIdx };
+            chatFirstReport = evaluateChatFirstArrival(syncHost.state.arrivalLog, syncHost.state.commandLog, navStart);
+            if (!chatFirstReport.chatFirstPreserved) {
+              throw new Error(`Audit 2: chat-first arrival priority failed: ${JSON.stringify(chatFirstReport)}`);
+            }
           }
-          await sleep(150);
+          await sleep(120);
           const t0 = performance.now();
           await cdpClickElement(cdp, `document.querySelector('button[aria-label="Start a new chat"], [data-tour="work.newSession"]')`);
           const coldReady = await waitForCondition(cdp, `(() => {
@@ -1280,7 +1607,7 @@ async function runBench() {
               const el = document.querySelector('[data-work-draft-surface] [data-chat-composer-text]');
               return (el ? (el.value ?? el.textContent ?? '') : '').includes(${JSON.stringify(prompt)});
             })()`);
-            const acceptP = syncHost.waitForHostAction((e) => e.action === "chat.send", 15_000, "Audit 2 chat.send");
+            const acceptP = syncHost.waitForHostAction((e) => e.action === "chat.send" && e.ok, 15_000, "Audit 2 chat.send");
             await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
             await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
             const accepted = await acceptP;
@@ -1294,8 +1621,7 @@ async function runBench() {
           }
         }
         report.scenarios.audit_work_populated_history_and_cold_clicks = {
-          chatFirstPreserved,
-          chatFirstIndices,
+          ...chatFirstReport,
           coldFirstClickMs: summarize(coldClickSamples),
           sendVerified: populatedSendVerified,
         };
@@ -1307,7 +1633,7 @@ async function runBench() {
         for (const action of ["work.listSessions", "chat.listSessions", "chat.openBundle", "chat.getSummary"]) {
           syncHost.state.extraDelayByAction.set(action, 2500);
         }
-        await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: FIXTURE_EXISTING_CHAT_ID });
+        await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: null });
         syncHost.clearMetrics();
         await cdp.send("Page.navigate", { url: `${origin}/work` });
         const draftShownEarly = await waitForCondition(cdp, `(() => {
@@ -1326,7 +1652,7 @@ async function runBench() {
             return el ? (el.value ?? el.textContent ?? '') : '';
           })()`);
         }
-        await syncHost.waitForHostAction((e) => e.action === "work.listSessions", 10_000, "Audit 3 work.listSessions");
+        await syncHost.waitForHostAction((e) => e.action === "work.listSessions" && e.ok, 10_000, "Audit 3 work.listSessions");
         await sleep(350);
         const afterListState = await evalJs(cdp, `(() => {
           const root = document.querySelector('[data-work-draft-surface]');
@@ -1365,11 +1691,15 @@ async function runBench() {
         };
       }
 
-      /* AUDIT 4: Pending `/work?sessionId=chat-existing-1` deep link with NO remembered chat */
+      /* AUDIT 4: Pending `/work?sessionId=chat-existing-1` deep link (strict arrival order, never swallow timeout) */
       {
         syncHost.resetSessions({ emptyWork: false });
         await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: null });
         syncHost.clearMetrics();
+        receipts.clear();
+        const navStart = performance.now();
+        const aiRxP = receipts.waitForBrowserReceipt((r) => r.action === "ai.getStatus" && r.ok, 15_000, "Audit 4 browser ai.getStatus");
+        const catalogRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.modelCatalog" && r.ok, 15_000, "Audit 4 browser chat.modelCatalog");
         await cdp.send("Page.navigate", { url: `${origin}/work?sessionId=${encodeURIComponent(FIXTURE_EXISTING_CHAT_ID)}` });
         const linkedOpened = await waitForCondition(cdp, `(() => {
           const draft = document.querySelector('[data-work-draft-surface]');
@@ -1377,16 +1707,117 @@ async function runBench() {
           return parked && (document.body.textContent || '').includes('Summarize the project');
         })()`, 15_000, 15);
         if (!linkedOpened.ok) throw new Error("Audit 4: /work?sessionId link did not open existing chat");
-        await syncHost.waitForHostAction((e) => e.action === "ai.getStatus", 10_000, "Audit 4 ai.getStatus").catch(() => null);
-        const log = syncHost.state.commandLog;
-        const histIdx = log.findIndex((e) => e.action === "chat.openBundle" || e.action === "chat.getChatEventHistory");
-        const aiIdx = log.findIndex((e) => e.action === "ai.getStatus");
+        await Promise.all([aiRxP, catalogRxP]);
+        const linkPriority = evaluateChatFirstArrival(syncHost.state.arrivalLog, syncHost.state.commandLog, navStart);
         report.scenarios.audit_work_pending_session_link_boot_priority = {
           linkedOpened: linkedOpened.ok,
-          histIdx,
-          aiIdx,
-          chatFirstPreservedOnSessionLink: histIdx >= 0 && (aiIdx === -1 || histIdx < aiIdx),
+          ...linkPriority,
         };
+      }
+
+      /* AUDIT 5: Explicit `+ New` clicked while remembered chat's slow history read (5 s) is still pending */
+      {
+        syncHost.resetSessions({ emptyWork: false });
+        syncHost.state.extraDelayByAction.set("chat.openBundle", 5_000);
+        syncHost.state.extraDelayByAction.set("chat.getChatEventHistory", 5_000);
+        await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: FIXTURE_EXISTING_CHAT_ID });
+        syncHost.clearMetrics();
+        receipts.clear();
+        const histStartedP = syncHost.waitForArrival((e) => e.action === "chat.openBundle" || e.action === "chat.getChatEventHistory", 15_000, "Audit 5 slow history arrival");
+        const aiRxP = receipts.waitForBrowserReceipt((r) => r.action === "ai.getStatus" && r.ok, 15_000, "Audit 5 browser ai.getStatus");
+        const catalogRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.modelCatalog" && r.ok, 15_000, "Audit 5 browser chat.modelCatalog");
+        const slashRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.getSlashCommands" && r.ok, 15_000, "Audit 5 browser chat.getSlashCommands");
+        await cdp.send("Page.navigate", { url: `${origin}/work` });
+
+        // Wait until the remembered chat's slow history read is genuinely in flight
+        await histStartedP;
+        const newBtnReady = await waitForCondition(cdp, `Boolean(document.querySelector('button[aria-label="Start a new chat"], [data-tour="work.newSession"]'))`, 5_000, 15);
+        if (!newBtnReady.ok) throw new Error("Audit 5: + New button did not appear");
+        const clickStart = performance.now();
+        await cdpClickElement(cdp, `document.querySelector('button[aria-label="Start a new chat"], [data-tour="work.newSession"]')`);
+
+        const [aiRx, catalogRx, slashRx] = await Promise.all([aiRxP, catalogRxP, slashRxP]);
+        const readyMs = round(Math.max(aiRx.browserReceivedAtMs, catalogRx.browserReceivedAtMs, slashRx.browserReceivedAtMs) - clickStart);
+        const heavyDuringPendingHistory = syncHost.state.arrivalLog
+          .filter((e) => HEAVY_NON_DRAFT_DEFERRED.has(e.action))
+          .map((e) => e.action);
+        const historyStillPendingAtDraftReady = !syncHost.state.commandLog.some(
+          (e) => e.action === "chat.openBundle" || e.action === "chat.getChatEventHistory",
+        );
+        report.scenarios.audit_deliberate_new_during_slow_history = {
+          clickToDraftReadsBrowserReceivedMs: readyMs,
+          historyStillPendingAtDraftReady,
+          heavyDeferredArrivedWhileHistoryPending: heavyDuringPendingHistory,
+        };
+      }
+
+      /* AUDIT 6: Matched 8-second window total traffic (empty project, remembered chat, session link) */
+      {
+        const matched = {};
+        for (const [label, cfg] of [
+          ["empty_project", { route: "/work", emptyWork: true, workActiveItemId: null }],
+          ["remembered_chat", { route: "/work", emptyWork: false, workActiveItemId: FIXTURE_EXISTING_CHAT_ID }],
+          ["session_link", { route: `/work?sessionId=${FIXTURE_EXISTING_CHAT_ID}`, emptyWork: false, workActiveItemId: null }],
+        ]) {
+          syncHost.resetSessions({ emptyWork: cfg.emptyWork });
+          await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: cfg.workActiveItemId });
+          syncHost.clearMetrics();
+          receipts.clear();
+          intercept.clearHttpRequests();
+          const navStart = performance.now();
+          await cdp.send("Page.navigate", { url: `${origin}${cfg.route}` });
+          await sleep(WINDOW_MS);
+          const firstHeavy = syncHost.state.arrivalLog.find((e) => HEAVY_NON_DRAFT_DEFERRED.has(e.action));
+          const firstAi = syncHost.state.arrivalLog.find((e) => e.action === "ai.getStatus");
+          const priority = cfg.emptyWork ? null : evaluateChatFirstArrival(syncHost.state.arrivalLog, syncHost.state.commandLog, navStart);
+          matched[label] = {
+            windowMs: WINDOW_MS,
+            wsCommandArrivalsTotal: syncHost.state.arrivalLog.length,
+            wsCommandsByAction: tallyByAction(syncHost.state.arrivalLog),
+            httpRequestsTotal: intercept.httpRequests.length,
+            wireBytesIn: syncHost.state.wireBytesIn,
+            wireBytesOut: syncHost.state.wireBytesOut,
+            semaphoreStats: syncHost.readSemaphore.stats(),
+            firstAiArrivalMs: firstAi ? round(firstAi.receivedAtMs - navStart) : null,
+            firstHeavyDeferredAction: firstHeavy?.action ?? null,
+            firstHeavyDeferredArrivalMs: firstHeavy ? round(firstHeavy.receivedAtMs - navStart) : null,
+            ...(priority ? { chatFirst: priority } : {}),
+          };
+        }
+        report.scenarios.audit_matched_window_traffic = matched;
+      }
+
+      /* AUDIT 7: 150 ms WS/API RTT + throttled JS bundle loading (within and past the original 4 s NO_CHAT_MS cap) */
+      {
+        const slowResults = {};
+        for (const [profile, chunkLatencyMs, bytesPerSec] of [
+          ["slow_bundle_within_cap", 25, 8_000_000],
+          ["very_slow_bundle_past_cap", 150, 1_800_000],
+        ]) {
+          slowResults[profile] = {};
+          for (const [label, cfg] of [
+            ["remembered_chat", { route: "/work", workActiveItemId: FIXTURE_EXISTING_CHAT_ID }],
+            ["session_link", { route: `/work?sessionId=${FIXTURE_EXISTING_CHAT_ID}`, workActiveItemId: null }],
+          ]) {
+            staticSrv.throttle.latencyMs = chunkLatencyMs;
+            staticSrv.throttle.bytesPerSec = bytesPerSec;
+            intercept.setHttpRtt(150);
+            syncHost.resetSessions({ emptyWork: false, rttMs: 150 });
+            await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: cfg.workActiveItemId });
+            syncHost.clearMetrics();
+            receipts.clear();
+            const navStart = performance.now();
+            const aiRxP = receipts.waitForBrowserReceipt((r) => r.action === "ai.getStatus" && r.ok, 25_000, `Audit 7 ${profile}/${label} browser ai.getStatus`);
+            const histRxP = receipts.waitForBrowserReceipt((r) => (r.action === "chat.openBundle" || r.action === "chat.getChatEventHistory") && r.ok, 25_000, `Audit 7 ${profile}/${label} browser history`);
+            await cdp.send("Page.navigate", { url: `${origin}${cfg.route}` });
+            await Promise.all([aiRxP, histRxP]);
+            slowResults[profile][label] = evaluateChatFirstArrival(syncHost.state.arrivalLog, syncHost.state.commandLog, navStart);
+          }
+        }
+        staticSrv.throttle.latencyMs = 0;
+        staticSrv.throttle.bytesPerSec = 0;
+        intercept.setHttpRtt(HTTP_RTT_MS);
+        report.scenarios.audit_slow_bundle_150rtt_chat_first = slowResults;
       }
 
       console.log(JSON.stringify(report, null, 2));
@@ -1396,67 +1827,103 @@ async function runBench() {
     /* SCENARIO 1: Cold Open directly onto Work New Thread (`/work`, n = SAMPLES) */
     {
       const coldBootToComposer = [];
-      const coldBootToModelsAndAuth = [];
-      const composerToModelsAndAuth = [];
-      let firstRunWorkCounts = null;
+      const coldBootToBrowserReady = [];
+      const composerToBrowserReady = [];
+      const firstHeavyArrivals = [];
+      let timeouts = 0;
+      let lanesAvailableCount = 0;
+      let sessionsAvailableCount = 0;
+      let firstRunReadinessSnapshot = null;
+
       for (let i = 0; i < SAMPLES; i += 1) {
-        syncHost.resetSessions();
+        syncHost.resetSessions({ emptyWork: true });
         await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: null });
         syncHost.clearMetrics();
+        receipts.clear();
         intercept.clearHttpRequests();
         const navStart = performance.now();
-        const aiStatusPromise = syncHost.waitForHostAction((e) => e.action === "ai.getStatus", 20_000, `Scenario 1 sample ${i} ai.getStatus`);
-        const slashPromise = syncHost.waitForHostAction((e) => e.action === "chat.getSlashCommands", 20_000, `Scenario 1 sample ${i} chat.getSlashCommands`);
+        const aiRxP = receipts.waitForBrowserReceipt((r) => r.action === "ai.getStatus" && r.ok, 20_000, `Scenario 1 sample ${i} browser ai.getStatus`);
+        const catalogRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.modelCatalog" && r.ok, 20_000, `Scenario 1 sample ${i} browser chat.modelCatalog`);
+        const slashRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.getSlashCommands" && r.ok, 20_000, `Scenario 1 sample ${i} browser chat.getSlashCommands`);
         await cdp.send("Page.navigate", { url: `${origin}/work` });
 
-        const mounted = await waitForCondition(cdp, `(() => {
-          const root = document.querySelector('[data-work-draft-surface]');
-          return Boolean(root && !root.closest('[data-ade-surface-hidden]') && root.querySelector('[data-chat-composer-text]'));
-        })()`, 20_000, 15);
-        if (!mounted.ok) throw new Error(`Scenario 1 sample ${i}: draft composer did not mount`);
-        const composerMountedAt = performance.now();
+        try {
+          const mounted = await waitForCondition(cdp, `(() => {
+            const root = document.querySelector('[data-work-draft-surface]');
+            return Boolean(root && !root.closest('[data-ade-surface-hidden]') && root.querySelector('[data-chat-composer-text]'));
+          })()`, 20_000, 15);
+          if (!mounted.ok) throw new Error(`Scenario 1 sample ${i}: draft composer did not mount`);
+          const composerMountedAt = performance.now();
 
-        const [aiStatusEntry, slashEntry] = await Promise.all([aiStatusPromise, slashPromise]);
-        const usable = await waitForCondition(cdp, `(() => {
-          const root = document.querySelector('[data-work-draft-surface]');
-          if (!root || root.closest('[data-ade-surface-hidden]')) return false;
-          const input = root.querySelector('[data-chat-composer-text]');
-          if (!input) return false;
-          const focused = document.activeElement === input || input.contains(document.activeElement);
-          const text = root.textContent || "";
-          return focused && !text.includes("Loading models") && /Claude|Sonnet|Opus|GPT|Codex/i.test(text);
-        })()`, 20_000, 15);
-        if (!usable.ok) throw new Error(`Scenario 1 sample ${i}: draft composer did not reach focused usable model-ready state`);
+          const [aiRx, catalogRx, slashRx] = await Promise.all([aiRxP, catalogRxP, slashRxP]);
+          const usable = await waitForCondition(cdp, `(() => {
+            const root = document.querySelector('[data-work-draft-surface]');
+            if (!root || root.closest('[data-ade-surface-hidden]')) return false;
+            const input = root.querySelector('[data-chat-composer-text]');
+            if (!input) return false;
+            const focused = document.activeElement === input || input.contains(document.activeElement);
+            const text = root.textContent || "";
+            return focused && !text.includes("Loading models") && /Claude|Sonnet|Opus|GPT|Codex/i.test(text);
+          })()`, 20_000, 15);
+          if (!usable.ok) throw new Error(`Scenario 1 sample ${i}: draft composer did not reach focused visible model state`);
+          const readyAt = Math.max(performance.now(), aiRx.browserReceivedAtMs, catalogRx.browserReceivedAtMs, slashRx.browserReceivedAtMs);
 
-        const readyAt = Math.max(performance.now(), aiStatusEntry.completedAtMs, slashEntry.completedAtMs);
-        coldBootToComposer.push(composerMountedAt - navStart);
-        coldBootToModelsAndAuth.push(readyAt - navStart);
-        composerToModelsAndAuth.push(readyAt - composerMountedAt);
-        if (i === 0) {
-          firstRunWorkCounts = {
-            commandsTotal: syncHost.state.commandLog.length,
-            commandsByAction: tallyCommands(syncHost.state.commandLog),
-            httpRequests: intercept.httpRequests.length,
-          };
+          // Verify slash commands are actually applied in the composer DOM on run 0 (measured after readyAt)
+          if (i === 0) {
+            await cdp.send("Input.insertText", { text: "/" });
+            const slashMenuOk = await waitForCondition(cdp, `(document.body.textContent || '').includes('/review')`, 5_000, 15);
+            if (!slashMenuOk.ok) throw new Error("Scenario 1 sample 0: /review slash command did not render in composer");
+          }
+
+          coldBootToComposer.push(composerMountedAt - navStart);
+          coldBootToBrowserReady.push(readyAt - navStart);
+          composerToBrowserReady.push(readyAt - composerMountedAt);
+          if (syncHost.state.commandLog.some((e) => e.action === "lanes.list" && e.ok)) lanesAvailableCount += 1;
+          if (syncHost.state.commandLog.some((e) => e.action === "work.listSessions" && e.ok)) sessionsAvailableCount += 1;
+          const heavyAtReady = syncHost.state.arrivalLog.find((e) => HEAVY_NON_DRAFT_DEFERRED.has(e.action));
+          if (heavyAtReady) firstHeavyArrivals.push(heavyAtReady.action);
+
+          if (i === 0) {
+            firstRunReadinessSnapshot = {
+              elapsedAtSnapshotMs: round(readyAt - navStart),
+              wsCommandArrivalsThroughReadiness: syncHost.state.arrivalLog.length,
+              wsCommandsByActionThroughReadiness: tallyByAction(syncHost.state.arrivalLog),
+              httpRequestsThroughReadiness: intercept.httpRequests.length,
+              semaphoreStats: syncHost.readSemaphore.stats(),
+            };
+          }
+        } catch (err) {
+          timeouts += 1;
+          throw err;
         }
       }
       report.scenarios.work_cold_open_new_thread = {
         attemptedSamples: SAMPLES,
-        passedSamples: coldBootToModelsAndAuth.length,
-        failedSamples: SAMPLES - coldBootToModelsAndAuth.length,
+        passedSamples: coldBootToBrowserReady.length,
+        failedSamples: SAMPLES - coldBootToBrowserReady.length,
+        timeouts,
+        lanesAvailableSamples: lanesAvailableCount,
+        sessionsAvailableSamples: sessionsAvailableCount,
+        heavyDeferredArrivedBeforeDraftReadySamples: firstHeavyArrivals.length,
         bootToComposerMountedMs: summarize(coldBootToComposer),
-        bootToModelsAndAuthReadyMs: summarize(coldBootToModelsAndAuth),
-        composerVisibleToModelsAndAuthMs: summarize(composerToModelsAndAuth),
-        firstRunWorkCounts,
+        bootToBrowserModelsStatusSlashReadyMs: summarize(coldBootToBrowserReady),
+        composerVisibleToBrowserReadyMs: summarize(composerToBrowserReady),
+        firstRunReadinessSnapshot,
       };
     }
 
-    /* SCENARIO 2 & 3: Remembered-session restore + Repeated "+ New" clicks + First Send */
+    /* SCENARIO 2 & 3: Remembered-session restore (strict arrival order) + Isolated "+ New" clicks + First Send */
     {
-      syncHost.resetSessions();
+      syncHost.resetSessions({ emptyWork: false });
       await seedBrowserState(cdp, origin, intercept.jwt, syncHost.wsPort, { workActiveItemId: FIXTURE_EXISTING_CHAT_ID });
       syncHost.clearMetrics();
+      receipts.clear();
+      const navStart = performance.now();
+      const aiRxP = receipts.waitForBrowserReceipt((r) => r.action === "ai.getStatus" && r.ok, 15_000, "Scenario 2 browser ai.getStatus");
+      const catalogRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.modelCatalog" && r.ok, 15_000, "Scenario 2 browser chat.modelCatalog");
+      const slashRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.getSlashCommands" && r.ok, 15_000, "Scenario 2 browser chat.getSlashCommands");
       await cdp.send("Page.navigate", { url: `${origin}/work` });
+
       const existingLoaded = await waitForCondition(cdp, `(() => {
         const draft = document.querySelector('[data-work-draft-surface]');
         const parked = !draft || Boolean(draft.closest('[data-ade-surface-hidden]'));
@@ -1464,10 +1931,13 @@ async function runBench() {
       })()`, 15_000, 15);
       if (!existingLoaded.ok) throw new Error("Scenario 2: remembered chat did not open");
 
-      const bootLog = syncHost.state.commandLog;
-      const histIdx = bootLog.findIndex((e) => e.action === "chat.openBundle" || e.action === "chat.getChatEventHistory");
-      const aiIdx = bootLog.findIndex((e) => e.action === "ai.getStatus");
-      const chatFirstPreserved = histIdx >= 0 && (aiIdx === -1 || histIdx < aiIdx);
+      // Wait for boot deferred reads to settle BEFORE isolating +New clicks
+      await Promise.all([aiRxP, catalogRxP, slashRxP]);
+      const chatFirstReport = evaluateChatFirstArrival(syncHost.state.arrivalLog, syncHost.state.commandLog, navStart);
+      if (!chatFirstReport.chatFirstPreserved) {
+        throw new Error(`Scenario 2: chat-first arrival priority failed: ${JSON.stringify(chatFirstReport)}`);
+      }
+      await sleep(300);
 
       const clickSamples = [];
       let coldWorkCounts = null;
@@ -1497,17 +1967,18 @@ async function runBench() {
         })()`, 10_000, 10);
         if (!ready.ok) throw new Error(`Scenario 2 sample ${i}: "+ New" click did not reach focused usable draft`);
         clickSamples.push(performance.now() - t0);
-        await sleep(60);
-        const counts = { commandsTotal: syncHost.state.commandLog.length, commandsByAction: tallyCommands(syncHost.state.commandLog), httpRequests: intercept.httpRequests.length };
+        await sleep(100);
+        const counts = { commandsTotal: syncHost.state.arrivalLog.length, commandsByAction: tallyByAction(syncHost.state.arrivalLog), httpRequests: intercept.httpRequests.length };
         if (i === 0) coldWorkCounts = counts;
         else if (i === 1) warmWorkCounts = counts;
       }
 
       report.scenarios.work_click_new_from_chat = {
-        chatFirstPreserved,
+        ...chatFirstReport,
         attemptedSamples: SAMPLES + 1,
         passedSamples: clickSamples.length,
         failedSamples: SAMPLES + 1 - clickSamples.length,
+        timeouts: 0,
         coldFirstClickMs: round(clickSamples[0]),
         warmClickToFocusedUsableMs: summarize(clickSamples.slice(1)),
         coldWorkCounts,
@@ -1535,15 +2006,17 @@ async function runBench() {
         await cdp.send("Input.insertText", { text: promptText });
         await sleep(60);
         syncHost.clearMetrics();
+        receipts.clear();
         intercept.clearHttpRequests();
 
         const t0 = performance.now();
-        const acceptPromise = syncHost.waitForHostAction((e) => e.action === "chat.send", 15_000, `Scenario 3 sample ${i} chat.send`);
+        const sendRxP = receipts.waitForBrowserReceipt((r) => r.action === "chat.send" && r.ok, 15_000, `Scenario 3 sample ${i} browser chat.send`);
+        const acceptPromise = syncHost.waitForHostAction((e) => e.action === "chat.send" && e.ok, 15_000, `Scenario 3 sample ${i} host chat.send`);
         await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
         await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
 
-        const accepted = await acceptPromise;
-        sendAcceptMs.push(accepted.completedAtMs - t0);
+        const [accepted] = await Promise.all([acceptPromise, sendRxP]);
+        sendAcceptMs.push(accepted.executedAtMs - t0);
 
         const committed = await waitForCondition(cdp, committedWorkRowExpr(promptText), 15_000, 15);
         if (!committed.ok) throw new Error(`Scenario 3 sample ${i}: committed transcript row did not appear`);
@@ -1559,8 +2032,8 @@ async function runBench() {
         if (i === 0) {
           await sleep(120);
           firstSampleWorkCounts = {
-            commandsTotal: syncHost.state.commandLog.length,
-            commandsByAction: tallyCommands(syncHost.state.commandLog),
+            commandsTotal: syncHost.state.arrivalLog.length,
+            commandsByAction: tallyByAction(syncHost.state.arrivalLog),
             httpRequests: intercept.httpRequests.length,
             subscribes: syncHost.state.subscribeLog.length,
           };
@@ -1571,6 +2044,7 @@ async function runBench() {
         attemptedSamples: SAMPLES,
         passedSamples: sendAcceptMs.length,
         failedSamples: SAMPLES - sendAcceptMs.length,
+        timeouts: 0,
         enterToHostAcceptedMs: summarize(sendAcceptMs),
         enterToCommittedRowMs: summarize(sendRowMs),
         enterToFirstProviderReplyMs: summarize(sendReplyMs),
@@ -1580,6 +2054,7 @@ async function runBench() {
 
     console.log(JSON.stringify(report, null, 2));
   } finally {
+    if (receipts) receipts.clear();
     if (cdp) cdp.close();
     try { proc.kill("SIGTERM"); } catch {}
     await Promise.race([new Promise((r) => proc.once("exit", r)), sleep(2_000)]);

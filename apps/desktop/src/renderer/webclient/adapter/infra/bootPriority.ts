@@ -10,8 +10,9 @@
  *
  * On such a page, the reads in DEFERRED_READS wait until one of these:
  *  - the chat's history has arrived and the page has painted and gone idle;
- *  - the Work page has settled directly onto the New Thread draft (no
- *    remembered session or pending session link);
+ *  - the Work page has settled onto a blank New Thread draft (releases only
+ *    `chat.modelCatalog`, `ai.getStatus`, and `chat.getSlashCommands`; other
+ *    heavy reads and `whenBootPriorityOpen()` keep the original gate);
  *  - the Work page has its session list and no chat started to load its
  *    history within NO_CHAT_MS (the page shows a terminal, or no session);
  *  - the hard cap.
@@ -51,6 +52,17 @@ const DEFERRED_READS: readonly string[] = [
 ];
 
 /**
+ * Deferred reads required immediately by a selected blank Work New Thread
+ * draft (model catalog, provider auth status, slash commands). Every other
+ * deferred read and `whenBootPriorityOpen()` remain under the original gate.
+ */
+const WORK_DRAFT_READS = new Set<string>([
+  "chat.modelCatalog",
+  "ai.getStatus",
+  "chat.getSlashCommands",
+]);
+
+/**
  * After the Work page has its session list, this long without a chat history
  * read means no chat is on screen. It covers the download of the chat pane's
  * code on a slow link (about 280 KB compressed).
@@ -79,9 +91,16 @@ function opensOnChat(): boolean {
   return false;
 }
 
+type GateWaiter = {
+  /** Null for `whenBootPriorityOpen()` (background work); action name for a deferred read. */
+  action: string | null;
+  resolve: () => void;
+};
+
 type Gate = {
   open: boolean;
-  waiters: Array<() => void>;
+  draftReadsOpen: boolean;
+  waiters: GateWaiter[];
   historyStarted: boolean;
   noChatTimer: ReturnType<typeof setTimeout> | null;
   hardCapTimer: ReturnType<typeof setTimeout> | null;
@@ -95,6 +114,7 @@ function getGate(): Gate {
   const active = opensOnChat();
   gate = {
     open: !active,
+    draftReadsOpen: !active,
     waiters: [],
     historyStarted: false,
     noChatTimer: null,
@@ -109,11 +129,12 @@ function openNow(): void {
   const current = getGate();
   if (current.open) return;
   current.open = true;
+  current.draftReadsOpen = true;
   if (current.noChatTimer) clearTimeout(current.noChatTimer);
   current.noChatTimer = null;
   if (current.hardCapTimer) clearTimeout(current.hardCapTimer);
   current.hardCapTimer = null;
-  for (const resolve of current.waiters.splice(0)) resolve();
+  for (const waiter of current.waiters.splice(0)) waiter.resolve();
 }
 
 function afterPaintThenIdle(run: () => void): void {
@@ -146,13 +167,14 @@ function openWhenSettled(): void {
 export function waitForBootPriority(action: string): Promise<void> | null {
   const current = getGate();
   if (current.open || !isDeferredBootRead(action)) return null;
+  if (current.draftReadsOpen && WORK_DRAFT_READS.has(action)) return null;
   // The person left the chat (for example, to Home) before it painted: the
   // page they look at now needs these reads, so nothing waits any more.
   if (!opensOnChat()) {
     openNow();
     return null;
   }
-  return new Promise<void>((resolve) => current.waiters.push(resolve));
+  return new Promise<void>((resolve) => current.waiters.push({ action, resolve }));
 }
 
 /**
@@ -163,7 +185,7 @@ export function waitForBootPriority(action: string): Promise<void> | null {
 export function whenBootPriorityOpen(): Promise<void> {
   const current = getGate();
   if (current.open) return Promise.resolve();
-  return new Promise<void>((resolve) => current.waiters.push(resolve));
+  return new Promise<void>((resolve) => current.waiters.push({ action: null, resolve }));
 }
 
 /**
@@ -199,15 +221,36 @@ export function noteChatHistorySettled(): void {
 }
 
 /**
- * The Work page settled directly onto the New Thread draft (no remembered chat
- * loading its transcript). Open the gate immediately so the model catalog,
- * provider status, and slash commands load without waiting NO_CHAT_MS (4 s).
- * If a chat already started loading its history, keep waiting for it.
+ * Release only the three draft-essential reads (`chat.modelCatalog`,
+ * `ai.getStatus`, `chat.getSlashCommands`) — both already queued and future
+ * reads — once Work is on an actual selected blank New Thread draft.
+ *
+ * `whenBootPriorityOpen()` (background chunk downloads) and all other heavy
+ * deferred reads (`prs.`, `github.`, `usage.`, `git.*`, `cloud.`, etc.) stay
+ * under the original `NO_CHAT_MS` / `openWhenSettled` / `HARD_CAP_MS` gate.
+ *
+ * Without `{ deliberate: true }`, this is a no-op if a chat already started
+ * loading its history (preserving chat-first priority for remembered or linked
+ * chats). With `{ deliberate: true }` (explicit `+ New` / `Cmd+Shift+N` /
+ * typing to claim the draft), draft reads are released even if an abandoned
+ * chat's history read is still pending.
  */
-export function noteWorkDraftVisible(): void {
+export function noteWorkDraftVisible(options?: { deliberate?: boolean }): void {
   const current = getGate();
-  if (current.open || current.historyStarted) return;
-  openNow();
+  if (current.open || current.draftReadsOpen) return;
+  if (current.historyStarted && !options?.deliberate) return;
+  current.draftReadsOpen = true;
+  const remaining: GateWaiter[] = [];
+  const released: GateWaiter[] = [];
+  for (const waiter of current.waiters) {
+    if (waiter.action != null && WORK_DRAFT_READS.has(waiter.action)) {
+      released.push(waiter);
+    } else {
+      remaining.push(waiter);
+    }
+  }
+  current.waiters = remaining;
+  for (const waiter of released) waiter.resolve();
 }
 
 /** Test-only reset for unit tests covering the boot priority state machine. */

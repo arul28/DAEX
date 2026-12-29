@@ -75,6 +75,8 @@ import {
 } from "../../lib/terminalAttention";
 import type { CanonicalStatusBucket } from "../../../shared/sessionCanonicalState";
 import { nextSnoozeDeadlineMs } from "../../lib/sessionSnooze";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { noteWorkDraftVisible } from "../../webclient/adapter/infra/bootPriority";
 import {
   LAUNCH_URL_OPEN_PARAM,
   launchMayOpenItsSession,
@@ -1816,6 +1818,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       // over the draft asked for now (`launchMayOpenItsSession`).
       if (scoutOpen) navigate("/work");
       noteNewDraftRequested(projectStateKey);
+      if (isWebClientMode()) noteWorkDraftVisible({ deliberate: true });
       setProjectViewState((prev) => ({
         ...prev,
         ...(scoutOpen ? { workViewMode: "list", workFocusGrid: false } : {}),

@@ -39,6 +39,7 @@ const NEW_CHAT_PAGE_MENU: ContextMenuEntry[] = [
   { kind: "item", key: "edit-page", label: "Edit page", icon: SlidersHorizontal, onSelect: () => useProjectDashboardStore.getState().setEditing(true) },
 ];
 import { isWebClientMode } from "../../lib/webClientMode";
+import { markNewDraftRequests } from "../../lib/draftLaunchJobs";
 import { noteWorkDraftVisible } from "../../webclient/adapter/infra/bootPriority";
 import { useStableBinding } from "../../state/laneMachineRouting";
 // xterm loads with the first terminal, not with the Work page (LazyTerminalView).
@@ -1687,15 +1688,11 @@ function WorkViewAreaUnmemoized({
   // live terminal session or grid reveals immediately here.
   useEffect(() => {
     if (!pageActive) return;
-    if (
-      projectKey
-      && showingDraft
-      && workAreaMode === "empty"
-      && !hasPendingSessionLink
-      && !hasRememberedSelection
-      && isWebClientMode()
-    ) {
-      noteWorkDraftVisible();
+    if (projectKey && showingDraft && workAreaMode === "empty" && !hasRememberedSelection && isWebClientMode()) {
+      const deliberate = markNewDraftRequests(projectKey).count > 0;
+      if (deliberate || !hasPendingSessionLink) {
+        noteWorkDraftVisible({ deliberate });
+      }
     }
     if (
       workAreaMode === "grid"
