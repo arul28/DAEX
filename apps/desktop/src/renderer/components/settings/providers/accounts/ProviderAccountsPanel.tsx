@@ -572,11 +572,12 @@ function ProviderAccountsView({
   // A login set outside DAEX is what new chats use while its slot is the default and nothing else was chosen.
   const outsideInUse = (instance: ProviderInstance | undefined) =>
     Boolean(instance?.isDefault) && !keyInUse && !choice?.stopped && !choice?.smartBalance;
-  const outsideCards = outside.length + (outside.some((instance) => instance.apiKeyLogin) ? Math.max(0, environmentKeys.length - 1) : environmentKeys.length);
-  const keyCards = !machineKeys ? 0
-    : outsideCards + machineKeys.extra.length + (keyHere ? 1 : 0);
+  const outsideCount = outside.length + (outside.some((instance) => instance.apiKeyLogin) ? Math.max(0, environmentKeys.length - 1) : environmentKeys.length);
+  const keyCount = !machineKeys ? 0
+    : outsideCount + machineKeys.extra.length + (keyHere ? 1 : 0);
 
-  const columns = balancedColumns(cards.length + elsewhereCards.length + keyCards + (suggestion.shown ? 1 : 0), gridWidth);
+  // Accounts have quotas to compare side by side. Keys have none, so they are rows below the grid.
+  const columns = balancedColumns(cards.length + elsewhereCards.length, gridWidth);
 
   // An empty default account's card has its own Sign in, for the same
   // account: the page's sign-in row would only say it twice while it shows.
@@ -587,7 +588,7 @@ function ProviderAccountsView({
     <>
       <ProviderPanel
         title="Accounts"
-        count={where ? countedAccounts(where.accounts).length : loginCount + (keyHere ? 1 : 0) + outsideCards}
+        count={where ? countedAccounts(where.accounts).length : machineFirst ? loginCount || undefined : loginCount}
         bodyStyle={{ gap: 12 }}
         lead={signIn}
         hideLeadWhenOpen={cardSignsIn}
@@ -601,7 +602,7 @@ function ProviderAccountsView({
               onPick={addOn}
             />
             {/* DAEX Cloud's key is managed at the top of its tab, for every cloud computer at once. */}
-            {machineKeys && !inCloudLane ? <AddApiKeyButton keys={machineKeys} onOpen={keySheet.open} /> : null}
+            {machineKeys && !inCloudLane ? <AddApiKeyButton keys={machineKeys} offered={suggestion.shown} onOpen={keySheet.open} /> : null}
           </>
         }
       >
@@ -664,8 +665,12 @@ function ProviderAccountsView({
           </div>
         ) : null}
 
+        {machineKeys && !cards.length && !keyCount && !loading && !machineKeys.loading && !machineKeys.error && !shownError && !settings.ownLoginRemoved ? (
+          <span className="text-xs text-muted-fg">Nothing signed in here yet. Add an account{inCloudLane ? "." : " or an API key."}</span>
+        ) : null}
         <div
           ref={gridRef}
+          className="ade-pv-acctgrid"
           style={{
             display: "grid",
             gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
@@ -674,9 +679,6 @@ function ProviderAccountsView({
             alignItems: "stretch",
           }}
         >
-          {machineKeys && !cards.length && !keyCards && !loading && !machineKeys.loading && !machineKeys.error && !shownError && !settings.ownLoginRemoved ? (
-            <span className="text-xs text-muted-fg">Nothing signed in here yet. Add an account{inCloudLane ? "." : " or an API key."}</span>
-          ) : null}
           {cards.map((instance) => {
             const signedOut = signedOutById.get(instance.id) === true && !providerInstanceUsesOutsideLogin(instance);
             const state: CardState = signedOut
@@ -762,43 +764,44 @@ function ProviderAccountsView({
               highlighted={highlighted?.kind === "account" && highlighted.id === account.id}
             />
           ))}
-          {machineKeys ? (
-            <>
-              <ApiKeyAccountCard keys={machineKeys} inUse={keyInUse} busy={choosingKey}
-                blockedReason={choice?.smartBalance ? SMART_BALANCE_BLOCKS_KEY : null}
-                onSelect={() => void selectKey()} onManage={keySheet.open} onReplace={keySheet.replace} />
-              {outside.map((instance) => {
-                const row = instance.apiKeyLogin ? environmentKeys[0] : undefined;
-                const inUse = outsideInUse(instance);
-                return (
-                  <EnvironmentKeyCard key={instance.id} inUse={inUse}
-                    name={instance.environmentLogin ? `${providerLabel} login token` : machineKeys.spec.name}
-                    envVar={instance.environmentLogin ? "CLAUDE_CODE_OAUTH_TOKEN" : row?.envVar ?? null}
-                    tail={row?.maskedTail ?? null}
-                    onSelect={instance.isDefault && !settings.preferApiKey && !choice?.smartBalance ? null : () => void selectAccount(instance)}
-                    blockedReason={choice?.smartBalance ? "Turn off Smart Balance to use this login for new chats." : null} />
-                );
-              })}
-              {environmentKeys.slice(outside.some((instance) => instance.apiKeyLogin) ? 1 : 0).map((row) => (
-                <EnvironmentKeyCard key={`${row.source}:${row.credentialId}:${row.envVar ?? ""}`} name={machineKeys.spec.name} envVar={row.envVar ?? null} tail={row.maskedTail ?? null} inUse={false} />
-              ))}
-              <ExtraKeyCards keys={machineKeys} placeName={signInMachineWords(isThisMachine, machineName)} onChanged={onSignInChanged} />
-              {suggestion.shown ? (
-                <ApiKeySuggestionCard keys={machineKeys} onDismiss={suggestion.dismiss} placeName={signInMachineWords(isThisMachine, machineName)}
-                  onManage={keySheet.open} onAdded={onSignInChanged} />
-              ) : null}
-            </>
-          ) : null}
-          {settings.ownLoginRemoved ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 4px", fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim, whiteSpace: "nowrap" }}>
-              <EyeSlash size={12} aria-hidden />
-              <span>A removed login is hidden</span>
-              <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={restoreOwnLogin}>
-                Use again
-              </button>
-            </div>
-          ) : null}
         </div>
+
+        {machineKeys && (keyCount || suggestion.shown) ? (
+          <div className="ade-pv-signcards">
+            <ApiKeyAccountCard keys={machineKeys} inUse={keyInUse} busy={choosingKey}
+              blockedReason={choice?.smartBalance ? SMART_BALANCE_BLOCKS_KEY : null}
+              onSelect={() => void selectKey()} onManage={keySheet.open} onReplace={keySheet.replace} />
+            {outside.map((instance) => {
+              const row = instance.apiKeyLogin ? environmentKeys[0] : undefined;
+              const inUse = outsideInUse(instance);
+              return (
+                <EnvironmentKeyCard key={instance.id} inUse={inUse}
+                  name={instance.environmentLogin ? `${providerLabel} login token` : machineKeys.spec.name}
+                  envVar={instance.environmentLogin ? "CLAUDE_CODE_OAUTH_TOKEN" : row?.envVar ?? null}
+                  tail={row?.maskedTail ?? null}
+                  onSelect={instance.isDefault && !settings.preferApiKey && !choice?.smartBalance ? null : () => void selectAccount(instance)}
+                  blockedReason={choice?.smartBalance ? "Turn off Smart balance to use this login for new chats." : null} />
+              );
+            })}
+            {environmentKeys.slice(outside.some((instance) => instance.apiKeyLogin) ? 1 : 0).map((row) => (
+              <EnvironmentKeyCard key={`${row.source}:${row.credentialId}:${row.envVar ?? ""}`} name={machineKeys.spec.name} envVar={row.envVar ?? null} tail={row.maskedTail ?? null} inUse={false} />
+            ))}
+            <ExtraKeyCards keys={machineKeys} placeName={signInMachineWords(isThisMachine, machineName)} onChanged={onSignInChanged} />
+            {suggestion.shown ? (
+              <ApiKeySuggestionCard keys={machineKeys} onDismiss={suggestion.dismiss} placeName={signInMachineWords(isThisMachine, machineName)}
+                onManage={keySheet.open} onAdded={onSignInChanged} />
+            ) : null}
+          </div>
+        ) : null}
+        {settings.ownLoginRemoved ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim, whiteSpace: "nowrap" }}>
+            <EyeSlash size={12} aria-hidden />
+            <span>A removed login is hidden</span>
+            <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={restoreOwnLogin}>
+              Use again
+            </button>
+          </div>
+        ) : null}
 
         {where ? (
           <AccountRows

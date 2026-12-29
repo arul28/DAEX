@@ -323,7 +323,8 @@ export function AccountCard({
             aria-pressed={false}
             aria-label={`Use ${name} for new chats`}
             onClick={onSelect}
-            style={outlineButton({ height: 26, padding: "0 10px", fontSize: 12 })}
+            className="kit-btn"
+            data-size="sm"
           >
             Use
           </button>

@@ -157,13 +157,11 @@ struct SettingsCloudNativeApiKeySection: View {
             provider: catalogProvider ?? fallbackCloudCatalogProvider(for: providerId)
           )
         } else {
-          ADESettingsSection("\(Brand.cloudName) API key", symbol: "key.fill", tint: .amber) {
+          ADESettingsSection(Self.title, hint: Self.hint, symbol: "key.fill", tint: .amber) {
             ADESettingsRows {
               ADESettingsRow(
                 title: nativeProvider.keyName,
-                hint: "Connect a computer to add or manage an Anthropic API key for \(Brand.cloudName). Subscription sign-ins stay on each cloud computer below.",
-                symbol: "key.fill",
-                tint: .slate
+                hint: "Connect a computer with the latest \(Brand.name) to manage this key."
               ) { EmptyView() }
             }
           }
@@ -177,25 +175,18 @@ struct SettingsCloudNativeApiKeySection: View {
     }
   }
 
+  static let title = "Cloud API key"
+
+  static let hint = "One key for all your cloud computers."
+
   @ViewBuilder
   private func unifiedSection(_ nativeProvider: NativeApiKeyProvider, host: ProviderAccountsHost) -> some View {
     let summary = apiKeys.summary(for: nativeProvider)
     ADESettingsSection(
-      "API key on \(Brand.cloudName)",
-      hint: "Subscription sign-ins stay on each cloud computer below. A shared API key applies across \(Brand.cloudName).",
+      Self.title,
+      hint: Self.hint,
       symbol: "key.fill",
-      tint: .amber,
-      trailing: {
-        Button(summary == nil ? "Add API key" : "Manage API key") {
-          if let summary {
-            keySheetMode = .manage(summary)
-          } else {
-            keySheetMode = .add
-          }
-        }
-        .buttonStyle(ADEKitButtonStyle())
-        .disabled(apiKeys.busy)
-      }
+      tint: .amber
     ) {
       if let error = apiKeys.errorMessage {
         ADESettingsNotice(message: error, tone: .crit, dismiss: { apiKeys.errorMessage = nil })
@@ -238,19 +229,23 @@ struct SettingsCloudNativeApiKeySection: View {
             )
           } else {
             ADESettingsRow(
-              title: "No API key enabled on \(Brand.cloudName)",
-              hint: "Tap Manage API key above to share your saved key with \(Brand.cloudName).",
-              symbol: "key.fill",
-              tint: .slate
-            ) { EmptyView() }
+              title: "Not used on \(Brand.cloudName)",
+              hint: "Your saved \(nativeProvider.keyName) is off here."
+            ) {
+              Button("Manage") { keySheetMode = .manage(summary) }
+                .buttonStyle(ADEKitButtonStyle())
+                .disabled(apiKeys.busy)
+            }
           }
         } else {
           ADESettingsRow(
-            title: "No \(nativeProvider.keyName) saved",
-            hint: "Add an API key to run chats on cloud computers without a subscription sign-in.",
-            symbol: "key.fill",
-            tint: .slate
-          ) { EmptyView() }
+            title: "No \(nativeProvider.keyName)",
+            hint: "Used on cloud computers without a sign-in."
+          ) {
+            Button("Add API key") { keySheetMode = .add }
+              .buttonStyle(ADEKitButtonStyle())
+              .disabled(apiKeys.busy)
+          }
         }
       }
     }
@@ -367,7 +362,9 @@ struct SettingsProviderCloudComputers: View {
     let picked = groups.awake.first { $0.id == selected?.instance && $0.machineKey == selected?.machine }
     ADESettingsSection(
       "Cloud computers",
-      hint: "Sign in to \(provider?.title ?? "Antigravity") separately on each computer.",
+      hint: "Each has its own \(provider?.title ?? "Antigravity") sign-in.",
+      symbol: "cloud",
+      tint: .violet,
       trailing: {
         Button { refresh += 1 } label: { Image(systemName: "arrow.clockwise") }
           .buttonStyle(ADEKitButtonStyle())
@@ -392,23 +389,20 @@ struct SettingsProviderCloudComputers: View {
         }
         if !groups.sleeping.isEmpty {
           DisclosureGroup(isExpanded: $sleepingExpanded) {
-            VStack(spacing: 0) {
+            ADESettingsDividedRows {
               ForEach(groups.sleeping, id: \.id) { computer in
                 sleepingComputerRow(computer)
               }
             }
           } label: {
-            HStack(spacing: 8) {
-              Image(systemName: "moon.fill")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(ADEColor.textMuted)
-              Text("Sleeping computers (\(groups.sleeping.count))")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(ADEColor.textSecondary)
+            HStack(spacing: 12) {
+              ADESettingsIconTile(symbol: "moon.fill", tint: .slate, size: 28)
+              Text("Sleeping computers · \(groups.sleeping.count)")
+                .font(.system(size: 15))
+                .foregroundStyle(ADEColor.textPrimary)
             }
           }
-          .padding(.horizontal, ADEKit.inset)
-          .padding(.vertical, 10)
+          .disclosureGroupStyle(ADESettingsDisclosureStyle())
         }
       }
       if let computer = picked, let selected {
@@ -509,7 +503,7 @@ struct SettingsProviderCloudComputers: View {
       Button { selected = expanded ? nil : Selection(instance: computer.id, machine: key) } label: {
         ADESettingsRow(title: name, hint: status(computer), symbol: "cloud.fill", tint: .violet) {
           Image(systemName: expanded ? "chevron.up" : "chevron.down")
-            .font(.caption.bold()).foregroundStyle(ADEColor.textMuted)
+            .font(.system(size: 12, weight: .semibold)).foregroundStyle(ADEColor.textMuted)
         }
       }
       .buttonStyle(ADEKitRowButtonStyle())
@@ -614,7 +608,15 @@ struct SettingsCloudProviderAccess: View {
     let hasSharedConnection: Bool? = apiConnections.hasLoaded && apiConnections.loadError == nil
       ? apiConnections.connections.contains { $0.whereScope.allowsCloud } : nil
     let keys = signIns ?? launches.accountSignIns
-    ADESettingsSection("\(Brand.cloudName) access") {
+    // Codex and Antigravity keep their sign-ins under Cloud computers, so this
+    // section holds only the key.
+    let native = NativeApiKeyProvider(settingsProviderId: provider.provider)
+    ADESettingsSection(
+      native == nil ? "\(Brand.cloudName) access" : SettingsCloudNativeApiKeySection.title,
+      hint: native == nil ? nil : SettingsCloudNativeApiKeySection.hint,
+      symbol: native == nil ? nil : "key.fill",
+      tint: .amber
+    ) {
       if let signInsError {
         ADESettingsNotice(
           message: "Couldn't read your saved keys. \(signInsError)",
@@ -738,13 +740,19 @@ private struct SettingsCloudProviderRow: View {
   /// The account sign-in stays on each computer, and a saved key is a second way.
   private var takesOptionalKey: Bool { isCodex || isAntigravity }
   private var saved: Bool { signIn?.saved == true }
+  private var title: String {
+    if provider.provider == "opencode" { return "OpenRouter" }
+    guard takesOptionalKey, let native = NativeApiKeyProvider(settingsProviderId: provider.provider) else { return provider.label }
+    return signIn?.keyName ?? native.keyName
+  }
   private var hasConnection: Bool {
     provider.provider == "opencode" && (hasSharedConnection ?? provider.models.contains { $0.id.hasPrefix("opencode/daex-") })
   }
 
   private var status: (text: String, tone: ADEKitTone) {
     if takesOptionalKey {
-      return saved ? ("Key saved", .ok) : ("Per computer", .neutral)
+      if saved { return ("Key saved", .ok) }
+      return (vaultUnknown ? "Not checked" : "Not added", .neutral)
     }
     if perComputer { return ("Per computer", .neutral) }
     if provider.provider == "opencode" && !saved && !hasConnection { return ("Optional", .neutral) }
@@ -761,13 +769,13 @@ private struct SettingsCloudProviderRow: View {
   private var line: String {
     if isCodex {
       return saved
-        ? "\(signIn?.keyName ?? "OpenAI API key") saved to your account. ChatGPT sign-ins stay on each cloud computer."
-        : "ChatGPT sign-ins stay on each cloud computer. Or save an OpenAI API key for API usage."
+        ? "Saved to your account and billed to your OpenAI API account."
+        : "Optional. Billed to your OpenAI API."
     }
     if isAntigravity {
       return saved
-        ? "\(signIn?.keyName ?? "Gemini API key") saved to your account and billed there. Google sign-ins stay on each cloud computer and take priority."
-        : "Google sign-ins stay on each cloud computer. Or save a Gemini API key, billed to your Gemini API account."
+        ? "Saved to your account and billed to your Gemini API account. A Google sign-in takes priority."
+        : "Optional. Billed to your Gemini API."
     }
     if perComputer { return "Not shared. Sign in on each cloud computer" }
     if hasConnection { return "Uses the API connections you share with \(Brand.cloudName). OpenRouter is optional." }
@@ -783,10 +791,22 @@ private struct SettingsCloudProviderRow: View {
     }
   }
 
-  var body: some View {
+  @ViewBuilder var body: some View {
+    if takesOptionalKey, !saved, !editing, let signIn, !vaultUnknown {
+      // Nothing saved: one compact row with its one action.
+      ADESettingsRow(title: signIn.keyName, hint: line) {
+        Button("Add API key") { editing = true }
+          .buttonStyle(ADEKitButtonStyle())
+      }
+    } else {
+      fullRow
+    }
+  }
+
+  private var fullRow: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .center, spacing: 8) {
-        Text(provider.provider == "opencode" ? "OpenRouter" : provider.label)
+        Text(title)
           .font(.system(size: 15, weight: .medium))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)

@@ -255,16 +255,8 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
   const moving = lanes.rows.filter((lane) => ![awake, asleep, gone].some((group) => group.includes(lane)));
   return (
     <div className="ade-pv-cloud-lanes">
-      <ProviderPanel title="Accounts" bodyStyle={{ gap: 10 }} actions={(
-        <>
-          <CloudAddAccount lanes={lanes.rows} canWake={canWakeToSignIn} onPick={(lane) => {
-            if (!connectable(lane)) return void wakeSleepingForAntigravity(lane);
-            setAutoStartKey(lane.key);
-            setSelected(lane.key);
-          }} />
-          <AddApiKeyButton keys={keys} onOpen={keySheet.open} />
-        </>
-      )}>
+      {/* Only the key every cloud computer shares. An account is signed in on one computer, so accounts are in its row below. */}
+      <ProviderPanel title="API key" bodyStyle={{ gap: 10 }} actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}>
         {keys.error ? (
           <Banner layout="inline" model={{
             id: "cloud-key-read", tone: "warning", title: keys.error,
@@ -274,8 +266,18 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
         <ApiKeyAccountCard keys={keys} inUse={keyInUse} onSelect={null} onManage={keySheet.open} onReplace={keySheet.replace}
           note={!keyInUse ? "Used where no account is signed in" : isAntigravity ? "No quota for API key" : undefined} />
         {suggestion.shown ? <ApiKeySuggestionCard keys={keys} onDismiss={suggestion.dismiss} placeName={BRAND.CLOUD_NAME} onManage={keySheet.open} /> : null}
-        <p>{`An account signs in on one cloud computer. An API key works on all of them.`}</p>
+        {!keys.loading && !keys.error && !keys.saved?.here && !suggestion.shown ? <p>With a key, chats on every cloud computer can start without an account.</p> : null}
       </ProviderPanel>
+
+      <header className="ade-pv-lanes-head">
+        <h3>Cloud computers</h3>
+        {lanes.computers ? <span>{lanes.awake} of {lanes.computers} awake</span> : null}
+        <CloudAddAccount lanes={lanes.rows} canWake={canWakeToSignIn} onPick={(lane) => {
+          if (!connectable(lane)) return void wakeSleepingForAntigravity(lane);
+          setAutoStartKey(lane.key);
+          setSelected(lane.key);
+        }} />
+      </header>
 
       {!lanes.rows.length ? (
         <div className="kit-card ade-pv-machine-note">

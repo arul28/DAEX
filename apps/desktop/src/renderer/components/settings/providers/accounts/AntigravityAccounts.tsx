@@ -116,11 +116,9 @@ function AgentPlatformForm({ state, where, busy, onConnect }: {
   );
 }
 
-export function AntigravityAccounts({ signIn, keys, settingUp = false, onChanged }: {
+export function AntigravityAccounts({ signIn, keys, onChanged }: {
   signIn: AntigravitySignInFlow;
   keys: ProviderKeyState;
-  /** Antigravity itself is on its way to this computer. Says nothing about the sign-in. */
-  settingUp?: boolean;
   /** The sign-in or the key changed: the page's status reads again. */
   onChanged?: () => void;
 }) {
@@ -209,12 +207,12 @@ export function AntigravityAccounts({ signIn, keys, settingUp = false, onChanged
   ) : null;
   return (
     <>
-      <ProviderPanel title="Accounts" count={known ? (method || keyHere ? 1 : 0) : undefined} bodyStyle={{ gap: 12 }} actions={unsupported ? null : (
+      <ProviderPanel title="Accounts" count={known && google ? 1 : undefined} bodyStyle={{ gap: 12 }} actions={unsupported ? null : (
         <>
           <button type="button" className="kit-btn" data-size="sm" disabled={!state || running} onClick={() => void addAccount()}>
             <Plus size={11} weight="bold" /> Add account
           </button>
-          {inCloudLane ? null : <AddApiKeyButton keys={keys} onOpen={keySheet.open} />}
+          {inCloudLane ? null : <AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}
         </>
       )}>
         {unsupported ? (
@@ -231,7 +229,6 @@ export function AntigravityAccounts({ signIn, keys, settingUp = false, onChanged
         ) : !state ? (
           <span className="ade-pv-signcard-note ade-pv-signin-line"><ArrowsClockwise size={12} className="animate-spin motion-reduce:animate-none" /> Reading accounts…</span>
         ) : null}
-        {settingUp ? <p className="ade-sif-hint">{`Setting up Antigravity on ${where}. Chats can start when it is ready.`}</p> : null}
         {known && !method && state.authUnknown ? (
           <Banner layout="inline" model={{
             id: "antigravity-sign-in-unknown", tone: "info",
@@ -276,12 +273,13 @@ export function AntigravityAccounts({ signIn, keys, settingUp = false, onChanged
         <div className="ade-pv-signcards">
           {known && google ? (
             <SignInCard
+              layout="card"
               name={email ?? (signIn.readingEmail ? "Reading the account…" : "Google account")}
               mask={email !== null}
               icon={<GoogleLogo size={14} weight="bold" aria-hidden />}
               inUse
               badge="New chats"
-              tags={<span className="kit-tag">{METHOD_LABEL[method]}</span>}
+              tags={method === "oauth-business" ? <span className="kit-tag">{METHOD_LABEL[method]}</span> : undefined}
               actions={(
                 <>
                   <button type="button" className="kit-btn" data-size="sm" disabled={running} onClick={() => signIn.signIn("oauth-personal")}>Sign in again</button>

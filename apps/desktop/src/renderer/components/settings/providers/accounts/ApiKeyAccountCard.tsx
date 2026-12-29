@@ -20,8 +20,13 @@ import { keyWhereLabel, rejectionText, savedKeyIsHere, useKeySuggestionDismissed
 import { providerActionMessage } from "../providerErrorMessage";
 import type { MachineFirstSettingsProvider } from "../providerPageModel";
 
-/** The shared frame of a card that stands for a way to sign in rather than one of the registry's accounts. */
-export function SignInCard({ name, mask = false, tail, inUse = false, badge, badgeTone = "accent", tags, muted = false, icon, onSelect, blockedReason, busy = false, actions, children }: {
+/**
+ * The shared frame of a way to sign in that is not one of the registry's
+ * accounts. A row by default: a key has no quota to draw, and beside a tall
+ * account card it would only be an empty box. `layout="card"` has room for meters.
+ */
+export function SignInCard({ layout = "row", name, mask = false, tail, inUse = false, badge, badgeTone = "accent", tags, muted = false, icon, onSelect, blockedReason, reasonSaid = false, busy = false, actions, children }: {
+  layout?: "row" | "card";
   name: ReactNode;
   /** The name is an email. */
   mask?: boolean;
@@ -37,16 +42,20 @@ export function SignInCard({ name, mask = false, tail, inUse = false, badge, bad
   onSelect?: (() => void) | null;
   /** Why it can't be chosen now. The card stays, dimmed. */
   blockedReason?: string | null;
+  /** The card's own text says it, so the reason is only for a screen reader and the tooltip. */
+  reasonSaid?: boolean;
   busy?: boolean;
   actions?: ReactNode;
   children?: ReactNode;
 }) {
   const reasonId = useId();
   const choose = onSelect && !blockedReason && !busy ? onSelect : null;
+  const tagLine = tags ? <div className="ade-pv-signcard-tags">{tags}</div> : null;
   return (
     <div
       role="group"
       className="ade-pv-signcard"
+      data-layout={layout}
       data-in-use={inUse || undefined}
       data-muted={muted || undefined}
       data-blocked={blockedReason ? "true" : undefined}
@@ -65,18 +74,21 @@ export function SignInCard({ name, mask = false, tail, inUse = false, badge, bad
           {tail ? <code data-ph-mask="" data-streamer-private="">{tail}</code> : null}
           {badge ? <NoticeBadge tone={badgeTone}>{badge}</NoticeBadge> : null}
         </span>
-        {onSelect ? (
-          <button type="button" className="kit-btn" data-size="sm" aria-disabled={choose ? undefined : true}
-            aria-describedby={blockedReason ? reasonId : undefined} title={blockedReason ?? undefined}
-            onClick={() => choose?.()}>
-            {busy ? "Switching…" : "Use"}
-          </button>
-        ) : null}
-        {actions}
+        {layout === "row" ? tagLine : null}
+        <span className="ade-pv-signcard-acts">
+          {onSelect ? (
+            <button type="button" className="kit-btn" data-size="sm" aria-disabled={choose ? undefined : true}
+              aria-describedby={blockedReason ? reasonId : undefined} title={blockedReason ?? undefined}
+              onClick={() => choose?.()}>
+              {busy ? "Switching…" : "Use"}
+            </button>
+          ) : null}
+          {actions}
+        </span>
       </div>
-      {tags ? <div className="ade-pv-signcard-tags">{tags}</div> : null}
+      {layout === "card" ? tagLine : null}
       {children}
-      {blockedReason ? <span id={reasonId} className="ade-pv-signcard-reason">{blockedReason}</span> : null}
+      {blockedReason ? <span id={reasonId} className={reasonSaid ? "sr-only" : "ade-pv-signcard-reason"}>{blockedReason}</span> : null}
     </div>
   );
 }
@@ -119,9 +131,9 @@ export function useApiKeySheet(keys: ProviderKeyState | null, placeName: string,
   };
 }
 
-/** "Add API key" in the header. Gone once the place has the key: its card has Manage. */
-export function AddApiKeyButton({ keys, onOpen }: { keys: ProviderKeyState; onOpen: () => void }) {
-  if (keys.loading || keys.saved?.here) return null;
+/** "Add API key" in the header. Gone once the place has the key (its row has Manage), or while a saved one is offered (`offered`: "Use here"). */
+export function AddApiKeyButton({ keys, offered = false, onOpen }: { keys: ProviderKeyState; offered?: boolean; onOpen: () => void }) {
+  if (keys.loading || keys.saved?.here || offered) return null;
   return (
     <button type="button" className="kit-btn" data-size="sm" onClick={onOpen}>
       <Plus size={11} weight="bold" /> Add API key
@@ -161,11 +173,12 @@ export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = fa
       blockedReason={!onSelect || active ? null
         : rejected ? "Test or replace this key before you use it for new chats."
           : saved.endpoint ? "A key with its own endpoint can't be the one new chats use." : blockedReason}
+      reasonSaid={rejected}
       tags={(
         <>
           <span className="kit-tag" data-ph-mask="">{saved.where ? keyWhereLabel(saved.where, machines) : place.kind === "cloud-computer" ? "Only this cloud computer" : "Only this computer"}</span>
           {saved.endpoint ? <span className="kit-tag">{endpointHost(saved.endpoint)}</span> : null}
-          <span className="ade-pv-signcard-note">{rejected ? "New chats don't use it" : manual ? "Used only when you choose it" : note}</span>
+          {rejected ? null : <span className="ade-pv-signcard-note">{manual ? "Used only when you choose it" : note}</span>}
           {saved.otherKeyWhere ? <span className="ade-pv-signcard-note">Your account has a different key.</span> : null}
         </>
       )}
@@ -173,7 +186,7 @@ export function ApiKeyAccountCard({ keys, inUse, blockedReason = null, busy = fa
     >
       {rejected ? (
         <div className="ade-pv-signcard-rejected">
-          {test.result ? null : <span className="ade-pv-signcard-note">{rejectionText(saved.rejectedReason)}</span>}
+          {test.result ? null : <span className="ade-pv-signcard-note">{rejectionText(saved.rejectedReason)} New chats can't use it until a test passes or you replace it.</span>}
           <TestConnectionButton test={test} blockedReason={saved.testable ? null : "Only a computer that uses this key can test it."} />
           <button type="button" className="kit-btn" data-size="sm" onClick={onReplace}>Replace key</button>
         </div>

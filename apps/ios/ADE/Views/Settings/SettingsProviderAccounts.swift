@@ -21,10 +21,16 @@ func providerAccountWindows(_ account: ProviderAccount, snapshot: MobileUsageQuo
 /// internal id is never shown.
 func providerAccountDetailLine(_ account: ProviderAccount) -> String? {
   if account.loginBroken == true { return "Sign in again" }
-  if account.signedIn { return account.plan.map { $0.capitalized } }
+  if account.signedIn { return account.plan.map(providerAccountPlanName) }
   if account.apiKeyLogin == true { return "Signed in with API key" }
   if account.environmentLogin == true { return "Signed in via environment" }
   return "Sign in to use it for chats"
+}
+
+/// A plan name for display: "pro" reads "Pro". `capitalized` also lowers the
+/// other letters, which turned "ChatGPT Pro" into "Chatgpt Pro".
+func providerAccountPlanName(_ plan: String) -> String {
+  plan.split(separator: " ").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
 }
 
 /// How many distinct logins the accounts hold: a copy (`sameLoginAs`) adds no
@@ -66,7 +72,8 @@ struct ProviderAccountBadges: View {
   var routingBadge: String?
 
   var body: some View {
-    HStack(spacing: 6) {
+    // Tags never shrink, so several of them wrap instead of leaving the row.
+    LaneChipFlowLayout(spacing: 6, lineSpacing: 4) {
       if let routingBadge { ADEKitTag(text: routingBadge, tone: .accent) }
       if account.apiKeyLogin == true, !account.signedIn, account.loginBroken != true {
         ADEKitTag(text: "API key", tone: .ok, keepsCase: true)
@@ -80,6 +87,33 @@ struct ProviderAccountBadges: View {
       // The detail page says what happened and offers to sign it back in.
       if account.replacedAccount != nil { ADEKitTag(text: "Login replaced", tone: .warn) }
     }
+  }
+}
+
+/// An account's state and its tags on one line, under a name that keeps the
+/// full width of the row. The tags drop to their own line when both don't fit.
+struct ProviderAccountDetailLine<Badges: View>: View {
+  let text: String?
+  var color: Color = ADEColor.textSecondary
+  @ViewBuilder var badges: () -> Badges
+
+  var body: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) {
+        if let text { label(text).lineLimit(1) }
+        badges().fixedSize()
+      }
+      VStack(alignment: .leading, spacing: 5) {
+        if let text { label(text).fixedSize(horizontal: false, vertical: true) }
+        badges()
+      }
+    }
+  }
+
+  private func label(_ text: String) -> some View {
+    Text(text)
+      .font(.system(size: 12.5))
+      .foregroundStyle(color)
   }
 }
 
@@ -332,6 +366,11 @@ struct ProviderAccountsScreen: View {
     guard let keySummary else { return false }
     return isCloudComputer ? keySummary.availableOnCloud : keySummary.availableHere
   }
+  /// The key has its own row here, with Manage or Use here on it, so the bar
+  /// above doesn't offer the same key a second time.
+  private var keyRowShown: Bool {
+    keySummary != nil && (keyAvailableHere || !apiKeys.isMutedDismissed(provider: nativeKeyProvider, targetId: dismissTargetId))
+  }
   private var keyChoice: ProviderApiKeyChoice {
     providerApiKeyChoice(
       provider: provider,
@@ -411,7 +450,7 @@ struct ProviderAccountsScreen: View {
             addApiKeyTitle: keySummary == nil ? "Add API key" : "Manage API key",
             addApiKeyDisabled: apiKeys.busy || machine.host == nil,
             onAddAccount: { addAccount() },
-            onAddApiKey: machine.host == nil ? nil : {
+            onAddApiKey: machine.host == nil || keyRowShown ? nil : {
               if let existing = keySummary {
                 keySheetMode = .manage(existing)
               } else {
@@ -681,8 +720,8 @@ struct ProviderAccountsScreen: View {
       if store.accounts.filter(\.canTakeChats).count < 2 {
         return "Sign in a second account to spread chats across them."
       }
-      let next = store.accounts.first(where: isBalanceNext).map { " Next: \($0.displayName(masked: streamerMode))." } ?? ""
-      return ProviderAccountRoutingCopy.smartBalanceOnShort + next
+      // The account that is next carries the "Next chat" tag.
+      return ProviderAccountRoutingCopy.smartBalanceOnShort
     }
     if keyChoice.inUse {
       return "New chats use \(keySummary?.label ?? "your API key")."
@@ -872,24 +911,19 @@ struct ProviderAccountRow: View {
           // No email is a state, not a name: it reads quieter than one.
           .foregroundStyle(account.email == nil && !account.isApiKeyOrEnvLogin ? ADEColor.textSecondary : ADEColor.textPrimary)
           .lineLimit(1)
-        badges
-        Spacer(minLength: 4)
+          .truncationMode(.middle)
+        Spacer(minLength: 0)
         if busy { ProgressView().controlSize(.mini) }
       }
-      if let detailLine {
-        Text(detailLine)
-          .font(.system(size: 12.5))
-          .foregroundStyle(account.loginBroken == true ? ADEColor.warning : ADEColor.textSecondary)
-          .lineLimit(1)
-          .truncationMode(.middle)
+      ProviderAccountDetailLine(
+        text: detailLine,
+        color: account.loginBroken == true ? ADEColor.warning : ADEColor.textSecondary
+      ) {
+        ProviderAccountBadges(account: account, routingBadge: routingBadge)
       }
       if account.signedIn, !windows.isEmpty, ownerLabel == nil {
-        HStack(spacing: 14) {
-          ForEach(windows.prefix(2)) { window in
-            ProviderAccountQuotaMeter(window: window, tint: ADEColor.providerBrand(for: account.provider))
-          }
-        }
-        .padding(.top, 4)
+        ProviderAccountQuotaMeters(windows: Array(windows.prefix(2)), tint: ADEColor.providerBrand(for: account.provider))
+          .padding(.top, 6)
       }
     }
   }
@@ -899,40 +933,55 @@ struct ProviderAccountRow: View {
     if let ownerLabel, account.loginBroken != true { return "Same login as \(ownerLabel) · shares its limits" }
     return providerAccountDetailLine(account)
   }
+}
 
-  @ViewBuilder
-  private var badges: some View {
-    ProviderAccountBadges(account: account, routingBadge: routingBadge)
+/// An account's windows, one full-width meter per line. Side by side, a label
+/// like "5-hour · Claude & GPT" wrapped and pushed its bar out of line.
+struct ProviderAccountQuotaMeters: View {
+  let windows: [MobileUsageQuotaWindow]
+  let tint: Color
+  var showsReset = false
+
+  var body: some View {
+    VStack(spacing: showsReset ? 16 : 12) {
+      ForEach(windows) { window in
+        ProviderAccountQuotaMeter(window: window, tint: tint, showsReset: showsReset)
+      }
+    }
   }
 }
 
-/// One window's headroom: label, a thin bar, and the percent left.
+/// One window's headroom: label and percent left on one line, a thin bar under them.
 struct ProviderAccountQuotaMeter: View {
   let window: MobileUsageQuotaWindow
   let tint: Color
-  var wide = false
+  var showsReset = false
 
   var body: some View {
     let left = adeUsageDisplayPercentLeft(window)
     let tone = ADEUsagePressure.tone(percentLeft: left)
-    VStack(alignment: .leading, spacing: 4) {
-      HStack(spacing: 4) {
+    VStack(alignment: .leading, spacing: 5) {
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
         Text(adeUsageWindowLabel(window))
-          .font(.system(size: 11.5))
-          .foregroundStyle(ADEColor.textMuted)
-        Spacer(minLength: 4)
+          .font(.system(size: 12))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+        Spacer(minLength: 0)
         Text("\(Int(left.rounded()))% left")
           .font(.adeMono(10.5, weight: .medium))
           .foregroundStyle(tone == .neutral ? ADEColor.textSecondary : tone.color)
+          .lineLimit(1)
+          .fixedSize()
       }
       ADEKitMeter(fraction: left / 100, color: ADEUsagePressure.color(percentLeft: left, fallback: tint))
-      if wide {
+      if showsReset {
         Text(resetLine(window))
           .font(.system(size: 11.5))
           .foregroundStyle(ADEColor.textMuted)
       }
     }
-    .frame(maxWidth: wide ? .infinity : 130)
+    .frame(maxWidth: .infinity)
+    .accessibilityElement(children: .combine)
   }
 
   private func resetLine(_ window: MobileUsageQuotaWindow) -> String {
@@ -981,18 +1030,16 @@ struct ProviderAccountDetailPage: View {
           HStack(spacing: 12) {
             ADEBrandTile(brand: .provider(account.provider), size: 44)
             VStack(alignment: .leading, spacing: 3) {
-              HStack(spacing: 6) {
-                Text(account.displayName(masked: streamerMode))
-                  .font(.system(size: 18, weight: .semibold))
-                  .foregroundStyle(ADEColor.textPrimary)
-                  .lineLimit(1)
-                  .truncationMode(.middle)
-              }
-              ProviderAccountBadges(account: account, routingBadge: routingBadge)
-              if let detail = providerAccountDetailLine(account) {
-                Text(detail)
-                  .font(.system(size: 12.5))
-                  .foregroundStyle(account.loginBroken == true ? ADEColor.warning : ADEColor.textSecondary)
+              Text(account.displayName(masked: streamerMode))
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+              ProviderAccountDetailLine(
+                text: providerAccountDetailLine(account),
+                color: account.loginBroken == true ? ADEColor.warning : ADEColor.textSecondary
+              ) {
+                ProviderAccountBadges(account: account, routingBadge: routingBadge)
               }
             }
             Spacer(minLength: 0)
@@ -1008,7 +1055,7 @@ struct ProviderAccountDetailPage: View {
         if let owner = account.sameLoginAs, account.loginBroken != true {
           let ownerName = store.account(id: owner)?.displayName(masked: streamerMode) ?? "another account"
           ADESettingsNotice(
-            message: "Same login as \(ownerName), so this adds no quota." + (account.provider == "claude" ? " Smart balance skips it." : ""),
+            message: "Same login as \(ownerName), so this adds no quota." + (account.provider == "claude" ? " Smart switching skips it." : ""),
             tone: .neutral,
             actionTitle: canChange ? "Sign in to another account" : nil,
             action: canChange ? { onSignIn(account) } : nil
@@ -1027,11 +1074,9 @@ struct ProviderAccountDetailPage: View {
 
         if account.signedIn, !windows.isEmpty {
           ADESettingsSection("Limits") {
-            VStack(spacing: 14) {
-              ForEach(windows) { window in
-                ProviderAccountQuotaMeter(window: window, tint: ADEColor.providerBrand(for: account.provider), wide: true)
-              }
-            }
+            ProviderAccountQuotaMeters(
+              windows: windows, tint: ADEColor.providerBrand(for: account.provider), showsReset: true
+            )
             .adeKitCard()
           }
         }
@@ -1042,7 +1087,7 @@ struct ProviderAccountDetailPage: View {
 
         ADESettingsSection("Details") {
           ADESettingsRows {
-            if let plan = account.plan { ADESettingsValueRow(title: "Plan", value: plan.capitalized) }
+            if let plan = account.plan { ADESettingsValueRow(title: "Plan", value: providerAccountPlanName(plan)) }
             ADESettingsValueRow(title: "Provider", value: providerAccountProviderTitle(account))
             ADESettingsValueRow(title: "Machine", value: machine.name)
             // A path is too long to share the row with its title.

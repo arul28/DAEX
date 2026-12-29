@@ -46,10 +46,7 @@ export function AccountRouting({ provider, accounts, snapshot, inline = false, a
     [instances, provider, snapshot],
   );
   if (bridgeMissing || (loading && !instances.length)) return null;
-  const showPick = usable.length > 1 || (inline && usable.length === 1);
   const shown = routingSwitchesShown(provider, inline ? instances.filter(providerInstanceHasAccount) : instances, settings);
-  if (!showPick && !shown.smartBalance) return null;
-
   const smartBalanceActive = provider !== "codex" && settings.smartBalance;
   const current = smartBalanceActive ? BALANCED
     : apiKey?.inUse ? API_KEY
@@ -61,6 +58,9 @@ export function AccountRouting({ provider, accounts, snapshot, inline = false, a
     // Smart balance never picks the key, so it is no choice while that is on (its card says so).
     ...(apiKey && !smartBalanceActive ? [{ value: API_KEY, label: apiKey.label }] : []),
   ];
+  // One account and no key is nothing to pick from.
+  const showPick = usable.length > 1 || (inline && usable.length === 1 && options.length > 1);
+  if (!showPick && !shown.smartBalance) return null;
 
   /** Picking an account means "use this one": Smart balance goes off first. */
   const pickAccount = async (id: string) => {

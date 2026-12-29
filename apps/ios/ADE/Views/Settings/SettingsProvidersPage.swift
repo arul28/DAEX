@@ -1456,6 +1456,7 @@ struct SettingsProviderDetailPage: View {
   @EnvironmentObject private var fleet: MachineFleet
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @StateObject private var directory = ProviderAccountsMachineDirectory()
   /// Pin the chosen target. A disconnect must never move account actions
   /// to the first available computer.
@@ -1496,36 +1497,40 @@ struct SettingsProviderDetailPage: View {
     // The banner carries the name, so the bar shows none: no second, plain
     // copy of it above the banner. VoiceOver and the back button keep it.
     ADESettingsPage(title: provider.label, showsBarTitle: false) {
-      if machineFirst {
-        machineDetails(multiAccount)
-      } else {
-        hero
-        if provider.id == "opencode" {
-          SettingsApiConnectionsCard(syncService: syncService, context: .openCode, onToast: { toast = $0 })
-        }
-        if cloudOffered, let item = provider.catalog {
-          SettingsCloudProviderAccess(syncService: syncService, provider: item)
-        }
-        computerStatus
-        projectSection
-        modelsSection(models: provider.models.isEmpty ? catalogModels : provider.models)
-        if let projectLink, syncService.connectionState == .connected {
-          SettingsProviderStartingContextSection(
-            providerId: provider.id,
-            providerLabel: provider.label,
-            computerId: projectLink.id,
-            host: syncService
-          )
-        }
-        if projectLink != nil {
-          ProviderMachineSignIns(
-            model: logins, provider: provider.id, machineName: workspaceOwnerName,
-            cloudOn: syncService.cloudAvailable && syncService.cloudSupported
-          )
+      // On the page's content only: the bar's Close keeps the color it has on
+      // every other settings page.
+      Group {
+        if machineFirst {
+          machineDetails(multiAccount)
+        } else {
+          hero
+          if provider.id == "opencode" {
+            SettingsApiConnectionsCard(syncService: syncService, context: .openCode, onToast: { toast = $0 })
+          }
+          if cloudOffered, let item = provider.catalog {
+            SettingsCloudProviderAccess(syncService: syncService, provider: item)
+          }
+          computerStatus
+          projectSection
+          modelsSection(models: provider.models.isEmpty ? catalogModels : provider.models)
+          if let projectLink, syncService.connectionState == .connected {
+            SettingsProviderStartingContextSection(
+              providerId: provider.id,
+              providerLabel: provider.label,
+              computerId: projectLink.id,
+              host: syncService
+            )
+          }
+          if projectLink != nil {
+            ProviderMachineSignIns(
+              model: logins, provider: provider.id, machineName: workspaceOwnerName,
+              cloudOn: syncService.cloudAvailable && syncService.cloudSupported
+            )
+          }
         }
       }
+      .tint(brand.accent)
     }
-    .tint(brand.accent)
     .adeToast($toast)
     .task(id: provider.id) {
       cloudAwakeSubscriptions = [:]
@@ -1858,7 +1863,9 @@ struct SettingsProviderDetailPage: View {
 
   private func modelRow(_ descriptor: SettingsAiStatus.ModelDescriptor) -> some View {
     let isDefault = descriptor.isDefault == true
-    let detail = descriptor.description?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let detail = Self.modelDetail(descriptor.description)
+    // The page names the provider, so its prefix only pushed the id into "…".
+    let id = descriptor.id.split(separator: "/", maxSplits: 1).last.map(String.init) ?? descriptor.id
     return HStack(alignment: .firstTextBaseline, spacing: 8) {
       VStack(alignment: .leading, spacing: 2) {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -1873,7 +1880,7 @@ struct SettingsProviderDetailPage: View {
               .accessibilityHidden(true)
           }
         }
-        if let detail, !detail.isEmpty {
+        if let detail {
           Text(detail)
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)
@@ -1883,8 +1890,8 @@ struct SettingsProviderDetailPage: View {
       }
       .layoutPriority(1)
       Spacer(minLength: 8)
-      if descriptor.id != descriptor.label {
-        Text(descriptor.id)
+      if id != descriptor.label {
+        Text(id)
           .font(.adeMono(11))
           .foregroundStyle(ADEColor.textMuted)
           .lineLimit(1)
@@ -1897,6 +1904,13 @@ struct SettingsProviderDetailPage: View {
     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
     .accessibilityElement(children: .combine)
     .accessibilityLabel(isDefault ? "\(descriptor.label), default" : descriptor.label)
+  }
+
+  /// A model's own description. The host fills an empty one with "anthropic
+  /// (CLI)", the same internal words on every row, which says nothing here.
+  private static func modelDetail(_ raw: String?) -> String? {
+    guard let detail = nonEmptyTrimmed(raw) else { return nil }
+    return detail.range(of: #"^\S+ \((CLI|API/local)\)$"#, options: .regularExpression) == nil ? detail : nil
   }
 
   // MARK: One computer's row
@@ -2147,7 +2161,11 @@ struct SettingsProviderDetailPage: View {
   private var machineBar: some View {
     let own = choices.filter { $0.kind != .cloud }
     let selected = own.first { $0.id == selectedId }
-    return HStack(spacing: 8) {
+    // Side by side, both pills take the taller one's height. At the
+    // accessibility text sizes half a row can't hold a name, so they stack.
+    let layout = dynamicTypeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+    return layout {
       if !own.isEmpty {
         ADEMenu {
           ForEach(own) { computer in
@@ -2168,6 +2186,7 @@ struct SettingsProviderDetailPage: View {
         .buttonStyle(.plain)
       }
     }
+    .fixedSize(horizontal: false, vertical: true)
   }
 
   private func machineSummary(_ computer: SettingsProviderComputer) -> String {
@@ -2188,27 +2207,39 @@ struct SettingsProviderDetailPage: View {
   private func choiceLabel(_ computer: SettingsProviderComputer?, cloud: Bool) -> some View {
     let active = computer != nil && computer?.id == selectedId
     let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-    return HStack(spacing: 5) {
-      if cloud { CloudLogo(size: 16) }
+    return HStack(spacing: 10) {
+      if cloud { CloudLogo(size: 18) }
       else if let computer {
-        SettingsMachineIdentityTile(colorKey: computer.identityColorKey, symbol: computer.symbol, size: 24)
+        SettingsMachineIdentityTile(colorKey: computer.identityColorKey, symbol: computer.symbol, size: 28)
       } else {
-        Image(systemName: "desktopcomputer")
+        Image(systemName: "desktopcomputer").font(.system(size: 16, weight: .medium))
+          .foregroundStyle(ADEColor.textSecondary)
       }
       VStack(alignment: .leading, spacing: 2) {
-        Text(computer?.name ?? "Choose computer").font(.subheadline.weight(.semibold))
-          .lineLimit(1).minimumScaleFactor(0.82)
+        Text(computer?.name ?? "Computers").font(.subheadline.weight(.semibold))
+          .lineLimit(1).minimumScaleFactor(0.82).truncationMode(.middle)
         if !cloud, let computer {
           Text(machineSummary(computer)).font(.caption).foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(1).minimumScaleFactor(0.82)
         }
       }
-      if !cloud { Image(systemName: "chevron.down").font(.caption2.bold()) }
     }
-    .frame(maxWidth: .infinity, minHeight: 42)
-    .padding(7)
+    // The menu's chevron sits on the trailing edge, and both sides keep the
+    // room it takes: the icon and name stay on the pill's true center.
+    .padding(.horizontal, cloud ? 12 : 28)
+    .padding(.vertical, 10)
+    .frame(maxWidth: .infinity, minHeight: 60, maxHeight: .infinity)
+    .overlay(alignment: .trailing) {
+      if !cloud {
+        Image(systemName: "chevron.down")
+          .font(.system(size: 11, weight: .bold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .padding(.trailing, 12)
+      }
+    }
     .foregroundStyle(ADEColor.textPrimary)
     .background(active ? brand.accent.opacity(0.14) : ADEColor.recessedBackground, in: shape)
-    .overlay(shape.stroke(active ? brand.accent : ADEKit.edge, lineWidth: 1))
+    .overlay(shape.strokeBorder(active ? brand.accent : ADEKit.edge, lineWidth: 1))
     .contentShape(shape)
     .accessibilityAddTraits(active ? .isSelected : [])
   }
@@ -2452,9 +2483,10 @@ struct SettingsProviderStartingContextSection: View {
             }
           }
         }
-        .padding(.top, 8)
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.vertical, 12)
       } label: {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
           ADESettingsIconTile(symbol: "square.stack.3d.up", tint: .slate, size: 28)
           VStack(alignment: .leading, spacing: 2) {
             Text("Starting context")
@@ -2466,8 +2498,7 @@ struct SettingsProviderStartingContextSection: View {
           }
         }
       }
-      .padding(.horizontal, ADEKit.inset)
-      .padding(.vertical, 10)
+      .disclosureGroupStyle(ADESettingsDisclosureStyle())
     }
   }
 

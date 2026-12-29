@@ -3,9 +3,9 @@
  * hooks (`hooks/list`, 0.172) from a live app-server runtime on the page's
  * machine. List-only — no marketplace, install, trust or toggle.
  */
-import { ArrowsClockwise } from "@phosphor-icons/react";
+import { ArrowsClockwise, PuzzlePiece } from "@phosphor-icons/react";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { COLORS, SANS_FONT, SECTION_LABEL_STYLE, outlineButton } from "../../../lanes/laneDesignTokens";
+import { COLORS, SANS_FONT, SECTION_LABEL_STYLE } from "../../../lanes/laneDesignTokens";
 import { Banner } from "../../../ui/notice";
 import type { AgentChatCodexHook, AgentChatCodexPlugin } from "../../../../../shared/types";
 import type { ProvidersViewContext } from "../types";
@@ -69,17 +69,13 @@ export function CodexBody(_props: { ctx: ProvidersViewContext }) {
 
   return (
     <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-        <div style={SECTION_LABEL_STYLE}>Plugins</div>
-        <button
-          type="button"
-          style={outlineButton({ height: 26, padding: "0 10px", fontSize: 12 })}
-          disabled={refreshing}
-          onClick={() => { void loadPlugins(); }}
-        >
-          <ArrowsClockwise size={11} weight="bold" /> {refreshing ? "Refreshing..." : "Refresh"}
+      <header className="kit-card-head">
+        <PuzzlePiece size={14} />
+        Plugins
+        <button type="button" className="kit-card-head-action" disabled={refreshing} onClick={() => { void loadPlugins(); }}>
+          <ArrowsClockwise size={11} weight="bold" /> {refreshing ? "Refreshing…" : "Refresh"}
         </button>
-      </div>
+      </header>
       <div style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textMuted, lineHeight: 1.5 }}>
         Installed Codex plugins from a live Codex chat. {BRAND.NAME} lists them; it does not install or toggle them.
       </div>

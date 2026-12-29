@@ -7,7 +7,7 @@ import { isBaseProviderInstance, type ProviderInstance, type ProviderInstancePro
 import { providerKeyEligible } from "../../../../../shared/types/apiCredentials";
 import type { ProviderKeyState } from "../keys/useAccountProviderKeys";
 
-export const SMART_BALANCE_BLOCKS_KEY = "Turn off Smart Balance to use this API key for new chats.";
+export const SMART_BALANCE_BLOCKS_KEY = "Turn off Smart balance to use this API key for new chats.";
 
 export type KeyChoice = {
   smartBalance: boolean;

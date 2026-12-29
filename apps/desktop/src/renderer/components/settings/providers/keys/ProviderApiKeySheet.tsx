@@ -154,16 +154,16 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
       title={existing ? spec.name : `Add ${/^[AO]/.test(spec.name) ? "an" : "a"} ${spec.name}`}
       closeLabel="Close API key"
       description={provider === "antigravity"
-        ? "Antigravity chats that use this key are billed to your Gemini API account."
+        ? "Antigravity chats with this key are billed to your Gemini API account."
         : provider === "claude"
-          ? "Claude Code chats that use this key are billed to your Anthropic API account."
-          : "Codex chats that use this key are billed to your OpenAI API account."}
+          ? "Claude chats with this key are billed to your Anthropic API account."
+          : "Codex chats with this key are billed to your OpenAI API account."}
       width={480}
       dismissible={busy !== "save" && busy !== "delete"}
       initialFocusRef={replacing ? keyRef : undefined}
       tone="accent"
       footerStart={existing ? (
-        <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" data-tone="crit" disabled={busy !== null} onClick={() => void remove()}>
+        <button type="button" className="kit-btn kit-btn-ghost ade-pv-keysheet-delete" data-size="sm" data-tone="crit" disabled={busy !== null} onClick={() => void remove()}>
           {busy === "delete" ? "Deleting…" : "Delete key"}
         </button>
       ) : null}
@@ -224,7 +224,7 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
           ) : (
             <div className="ade-sif-field">
               <span className="ade-sif-label">Use it on</span>
-              <div>
+              <div className="ade-pv-keysheet-where">
                 <WhereScopePicker
                   value={where}
                   machines={scopes.machines}
@@ -233,6 +233,7 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
                   onRetry={scopes.retryMachines}
                   disabled={busy !== null}
                   inDialog
+                  menuAlign="start"
                   onChange={setPicked}
                 />
               </div>
@@ -255,7 +256,7 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
             <SettingsToggle id={`${id}-automatic`} checked={automatic} disabled={automaticLocked !== null || busy !== null} onChange={setAutomatic} />
           </div>
           <span className="ade-sif-hint">
-            {`New starts only, billed to your ${spec.name.replace(/ key$/, "")} account. You can pick it when off.`}
+            Changes new chats only. When this is off, you can still choose the key yourself.
           </span>
           {automaticLocked ? <span className="ade-sif-hint">{automaticLocked}</span> : null}
         </div>

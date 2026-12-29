@@ -345,23 +345,25 @@ struct AccountProviderApiKeySheet: View {
             hint: provider.billingNote
           ) {
             ADESettingsRows {
-              VStack(alignment: .leading, spacing: 10) {
-                TextField("Key name", text: $label)
-                  .font(.system(size: 14.5))
-                  .padding(.horizontal, 12)
-                  .frame(minHeight: 40)
-                  .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                SecureField(isManaging ? "Paste new API key to replace" : provider.keyName, text: $key)
-                  .textInputAutocapitalization(.never)
-                  .autocorrectionDisabled()
-                  .font(.system(size: 14.5))
-                  .padding(.horizontal, 12)
-                  .frame(minHeight: 40)
-                  .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                  .focused($keyFocused)
+              VStack(alignment: .leading, spacing: 14) {
+                keyField("Name") {
+                  TextField(provider.defaultLabel, text: $label)
+                    .accessibilityLabel("Key name")
+                }
+                keyField("API key") {
+                  SecureField(isManaging ? "Paste a new key" : "Paste your key", text: $key)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($keyFocused)
+                    .accessibilityLabel(provider.keyName)
+                }
                 Link(destination: provider.keyUrl) {
-                  Label("Get a \(provider.keyName)", systemImage: "arrow.up.right.square")
-                    .font(.system(size: 13.5, weight: .medium))
+                  HStack(spacing: 6) {
+                    Text("Get \(provider.keyNameWithArticle)")
+                    Image(systemName: "arrow.up.right")
+                      .font(.system(size: 11, weight: .semibold))
+                  }
+                  .font(.system(size: 13.5, weight: .medium))
                 }
               }
               .padding(.horizontal, ADEKit.inset)
@@ -374,7 +376,7 @@ struct AccountProviderApiKeySheet: View {
               ADESettingsRows {
                 ADESettingsToggleRow(
                   title: "Use this key when no subscription is signed in",
-                  hint: "Applies to new starts only and bills your provider API account separately. Explicit key choices still work if turned off.",
+                  hint: "New chats only, billed to your API account. When off, you can still pick the key yourself.",
                   isOn: $useWhenSignedOut,
                   disabled: busy || testing
                 )
@@ -434,6 +436,22 @@ struct AccountProviderApiKeySheet: View {
       Button("Cancel", role: .cancel) {}
     } message: {
       Text("Removes this API key from your \(Brand.name) account across your computers and \(Brand.cloudName).")
+    }
+  }
+
+  /// One field of the key form, with its name above it: a saved name in a bare
+  /// well read as a heading, not as something to edit.
+  private func keyField<Field: View>(_ title: String, @ViewBuilder field: () -> Field) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(title)
+        .font(.system(size: 12.5, weight: .medium))
+        .foregroundStyle(ADEColor.textSecondary)
+        .accessibilityHidden(true)
+      field()
+        .font(.system(size: 15))
+        .padding(.horizontal, 12)
+        .frame(minHeight: 42)
+        .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
   }
 
@@ -578,6 +596,13 @@ struct AccountProviderApiKeyCard: View {
             .font(.adeMono(11.5))
             .foregroundStyle(ADEColor.textMuted)
             .lineLimit(1)
+            .fixedSize()
+          Spacer(minLength: 0)
+          if busy {
+            ProgressView().controlSize(.mini)
+          }
+        }
+        ProviderAccountDetailLine(text: "API key · \(whereLabel)") {
           if isRejected {
             ADEKitTag(text: "Key rejected", tone: .crit, keepsCase: true)
           } else if let activeBadge {
@@ -585,26 +610,27 @@ struct AccountProviderApiKeyCard: View {
           } else if isManualOnly {
             ADEKitTag(text: "Manual only", tone: .neutral, keepsCase: true)
           }
-          Spacer(minLength: 4)
-          if busy {
-            ProgressView().controlSize(.mini)
-          }
         }
-        Text("API key · \(whereLabel)")
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(2)
         if isRejected {
           Text(summary.effectiveRejectedReason ?? "The provider rejected this API key.")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.danger)
             .fixedSize(horizontal: false, vertical: true)
-          Text("Test connection or replace this key in Manage.")
-            .font(.system(size: 12))
-            .foregroundStyle(ADEColor.textMuted)
-            .fixedSize(horizontal: false, vertical: true)
+          // Under the text: two buttons beside it left the name no room.
+          HStack(spacing: 8) {
+            if let onTestConnection {
+              Button("Test", action: onTestConnection)
+                .buttonStyle(ADEKitButtonStyle())
+            }
+            if canManage {
+              Button("Manage", action: onManage)
+                .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+          .disabled(busy)
+          .padding(.top, 4)
         } else if smartBalanceBlocksSelection {
-          Text("Turn off Smart Balance to use this API key for new chats.")
+          Text("Turn off Smart switching to use this API key for new chats.")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -625,26 +651,15 @@ struct AccountProviderApiKeyCard: View {
         if tappable { onSelect?() }
       }
 
-      if isRejected, let onTestConnection {
-        HStack(spacing: 6) {
-          Button("Test", action: onTestConnection)
-            .buttonStyle(ADEKitButtonStyle())
-            .disabled(busy)
-          if canManage {
-            Button("Manage", action: onManage)
-              .buttonStyle(ADEKitButtonStyle())
-              .disabled(busy)
-          }
-        }
-      } else if canManage {
+      if canManage, !isRejected {
         Button("Manage", action: onManage)
           .buttonStyle(ADEKitButtonStyle())
           .disabled(busy)
       }
     }
     .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 12)
-    .background(isRejected ? ADEColor.danger.opacity(0.06) : (isActive ? ADEColor.accent.opacity(0.06) : Color.clear))
+    .padding(.vertical, 10)
+    .providerRowHighlight(isRejected ? ADEColor.danger.opacity(0.06) : (isActive ? ADEColor.accent.opacity(0.06) : Color.clear))
     .accessibilityElement(children: .contain)
   }
 }
@@ -662,9 +677,10 @@ struct AccountProviderApiKeyMutedCard: View {
   let onDismiss: () -> Void
 
   var body: some View {
-    HStack(alignment: .center, spacing: 10) {
-      ADESettingsIconTile(symbol: "key.fill", tint: .slate, size: 28)
+    HStack(alignment: .center, spacing: 0) {
+      ADESettingsIconTile(symbol: "key.fill", tint: .slate, size: 32)
         .opacity(0.65)
+        .padding(.trailing, 12)
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 6) {
           Text(summary.label)
@@ -675,8 +691,9 @@ struct AccountProviderApiKeyMutedCard: View {
             .font(.adeMono(11))
             .foregroundStyle(ADEColor.textMuted)
             .lineLimit(1)
+            .fixedSize()
         }
-        Text("Not enabled here · \(whereLabel)")
+        Text("Off here · \(whereLabel)")
           .font(.system(size: 12))
           .foregroundStyle(ADEColor.textMuted)
           .lineLimit(2)
@@ -686,22 +703,34 @@ struct AccountProviderApiKeyMutedCard: View {
       if canUseHere {
         Button(busy ? "Enabling…" : "Use here", action: onUseHere)
           .buttonStyle(ADEKitButtonStyle())
+          .fixedSize()
           .disabled(busy)
+          .padding(.leading, 8)
       }
       Button(action: onDismiss) {
         Image(systemName: "xmark")
           .font(.system(size: 11, weight: .semibold))
           .foregroundStyle(ADEColor.textMuted)
-          .frame(width: 28, height: 28)
+          .frame(width: 36, height: 32)
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .disabled(busy)
       .accessibilityLabel("Dismiss \(summary.label) suggestion")
     }
-    .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 10)
-    .background(ADEKit.track.opacity(0.35))
+    .padding(.leading, ADEKit.inset)
+    // The × is a glyph in a wider target: this puts the glyph on the inset.
+    .padding(.trailing, 2)
+    .padding(.vertical, 8)
+    .providerRowHighlight(ADEKit.track.opacity(0.35))
+  }
+}
+
+private extension View {
+  /// A tint across one row of a card. A plain color background took on the
+  /// card's rounded corners, so a tint above another row ended in a curve.
+  func providerRowHighlight(_ color: Color) -> some View {
+    background { Rectangle().fill(color) }
   }
 }
 
@@ -1083,6 +1112,12 @@ struct AntigravityComputerSection: View {
     return isCloudComputer ? summary.availableOnCloud : summary.availableHere
   }
 
+  /// The key has its own row here, with Manage or Use here on it, so the bar
+  /// above doesn't offer the same key a second time.
+  private var keyRowShown: Bool {
+    geminiKeySummary != nil && (geminiKeyAvailableHere || !apiKeys.isMutedDismissed(provider: .antigravityGemini, targetId: dismissTargetId))
+  }
+
   private var resolvedEmail: String? {
     verifiedAccount ?? state?.accountEmail
   }
@@ -1124,7 +1159,7 @@ struct AntigravityComputerSection: View {
           addApiKeyDisabled: apiKeys.busy,
           headerPlacement: true,
           onAddAccount: { open(.google, expectedEmail: nil) },
-          onAddApiKey: {
+          onAddApiKey: keyRowShown ? nil : {
             if let existing = geminiKeySummary {
               keySheetMode = .manage(existing)
             } else {
@@ -1221,68 +1256,64 @@ struct AntigravityComputerSection: View {
       EmptyView()
     } else {
       let windows = state.usesKey ? [] : antigravityQuotaWindows(from: quota)
-      VStack(alignment: .leading, spacing: 10) {
-        HStack(alignment: .top, spacing: 12) {
-          ADEBrandTile(brand: .provider("antigravity"), size: 32)
-          VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-              Text(accountCardTitle(state))
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(ADEColor.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-              ADEKitTag(text: "New chats", tone: .accent, keepsCase: true)
-              Spacer(minLength: 4)
-            }
-            Text(accountCardSubtitle(state))
-              .font(.system(size: 12.5))
-              .foregroundStyle(ADEColor.textSecondary)
-              .fixedSize(horizontal: false, vertical: true)
-
-            if state.usesKey {
-              Text(state.method == "agent-platform" ? "No quota for Agent Platform" : "No quota for API key")
-                .font(.system(size: 12))
-                .foregroundStyle(ADEColor.textMuted)
-            } else if !windows.isEmpty {
-              HStack(spacing: 14) {
-                ForEach(windows.prefix(2)) { window in
-                  ProviderAccountQuotaMeter(window: window, tint: ADEColor.providerBrand(for: "antigravity"))
-                }
-              }
-              .padding(.top, 4)
-            }
+      HStack(alignment: .top, spacing: 12) {
+        ADEBrandTile(brand: .provider("antigravity"), size: 32)
+        VStack(alignment: .leading, spacing: 4) {
+          Text(accountCardTitle(state))
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+          ProviderAccountDetailLine(text: accountCardSubtitle(state)) {
+            ADEKitTag(text: "New chats", tone: .accent, keepsCase: true)
           }
-        }
 
-        HStack(spacing: 8) {
-          if !state.usesKey {
-            Button("Sign in again") {
-              open(.google, expectedEmail: resolvedEmail)
-            }
-            .buttonStyle(ADEKitButtonStyle())
-            .accessibilityLabel("Sign in to Antigravity with Google on \(machineName)")
-
-            if state.canSignOutGoogle, host?.supportsProviderAccountsAction("providerLogins.setOnComputer") != false {
-              Button(signingOut ? "Signing out…" : "Sign out") { question = .signOut }
-                .buttonStyle(ADEKitButtonStyle(tone: .crit))
-            }
-          } else if state.method == "agent-platform" {
-            Button("Configure") {
-              open(.agentPlatform(project: state.project, location: state.location))
-            }
-            .buttonStyle(ADEKitButtonStyle())
-          } else {
-            Button("Replace key") {
-              open(.geminiKey)
-            }
-            .buttonStyle(ADEKitButtonStyle())
+          if state.usesKey {
+            Text(state.method == "agent-platform" ? "No quota for Agent Platform" : "No quota for API key")
+              .font(.system(size: 12))
+              .foregroundStyle(ADEColor.textMuted)
+          } else if !windows.isEmpty {
+            // Every window: this account has no page of its own to hold the rest.
+            ProviderAccountQuotaMeters(windows: windows, tint: ADEColor.providerBrand(for: "antigravity"))
+              .padding(.top, 6)
           }
-          Spacer(minLength: 0)
+
+          // In the text column, under what they act on.
+          accountCardActions(state)
+            .padding(.top, 8)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
       }
       .padding(.horizontal, ADEKit.inset)
       .padding(.vertical, 12)
-      .background(ADEColor.accent.opacity(0.06))
+      .providerRowHighlight(ADEColor.accent.opacity(0.06))
+    }
+  }
+
+  private func accountCardActions(_ state: AntigravityComputerState) -> some View {
+    HStack(spacing: 8) {
+      if !state.usesKey {
+        Button("Sign in again") {
+          open(.google, expectedEmail: resolvedEmail)
+        }
+        .buttonStyle(ADEKitButtonStyle())
+        .accessibilityLabel("Sign in to Antigravity with Google on \(machineName)")
+
+        if state.canSignOutGoogle, host?.supportsProviderAccountsAction("providerLogins.setOnComputer") != false {
+          Button(signingOut ? "Signing out…" : "Sign out") { question = .signOut }
+            .buttonStyle(ADEKitButtonStyle(tone: .crit))
+        }
+      } else if state.method == "agent-platform" {
+        Button("Configure") {
+          open(.agentPlatform(project: state.project, location: state.location))
+        }
+        .buttonStyle(ADEKitButtonStyle())
+      } else {
+        Button("Replace key") {
+          open(.geminiKey)
+        }
+        .buttonStyle(ADEKitButtonStyle())
+      }
     }
   }
 
@@ -1308,7 +1339,8 @@ struct AntigravityComputerSection: View {
     if state.accountEmailPending && resolvedEmail == nil {
       return "\(state.methodLabel) · Checking email…"
     }
-    return "\(state.methodLabel) · Stays on \(machineName)"
+    // Without an email the title already says "Google account".
+    return accountCardTitle(state) == state.methodLabel ? "Stays on \(machineName)" : state.methodLabel
   }
 
   @ViewBuilder
@@ -1320,7 +1352,8 @@ struct AntigravityComputerSection: View {
         ? "\(machineName) couldn't read its saved sign-ins. Unlock it, then re-check."
         : "Sign in with Google, or use a Gemini API key below.",
       symbol: isUnknown ? "questionmark.circle" : "person.crop.circle",
-      tint: .slate
+      tint: .slate,
+      symbolSize: 32
     ) {
       Button(isUnknown ? "Sign in again" : "Sign in") {
         open(.google, expectedEmail: resolvedEmail)
@@ -1342,7 +1375,6 @@ struct AntigravityComputerSection: View {
           summary: summary,
           whereLabel: whereLabel,
           activeBadge: isKeyActive ? "New chats" : nil,
-          statusNote: isKeyActive ? "No quota for API key" : nil,
           canSelect: canChange && !isKeyActive && !summary.isRejected,
           busy: apiKeys.busy,
           canManage: canChange,
@@ -1369,42 +1401,42 @@ struct AntigravityComputerSection: View {
 
   private func changeMethodDisclosure(_ state: AntigravityComputerState) -> some View {
     DisclosureGroup(isExpanded: $changeMethodExpanded) {
-      VStack(spacing: 0) {
-        methodPickerRows(state)
-      }
-      .padding(.top, 6)
+      ADESettingsDividedRows { methodPickerRows(state) }
     } label: {
-      HStack(spacing: 8) {
-        Image(systemName: "arrow.left.arrow.right")
-          .font(.system(size: 13, weight: .medium))
-          .foregroundStyle(ADEColor.textSecondary)
+      HStack(spacing: 12) {
+        ADESettingsIconTile(symbol: "arrow.left.arrow.right", tint: .slate, size: 32)
         Text("Change sign-in method")
-          .font(.system(size: 14, weight: .medium))
+          .font(.system(size: 15))
           .foregroundStyle(ADEColor.textPrimary)
       }
     }
-    .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 10)
+    .disclosureGroupStyle(ADESettingsDisclosureStyle())
   }
 
   @ViewBuilder
   private func methodPickerRows(_ state: AntigravityComputerState) -> some View {
-    ADESettingsRow(
-      title: "Google account",
-      hint: "Sign in with Google on \(machineName).",
-      symbol: "person.crop.circle",
-      tint: state.method == "oauth-personal" && answer == .signedIn ? .green : .slate
-    ) {
-      Button(answer == .signedIn && !state.usesKey ? "Sign in again" : "Use Google") {
-        open(.google, expectedEmail: resolvedEmail)
+    // Google is a choice only while a key is in use. Otherwise the card above
+    // already offers its Sign in, and this row said it a second time.
+    if answer == .signedIn && state.usesKey {
+      ADESettingsRow(
+        title: "Google account",
+        hint: "Sign in with Google on \(machineName).",
+        symbol: "person.crop.circle",
+        tint: .slate,
+        symbolSize: 32
+      ) {
+        Button("Use Google") {
+          open(.google, expectedEmail: resolvedEmail)
+        }
+        .buttonStyle(ADEKitButtonStyle())
       }
-      .buttonStyle(ADEKitButtonStyle())
     }
     ADESettingsRow(
       title: "Gemini API key",
-      hint: "Billed to your Gemini API account.",
+      hint: "Billed to your Gemini API.",
       symbol: "key.fill",
-      tint: state.method == "gemini-api-key" && answer == .signedIn ? .amber : .slate
+      tint: state.method == "gemini-api-key" && answer == .signedIn ? .amber : .slate,
+      symbolSize: 32
     ) {
       if geminiKeyAvailableHere {
         Button(state.method == "gemini-api-key" && answer == .signedIn ? "Manage" : "Use key") {
@@ -1430,7 +1462,8 @@ struct AntigravityComputerSection: View {
       title: "Agent Platform",
       hint: platformHint(state),
       symbol: "building.2.fill",
-      tint: state.method == "agent-platform" && answer == .signedIn ? .blue : .slate
+      tint: state.method == "agent-platform" && answer == .signedIn ? .blue : .slate,
+      symbolSize: 32
     ) {
       Button(state.method == "agent-platform" ? "Change" : "Set up") {
         open(.agentPlatform(project: state.project, location: state.location))

@@ -191,7 +191,7 @@ struct ProviderAccountCompactionPage: View {
               autoKey: \.subagentAtTokensAuto,
               title: "Subagents compact at",
               hint: subagentHint(custom),
-              autoLabel: "Same as the main chat"
+              autoLabel: "Same as main"
             )
           } else {
             ADESettingsRow(title: "Compact at", hint: "Token count, capped at the model's window. Empty is Auto.") {
@@ -229,7 +229,7 @@ struct ProviderAccountCompactionPage: View {
     autoLabel: String
   ) -> some View {
     let value = custom[keyPath: key]
-    return ADESettingsRow(title: title, hint: hint) {
+    return ADESettingsRow(title: title, hint: hint, hintLineLimit: nil) {
       ADEMenu {
         // Auto is sent as null, so it overrides a token limit set on the provider.
         Button { var next = custom; next[keyPath: key] = nil; next[keyPath: autoKey] = true; save(account, next) } label: {
@@ -260,7 +260,8 @@ struct ProviderAccountCompactionPage: View {
       title: "After the cache expires",
       hint: isClaude
         ? "After an hour idle, or 5 minutes on the 5-minute cache. In Always, \(Brand.name) also compacts a large chat 54 minutes in, while the cache is still warm."
-        : "OpenAI's prompt cache lasts 30 minutes, so the pill offers to compact a large chat once it is idle that long. Nothing runs on its own."
+        : "OpenAI's prompt cache lasts 30 minutes, so the pill offers to compact a large chat once it is idle that long. Nothing runs on its own.",
+      hintLineLimit: nil
     ) {
       ADEMenu {
         ForEach(choices, id: \.value) { choice in
@@ -361,6 +362,11 @@ struct ProviderAccountsInlineSection: View {
     guard let keySummary else { return false }
     return isCloudComputer ? keySummary.availableOnCloud : keySummary.availableHere
   }
+  /// The key has its own row here, with Manage or Use here on it, so the bar
+  /// above doesn't offer the same key a second time.
+  private var keyRowShown: Bool {
+    keySummary != nil && (keyAvailableHere || !apiKeys.isMutedDismissed(provider: nativeKeyProvider, targetId: dismissTargetId))
+  }
   private var keyChoice: ProviderApiKeyChoice {
     providerApiKeyChoice(
       provider: provider,
@@ -396,7 +402,7 @@ struct ProviderAccountsInlineSection: View {
           addApiKeyDisabled: apiKeys.busy || machine.host == nil,
           headerPlacement: true,
           onAddAccount: { addAccount() },
-          onAddApiKey: {
+          onAddApiKey: keyRowShown ? nil : {
             if let existing = keySummary {
               keySheetMode = .manage(existing)
             } else {
@@ -475,7 +481,8 @@ struct ProviderAccountsInlineSection: View {
             title: "Removed login hidden",
             hint: "Your original login on \(machineName) is hidden from \(Brand.name).",
             symbol: "eye.slash",
-            tint: .slate
+            tint: .slate,
+            symbolSize: 32
           ) {
             if canChange {
               Button("Use again") {
@@ -640,7 +647,7 @@ struct ProviderAccountsInlineSection: View {
     isOn: Bool,
     set: @escaping (Bool) -> Void
   ) -> some View {
-    ADESettingsRow(title: title, hint: hint, symbol: symbol, tint: tint) {
+    ADESettingsRow(title: title, hint: hint, symbol: symbol, tint: tint, symbolSize: 32) {
       Toggle(title, isOn: Binding(get: { isOn }, set: set))
         .labelsHidden()
         .tint(ADEColor.accent)
@@ -669,10 +676,8 @@ struct ProviderAccountsInlineSection: View {
     if store.accounts.filter(\.canTakeChats).count < 2 {
       return "Sign in a second account to spread chats across them."
     }
-    guard let next = store.accounts.first(where: isBalanceNext) else {
-      return ProviderAccountRoutingCopy.smartBalanceOnShort
-    }
-    return "\(ProviderAccountRoutingCopy.smartBalanceOnShort) Next: \(next.displayName(masked: streamerMode))."
+    // The account that is next carries the "Next chat" tag.
+    return ProviderAccountRoutingCopy.smartBalanceOnShort
   }
 
   @ViewBuilder

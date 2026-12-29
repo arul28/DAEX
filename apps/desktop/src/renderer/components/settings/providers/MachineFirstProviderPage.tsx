@@ -37,7 +37,7 @@ import type { ProviderDescriptor, ProvidersViewContext } from "./types";
 import "./machineFirst.css";
 
 // The selected computer also has a live usage snapshot. Keep the strip and
-// Status in sync when the poller detects a broken login before the registry.
+// the banner in sync when the poller detects a broken login before the registry.
 const ReportSummary = createContext<((summary: { id: string; text: string } | null) => void) | null>(null);
 
 function machineLogins(provider: ProviderInstanceProvider, instances: readonly ProviderInstance[], snapshot: UsageSnapshot | null) {
@@ -106,7 +106,7 @@ function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }
         <>
           <button type="button" className="ade-pv-computer-picker" ref={anchor} aria-haspopup="menu" aria-expanded={open}
             aria-pressed={!!picked} onClick={() => setOpen(!open)}>
-            {picked ? face(picked) : <><Desktop aria-hidden size={20} /><strong>Choose computer</strong></>}
+            {picked ? face(picked) : <><Desktop aria-hidden size={20} /><strong>Choose a computer</strong></>}
             <CaretDown size={13} />
           </button>
           <AnchoredMenu open={open} anchorRef={anchor} onClose={() => setOpen(false)} placement="bottom-start"
@@ -220,7 +220,7 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
   const seen = offline?.held.map((entry) => entry.name).filter(Boolean).join(", ");
   return (
     <div id={`ai-provider-${provider}`} className="ade-pv-provider ade-pv-machine" style={providerThemeVars(brand)} key={epoch}>
-      <div className="ade-pv-hero ade-pv-machine-hero" style={brand.banner}>
+      <div className="ade-pv-hero ade-pv-machine-hero" data-shade={brand.banner.backgroundImage ? "text" : undefined} style={brand.banner}>
         <ProviderLogo3d descriptor={descriptor} />
         <div>
           <strong>{descriptor.label}</strong>
@@ -307,10 +307,11 @@ function MultiAccountMachineProviderBody({
   }, [machineId, report, summary]);
   return (
     <>
-      <MachineAccountsView provider={provider} providerLabel={descriptor.label} accounts={accounts} keys={keys}
-        onSignInChanged={() => void ctx.actions.refreshStatus({ force: true, silent: true, refreshProvider: provider })}
-        onAddOpened={onAddOpened} focusInstanceId={focus?.instanceId} onFocusHandled={focus?.onHandled} />
-      <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineAccounts={logins} />
+      <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineAccounts={logins} machineFirst={(
+        <MachineAccountsView provider={provider} providerLabel={descriptor.label} accounts={accounts} keys={keys}
+          onSignInChanged={() => void ctx.actions.refreshStatus({ force: true, silent: true, refreshProvider: provider })}
+          onAddOpened={onAddOpened} focusInstanceId={focus?.instanceId} onFocusHandled={focus?.onHandled} />
+      )} />
     </>
   );
 }
@@ -332,7 +333,7 @@ function AntigravityMachineProviderBody({ descriptor, ctx }: { descriptor: Provi
     start("oauth-personal");
     onAddOpened();
   }, [onAddOpened, start, state]);
-  // Re-check in the Status card may have found another sign-in.
+  // Re-check under Troubleshooting may have found another sign-in.
   const check = ctx.signInChecks.antigravity;
   useEffect(() => {
     if (check) void recheck();
@@ -340,19 +341,16 @@ function AntigravityMachineProviderBody({ descriptor, ctx }: { descriptor: Provi
 
   const report = useContext(ReportSummary);
   const { machineId } = useSettingsMachineScope();
-  // The sign-in only: a download on its way or a fault in Antigravity is the Status card's to say.
+  // The sign-in only: a download on its way or a fault in Antigravity is the banner's to say.
   const summary = !state || unsupported ? null : antigravityKeySummary(state, keys.saved) ?? antigravityLoginSummary(state);
   useEffect(() => {
     if (!summary || !report) return;
     report({ id: machineId, text: summary });
     return () => report(null);
   }, [machineId, report, summary]);
-  const connection = ctx.status?.providerConnections?.antigravity;
   return (
     <>
-      <AntigravityAccounts signIn={signIn} keys={keys} onChanged={refresh}
-        settingUp={connection?.runtimeDetected === false && connection.runtimeDownloadPending === true} />
-      <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineFirst />
+      <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineFirst={<AntigravityAccounts signIn={signIn} keys={keys} onChanged={refresh} />} />
     </>
   );
 }

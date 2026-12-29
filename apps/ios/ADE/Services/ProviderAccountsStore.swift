@@ -248,6 +248,12 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     }
   }
 
+  /// "an Anthropic API key", "a Gemini API key".
+  var keyNameWithArticle: String {
+    let startsWithVowel = keyName.first.map { "AEIOUaeiou".contains($0) } ?? false
+    return "\(startsWithVowel ? "an" : "a") \(keyName)"
+  }
+
   var envVar: String {
     switch self {
     case .anthropic: return "ANTHROPIC_API_KEY"
