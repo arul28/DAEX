@@ -98,23 +98,43 @@ type FlatItem = { kind: "file"; path: string } | { kind: "line"; path: string; l
  * `error` is the sentence of a search that failed (a lane at rest says its
  * computer is needed): the panel shows it instead of "No matches".
  */
-type NameState = { key: string; scope: string; items: FilesQuickOpenItem[]; error: string | null; transient: boolean; disconnected: boolean };
-type ContentState = { key: string; scope: string; groups: FileMatchGroup[]; error: string | null; transient: boolean; disconnected: boolean };
+type NameState = {
+  key: string;
+  scope: string;
+  items: FilesQuickOpenItem[];
+  error: string | null;
+  transient: boolean;
+  disconnected: boolean;
+  projectChanged: boolean;
+};
+type ContentState = {
+  key: string;
+  scope: string;
+  groups: FileMatchGroup[];
+  error: string | null;
+  transient: boolean;
+  disconnected: boolean;
+  projectChanged: boolean;
+};
 
 const EMPTY_NAMES: FilesQuickOpenItem[] = [];
 const EMPTY_GROUPS: FileMatchGroup[] = [];
+const MAX_FILES_CHANGE_AUTO_RETRIES_PER_LEG = 1;
 
 function searchFailureSentence(error: unknown): string {
   return ipcErrorMessage(error) || `${BRAND.NAME} couldn't search these files. Try again.`;
 }
 
-function classifyTransientSearchError(error: unknown, pin: OpenProjectBinding): { transient: boolean; disconnected: boolean } {
-  if (isAccountAnsweredPin(pin)) return { transient: false, disconnected: false };
-  if (isWebRuntimePinUnroutableError(error)) return { transient: false, disconnected: false };
+function classifySearchError(
+  error: unknown,
+  pin: OpenProjectBinding,
+): { transient: boolean; disconnected: boolean; projectChanged: boolean } {
+  if (isAccountAnsweredPin(pin)) return { transient: false, disconnected: false, projectChanged: false };
+  if (isWebRuntimePinUnroutableError(error)) return { transient: false, disconnected: false, projectChanged: false };
   const code = error && typeof error === "object" && "code" in error
     ? String((error as { code?: unknown }).code ?? "")
     : "";
-  if (code === "project_changed") return { transient: false, disconnected: false };
+  if (code === "project_changed") return { transient: false, disconnected: false, projectChanged: true };
   const message = error instanceof Error ? error.message : String(error ?? "");
   const isTimeout = code === "timeout" || code === "ETIMEDOUT" || /\btimed out\b/i.test(message);
   const disconnected =
@@ -127,12 +147,33 @@ function classifyTransientSearchError(error: unknown, pin: OpenProjectBinding): 
     || isRemoteMachineAwayError(error)
     || isRelayHostOfflineError(error)
     || isHostUnavailableCode(code)
-    || /(?:machine|computer|socket|runtime) (?:is )?(?:offline|disconnected)|connection (?:was )?lost|reconnecting|connection changed before the request completed/i.test(message);
-  if (disconnected) return { transient: true, disconnected: true };
+    || /(?:machine|computer|socket|runtime) (?:is )?(?:not connected|offline|disconnected)|\bnot connected\b|connection (?:was )?lost|reconnecting|connection changed before the request completed/i.test(message);
+  if (disconnected) return { transient: true, disconnected: true, projectChanged: false };
   if (isTimeout || isProjectHostTransportDrop(error) || isConnectionTroubleText(message)) {
-    return { transient: true, disconnected: false };
+    return { transient: true, disconnected: false, projectChanged: false };
   }
-  return { transient: false, disconnected: false };
+  return { transient: false, disconnected: false, projectChanged: false };
+}
+
+/**
+ * Let non-option buttons (Retry, Include ignored files, Close search, group
+ * collapse toggles) handle their own Enter/Space keys instead of stealing Enter
+ * to open the highlighted search result. Result rows carry `role="option"`.
+ */
+function isNonOptionButton(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false;
+  const candidate = target as {
+    tagName?: unknown;
+    getAttribute?: (name: string) => string | null;
+    closest?: (selector: string) => { getAttribute?: (name: string) => string | null } | null;
+  };
+  const button = typeof candidate.closest === "function"
+    ? candidate.closest("button")
+    : typeof candidate.tagName === "string" && candidate.tagName.toUpperCase() === "BUTTON"
+      ? candidate
+      : null;
+  if (!button) return false;
+  return button.getAttribute?.("role") !== "option";
 }
 
 function baseName(path: string): string {
@@ -171,6 +212,8 @@ export type FilesSearchPanelProps = {
   onDismiss: () => void;
   /** "sidebar" renders inside the explorer column; "overlay" renders the centered modal. */
   variant: "sidebar" | "overlay";
+  /** False while the owning workbench is parked in an inactive project tab. */
+  active?: boolean;
 };
 
 /**
@@ -187,6 +230,7 @@ export function FilesSearchPanel({
   onOpen,
   onDismiss,
   variant,
+  active: surfaceActive = true,
 }: FilesSearchPanelProps) {
   const trimmed = query.trim();
   const hasQuery = trimmed.length > 0;
@@ -196,10 +240,35 @@ export function FilesSearchPanel({
   // has to name the highlighted row for a screen reader to follow along.
   const resultsListId = useId();
   const fileIconColorFor = useFileIconColor();
-  const [names, setNames] = useState<NameState>({ key: "", scope: "", items: [], error: null, transient: false, disconnected: false });
-  const [contents, setContents] = useState<ContentState>({ key: "", scope: "", groups: [], error: null, transient: false, disconnected: false });
+  const [names, setNames] = useState<NameState>({
+    key: "",
+    scope: "",
+    items: [],
+    error: null,
+    transient: false,
+    disconnected: false,
+    projectChanged: false,
+  });
+  const [contents, setContents] = useState<ContentState>({
+    key: "",
+    scope: "",
+    groups: [],
+    error: null,
+    transient: false,
+    disconnected: false,
+    projectChanged: false,
+  });
   const [nameRetry, setNameRetry] = useState<{ key: string; count: number }>({ key: "", count: 0 });
   const [contentRetry, setContentRetry] = useState<{ key: string; count: number }>({ key: "", count: 0 });
+  // Bounds automatic retries triggered by ambiguous path-less `files.onChange`
+  // bursts (or parked-tab return) to once per failed leg per query until a
+  // genuine reconnect resets the budget.
+  const filesChangeAutoRetriesRef = useRef<{ key: string; names: number; contents: number }>({
+    key: "",
+    names: 0,
+    contents: 0,
+  });
+  const wasSurfaceActiveRef = useRef(surfaceActive);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [active, setActive] = useState(0);
 
@@ -235,7 +304,7 @@ export function FilesSearchPanel({
 
   useEffect(() => {
     if (!searchKey) {
-      setNames({ key: "", scope: scopeKey, items: [], error: null, transient: false, disconnected: false });
+      setNames({ key: "", scope: scopeKey, items: [], error: null, transient: false, disconnected: false, projectChanged: false });
       return;
     }
     let cancelled = false;
@@ -244,11 +313,13 @@ export function FilesSearchPanel({
       window.ade.files
         .quickOpen({ workspaceId, query: trimmed, limit: NAME_LIMIT, includeIgnored }, currentPin)
         .then((items) => {
-          if (!cancelled) setNames({ key: nameAttemptKey, scope: scopeKey, items, error: null, transient: false, disconnected: false });
+          if (!cancelled) {
+            setNames({ key: nameAttemptKey, scope: scopeKey, items, error: null, transient: false, disconnected: false, projectChanged: false });
+          }
         })
         .catch((error: unknown) => {
           if (!cancelled) {
-            const { transient, disconnected } = classifyTransientSearchError(error, currentPin);
+            const { transient, disconnected, projectChanged } = classifySearchError(error, currentPin);
             setNames({
               key: nameAttemptKey,
               scope: scopeKey,
@@ -256,6 +327,7 @@ export function FilesSearchPanel({
               error: searchFailureSentence(error),
               transient,
               disconnected,
+              projectChanged,
             });
           }
         });
@@ -270,7 +342,7 @@ export function FilesSearchPanel({
 
   useEffect(() => {
     if (!searchKey) {
-      setContents({ key: "", scope: scopeKey, groups: [], error: null, transient: false, disconnected: false });
+      setContents({ key: "", scope: scopeKey, groups: [], error: null, transient: false, disconnected: false, projectChanged: false });
       return;
     }
     let cancelled = false;
@@ -279,11 +351,21 @@ export function FilesSearchPanel({
       window.ade.files
         .searchText({ workspaceId, query: trimmed, limit: CONTENT_LIMIT, includeIgnored }, currentPin)
         .then((matches) => {
-          if (!cancelled) setContents({ key: contentAttemptKey, scope: scopeKey, groups: groupMatches(matches), error: null, transient: false, disconnected: false });
+          if (!cancelled) {
+            setContents({
+              key: contentAttemptKey,
+              scope: scopeKey,
+              groups: groupMatches(matches),
+              error: null,
+              transient: false,
+              disconnected: false,
+              projectChanged: false,
+            });
+          }
         })
         .catch((error: unknown) => {
           if (!cancelled) {
-            const { transient, disconnected } = classifyTransientSearchError(error, currentPin);
+            const { transient, disconnected, projectChanged } = classifySearchError(error, currentPin);
             setContents({
               key: contentAttemptKey,
               scope: scopeKey,
@@ -291,6 +373,7 @@ export function FilesSearchPanel({
               error: searchFailureSentence(error),
               transient,
               disconnected,
+              projectChanged,
             });
           }
         });
@@ -325,11 +408,21 @@ export function FilesSearchPanel({
   const contentsError = contents.key === contentAttemptKey ? contents.error : null;
   const namesTransient = names.key === nameAttemptKey && names.transient;
   const contentsTransient = contents.key === contentAttemptKey && contents.transient;
+  const namesProjectChanged = names.key === nameAttemptKey && names.projectChanged;
+  const contentsProjectChanged = contents.key === contentAttemptKey && contents.projectChanged;
   const namesAlreadyRestoredEligible = names.key === nameAttemptKey && names.disconnected && !isNameRetry;
   const contentsAlreadyRestoredEligible = contents.key === contentAttemptKey && contents.disconnected && !isContentRetry;
   const searchError = namesError ?? contentsError;
   const hasTransientError = hasQuery && !accountAnswered && (namesTransient || contentsTransient);
+  const hasProjectChangedError = hasQuery && !accountAnswered && (namesProjectChanged || contentsProjectChanged);
   const canRecoverAlreadyReady = namesAlreadyRestoredEligible || contentsAlreadyRestoredEligible;
+
+  const getAutoRetryBudget = useCallback((key: string) => {
+    if (filesChangeAutoRetriesRef.current.key !== key) {
+      filesChangeAutoRetriesRef.current = { key, names: 0, contents: 0 };
+    }
+    return filesChangeAutoRetriesRef.current;
+  }, []);
 
   const retryFailed = useCallback(() => {
     if (!searchKey) return;
@@ -341,8 +434,10 @@ export function FilesSearchPanel({
     }
   }, [searchKey, namesError, contentsError]);
 
-  const retryTransient = useCallback(() => {
+  const retryOnGenuineReconnect = useCallback(() => {
     if (!searchKey) return;
+    // A genuine reconnect resets the pathless-burst retry budget for this query.
+    filesChangeAutoRetriesRef.current = { key: searchKey, names: 0, contents: 0 };
     if (namesTransient) {
       setNameRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
     }
@@ -350,6 +445,23 @@ export function FilesSearchPanel({
       setContentRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
     }
   }, [searchKey, namesTransient, contentsTransient]);
+
+  const retryOnFilesInvalidation = useCallback((): boolean => {
+    if (!searchKey) return false;
+    const budget = getAutoRetryBudget(searchKey);
+    const shouldRetryNames = (namesTransient || namesProjectChanged) && budget.names < MAX_FILES_CHANGE_AUTO_RETRIES_PER_LEG;
+    const shouldRetryContents = (contentsTransient || contentsProjectChanged) && budget.contents < MAX_FILES_CHANGE_AUTO_RETRIES_PER_LEG;
+    if (!shouldRetryNames && !shouldRetryContents) return false;
+    if (shouldRetryNames) {
+      budget.names += 1;
+      setNameRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
+    }
+    if (shouldRetryContents) {
+      budget.contents += 1;
+      setContentRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
+    }
+    return true;
+  }, [searchKey, getAutoRetryBudget, namesTransient, namesProjectChanged, contentsTransient, contentsProjectChanged]);
 
   const retryAlreadyRestored = useCallback(() => {
     if (!searchKey) return;
@@ -361,16 +473,34 @@ export function FilesSearchPanel({
     }
   }, [searchKey, namesAlreadyRestoredEligible, contentsAlreadyRestoredEligible]);
 
-  // Recover transient connection errors automatically when the connection comes
-  // back, using existing push signals only (no polling, at most one retry per
-  // failed leg per reconnect).
+  // If a search failed with `project_changed` while this project tab was parked
+  // and the user returns to the exact same panel and owner, retry that leg once
+  // (bounded) so the panel recovers cleanly without leaking across projects.
   useEffect(() => {
-    if (!hasTransientError) return;
+    const returnedToActive = surfaceActive && !wasSurfaceActiveRef.current;
+    wasSurfaceActiveRef.current = surfaceActive;
+    if (!returnedToActive || !hasProjectChangedError || !searchKey) return;
+    const budget = getAutoRetryBudget(searchKey);
+    if (namesProjectChanged && budget.names < MAX_FILES_CHANGE_AUTO_RETRIES_PER_LEG) {
+      budget.names += 1;
+      setNameRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
+    }
+    if (contentsProjectChanged && budget.contents < MAX_FILES_CHANGE_AUTO_RETRIES_PER_LEG) {
+      budget.contents += 1;
+      setContentRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
+    }
+  }, [surfaceActive, hasProjectChangedError, searchKey, getAutoRetryBudget, namesProjectChanged, contentsProjectChanged]);
+
+  // Recover transient connection errors (and `project_changed` on this active
+  // owner) automatically when the connection or project host comes back, using
+  // existing push signals only (no polling, bounded against bulk watcher bursts).
+  useEffect(() => {
+    if (!surfaceActive || (!hasTransientError && !hasProjectChangedError)) return;
     let recovered = false;
-    const recoverOnce = (retry = retryTransient) => {
+    const recoverOnce = (retry: () => boolean | void) => {
       if (recovered) return;
+      if (retry() === false) return;
       recovered = true;
-      retry();
     };
 
     const currentPin = pinRef.current;
@@ -380,14 +510,14 @@ export function FilesSearchPanel({
         const ev = event as FileChangeEvent;
         if (ev.origin === "self" || ev.path || ev.oldPath) return;
         if (ev.workspaceId !== "*" && ev.workspaceId !== workspaceId) return;
-        recoverOnce();
+        recoverOnce(retryOnFilesInvalidation);
       }, currentPin);
     } catch {
       // Unroutable pin cannot attach a file listener.
     }
 
     let unsubRemote: (() => void) | undefined;
-    if (currentPin.kind === "remote") {
+    if (hasTransientError && currentPin.kind === "remote") {
       const targetId = currentPin.targetId;
       const remoteRuntime = window.ade?.remoteRuntime;
       const isTargetReady = (snapshot: RemoteRuntimeConnectionSnapshot | null | undefined): boolean => {
@@ -403,7 +533,7 @@ export function FilesSearchPanel({
           snapshotKnown = true;
           return;
         }
-        if (sawNotReady) recoverOnce();
+        if (sawNotReady) recoverOnce(retryOnGenuineReconnect);
         else if (!snapshotKnown && canRecoverAlreadyReady) recoverOnce(retryAlreadyRestored);
         snapshotKnown = true;
       };
@@ -421,16 +551,28 @@ export function FilesSearchPanel({
         .catch(() => undefined);
     }
 
-    const onOnline = () => recoverOnce();
-    if (typeof window !== "undefined") window.addEventListener("online", onOnline);
+    const onOnline = () => {
+      if (hasTransientError) recoverOnce(retryOnGenuineReconnect);
+    };
+    if (hasTransientError && typeof window !== "undefined") window.addEventListener("online", onOnline);
 
     return () => {
       recovered = true;
       unsubFiles?.();
       unsubRemote?.();
-      if (typeof window !== "undefined") window.removeEventListener("online", onOnline);
+      if (hasTransientError && typeof window !== "undefined") window.removeEventListener("online", onOnline);
     };
-  }, [canRecoverAlreadyReady, hasTransientError, pinKey, retryAlreadyRestored, retryTransient, workspaceId]);
+  }, [
+    canRecoverAlreadyReady,
+    hasProjectChangedError,
+    hasTransientError,
+    pinKey,
+    retryAlreadyRestored,
+    retryOnFilesInvalidation,
+    retryOnGenuineReconnect,
+    surfaceActive,
+    workspaceId,
+  ]);
 
   const flat = useMemo<FlatItem[]>(() => {
     const items: FlatItem[] = nameItems.map((item) => ({ kind: "file", path: item.path }));
@@ -474,8 +616,13 @@ export function FilesSearchPanel({
   const latest = useRef({ flat, active, openItem, dismiss });
   latest.current = { flat, active, openItem, dismiss };
 
-  const handleKey = useCallback((key: string): boolean => {
+  const handleKey = useCallback((key: string, target: EventTarget | null = null): boolean => {
     const { flat: rows, active: index, openItem: open, dismiss: close } = latest.current;
+    if (key === "Escape") {
+      close();
+      return true;
+    }
+    if (isNonOptionButton(target)) return false;
     if (key === "ArrowDown") {
       scrollToActiveRef.current = true;
       setActive((current) => Math.min(rows.length - 1, current + 1));
@@ -490,10 +637,6 @@ export function FilesSearchPanel({
       open(rows[index]);
       return true;
     }
-    if (key === "Escape") {
-      close();
-      return true;
-    }
     return false;
   }, []);
 
@@ -505,7 +648,7 @@ export function FilesSearchPanel({
       const fromField = target?.dataset?.filesSearchField === "1";
       if (!fromPanel && !fromField) return;
       if (isImeComposing(event)) return;
-      if (handleKey(event.key)) event.preventDefault();
+      if (handleKey(event.key, event.target)) event.preventDefault();
     };
     document.addEventListener("keydown", onDocumentKeyDown);
     return () => document.removeEventListener("keydown", onDocumentKeyDown);
@@ -622,7 +765,9 @@ export function FilesSearchPanel({
   ) : (
     // A listbox the input can point into: the highlight moves with the arrow
     // keys while focus stays in the field, so without this a screen reader
-    // never hears which result is selected.
+    // never hears which result is selected. Status/error notices live outside
+    // the listbox so ARIA semantics stay valid and Retry stays outside options.
+    <>
     <div id={resultsListId} role="listbox" aria-label="Search results">
       {nameItems.length > 0 ? (
         <div className="px-3 pb-1 pt-1.5 text-[10px] uppercase tracking-wide" style={{ color: COLORS.textDim }}>
@@ -713,6 +858,7 @@ export function FilesSearchPanel({
         );
       })}
 
+      </div>
       {contentsPending ? (
         <div className="px-3 py-2 text-[11px]" style={{ color: COLORS.textDim }}>
           Searching inside files…
@@ -736,7 +882,7 @@ export function FilesSearchPanel({
           ) : null}
         </div>
       ) : null}
-    </div>
+    </>
   );
 
   if (variant === "sidebar") {
@@ -758,7 +904,7 @@ export function FilesSearchPanel({
         style={{ ...SEARCH_PANEL_SURFACE, width: 720, maxWidth: "92%" }}
         onKeyDown={(event) => {
           if (isImeComposing(event)) return;
-          if (handleKey(event.key)) event.preventDefault();
+          if (handleKey(event.key, event.target)) event.preventDefault();
         }}
       >
         <div className="flex items-center gap-2 px-3 py-2.5" style={{ borderBottom: `1px solid ${COLORS.border}` }}>

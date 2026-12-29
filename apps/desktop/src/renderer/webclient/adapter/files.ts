@@ -14,10 +14,14 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
   const { client, events, state } = infra;
   const knownWorkspaceIdsByProject = new Map<string, Set<string>>();
   const HOT_FILE_READ_TTL_MS = 3_000;
-  const SEARCH_READ_TTL_MS = 5_000;
+  // Web `watchChanges` is a no-op, so external edits on the host do not push
+  // per-file invalidations to the browser. Use pure in-flight deduplication
+  // (0 ms post-resolution TTL) for search reads so overlapping equivalent
+  // queries share one request without serving stale results after edits.
+  const IN_FLIGHT_SEARCH_DEDUP_TTL_MS = 0;
   const SEARCH_CACHE_MAX_ENTRIES = 64;
   const readCache = createCoalescingReadCache(HOT_FILE_READ_TTL_MS);
-  const searchCache = createCoalescingReadCache(SEARCH_READ_TTL_MS, { maxEntries: SEARCH_CACHE_MAX_ENTRIES });
+  const searchCache = createCoalescingReadCache(IN_FLIGHT_SEARCH_DEDUP_TTL_MS, { maxEntries: SEARCH_CACHE_MAX_ENTRIES });
   const inFlightQuickOpenRefreshes = new Map<string, number>();
   const KEY_SEPARATOR = "\u0000";
 

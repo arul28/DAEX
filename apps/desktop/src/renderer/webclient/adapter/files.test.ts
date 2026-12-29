@@ -141,7 +141,7 @@ function searchFixture() {
   };
 }
 
-it("surfaces search failures, preserves empty results, coalesces/caches repeats, and invalidates on writes, refreshIndex, disconnect, and reconnect", async () => {
+it("surfaces search failures, preserves empty results, coalesces overlapping queries without stale post-resolution caching, and isolates refreshIndex", async () => {
   const { files, events, requestFile, setStatus } = searchFixture();
   const disconnect = new AdeSyncError("Reconnecting to this computer.", "not_connected");
 
@@ -160,7 +160,7 @@ it("surfaces search failures, preserves empty results, coalesces/caches repeats,
   await expect(files.searchText!({ workspaceId: "primary", query: "empty", limit: 300, includeIgnored: false }, pin))
     .resolves.toEqual([]);
 
-  // Overlapping and repeated equivalent searches coalesce and reuse the short-TTL cache.
+  // Overlapping equivalent searches coalesce onto one wire request.
   const inflightQuick = deferred<Array<{ path: string }>>();
   const inflightText = deferred<Array<{ path: string; line: number; column: number; preview: string }>>();
   requestFile.mockReturnValueOnce(inflightQuick.promise).mockReturnValueOnce(inflightText.promise);
@@ -178,19 +178,24 @@ it("surfaces search failures, preserves empty results, coalesces/caches repeats,
     [{ path: "src/app.ts", line: 1, column: 1, preview: "// TODO" }],
   ]);
 
-  // Cached repeat hits zero wire requests while connected.
+  // Sequential searches after resolution ask the host fresh so external host edits
+  // are never masked while web watchChanges is a no-op.
+  requestFile.mockResolvedValueOnce([{ path: "src/external-edit.ts" }])
+    .mockResolvedValueOnce([{ path: "src/external-edit.ts", line: 2, column: 1, preview: "// updated" }]);
   await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, includeIgnored: false }, pin))
-    .resolves.toEqual([{ path: "src/app.ts" }]);
-  expect(requestFile).toHaveBeenCalledTimes(6);
+    .resolves.toEqual([{ path: "src/external-edit.ts" }]);
+  await expect(files.searchText!({ workspaceId: "primary", query: "TODO", limit: 300, includeIgnored: false }, pin))
+    .resolves.toEqual([{ path: "src/external-edit.ts", line: 2, column: 1, preview: "// updated" }]);
+  expect(requestFile).toHaveBeenCalledTimes(8);
 
-  // While reconnecting/disconnected, search bypasses cache and surfaces the live disconnect error.
+  // While reconnecting/disconnected, search bypasses coalescing and surfaces the live disconnect error.
   setStatus({ state: "reconnecting", readiness: "disconnected" });
   requestFile.mockRejectedValueOnce(disconnect);
   await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, includeIgnored: false }, pin))
     .rejects.toBe(disconnect);
-  expect(requestFile).toHaveBeenCalledTimes(7);
+  expect(requestFile).toHaveBeenCalledTimes(9);
 
-  // Reconnect invalidation clears search cache and notifies files.onChange listeners.
+  // Reconnect invalidation notifies files.onChange listeners for the workspace.
   setStatus({ state: "connected", readiness: "ready" });
   const received: unknown[] = [];
   const off = files.onChange!((event) => received.push(event), pin);
@@ -203,27 +208,25 @@ it("surfaces search failures, preserves empty results, coalesces/caches repeats,
     ts: "2026-12-29T00:00:00.000Z",
   });
 
-  // refreshIndex bypasses and evicts cached quickOpen and prevents concurrent
-  // non-refresh reads from caching stale pre-refresh results; writeText evicts
-  // workspace search cache.
-  requestFile.mockResolvedValueOnce([{ path: "src/reconnected.ts" }]);
-  await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, includeIgnored: false }, pin))
-    .resolves.toEqual([{ path: "src/reconnected.ts" }]);
+  // refreshIndex evicts in-flight quickOpen entries and prevents concurrent non-refresh
+  // queries from sharing pre-refresh in-flight promises.
   const inflightRefresh = deferred<Array<{ path: string }>>();
-  requestFile.mockReturnValueOnce(inflightRefresh.promise).mockResolvedValueOnce([{ path: "src/pre-refresh.ts" }]);
+  const inflightOther1 = deferred<Array<{ path: string }>>();
+  const inflightOther2 = deferred<Array<{ path: string }>>();
+  requestFile
+    .mockReturnValueOnce(inflightRefresh.promise)
+    .mockReturnValueOnce(inflightOther1.promise)
+    .mockReturnValueOnce(inflightOther2.promise);
   const refreshPromise = files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, refreshIndex: true }, pin);
-  await expect(files.quickOpen!({ workspaceId: "primary", query: "other", limit: 30, includeIgnored: false }, pin))
-    .resolves.toEqual([{ path: "src/pre-refresh.ts" }]);
+  const other1 = files.quickOpen!({ workspaceId: "primary", query: "other", limit: 30, includeIgnored: false }, pin);
+  const other2 = files.quickOpen!({ workspaceId: "primary", query: "other", limit: 30, includeIgnored: false }, pin);
+  expect(requestFile).toHaveBeenCalledTimes(12);
+  inflightOther1.resolve([{ path: "src/pre-refresh.ts" }]);
+  inflightOther2.resolve([{ path: "src/post-refresh.ts" }]);
   inflightRefresh.resolve([{ path: "src/refreshed.ts" }]);
+  await expect(other1).resolves.toEqual([{ path: "src/pre-refresh.ts" }]);
+  await expect(other2).resolves.toEqual([{ path: "src/post-refresh.ts" }]);
   await expect(refreshPromise).resolves.toEqual([{ path: "src/refreshed.ts" }]);
-  requestFile.mockResolvedValueOnce([{ path: "src/post-refresh.ts" }]);
-  await expect(files.quickOpen!({ workspaceId: "primary", query: "other", limit: 30, includeIgnored: false }, pin))
-    .resolves.toEqual([{ path: "src/post-refresh.ts" }]);
-  requestFile.mockResolvedValueOnce({ content: "" }).mockResolvedValueOnce([{ path: "src/after-write.ts" }]);
-  await files.writeText!({ workspaceId: "primary", path: "src/app.ts", text: "next" }, pin);
-  await expect(files.quickOpen!({ workspaceId: "primary", query: "other", limit: 30, includeIgnored: false }, pin))
-    .resolves.toEqual([{ path: "src/after-write.ts" }]);
-  expect(requestFile).toHaveBeenCalledTimes(13);
 });
 
 it("rejects in-flight searches across a project switch and never leaks prior-project cached results", async () => {
