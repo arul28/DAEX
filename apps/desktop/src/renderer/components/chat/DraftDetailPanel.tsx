@@ -174,6 +174,8 @@ export function DraftDetailPanel({
     if (event.key.toLowerCase() === "s" && isModKey(event) && !event.altKey && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
+      // A held shortcut repeats: only the first press acts.
+      if (event.repeat) return;
       if (canSave) onSaveEdit(saveTarget, text);
       else if (canSaveAsNew) onSaveAsNew(entry, text);
       return;
@@ -181,6 +183,7 @@ export function DraftDetailPanel({
     if (event.key === "Enter" && isModKey(event)) {
       event.preventDefault();
       event.stopPropagation();
+      if (event.repeat) return;
       if (canOpen) onAttach(entry);
     }
   };

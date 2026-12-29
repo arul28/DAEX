@@ -8671,9 +8671,11 @@ function AgentChatComposerImpl({
     const shouldSend = sendOnEnter ? !commandEnter : commandEnter;
     if (!shouldSend) return;
     event.preventDefault();
+    // A held send key repeats: only a fresh press sends. A repeat must not send
+    // what the first press just put here (a draft it opened from the list).
+    if (event.repeat) return;
     // Still transcribing: the send waits for the transcript to land.
     if (dictationPhase === "transcribing") {
-      if (event.repeat) return;
       sendAfterDictationRef.current = { sessionId: sessionId ?? null, inserted: false };
       return;
     }
