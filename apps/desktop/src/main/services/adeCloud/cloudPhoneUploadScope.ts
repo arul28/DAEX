@@ -112,6 +112,7 @@ const fold = (name: string): string => name.normalize("NFC").toLowerCase();
 const MAX_TEXT_BYTES = 32 * 1024 ** 2;
 const READS_AT_ONCE = 32;
 const MAX_VALUES = 200;
+const MAX_FOLDERS = 64;
 
 /** Files kept from each folder above the app: what its package manager, CocoaPods and tools look up the tree for. */
 const ANCESTOR_FILE = new RegExp(`^(?:${[
@@ -164,7 +165,12 @@ const LANGUAGE_TOOL = /^(?:node(?:js)?|python[\d.]*|ruby|perl|swift|osascript|ph
 const PROGRAM_VAR = /(?:^|_)(?:NODE|NODE_BINARY|PYTHON\d?|RUBY|BINARY|BIN|CMD|COMMAND|TOOL|CC|CXX|LD|SWIFT|CLI|CLI_PATH)$/;
 
 /** Code in a language not followed here that goes up the tree, or starts something that could. */
-const CODE_THAT_CLIMBS = /(?:^|[^.\w])\.\.(?=["'`/\\\s,)]|$)|\bparents?\b|\bdirname\b|\b__dir__\b|\bgetcwd\b|\bcwd\s*\(|show-toplevel|\bsubprocess\b|\bos\.system\b|\bpopen\b|child_process|\bexec(?:Sync|File|FileSync)?\s*\(|\bspawn\w*\s*\(|\bProcess\s*\(/;
+const CODE_THAT_CLIMBS = /deletingLastPathComponent|\bpath\.split\b|\bpardir\b|\bchdir\b|\bFindBin\b|#file(?:Path)?\b|(?:^|[^.\w])\.\.(?=["'`/\\\s,)]|$)|\bparents?\b|\bdirname\b|\b__dir__\b|\bgetcwd\b|\bcwd\s*\(|show-toplevel|\bsubprocess\b|\bos\.system\b|\bpopen\b|child_process|\bexec(?:Sync|File|FileSync)?\s*\(|\bspawn\w*\s*\(|\bProcess\s*\(/;
+
+/** Code that loads more code from somewhere it works out. */
+const CODE_THAT_LOADS = /\b(?:runpy|importlib|__import__|execfile|instance_eval|class_eval)\b|\b(?:eval|exec|compile)\s*[('"]|\bsys\.path\b|\$LOAD_PATH|\$:(?=\s*[.<])|\buse\s+lib\b/;
+/** A script by its name, for a tool that is given one. */
+const SCRIPT_FILE = /\.(?:sh|bash|zsh|command|py|rb|pl)$/i;
 
 type XcodeProject = {
   /** `SRCROOT`: paths and scripts are relative to it. */
@@ -173,6 +179,8 @@ type XcodeProject = {
   settings: Array<[name: string, value: string]>;
   scripts: Array<{ text: string; what: string }>;
   paths: string[];
+  /** A scheme's: the projects it builds, whose folders its scripts are given as `SRCROOT`. */
+  builds?: string[];
 };
 
 type Env = { srcroot: string; folders: Map<string, string> };
@@ -188,6 +196,8 @@ type ShellScope = {
   self: string;
   /** The package whose install script this is; null in a build script. */
   js: string | null;
+  /** It writes text to a file, which it could then run. */
+  writes: boolean;
   /** The functions it defines: what they are given is looked at where they use it. */
   functions: ReadonlySet<string>;
   depth: number;
@@ -214,6 +224,7 @@ class ScopePlanner {
   private readonly tsconfigs = new Set<string>();
   private readonly packages = new Set<string>();
   private readonly running = new Set<string>();
+  private readonly codes = new Set<string>();
   private members: Promise<Map<string, string[]>> | null = null;
   private memberNames: RegExp | null = null;
   private memberSet: ReadonlySet<string> = new Set();
@@ -411,7 +422,15 @@ class ScopePlanner {
     if (wild < 0) return this.include(name);
     if (!name.includes(NAME) && !climbs(name) && this.filesAt(name).length) return this.include(name);
     if (parts.slice(wild).includes("..")) throw new ScopeUnclear("unknown_path", `${readable(name)} can't be followed`);
-    return this.include(parts.slice(0, wild).join("/"));
+    const folder = parts.slice(0, wild).join("/");
+    return [...this.include(folder), ...this.matching(this.locate(folder), parts.slice(wild).join("/"))];
+  }
+
+  /** The files a glob names under a folder. */
+  private matching(dir: string, glob: string): string[] {
+    const wanted = folderPattern(glob.split(NAME).join("*").replace(/\[[^\]]*\]/g, "?"));
+    const from = dir ? dir.length + 1 : 0;
+    return wanted ? this.filesUnder(dir).filter((file) => wanted.test(file.slice(from))) : [];
   }
 
   private text(file: string): Promise<string> {
@@ -548,8 +567,12 @@ class ScopePlanner {
 
   /** A script Xcode runs: shell text is followed; in another language it must not go up the tree. */
   private addScript(project: Pick<XcodeProject, "scripts">, text: string, shell: string, what: string): void {
-    if (!shell || SHELL_TOOL.test(path.posix.basename(shell.trim()))) project.scripts.push({ text, what });
-    else if (text.trim() && (CODE_THAT_CLIMBS.test(text) || /SRCROOT|PROJECT_DIR|SOURCE_ROOT|PODS_ROOT/.test(text))) throw new ScopeUnclear("unknown_path", `${what} is code that finds files itself`);
+    const tool = path.posix.basename(shell.trim().split(/\s+/).at(-1) ?? "");
+    if (!tool || SHELL_TOOL.test(tool)) project.scripts.push({ text, what });
+    else if (text.trim()) {
+      if (!LANGUAGE_TOOL.test(tool) || /SRCROOT|PROJECT_DIR|SOURCE_ROOT|PODS_ROOT/.test(text)) throw new ScopeUnclear("unknown_path", `${what} is code that finds files itself`);
+      project.scripts.push({ text: `${tool} -e '${text.replace(/'/g, "'\\''")}'`, what });
+    }
   }
 
   private addProject(project: XcodeProject): void {
@@ -607,7 +630,8 @@ class ScopePlanner {
       if (/\$[({]/.test(plain) && plain.includes("/")) paths.push(plain);
       else if (!plain.startsWith("/") && (climbs(plain) || plain !== value)) this.includeFromAny(bases, plain);
     }
-    if (scripts.length || paths.length) this.addProject({ srcroot: home, file, settings: [], scripts, paths });
+    const builds = values.map((value) => /^container:(.+\.xcodeproj)$/i.exec(value)?.[1]).filter((one): one is string => Boolean(one)).map((one) => path.posix.normalize(join(home, one)));
+    if (scripts.length || paths.length) this.addProject({ srcroot: home, file, settings: [], scripts, paths, builds: [...new Set(builds)] });
   }
 
   private async xcconfig(file: string, dir: string): Promise<void> {
@@ -632,7 +656,8 @@ class ScopePlanner {
     const folders = new Map([...PROJECT_FOLDER_VARS].map((name) => [name, srcroot]));
     folders.set("PODS_ROOT", join(podfile, "Pods"));
     folders.set("PODS_PODFILE_DIR_PATH", podfile);
-    if (/\.xcodeproj\//i.test(file)) folders.set("PROJECT_FILE_PATH", dirOf(file));
+    const bundle = /^.*\.xcodeproj(?=\/)/i.exec(file)?.[0];
+    if (bundle) folders.set("PROJECT_FILE_PATH", bundle);
     return { srcroot, folders };
   }
 
@@ -643,8 +668,14 @@ class ScopePlanner {
     for (const project of [...this.projects.values()]) {
       const env = this.envOf(project.srcroot, project.file);
       for (const [name, value] of project.settings) this.setting(name, value, env, project.file);
-      for (const line of project.paths) this.refer(this.expandSetting(line, env), [env.srcroot], project.file, true);
-      for (const script of project.scripts) await this.shell(script.text, this.scriptScope(env, script.what));
+      // A workspace's scheme runs its scripts with the settings of a project it builds, which can be in another folder.
+      const envs = project.builds?.length
+        ? project.builds.map((bundle) => this.envOf(this.projects.get(this.filesAt(`${bundle}/project.pbxproj`)[0] ?? "")?.srcroot ?? dirOf(bundle), `${bundle}/project.pbxproj`))
+        : [env];
+      for (const one of envs) {
+        for (const line of project.paths) this.refer(this.expandSetting(line, one), [env.srcroot, one.srcroot], project.file, true);
+        for (const script of project.scripts) await this.shell(script.text, this.scriptScope(one, script.what, env.srcroot));
+      }
       if (srcroots.has(project.srcroot)) continue;
       srcroots.add(project.srcroot);
       for (const [name, value] of shared) this.setting(name, value, env, "an .xcconfig");
@@ -744,18 +775,21 @@ class ScopePlanner {
     }
     if (climbs(text) && /[,;:|=]/.test(text)) return [text, ...text.split(/[,;:|=]/)].filter((part) => part && part !== text).flatMap((part) => this.referOne(part, bases, what, strict)).concat(bases.flatMap((base) => this.includePattern(join(base, text))));
     if (text.startsWith("/") || text.startsWith("~") || text.includes(UNKNOWN)) return [];
-    // `*.json` alone is in the folder it runs in, which is kept already.
+    // `*.json`: in the folder it runs in.
     if (/[*?{[]/.test(text.split("/")[0]!) || text.startsWith(NAME)) {
       if (climbs(text)) throw new ScopeUnclear("unknown_path", `${what} uses ${readable(text)}`);
-      return [];
+      if (text === "*" || (text.startsWith(NAME) && !/[./]/.test(text))) return [];
+      const files = bases.flatMap((base) => this.matching(base, text));
+      for (const file of files) this.select(file);
+      return files;
     }
     return bases.flatMap((base) => this.includePattern(join(base, text)));
   }
 
   // --- Scripts -------------------------------------------------------------
 
-  private scriptScope(env: Env, what: string): ShellScope {
-    return { env, cwds: new Set([env.srcroot]), vars: new Map(), assigned: new Set(), self: OUTSIDE, js: null, functions: new Set(), depth: 0, what };
+  private scriptScope(env: Env, what: string, start = env.srcroot): ShellScope {
+    return { env, cwds: new Set([env.srcroot, start]), vars: new Map(), assigned: new Set(), self: OUTSIDE, js: null, writes: false, functions: new Set(), depth: 0, what };
   }
 
   /** Follows a script: the files it names, the folders it enters and the scripts it runs. */
@@ -769,6 +803,7 @@ class ScopePlanner {
       if (last?.[0]?.command === word.command) last.push(word);
       else commands.push([word]);
     }
+    scope.writes ||= commands.some((words_) => (words_[0]!.output === "file" && /^(?:echo|printf|cat|sed|awk)$/.test(this.commandOf(words_, scope).name)) || plainText(words_[0]) === "tee");
     // First every value a variable may have and every folder it may be in, then what is used.
     for (const words_ of commands) for (const { name } of assignmentsOf(words_)) scope.assigned.add(name);
     const start = [...scope.cwds];
@@ -800,6 +835,7 @@ class ScopePlanner {
     for (const value of this.shellValue(to.parts, scope)) {
       if (loops && climbs(value) && !value.startsWith(REPO)) throw new ScopeUnclear("unknown_path", `${scope.what} goes up the tree in a loop`);
       for (const dir of this.foldersOf(value, scope)) scope.cwds.add(dir);
+      if (scope.cwds.size > MAX_FOLDERS) throw new ScopeUnclear("too_many_values", `${scope.what} may be in too many folders`);
     }
   }
 
@@ -835,7 +871,7 @@ class ScopePlanner {
 
   private async shellCommand(command: readonly ShellWord[], scope: ShellScope): Promise<void> {
     for (const word of command) for (const nested of nestedCommands(word.parts)) await this.nestedShell(nested, scope);
-    const heredocs = command.flatMap((word) => (word.heredoc === null ? [] : [word.heredoc]));
+    const heredocs = command.filter((word) => word.heredoc !== null);
     const { name, values, variable, args } = this.commandOf(command, scope);
     const what = scope.what;
     // A value handed on through the environment can be read by whatever runs next.
@@ -864,18 +900,29 @@ class ScopePlanner {
       throw new ScopeUnclear("wide_tool", `${what} asks git for files or folders`);
     }
     if (name === "find" && args.some((word) => /^-(?:exec|execdir|ok)$/.test(plainText(word)))) throw new ScopeUnclear("wide_tool", `${what} runs a command on each file it finds`);
-    if (name === "echo" || name === "printf") return;
+    if (name === "echo" || name === "printf") return this.printed(args, command[0]!.output, scope);
+    if (name === "swift" && /^(?:run|test|package)$/.test(plainText(args[0]))) throw new ScopeUnclear("wide_tool", `${what} runs a Swift package's own program`);
 
     // A script of the project, run by its own path.
-    for (const value of values) if (value.includes(REPO) || climbs(value) || /^\.\//.test(value) || (value.includes("/") && !value.startsWith("/"))) await this.runFiles(this.refer([value], scope.cwds, what), scope);
+    for (const value of values) {
+      if (!value.includes(REPO) && !climbs(value) && (!value.includes("/") || value.startsWith("/"))) continue;
+      const files = this.refer([value], scope.cwds, what);
+      // `*/*)` is a `case`'s pattern, not a program.
+      if (/^[*?[]/.test(value)) continue;
+      if (!files.length && scope.writes && value.includes(OUTSIDE) && !/\/(?:SourcePackages|checkouts)\//.test(value)) throw new ScopeUnclear("unknown_command", `${what} may run a script it writes`);
+      await this.runFiles(files, scope);
+    }
 
     const sourced = name === "source" || name === ".";
     const shellTool = SHELL_TOOL.test(name);
     const languageTool = LANGUAGE_TOOL.test(name) || (variable !== null && !shellTool && PROGRAM_VAR.test(variable));
     if (heredocs.length) {
-      if (shellTool) for (const text of heredocs) await this.shell(text, { ...scope, depth: scope.depth + 1 });
-      else if (heredocs.some((text) => (languageTool ? CODE_THAT_CLIMBS.test(text) : climbs(text.replace(/[\s"'=]+/g, "/"))))) {
-        throw new ScopeUnclear("unknown_path", `${what} writes out code or paths that go up the tree`);
+      for (const word of heredocs) {
+        if (shellTool) await this.shell(word.heredoc!, { ...scope, depth: scope.depth + 1 });
+        else for (const text of this.shellValue(word.parts, scope)) {
+          if (languageTool) await this.code(text, "", scope, `code in ${what}`);
+          else if (climbs(text.replace(/[\s"'=]+/g, "/"))) throw new ScopeUnclear("unknown_path", `${what} writes out code or paths that go up the tree`);
+        }
       }
     }
     let ran = false;
@@ -891,9 +938,13 @@ class ScopePlanner {
         return;
       }
       if (languageTool && /^(?:-[a-z]*[cep]|--eval|--print)$/.test(option) && args[at + 1]) {
-        const code = this.shellValue(args[at + 1]!.parts, scope).join("\n");
-        if (CODE_THAT_CLIMBS.test(withoutNodeResolve(code))) throw new ScopeUnclear("unknown_path", `${what} runs inline code that goes up the tree`);
-        if (/\brequire\s*(?:\.resolve)?\s*\(/.test(code)) this.needsNodePackages(what);
+        for (const code of this.shellValue(args[at + 1]!.parts, scope)) await this.code(withoutNodeResolve(code), "", scope, `inline code in ${what}`);
+        at += 1;
+        ran = true;
+        continue;
+      }
+      if (languageTool && option === "-m" && args[at + 1]) {
+        await this.modules([plainText(args[at + 1])], scope.cwds, scope);
         at += 1;
         ran = true;
         continue;
@@ -904,16 +955,87 @@ class ScopePlanner {
         throw new ScopeUnclear("unknown_variable", `${what} gives ${name || "a command"} a value only known when it runs`);
       }
       if ((name === "sed" || name === "perl") && /^(?:[\d,]*[sy][/|#,]|\/)/.test(given[0] ?? "")) continue;
+      // A small program (awk's, jq's) with a path inside its text.
+      if (given.some((value) => climbs(value) && /["'`<>()]/.test(value))) throw new ScopeUnclear("unknown_path", `${what} gives ${name || "a command"} text with a path in it`);
       const files = this.refer(given, scope.cwds, what, (sourced || ((shellTool || languageTool) && !ran)) && !option.startsWith("-"));
       if ((sourced || shellTool || languageTool) && !option.startsWith("-") && !ran) {
         ran = true;
+        if (!files.length && scope.writes && !given.every((value) => /^\/|\/(?:SourcePackages|checkouts)\//.test(value))) throw new ScopeUnclear("unknown_command", `${what} may run a script it writes`);
         await this.runFiles(files, sourced ? scope : { ...scope, vars: new Map(scope.vars) }, sourced);
       } else {
-        await this.runFiles(files.filter((file) => /\.(?:sh|bash|zsh|command|py|rb|pl)$/i.test(file)), scope);
+        await this.runFiles(files.filter((file) => SCRIPT_FILE.test(file)), scope);
         // A tool's settings outside the app name files beside themselves.
         if (!/^(?:cat|cp|mv|rm|diff|cmp|plutil|jq|ditto|rsync)$/.test(name)) for (const file of files) if (TOOL_INPUT.test(file) && !this.isWhole(dirOf(file))) await this.toolInput(file);
       }
     }
+    if ((shellTool || LANGUAGE_TOOL.test(name)) && !ran && !heredocs.length && args.every((word) => /^-(?:[a-z]*|-stdin)$/.test(plainText(word)))) {
+      throw new ScopeUnclear("unknown_command", `${what} runs text another command gives it`);
+    }
+  }
+
+  /** What `echo` and `printf` say: only a message, unless it goes to a file or a command. Paths in it are kept either way. */
+  private async printed(args: readonly ShellWord[], output: ShellWord["output"], scope: ShellScope): Promise<void> {
+    for (const word of args) {
+      for (const value of this.shellValue(word.parts, scope)) {
+        for (const piece of new Set(value.split(/[\s"'`<>();|&]+/))) {
+          if (!climbs(piece) && !piece.includes(REPO)) continue;
+          if (piece.includes(UNKNOWN) || /^\.\.$/.test(piece)) {
+            if (output) throw new ScopeUnclear("unknown_path", `${scope.what} writes out a path not known here`);
+            continue;
+          }
+          await this.runFiles(this.refer([piece], scope.cwds, scope.what).filter((file) => SCRIPT_FILE.test(file)), scope);
+        }
+      }
+    }
+  }
+
+  /**
+   * Code the build runs that isn't shell: it must not go up the tree or load what it works out. The files and modules it
+   * names, beside it (`dir`) or where it runs, are kept and followed.
+   */
+  private async code(text: string, dir: string, scope: ShellScope, what: string): Promise<void> {
+    if (CODE_THAT_CLIMBS.test(text)) throw new ScopeUnclear("unknown_path", `${what} goes up the tree or starts other programs`);
+    if (CODE_THAT_LOADS.test(text) || text === UNKNOWN) throw new ScopeUnclear("unknown_path", `${what} loads code it works out`);
+    if (text.includes(`${UNKNOWN}/`)) throw new ScopeUnclear("unknown_variable", `${what} uses a path not known here`);
+    if (/\brequire\s*(?:\.resolve)?\s*\(\s*["'`]?[@\w]/.test(text)) this.needsNodePackages(what);
+    const bases = [...new Set([...(dir ? [dir] : []), ...scope.cwds])];
+    const files: string[] = [];
+    for (const [, , value = ""] of text.matchAll(/(["'`])((?:(?!\1)[^\n\\])+)\1/g)) {
+      if (value.startsWith(REPO)) files.push(...this.includePattern(value.slice(REPO.length).replace(/^\/+/, "")));
+      else if (!/^[/~-]/.test(value)) {
+        for (const base of bases) {
+          if (/[*?{[]/.test(value)) files.push(...this.matching(base, value));
+          else for (const end of ["", ".rb", ".py", ".js"]) files.push(...this.filesAt(path.posix.normalize(join(base, value + end))));
+          if (this.isFolder(join(base, value)) && !this.isWhole(join(base, value))) this.selectFolder(path.posix.normalize(join(base, value)));
+        }
+      }
+    }
+    for (const file of files) this.select(file);
+    await this.runFiles(files.filter((file) => /\.(?:py|rb|pl|pm|[cm]?js|ts|swift)$/i.test(file)), scope);
+    const modules: string[] = [];
+    for (const [, from, names = "", plain = ""] of text.matchAll(/^[ \t;]*(?:from[ \t]+([\w.]+)[ \t]+import[ \t]+\(?([\w \t,\n*]+)|import[ \t]+([\w. \t,]+))/gm)) {
+      if (from?.startsWith("..")) throw new ScopeUnclear("unknown_path", `${what} imports from the folder above`);
+      const base = from?.replace(/^\./, "") ?? "";
+      if (from) modules.push(base, ...names.split(/[\s,]+/).filter(Boolean).map((one) => (base ? `${base}.${one}` : one)));
+      else modules.push(...plain.split(",").map((one) => one.trim().split(/\s/)[0]!));
+    }
+    await this.modules(modules.filter(Boolean), bases, scope);
+  }
+
+  /** Python's modules that are files of the project: `a.b` is `a/b.py` or `a/b/__init__.py`, and loads `a` first. */
+  private async modules(names: readonly string[], bases: Iterable<string>, scope: ShellScope): Promise<void> {
+    const files: string[] = [];
+    for (const base of bases) {
+      for (const name of new Set(names)) {
+        const steps = name.split(".");
+        for (let count = 1; count <= steps.length; count += 1) {
+          const place = join(base, steps.slice(0, count).join("/"));
+          for (const end of [".py", "/__init__.py", "/__main__.py"]) files.push(...this.filesAt(place + end));
+        }
+      }
+    }
+    for (const file of files) this.select(file);
+    await this.runFiles(files, scope);
   }
 
   /** Whether an unknown value in a word was made by the script (read from a file, printed by a command), not just an unset variable. */
@@ -1024,7 +1146,7 @@ class ScopePlanner {
       const compiled = text.includes("\0");
       const line = text.startsWith("#!") ? text.slice(0, 200).split("\n", 1)[0]! : "";
       if (/\.(?:[cm]?[jt]sx?)$/i.test(file) || /\bnode\b/.test(line)) {
-        await this.strictScript(file);
+        await this.strictScript(file, [...scope.cwds], true);
       } else if (/\.(?:sh|bash|zsh|command|env|local)$/i.test(file) || /\b(?:ba|z|da|k)?sh\b/.test(line) || (sourced && !line)) {
         // Only while it runs: a later round sees it with what was learned since.
         this.running.add(key);
@@ -1035,9 +1157,11 @@ class ScopePlanner {
           this.running.delete(key);
         }
       } else {
-        if (!compiled && CODE_THAT_CLIMBS.test(text)) throw new ScopeUnclear("unknown_path", `${file} goes up the tree or starts other programs`);
         // What it imports or loads is beside it.
         this.selectFolder(dirOf(file));
+        if (compiled || this.codes.has(key)) continue;
+        this.codes.add(key);
+        await this.code(text.replace(/^\s*#(?!!|file).*$/gm, ""), dirOf(file), scope, file);
       }
     }
   }
@@ -1072,6 +1196,7 @@ class ScopePlanner {
     // A test that finds its fixtures from its own path, not one that only reports where it failed.
     const own = "(?:\"\\\\\\()?\\s*#file(?:Path)?\\b";
     if (new RegExp(`(?:fileURLWithPath|filePath|atPath|contentsOfFile|string)\\s*:\\s*${own}|\\(\\s*#file(?:Path)?\\s+as\\b|"\\\\\\(#file(?:Path)?\\)`).test(text)
+      || /\b(?:let|var)\s+\w+(?:\s*:\s*\w+)?\s*=\s*\(?\s*#file(?:Path)?\b/.test(text)
       || (/#file(?:Path)?\b/.test(text) && /(?:fileURLWithPath|filePath|atPath|contentsOfFile)\s*:\s*(?:"\\\()?\s*(?:\w+\.)?file(?:Path)?\b/.test(text))) {
       throw new ScopeUnclear("unknown_path", `${file} finds files from its own path`);
     }
@@ -1312,7 +1437,7 @@ class ScopePlanner {
       return;
     }
     for (const name of install) {
-      await this.shell(scripts[name] as string, { env: { srcroot: dir, folders: new Map() }, cwds: new Set([dir]), vars: new Map(), assigned: new Set(), self: OUTSIDE, js: dir, functions: new Set(), depth: 0, what: `the ${name} script of ${file}` });
+      await this.shell(scripts[name] as string, { env: { srcroot: dir, folders: new Map() }, cwds: new Set([dir]), vars: new Map(), assigned: new Set(), self: OUTSIDE, js: dir, writes: false, functions: new Set(), depth: 0, what: `the ${name} script of ${file}` });
     }
   }
 
@@ -1448,9 +1573,13 @@ class ScopePlanner {
   }
 
   /** A script the build itself runs: it can read any file, so every path it works out must be plain to see. */
-  private async strictScript(file: string): Promise<void> {
-    if (this.strictScripts.has(file)) return;
-    this.strictScripts.add(file);
+  private async strictScript(file: string, cwds: readonly string[] = [this.app], run = false): Promise<void> {
+    const key = `${file}\0${run}\0${[...cwds].sort().join("\0")}`;
+    if (this.strictScripts.has(key)) return;
+    this.strictScripts.add(key);
+    // What it reads is beside it. A config in a folder above the app can't bring that folder: there each path must be plain.
+    if (run) this.selectFolder(dirOf(file));
+    const beside = this.isWhole(dirOf(file));
     const dynamic = (why: string): never => { throw new ScopeUnclear("dynamic_script", `${file} ${why}`); };
     let text = (await this.text(file)).replace(/("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|(^|[^:\\])\/\/[^\n]*|\/\*[\s\S]*?\*\//gm, (_, string: string | undefined, before: string | undefined) => string ?? before ?? " ");
     const own = "(?:__dirname|import\\.meta\\.dirname|(?:path\\.)?dirname\\(\\s*fileURLToPath\\(\\s*import\\.meta\\.url\\s*\\)\\s*\\))";
@@ -1459,7 +1588,14 @@ class ScopePlanner {
     text = text.replace(/\b(?:path\.)?(?:join|resolve)\(((?:[^()"'`]|"[^"\n]*"|'[^'\n]*'|`[^`]*`|\([^()]*\)|\([^()]*\([^()]*\)[^()]*\))*)\)/g, (whole, list: string) => {
       const parts = splitList(list);
       const literal = parts.map((part) => /^(["'`])((?:(?!\1)[^$\\])*)\1$/.exec(part)?.[2] ?? null);
-      if (!literal.some((part) => part !== null && climbs(part))) return whole;
+      if (!literal.some((part) => part !== null && climbs(part))) {
+        if (beside || !here.test(parts[0] ?? "")) return whole;
+        const cut = literal.indexOf(null, 1);
+        const named = literal.slice(1, cut < 0 ? undefined : cut) as string[];
+        if (!named.length && parts.length > 1) dynamic("reads a file it works out");
+        if (named.length) this.scriptPath(dirOf(file), named.join("/"));
+        return " ";
+      }
       const start = here.test(parts[0] ?? "") ? 1 : literal[0] !== null && /^\./.test(literal[0] ?? "") ? 0 : -1;
       if (start < 0) dynamic("goes up from a folder it works out");
       const unknown = literal.findIndex((part, index) => index >= start && part === null);
@@ -1477,7 +1613,21 @@ class ScopePlanner {
     if (/\brequire\s*\(\s*(?!["'`])/.test(text) || /\bimport\s*\(\s*(?!["'`])/.test(text)) dynamic("loads a file it works out");
     if (/\bprocess\.cwd\(\)|\bdirname\(\s*(?!fileURLToPath|["'`]|require\.resolve)/.test(text) && /\.\./.test(text.replace(/\.\.\./g, ""))) dynamic("goes up from the folder it runs in");
     if (/\bfind-?up\b|find-(?:yarn-)?workspace-root|get-monorepo-root|getWorkspaceRoot|findWorkspaceRoot|pkg-dir/i.test(text)) dynamic("looks for the project's top folder");
-    for (const found of await this.javaScript(file, text)) if (/\.[cm]?[jt]sx?$/.test(found)) await this.strictScript(found);
+    // A path given to `fs` is relative to where it runs, not to the script.
+    const read = text.replace(/\b(?:require(?:\.resolve)?|import)\s*\(\s*(["'`])(?:(?!\1)[^\n])*\1|\b(?:from|import)\s*(["'])(?:(?!\2)[^\n])*\2/g, " ");
+    for (const { 2: value = "" } of read.matchAll(/(["'`])((?:(?!\1)[^\n\\$])+)\1/g)) {
+      if (/^[/~-]|^[a-z][\w+.-]*:/i.test(value)) continue;
+      for (const base of cwds) {
+        if (climbs(value)) {
+          if (!path.posix.normalize(join(base, value)).startsWith("..")) this.includePattern(join(base, value));
+        } else if (!this.isWhole(base)) {
+          const place = path.posix.normalize(join(base, value));
+          if (/[*?{[]/.test(value)) for (const one of this.matching(base, value.replace(/^\.\//, ""))) this.select(one);
+          else if (this.filesAt(place).length || (/[/]/.test(value) && this.isFolder(place))) this.include(place);
+        }
+      }
+    }
+    for (const found of await this.javaScript(file, text)) if (/\.[cm]?[jt]sx?$/.test(found)) await this.strictScript(found, cwds, run);
   }
 }
 

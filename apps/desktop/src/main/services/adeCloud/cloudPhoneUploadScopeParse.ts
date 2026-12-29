@@ -129,11 +129,22 @@ export type ShellWord = {
   parts: ShellPart[];
   /** The word is where a command's name goes (assignments before it included). */
   first: boolean;
-  /** A here-document's text, or `null` for an ordinary word. */
+  /** A here-document's text as written (its `parts` have the variables the shell fills in), or `null` for an ordinary word. */
   heredoc: string | null;
   /** The number of the simple command it belongs to. */
   command: number;
+  /** Where that command's output goes, when not to the log. */
+  output?: "file" | "pipe";
 };
+
+/** Stands for `"` while a here-document is read as one quoted word. */
+const QUOTE = "\uE020";
+
+function heredocParts(text: string): ShellPart[] {
+  const parts = shellWords(`"${text.replace(/"/g, QUOTE)}"`)[0]?.parts ?? [];
+  const plain = (value: string): string => value.split(QUOTE).join('"');
+  return parts.map((part) => (part.kind === "var" ? { ...part, op: plain(part.op) } : { ...part, text: plain(part.text) }));
+}
 
 /** After these a command starts. */
 const SHELL_LEADS = new Set(["if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "time", "exec", "command", "builtin", "nohup", "fi", "done", "esac"]);
@@ -180,7 +191,8 @@ export function shellWords(text: string): ShellWord[] {
   let first = true;
   let command = 0;
   let parts: ShellPart[] | null = null;
-  const heredocs: Array<{ end: string; tabs: boolean }> = [];
+  const heredocs: Array<{ end: string; tabs: boolean; quoted: boolean }> = [];
+  const outputs = new Map<number, "file" | "pipe">();
   const push = (chunk: string): void => {
     parts ??= [];
     const last = parts[parts.length - 1];
@@ -244,7 +256,7 @@ export function shellWords(text: string): ShellWord[] {
     if (ch === "\n") {
       endCommand();
       at += 1;
-      for (const { end, tabs } of heredocs.splice(0)) {
+      for (const { end, tabs, quoted } of heredocs.splice(0)) {
         const lines: string[] = [];
         for (;;) {
           if (at >= src.length) throw new ScopeUnclear("unreadable_script", "a build script's here-document doesn't end");
@@ -254,7 +266,8 @@ export function shellWords(text: string): ShellWord[] {
           if ((tabs ? line.replace(/^\t+/, "") : line) === end) break;
           lines.push(line);
         }
-        words.push({ parts: [], first: false, heredoc: lines.join("\n"), command: command - 1 });
+        const body = lines.join("\n");
+        words.push({ parts: quoted ? [{ kind: "text", text: body }] : heredocParts(body), first: false, heredoc: body, command: command - 1 });
       }
     } else if (ch === " " || ch === "\t") {
       endWord();
@@ -296,15 +309,17 @@ export function shellWords(text: string): ShellWord[] {
       endWord();
       const named = /^<<(-?)[ \t]*(["']?)([\w.-]+)\2/.exec(src.slice(at, at + 200));
       if (!named) throw new ScopeUnclear("unreadable_script", "a build script's here-document can't be read");
-      heredocs.push({ end: named[3]!, tabs: named[1] === "-" });
+      heredocs.push({ end: named[3]!, tabs: named[1] === "-", quoted: named[2] !== "" });
       at += named[0].length;
     } else if (";&|()".includes(ch)) {
+      if (ch === "|" && src[at + 1] !== "|" && src[at - 1] !== "|") outputs.set(command, "pipe");
       // `2>&1` and `&>file` join a redirection, not two commands.
       if (ch === "&" && (src[at - 1] === ">" || src[at + 1] === ">")) endWord();
       else endCommand();
       at += 1;
     } else if (ch === "<" || ch === ">") {
       endWord();
+      if (ch === ">" && !/^>+\s*(?:&|["']?\/dev\/)/.test(src.slice(at, at + 40))) outputs.set(command, "file");
       at += 1;
     } else {
       push(ch);
@@ -312,6 +327,10 @@ export function shellWords(text: string): ShellWord[] {
     }
   }
   endWord();
+  for (const word of words) {
+    const output = outputs.get(word.command);
+    if (output) word.output = output;
+  }
   return words;
 }
 
@@ -360,7 +379,17 @@ export function rubyCode(source: string): { code: string; strings: RubyString[] 
       at = end < 0 ? text.length : end;
       continue;
     }
-    if (/^<<[~-]?["'`]?[A-Z]/.test(text.slice(at, at + 5)) || /^%[qQxr]?[[({|!<]/.test(text.slice(at, at + 3))) {
+    // `%w[a b]`: a list of strings.
+    const list = /^%[wWiI]([[({<|!/])/.exec(text.slice(at, at + 3));
+    if (list) {
+      const end = text.indexOf({ "[": "]", "(": ")", "{": "}", "<": ">" }[list[1]!] ?? list[1]!, at + 3);
+      const body = end < 0 ? unreadable() : text.slice(at + 3, end);
+      if (/#\{|\\/.test(body)) throw new ScopeUnclear("dynamic_ruby", "a Podfile or podspec writes a list in a way that isn't followed");
+      code += `[${body.split(/\s+/).filter(Boolean).map((value) => rubyString(strings.push({ value, interpolated: false, command: false }) - 1)).join(", ")}]`;
+      at = end + 1;
+      continue;
+    }
+    if (/^<<(?:[~-]["'`]?\w|["'`]?[A-Z_])/.test(text.slice(at, at + 5)) || /^%[qQxrs]?[[({|!<]/.test(text.slice(at, at + 3))) {
       throw new ScopeUnclear("dynamic_ruby", "a Podfile or podspec writes text in a way that isn't followed");
     }
     const regex = ch === "/" && /(?:[(,=~|&!{;]|\b(?:if|when|and|or|unless))\s*$/.test(code.slice(-24));
