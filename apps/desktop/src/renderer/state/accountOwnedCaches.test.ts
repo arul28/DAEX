@@ -473,4 +473,158 @@ describe("persisted lane cache of another machine's copy", () => {
       win.ade = prevAde;
     }
   });
+
+  it("keeps forced catalog refreshes over later cached reads and concurrent provider refreshes, and preserves full descriptors and slash fallback on error", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    (await import("./accountScopedStorage")).accountScope();
+    publishAccountStatus(status("user-1"));
+
+    const catalogCache = await import("../components/shared/ModelPicker/runtimeCatalogCache");
+    const modelCatalog = await import("../components/shared/ModelPicker/modelCatalog");
+    const { fetchSharedRuntimeCatalog } = await import("../components/shared/ModelPicker/sharedCatalogFetch");
+    const slashCache = await import("../lib/agentChatSlashCommandsCache");
+
+    const makeCatalog = (tag: string, groupKeys: string[], extraModels?: Array<{ id: string; displayName: string; isAvailable: boolean; groupKey?: string }>) => ({
+      tag,
+      stale: false,
+      groups: groupKeys.map((key) => ({
+        key,
+        label: key,
+        providers: [{
+          key,
+          displayName: key,
+          modelCount: extraModels ? extraModels.length : 1,
+          subsections: [{
+            key: `${key}-sub`,
+            label: key,
+            models: extraModels ?? [{ id: `${key}-model-${tag}`, displayName: `${key} ${tag}`, isAvailable: true, groupKey: key }],
+          }],
+        }],
+      })),
+    } as unknown as import("../../shared/types").AgentChatModelCatalog);
+    const tagOf = (c: import("../../shared/types").AgentChatModelCatalog | null | undefined) => (c as { tag?: string } | null | undefined)?.tag;
+
+    const scopeKey = catalogCache.personalChatCatalogScopeKey("machine-refresh-race");
+    const win = window as unknown as {
+      ade?: {
+        personalChats?: { call?: unknown };
+        agentChat?: { slashCommands?: unknown };
+      };
+    };
+    const prevAde = win.ade;
+    const pendingReads: Array<{ mode: string; refreshProvider?: string; resolve: (c: import("../../shared/types").AgentChatModelCatalog) => void }> = [];
+    const projectSlashReads: Array<{ resolve: (v: import("../../shared/types").AgentChatSlashCommand[]) => void; reject: (e: Error) => void }> = [];
+    win.ade = {
+      personalChats: { call: () => Promise.resolve({}) },
+      agentChat: {
+        slashCommands: () => new Promise((resolve, reject) => {
+          projectSlashReads.push({ resolve, reject });
+        }),
+      },
+    };
+    const unregister = modelCatalog.registerPersonalCatalogReader(scopeKey, (args) => (
+      new Promise((resolve) => {
+        pendingReads.push({ mode: args.mode ?? "cached", refreshProvider: args.refreshProvider, resolve });
+      })
+    ));
+
+    try {
+      // 1) Provider force refresh started first, then picker reopens with a fast cached read:
+      //    cached read lands first, force refresh must NOT be dropped and marks provider fresh.
+      const pForceCodex = fetchSharedRuntimeCatalog({ scopeKey, mode: "force", refreshProvider: "codex" });
+      const pCached = fetchSharedRuntimeCatalog({ scopeKey, mode: "cached" });
+      expect(pendingReads).toHaveLength(2);
+      pendingReads[1]!.resolve(makeCatalog("cached-old", ["claude"]));
+      await pCached;
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("cached-old");
+      expect(catalogCache.runtimeCatalogProviderIsFresh("codex", undefined, scopeKey)).toBe(false);
+
+      pendingReads[0]!.resolve(makeCatalog("codex-refreshed", ["codex", "claude"]));
+      const rCodex = await pForceCodex;
+      expect(rCodex.status).toBe("ok");
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("codex-refreshed");
+      expect(catalogCache.runtimeCatalogProviderIsFresh("codex", undefined, scopeKey)).toBe(true);
+
+      // 2) Two concurrent provider refreshes finishing out of order: neither drops the other.
+      const pRefCodex = fetchSharedRuntimeCatalog({ scopeKey, mode: "force", refreshProvider: "codex" });
+      const pRefCopilot = fetchSharedRuntimeCatalog({ scopeKey, mode: "force", refreshProvider: "copilot" });
+      pendingReads[3]!.resolve(makeCatalog("copilot-done", ["codex", "copilot"]));
+      await pRefCopilot;
+      expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, scopeKey)).toBe(true);
+      pendingReads[2]!.resolve(makeCatalog("codex-done", ["codex", "copilot"]));
+      await pRefCodex;
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("codex-done");
+      expect(catalogCache.runtimeCatalogProviderIsFresh("codex", undefined, scopeKey)).toBe(true);
+
+      // 3) Full forced read (no refreshProvider) still blocks an older forced read,
+      //    and an older cached read still loses to a newer write.
+      const pOldForce = fetchSharedRuntimeCatalog({ scopeKey, mode: "force", refreshProvider: "codex" });
+      const pFullForce = fetchSharedRuntimeCatalog({ scopeKey, mode: "force" });
+      pendingReads[5]!.resolve(makeCatalog("full-fresh", ["codex", "claude"]));
+      await pFullForce;
+      pendingReads[4]!.resolve(makeCatalog("stale-codex-force", ["codex"]));
+      await pOldForce;
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("full-fresh");
+
+      const pOldCached = fetchSharedRuntimeCatalog({ scopeKey, mode: "cached" });
+      const pNewRefresh = fetchSharedRuntimeCatalog({ scopeKey, mode: "refresh-stale" });
+      pendingReads[7]!.resolve(makeCatalog("newer-refresh", ["claude"]));
+      await pNewRefresh;
+      pendingReads[6]!.resolve(makeCatalog("older-cached", ["claude"]));
+      await pOldCached;
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("newer-refresh");
+
+      // 4) Duplicate model IDs under a filtered picker must preserve the full unfiltered descriptor.
+      const dupCatalog = makeCatalog("dup", ["claude"], [
+        { id: "dup-model", displayName: "First Copy", isAvailable: true, groupKey: "claude" },
+        { id: "dup-model", displayName: "Second Copy", isAvailable: false, groupKey: "claude" },
+      ]);
+      const fullParse = modelCatalog.descriptorsFromAgentChatModelCatalog(dupCatalog, undefined, scopeKey);
+      expect(fullParse.models[0]?.displayName).toBe("Second Copy");
+      expect(catalogCache.peekRuntimeCatalogScopeDescriptors(scopeKey)?.get("dup-model")?.displayName).toBe("Second Copy");
+
+      const filteredAfterFull = modelCatalog.descriptorsFromAgentChatModelCatalog(
+        dupCatalog,
+        (m) => m.displayName === "First Copy",
+        scopeKey,
+      );
+      expect(filteredAfterFull.models.map((m) => m.displayName)).toEqual(["First Copy"]);
+      expect(filteredAfterFull.availableModelIds).toEqual(["dup-model"]);
+      expect(catalogCache.peekRuntimeCatalogScopeDescriptors(scopeKey)?.get("dup-model")?.displayName).toBe("Second Copy");
+
+      catalogCache.clearRuntimeCatalogScopeDescriptors();
+      const filteredFirst = modelCatalog.descriptorsFromAgentChatModelCatalog(
+        dupCatalog,
+        (m) => m.displayName === "First Copy",
+        scopeKey,
+      );
+      expect(filteredFirst.models.map((m) => m.displayName)).toEqual(["First Copy"]);
+      expect(filteredFirst.availableModelIds).toEqual(["dup-model"]);
+      expect(catalogCache.peekRuntimeCatalogScopeDescriptors(scopeKey)?.get("dup-model")?.displayName).toBe("Second Copy");
+
+      // 5) Project slash-command cache preserves last valid list on transient failure (expired for retry).
+      const pin = {
+        kind: "remote" as const,
+        key: "remote:t1:p1",
+        targetId: "t1",
+        runtimeName: "Mac Studio",
+        projectId: "p1",
+        rootPath: "/repo",
+        displayName: "repo",
+      };
+      const slashArgs = { sessionId: "sess-fallback", projectRoot: "/repo" };
+      const savedCmds = [{ name: "/review", description: "review" } as import("../../shared/types").AgentChatSlashCommand];
+      const p1 = slashCache.getAgentChatSlashCommandsCached(slashArgs, { pin, ttlMs: 1 });
+      projectSlashReads.shift()!.resolve(savedCmds);
+      expect(await p1).toEqual(savedCmds);
+      const p2 = slashCache.getAgentChatSlashCommandsCached(slashArgs, { pin, force: true });
+      projectSlashReads.shift()!.reject(new Error("offline"));
+      await expect(p2).rejects.toThrow("offline");
+      expect(slashCache.peekAgentChatSlashCommandsCache(slashArgs, pin)).toEqual(savedCmds);
+    } finally {
+      unregister();
+      win.ade = prevAde;
+    }
+  });
 });

@@ -15444,7 +15444,8 @@ function AgentChatPaneContent({
             && slashCommandsAppliedSeqRef.current === 0
             && requestSeq === slashCommandsRequestSeqRef.current
           ) {
-            setSdkSlashCommandsScoped(identity, scopeReadChatId, []);
+            const cachedFallback = peekScopedSlashCommandsCache(chatScope.modelCatalogScopeKey, scopeTargetKey);
+            setSdkSlashCommandsScoped(identity, scopeReadChatId, cachedFallback ?? []);
           }
         });
       return;
@@ -15500,7 +15501,8 @@ function AgentChatPaneContent({
           && slashCommandsAppliedSeqRef.current === 0
           && requestSeq === slashCommandsRequestSeqRef.current
         ) {
-          setSdkSlashCommandsScoped(identity, readChatId, []);
+          const cachedFallback = peekAgentChatSlashCommandsCache(args, pin);
+          setSdkSlashCommandsScoped(identity, readChatId, cachedFallback ?? []);
         }
       });
   }, [accountDropEpoch, chatScope, isBoundScopePane, isTileActive, laneId, modelId, projectRoot, selectedSessionId, selectedSessionModelId, sessionProvider, setSdkSlashCommandsScoped, slashCommandsIdentity]);

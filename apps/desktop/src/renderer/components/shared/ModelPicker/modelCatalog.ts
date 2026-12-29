@@ -525,7 +525,8 @@ export function descriptorsFromAgentChatModelCatalog(
   if (!catalog) return { models: [], availableModelIds: [] };
   const generation = modelRegistryGeneration();
   const memo = peekRuntimeCatalogScopeParse(scopeKey);
-  if (memo && memo.catalog === catalog && memo.registryGeneration === generation) {
+  const memoMatches = Boolean(memo && memo.catalog === catalog && memo.registryGeneration === generation);
+  if (memoMatches && memo) {
     // Keep the scope's descriptor map in step with the memo. Both are dropped
     // together, so once populated we avoid re-inserting every descriptor on
     // every remount.
@@ -554,6 +555,10 @@ export function descriptorsFromAgentChatModelCatalog(
   const available = new Set<string>();
   let hasDuplicateModelIds = false;
   const scopedDescriptors = runtimeCatalogScopeDescriptors(scopeKey);
+  // Populate the shared unfiltered descriptor map only when there is no filter
+  // or no saved unfiltered parse yet, and always before filtering so a filtered
+  // duplicate-ID pass never overwrites the full descriptor with an earlier copy.
+  const writeScopedDescriptors = !filter || !memoMatches || scopedDescriptors.size === 0;
   for (const group of catalog.groups ?? []) {
     for (const provider of group.providers ?? []) {
       for (const subsection of provider.subsections ?? []) {
@@ -641,10 +646,10 @@ export function descriptorsFromAgentChatModelCatalog(
               : {}),
             ...(model.credentialId && subsection.label ? { credentialLabel: subsection.label } : {}),
           };
+          if (writeScopedDescriptors) scopedDescriptors.set(descriptor.id, descriptor);
           if (filter && !filter(descriptor)) continue;
           if (merged.has(descriptor.id)) hasDuplicateModelIds = true;
           merged.set(descriptor.id, descriptor);
-          scopedDescriptors.set(descriptor.id, descriptor);
           if (model.isAvailable) available.add(descriptor.id);
         }
       }

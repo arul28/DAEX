@@ -7553,12 +7553,16 @@ function AgentChatMessageListMain({
     () => lastMeasuredListRootBoxPx,
   );
   const [columnWidthPx, setColumnWidthPx] = useState<number>(() => (
-    collapseCacheState.cache.geometry?.width || lastMeasuredColumnWidthPx
+    lastMeasuredColumnWidthPx || collapseCacheState.cache.geometry?.width || 0
   ));
   const listRootBoxPxRef = useRef(listRootBoxPx);
   listRootBoxPxRef.current = listRootBoxPx;
   const columnWidthPxRef = useRef(columnWidthPx);
   columnWidthPxRef.current = columnWidthPx;
+  // True only after `applyContentColumnWidth` has observed this mounted pane's
+  // real DOM column width. Prevents seeded/cached widths from bypassing stale
+  // off-screen height discard or first-fill measurement after a resize.
+  const columnWidthMeasuredRef = useRef(false);
   // Track the single pending rAF handle for scroll-to-bottom writes so we
   // coalesce every source (ResizeObserver, stick-flip effect, jump button)
   // into at most one scrollTop assignment per frame.
@@ -7734,6 +7738,8 @@ function AgentChatMessageListMain({
   // that left are pruned against the current keys below.
   // Copy on mount so a second pane can measure the same chat independently.
   const fontSize = useAppStore((state) => state.chatFontSizePx);
+  const fontSizeRef = useRef(fontSize);
+  fontSizeRef.current = fontSize;
   const [seed] = useState(() => {
     const geometry = collapseCacheState.cache.events === events ? collapseCacheState.cache.geometry : undefined;
     const matches = geometry && geometry.gap === timelineRowGapPx && geometry.fontSize === fontSize;
@@ -8116,7 +8122,7 @@ function AgentChatMessageListMain({
   // must only receive rows actually measured under the new layout.
   const reusableGeometry = useRef<TranscriptCollapseCache["geometry"]>(undefined);
   useLayoutEffect(() => {
-    if (columnWidthPx <= 0) return;
+    if (!columnWidthMeasuredRef.current || columnWidthPx <= 0) return;
     const prior = reusableGeometry.current;
     if (!prior || prior.width !== columnWidthPx || prior.fontSize !== fontSize || prior.gap !== timelineRowGapPx) {
       reusableGeometry.current = {
@@ -9401,7 +9407,7 @@ function AgentChatMessageListMain({
   const estimateColumnWidthPx = columnWidthPx > 0 ? columnWidthPx : seed.width ?? ESTIMATE_DEFAULT_COLUMN_WIDTH_PX;
   const heightsWidthRef = useRef(seed.width);
   const firstMeasurements = useRef<Set<string> | null>(null);
-  if (columnWidthPx > 0 && heightsWidthRef.current != null) {
+  if (columnWidthMeasuredRef.current && columnWidthPx > 0 && heightsWidthRef.current != null) {
     // The first layout already measured the mounted rows at this width.
     // Discard only the off-screen guesses copied from a different pane.
     if (movedByAPixel(heightsWidthRef.current, columnWidthPx)) {
@@ -9868,7 +9874,32 @@ function AgentChatMessageListMain({
   const applyContentColumnWidth = useCallback((width: number) => {
     // No box (the tools pane covers the chat at full size) is not a new width.
     if (width <= 0) return;
+    const wasMeasured = columnWidthMeasuredRef.current;
+    columnWidthMeasuredRef.current = true;
     lastMeasuredColumnWidthPx = width;
+    const widthChangedFromSeed = movedByAPixel(columnWidthPxRef.current, width);
+    if (!wasMeasured && heightsWidthRef.current != null) {
+      if (movedByAPixel(heightsWidthRef.current, width)) {
+        for (const key of measuredHeights.current.keys()) {
+          if (!firstMeasurements.current?.has(key)) measuredHeights.current.delete(key);
+        }
+        measuredHeightsVersionRef.current += 1;
+        if (!widthChangedFromSeed) setMeasurementTick((value) => value + 1);
+      }
+      heightsWidthRef.current = undefined;
+      firstMeasurements.current = null;
+    }
+    if (!wasMeasured && !widthChangedFromSeed && !reusableGeometry.current) {
+      reusableGeometry.current = {
+        width,
+        fontSize: fontSizeRef.current,
+        gap: timelineRowGapPxRef.current,
+        heights: measuredHeights.current,
+      };
+      if (collapseCacheStateRef.current) {
+        collapseCacheStateRef.current.cache.geometry = reusableGeometry.current;
+      }
+    }
     setColumnWidthPx((current) => (movedByAPixel(current, width) ? width : current));
   }, []);
 
@@ -10059,7 +10090,7 @@ function AgentChatMessageListMain({
       unparkFrame = requestAnimationFrame(() => {
         unparkFrame = 0;
         if (isInParkedSurface(wrapper)) return;
-        if (!skippedWhileParked && !stickToBottomRef.current) return;
+        if (!skippedWhileParked && columnWidthMeasuredRef.current && !stickToBottomRef.current) return;
         skippedWhileParked = false;
         applyContentResize();
       });
@@ -10828,11 +10859,13 @@ function AgentChatMessageListMain({
     }
     if (endIndex <= startIndex || windowContainerHeight <= 0) return;
     const column = mountedRowsRef.current;
-    // When every mounted row already has a measured height from the same column
-    // width (and none is a previously-expanded fold/card that may remount
-    // collapsed), skip forcing a synchronous layout here; MeasuredEventRow's
-    // ResizeObserver still reconciles any height drift right after paint.
-    let allMeasuredAtSameWidth = seed.width != null && !movedByAPixel(seed.width, estimateColumnWidthPx);
+    // When this mounted pane's column width has actually been measured and
+    // matches the cached heights (and no mounted row is a previously-expanded
+    // fold/card that may remount collapsed), skip forcing a synchronous layout
+    // here; MeasuredEventRow's ResizeObserver still reconciles any drift.
+    let allMeasuredAtSameWidth = columnWidthMeasuredRef.current
+      && seed.width != null
+      && !movedByAPixel(seed.width, estimateColumnWidthPx);
     if (allMeasuredAtSameWidth) {
       for (let index = startIndex; index < endIndex; index += 1) {
         const key = groupedRowKeys[index];

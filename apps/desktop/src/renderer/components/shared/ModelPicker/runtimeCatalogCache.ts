@@ -122,10 +122,12 @@ type RuntimeCatalogScopeState = {
   // join it.
   invalidationGeneration: number;
   // Monotonic read ordering across concurrent or unmounted readers of the same
-  // bucket: an older read finishing after a newer read wrote must not roll the
-  // bucket back to stale data.
+  // bucket: older non-force reads never roll back a newer write, and only a
+  // full forced read (no `refreshProvider`) blocks older forced reads so a
+  // quick cached read or concurrent provider refresh cannot drop a refresh.
   nextReadSeq: number;
   appliedReadSeq: number;
+  appliedFullForceReadSeq: number;
 };
 
 // Scopes are bounded by the project bindings a window has open, so this cap is
@@ -275,6 +277,7 @@ function runtimeCatalogScope(scopeKey: string): RuntimeCatalogScopeState {
     invalidationGeneration: 0,
     nextReadSeq: 0,
     appliedReadSeq: 0,
+    appliedFullForceReadSeq: 0,
   };
   runtimeCatalogScopes.set(scopeKey, created);
   return created;
@@ -518,8 +521,12 @@ export function rememberRuntimeCatalog(
     // bucket (and its `invalidated` mark) as it is.
     return scope.catalog ?? catalog;
   }
-  if (args.readSeq !== undefined && args.readSeq < scope.appliedReadSeq) {
-    // A newer read already landed in this bucket: never roll back to an older response.
+  const blockingReadSeq = args.mode === "force"
+    ? scope.appliedFullForceReadSeq
+    : scope.appliedReadSeq;
+  if (args.readSeq !== undefined && args.readSeq < blockingReadSeq) {
+    // A newer authoritative read already landed in this bucket: never roll back
+    // to an older response.
     return scope.catalog ?? catalog;
   }
   if (args.mode === "cached" && scope.catalog) {
@@ -535,8 +542,18 @@ export function rememberRuntimeCatalog(
   }
 
   scope.catalog = catalog;
-  if (args.readSeq !== undefined && args.readSeq > scope.appliedReadSeq) {
-    scope.appliedReadSeq = args.readSeq;
+  if (args.readSeq !== undefined) {
+    if (args.readSeq > scope.appliedReadSeq) {
+      scope.appliedReadSeq = args.readSeq;
+    }
+    if (
+      args.mode === "force"
+      && !args.refreshProvider
+      && catalog.stale !== true
+      && args.readSeq > scope.appliedFullForceReadSeq
+    ) {
+      scope.appliedFullForceReadSeq = args.readSeq;
+    }
   }
   // A cached read, or a host answer it flags stale, can be the very list the
   // invalidation was about, so only a fresh answer clears the mark.

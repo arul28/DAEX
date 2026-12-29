@@ -185,6 +185,7 @@ export function usePersonalChatPaneScope(
       });
       setCatalogState({ scopeKey, dropEpoch: dropEpochAtStart, catalog: next });
       if (next.stale === true || !agentChatModelCatalogHasAvailableModels(next)) {
+        const forceReadSeq = beginRuntimeCatalogRead(scopeKey);
         next = await readCatalog("force");
         if (current()) {
           next = rememberRuntimeCatalog(next, {
@@ -192,7 +193,7 @@ export function usePersonalChatPaneScope(
             scopeKey,
             scopeSerial,
             invalidationGeneration,
-            readSeq,
+            readSeq: forceReadSeq,
           });
           setCatalogState({ scopeKey, dropEpoch: dropEpochAtStart, catalog: next });
         }

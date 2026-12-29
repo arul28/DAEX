@@ -75,9 +75,14 @@ export async function getAgentChatSlashCommandsCached(
     }
   }
   const cached = slashCommandCache.get(key);
+  const stamp = accountReadStamp();
 
   const promise = window.ade.agentChat.slashCommands(args, pin).then((value) => {
     const current = slashCommandCache.get(key);
+    if (!isAccountReadCurrent(stamp)) {
+      if (current?.promise === promise) slashCommandCache.delete(key);
+      return value;
+    }
     if (current?.promise === promise) {
       slashCommandCache.set(key, {
         value,
@@ -87,7 +92,16 @@ export async function getAgentChatSlashCommandsCached(
     return value;
   }).catch((error) => {
     const current = slashCommandCache.get(key);
-    if (current?.promise === promise) slashCommandCache.delete(key);
+    if (current?.promise === promise) {
+      if (current.value !== undefined && isAccountReadCurrent(stamp)) {
+        slashCommandCache.set(key, {
+          value: current.value,
+          expiresAt: 0,
+        });
+      } else {
+        slashCommandCache.delete(key);
+      }
+    }
     throw error;
   });
 
