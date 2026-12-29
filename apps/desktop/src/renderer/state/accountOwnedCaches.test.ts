@@ -20,6 +20,34 @@ afterEach(() => {
 });
 
 describe("caches of another machine's data", () => {
+  it("drops queued personal messages across account changes and rejects late replies for the same chat", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    const { accountReadStamp } = await import("./accountScopedStorage");
+    const { addOutgoingMessage, outgoingMessagesOf, patchOutgoingMessage } = await import("../components/chat/outgoingMessages");
+    const message = {
+      clientSendId: "first", sessionId: "shared-id", timestamp: new Date().toISOString(),
+      personalAccount: accountReadStamp(), text: "first draft", attachments: [], contextAttachments: [],
+      turnId: null, place: "queue" as const, state: "sending" as const, takenBackBy: null, steerId: null,
+    };
+    addOutgoingMessage(message);
+    publishAccountStatus(status("user-a"));
+    expect(outgoingMessagesOf(message.sessionId)).toEqual([message]);
+    publishAccountStatus(status("user-b"));
+    expect(outgoingMessagesOf(message.sessionId)).toHaveLength(0);
+    const next = { ...message, personalAccount: accountReadStamp(), clientSendId: "second", text: "second draft" };
+    addOutgoingMessage(next);
+    addOutgoingMessage({ ...message, state: "sent" });
+    patchOutgoingMessage(message.sessionId, message.clientSendId, { state: "sent" });
+    expect(outgoingMessagesOf(message.sessionId)).toEqual([next]);
+    addOutgoingMessage({ ...message, personalAccount: null, sessionId: "work" });
+    publishAccountStatus(status(null));
+    publishAccountStatus(status("user-a"));
+    addOutgoingMessage(message);
+    expect(outgoingMessagesOf(message.sessionId)).toHaveLength(0);
+    expect(outgoingMessagesOf("work")).toHaveLength(1);
+  });
+
   it.each([
     { name: "the first answer at launch drops nothing", steps: [status("user-a")], drops: 0 },
     { name: "another account drops every cache once", steps: [status("user-a"), status("user-b")], drops: 1 },

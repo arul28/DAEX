@@ -216,9 +216,13 @@ clears the original prompt only if it is still unchanged. A transfer can
 change a file's path without changing the draft. Editing a file or typing
 a new prompt keeps the draft. Switching accounts cancels pending delivery
 before dispatch, including messages waiting behind a send in an existing
-chat. A request already sent can still finish. If a first message is accepted
-after an account change, only the unchanged draft record saved at dispatch
-can be removed. The reply leaves the current account's composer alone.
+chat. Pending personal messages leave the queue display when the account
+changes. A delayed save from the previous account cannot overwrite a new
+edit. A request already sent can still finish. When the first message is
+accepted, the window can clear the draft saved at dispatch and any unchanged
+copies it saved while reopening that draft. It also clears older compatibility
+copies that stayed unchanged during the send. A reply after an account change
+leaves the current account's composer alone.
 
 The Chats tab is machine-level: `personalChatsTabOpen` (session-only) holds its
 existence, the route its active state. The page reopens the last open chat per

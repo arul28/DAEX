@@ -5047,7 +5047,16 @@ type PersonalFirstSend = {
   account: AccountReadStamp;
   sent: UnsentSendRestore;
   files: Set<string>;
+  /**
+   * From dispatch until the send settles: this window's latest saved record of
+   * the draft, one for each storage key (null: none yet). Reopening a draft
+   * saves it under every key, with another field order and time
+   * (`writeComposerDraftSnapshot` follows that).
+   */
+  saved?: Map<string, string | null>;
 };
+/** What a box still shows of a draft that was sent, and that no save may bring back. */
+type RetiredPersonalDraft = Pick<PersonalFirstSend, "storageKey" | "sent" | "files">;
 const personalFirstSends = new Map<string, PersonalFirstSend>();
 const personalDraftSentListeners = new Set<(send: PersonalFirstSend) => void>();
 
@@ -5184,7 +5193,19 @@ function writeComposerDraftSnapshot(storageKey: string, snapshot: ComposerDraftS
     // Saved with the very list it numbers, so a restore can point every token
     // back at its own attachment (`normalizeStoredDraftAttachmentList`).
     const attachmentOrdinalIds = buildAttachmentOrdinalIds(snapshot.attachments, snapshot.attachmentDraftIds);
-    window.localStorage.setItem(storageKey, JSON.stringify(stripComposerDraftScreenshots({ ...snapshot, attachmentOrdinalIds })));
+    const stored = stripComposerDraftScreenshots({ ...snapshot, attachmentOrdinalIds });
+    const raw = JSON.stringify(stored);
+    // An edit ends the first send's entry, so a save of the same content over
+    // this window's own record is still the draft that was sent. Over another
+    // window's record it is not: that one is left to its own window.
+    const send = personalFirstSends.size
+      ? [...personalFirstSends.values()].find((entry) => entry.saved?.has(storageKey))
+      : undefined;
+    const sameDraft = send?.saved != null
+      && window.localStorage.getItem(storageKey) === send.saved.get(storageKey)
+      && storedDraftIsSent(stored, send.sent, send.files);
+    window.localStorage.setItem(storageKey, raw);
+    if (sameDraft) send?.saved?.set(storageKey, raw);
     return true;
   } catch {
     return false;
@@ -6423,6 +6444,13 @@ function AgentChatPaneContent({
   // while a send awaited, so they must never be two different empty lists.
   const attachmentsRef = useRef<AgentChatFileRef[]>(attachments);
   const attachmentDraftIdsRef = useRef<string[]>([]);
+  /**
+   * Set when another account's first message was accepted while this box still
+   * showed it, unedited. The box keeps it, but the saved copy is gone, and a
+   * save of the same content is dropped (`isRetiredPersonalDraft`). Any edit,
+   * another saved draft or a new send ends it.
+   */
+  const retiredPersonalDraftRef = useRef<RetiredPersonalDraft | null>(null);
   // The same ids, rendered: the composer keys its inline chips by them.
   const [attachmentDraftIds, setAttachmentDraftIdsState] = useState<string[]>([]);
   const publishAttachmentDraftIds = useCallback((ids: string[]) => {
@@ -6437,8 +6465,10 @@ function AgentChatPaneContent({
     const next = typeof update === "function" ? update(current) : update;
     if (next === current) return;
     // A replacement at the same path can inherit its predecessor's id below.
-    if (personalFirstSends.size && next.length && next.some((file, i) => current[i] !== file)) {
+    if ((personalFirstSends.size || retiredPersonalDraftRef.current)
+      && next.length && next.some((file, i) => current[i] !== file)) {
       personalFirstSends.delete(composerDraftStorageKeyRef.current);
+      retiredPersonalDraftRef.current = null;
     }
     attachmentDraftIdsRef.current = reconcileDraftAttachmentIds(
       current,
@@ -6458,9 +6488,10 @@ function AgentChatPaneContent({
     }
     // Hydration starts with no files. Once loaded, only a machine transfer
     // may replace one without making this a different draft revision.
-    if (personalFirstSends.size && source !== "transfer"
+    if ((personalFirstSends.size || retiredPersonalDraftRef.current) && source !== "transfer"
       && attachmentsRef.current.some((file, i) => next[i] !== file)) {
       personalFirstSends.delete(composerDraftStorageKeyRef.current);
+      retiredPersonalDraftRef.current = null;
     }
     attachmentsRef.current = next;
     const used = new Set<string>();
@@ -6587,6 +6618,14 @@ function AgentChatPaneContent({
       && send.files.has(personalDraftFiles(current, ids, draftAttachmentOwnerBindingRef.current))) {
       send.files.add(personalDraftFiles(next, ids, target));
     }
+    const retired = retiredPersonalDraftRef.current;
+    if (retired && target) {
+      const currentFiles = personalDraftFiles(current, ids, draftAttachmentOwnerBindingRef.current);
+      if (retired.files.has(currentFiles)) {
+        // A save queued before the move still names the old paths.
+        retired.files = new Set([currentFiles, personalDraftFiles(next, ids, target)]);
+      }
+    }
     setAttachmentsWithIds(next, ids, "transfer");
   }, [setAttachmentsWithIds]);
   /**
@@ -6631,6 +6670,7 @@ function AgentChatPaneContent({
   const composerDraftWriteTimerRef = useRef<number | null>(null);
   const pendingComposerDraftWriteRef = useRef<{
     storageKey: string;
+    personalAccount: AccountReadStamp | null;
     companionStateKey: string;
     text: string;
     editedAtMs: number;
@@ -8418,7 +8458,10 @@ function AgentChatPaneContent({
       updateSubmittedDraftTextEdit(null);
     }
     // Typing the same prompt again makes a new draft, even if its final text matches.
-    if (personalFirstSends.size && value !== draftStore.get()) personalFirstSends.delete(composerDraftStorageKeyRef.current);
+    if (value !== draftStore.get()) {
+      personalFirstSends.delete(composerDraftStorageKeyRef.current);
+      retiredPersonalDraftRef.current = null;
+    }
     // Words that a put-back brought stay the send's own when only the box rewrote them.
     if (!fromBox || draftStore.get() === lastUserDraftTextRef.current) lastUserDraftTextRef.current = value;
     setDraft(value);
@@ -17487,6 +17530,15 @@ function AgentChatPaneContent({
     opencodePermissionMode,
   ]);
 
+  /** Whether a queued save holds only a draft that was already sent. Changed content is a new draft: it is saved, and the old one let go. */
+  const isRetiredPersonalDraft = useCallback((storageKey: string, snapshot: ComposerDraftStorageSnapshot): boolean => {
+    const retired = retiredPersonalDraftRef.current;
+    if (retired?.storageKey !== storageKey) return false;
+    if (storedDraftIsSent(snapshot, retired.sent, retired.files)) return true;
+    retiredPersonalDraftRef.current = null;
+    return false;
+  }, []);
+
   const flushPendingComposerDraftWrite = useCallback(() => {
     if (composerDraftWriteTimerRef.current != null) {
       window.clearTimeout(composerDraftWriteTimerRef.current);
@@ -17494,15 +17546,17 @@ function AgentChatPaneContent({
     }
     const pending = pendingComposerDraftWriteRef.current;
     pendingComposerDraftWriteRef.current = null;
-    if (!pending) return;
+    // The old pane can unmount (or its debounce can fire) after another
+    // account has started composing under the same session key.
+    if (!pending || (pending.personalAccount && !isAccountReadCurrent(pending.personalAccount))) return;
     const snapshot = resolveQueuedDraftSnapshot(pending, sentDraftItemsClearRef.current);
     rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
     // Two panes on one chat flush in mount order at Quit, not in edit order:
     // the one that holds the older edit does not overwrite the newer one.
-    if (!storedComposerDraftIsNewer(pending.storageKey, snapshot)) {
+    if (!isRetiredPersonalDraft(pending.storageKey, snapshot) && !storedComposerDraftIsNewer(pending.storageKey, snapshot)) {
       writeComposerDraftSnapshot(pending.storageKey, snapshot);
     }
-  }, []);
+  }, [isRetiredPersonalDraft]);
 
   useEffect(() => {
     return () => {
@@ -17850,6 +17904,7 @@ function AgentChatPaneContent({
     composerDraftHydratingRef.current = true;
     composerDraftHydratingTextRef.current = saved?.text ?? null;
     if (saved) {
+      retiredPersonalDraftRef.current = null;
       for (const storageKey of composerDraftStorageKeyValues) {
         writeComposerDraftSnapshot(storageKey, saved);
       }
@@ -18160,7 +18215,7 @@ function AgentChatPaneContent({
     if (!keepsOwnLaunchMemory || selectedSessionId) return;
     const onSent = (send: PersonalFirstSend) => {
       const latest = latestComposerDraftSnapshotRef.current;
-      if (latest?.storageKey !== send.storageKey || !isAccountReadCurrent(send.account)) return;
+      if (latest?.storageKey !== send.storageKey) return;
       const live = {
         ...latest.snapshot,
         attachments: attachmentsRef.current,
@@ -18168,6 +18223,12 @@ function AgentChatPaneContent({
         attachmentOwnerBinding: draftAttachmentOwnerBindingRef.current,
       };
       if (!storedDraftIsSent(live, send.sent, send.files)) return;
+      if (!isAccountReadCurrent(send.account)) {
+        // Another account's box is left as it is. Only its saves of this
+        // draft stop, until it is edited.
+        retiredPersonalDraftRef.current = { storageKey: send.storageKey, sent: live, files: new Set(send.files) };
+        return;
+      }
       // A synchronous unmount can flush the old render's queued files even
       // after setDraft has scheduled a save of the empty text.
       sentDraftItemsClearRef.current = {
@@ -18212,6 +18273,7 @@ function AgentChatPaneContent({
     rememberDraftText(draftsPerSessionRef.current, companionStateKey, draft);
     pendingComposerDraftWriteRef.current = {
       storageKey: composerDraftStorageKeyValue,
+      personalAccount: keepsOwnLaunchMemory ? accountReadStamp() : null,
       companionStateKey,
       text: draft,
       editedAtMs: Date.now(),
@@ -18222,20 +18284,11 @@ function AgentChatPaneContent({
     if (composerDraftWriteTimerRef.current != null) {
       window.clearTimeout(composerDraftWriteTimerRef.current);
     }
-    composerDraftWriteTimerRef.current = window.setTimeout(() => {
-      const pending = pendingComposerDraftWriteRef.current;
-      pendingComposerDraftWriteRef.current = null;
-      composerDraftWriteTimerRef.current = null;
-      if (pending) {
-        const snapshot = resolveQueuedDraftSnapshot(pending, sentDraftItemsClearRef.current);
-        rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
-        writeComposerDraftSnapshot(pending.storageKey, snapshot);
-      }
-    }, COMPOSER_DRAFT_WRITE_DEBOUNCE_MS);
+    composerDraftWriteTimerRef.current = window.setTimeout(flushPendingComposerDraftWrite, COMPOSER_DRAFT_WRITE_DEBOUNCE_MS);
     };
     save();
     return draftStore.subscribe(save);
-  }, [companionStateKey, composerDraftStorageKeyValue, draftStore, snapshotWithDraftText]);
+  }, [companionStateKey, composerDraftStorageKeyValue, draftStore, flushPendingComposerDraftWrite, keepsOwnLaunchMemory, snapshotWithDraftText]);
 
   useEffect(() => {
     if (!parallelChatMode) return;
@@ -23975,6 +24028,7 @@ function AgentChatPaneContent({
     noteRowsBeforeSend(sendId, rowsBefore);
     const outgoingMessage = (patch: Partial<OutgoingMessage> = {}): OutgoingMessage => ({
       clientSendId: sendId,
+      personalAccount: personalAccountAtEnter,
       sessionId: selectedSessionId ?? "",
       timestamp: optimisticTimestamp ?? new Date().toISOString(),
       place: outgoingPlace({
@@ -24046,7 +24100,16 @@ function AgentChatPaneContent({
     } : null;
     try {
       if (accountChanged()) return null;
-      if (firstSend) personalFirstSends.set(firstSend.storageKey, firstSend);
+      if (firstSend) {
+        personalFirstSends.set(firstSend.storageKey, firstSend);
+        // Sent again by hand, a retired draft is this account's message: it
+        // is saved like any other until its own send is accepted.
+        const latest = latestComposerDraftSnapshotRef.current;
+        if (retiredPersonalDraftRef.current?.storageKey === firstSend.storageKey) {
+          retiredPersonalDraftRef.current = null;
+          if (latest?.storageKey === firstSend.storageKey) writeComposerDraftSnapshot(latest.storageKey, latest.snapshot);
+        }
+      }
       // Behind the chat's earlier messages, before anything of this one
       // changes the chat: its model pick is not theirs. They may have started a turn.
       if (sendTurn) await sendTurn.turn;
@@ -24358,9 +24421,9 @@ function AgentChatPaneContent({
         await noteFreeModelChatSend(sessionId);
       };
       // Personal drafts share a storage key across sign-ins. If the reply
-      // arrives after sign-out, only the exact record present at dispatch
-      // (including its edit timestamp) can belong to this send.
-      const savedAtDispatch = firstSend ? new Map<string, string>() : null;
+      // arrives after sign-out, only the exact record present at dispatch, or
+      // this window's own save of that same unedited draft over it, can belong
+      // to this send (`PersonalFirstSend.saved`).
       /**
        * Asked right before the call that sends the message. Until then a window that closes puts the
        * words back in the chat's draft; from here on the chat has them. False: they already went back.
@@ -24369,12 +24432,11 @@ function AgentChatPaneContent({
       // promise here would let an account change through before send or steer.
       const leavesWindowNow = (): boolean => {
         if (accountChanged() || backInDraft || takenBackBy()) return false;
-        if (savedAtDispatch) {
-          savedAtDispatch.clear();
+        if (firstSend) {
+          firstSend.saved = new Map();
           for (const key of composerDraftStorageKeyValues) {
             try {
-              const saved = window.localStorage.getItem(key);
-              if (saved) savedAtDispatch.set(key, saved);
+              firstSend.saved.set(key, window.localStorage.getItem(key));
             } catch { /* unavailable storage cannot be retired */ }
           }
         }
@@ -24518,21 +24580,39 @@ function AgentChatPaneContent({
       } else {
         await sendMessageOrSteerIfBusy();
       }
-      if (accountChanged()) {
-        // Never update the new account's pane, history or in-memory draft.
-        // A confirmed delivery can still retire its unchanged saved copy.
-        if (firstSend && savedAtDispatch && (sentAsTurn || steerResult)
-          && steerResult?.reason !== "queue_full" && steerResult?.recorded !== false
-          && !takenBackBy() && !backInDraft && personalFirstSends.get(firstSend.storageKey) === firstSend) {
-          for (const [key, raw] of savedAtDispatch) {
-            try {
-              const saved = normalizeStoredComposerDraft(JSON.parse(raw), initialNativeControls);
-              if (storedDraftIsSent(saved, firstSend.sent, firstSend.files) && window.localStorage.getItem(key) === raw) {
-                window.localStorage.removeItem(key);
-              }
-            } catch { /* keep unreadable drafts */ }
+      const retireFirstDraft = (send: PersonalFirstSend) => {
+        if (!send.saved || personalFirstSends.get(send.storageKey) !== send) return;
+        // The primary key comes first. Hydration mirrors it to the old chat
+        // and CLI keys, but typing updates only the primary. Leaving an older
+        // mirror behind would reopen the previous revision after a send.
+        let retiredAt: number | null = null;
+        for (const [key, raw] of send.saved) {
+          if (raw == null) continue;
+          try {
+            if (window.localStorage.getItem(key) !== raw) continue;
+            const saved = normalizeStoredComposerDraft(JSON.parse(raw), initialNativeControls);
+            if (!saved) continue;
+            const savedAt = Date.parse(saved.updatedAt);
+            const olderMirror = key !== send.storageKey && retiredAt != null && savedAt < retiredAt;
+            if (!olderMirror && !storedDraftIsSent(saved, send.sent, send.files)) continue;
+            window.localStorage.removeItem(key);
+            if (key === send.storageKey) retiredAt = savedAt;
+          } catch { /* keep unreadable drafts */ }
+        }
+        if (!accountChanged()) draftsPerSessionRef.current.delete(personalDraftKey);
+        else if (retiredAt == null) return;
+        // A local pane failing to clear cannot turn an accepted message into
+        // an apparent send failure and invite a duplicate retry.
+        for (const onSent of personalDraftSentListeners) {
+          try { onSent(send); } catch (error) {
+            captureError(error, { level: "warning", handled: true, fingerprint: ["personal-chat", "clear-sent-draft"] });
           }
         }
+      };
+      if (accountChanged()) {
+        if (firstSend && (sentAsTurn || steerResult)
+          && steerResult?.reason !== "queue_full" && steerResult?.recorded !== false
+          && !takenBackBy() && !backInDraft) retireFirstDraft(firstSend);
         return null;
       }
       if (!steerResult && !sentAsTurn) {
@@ -24624,22 +24704,7 @@ function AgentChatPaneContent({
       }
       // Creating A's chat isn't acceptance. Only a successful delivery can
       // retire the shared draft that B may already have loaded and moved.
-      if (firstSend && !takenBack && !backInDraft && steerResult?.recorded !== false
-        && personalFirstSends.get(firstSend.storageKey) === firstSend
-        && !accountChanged()) {
-        for (const key of composerDraftStorageKeyValues) {
-          if (!storedDraftIsSent(readComposerDraftSnapshot(key, initialNativeControls), firstSend.sent, firstSend.files)) continue;
-          try { window.localStorage.removeItem(key); } catch { /* storage unavailable */ }
-        }
-        draftsPerSessionRef.current.delete(personalDraftKey);
-        // A local pane failing to clear cannot turn an accepted message into
-        // an apparent send failure and invite a duplicate retry.
-        for (const onSent of personalDraftSentListeners) {
-          try { onSent(firstSend); } catch (error) {
-            captureError(error, { level: "warning", handled: true, fingerprint: ["personal-chat", "clear-sent-draft"] });
-          }
-        }
-      }
+      if (firstSend && !takenBack && !backInDraft && steerResult?.recorded !== false) retireFirstDraft(firstSend);
       commitSendingComments();
       sentPromptHistory.record(text);
       if (!firstSend || (paneMountedRef.current && !accountChanged())) {
@@ -24960,8 +25025,9 @@ function AgentChatPaneContent({
         void refreshAvailableModels().catch(() => {});
       }
     } finally {
-      if (firstSend && personalFirstSends.get(firstSend.storageKey) === firstSend) {
-        personalFirstSends.delete(firstSend.storageKey);
+      if (firstSend) {
+        if (personalFirstSends.get(firstSend.storageKey) === firstSend) personalFirstSends.delete(firstSend.storageKey);
+        firstSend.saved = undefined;
       }
       if (!sendInDoubt) sendingComments?.restore();
       cloudWake?.settle();
