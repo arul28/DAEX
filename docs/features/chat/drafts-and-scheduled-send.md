@@ -72,6 +72,12 @@ SQLite connection; only the caller whose delete removed the row fills a
 composer. This stops the sequential two-machine case. Two simultaneous clicks
 on two machines are settled by CRR convergence afterwards.
 
+If the computer deletes a draft but the reply never arrives, desktop and
+Web keep the last version shown in that chat, including its image references.
+Check **Unsaved edits** before making a new copy. DAEX checks the list when
+it can and never repeats the claim automatically. Edits made elsewhere after
+the last list read may be absent from this copy.
+
 If the composer changes during Open, the desktop and web clients try to
 put the claimed draft back once, without scheduling it. If the host cannot
 confirm the text and images, the pane keeps the text and image references
