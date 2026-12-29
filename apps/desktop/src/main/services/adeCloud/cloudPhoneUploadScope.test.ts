@@ -114,13 +114,15 @@ describe("resolveUploadScope: what an app uses goes up at its own path", () => {
       "apps/ios/App/Info.plist": "<plist/>",
       "apps/desktop/src/shared/toolLogos.json": "{}",
       "apps/desktop/src/main.ts": "",
-      "scripts/validate-token.sh": '#!/bin/sh\n. "$(cd "$(dirname "$0")" && pwd)/lib/common.sh"\ncase "$1" in *..*|""|*/*) exit 1 ;; esac\n',
+      "scripts/validate-token.sh": '#!/bin/sh\n. "$(cd "$(dirname "$0")" && pwd)/lib/common.sh"\ncase "$1" in *..*|""|*/*) exit 1 ;; esac\ncase "$2" in\n  https://*) ;;\n  a/b|(c/d) case "$3" in x/y) cat "$(dirname "$0")/named.txt" ;; esac ;;\n  *) exit 1\nesac\ncat "$(dirname "$0")/after.txt"\n',
       "scripts/lib/common.sh": "x=1\n",
+      "scripts/named.txt": "",
+      "scripts/after.txt": "",
       "scripts/release.sh": "",
       "package.json": "{}",
       "package-lock.json": "{}",
     };
-    expect(await outside(files)).toEqual(["apps/desktop/src/shared/toolLogos.json", "package-lock.json", "package.json", "scripts/lib/common.sh", "scripts/validate-token.sh"]);
+    expect(await outside(files)).toEqual(["apps/desktop/src/shared/toolLogos.json", "package-lock.json", "package.json", "scripts/after.txt", "scripts/lib/common.sh", "scripts/named.txt", "scripts/validate-token.sh"]);
     const { files: kept } = await scopeOf(files);
     expect([...kept.stats.keys()].sort()).toEqual([...kept.files].sort());
     expect([...kept.lf, ...kept.modes.keys()].every((file) => kept.files.includes(file))).toBe(true);
@@ -392,6 +394,10 @@ describe("resolveUploadScope: anything it can't follow sends the whole project",
     { name: "a Gemfile that loads a helper", files: { [PROJECT]: pbxproj({}), "Gemfile": "require_relative 'gems/helper'\n", "gems/a/a.gemspec": "", "gems/helper.rb": "" }, reason: "dynamic_ruby" },
     { name: "a gem's glob", files: { [PROJECT]: pbxproj({}), "Gemfile": "gem 'a', path: 'gems/a', glob: '../b/*.gemspec'\n", "gems/a/a.gemspec": "", "gems/helper.rb": "" }, reason: "dynamic_ruby" },
     { name: "a header named by a macro", files: { [PROJECT]: pbxproj({}), "apps/ios/main.m": '#define CONFIG_HEADER "../../shared/config.h"\n#include CONFIG_HEADER\n', "shared/config.h": "" }, reason: "unknown_path" },
+    { name: "a script that Python writes", files: withScript('python3 make.py\nsh "$DERIVED_FILE_DIR/run.sh"', { "apps/ios/make.py": "import os\nopen(os.environ['OUT'], 'w').write(TEXT)\n" }), reason: "unknown_command" },
+    { name: "a script of the project that Node replaces", files: withScript('node make.js\nsh run.sh', { "apps/ios/make.js": 'fs.writeFileSync("run.sh", text);\n', "apps/ios/run.sh": "true\n" }), reason: "unknown_command" },
+    { name: "a script of the project that is copied over", files: withScript('cp templates/run.sh.in run.sh\nsh run.sh', { "apps/ios/run.sh": "true\n", "apps/ios/templates/run.sh.in": "cat ../../shared/a.json\n" }), reason: "unknown_command" },
+    { name: "a script that isn't in the project", files: withScript('sh "$SRCROOT/generated/run.sh"'), reason: "unknown_command" },
     { name: "text piped into a shell", files: withScript("sed 's/x/y/' steps.txt | sh"), reason: "unknown_command" },
     { name: "a here-document whose variable goes up", files: withScript('SHARED=../../shared\npython3 - <<EOF\nopen("$SHARED/a.json")\nEOF\n'), reason: "unknown_path" },
     { name: "inline code that runs another script", files: withScript("python3 -c \"import runpy; runpy.run_path('gen.py')\"", { "apps/ios/gen.py": "" }), reason: "unknown_path" },

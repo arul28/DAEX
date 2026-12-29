@@ -172,6 +172,9 @@ const CODE_THAT_LOADS = /\b(?:runpy|importlib|__import__|execfile|instance_eval|
 /** A script by its name, for a tool that is given one. */
 const SCRIPT_FILE = /\.(?:sh|bash|zsh|command|py|rb|pl)$/i;
 
+/** Code that writes, copies or renames files. */
+const CODE_THAT_WRITES = /\bopen\s*\([^)\n]*,\s*(?:mode\s*=\s*)?["'][waxr]b?\+?t?["']|write|\bcopy|\bshutil\b|\brename|\breplace\s*\(|\bmove|\bcp(?:Sync)?\s*\(|\bsymlink|createFile|\bdump\s*\(|\bFile\.open\b/i;
+
 type XcodeProject = {
   /** `SRCROOT`: paths and scripts are relative to it. */
   srcroot: string;
@@ -230,6 +233,8 @@ class ScopePlanner {
   private readonly codes = new Set<string>();
   /** The names of the files a script makes. One it then runs can't be read here. */
   private readonly made = new Set<string>();
+  /** The build runs code in another language, which can write a script without saying its name. */
+  private interpreted = false;
   private members: Promise<Map<string, string[]>> | null = null;
   private memberNames: RegExp | null = null;
   private memberSet: ReadonlySet<string> = new Set();
@@ -266,7 +271,7 @@ class ScopePlanner {
   private progress(): string {
     let values = 0;
     for (const set of this.definitions.values()) values += set.size;
-    return [this.selected.size, this.whole.size, this.projects.size, this.fileLists.size, this.headerFolders.size, this.made.size, values].join(" ");
+    return [this.selected.size, this.whole.size, this.projects.size, this.fileLists.size, this.headerFolders.size, this.made.size, this.interpreted, values].join(" ");
   }
 
   private async drain(): Promise<void> {
@@ -930,9 +935,7 @@ class ScopePlanner {
     for (const value of values) {
       if (!value.includes(REPO) && !climbs(value) && (!value.includes("/") || value.startsWith("/"))) continue;
       const files = this.refer([value], scope.cwds, what);
-      // `*/*)` is a `case`'s pattern, not a program.
-      if (/^[*?[]/.test(value)) continue;
-      if (!files.length) this.checkMade([value], what);
+      this.checkRun([value], files, what);
       await this.runFiles(files, scope);
     }
 
@@ -985,7 +988,7 @@ class ScopePlanner {
       const files = this.refer(given, scope.cwds, what, (sourced || ((shellTool || languageTool) && !ran)) && !option.startsWith("-"));
       if ((sourced || shellTool || languageTool) && !option.startsWith("-") && !ran) {
         ran = true;
-        if (!files.length) this.checkMade(given, what);
+        this.checkRun(given, files, what, sourced);
         await this.runFiles(files, sourced ? scope : { ...scope, vars: new Map(scope.vars) }, sourced);
       } else {
         await this.runFiles(files.filter((file) => SCRIPT_FILE.test(file)), scope);
@@ -1000,7 +1003,7 @@ class ScopePlanner {
 
   /** Notes the files a command makes: where its output goes, what it copies, what it downloads. */
   private noteMade(command: readonly ShellWord[], name: string, args: readonly ShellWord[], scope: ShellScope): void {
-    const copies = /^(?:cp|mv|ln|install|ditto|rsync|tee|touch|unzip|tar)$/.test(name);
+    const copies = /^(?:cp|mv|ln|install|ditto|rsync|tee|touch|unzip|tar|patch)$/.test(name) || (/^(?:sed|perl)$/.test(name) && args.some((word) => /^-[a-z]*i/.test(plainText(word))));
     for (const word of command) {
       const at = args.indexOf(word);
       if (!word.written && !(at >= 0 && (copies || /^(?:-o|-O|--output)$/.test(plainText(args[at - 1]))))) continue;
@@ -1017,8 +1020,26 @@ class ScopePlanner {
     }
   }
 
-  private checkMade(values: readonly string[], what: string): void {
+  /** Refuses a script whose text isn't the one in the project: one the build makes or replaces, or one that isn't there. */
+  private checkRun(values: readonly string[], files: readonly string[], what: string, sourced = false): void {
     if (values.some((value) => this.made.has(path.posix.basename(value)))) throw new ScopeUnclear("unknown_command", `${what} runs a script the build makes`);
+    if (files.length) return;
+    for (const value of values) {
+      // An installed dependency's, or a tool's in the home folder (`~/.nvm/nvm.sh`).
+      if (/(?:^|\/)(?:Pods|node_modules|SourcePackages|checkouts)\//.test(value) || value.startsWith(`${OUTSIDE}/.`) || value.startsWith("~")) continue;
+      const elsewhere = value.includes(OUTSIDE) || value.startsWith("/");
+      if (value.startsWith("/") && !/^\/(?:tmp|var|private)\//.test(value)) continue;
+      // A settings file is often optional (`.xcode.env.local`).
+      if (elsewhere || sourced ? this.interpreted && !/\.env(?:\.\w+)?$/.test(value) : true) {
+        throw new ScopeUnclear("unknown_command", `${what} runs a script that isn't in the project`);
+      }
+    }
+  }
+
+  private noteCode(text: string): void {
+    this.interpreted = true;
+    if (!CODE_THAT_WRITES.test(text)) return;
+    for (const [, , value = ""] of text.matchAll(/(["'`])((?:(?!\1)[^\n\\])+)\1/g)) if (/\.(?:sh|bash|zsh|command|py|rb|pl|[cm]?js|ts|swift)$/i.test(value)) this.made.add(path.posix.basename(value));
   }
 
   /** What `echo` and `printf` say: only a message, unless it goes to a file or a command. Paths in it are kept either way. */
@@ -1043,6 +1064,7 @@ class ScopePlanner {
    * names, beside it (`dir`) or where it runs, are kept and followed.
    */
   private async code(text: string, dir: string, scope: ShellScope, what: string): Promise<void> {
+    this.noteCode(text);
     if (CODE_THAT_CLIMBS.test(text)) throw new ScopeUnclear("unknown_path", `${what} goes up the tree or starts other programs`);
     if (CODE_THAT_LOADS.test(text) || text === UNKNOWN) throw new ScopeUnclear("unknown_path", `${what} loads code it works out`);
     if (text.includes(`${UNKNOWN}/`)) throw new ScopeUnclear("unknown_variable", `${what} uses a path not known here`);
@@ -1059,7 +1081,6 @@ class ScopePlanner {
         }
       }
     }
-    for (const [, , value = ""] of text.matchAll(/(["'`])((?:(?!\1)[^\n\\])+)\1/g)) if (SCRIPT_FILE.test(value) && !files.some((file) => path.posix.basename(file) === path.posix.basename(value))) this.made.add(path.posix.basename(value));
     for (const file of files) this.select(file);
     await this.runFiles(files.filter((file) => /\.(?:py|rb|pl|pm|[cm]?js|ts|swift)$/i.test(file)), scope);
     const modules: string[] = [];
@@ -1197,6 +1218,7 @@ class ScopePlanner {
       if (this.running.has(key)) continue;
       const text = await this.text(file);
       const compiled = text.includes("\0");
+      if (compiled) this.interpreted = true;
       const line = text.startsWith("#!") ? text.slice(0, 200).split("\n", 1)[0]! : "";
       if (/\.(?:[cm]?[jt]sx?)$/i.test(file) || /\bnode\b/.test(line)) {
         await this.strictScript(file, [...scope.cwds], true);
@@ -1688,6 +1710,7 @@ class ScopePlanner {
     this.strictScripts.add(key);
     // What it reads is beside it. A config in a folder above the app can't bring that folder: there each path must be plain.
     if (run || !this.holdsApp(dirOf(file))) this.selectFolder(dirOf(file));
+    if (run) this.noteCode(await this.text(file));
     const beside = this.isWhole(dirOf(file));
     const dynamic = (why: string): never => { throw new ScopeUnclear("dynamic_script", `${file} ${why}`); };
     let text = (await this.text(file)).replace(/("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|(^|[^:\\])\/\/[^\n]*|\/\*[\s\S]*?\*\//gm, (_, string: string | undefined, before: string | undefined) => string ?? before ?? " ");

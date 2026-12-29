@@ -203,8 +203,19 @@ export function shellWords(text: string): ShellWord[] {
     else parts.push({ kind: "text", text: chunk });
   };
   const add = (part: ShellPart): void => { (parts ??= []).push(part); };
+  /** Each open `case`: at its word, at a pattern (`a|b)`, text that is no command and no path), or in what a pattern runs. */
+  const cases: Array<"word" | "pattern" | "body"> = [];
   const endWord = (): void => {
     if (!parts) return;
+    const text = parts.length === 1 && parts[0]!.kind === "text" ? parts[0]!.text : null;
+    const state = cases.at(-1);
+    if (state === "pattern" && text !== "esac") {
+      parts = null;
+      return;
+    }
+    if (state === "word" && !first && text === "in") cases[cases.length - 1] = "pattern";
+    else if (text === "esac" && (state === "pattern" || (state === "body" && first))) cases.pop();
+    else if (first && text === "case") cases.push("word");
     words.push({ parts, first, heredoc: null, command, ...(written ? { written } : {}) });
     written = false;
     const only = parts.length === 1 && parts[0]!.kind === "text" ? parts[0]!.text : null;
@@ -316,10 +327,18 @@ export function shellWords(text: string): ShellWord[] {
       heredocs.push({ end: named[3]!, tabs: named[1] === "-", quoted: named[2] !== "" });
       at += named[0].length;
     } else if (";&|()".includes(ch)) {
-      if (ch === "|" && src[at + 1] !== "|" && src[at - 1] !== "|") outputs.set(command, "pipe");
+      if (ch === "|" && src[at + 1] !== "|" && src[at - 1] !== "|" && cases.at(-1) !== "pattern") outputs.set(command, "pipe");
       // `2>&1` and `&>file` join a redirection, not two commands.
       if (ch === "&" && (src[at - 1] === ">" || src[at + 1] === ">")) endWord();
-      else endCommand();
+      else {
+        const pattern = cases.at(-1) === "pattern";
+        endCommand();
+        if (ch === ")" && pattern) cases[cases.length - 1] = "body";
+        else if (ch === ";" && cases.at(-1) === "body" && /^;(?:;|&)/.test(src.slice(at, at + 2))) {
+          cases[cases.length - 1] = "pattern";
+          at += src.startsWith(";;&", at) ? 2 : 1;
+        }
+      }
       at += 1;
     } else if (ch === "<" || ch === ">") {
       endWord();
