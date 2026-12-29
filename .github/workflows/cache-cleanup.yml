@@ -30,6 +30,17 @@ on:
     workflows: [CI]
     branches: ['pins/**']
     types: [completed]
+  # Daily sweep of superseded lockfile-hash caches on main (keeps newest 1 per
+  # allowlisted prefix and skips anything accessed in the last 6 hours).
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Log what would be pruned on main without deleting anything.
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   actions: write
@@ -39,7 +50,8 @@ jobs:
     # Of the CI runs, only a dispatch on a pins/* branch of this repository.
     if: >-
       github.event_name == 'pull_request' ||
-      (github.event.workflow_run.event == 'workflow_dispatch' &&
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'workflow_dispatch' &&
        startsWith(github.event.workflow_run.head_branch, 'pins/') &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
@@ -96,3 +108,27 @@ jobs:
               fi
             done <<< "$entries"
           done
+
+  prune-main-caches:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Prune superseded caches on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+        run: node scripts/ci/prune-main-caches.mjs
