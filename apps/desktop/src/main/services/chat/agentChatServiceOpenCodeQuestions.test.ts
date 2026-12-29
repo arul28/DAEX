@@ -179,6 +179,7 @@ it("keeps provider dismissal failures private and retryable without requiring a 
 });
 
 it("keeps a resumed OpenCode helper alive across a stale snapshot and ignores another chat's events", async () => {
+  shutdownOpenCodeServers();
   const events: AgentChatEventEnvelope[] = [];
   const { service } = createService({ onEvent: (entry: AgentChatEventEnvelope) => events.push(entry) });
   try {
@@ -194,6 +195,7 @@ it("keeps a resumed OpenCode helper alive across a stale snapshot and ignores an
     const { client, publish } = mockState.openCodeServer!;
     const parentID = (await client.session.create.mock.results[0]!.value).id;
     const child = await client.session.create({ parentID, title: "Review PR" });
+    const nested = await client.session.create({ parentID: child.id, title: "Nested review" });
     const other = await client.session.create({ parentID: "other-parent" });
     const execution = (sessionID: string, phase: "started" | "succeeded") =>
       publish({ type: `session.execution.${phase}`, data: { sessionID } });
@@ -203,6 +205,18 @@ it("keeps a resumed OpenCode helper alive across a stale snapshot and ignores an
     // Replace the runtime while retaining the provider's sessions.
     await service.restartSession({ sessionId });
     events.length = 0;
+    // A transient list failure must retry before the follow-up can run.
+    let retryReady!: () => void;
+    let releaseRetry!: () => void;
+    const retryStarted = new Promise<void>((resolve) => { retryReady = resolve; });
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    client.session.list.mockRejectedValueOnce(new Error("Transient list failure"))
+      .mockImplementationOnce(async (query: unknown) => {
+        retryReady();
+        await retryGate;
+        // Both one-shot overrides are consumed. Delegate to the provider fixture.
+        return client.session.list(query);
+      });
     let resolveSnapshot!: (value: Record<string, unknown>) => void;
     client.session.active.mockImplementationOnce(() => new Promise<Record<string, unknown>>((resolve) => {
       resolveSnapshot = resolve;
@@ -221,7 +235,12 @@ it("keeps a resumed OpenCode helper alive across a stale snapshot and ignores an
       execution(sessionID, "succeeded");
       return { id: "followup-message" };
     });
-    await send("Check the changes");
+    const sentBeforeRetry = client.session.prompt.mock.calls.length;
+    const followup = send("Check the changes");
+    await retryStarted;
+    expect(client.session.prompt.mock.calls).toHaveLength(sentBeforeRetry);
+    releaseRetry();
+    await followup;
     const parentEnd = events.find(({ event }) => event.type === "done")?.event;
     const turnId = parentEnd?.type === "done" ? parentEnd.turnId : undefined;
     expect(events.filter(({ event }) => event.type === "subagent_started")).toMatchObject([
@@ -229,13 +248,23 @@ it("keeps a resumed OpenCode helper alive across a stale snapshot and ignores an
     ]);
     expect(service.listPendingInputs({ sessionId }).requests.map((req) => req.itemId)).toEqual(["followup"]);
 
+    // A nested child already running on reopen ends before active() returns.
+    // No parent turn owns it and the stale snapshot must not restart it.
+    execution(nested.id, "succeeded");
+    execution(nested.id, "succeeded");
+    const nestedResults = () => events.filter(({ event }) =>
+      event.type === "subagent_result" && event.taskId === nested.id);
+    await vi.waitFor(() => expect(nestedResults()).toHaveLength(1));
+    expect(nestedResults()[0]?.event).toMatchObject({ status: "completed", turnId: undefined });
+
     // The old snapshot was taken before the prompt resumed this helper.
     const before = client.permission.request.list.mock.calls.length;
-    resolveSnapshot({});
+    resolveSnapshot({ [nested.id]: { type: "running" } });
     await vi.waitFor(() => expect(client.permission.request.list.mock.calls.length).toBeGreaterThan(before));
     await service.respondToInput({ sessionId, itemId: "followup", decision: "accept" });
     expect(service.listPendingInputs({ sessionId }).requests).toEqual([]);
-    expect(events.some(({ event }) => event.type === "subagent_result")).toBe(false);
+    expect(events.filter(({ event }) => event.type === "subagent_result")).toEqual(nestedResults());
+    expect(events.filter(({ event }) => event.type === "subagent_started")).toHaveLength(1);
     expect(service.releaseUnattendedRuntimes(0).kept).toBe(1);
 
     const prompts = client.session.prompt.mock.calls.length;
@@ -248,6 +277,7 @@ it("keeps a resumed OpenCode helper alive across a stale snapshot and ignores an
     execution(parentID, "succeeded");
     await vi.waitFor(() => expect(events.filter(({ event }) => event.type === "done")).toHaveLength(2));
     expect(events.filter(({ event }) => event.type === "subagent_result")).toMatchObject([
+      { event: { taskId: nested.id, status: "completed" } },
       { event: { taskId: child.id, status: "completed", turnId } },
     ]);
     expect(events.filter(({ event }) => event.type === "done").at(-1)?.event).toMatchObject({ costUsd: 0.05 });

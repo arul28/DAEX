@@ -18,7 +18,9 @@ import {
 
 export type OpenCodeSubagent = {
   description: string;
-  turnId: string;
+  turnId?: string;
+  /** We restored this session without seeing the current run's start. */
+  awaitingFirstExecution?: boolean;
   model: string | null;
   settled: boolean;
   /** Which run of the child this is: it can be continued after its end. */
@@ -98,12 +100,12 @@ export function forgetOpenCodeSubagentCall(state: OpenCodeChildSessions, callId:
 export function hydrateOpenCodeChild(
   state: OpenCodeChildSessions,
   child: { id: string; parentID?: string; title?: string; agent?: string; model?: { providerID: string; id: string } },
-  turnId: string,
 ): void {
-  if (child.parentID !== state.parentSessionId || !child.id || child.id === state.parentSessionId || state.subagents.has(child.id)) return;
+  if (!child.parentID || (child.parentID !== state.parentSessionId && !state.subagents.has(child.parentID))) return;
+  if (!child.id || child.id === state.parentSessionId || state.subagents.has(child.id)) return;
   state.subagents.set(child.id, {
     description: child.title?.trim() || (child.agent ? `${child.agent} subagent` : "Subagent"),
-    turnId,
+    awaitingFirstExecution: true,
     model: child.model ? `${child.model.providerID}/${child.model.id}` : null,
     settled: true,
     run: 1,
@@ -118,7 +120,7 @@ export function hydrateOpenCodeChild(
 export function openCodeChildStarted(
   state: OpenCodeChildSessions,
   child: { sessionID: string; parentID?: string | null; agent?: string; model?: { providerID?: string; id?: string } | null },
-  turnId: string,
+  turnId?: string,
 ): Extract<AgentChatEvent, { type: "subagent_started" }> | null {
   if (state.subagents.has(child.sessionID)) return null;
   const knownCallId = state.callForChild(child.sessionID);
@@ -167,7 +169,8 @@ export function openCodeChildResumed(
   child.settled = false;
   child.run += 1;
   child.lastText = null;
-  if (state.activeTurnId) child.turnId = state.activeTurnId;
+  child.awaitingFirstExecution = false;
+  child.turnId = state.activeTurnId ?? undefined;
   return {
     type: "subagent_started",
     resumed: true,
@@ -231,6 +234,13 @@ export function mapOpenCodeChildEvent(
   event: OpenCodeEvent,
 ): AgentChatEvent[] {
   const settle = (status: SubagentStatus, summary: string): AgentChatEvent[] => {
+    // A live end can beat the initial active() snapshot. Consume it once,
+    // invalidate a stale running snapshot and never replay a historical delete.
+    if (child.awaitingFirstExecution && event.type !== "session.deleted") {
+      child.awaitingFirstExecution = false;
+      child.run += 1;
+      child.settled = false;
+    }
     const settled = openCodeChildSettled(state, childId, status, summary);
     return settled ? [settled] : [];
   };

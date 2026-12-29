@@ -27892,9 +27892,9 @@ export function createAgentChatService(args: {
     // it while no runtime listened). Hydrate verified children before the next
     // prompt so resumed follow-ups are tracked immediately, then reconcile.
     if (handle.resumed) {
-      const hydrated = await hydrateOpenCodeChildSessions(managed, runtime);
+      await hydrateOpenCodeChildSessions(managed, runtime);
       if (managed.runtime !== runtime) return "handled";
-      void reconcileOpenCodeRuntime(managed, runtime, { hydrateChildren: !hydrated });
+      void reconcileOpenCodeRuntime(managed, runtime, { hydrateChildren: false });
       void readOpenCodeGoal(managed, runtime);
     }
     return "handled";
@@ -54527,7 +54527,7 @@ export function createAgentChatService(args: {
     runtime: OpenCodeRuntime,
     child: Parameters<typeof openCodeChildStarted>[1],
   ): void => {
-    emitOpenCodeChildEvent(managed, openCodeChildStarted(openCodeChildState(runtime), child, runtime.activeTurnId ?? randomUUID()));
+    emitOpenCodeChildEvent(managed, openCodeChildStarted(openCodeChildState(runtime), child, runtime.activeTurnId ?? undefined));
   };
 
   const settleOpenCodeChild = (
@@ -55224,33 +55224,47 @@ export function createAgentChatService(args: {
     }
   };
 
-  // An OpenCode follow-up names an existing child, so it has no
-  // session.created event. Get the parent's direct children in pages,
-  // never by trusting a tool's sessionID on the shared event stream.
+  // A follow-up has no session.created event. Walk the verified parent
+  // links, including nested helpers, without trusting tool input or fetching
+  // unrelated chats from the shared server. Limit concurrent page requests.
   const hydrateOpenCodeChildSessions = async (
     managed: ManagedChatSession,
     runtime: OpenCodeRuntime,
-  ): Promise<boolean> => {
-    const { client, sessionId: parentID } = runtime.handle;
-    let cursor: string | undefined;
-    const seen = new Set<string>();
-    try {
+  ): Promise<void> => {
+    const { client, sessionId } = runtime.handle;
+    const parents = [sessionId];
+    const seen = new Set(parents);
+    const visit = async (parentID: string): Promise<void> => {
+      const cursors = new Set<string>();
+      let cursor: string | undefined;
       do {
-        const page = await client.session.list({ parentID, limit: 100, cursor });
-        if (managed.runtime !== runtime) return false;
+        const query: { parentID: string; limit: number; cursor?: string } = { parentID, limit: 100, cursor };
+        // Finish the retry before accepting a follow-up prompt. A failed
+        // page must not discard siblings already recovered from other pages.
+        const page = await client.session.list(query).catch(() =>
+          managed.runtime === runtime ? client.session.list(query).catch(() => null) : null);
+        if (managed.runtime !== runtime) return;
+        if (!page) {
+          logger.warn("agent_chat.opencode_child_list_failed", { sessionId: managed.session.id });
+          return;
+        }
         const state = openCodeChildState(runtime);
         for (const info of page.data) {
-          if (info.parentID !== parentID || info.id === parentID || runtime.subagents.has(info.id)) continue;
-          hydrateOpenCodeChild(state, info, runtime.activeTurnId ?? randomUUID());
+          if (info.parentID !== parentID || seen.has(info.id)) continue;
+          hydrateOpenCodeChild(state, info);
+          if (!runtime.subagents.has(info.id)) continue;
+          seen.add(info.id);
+          parents.push(info.id);
         }
         cursor = page.cursor.next ?? undefined;
-        if (!cursor || seen.has(cursor) || !page.data.length) break;
-        seen.add(cursor);
+        if (!cursor || cursors.has(cursor) || !page.data.length) return;
+        cursors.add(cursor);
       } while (managed.runtime === runtime);
-      return true;
-    } catch {
-      logger.warn("agent_chat.opencode_child_list_failed", { sessionId: managed.session.id });
-      return false;
+    };
+    for (let i = 0; i < parents.length && managed.runtime === runtime;) {
+      const batch = parents.slice(i, i + 4);
+      i += batch.length;
+      await Promise.all(batch.map(visit));
     }
   };
 
@@ -59841,6 +59855,7 @@ export function createAgentChatService(args: {
     saveHeldCodexCompletions();
   };
 
+  const archivingChats = new Map<string, number>();
   // A native Codex helper (a thread of the same app-server) that ends after
   // its parent's turn: Codex starts no parent turn for it, so its result is
   // owed through the same queue as a held command. Its id names the helper's
@@ -59875,6 +59890,7 @@ export function createAgentChatService(args: {
     if (stopStillRuns(managed.session.id)) return;
     if (managed.runtime !== runtime || managed.closed || managed.deleted || serviceDisposed) return;
     const sessionId = managed.session.id;
+    if (sessionService.get(sessionId)?.archivedAt) return;
     retainHeldCodexCompletion(sessionId, [{
       id: `${CODEX_HELPER_COMPLETION_PREFIX}${state.threadId}:${childTurnId ?? "no-turn"}`,
       // Saved to disk and shown to the parent: one line, secrets out.
@@ -59907,7 +59923,10 @@ export function createAgentChatService(args: {
     // `wait`, or a question needs an answer. Queuing another turn here would
     // outlive a `wait` or Stop that removes the pending completion.
     const live = managedSessions.get(sessionId);
-    const deferHelpers = hasOpenQuestion(live) || (live && sessionTurnRunning(live))
+    const archived = ended.some(isCodexHelperCompletion) && sessionService.get(sessionId)?.archivedAt;
+    if (archived) forgetCodexHelperCompletions(sessionId);
+    const deferHelpers = archived || archivingChats.has(sessionId)
+      || hasOpenQuestion(live) || (live && sessionTurnRunning(live))
       || hasTurnStartInFlight(sessionId) || stopStillRuns(sessionId);
     const completions = deferHelpers
       ? ended.filter((completion) => !isCodexHelperCompletion(completion))
@@ -94977,7 +94996,10 @@ export function createAgentChatService(args: {
     if (options?.codexHelperCompletionIds) {
       // A Stop, a wait, or a new run may have superseded this batch while
       // the drive was unavailable. Retry only what remains in the queue.
-      if (managed.session.provider !== "codex") forgetCodexHelperCompletions(sessionId);
+      if (managed.session.provider !== "codex" || sessionService.get(sessionId)?.archivedAt) {
+        forgetCodexHelperCompletions(sessionId);
+      }
+      if (archivingChats.has(sessionId)) throw new ChatWakeDeferredError(sessionId);
       const pending = pendingHeldCodexTerminalCompletions.get(sessionId);
       if (stopStillRuns(sessionId) || options.codexHelperCompletionIds.some((id) => !pending?.has(id))) {
         throw new ChatWakeDeferredError(sessionId);
@@ -109593,10 +109615,22 @@ export function createAgentChatService(args: {
       return;
     }
     if (!isChatRowToolType(existing.toolType)) throw new Error(`Session '${trimmedSessionId}' is not an agent chat session.`);
+    // Hold results before the first await. On failure they remain available
+    // for retry. Overlapping archive requests must both finish before delivery.
+    archivingChats.set(trimmedSessionId, (archivingChats.get(trimmedSessionId) ?? 0) + 1);
+    try {
+      await archiveManagedChat(trimmedSessionId, movedAway);
+    } finally {
+      const remaining = (archivingChats.get(trimmedSessionId) ?? 1) - 1;
+      if (remaining) archivingChats.set(trimmedSessionId, remaining);
+      else archivingChats.delete(trimmedSessionId);
+    }
+  };
+
+  const archiveManagedChat = async (trimmedSessionId: string, movedAway: boolean): Promise<void> => {
     // Archiving a main chat ends its side chat: a side chat has no life of its own.
     await deleteSideChatOf(trimmedSessionId);
     await scheduledWorkReady;
-    forgetCodexHelperCompletions(trimmedSessionId);
     // Put away on purpose: its parent's card closes, and the parent is not woken.
     const heldStop = managedSessions.get(trimmedSessionId);
     if (heldStop) releaseRestartHeldStopReport(heldStop, { quietReport: true });
@@ -109656,6 +109690,7 @@ export function createAgentChatService(args: {
       teardownRuntime(archivedManaged, "idle_ttl");
     }
     sessionService.archiveSession(trimmedSessionId);
+    forgetCodexHelperCompletions(trimmedSessionId);
     getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
     notifyChatSessionEnded(trimmedSessionId);
     releaseRemoteWorkOfEndedChat(trimmedSessionId, "archived");

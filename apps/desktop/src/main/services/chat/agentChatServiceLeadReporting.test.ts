@@ -1285,5 +1285,16 @@ describe("late Codex helper wakes", () => {
     expect(events.some((event) =>
       event.event.type === "user_message" && /Result of helper [cd]\./.test(event.event.text)
     )).toBe(false);
+
+    // Archive yields before cancelling scheduled work. A result arriving
+    // in that window must not start a turn or get replayed on unarchive.
+    spawnHelper("turn-5", "archive");
+    await endParentTurn("turn-5");
+    const archiving = service.archiveSession({ sessionId: session.id });
+    await endHelper("archive");
+    await archiving;
+    await service.unarchiveSession({ sessionId: session.id });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(turnStarts()).toHaveLength(5);
   });
 });
