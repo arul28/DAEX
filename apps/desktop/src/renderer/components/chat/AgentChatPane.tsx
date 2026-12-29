@@ -8089,6 +8089,8 @@ function AgentChatPaneContent({
   const [summaryGeneration, setSummaryGeneration] = useState<number | null>(null);
   /** The effort the person picked here since the chat came on screen. A message names no other. */
   const [pickedEffort, setPickedEffort] = useState<{ sessionId: string; effort: string | null } | null>(null);
+  const pickedEffortRef = useRef(pickedEffort);
+  pickedEffortRef.current = pickedEffort;
   const holdUnconfirmedSummary = useCallback((sessionId: string) => {
     setUnconfirmedSummarySessionId(sessionId);
     setPickedEffort(null);
@@ -10715,7 +10717,12 @@ function AgentChatPaneContent({
     )) {
       // A model picked in this chat is local until Send. Session permission
       // fields still describe the previous provider, so hydrating from them
-      // would snap the new model's picker back to its default.
+      // would snap the new model's picker back to its default. The chat keeps
+      // its effort over a model switch, so one not known at the pick shows now.
+      if (session.reasoningEffort && pickedEffortRef.current?.sessionId !== session.sessionId) {
+        const ownEffort = session.reasoningEffort;
+        setReasoningEffort((shown) => shown ?? ownEffort);
+      }
       return;
     }
     if (isPendingSessionRoutePick(sessionRoutePickRef.current, session.sessionId, session.presetId)) {
