@@ -18,6 +18,8 @@ Both live in one synced table, `prompt_stashes`.
 | `apps/desktop/src/main/services/adeActions/registry.ts` | `chat.listDrafts` / `getDraft` / `createDraft` / `updateDraft` / `deleteDraft` / `claimDraft` / `sendDraftNow`. Writes call `refreshDraftScheduler`. |
 | `apps/desktop/src/main/services/adeActions/actionPolicy.ts` | Agent access (below). |
 | `apps/desktop/src/renderer/components/chat/ComposerDrafts.tsx`, `DraftSchedulePopover.tsx` | Desktop Drafts control and schedule form. |
+| `apps/desktop/src/renderer/components/chat/DraftListRow.tsx`, `DraftDetailPanel.tsx`, `DraftImage.tsx`, `draftsFormat.ts` | List row, detail panel, lazy image thumbnail, grouping and search helpers. |
+| `apps/desktop/src/renderer/browserMockDrafts.ts` | Made-up drafts for the web preview: `?mockDrafts` (`=empty`, `=many`), `mockDraftsSlow`, `mockDraftsListError`, `mockDraftsSaveError`, `mockDraftsRemote=<seconds>`. |
 | `apps/desktop/src/preload/preload.ts` (`agentChat.drafts.*`) | Renderer IPC, pinned to the runtime that owns the draft. |
 | `apps/ios/ADE/Views/Work/WorkDrafts.swift`, `WorkDraftScheduleSheet.swift` | iOS list and schedule sheet. |
 | `apps/ade-cli/src/cli.ts` | `daex drafts` (also `ade drafts`). |
@@ -121,6 +123,23 @@ actions; there is no `daex sends`. A schedule needs `--target <session>` or
 `--new-chat --lane <lane> --provider … --model …`; `--in 90m` or `--at <iso>`
 (offset or `Z` required); `--if-late`, `--grace`, `--machine`, `--permission`,
 `--thinking`. See `daex drafts --help`.
+
+## Desktop and web
+
+- The bookmark saves the composer (or opens the list when the composer is
+  empty). The count beside it always opens the list.
+- The list groups rows as Needs you, Scheduled sends, Unsent drafts, and Sent
+  and cancelled. Filters and (from 7 rows) a search narrow it.
+- **Open** puts a draft into the composer with one click. It never replaces
+  composer text or images, and it never sends. An armed scheduled send has no
+  Open; Duplicate gives an editable copy.
+- A thumbnail reads an image only when the row is on screen and the image is
+  on this machine. Images on another machine show a plain tile.
+- An edit in the detail panel stays until Save. Duplicate, Schedule, Send now
+  and Open wait for Save, and they say why. A change from another device shows
+  a notice, and the edit stays with **Copy text** and **Use their version**.
+- List keys (arrows, Enter, Mod+Enter, Mod+Backspace) act only when the
+  composer is empty and no draft is open. Escape goes back, then closes.
 
 ## iOS
 

@@ -251,6 +251,7 @@ import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserM
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
 import { applyBrowserMockUpstream, browserMockUpstreamActivity } from "./browserMockUpstream";
 import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
+import { browserMockDraftsDelayMs, browserMockDraftsListFails, browserMockDraftsSaveFails, browserMockSeedDrafts, scheduleBrowserMockDraftsRemoteChange } from "./browserMockDrafts";
 import type { TeamBoardArgs } from "../shared/types/teamBoard";
 
 import type { AdeAccountMachine, AdeAccountMachineWipe } from "../shared/types/account";
@@ -8913,7 +8914,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   };
 
   const browserMockPersonalChats: any[] = browserMockSeedPersonalChats();
-  const browserMockDrafts: DraftEntry[] = [];
+  const browserMockDrafts: DraftEntry[] = browserMockSeedDrafts();
+  scheduleBrowserMockDraftsRemoteChange(browserMockDrafts);
+  const browserMockDraftsWait = () => new Promise<void>((resolve) => { window.setTimeout(resolve, browserMockDraftsDelayMs()); });
 
   /**
    * Hold plain drafts at the same cap the runtime does, and never drop an
@@ -12504,11 +12507,17 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         },
       },
       drafts: {
-        list: async (_pin?: OpenProjectBinding | null) => browserMockDrafts.map((entry) => ({
-          ...entry,
-          attachments: entry.attachments?.map((attachment) => ({ ...attachment })),
-        })),
+        list: async (_pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
+          if (browserMockDraftsListFails()) throw new Error("Could not reach this project's runtime.");
+          return browserMockDrafts.map((entry) => ({
+            ...entry,
+            attachments: entry.attachments?.map((attachment) => ({ ...attachment })),
+          }));
+        },
         create: async (args: DraftCreateArgs, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
+          if (browserMockDraftsSaveFails()) throw new Error("The runtime did not answer. Your text is still in the composer.");
           const attachments = (args.attachments ?? []).map((attachment) => ({ ...attachment }));
           const entry: DraftEntry = {
             id: globalThis.crypto.randomUUID(),
@@ -12541,6 +12550,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           args: DraftUpdateArgs,
           _pin?: OpenProjectBinding | null,
         ): Promise<DraftEntry | null> => {
+          await browserMockDraftsWait();
           const index = browserMockDrafts.findIndex((entry) => entry.id === args.id);
           if (index < 0) return null;
           const current = browserMockDrafts[index]!;
@@ -12567,19 +12577,29 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           return next;
         },
         sendNow: async ({ id }: { id: string }, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
           const index = browserMockDrafts.findIndex((entry) => entry.id === id);
           if (index < 0) return { ok: false, error: "That draft is gone." };
+          const current = browserMockDrafts[index]!;
+          browserMockDrafts[index] = { ...current, kind: "scheduled", status: "sent", firedAt: new Date().toISOString() };
           return { ok: true };
         },
         // Claim-first: the row is consumed and handed back, and a second claim
         // finds nothing — the same shape the real runtime returns.
         claim: async ({ id }: { id: string }, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
           const index = browserMockDrafts.findIndex((entry) => entry.id === id);
           if (index < 0) return null;
+          const candidate = browserMockDrafts[index]!;
+          // Same refusal as `claimDraft`: an armed send is not an attachable draft.
+          if (candidate.kind === "scheduled" && candidate.status !== "sent" && candidate.status !== "cancelled") {
+            throw new Error("This is a scheduled send. Cancel its schedule before attaching it.");
+          }
           const [claimed] = browserMockDrafts.splice(index, 1);
           return claimed ? { ...claimed } : null;
         },
         delete: async ({ id }: { id: string }, _pin?: OpenProjectBinding | null) => {
+          await browserMockDraftsWait();
           const index = browserMockDrafts.findIndex((entry) => entry.id === id);
           if (index < 0) return false;
           browserMockDrafts.splice(index, 1);

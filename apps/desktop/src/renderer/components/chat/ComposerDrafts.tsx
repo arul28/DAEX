@@ -1,12 +1,9 @@
 import {
   BookmarkSimple,
-  CalendarBlank,
   Check,
-  File,
-  Image,
+  MagnifyingGlass,
   SpinnerGap,
-  Trash,
-  WarningCircle,
+  X,
 } from "@phosphor-icons/react";
 import React, {
   forwardRef,
@@ -32,20 +29,21 @@ import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { Banner } from "../ui/notice/Banner";
-import { DraftDetailPanel } from "./DraftDetailPanel";
+import { DraftDetailPanel, type DraftBusyAction, type DraftLiveState } from "./DraftDetailPanel";
+import { DraftListRow } from "./DraftListRow";
 import {
   attachmentName,
   base64FromDataUrl,
-  draftAttachmentCount,
   draftAttachments,
   draftAttachmentsUnavailable,
-  draftEntryLabel,
-  draftMetaLine,
+  draftEntrySignature,
+  draftMatchesQuery,
+  groupDraftEntries,
+  isAttachableEntry,
   isDraftableAttachment,
   isPendingSchedule,
   isScheduledEntry,
   needsAttention,
-  providerLabel,
   sameAttachment,
 } from "./draftsFormat";
 import {
@@ -71,6 +69,14 @@ const DRAFTS_MENU_MAX_WIDTH = 380;
 const DRAFTS_MENU_VIEWPORT_MARGIN = 16;
 const DRAFTS_MENU_GAP = 10;
 const MAX_SCOPED_ERRORS = 16;
+/** Above this many rows the list offers a search field. */
+const DRAFTS_SEARCH_MIN_ENTRIES = 7;
+const COMPOSER_NOT_EMPTY_MESSAGE =
+  "Your composer already has text or images. Send, save or clear them first, so nothing is replaced.";
+const SAVE_EDIT_FIRST_MESSAGE = "Save your changes to this draft first. That action uses the saved text.";
+const ARMED_SEND_MESSAGE = "A scheduled send stays armed until it goes out. Use Duplicate for an editable copy.";
+const IMAGES_ELSEWHERE_MESSAGE =
+  "These images live on the machine where this draft was made. Connect to that machine to use it.";
 const LOCAL_RUNTIME_PROJECT_UNAVAILABLE_MESSAGE =
   "Local runtime project is not available for this window.";
 
@@ -179,7 +185,7 @@ export type ComposerDraftsHandle = {
   }) => boolean;
 };
 
-export type DraftFilter = "all" | "scheduled" | "needs-you";
+export type DraftFilter = "all" | "drafts" | "scheduled" | "needs-you";
 
 function normalizedProjectRoot(rootPath: string): string {
   return rootPath.trim().replace(/[\\/]+$/, "");
@@ -230,50 +236,6 @@ function draftErrorMessage(error: unknown, fallback: string): string {
     .replace(/^Error invoking remote method '[^']+':\s*/i, "")
     .replace(/^Error:\s*/i, "")
     .trim() || fallback;
-}
-
-function DraftImageThumbnail({
-  attachment,
-  composerMachineBinding,
-}: {
-  attachment: AgentChatFileRef;
-  composerMachineBinding: OpenProjectBinding | null;
-}) {
-  const directUrl = attachment.type === "image-url" ? attachment.url : null;
-  const [src, setSrc] = useState<string | null>(directUrl);
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    const capturedBinding = composerMachineBinding;
-    let cancelled = false;
-    setSrc(directUrl);
-    setFailed(false);
-    if (directUrl || attachment.type !== "image") return () => { cancelled = true; };
-    void readAttachmentImageDataUrl(attachment.path, capturedBinding)
-      .then(({ dataUrl }) => {
-        if (!cancelled) setSrc(dataUrl);
-      })
-      .catch(() => {
-        if (!cancelled) setFailed(true);
-      });
-    return () => { cancelled = true; };
-  }, [attachment, composerMachineBinding, directUrl]);
-
-  return (
-    <span className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-fg/[0.08] bg-black/25 text-muted-fg/35">
-      {src && !failed ? (
-        <img
-          src={src}
-          alt=""
-          className="h-full w-full object-cover"
-          draggable={false}
-          onError={() => setFailed(true)}
-        />
-      ) : (
-        <Image size={15} aria-hidden />
-      )}
-    </span>
-  );
 }
 
 export type ComposerDraftsProps = {
@@ -414,6 +376,16 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     ownerBindingKey: string | null;
     accountStamp: AccountReadStamp;
   } | null>(null);
+  /**
+   * The opened row an unsaved edit started from, kept while the person looks at
+   * the list or closes the menu, so reopening the row brings the edit back.
+   * Cleared with every other piece of owner state.
+   */
+  const [parkedEditBase, setParkedEditBase] = useState<{
+    entry: DraftEntry;
+    ownerBindingKey: string | null;
+    accountStamp: AccountReadStamp;
+  } | null>(null);
   const [editTextState, setEditTextState] = useState<{
     entryId: string;
     ownerBindingKey: string | null;
@@ -426,6 +398,12 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     accountStamp: AccountReadStamp;
   }>(() => ({ id: null, ownerBindingKey: null, accountStamp: accountReadStamp() }));
   const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<DraftBusyAction | null>(null);
+  const [query, setQuery] = useState("");
+  /** A row the runtime said is gone while it was open (an update found nothing). */
+  const [missingEntryId, setMissingEntryId] = useState<string | null>(null);
+  const latestEditTextStateRef = useRef(editTextState);
+  latestEditTextStateRef.current = editTextState;
   const currentBindingKey = composerMachineBinding?.key ?? null;
   // Global account-drop counter (identical for local & remote bindings, so
   // switching local <-> remote on the same account never looks like a drop).
@@ -460,7 +438,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     Record<string, { bindingKey: string | null; accountStamp: AccountReadStamp; message: string }>
   >({});
   const [mutationErrorsByOwner, setMutationErrorsByOwner] = useState<
-    Record<string, { bindingKey: string | null; accountStamp: AccountReadStamp; message: string }>
+    Record<string, { bindingKey: string | null; accountStamp: AccountReadStamp; message: string; guidance?: boolean }>
   >({});
   const setListError = useCallback((
     bindingKey: string | null,
@@ -478,12 +456,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     owner: Pick<DraftsFullOwner, "bindingKey" | "sessionId" | "draftScopeKey" | "laneId">,
     message: string | null,
     stamp: AccountReadStamp = accountReadStamp(),
+    /** A step the person takes (not a failure): shown as a hint, never reported. */
+    guidance = false,
   ) => {
     const key = draftsOwnerStorageKey(owner);
     setMutationErrorsByOwner((prev) => withBoundedErrorEntry(
       prev,
       key,
-      message == null ? null : { bindingKey: owner.bindingKey, accountStamp: stamp, message },
+      message == null ? null : { bindingKey: owner.bindingKey, accountStamp: stamp, message, ...(guidance ? { guidance } : {}) },
     ));
   }, []);
   const listErrorEntry = listErrorsByBinding[currentBindingKey ?? ""];
@@ -494,6 +474,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const currentMutationError = mutationErrorEntry && isDraftBindingStillOwned(mutationErrorEntry.bindingKey, mutationErrorEntry.accountStamp)
     ? mutationErrorEntry.message
     : null;
+  const currentMutationIsGuidance = currentMutationError !== null && mutationErrorEntry?.guidance === true;
   const error = currentMutationError ?? currentListError;
   const openEntry = openEntryState
     && openEntryState.ownerBindingKey === currentBindingKey
@@ -570,17 +551,81 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   // with nothing to save and nothing saved, the button sits there inactive.
   const renderButton = buttonVisible;
   const nothingToShow = !hasComposerContent && entries.length === 0;
+  // A failed list read with no rows says nothing about what is saved, so the
+  // panel must not claim "No drafts yet".
+  const listUnavailable = entries.length === 0 && currentListError !== null;
   const attachmentSignature = attachments.map((attachment) => (
     `${attachment.type}:${attachment.path}`
   )).join("\n");
 
-  const scheduledCount = entries.filter((entry) => isScheduledEntry(entry) && isPendingSchedule(entry)).length;
+  const scheduledCount = entries.filter((entry) => isScheduledEntry(entry) && isPendingSchedule(entry) && !needsAttention(entry)).length;
   const needsYouCount = entries.filter(needsAttention).length;
-  const visibleEntries = useMemo(() => {
-    if (filter === "scheduled") return entries.filter(isScheduledEntry);
-    if (filter === "needs-you") return entries.filter(needsAttention);
-    return entries;
-  }, [entries, filter]);
+  const plainDraftCount = entries.filter((entry) => !isScheduledEntry(entry)).length;
+  const searchAvailable = entries.length >= DRAFTS_SEARCH_MIN_ENTRIES;
+  const activeQuery = searchAvailable ? query.trim() : "";
+  const visibleSections = useMemo(() => {
+    const byFilter = filter === "drafts"
+      ? entries.filter((entry) => !isScheduledEntry(entry))
+      : filter === "scheduled"
+        ? entries.filter((entry) => isScheduledEntry(entry) && !needsAttention(entry))
+        : filter === "needs-you"
+          ? entries.filter(needsAttention)
+          : entries;
+    return groupDraftEntries(activeQuery ? byFilter.filter((entry) => draftMatchesQuery(entry, activeQuery)) : byFilter);
+  }, [activeQuery, entries, filter]);
+  // Keyboard order follows the order on screen.
+  const visibleEntries = useMemo(
+    () => visibleSections.flatMap((section) => section.entries),
+    [visibleSections],
+  );
+  const composerOccupied = hasDraft || attachments.length > 0;
+
+  // The opened row against the list the runtime last sent: another device may
+  // have edited, sent or taken it while it was open here.
+  const liveOpenEntry = openEntry ? entries.find((entry) => entry.id === openEntry.id) ?? null : null;
+  const openEditDirty = openEntry != null && editText !== openEntry.text;
+  const openLiveState: DraftLiveState = !openEntry
+    ? "current"
+    : missingEntryId === openEntry.id || (!liveOpenEntry && !busy)
+      ? "gone"
+      : liveOpenEntry && liveOpenEntry.text !== openEntry.text
+        ? "changed"
+        : "current";
+  // Another device changed the opened row: take its copy when nothing here is
+  // unsaved, or when only its status moved. A text change over an unsaved edit
+  // stays a conflict the panel shows; the edit is never overwritten.
+  const liveOpenSignature = liveOpenEntry ? draftEntrySignature(liveOpenEntry) : null;
+  const openEntrySignature = openEntry ? draftEntrySignature(openEntry) : null;
+  useEffect(() => {
+    if (!openEntry || !liveOpenEntry || liveOpenSignature === openEntrySignature) return;
+    if (openEditDirty && liveOpenEntry.text !== openEntry.text) return;
+    setOpenEntryState((current) => (
+      current && current.entry.id === liveOpenEntry.id ? { ...current, entry: liveOpenEntry } : current
+    ));
+    if (!openEditDirty) {
+      setEditTextState((current) => (
+        current && current.entryId === liveOpenEntry.id ? { ...current, text: liveOpenEntry.text } : current
+      ));
+    }
+    // Signatures stand for the two rows; their objects change on every refresh.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveOpenSignature, openEntry?.id, openEntrySignature, openEditDirty]);
+
+  const parkedEditBaseRef = useRef(parkedEditBase);
+  parkedEditBaseRef.current = parkedEditBase;
+  const latestOpenEntryStateRef = useRef(openEntryState);
+  latestOpenEntryStateRef.current = openEntryState;
+  /** Whether the person has typed into this row's opened copy without saving. */
+  const hasUnsavedEdit = useCallback((entryId: string): boolean => {
+    const current = latestEditTextStateRef.current;
+    if (!current || current.entryId !== entryId) return false;
+    const base = latestOpenEntryStateRef.current?.entry.id === entryId
+      ? latestOpenEntryStateRef.current.entry
+      : parkedEditBaseRef.current?.entry.id === entryId
+        ? parkedEditBaseRef.current.entry
+        : null;
+    return base != null && current.text !== base.text;
+  }, []);
 
   const highlightedEntry = useMemo(
     () => visibleEntries.find((entry) => entry.id === highlightedId) ?? visibleEntries[0] ?? null,
@@ -605,10 +650,11 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         ownerBinding: capturedBinding,
         accountStamp: readStamp,
       });
+      // No pick falls back to the first row on screen (`highlightedEntry`).
       setHighlightedIdForBinding(capturedKey, readStamp, (current) => (
         current && next.some((entry) => entry.id === current)
           ? current
-          : next[0]?.id ?? null
+          : null
       ));
       setListError(capturedKey, null, readStamp);
     } catch (refreshError) {
@@ -629,12 +675,17 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     updateMenuOpen(false);
     setOpenEntryState(null);
     setEditTextState(null);
+    setParkedEditBase(null);
+    setQuery("");
   }, [draftsVisible, updateMenuOpen]);
 
   useEffect(() => {
     updateMenuOpen(false);
     setOpenEntryState(null);
     setEditTextState(null);
+    setParkedEditBase(null);
+    setMissingEntryId(null);
+    setQuery("");
     setSaveReceiptState((prev) => (prev && prev.ownerKey === currentOwnerKey ? prev : null));
   }, [currentOwnerKey, updateMenuOpen]);
 
@@ -680,6 +731,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
     ));
     setEditTextState((prev) => (
+      prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
+    ));
+    setParkedEditBase((prev) => (
       prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
     ));
     setHighlightedState((prev) => (
@@ -742,11 +796,17 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     return () => document.removeEventListener("pointerdown", handlePointerDown, true);
   }, [effectiveMenuOpen, updateMenuOpen]);
 
+  // Dismiss the drafts menu when the user starts typing (or attaches a file)
+  // even if a `drafts.list` error is shown alongside older cached entries, so
+  // the composer's keys are the composer's again. The list may still be opened
+  // on purpose over a composer that already has content (the count button);
+  // only a change from empty to not empty closes it. Keep it open for an
+  // active mutation error.
+  const prevHasComposerContentRef = useRef(hasComposerContent);
   useEffect(() => {
-    // Dismiss the drafts menu when the user types even if a `drafts.list` error
-    // is shown alongside older cached entries (so pressing Enter sends instead
-    // of opening a draft). Keep it open only for an active mutation error.
-    if (menuOpen && hasComposerContent && !currentMutationError) {
+    const wasEmpty = !prevHasComposerContentRef.current;
+    prevHasComposerContentRef.current = hasComposerContent;
+    if (menuOpen && hasComposerContent && wasEmpty && !currentMutationError) {
       updateMenuOpen(false);
     }
   }, [currentMutationError, hasComposerContent, menuOpen, updateMenuOpen]);
@@ -875,7 +935,11 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         if (error && draftsVisibleRef.current) updateMenuOpen(true);
         return null;
       }
-      if (draftsVisibleRef.current) updateMenuOpen(true);
+      if (draftsVisibleRef.current) {
+        // A fresh open starts at the top row.
+        if (!menuOpenRef.current) setHighlightedIdForBinding(operationBindingKey, opAccountStamp, null);
+        updateMenuOpen(true);
+      }
       await refresh(operationBinding);
       return null;
     }
@@ -904,6 +968,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     operationInFlightRef.current = true;
     refreshSequenceRef.current += 1;
     setBusy(true);
+    setBusyAction("save-composer");
     setMutationError(opOwner, null, opAccountStamp);
     try {
       const storedAttachments: AgentChatFileRef[] = [];
@@ -1021,6 +1086,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     } finally {
       operationInFlightRef.current = false;
       setBusy(false);
+      setBusyAction(null);
     }
   }, [disabled, entries.length, error, isBindingOwnerCurrent, modelId, onDraftChange, onRemoveAttachment, provider, readCurrentOwner, refresh, setHighlightedIdForBinding, setMutationError, updateMenuOpen]);
 
@@ -1037,6 +1103,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
    */
   const runDraftOperation = useCallback(async (
     fallback: string,
+    action: DraftBusyAction,
     operation: (ctx: { opOwner: DraftsFullOwner; opSeq: number }) => Promise<void>,
   ): Promise<void> => {
     if (operationInFlightRef.current) return;
@@ -1044,6 +1111,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const opSeq = ++operationSeqRef.current;
     operationInFlightRef.current = true;
     setBusy(true);
+    setBusyAction(action);
     setMutationError(opOwner, null, opOwner.accountStamp);
     try {
       await operation({ opOwner, opSeq });
@@ -1057,6 +1125,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     } finally {
       operationInFlightRef.current = false;
       setBusy(false);
+      setBusyAction(null);
     }
   }, [readCurrentOwner, setMutationError]);
 
@@ -1074,12 +1143,27 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const operationBindingKey = operationBinding?.key ?? null;
     const opOwnerAtClick = readCurrentOwner();
     const entryAttachments = draftAttachments(entry);
+    const refuse = (message: string) => {
+      setMutationError(opOwnerAtClick, message, opOwnerAtClick.accountStamp, true);
+    };
+    if (operationInFlightRef.current) return;
+    // The runtime refuses an armed, blocked or missed send (`claimDraft`).
+    if (!isAttachableEntry(entry)) {
+      refuse(ARMED_SEND_MESSAGE);
+      return;
+    }
+    // The open copy has edits the claim would drop: the row holds the old text.
+    if (hasUnsavedEdit(entry.id)) {
+      refuse(SAVE_EDIT_FIRST_MESSAGE);
+      return;
+    }
+    // Never replace what is in the composer, text or any attachment.
+    if (readCurrentDraft().trim().length > 0 || latestAttachmentsRef.current.length > 0) {
+      refuse(COMPOSER_NOT_EMPTY_MESSAGE);
+      return;
+    }
     if (draftAttachmentsUnavailable(entry)) {
-      setMutationError(
-        opOwnerAtClick,
-        "These images live on the machine where this draft was made. Connect to that machine to use it.",
-        opOwnerAtClick.accountStamp,
-      );
+      refuse(IMAGES_ELSEWHERE_MESSAGE);
       return;
     }
     if (entryAttachments.length > 0 && (disabled || !latestCanAcceptAttachmentsRef.current)) {
@@ -1093,7 +1177,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const editRevAtStart = readContentEditRev();
     const textAtStart = readCurrentDraft();
     const attachmentsAtStart = [...latestAttachmentsRef.current];
-    await runDraftOperation("Could not attach this draft.", async ({ opOwner, opSeq }) => {
+    await runDraftOperation("Could not attach this draft.", "attach", async ({ opOwner, opSeq }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
         || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
@@ -1161,9 +1245,25 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
               ownerBinding: operationBinding,
               accountStamp: opOwner.accountStamp,
             }));
+            // The row came back under a new id: keep an opened copy on it.
+            setOpenEntryState((current) => (
+              current && current.entry.id === claimed.id && current.ownerBindingKey === operationBindingKey
+                ? { ...current, entry: restored }
+                : current
+            ));
+            setEditTextState((current) => (
+              current && current.entryId === claimed.id && current.ownerBindingKey === operationBindingKey
+                ? { ...current, entryId: restored.id }
+                : current
+            ));
+            setParkedEditBase((current) => (
+              current && current.entry.id === claimed.id && current.ownerBindingKey === operationBindingKey
+                ? { ...current, entry: restored }
+                : current
+            ));
           }
           if (reasonForUser && isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
-            setMutationError(opOwner, reasonForUser, opOwner.accountStamp);
+            setMutationError(opOwner, reasonForUser, opOwner.accountStamp, true);
           }
         } catch (restoreError) {
           if (isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
@@ -1176,21 +1276,29 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           }
         }
       };
-      const safeToApplyToComposer = operationSeqRef.current === opSeq
+      const sameOwnerStillShown = operationSeqRef.current === opSeq
         && draftsVisibleRef.current
-        && sameDraftsFullOwner(opOwner, readCurrentOwner())
-        && (claimedAttachments.length === 0 || (!disabled && latestCanAcceptAttachmentsRef.current))
-        && readContentEditRev() === editRevAtStart
+        && sameDraftsFullOwner(opOwner, readCurrentOwner());
+      const composerUnchanged = readContentEditRev() === editRevAtStart
         && readCurrentDraft() === textAtStart
         && latestAttachmentsRef.current.length === attachmentsAtStart.length
         && latestAttachmentsRef.current.every((current, index) => (
           Boolean(attachmentsAtStart[index] && sameAttachment(current, attachmentsAtStart[index]!))
         ));
+      const editStartedMeanwhile = hasUnsavedEdit(entry.id);
+      const safeToApplyToComposer = sameOwnerStillShown
+        && (claimedAttachments.length === 0 || (!disabled && latestCanAcceptAttachmentsRef.current))
+        && composerUnchanged
+        && !editStartedMeanwhile;
       if (!safeToApplyToComposer) {
         await restorePlainClaimedDraft(
           claimedAttachments.length > 0 && !latestCanAcceptAttachmentsRef.current
             ? (latestAttachBlockedReasonRef.current ?? "Wait for attachments to finish copying before opening this draft.")
-            : undefined,
+            : sameOwnerStillShown && !composerUnchanged
+              ? "The composer changed while this draft was opening, so the draft went back to Drafts. Nothing was replaced."
+              : sameOwnerStillShown && editStartedMeanwhile
+                ? SAVE_EDIT_FIRST_MESSAGE
+                : undefined,
         );
         return;
       }
@@ -1233,9 +1341,10 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           : current
       ));
       setEditTextState(null);
+      setParkedEditBase((current) => (current?.entry.id === entry.id ? null : current));
       onDraftChange(claimed.text);
     });
-  }, [disabled, entriesOwnerBinding, isBindingOwnerCurrent, onAddAttachment, onDraftChange, onRemoveAttachment, readCurrentOwner, refresh, runDraftOperation, setHighlightedIdForBinding, setMutationError, updateMenuOpen]);
+  }, [disabled, entriesOwnerBinding, hasUnsavedEdit, isBindingOwnerCurrent, onAddAttachment, onDraftChange, onRemoveAttachment, readCurrentOwner, refresh, runDraftOperation, setHighlightedIdForBinding, setMutationError, updateMenuOpen]);
 
   const remove = useCallback(async (
     entry: DraftEntry,
@@ -1257,6 +1366,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     operationInFlightRef.current = true;
     refreshSequenceRef.current += 1;
     setBusy(true);
+    setBusyAction("delete");
     setMutationError(opOwner, null, opAccountStamp);
     try {
       const deleted = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.delete({ id: entry.id }, chatPin));
@@ -1285,6 +1395,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             ? null
             : current
         ));
+        setParkedEditBase((current) => (current?.entry.id === entry.id ? null : current));
+        setEditTextState((current) => (current?.entryId === entry.id ? null : current));
       }
       return true;
     } catch (deleteError) {
@@ -1298,13 +1410,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     } finally {
       operationInFlightRef.current = false;
       setBusy(false);
+      setBusyAction(null);
     }
   }, [entriesOwnerBinding, isBindingOwnerCurrent, readCurrentOwner, refresh, setHighlightedIdForBinding, setMutationError]);
 
   const saveEdit = useCallback(async (entry: DraftEntry, text: string) => {
     const operationBinding = entriesOwnerBinding;
     const operationBindingKey = operationBinding?.key ?? null;
-    await runDraftOperation("Could not save this draft.", async ({ opOwner, opSeq }) => {
+    await runDraftOperation("Could not save this draft.", "save-edit", async ({ opOwner }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
         || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
@@ -1316,19 +1429,11 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         return;
       }
       if (!updated) {
-        if (operationSeqRef.current === opSeq) {
-          setMutationError(opOwner, "That draft was taken on another machine.", opOwner.accountStamp);
-        }
+        // The row went away elsewhere. Keep the opened copy and its text: the
+        // panel says what happened and offers to copy the text.
         if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
+          setMissingEntryId(entry.id);
           await refresh(operationBinding);
-          setOpenEntryState((current) => (
-            current
-            && current.entry.id === entry.id
-            && current.ownerBindingKey === operationBindingKey
-            && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
-              ? null
-              : current
-          ));
         }
         return;
       }
@@ -1352,16 +1457,24 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           ? { entry: updated, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp }
           : current
       ));
+      // Typing that went on during a slow save stays: only text that still
+      // matches what was saved takes the runtime's copy.
       setEditTextState((current) => (
         current
         && current.entryId === entry.id
         && current.ownerBindingKey === operationBindingKey
         && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
+        && current.text === text
           ? { ...current, text: updated.text }
           : current
       ));
+      setParkedEditBase((current) => (
+        current && current.entry.id === entry.id && current.ownerBindingKey === operationBindingKey
+          ? { ...current, entry: updated }
+          : current
+      ));
     });
-  }, [entriesOwnerBinding, isBindingOwnerCurrent, refresh, runDraftOperation, setMutationError]);
+  }, [entriesOwnerBinding, isBindingOwnerCurrent, refresh, runDraftOperation]);
 
   /**
    * Deliver a draft immediately. The row keeps whatever schedule it had, so a
@@ -1371,7 +1484,13 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const sendNow = useCallback(async (entry: DraftEntry) => {
     const operationBinding = entriesOwnerBinding;
     const operationBindingKey = operationBinding?.key ?? null;
-    await runDraftOperation("Could not send this draft.", async ({ opOwner }) => {
+    if (operationInFlightRef.current) return;
+    if (hasUnsavedEdit(entry.id)) {
+      const owner = readCurrentOwner();
+      setMutationError(owner, SAVE_EDIT_FIRST_MESSAGE, owner.accountStamp, true);
+      return;
+    }
+    await runDraftOperation("Could not send this draft.", "send", async ({ opOwner }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
         || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
@@ -1397,13 +1516,19 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         ));
       }
     });
-  }, [entriesOwnerBinding, isBindingOwnerCurrent, refresh, runDraftOperation]);
+  }, [entriesOwnerBinding, hasUnsavedEdit, isBindingOwnerCurrent, readCurrentOwner, refresh, runDraftOperation, setMutationError]);
 
   /** Copy a draft to the top of the list; the copy is a plain draft. */
   const duplicate = useCallback(async (entry: DraftEntry) => {
     const operationBinding = entriesOwnerBinding;
     const operationBindingKey = operationBinding?.key ?? null;
-    await runDraftOperation("Could not duplicate this draft.", async ({ opOwner, opSeq }) => {
+    if (operationInFlightRef.current) return;
+    if (hasUnsavedEdit(entry.id)) {
+      const owner = readCurrentOwner();
+      setMutationError(owner, SAVE_EDIT_FIRST_MESSAGE, owner.accountStamp, true);
+      return;
+    }
+    await runDraftOperation("Could not duplicate this draft.", "duplicate", async ({ opOwner, opSeq }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
         || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
@@ -1430,10 +1555,58 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       ) {
         setOpenEntryState({ entry: created, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp });
         setEditTextState({ entryId: created.id, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp, text: created.text });
+        setParkedEditBase(null);
       }
     });
-  }, [entriesOwnerBinding, isBindingOwnerCurrent, readCurrentOwner, refresh, runDraftOperation]);
+  }, [entriesOwnerBinding, hasUnsavedEdit, isBindingOwnerCurrent, readCurrentOwner, refresh, runDraftOperation, setMutationError]);
 
+  /**
+   * Open a row's detail. Reopening the row whose edit was left unsaved brings
+   * that edit back; any other row starts from its saved text.
+   */
+  const openDetail = useCallback((entry: DraftEntry) => {
+    const stamp = accountReadStamp();
+    setHighlightedIdForBinding(currentBindingKey, stamp, entry.id);
+    const parked = parkedEditBaseRef.current;
+    const edit = latestEditTextStateRef.current;
+    if (
+      parked
+      && edit
+      && parked.entry.id === entry.id
+      && edit.entryId === entry.id
+      && parked.ownerBindingKey === currentBindingKey
+      && edit.ownerBindingKey === currentBindingKey
+      && isDraftBindingStillOwned(parked.ownerBindingKey, parked.accountStamp)
+      && isDraftBindingStillOwned(edit.ownerBindingKey, edit.accountStamp)
+    ) {
+      setOpenEntryState(parked);
+      setParkedEditBase(null);
+      return;
+    }
+    setParkedEditBase(null);
+    setMissingEntryId(null);
+    setOpenEntryState({ entry, ownerBindingKey: currentBindingKey, accountStamp: stamp });
+    setEditTextState({ entryId: entry.id, ownerBindingKey: currentBindingKey, accountStamp: stamp, text: entry.text });
+  }, [currentBindingKey, setHighlightedIdForBinding]);
+
+  /** Leave the detail; an unsaved edit is kept for when the row opens again. */
+  const leaveDetail = useCallback(() => {
+    const current = latestOpenEntryStateRef.current;
+    if (current && hasUnsavedEdit(current.entry.id)) {
+      setParkedEditBase(current);
+    } else {
+      setEditTextState(null);
+    }
+    setOpenEntryState(null);
+  }, [hasUnsavedEdit]);
+
+  /**
+   * Keys from the composer while the menu is open. Escape always dismisses
+   * (the detail first, then the menu). The list keys act only while the list
+   * shows and the composer is empty: in a composer with text, arrows, Enter
+   * and Cmd/Ctrl+Backspace edit that text, and with a draft opened they never
+   * act on another row that happens to be highlighted.
+   */
   const handleMenuKeyDown = useCallback((event: {
     key: string;
     metaKey: boolean;
@@ -1442,13 +1615,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     if (!effectiveMenuOpen || !menuOpenRef.current) return false;
     if (event.key === "Escape") {
       if (openEntry) {
-        setOpenEntryState(null);
-        setEditTextState(null);
+        leaveDetail();
         return true;
       }
       updateMenuOpen(false);
       return true;
     }
+    if (openEntry) return false;
+    if (readCurrentDraft().length > 0 || latestAttachmentsRef.current.length > 0) return false;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       if (!visibleEntries.length) return true;
       const currentIndex = visibleEntries.findIndex((entry) => entry.id === highlightedEntry?.id);
@@ -1458,10 +1632,12 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), visibleEntries[nextIndex]?.id ?? null);
       return true;
     }
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && highlightedEntry) {
+      void attach(highlightedEntry);
+      return true;
+    }
     if (event.key === "Enter" && highlightedEntry) {
-      const stamp = accountReadStamp();
-      setOpenEntryState({ entry: highlightedEntry, ownerBindingKey: currentBindingKey, accountStamp: stamp });
-      setEditTextState({ entryId: highlightedEntry.id, ownerBindingKey: currentBindingKey, accountStamp: stamp, text: highlightedEntry.text });
+      openDetail(highlightedEntry);
       return true;
     }
     if (event.key === "Backspace" && (event.metaKey || event.ctrlKey) && highlightedEntry) {
@@ -1469,7 +1645,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       return true;
     }
     return false;
-  }, [currentBindingKey, effectiveMenuOpen, highlightedEntry, openEntry, remove, setHighlightedIdForBinding, updateMenuOpen, visibleEntries]);
+  }, [attach, currentBindingKey, effectiveMenuOpen, highlightedEntry, leaveDetail, openDetail, openEntry, remove, setHighlightedIdForBinding, updateMenuOpen, visibleEntries]);
 
   useImperativeHandle(ref, () => ({
     activate: () => {
@@ -1491,16 +1667,31 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     handleMenuKeyDown,
   }), [handleMenuKeyDown, persistComposerDraft, refresh, remove, save]);
 
-  const openDetail = useCallback((entry: DraftEntry) => {
-    const stamp = accountReadStamp();
-    setHighlightedIdForBinding(currentBindingKey, stamp, entry.id);
-    setOpenEntryState({ entry, ownerBindingKey: currentBindingKey, accountStamp: stamp });
-    setEditTextState({ entryId: entry.id, ownerBindingKey: currentBindingKey, accountStamp: stamp, text: entry.text });
-  }, [currentBindingKey, setHighlightedIdForBinding]);
+  const toggleList = useCallback(() => {
+    if (menuOpenRef.current) {
+      updateMenuOpen(false);
+      return;
+    }
+    setQuery("");
+    setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), null);
+    updateMenuOpen(true);
+    void refresh();
+  }, [currentBindingKey, refresh, setHighlightedIdForBinding, updateMenuOpen]);
 
-  // The button reads only facts about the draft (empty or not), so it skips
-  // the keystrokes that do not change them.
+  // Keep the highlighted row on screen as the arrow keys move it.
+  const highlightedRowId = effectiveMenuOpen && !openEntry ? highlightedEntry?.id ?? null : null;
+  useEffect(() => {
+    if (!highlightedRowId) return;
+    const row = menuRef.current?.querySelector<HTMLElement>(`[data-draft-row="${CSS.escape(highlightedRowId)}"]`);
+    row?.scrollIntoView?.({ block: "nearest" });
+  }, [highlightedRowId]);
+
+  // The buttons read only facts about the draft (empty or not), so they skip
+  // the keystrokes that do not change them. The bookmark saves (or, with an
+  // empty composer, opens the list); the count beside it always opens the
+  // list, also while the composer holds text.
   const saveButton = useMemo(() => (renderButton ? (
+    <div className="flex items-center">
       <SmartTooltip
         forceEnabled
         content={{
@@ -1516,12 +1707,12 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           aria-label={hasComposerContent
             ? "Save draft"
             : `Open ${entries.length} draft${entries.length === 1 ? "" : "s"}`}
-          aria-expanded={effectiveMenuOpen}
+          aria-expanded={hasComposerContent ? undefined : effectiveMenuOpen}
           disabled={disabled || busy || (nothingToShow && !error)}
           className={cn(
             "relative inline-flex h-7 w-7 items-center justify-center rounded-lg transition-[color,background-color,transform] duration-150",
             "text-muted-fg/38 hover:bg-violet-500/[0.07] hover:text-violet-200/75",
-            effectiveMenuOpen && "bg-violet-500/[0.09] text-violet-100/80",
+            effectiveMenuOpen && !hasComposerContent && "bg-violet-500/[0.09] text-violet-100/80",
             error && !effectiveMenuOpen && "text-red-300/80",
             saveReceiptVisible && "text-emerald-200/80",
             "disabled:cursor-not-allowed disabled:opacity-35",
@@ -1536,19 +1727,64 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           ) : (
             <BookmarkSimple size={14} weight={entries.length ? "fill" : "regular"} aria-hidden />
           )}
-          {entries.length > 0 ? (
-            <span className="absolute -right-0.5 -top-0.5 inline-flex min-w-3.5 items-center justify-center rounded-full border border-[color:var(--chat-panel-border)] bg-[var(--chat-panel-bg)] px-1 font-mono text-[8px] font-bold leading-3.5 tabular-nums text-fg/68">
-              {entries.length}
-            </span>
-          ) : null}
         </button>
       </SmartTooltip>
-  ) : null), [busy, disabled, effectiveMenuOpen, entries.length, error, hasComposerContent, nothingToShow, renderButton, save, saveReceiptKey, saveReceiptVisible, shortcutLabel]);
+      {entries.length > 0 ? (
+        <SmartTooltip
+          forceEnabled
+          content={{
+            label: "Open drafts",
+            description: needsYouCount > 0
+              ? `${needsYouCount} send${needsYouCount === 1 ? " needs" : "s need"} you.`
+              : "Find, preview and reopen saved drafts and scheduled sends.",
+          }}
+        >
+          <button
+            type="button"
+            aria-label={`Open drafts (${entries.length}${needsYouCount > 0 ? `, ${needsYouCount} need you` : ""})`}
+            aria-expanded={effectiveMenuOpen}
+            aria-haspopup="dialog"
+            data-drafts-count-button=""
+            className={cn(
+              "-ml-0.5 inline-flex h-7 min-w-[22px] items-center justify-center rounded-lg px-1 font-mono text-[10px] font-semibold tabular-nums transition-colors",
+              needsYouCount > 0
+                ? "text-amber-200/80 hover:bg-amber-400/[0.10]"
+                : "text-muted-fg/55 hover:bg-violet-500/[0.07] hover:text-violet-100/80",
+              effectiveMenuOpen && "bg-violet-500/[0.09] text-violet-100/85",
+            )}
+            onPointerDown={(event) => event.preventDefault()}
+            onClick={toggleList}
+          >
+            {entries.length}
+          </button>
+        </SmartTooltip>
+      ) : null}
+    </div>
+  ) : null), [busy, disabled, effectiveMenuOpen, entries.length, error, hasComposerContent, needsYouCount, nothingToShow, renderButton, save, saveReceiptKey, saveReceiptVisible, shortcutLabel, toggleList]);
+
+  const modLabel = shortcutLabel.replace(/\+?S$/i, "").replace(/\+$/, "") || "Ctrl";
+  const rowOpenBlock = (entry: DraftEntry): string | null => {
+    if (composerOccupied) return COMPOSER_NOT_EMPTY_MESSAGE;
+    if (draftAttachmentsUnavailable(entry)) return IMAGES_ELSEWHERE_MESSAGE;
+    if (hasUnsavedEdit(entry.id)) return SAVE_EDIT_FIRST_MESSAGE;
+    return null;
+  };
+  const filterChips = [
+    ["all", "All", entries.length],
+    ["drafts", "Drafts", plainDraftCount],
+    ["scheduled", "Scheduled", scheduledCount],
+    ["needs-you", "Needs you", needsYouCount],
+  ] as const;
+  const summaryParts = [
+    plainDraftCount ? `${plainDraftCount} unsent` : null,
+    scheduledCount ? `${scheduledCount} scheduled` : null,
+    needsYouCount ? `${needsYouCount} need${needsYouCount === 1 ? "s" : ""} you` : null,
+  ].filter(Boolean);
 
   return (
     <div
       ref={rootRef}
-      className={cn("relative shrink-0", renderButton ? "w-7" : "w-0")}
+      className={cn("relative shrink-0", renderButton ? "min-w-7" : "w-0")}
       data-composer-drafts-idle={renderButton && nothingToShow && !effectiveMenuOpen && !error ? "" : undefined}
     >
       {saveButton}
@@ -1563,23 +1799,44 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           data-drafts-menu=""
           role="dialog"
           aria-label="Drafts"
-          className="pointer-events-auto absolute flex max-h-[calc(100vh-32px)] w-[min(380px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-fg/[0.09] bg-(color:--work-popover-bg) shadow-[0_24px_72px_-28px_rgba(0,0,0,0.95)] backdrop-blur-2xl"
+          className="pointer-events-auto absolute flex max-h-[min(560px,calc(100vh-32px))] w-[min(380px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-fg/[0.09] bg-(color:--work-popover-bg) shadow-[0_24px_72px_-28px_rgba(0,0,0,0.95)] backdrop-blur-2xl"
           style={{ left: menuPosition.left, top: menuPosition.top }}
         >
           {openEntry ? (
             <DraftDetailPanel
+              key={openEntry.id}
               entry={openEntry}
               text={editText}
               onTextChange={setEditText}
               busy={busy}
+              busyAction={busyAction}
+              liveState={openLiveState}
+              latestText={openLiveState === "changed" && liveOpenEntry ? liveOpenEntry.text : null}
+              openBlockedReason={composerOccupied
+                ? COMPOSER_NOT_EMPTY_MESSAGE
+                : draftAttachmentsUnavailable(openEntry)
+                  ? IMAGES_ELSEWHERE_MESSAGE
+                  : null}
               composerMachineBinding={entriesOwnerBinding}
-              onBack={() => { setOpenEntryState(null); setEditTextState(null); }}
-              onClose={() => { setOpenEntryState(null); setEditTextState(null); updateMenuOpen(false); }}
+              shortcutLabel={shortcutLabel}
+              onBack={leaveDetail}
+              onClose={() => { leaveDetail(); updateMenuOpen(false); }}
               onSaveEdit={(entry, text) => { void saveEdit(entry, text); }}
+              onDiscardEdit={() => setEditText(openEntry.text)}
+              onLoadLatest={() => {
+                if (!liveOpenEntry) return;
+                setOpenEntryState((current) => (
+                  current && current.entry.id === liveOpenEntry.id ? { ...current, entry: liveOpenEntry } : current
+                ));
+                setEditTextState((current) => (
+                  current && current.entryId === liveOpenEntry.id ? { ...current, text: liveOpenEntry.text } : current
+                ));
+              }}
               onAttach={(entry) => { void attach(entry); }}
               onSendNow={(entry) => { void sendNow(entry); }}
               onDuplicate={(entry) => { void duplicate(entry); }}
               onSchedule={onRequestSchedule ? (entry) => {
+                if (hasUnsavedEdit(entry.id)) return;
                 onRequestSchedule(entry);
                 setOpenEntryState(null);
                 setEditTextState(null);
@@ -1588,142 +1845,159 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             />
           ) : (
             <>
-              <div className="border-b border-fg/[0.06] px-3.5 pt-2.5">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="font-sans text-[11px] font-semibold text-fg/82">Drafts</div>
-                    <div className="mt-0.5 font-sans text-[9.5px] text-muted-fg/42">Shared through this project’s {BRAND.NAME} runtime</div>
+              <div className="border-b border-fg/[0.06] px-3 pb-2 pt-2.5">
+                <div className="flex items-center gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 font-sans text-[11.5px] font-semibold text-fg/85">
+                      Drafts
+                      {busy ? <SpinnerGap size={11} className="animate-spin text-muted-fg/50" aria-label="Working" /> : null}
+                    </div>
+                    <div className="mt-0.5 truncate font-sans text-[9.5px] text-muted-fg/45">
+                      {summaryParts.length ? summaryParts.join(" · ") : `Shared through this project’s ${BRAND.NAME} runtime`}
+                    </div>
                   </div>
                   <button
                     type="button"
-                    className="rounded-md px-1.5 py-1 font-sans text-[10px] text-muted-fg/45 transition-colors hover:bg-fg/[0.05] hover:text-fg/70"
+                    aria-label="Close drafts"
+                    title="Close"
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-fg/50 transition-colors hover:bg-fg/[0.05] hover:text-fg/75"
                     onClick={() => updateMenuOpen(false)}
                   >
-                    Close
+                    <X size={12} aria-hidden />
                   </button>
                 </div>
-                <div className="mt-2 flex items-center gap-1 pb-2">
-                  {([
-                    ["all", "All", entries.length],
-                    ["scheduled", "Scheduled", scheduledCount],
-                    ["needs-you", "Needs you", needsYouCount],
-                  ] as const).map(([value, label, count]) => (
+                {searchAvailable ? (
+                  <label className="mt-2 flex h-7 items-center gap-1.5 rounded-lg border border-fg/[0.08] bg-black/20 px-2 focus-within:border-violet-400/40">
+                    <MagnifyingGlass size={11} className="shrink-0 text-muted-fg/45" aria-hidden />
+                    <input
+                      type="search"
+                      value={query}
+                      placeholder="Find a draft"
+                      aria-label="Find a draft"
+                      className="min-w-0 flex-1 appearance-none bg-transparent font-sans text-[11px] text-fg/85 outline-none placeholder:text-muted-fg/40"
+                      onChange={(event) => setQuery(event.target.value)}
+                      onKeyDown={(event) => {
+                        // Only list movement and Escape here: Backspace and
+                        // the other keys edit the search text.
+                        if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter") {
+                          if (event.metaKey || event.ctrlKey) return;
+                          event.preventDefault();
+                          if (event.key === "Enter") {
+                            if (highlightedEntry) openDetail(highlightedEntry);
+                            return;
+                          }
+                          if (!visibleEntries.length) return;
+                          const currentIndex = visibleEntries.findIndex((entry) => entry.id === highlightedEntry?.id);
+                          const direction = event.key === "ArrowDown" ? 1 : -1;
+                          const base = currentIndex >= 0 ? currentIndex : direction > 0 ? -1 : 0;
+                          const nextIndex = (base + direction + visibleEntries.length) % visibleEntries.length;
+                          setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), visibleEntries[nextIndex]?.id ?? null);
+                        } else if (event.key === "Escape") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          if (query) setQuery("");
+                          else updateMenuOpen(false);
+                        }
+                      }}
+                    />
+                  </label>
+                ) : null}
+                {listUnavailable ? null : <div className="mt-2 flex flex-wrap items-center gap-1" role="group" aria-label="Show">
+                  {filterChips.map(([value, label, count]) => (
                     <button
                       key={value}
                       type="button"
+                      aria-pressed={filter === value}
                       className={cn(
                         "rounded-full px-2 py-1 font-sans text-[10px] transition-colors",
                         filter === value
                           ? "bg-fg/[0.09] text-fg/85"
-                          : "text-muted-fg/48 hover:bg-fg/[0.04] hover:text-fg/70",
-                        value === "needs-you" && count > 0 && filter !== value && "text-amber-200/70",
+                          : "text-muted-fg/55 hover:bg-fg/[0.04] hover:text-fg/75",
+                        value === "needs-you" && count > 0 && filter !== value && "text-amber-200/75",
                       )}
+                      onPointerDown={(event) => event.preventDefault()}
                       onClick={() => setFilter(value)}
                     >
                       {label}
                       {count > 0 ? <span className="ml-1 font-mono text-[9px] tabular-nums opacity-70">{count}</span> : null}
                     </button>
                   ))}
-                </div>
+                </div>}
               </div>
 
-              <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-                {visibleEntries.length ? visibleEntries.map((entry) => {
-                  const highlighted = highlightedEntry?.id === entry.id;
-                  const source = providerLabel(entry);
-                  const entryAttachments = draftAttachments(entry);
-                  const attachmentCount = draftAttachmentCount(entry);
-                  const attachmentsUnavailable = draftAttachmentsUnavailable(entry);
-                  const imageAttachment = entryAttachments.find((attachment) => (
-                    attachment.type === "image" || attachment.type === "image-url"
-                  ));
-                  const attention = needsAttention(entry);
-                  const scheduled = isScheduledEntry(entry);
-                  return (
-                    <div
-                      key={entry.id}
-                      className={cn(
-                        "group flex cursor-default items-center gap-2.5 rounded-xl px-2.5 py-2 transition-colors",
-                        highlighted ? "bg-fg/[0.075]" : "hover:bg-fg/[0.04]",
-                      )}
-                      onMouseMove={() => setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), entry.id)}
+              <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5">
+                {visibleSections.length ? visibleSections.map((section) => (
+                  <div key={section.key} role="group" aria-label={section.label}>
+                    <div className="sticky top-0 z-[1] bg-(color:--work-popover-bg) px-2 pb-1 pt-2 font-sans text-[9.5px] font-semibold uppercase tracking-wide text-muted-fg/45">
+                      {section.label}
+                      <span className="ml-1.5 font-mono tabular-nums opacity-70">{section.entries.length}</span>
+                    </div>
+                    {section.entries.map((entry) => (
+                      <DraftListRow
+                        key={entry.id}
+                        entry={entry}
+                        highlighted={highlightedEntry?.id === entry.id}
+                        busy={busy}
+                        binding={entriesOwnerBinding}
+                        unsavedEdit={hasUnsavedEdit(entry.id)}
+                        openBlock={{ reason: rowOpenBlock(entry) }}
+                        onHighlight={() => setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), entry.id)}
+                        onPreview={() => openDetail(entry)}
+                        onOpen={() => { void attach(entry); }}
+                        onDelete={() => { void remove(entry); }}
+                      />
+                    ))}
+                  </div>
+                )) : listUnavailable ? (
+                  <div className="px-3 py-7 text-center">
+                    <div className="font-sans text-[11px] text-fg/60">Drafts did not load</div>
+                    <div className="mt-1 font-sans text-[10px] leading-4 text-muted-fg/45">
+                      The list could not be read. Check the connection, then try again.
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="mt-2.5 inline-flex h-7 items-center gap-1.5 rounded-lg bg-fg/[0.07] px-2.5 font-sans text-[11px] font-semibold text-fg/80 transition-colors hover:bg-fg/[0.11] disabled:cursor-default disabled:opacity-50"
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={() => { void refresh(); }}
                     >
-                      {imageAttachment ? (
-                        <DraftImageThumbnail
-                          attachment={imageAttachment}
-                          composerMachineBinding={entriesOwnerBinding}
-                        />
-                      ) : attachmentCount ? (
-                        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-fg/[0.08] bg-black/25 text-muted-fg/35">
-                          {attachmentsUnavailable ? <Image size={15} aria-hidden /> : <File size={15} aria-hidden />}
-                        </span>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="min-w-0 flex-1 text-left"
-                        onPointerDown={(event) => event.preventDefault()}
-                        onClick={() => openDetail(entry)}
-                        title={attachmentsUnavailable ? "Images unavailable on this machine" : undefined}
-                      >
-                        <div className="flex items-center gap-1.5">
-                          {attention ? (
-                            <WarningCircle size={12} className="shrink-0 text-amber-300/85" aria-hidden />
-                          ) : scheduled ? (
-                            <CalendarBlank size={12} className="shrink-0 text-violet-300/70" aria-hidden />
-                          ) : null}
-                          <span className="truncate font-sans text-[11.5px] leading-5 text-fg/78">
-                            {draftEntryLabel(entry, entryAttachments)}
-                          </span>
-                        </div>
-                        <div className={cn(
-                          "mt-0.5 flex items-center gap-1.5 font-mono text-[9px]",
-                          attention ? "text-amber-200/60" : "text-muted-fg/38",
-                        )}>
-                          <span className="truncate">{draftMetaLine(entry)}</span>
-                          {attachmentCount ? (
-                            <>
-                              <span aria-hidden>·</span>
-                              <span>
-                                {attachmentCount} image{attachmentCount === 1 ? "" : "s"}
-                                {attachmentsUnavailable ? " elsewhere" : ""}
-                              </span>
-                            </>
-                          ) : null}
-                          {source ? <span aria-hidden>·</span> : null}
-                          {source ? <span>{source}</span> : null}
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="Delete draft"
-                        disabled={busy}
-                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-fg/28 opacity-0 transition-[opacity,color,background-color] hover:bg-red-500/10 hover:text-red-300/75 focus:opacity-100 group-hover:opacity-100 disabled:opacity-30"
-                        onClick={() => void remove(entry)}
-                      >
-                        <Trash size={12} aria-hidden />
-                      </button>
+                      {busy ? <SpinnerGap size={12} className="animate-spin" aria-hidden /> : null}
+                      {busy ? "Loading…" : "Try again"}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="px-3 py-7 text-center">
+                    <BookmarkSimple size={18} className="mx-auto text-muted-fg/28" aria-hidden />
+                    <div className="mt-2 font-sans text-[11px] text-fg/60">
+                      {activeQuery
+                        ? "No draft matches"
+                        : filter === "all"
+                          ? "No drafts yet"
+                          : filter === "drafts"
+                            ? "No unsent drafts"
+                            : filter === "scheduled"
+                              ? "Nothing scheduled"
+                              : "Nothing needs you"}
                     </div>
-                  );
-                }) : (
-                  <div className="px-3 py-6 text-center">
-                    <BookmarkSimple size={18} className="mx-auto text-muted-fg/24" aria-hidden />
-                    <div className="mt-2 font-sans text-[11px] text-fg/55">
-                      {filter === "all"
-                        ? "No drafts yet"
-                        : filter === "scheduled"
-                          ? "Nothing scheduled"
-                          : "Nothing needs you"}
-                    </div>
-                    <div className="mt-1 font-sans text-[10px] leading-4 text-muted-fg/38">
-                      {filter === "all"
-                        ? `Type a prompt and press ${shortcutLabel}.`
-                        : filter === "scheduled"
-                          ? "Use Scheduled send from the send menu to arm one."
-                          : "Blocked and missed sends show up here."}
+                    <div className="mt-1 font-sans text-[10px] leading-4 text-muted-fg/45">
+                      {activeQuery
+                        ? "Try other words, or clear the search."
+                        : filter === "all" || filter === "drafts"
+                          ? `Type a prompt and press ${shortcutLabel} to keep it here.`
+                          : filter === "scheduled"
+                            ? "Use Schedule send in the send menu to set one up."
+                            : "Blocked and missed sends show up here."}
                     </div>
                   </div>
                 )}
               </div>
+              {visibleEntries.length ? (
+                <div className="truncate border-t border-fg/[0.06] px-3 py-1.5 font-sans text-[9.5px] text-muted-fg/45">
+                  {composerOccupied
+                    ? "Your composer has text, so Open waits until you send, save or clear it."
+                    : `↑↓ choose · Enter preview · ${modLabel}+Enter open · ${modLabel}+Backspace delete · Esc close`}
+                </div>
+              ) : null}
             </>
           )}
 
@@ -1731,7 +2005,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             <Banner
               layout="inline"
               style={{ margin: 6 }}
-              model={{ id: "draft-error", tone: "error", title: error }}
+              model={currentMutationIsGuidance
+                ? { id: "draft-guidance", tone: "warning", title: error, report: false }
+                : { id: "draft-error", tone: "error", title: error }}
             />
           ) : null}
         </div>
