@@ -124,7 +124,9 @@ export function CloudSignInCodeField({
             id: `cloud-sign-in-code-${jobId}`,
             tone: "error",
             title: "The sign-in didn't go through",
-            // A provider can echo the submitted code in a rejection.
+            // Providers can echo the submitted code. Keep the rejection local
+            // even when streamer mode is off.
+            report: false,
             detail: streamerMode && error !== notReady && error !== refused && !isCloudSignInRestart(error)
               ? "Check the code and try again."
               : error,

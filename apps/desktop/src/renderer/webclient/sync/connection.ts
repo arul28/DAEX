@@ -1339,7 +1339,7 @@ export class SyncConnection {
 
       socket.onerror = () => {
         if (won || attemptSettled || cancelled) return;
-        failAttempt(new Error(`WebSocket failed for ${endpoint}.`), "WebSocket error");
+        failAttempt(markExpected(new Error(`WebSocket failed for ${endpoint}.`), "network"), "WebSocket error");
       };
 
       socket.onclose = (event) => {

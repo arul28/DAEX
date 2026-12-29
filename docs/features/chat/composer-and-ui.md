@@ -156,9 +156,14 @@ Wordmark, composer, a **launch shelf** (`DraftMachinePicker`, a compact
 - **Loading hold:** a machine with no lane read yet shows `Loading lanes for
   <machine>…` and blocks send until the read lands, fails, or 12 s pass
   (`LANE_CATALOG_HOLD_MS`).
-- A machine switch inside one draft copies local images and keeps image URLs;
-  other files and machine-bound context are removed with a notice. A pending or
-  failed transfer blocks send.
+- On a machine switch, the draft keeps URLs, project-relative references and
+  device-held files. It copies images and other files it can stage again.
+  Returning to a project in the same draft reuses a staged copy when its
+  machine, project and immutable source still match. Editing an attachment
+  or restoring a draft starts a fresh copy history.
+- Only attachments still moving after 500 ms show a spinner in the tray.
+  A pending or failed transfer blocks Send. A notice identifies files and
+  machine-specific selections left behind.
 - **Configure a new lane** opens the New lane dialog in `configure-for-chat`
   mode (`CreateLaneDialogHost`): nothing is created; its recipe rides the
   launch as `ChatLaunchLaneConfig`, including `branchVars` (values for the
@@ -391,13 +396,18 @@ The iPhone draws the waiting effort / fast-mode change with the same X
 
 ### Attachment handling
 
-- If an upload loses its connection, the desktop and web composer wait one
-  second and retry that file once. The draft stays unsent. Removing the image,
-  changing chats or switching the destination cancels the pending retry.
-  A second failure leaves the usual manual retry. The composer never repeats a
-  clipboard read, a conversion or a send. If a chunk is interrupted, a browser
-  upload starts over. If only the final reply is missing, the browser asks for
-  the same result without uploading the file again.
+- If an upload loses its connection, the composer retries that file once. The
+  desktop waits one second. DAEX Web waits at least one second, then up to 15
+  seconds for its own link to be back. The draft stays unsent. Removing the
+  image, changing chats, switching the destination or, on the web,
+  disconnecting cancels the pending retry. A second failure leaves the usual
+  manual retry, which is a new upload. The composer never repeats a clipboard
+  read, a conversion or a send.
+- The web project uploader retries a small image with the same command ID so
+  the host can return its existing copy. An interrupted chunk restarts the
+  upload. A lost final reply only requires another finish request. A host
+  restart clears these records. Cancelling leaves any stored file in place.
+  See [Chunked staging](../sync-and-multi-device/README.md#chunked-staging-for-file-shaped-attachments).
 - Tray (`ChatAttachmentTray`) for composer and sent messages; preview modal uses
   the Files viewers on the chat's machine.
 - Prompt grammar (`shared/attachmentLabels.ts`): the k-th image is `[Image #k]`,
@@ -411,8 +421,11 @@ The iPhone draws the waiting effort / fast-mode change with the same X
 - **Remote hosts** with `features.attachmentUploadV1` take a streamed upload
   (single-use ticket from `chat.createAttachmentUpload`, POST to
   `/ade-attachments/upload`); others use `chat.saveTempAttachment` (10 MB).
-  iOS documents and videos use the chunked `chat.beginTempFileAttachment`
-  contract (50 MB).
+  iOS documents and videos and DAEX Web project uploads use the chunked
+  `chat.beginTempFileAttachment` contract (50 MiB) on compatible hosts.
+  The web project uploader can send images up to 512 KiB in one
+  `chat.savePrivateTempAttachment` request when the host lists the action
+  and the image bytes match the filename extension.
 - Writes to `<projectRoot>/.ade/attachments` follow
   `shared/chatAttachmentStagingFs.ts` (UUID name, checked extension,
   containment).
