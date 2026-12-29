@@ -272,7 +272,6 @@ export async function probeTerminalPath(args: {
     ?? null;
   if (!workspace) return closed;
 
-  let hadProbeError = false;
   if (!target.workspace && args.cwd) {
     const root = normalizePath(workspace.rootPath);
     const cwd = normalizePath(args.cwd);
@@ -289,7 +288,11 @@ export async function probeTerminalPath(args: {
         return { openable: true, path: joined };
       }
       if (probe.kind === "directory") return { openable: true, path: joined };
-      if (probe.kind === "error") hadProbeError = true;
+      // When the CWD probe fails (e.g. transient transport error), do not fall
+      // through to the workspace root — a root file of the same name (such as
+      // `package.json` while cwd is `apps/web`) would mislink and cache the
+      // wrong file. Return failed immediately so the hover is not cached.
+      if (probe.kind === "error") return failed;
     }
   }
 
@@ -299,8 +302,8 @@ export async function probeTerminalPath(args: {
     pin: args.pin,
     reportErrors: true,
   });
-  if (probe.kind === "error") hadProbeError = true;
-  else if (probe.kind !== "missing") return { openable: true, path: args.location.path };
+  const hadProbeError = probe.kind === "error";
+  if (!hadProbeError && probe.kind !== "missing") return { openable: true, path: args.location.path };
 
   if (!target.openFilePath.includes("/") || !/\.[A-Za-z0-9]{1,8}$/.test(target.openFilePath)) {
     return hadProbeError ? failed : closed;

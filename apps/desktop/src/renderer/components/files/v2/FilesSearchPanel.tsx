@@ -157,23 +157,13 @@ function classifySearchError(
 
 /**
  * Let non-option buttons (Retry, Include ignored files, Close search, group
- * collapse toggles) handle their own Enter/Space keys instead of stealing Enter
- * to open the highlighted search result. Result rows carry `role="option"`.
+ * collapse toggles) handle their own Enter key instead of stealing Enter to
+ * open the highlighted search result. Result rows carry `role="option"`.
  */
 function isNonOptionButton(target: EventTarget | null): boolean {
-  if (!target || typeof target !== "object") return false;
-  const candidate = target as {
-    tagName?: unknown;
-    getAttribute?: (name: string) => string | null;
-    closest?: (selector: string) => { getAttribute?: (name: string) => string | null } | null;
-  };
-  const button = typeof candidate.closest === "function"
-    ? candidate.closest("button")
-    : typeof candidate.tagName === "string" && candidate.tagName.toUpperCase() === "BUTTON"
-      ? candidate
-      : null;
-  if (!button) return false;
-  return button.getAttribute?.("role") !== "option";
+  if (!(target instanceof Element)) return false;
+  const button = target.closest("button");
+  return button != null && button.getAttribute("role") !== "option";
 }
 
 function baseName(path: string): string {
@@ -432,7 +422,8 @@ export function FilesSearchPanel({
     if (contentsError) {
       setContentRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
     }
-  }, [searchKey, namesError, contentsError]);
+    if (variant === "overlay") inputRef.current?.focus();
+  }, [searchKey, namesError, contentsError, variant]);
 
   const retryOnGenuineReconnect = useCallback(() => {
     if (!searchKey) return;
@@ -618,11 +609,6 @@ export function FilesSearchPanel({
 
   const handleKey = useCallback((key: string, target: EventTarget | null = null): boolean => {
     const { flat: rows, active: index, openItem: open, dismiss: close } = latest.current;
-    if (key === "Escape") {
-      close();
-      return true;
-    }
-    if (isNonOptionButton(target)) return false;
     if (key === "ArrowDown") {
       scrollToActiveRef.current = true;
       setActive((current) => Math.min(rows.length - 1, current + 1));
@@ -634,7 +620,12 @@ export function FilesSearchPanel({
       return true;
     }
     if (key === "Enter") {
+      if (isNonOptionButton(target)) return false;
       open(rows[index]);
+      return true;
+    }
+    if (key === "Escape") {
+      close();
       return true;
     }
     return false;
