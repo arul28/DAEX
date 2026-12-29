@@ -119,6 +119,15 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     expect([provider.bootKeys, usedMilli()]).toEqual([[], 0]);
   });
 
+  it("a Start that was reading the Mac when the person stopped it leaves the stop in force", async () => {
+    seedMac(STARTING);
+    // NoMac hasn't answered that stop yet.
+    provider.during.read = async () => harness.exec("update cloud_computers set mac_stopped_session_id = 'ses_mac', mac_start_token = null where instance_id = ?", MAC);
+    await harness.send(OWNER, "POST", `/cloud/instances/${MAC}/start`);
+    expect(provider.reads).toBe(1);
+    expect(computer(harness, MAC)).toMatchObject({ status: "starting", awake_since: null, mac_stopped_session_id: "ses_mac" });
+  });
+
   it("a stop closes the meter even when its stretch was restarted while NoMac answered", async () => {
     seedMac({ awake_since: NOW - 5 * MINUTE });
     provider.during.stop = async () => harness.exec("update cloud_computers set awake_since = ? where instance_id = ?", NOW - MINUTE, MAC);
@@ -269,11 +278,11 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
   it("an upkeep session's end told twice only raises what it cost", async () => {
     seedMac({ status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_last_session_at: NOW - 26 * DAY, created_at: NOW - 60 * DAY });
     await runMacDriveUpkeep(harness.env, clock);
-    const ended = (id: string, billed_seconds: number, accrued_microunits: string) => provider.deliverRaw("mac.ended", {
+    const ended = (id: string, billed_seconds?: number, accrued_microunits?: string) => provider.deliverRaw("mac.ended", {
       session: { ...session, state: "ended", ready_at: new Date(NOW).toISOString(), cost: { billed_seconds, accrued_microunits } },
     }, id);
-    // The first end replaces the two-minute estimate, also with less.
-    for (const [id, seconds, cost, kept] of [["a", 60, "10000", 10_000], ["b", 75, "12500", 12_500], ["c", 60, "10000", 12_500]] as const) {
+    // The first bill replaces the two-minute estimate, also with less, and also after an end that brought none.
+    for (const [id, seconds, cost, kept] of [["none", undefined, undefined, upkeepRow().cost_micros], ["a", 60, "10000", 10_000], ["b", 75, "12500", 12_500], ["c", 60, "10000", 12_500]] as const) {
       await ended(id, seconds, cost);
       expect(upkeepRow()).toMatchObject({ cost_micros: kept });
     }

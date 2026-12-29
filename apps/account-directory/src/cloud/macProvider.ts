@@ -498,9 +498,14 @@ export async function startMac(env: CloudEnv, row: ComputerRow, now: number, mac
     const current = await readSession(env, row.mac_session_id);
     if (current !== "unreadable" && current && isLiveSession(current) && current.state !== "stopping") {
       // A stop asked before that never reached NoMac: this start is the newer word, so the tick doesn't ask it again.
-      const wanted = env.DB.prepare("update cloud_computers set mac_stopped_session_id = null where instance_id = ? and mac_stopped_session_id = ?").bind(row.instance_id, current.id);
-      await env.DB.batch([wanted, ...macObservedStatements(env, row, current, now, reason ?? "start_reused", macId)]);
-      return macStatusOf(macStateOfSession(current).state);
+      // Only one the row had when this start read it: a stop asked while NoMac answered is newer, and it holds.
+      const wanted = row.mac_stopped_session_id === current.id
+        ? [env.DB.prepare("update cloud_computers set mac_stopped_session_id = null where instance_id = ? and mac_stopped_session_id = ?").bind(row.instance_id, current.id)]
+        : [];
+      await env.DB.batch([...wanted, ...macObservedStatements(env, row, current, now, reason ?? "start_reused", macId)]);
+      // The caller writes this answer, so it is the row's own: never `running` for a Mac being stopped.
+      const kept = await env.DB.prepare("select status from cloud_computers where instance_id = ?").bind(row.instance_id).first<{ status: string }>();
+      return kept?.status ?? "stopped";
     }
   }
   const token = `${now}.${crypto.randomUUID()}`;

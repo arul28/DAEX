@@ -356,8 +356,9 @@ async function stopReadyUpkeep(env: CloudEnv, entry: Pick<OpenUpkeep, "session_i
 
 /**
  * One upkeep session as NoMac reports it: ready moves its drive's clock, ended closes it with what NoMac billed (nothing
- * for one that never became ready; its estimate stays when NoMac gives no number). The first end replaces the estimate;
- * a second one (the stop's answer and `mac.ended` in either order) only ever raises what NoMac billed. Says what the session is now: `ready`
+ * for one that never became ready; its estimate stays when NoMac gives no number). The first bill replaces the
+ * estimate, also after an end that brought none (`billed_seconds` still 0); a second one (the stop's answer and
+ * `mac.ended` in either order) only ever raises what NoMac billed. Says what the session is now: `ready`
  * is for the caller to stop.
  */
 async function settleUpkeepEntry(env: CloudEnv, entry: Pick<OpenUpkeep, "session_id" | "instance_id">, session: MacSession | null, now: number): Promise<"ready" | "ended" | "waiting"> {
@@ -374,7 +375,7 @@ async function settleUpkeepEntry(env: CloudEnv, entry: Pick<OpenUpkeep, "session
       update cloud_mac_sessions set ended_at = coalesce(ended_at, ?1), ready_at = coalesce(ready_at, ?2),
         end_reason = coalesce(end_reason, case when coalesce(ready_at, ?2) is null then 'upkeep_never_ran' else 'upkeep' end),
         billed_seconds = case when coalesce(ready_at, ?2) is null then 0 when ended_at is null then coalesce(?3, billed_seconds) else max(billed_seconds, coalesce(?3, 0)) end,
-        cost_micros = case when coalesce(ready_at, ?2) is null then 0 when ended_at is null then coalesce(?4, cost_micros) else max(cost_micros, coalesce(?4, 0)) end
+        cost_micros = case when coalesce(ready_at, ?2) is null then 0 when ended_at is null or billed_seconds = 0 then coalesce(?4, cost_micros) else max(cost_micros, coalesce(?4, 0)) end
       where session_id = ?5
     `).bind(session ? (isoMs(session.shutdown_at) ?? now) : now, readyAt, billedSeconds, costMicros, entry.session_id));
   } else if (readyAt != null) {
