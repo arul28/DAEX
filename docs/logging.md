@@ -172,9 +172,18 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   to failure diagnostics. For known `cloudLaneLifeCall` methods, issues also
   carry `operation` and a closed `reason`. The tags exclude call arguments.
 - Every failed brain action that is a defect (`reportFailedAction` in
-  `adeRpcServer.ts`, tagged `runtime.action`).
+  `adeRpcServer.ts`, tagged `runtime.action`). Brain errors already captured
+  by their service (`markReportedToSentry`) carry `reported: true` on the
+  action reply so desktop `ipcCapture.ts` does not file a second issue.
 - Unexpected `logger.error` lines. The bridge skips separately reported
   process crashes and keeps `window.console` as a warning log.
+- Actionable OpenCode server launch failures (`OpenCodeLaunchError` in
+  `openCodeServer.ts`, fingerprinted `["opencode", "server_launch", kind,
+  platform]`, tagged `area: opencode`, `opencode.diagnostic`, `platform`;
+  expected `quarantined` and missing-binary `not-installed` stay Sentry Logs),
+  and sustained OpenCode event-stream stalls with active listeners (3
+  consecutive stalls, one warning per server, fingerprinted
+  `["opencode", "event_stream_stalled", platform]`).
 - The brain's `sync_tunnel.relay_outage` warning after five continuous minutes
   down following a successful connection. Sleep, offline and no-route time
   are excluded. A stable sample of one in four non-Cloud machines reports
