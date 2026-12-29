@@ -696,6 +696,9 @@ struct WorkChatSummaryRenderContext: Equatable {
   let orchestrationParentSessionId: String?
   let subagentTakeoverPromptShownAt: String?
   let parentTitle: String?
+  /// The real scout that started this chat, when one did. Drives the live mini
+  /// Scout avatar and live name on the lineage breadcrumb and takeover banner.
+  let parentBotId: String?
   /// The host's own count of what is still blocking this chat. The only thing
   /// that can rescue a pending-input card the transcript swept without a
   /// `pending_input_resolved` receipt — see `WorkPendingInputQueue.resolved(_:)`.
@@ -734,7 +737,7 @@ struct WorkChatSummaryRenderContext: Equatable {
   /// lane's own tools.
   var remoteDevices: [WorkRemoteWorkDevice] = []
 
-  init(_ summary: AgentChatSessionSummary?, parentTitle: String? = nil) {
+  init(_ summary: AgentChatSessionSummary?, parentTitle: String? = nil, parentBotId: String? = nil) {
     self.currentTurnId = summary?.status == "active" ? summary?.currentTurnId : nil
     guard let summary else {
       self.compactionIdleMode = "ask"
@@ -770,6 +773,7 @@ struct WorkChatSummaryRenderContext: Equatable {
       self.orchestrationParentSessionId = nil
       self.subagentTakeoverPromptShownAt = nil
       self.parentTitle = nil
+      self.parentBotId = nil
       self.pendingInputItemId = nil
       self.activeBackgroundTaskCount = nil
       self.pendingSettings = nil
@@ -816,6 +820,7 @@ struct WorkChatSummaryRenderContext: Equatable {
     self.orchestrationParentSessionId = summary.orchestrationParentSessionId
     self.subagentTakeoverPromptShownAt = summary.subagentTakeoverPromptShownAt
     self.parentTitle = parentTitle
+    self.parentBotId = nonEmptyTrimmed(parentBotId)
     self.pendingInputItemId = summary.pendingInputItemId
     self.activeBackgroundTaskCount = summary.activeBackgroundTaskCount
     self.pendingSettings = workPendingSettingsChip(
@@ -3063,16 +3068,14 @@ struct WorkChatSessionView: View, Equatable {
     // so the Accept / Decline actions are always in reach instead of scrolled
     // off the top of the transcript.
 
-    // Only a chat that reports back names its parent. A chat that does not
-    // report back (a peer) shows no parent link, the same as desktop.
-    if let parentId = chatSummaryContext.orchestrationParentSessionId?
-      .trimmingCharacters(in: .whitespacesAndNewlines),
-       !parentId.isEmpty,
-       parentId != session.id,
-       chatSummaryContext.spawnKind == .subagent,
-       let onOpenParentSession {
+    // Only a chat that reports back names its parent, except a Scout-started
+    // peer chat which still shows "Started by <Scout>" (matching desktop
+    // `AgentChatPane`).
+    if showsLineageBreadcrumb, let onOpenParentSession {
       WorkSubagentLineageBreadcrumb(
+        reporting: chatSummaryContext.spawnKind == .subagent,
         parentTitle: chatSummaryContext.parentTitle,
+        parentBotId: chatSummaryContext.parentBotId,
         onOpen: onOpenParentSession
       )
     }
@@ -3152,20 +3155,23 @@ struct WorkChatSessionView: View, Equatable {
     .font(.footnote.weight(.semibold))
   }
 
+  private var showsLineageBreadcrumb: Bool {
+    guard onOpenParentSession != nil else { return false }
+    let parentId = chatSummaryContext.orchestrationParentSessionId?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !parentId.isEmpty, parentId != session.id else { return false }
+    if chatSummaryContext.spawnKind == .subagent { return true }
+    return chatSummaryContext.spawnKind == .peer && chatSummaryContext.parentBotId != nil
+  }
+
   /// Whether the overview band above the transcript has anything to say. It is
   /// a row in the collection view, so "renders nothing" has to be decided
   /// before the row exists rather than by an `EmptyView` occupying a cell.
   var sessionOverviewHasContent: Bool {
-    let parentId = chatSummaryContext.orchestrationParentSessionId?
-      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    let hasBreadcrumb = !parentId.isEmpty
-      && parentId != session.id
-      && chatSummaryContext.spawnKind == .subagent
-      && onOpenParentSession != nil
     let hasError = errorMessageSnapshot != nil
       && !hostUnreachable
       && !suppressDomainHydrationNotices
-    return hasBreadcrumb || hasError
+    return showsLineageBreadcrumb || hasError
   }
 
   /// The chips and the composer are reserved by the transcript's bottom
@@ -3200,6 +3206,7 @@ struct WorkChatSessionView: View, Equatable {
       hasher.combine(errorMessageSnapshot)
       hasher.combine(errorNoticeTitle)
       hasher.combine(chatSummaryContext.parentTitle)
+      hasher.combine(chatSummaryContext.parentBotId)
       hasher.combine(chatSummaryContext.orchestrationParentSessionId)
       hasher.combine(chatSummaryContext.spawnKind)
       hasher.combine(onOpenParentSession != nil)
@@ -4334,6 +4341,7 @@ struct WorkChatSessionView: View, Equatable {
          onTakeOverSubagent != nil || onKeepReportingSubagent != nil {
         WorkSubagentTakeoverBanner(
           parentTitle: chatSummaryContext.parentTitle,
+          parentBotId: chatSummaryContext.parentBotId,
           takeOverEnabled: onTakeOverSubagent != nil && !actionInFlight && !hostUnreachable,
           keepReportingEnabled: onKeepReportingSubagent != nil && !actionInFlight && !hostUnreachable,
           onTakeOver: {
@@ -7259,12 +7267,13 @@ struct WorkComposerStopButton: View {
 struct WorkSubagentTakeoverBanner: View {
   var subject = "chat"
   let parentTitle: String?
+  var parentBotId: String? = nil
   let takeOverEnabled: Bool
   let keepReportingEnabled: Bool
   let onTakeOver: @MainActor () async -> Void
   let onKeepReporting: @MainActor () async -> Void
 
-  private var line: String {
+  private var plainLine: String {
     if let named = parentTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !named.isEmpty {
       return "This \(subject) reports back to \"\(named)\". Take it over?"
     }
@@ -7273,13 +7282,17 @@ struct WorkSubagentTakeoverBanner: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text("Take over this \(subject)?")
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-      Text(line)
-        .font(.caption)
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
+      if let botId = nonEmptyTrimmed(parentBotId) {
+        WorkScoutTakeoverHeader(subject: subject, botId: botId)
+      } else {
+        Text("Take over this \(subject)?")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        Text(plainLine)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
       HStack(spacing: 8) {
         Button {
           Task { await onTakeOver() }
@@ -7314,9 +7327,33 @@ struct WorkSubagentTakeoverBanner: View {
   }
 }
 
+private struct WorkScoutTakeoverHeader: View {
+  let subject: String
+  let botId: String
+  @ObservedObject private var store = BotsStore.shared
+
+  var body: some View {
+    let scout = workResolveParentScoutDisplay(botId: botId, store: store)
+    let target = scout.fullName ?? "a \(Brand.botNoun.lowercased())"
+    HStack(spacing: 6) {
+      if let look = scout.look {
+        BotAvatarView(look: look, size: 16, state: .still)
+      }
+      Text("Take over this \(subject)?")
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(ADEColor.textPrimary)
+    }
+    Text("This \(subject) reports back to \(target). Take it over?")
+      .font(.caption)
+      .foregroundStyle(ADEColor.textSecondary)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+}
+
 struct WorkSubagentLineageBreadcrumb: View {
   var reporting = true
   let parentTitle: String?
+  var parentBotId: String? = nil
   let onOpen: () -> Void
 
   private var sourceLabel: String {
@@ -7325,17 +7362,73 @@ struct WorkSubagentLineageBreadcrumb: View {
   }
 
   var body: some View {
+    if let botId = nonEmptyTrimmed(parentBotId) {
+      WorkScoutLineageBreadcrumb(reporting: reporting, botId: botId, onOpen: onOpen)
+    } else {
+      Button(action: onOpen) {
+        HStack(spacing: 8) {
+          Image(systemName: "arrow.turn.up.left")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.accent)
+
+          VStack(alignment: .leading, spacing: 1) {
+            Text(reporting ? "Reporting to" : "Started by")
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(ADEColor.accent)
+            Text(sourceLabel)
+              .font(.caption)
+              .foregroundStyle(ADEColor.textSecondary)
+              .lineLimit(1)
+              .truncationMode(.tail)
+          }
+
+          Spacer(minLength: 4)
+
+          Image(systemName: "chevron.right")
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(ADEColor.textMuted)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .background(ADEColor.cardBackground.opacity(0.62), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .stroke(ADEColor.accent.opacity(0.18), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(reporting ? "Reporting to \(sourceLabel)" : "Started by \(sourceLabel)")
+      .accessibilityHint("Opens the parent session.")
+    }
+  }
+}
+
+private struct WorkScoutLineageBreadcrumb: View {
+  let reporting: Bool
+  let botId: String
+  let onOpen: () -> Void
+  @ObservedObject private var store = BotsStore.shared
+
+  var body: some View {
+    let scout = workResolveParentScoutDisplay(botId: botId, store: store)
+    let spokenTarget = scout.fullName ?? "a \(Brand.botNoun.lowercased())"
     Button(action: onOpen) {
       HStack(spacing: 8) {
-        Image(systemName: "arrow.turn.up.left")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(ADEColor.accent)
+        if let look = scout.look {
+          BotAvatarView(look: look, size: 20, state: .still)
+        } else {
+          Image(systemName: "arrow.turn.up.left")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.accent)
+        }
 
         VStack(alignment: .leading, spacing: 1) {
           Text(reporting ? "Reporting to" : "Started by")
             .font(.caption2.weight(.semibold))
             .foregroundStyle(ADEColor.accent)
-          Text(sourceLabel)
+          Text(scout.displayName)
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
             .lineLimit(1)
@@ -7359,8 +7452,8 @@ struct WorkSubagentLineageBreadcrumb: View {
       .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
     .buttonStyle(.plain)
-    .accessibilityLabel(reporting ? "Reporting to \(sourceLabel)" : "Started by \(sourceLabel)")
-    .accessibilityHint("Opens the parent session.")
+    .accessibilityLabel(reporting ? "Reporting to \(spokenTarget)" : "Started by \(spokenTarget)")
+    .accessibilityHint("Opens \(spokenTarget).")
   }
 }
 

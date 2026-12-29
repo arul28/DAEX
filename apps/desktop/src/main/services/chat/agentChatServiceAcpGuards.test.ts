@@ -288,28 +288,37 @@ describe("Antigravity chats", () => {
   };
 
   function open(onPrompt: (agent: MockAcpAgent, sessionId: string) => Promise<void> = async () => {}) {
-    const agent = createMockAcpAgent({ agentCapabilities: { loadSession: true } });
-    for (const method of ["session/new", "session/load", "session/resume"]) {
-      agent.on(method, () => ({ result: { sessionId: "agy-1", configOptions: [modelOption] } }));
-    }
-    for (const method of ["session/close", "session/set_config_option", "session/set_mode", "session/cancel"]) {
-      agent.on(method, () => ({ result: {} }));
-    }
-    agent.on("session/prompt", async (params) => {
-      await onPrompt(agent, (params as { sessionId: string }).sessionId);
-      return { result: { stopReason: "end_turn" } };
-    });
+    const makeAgent = () => {
+      const agent = createMockAcpAgent({ agentCapabilities: { loadSession: true } });
+      for (const method of ["session/new", "session/load", "session/resume"]) {
+        agent.on(method, () => ({ result: { sessionId: "agy-1", configOptions: [modelOption] } }));
+      }
+      for (const method of ["session/close", "session/set_config_option", "session/set_mode", "session/cancel"]) {
+        agent.on(method, () => ({ result: {} }));
+      }
+      agent.on("session/prompt", async (params) => {
+        await onPrompt(agent, (params as { sessionId: string }).sessionId);
+        return { result: { stopReason: "end_turn" } };
+      });
+      return agent;
+    };
+    const agent = makeAgent();
+    const agents: MockAcpAgent[] = [];
     const pool = createAcpSessionPool();
     teardown.push(() => pool.disposeAll("test teardown"));
     const events: AgentChatEventEnvelope[] = [];
     const { service } = createService({
       onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      acpSpawnOverride: () => agent.child,
+      acpSpawnOverride: () => {
+        const next = agents.length ? makeAgent() : agent;
+        agents.push(next);
+        return next.child;
+      },
       acpSessionPool: pool,
     });
     teardown.push(() => { void service.disposeAll(); });
     const ofType = (type: string) => events.map(({ event }) => event as Record<string, any>).filter((event) => event.type === type);
-    const prompts = (): string[] => agent.received
+    const prompts = (): string[] => agents.flatMap((process) => process.received)
       .filter((entry) => entry.method === "session/prompt")
       .map((entry) => (entry.params as { prompt: Array<{ type: string; text?: string }> }).prompt
         .map((block) => block.text ?? "").join(""));

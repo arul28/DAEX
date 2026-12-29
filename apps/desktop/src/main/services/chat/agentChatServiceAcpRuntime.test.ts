@@ -1,3 +1,4 @@
+import type { AcpSpawnPlan } from "./acpHost/acpHostTypes";
 import {
   AcpHostModule,
   AcpSession,
@@ -1522,11 +1523,11 @@ describe("acp chat runtime", () => {
   });
 
   it("ends idle processes on a login change, never a running turn, and never hands out the older login's process", async () => {
-    // P5 §6. One agent per spawn, so each process is told apart by its agent.
-    const agents: MockAcpAgent[] = [];
+    const agents = new Map<string, MockAcpAgent[]>();
     const held: Array<() => void> = [];
     let sessionCounter = 0;
-    const spawnAgent = () => {
+    const spawnAgent = ({ env }: AcpSpawnPlan) => {
+      const owner = env.ADE_CHAT_SESSION_ID!;
       const agent = createMockAcpAgent();
       const session = () => ({ result: { sessionId: `acp-${++sessionCounter}` } });
       agent.on("session/new", session);
@@ -1541,7 +1542,7 @@ describe("acp chat runtime", () => {
         if (text.includes("hold")) await new Promise<void>((resolve) => { held.push(resolve); });
         return { result: { stopReason: "end_turn" } };
       });
-      agents.push(agent);
+      agents.set(owner, [...(agents.get(owner) ?? []), agent]);
       return agent.child;
     };
     const pool = createAcpSessionPool();
@@ -1557,44 +1558,40 @@ describe("acp chat runtime", () => {
     const doneFor = (sessionId: string) => events
       .filter((envelope) => envelope.sessionId === sessionId && envelope.event.type === "done")
       .map((envelope) => envelope.event as Record<string, any>);
-    const sessionStartsOn = (agent: MockAcpAgent) => agent.methodsReceived()
-      .filter((method) => method === "session/new" || method === "session/load" || method === "session/resume").length;
-
     const busy = await open();
     const idle = await open();
     await harness.service.sendMessage({ sessionId: idle.id, text: "first" });
     await vi.waitFor(() => expect(doneFor(idle.id)).toHaveLength(1));
     void harness.service.sendMessage({ sessionId: busy.id, text: "hold this turn" });
     await vi.waitFor(() => expect(held).toHaveLength(1));
-    // Both chats share the one Grok process of the old login.
-    expect(agents).toHaveLength(1);
+    // Same lane and login, but each shell must address its own chat.
+    const running = agents.get(busy.id)![0]!;
+    expect(running).not.toBe(agents.get(idle.id)![0]);
 
-    // The generation bump `noteProviderLoginChanged` makes (its cache resets are mocked here).
     noteProviderModelsChanged("grok");
     harness.service.restartProviderRuntimesWhenIdle("grok");
 
     // The idle chat's next turn runs in a new process, on the new login.
     await harness.service.sendMessage({ sessionId: idle.id, text: "second" });
     await vi.waitFor(() => expect(doneFor(idle.id)).toHaveLength(2));
-    expect(agents).toHaveLength(2);
-    expect(sessionStartsOn(agents[1]!)).toBe(1);
+    expect(agents.get(idle.id)).toHaveLength(2);
     // A new chat never gets the process the running turn still holds.
     const fresh = await open();
     await harness.service.sendMessage({ sessionId: fresh.id, text: "hello" });
     await vi.waitFor(() => expect(doneFor(fresh.id)).toHaveLength(1));
-    expect(sessionStartsOn(agents[0]!)).toBe(2);
+    expect(agents.get(fresh.id)).toHaveLength(1);
 
     // The running turn was never cut: it ends on its own, completed.
-    expect((agents[0]!.child as unknown as { killed?: boolean }).killed).not.toBe(true);
+    expect(running.child.killed).toBe(false);
     expect(doneFor(busy.id)).toHaveLength(0);
     held[0]!();
     await vi.waitFor(() => expect(doneFor(busy.id)).toHaveLength(1));
     expect(doneFor(busy.id)[0]?.status).toBe("completed");
-    // Then its process of the old login ends too, and its next turn starts on the new one.
-    await vi.waitFor(() => expect(agents[0]!.methodsReceived()).toContain("session/close"));
+    await vi.waitFor(() => expect(running.child.killed).toBe(true));
+    await vi.waitFor(() => expect(running.methodsReceived()).toContain("session/close"));
     await harness.service.sendMessage({ sessionId: busy.id, text: "after" });
     await vi.waitFor(() => expect(doneFor(busy.id)).toHaveLength(2));
-    expect(sessionStartsOn(agents[0]!)).toBe(2);
+    expect(agents.get(busy.id)).toHaveLength(2);
   });
 
   it("starts an idle chat's next turn with an integration added meanwhile, and never under a running turn", async () => {
@@ -1969,12 +1966,15 @@ describe("acp chat runtime", () => {
     await ctoSend;
     expect(answers.spoofedShell).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
 
-    // Non-CTO chat (no `daex-cto` lease) must still prompt even if rawInput names `daex-cto`.
     const { id: nonCtoId } = await harness.service.createSession({
       laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
     });
     const nonCtoSend = harness.service.sendMessage({ sessionId: nonCtoId, text: "try spoofed cto" });
     await vi.waitFor(() => expect(eventsOfType({ events }, "approval_request")).toHaveLength(3));
+    // Even without a botId, the legacy CTO gets its own process with no warm window.
+    expect(pool.size()).toBe(2);
+    await harness.service.dispose({ sessionId });
+    await vi.waitFor(() => expect(pool.size()).toBe(1));
     expect(answers.nonCto).toBeUndefined();
     await harness.service.respondToInput({ sessionId: nonCtoId, itemId: eventsOfType({ events }, "approval_request")[2]!.itemId, decision: "decline" });
     await vi.waitFor(() => expect(eventsOfType({ events }, "done")).toHaveLength(2));

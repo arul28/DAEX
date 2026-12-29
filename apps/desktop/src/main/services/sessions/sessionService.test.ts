@@ -307,30 +307,33 @@ describe("sessionService resume metadata", () => {
     insertProjectGraph(db);
     const service = createSessionService({ db });
 
+    const parent = "parent-session-1";
+    const child = { id: "session-lineage", chatSessionId: null, orchestrationParentSessionId: parent, spawnKind: "subagent" };
+    const cli = { laneId: "lane-1", ptyId: null, tracked: true };
     service.create({
-      sessionId: "session-lineage", laneId: "lane-1", ptyId: null, tracked: true, title: "Codex CLI child",
-      startedAt: "2026-07-18T04:10:54.789Z",
-      transcriptPath: "/tmp/session-lineage.log",
-      toolType: "codex",
+      ...cli, sessionId: child.id, title: "Codex CLI child", toolType: "codex",
+      startedAt: "2026-07-18T04:10:54.789Z", transcriptPath: "/tmp/session-lineage.log",
       resumeMetadata: {
-        provider: "codex",
-        targetKind: "thread", targetId: null, launch: { permissionMode: "default" },
-        orchestrationParentSessionId: "parent-session-1",
-        spawnKind: "subagent",
+        provider: "codex", targetKind: "thread", targetId: null, launch: { permissionMode: "default" },
+        orchestrationParentSessionId: parent, spawnKind: "subagent",
       },
     });
-
-    const child = {
-      id: "session-lineage", chatSessionId: null, orchestrationParentSessionId: "parent-session-1", spawnKind: "subagent",
-    };
     expect(service.list({ laneId: "lane-1" })).toMatchObject([child]);
-    service.setResumeCommand("session-lineage", "codex resume thread-1");
+    const projection = {
+      sessionService: service, logger: createLogger(),
+      agentChatService: {
+        listSessions: async () => [], getSessionSummary: async () => null,
+        getHiddenChatMarker: async (id: string) => id === parent ? { identityKey: "cto" } : null,
+        scoutIdOfSession: () => "scout",
+      },
+    };
+    const spawned = { ...child, parentIdentityKey: "cto", parentBotId: "scout" };
+    expect(await listSessionsWithChatProjection(projection)).toMatchObject([spawned]);
+    expect(await getSessionWithChatProjection(projection, child.id)).toMatchObject(spawned);
+    service.setResumeCommand(child.id, "codex resume thread-1");
     expect(service.get(child.id)).toMatchObject({
-      ...child,
-      resumeMetadata: { targetId: "thread-1", orchestrationParentSessionId: child.orchestrationParentSessionId, spawnKind: "subagent" },
+      ...child, resumeMetadata: { targetId: "thread-1", orchestrationParentSessionId: parent, spawnKind: "subagent" },
     });
-
-    const parent = child.orchestrationParentSessionId;
     service.setCliLineage(child.id, { orchestrationParentSessionId: parent, spawnKind: "peer", reportingTakenOver: true });
     service.setCliLineage(child.id, { orchestrationParentSessionId: parent, spawnKind: "subagent" });
     const raw = db.get<{ meta: string }>("select resume_metadata_json as meta from terminal_sessions where id = ?", [child.id]);
@@ -339,16 +342,11 @@ describe("sessionService resume metadata", () => {
     // A CLI ADE cannot resume (Devin: no resume metadata) keeps its parent
     // from create on, and across the resume hint its exit prints.
     service.create({
-      sessionId: "session-devin-child", laneId: "lane-1", ptyId: null, tracked: true,
-      title: "Devin CLI child",
-      startedAt: "2026-07-18T04:11:00.000Z",
-      transcriptPath: "/tmp/session-devin-child.log",
-      toolType: "devin",
+      ...cli, sessionId: "session-devin-child", title: "Devin CLI child", toolType: "devin",
+      startedAt: "2026-07-18T04:11:00.000Z", transcriptPath: "/tmp/session-devin-child.log",
       resumeMetadata: {
         provider: "devin", targetKind: "session", targetId: null, launch: {},
-        orchestrationParentSessionId: "parent-session-1",
-        launchedBySessionId: "parent-session-1",
-        spawnKind: "subagent",
+        orchestrationParentSessionId: parent, launchedBySessionId: parent, spawnKind: "subagent",
       },
     });
     const devinLineage = {
