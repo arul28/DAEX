@@ -601,7 +601,7 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
       parentSessions: combinedRosterById, visibleParentIds: new Set(firstPage.map((row) => row.id)), nowMs,
     }).excludedTopLevelIds.size).toBe(0);
     // A quiet shell whose owner is locally present but hidden by a filter still
-    // leaves the top level, even when the caller supplies no parent map.
+    // stays at the top level, even when the caller supplies no parent map.
     const localFiltered = buildWorkNesting([cloudChildOfMacLead, cloudAttachedShell], {
       visibleParentIds: new Set([cloudAttachedShell.id]), nowMs,
     });

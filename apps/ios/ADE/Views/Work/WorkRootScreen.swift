@@ -605,6 +605,7 @@ struct WorkRootSyncInputs: Equatable {
   var accountReadEnded = false
   var suppressHydrationNotices = false
   var workStatus = SyncDomainStatus.disconnected
+  var drawingLeads: Set<LeadGenerationKey> = []
   var rosterRevision = 0
   /// The workspace owner's roster arrived on this connection. Its first
   /// answer after a reconnect can be an empty delta that moves no revision,
@@ -703,6 +704,7 @@ struct WorkRootSyncInputs: Equatable {
     suppressHydrationNotices = sync.shouldSuppressDomainHydrationNotices
     workStatus = sync.status(for: .work)
     let activeProject = sync.activeProject
+    drawingLeads = Set(sync.pendingLeadGenerations.keys)
     rosterRevision = sync.rosterRevision(for: activeProject)
     rosterLiveOnConnection = sync.rosterLiveOnConnection
     checkoutsKnownOn = sync.workspaceCheckoutsAreKnown ? sync.workspaceMachineKey : nil

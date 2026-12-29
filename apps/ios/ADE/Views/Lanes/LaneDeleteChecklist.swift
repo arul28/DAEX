@@ -1175,7 +1175,7 @@ struct LaneDeleteSingleTargetsView: View {
           .font(.footnote.weight(.semibold))
           .foregroundStyle(ADEColor.textSecondary)
         Spacer(minLength: 8)
-        if editableTargets.count > 1 {
+        if editableTargets.count > 1 && (clearAll || !toggleableTargets.isEmpty) {
           Button {
             let next = !clearAll
             for (branch, scope) in (next ? toggleableTargets : editableTargets) {
