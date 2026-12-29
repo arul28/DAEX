@@ -1629,10 +1629,14 @@ struct WorkSessionDestinationContent: View {
   var proofRefreshKey: String {
     guard !personalChat else { return "personal:\(sessionId)" }
     let owner = syncInputs.proofOwnerKey.map { "\($0.machineKey)|\($0.ownerScope)|\($0.sessionId)" } ?? "none"
-    let connToken = syncInputs.isRemoteMachineChat
+    return "\(sessionId)|\(owner)|\(isLiveAndReachable)|\(syncInputs.supportsProofList)|\(syncInputs.savedCloudCopyAccountKey ?? "")|\(chatConnectionToken)"
+  }
+
+  /// Changes with each connection to the chat's computer, a brief flap too.
+  var chatConnectionToken: String {
+    syncInputs.isRemoteMachineChat
       ? (syncInputs.remoteChatConnectionId.map { String(describing: $0) } ?? "none") + ":" + String(syncInputs.remoteLinkRevision)
       : String(syncInputs.connectionGeneration)
-    return "\(sessionId)|\(owner)|\(isLiveAndReachable)|\(syncInputs.supportsProofList)|\(syncInputs.savedCloudCopyAccountKey ?? "")|\(connToken)"
   }
 
   @MainActor
@@ -2791,6 +2795,7 @@ struct WorkSessionDestinationContent: View {
       onSelect: handleSubagentSelection,
       onCancelScheduledWork: scheduledWorkCancelAction,
       onSetScheduledWorkPaused: scheduledWorkPauseAction,
+      eventWaitSource: eventWaitSource,
       onStopTask: stopTaskAction,
       proof: personalChat ? [] : artifacts,
       hasProofCitations: !personalChat && hasProofCitations,
@@ -3559,6 +3564,22 @@ struct WorkSessionDestinationContent: View {
         errorMessage = error.localizedDescription
       }
     }
+  }
+
+  /// Nil while the chat's computer is away (a read would only fail, or wake
+  /// it), and on a computer older than event waits.
+  private var eventWaitSource: WorkEventWaitSource? {
+    guard hostReachable, syncService.canInvokeChatRemoteAction("chat.listEventWaits", sessionId: sessionId) else {
+      return nil
+    }
+    return WorkEventWaitSource(
+      sessionId: sessionId,
+      connection: chatConnectionToken,
+      read: { try await syncService.listEventWaits(sessionId: sessionId) },
+      cancel: syncService.canInvokeChatRemoteAction("chat.cancelEventWait", sessionId: sessionId)
+        ? { wait in try await syncService.cancelEventWait(sessionId: sessionId, id: wait.id) }
+        : nil
+    )
   }
 
   private var scheduledWorkPauseAction: (@MainActor (Bool) async -> Void)? {

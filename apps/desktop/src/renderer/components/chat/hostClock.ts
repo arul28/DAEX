@@ -38,9 +38,55 @@ export function hostClockOffsetMs(sessionId: string | null | undefined): number 
   return (sessionId ? offsetBySession.get(sessionId)?.ms : undefined) ?? 0;
 }
 
+/**
+ * How far this window's clock is ahead of the host's, at least. The host stamps
+ * its answer to a history read after the read was sent, so measuring from the
+ * send can only make the difference smaller. A live or replayed event has no
+ * such bound: its stamp can be of any age.
+ */
+const floorBySession = new Map<string, { mark: string; asked: ClockReading; ms: number; slackMs: number }>();
+/** `base`: this window's clock against one that nobody sets. It moves when the clock is set, or the computer slept. */
+export type ClockReading = { atMs: number; base: number };
+export const clockReading = (): ClockReading => {
+  const atMs = Date.now();
+  return { atMs, base: atMs - performance.now() };
+};
+const MAX_SLACK_MS = 5_000;
+const sameClock = (reading: ClockReading) => Math.abs(reading.base - clockReading().base) < 2_000;
+
+/** `mark` names the connection the read went over: another computer, or this one after a sleep, is asked again. */
+export function noteHostAnswer(sessionId: string, mark: string, asked: ClockReading, hostTime: string | null | undefined): void {
+  const hostMs = hostTime ? Date.parse(hostTime) : Number.NaN;
+  // The clock was set while the read was out: the two times do not compare.
+  if (!Number.isFinite(hostMs) || !sameClock(asked)) return;
+  // The newest read counts: either clock can be set while the window is open.
+  const known = floorBySession.get(sessionId);
+  if (known?.mark === mark && sameClock(known.asked) && known.asked.atMs > asked.atMs) return;
+  floorBySession.set(sessionId, { mark, asked, ms: asked.atMs - hostMs, slackMs: Date.now() - asked.atMs });
+  for (const listener of listeners) listener();
+}
+
+/**
+ * The host's time at this window's `localMs`. The read it comes from took
+ * `slackMs`, and the host stamped its answer somewhere in it: this takes the
+ * end, so what started just after `localMs` counts as after, and a slow read
+ * can only add a few seconds before it. Null until the host
+ * answered a read of this chat over the connection `mark` names, and again
+ * after this window's clock was set.
+ */
+export function hostTimeAt(sessionId: string | null | undefined, mark: string, localMs: number): number | null {
+  const floor = sessionId ? floorBySession.get(sessionId) : undefined;
+  return floor?.mark === mark && sameClock(floor.asked)
+    ? localMs - floor.ms - Math.min(floor.slackMs, MAX_SLACK_MS)
+    : null;
+}
+
 export function subscribeHostClock(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
 
-registerAccountOwnedCache("hostClock", () => offsetBySession.clear());
+registerAccountOwnedCache("hostClock", () => {
+  offsetBySession.clear();
+  floorBySession.clear();
+});

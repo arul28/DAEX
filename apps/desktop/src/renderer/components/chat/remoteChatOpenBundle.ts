@@ -7,6 +7,8 @@ import type {
   OpenProjectBinding,
 } from "../../../shared/types";
 import type { ChatThreadComment } from "../../../shared/threadComments";
+import type { ClockReading } from "./hostClock";
+import { nextChatReadSequence } from "../../lib/agentChatSessionListCache";
 import { seedAgentChatSlashCommandsCache } from "../../lib/agentChatSlashCommandsCache";
 import { seedAiStatusCache } from "../../lib/aiDiscoveryCache";
 import {
@@ -24,8 +26,9 @@ import { accountReadStamp } from "../../state/accountScopedStorage";
 // is probed fresh.
 const openBundleUnsupportedPinKeys = new Set<string>();
 
-type BundledSummarySeed = { hit: true; summary: AgentChatSessionSummary | null } | { hit: false };
-type CachedBundledSummary = { summary: AgentChatSessionSummary | null; expiresAt: number };
+/** `seq`: when its read was sent (`nextChatReadSequence`), so it never passes for a newer one. */
+type BundledSummarySeed = { hit: true; summary: AgentChatSessionSummary | null; seq: number } | { hit: false };
+type CachedBundledSummary = { summary: AgentChatSessionSummary | null; seq: number; expiresAt: number };
 type BundledThreadCommentsSeed = { hit: true; comments: ChatThreadComment[] } | { hit: false };
 type CachedBundledThreadComments = { comments: ChatThreadComment[]; expiresAt: number };
 
@@ -33,6 +36,9 @@ const BUNDLED_SUMMARY_TTL_MS = 5_000;
 const MAX_CACHED_BUNDLED_SUMMARIES = 32;
 const pendingBundledSummaryByKey = new Map<string, Promise<BundledSummarySeed>>();
 const cachedBundledSummaryByKey = new Map<string, CachedBundledSummary>();
+/** When a chat's summary last changed: a bundle asked for before that brings the old one. */
+const summaryChangedSeqByKey = new Map<string, number>();
+const MAX_SUMMARY_CHANGES = 256;
 const pendingBundledThreadCommentsByKey = new Map<string, Promise<BundledThreadCommentsSeed>>();
 const cachedBundledThreadCommentsByKey = new Map<string, CachedBundledThreadComments>();
 
@@ -140,7 +146,7 @@ export function remoteHistoryFreshMs(
   return remaining;
 }
 
-type OpeningHistory = { snapshot: AgentChatEventHistorySnapshot; summary?: AgentChatSessionSummary | null };
+type OpeningHistory = { snapshot: AgentChatEventHistorySnapshot; /** When the read was sent, by this window's clock. */ askedAt: ClockReading; summary?: AgentChatSessionSummary | null };
 const openingReads = new Map<string, Promise<OpeningHistory>>();
 
 export function shareOpeningHistory(key: string, read: () => Promise<OpeningHistory>): Promise<OpeningHistory> {
@@ -209,7 +215,7 @@ export async function consumePendingOpenBundleSummary(
   if (cached) {
     cachedBundledSummaryByKey.delete(key);
     if (cached.expiresAt > Date.now()) {
-      return { hit: true, summary: cached.summary };
+      return { hit: true, summary: cached.summary, seq: cached.seq };
     }
   }
   const pending = pendingBundledSummaryByKey.get(key);
@@ -221,12 +227,19 @@ export async function consumePendingOpenBundleSummary(
   return result;
 }
 
+/** Forget the bundled summary, and the one a request already out will bring. */
 export function clearCachedBundledSummary(
   sessionId: string,
   pin: OpenProjectBinding | null | undefined,
 ): void {
   if (!sessionId || !pin) return;
-  cachedBundledSummaryByKey.delete(bundledKey(pin.key, sessionId));
+  const key = bundledKey(pin.key, sessionId);
+  cachedBundledSummaryByKey.delete(key);
+  summaryChangedSeqByKey.delete(key);
+  summaryChangedSeqByKey.set(key, nextChatReadSequence());
+  if (summaryChangedSeqByKey.size > MAX_SUMMARY_CHANGES) {
+    summaryChangedSeqByKey.delete(summaryChangedSeqByKey.keys().next().value!);
+  }
 }
 
 export async function consumePendingOpenBundleThreadComments(
@@ -268,7 +281,7 @@ function storeCachedBundledThreadComments(key: string, comments: ChatThreadComme
   }
 }
 
-function storeCachedBundledSummary(key: string, summary: AgentChatSessionSummary | null): void {
+function storeCachedBundledSummary(key: string, summary: AgentChatSessionSummary | null, seq: number): void {
   const now = Date.now();
   for (const [existingKey, entry] of cachedBundledSummaryByKey) {
     if (entry.expiresAt <= now) cachedBundledSummaryByKey.delete(existingKey);
@@ -276,6 +289,7 @@ function storeCachedBundledSummary(key: string, summary: AgentChatSessionSummary
   cachedBundledSummaryByKey.delete(key);
   cachedBundledSummaryByKey.set(key, {
     summary,
+    seq,
     expiresAt: now + BUNDLED_SUMMARY_TTL_MS,
   });
   while (cachedBundledSummaryByKey.size > MAX_CACHED_BUNDLED_SUMMARIES) {
@@ -398,6 +412,7 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
       }));
     }
 
+    const summarySeq = nextChatReadSequence();
     let summaryResolved = false;
     let threadCommentsResolved = false;
     try {
@@ -420,11 +435,12 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
       }, chatPin);
       if (bundle?.history) {
         if (isReadStillOwned(chatPin.key, accountStamp)) {
-          if (includeSummary && bundle.summary !== undefined) {
+          const summaryIsOld = (summaryChangedSeqByKey.get(summaryKey) ?? 0) > summarySeq;
+          if (includeSummary && bundle.summary !== undefined && !summaryIsOld) {
             const summaryValue = bundle.summary ?? null;
-            storeCachedBundledSummary(summaryKey, summaryValue);
+            storeCachedBundledSummary(summaryKey, summaryValue, summarySeq);
             args.onSummary?.(summaryValue);
-            resolvePendingSummary({ hit: true, summary: summaryValue });
+            resolvePendingSummary({ hit: true, summary: summaryValue, seq: summarySeq });
             summaryResolved = true;
           }
           if (Array.isArray(bundle.threadComments)) {

@@ -133,6 +133,7 @@ function TaskChat({ target, home, onTasksMoved }: { target: UpstreamChatRef; hom
                 laneLabel={session ? sessionLaneDisplayName(session) : null}
                 lockSessionId={sessionId}
                 lockSessionProvider={session ? providerFromChatToolType(session.toolType) : null}
+                lockSessionReasoningEffort={session?.reasoningEffort}
                 sessionTitleById={titles}
                 hideSessionTabs
                 hideLaneToolDrawers

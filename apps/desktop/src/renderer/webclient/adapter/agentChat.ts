@@ -155,6 +155,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       if (oldest === undefined) break;
       deliveredEventSet.delete(oldest);
     }
+    // A listener reads again on these. That read must not join one sent
+    // before the change: its answer is the old one.
+    const { event } = payload;
+    if (event.type === "session_meta_updated") {
+      if (event.eventWaitsChanged) infra.commands.invalidateCache(["chat.listEventWaits"]);
+      if (event.reasoningEffort !== undefined) infra.commands.invalidateCache(["chat.getSummary", "chat.listSessions"]);
+    }
     events.emit("agentChatEvent", payload);
   }
 
@@ -428,7 +435,9 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     getSummary: async (args, pin) => {
       guardPin("getSummary", pin);
       const scope = openDomainScope(infra);
-      const result = await call<AgentChatSessionSummary | null>("chat.getSummary", args, null);
+      // No last good answer when the host is away: the pane holds its own, and
+      // takes this one for what the chat's computer says now.
+      const result = await commands.call<AgentChatSessionSummary | null>("chat.getSummary", asRecord(args), { fallback: null, retainLastRead: false, joinInFlight: false });
       ensureFromResult(result);
       saveChatSummary(scope, result);
       return result;

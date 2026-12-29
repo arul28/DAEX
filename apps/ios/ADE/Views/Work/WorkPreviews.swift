@@ -4997,6 +4997,23 @@ struct WorkChatInfoPreviewHost: View {
     var sources: WorkChatSourceList?
   }
 
+  private static let eventWaits: WorkEventWaitSource = {
+    func at(_ hours: Double) -> String { Date().addingTimeInterval(hours * 3600).ISO8601Format() }
+    let json = """
+    [{"id":"w1","title":"Release PRs merged","event":"github.pr_merged","status":"waiting","match":"all",
+      "numbers":[1204,1207],"matched":[1204],"repo":"example/checkout","targetBranch":"main",
+      "prompt":"Tag the release and post the notes.","createdAt":"\(at(-2))","expiresAt":"\(at(70))"},
+     {"id":"w2","title":"CI on main","event":"github.workflow_run_completed","status":"failed","match":"all",
+      "workflow":"CI","branch":"main","error":"Check GitHub access and retry.",
+      "createdAt":"\(at(-1))","expiresAt":"\(at(20))"}]
+    """
+    return WorkEventWaitSource(
+      sessionId: "preview",
+      read: { try JSONDecoder().decode([AgentChatEventWait].self, from: Data(json.utf8)) },
+      cancel: { _ in }
+    )
+  }()
+
   private static let derived: Derived = {
     let options = WorkChatScrollBenchOptions.fromLaunchArguments()
     guard let path = options.transcriptPath else { return Derived() }
@@ -5030,6 +5047,7 @@ struct WorkChatInfoPreviewHost: View {
       onSelect: { _ in },
       onCancelScheduledWork: { _ in },
       onSetScheduledWorkPaused: { _ in },
+      eventWaitSource: Self.eventWaits,
       onStopTask: { _ in },
       proof: WorkProofPreviewData.turnArtifacts,
       onShowProof: {},

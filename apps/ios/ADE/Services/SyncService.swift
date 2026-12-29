@@ -16687,6 +16687,30 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
+  /// The chat's event waits, ended ones too: a failed one still shows for a while.
+  func listEventWaits(sessionId: String) async throws -> [AgentChatEventWait] {
+    let scope = chatCommandScope(for: sessionId)
+    return try await sendDecodableCommand(
+      action: chatActionName("chat.listEventWaits", sessionId: sessionId),
+      args: ["sessionId": sessionId, "includeHistory": true],
+      targetProjectId: scope.projectId,
+      targetProjectRootPath: scope.rootPath,
+      as: [AgentChatEventWait].self
+    )
+  }
+
+  func cancelEventWait(sessionId: String, id: String) async throws {
+    let scope = chatCommandScope(for: sessionId)
+    let action = chatActionName("chat.cancelEventWait", sessionId: sessionId)
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
+    _ = try await sendCommand(
+      action: action,
+      args: ["sessionId": sessionId, "id": id],
+      targetProjectId: scope.projectId,
+      targetProjectRootPath: scope.rootPath
+    )
+  }
+
   /// One routine's own on/off switch.
   func setScheduledWorkItemPaused(sessionId: String, scheduleId: String, paused: Bool) async throws {
     let scope = chatCommandScope(for: sessionId)
@@ -36401,6 +36425,11 @@ extension SyncService {
     // Absent = the patch is about something else; empty = cleared.
     if let rawComments = eventDict?["threadComments"] as? [Any] {
       applyHostThreadComments(decodeThreadComments(rawComments), sessionId: envelope.sessionId)
+    }
+    if eventDict?["eventWaitsChanged"] as? Bool == true {
+      NotificationCenter.default.post(
+        name: .workEventWaitsChanged, object: nil, userInfo: ["sessionId": envelope.sessionId]
+      )
     }
     // The chat's side chat opened (its id) or ended (null). Absent = no change.
     if let eventDict, eventDict.keys.contains("sideChatSessionId") {
