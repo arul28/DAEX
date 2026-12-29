@@ -137,7 +137,7 @@ export function unattendedKeyRow(key: UnattendedKey, using: boolean): Unattended
   if (using && key.status === "ready") return { note: "Uses your API key", required: false, action: null, usesKey: false };
   if (key.ownRoute && !using) return null;
   return {
-    note: key.status === "rejected" ? "API key rejected" : "API key required",
+    note: using && key.status === "rejected" ? "API key rejected" : using ? "Check API key" : "No subscriptions",
     required: true,
     action: ROW_ACTION[key.status] ?? null,
     usesKey: key.status === "ready",
@@ -208,9 +208,13 @@ export function AutomationKeyLine({ provider, home, selected, onUse, onOpenKey }
       <span role="status" className="flex min-w-0 flex-1 items-center gap-2" style={{ flexBasis: 200 }}>
         <Icon size={14} className={cn("shrink-0", Icon === Warning ? "text-[var(--kit-warn)]" : "text-[var(--kit-text-3)]")} aria-hidden />
         <span className="min-w-0 text-[var(--kit-text-3)]">
-          <span className="font-medium text-fg">{using ? `Uses your ${name} API key` : "API key required"}</span>
-          {" · "}
-          {using ? "Usage is billed separately." : automationKeyText(status, name, SUBSCRIPTION[provider], home ? placeOf(cloudOr(home)!) : null)}
+          {using ? (
+            <><span className="font-medium text-fg">Uses your {name} API key</span> · Usage is billed separately.</>
+          ) : selected && status === "none" ? (
+            <span className="font-medium text-fg">The selected {name} API key is missing.</span>
+          ) : (
+            <span className="font-medium text-fg">{automationKeyText(status, name, SUBSCRIPTION[provider], home ? placeOf(cloudOr(home)!) : null)}</span>
+          )}
         </span>
       </span>
       {action}
