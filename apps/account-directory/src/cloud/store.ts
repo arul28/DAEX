@@ -31,6 +31,7 @@ import { keepLaneStatement, laneFactsOf } from "./lanesWithoutComputer";
 import { LAUNCH_AGENT_STAGE } from "./launchComputerUse";
 import { machineCopiesGoneStatements } from "../accountProjects/store";
 import { usedStatement, wakeSeenStatements } from "./timerIdle";
+import { withMacWaits, type MacWait } from "./macWaits";
 
 /**
  * The computers and accounts in D1, and the one place that moves hours. Live
@@ -362,6 +363,8 @@ export type ComputerRow = {
   mac_state?: string | null;
   mac_state_at?: number | null;
   mac_start_failed?: string | null;
+  /** Why its start waits. Kept in `cloud_macs` (migration 0169), not on the row: set by `withBotLinks` while it is queued or starting. */
+  mac_wait?: MacWait | null;
   mac_booted_session?: string | null;
   mac_hard_deadline_at?: number | null;
   mac_drive_used_bytes?: number | null;
@@ -947,12 +950,13 @@ export async function isSignedOut(env: CloudDb, instanceId: string): Promise<boo
 
 /**
  * Puts what side tables keep about each computer on its row: its bot (`cloud_bot_computers`, `botComputers.ts`),
- * the chat it is a runner of (`cloud_chat_runners`), and a lost sign-in (`cloud_computer_sign_ins`,
- * `computerSignIn.ts`). One read each. Never as columns of a whole-row read: `cloud_computers` is
+ * the chat it is a runner of (`cloud_chat_runners`), a lost sign-in (`cloud_computer_sign_ins`,
+ * `computerSignIn.ts`), and why a Mac's start waits (`cloud_macs`, `macWaits.ts`, read only for one that
+ * does). One read each. Never as columns of a whole-row read: `cloud_computers` is
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
 export async function withBotLinks<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream" | "mac_state" | "mac_wait">>,
 >(
   env: CloudDb,
   rows: T[],
@@ -997,6 +1001,7 @@ export async function withBotLinks<
             throw error;
           })
       : Promise.resolve({ results: [] as Array<{ user_id: string; launch_id: string }> }),
+    withMacWaits(env, rows),
   ]);
   const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
   const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
@@ -1025,7 +1030,7 @@ export async function withBotLinks<
 
 /** `withBotLinks` for one row, or none. */
 export async function withBotLink<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream" | "mac_state" | "mac_wait">>,
 >(
   env: CloudDb,
   row: T | null,
@@ -1599,6 +1604,7 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
   `).bind(now, now, computer.instance_id));
   statements.push(env.DB.prepare("update cloud_bot_computers set bot_project_origin = null where instance_id = ?").bind(computer.instance_id));
   statements.push(env.DB.prepare("update cloud_chat_runners set project_origin = null where instance_id = ?").bind(computer.instance_id));
+  statements.push(env.DB.prepare("delete from cloud_macs where computer_id = ?").bind(computer.instance_id));
   statements.push(endLaunchOfComputerStatement(env, computer.instance_id, now, by));
   return statements;
 }

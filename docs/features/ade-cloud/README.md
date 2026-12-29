@@ -357,8 +357,8 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   written with the stop) never reads as a failed start, whenever NoMac
   reports its end.
 - **Updates and the screen.** Only a drive whose DAEX is below
-  `ADE_MIN_VERSION` (`mac_min_version_<channel>`, which `promote-template.mjs`
-  advances alongside Linux promotions) updates before its brain starts,
+  `ADE_MIN_VERSION` (`mac_min_version_<channel>`, which only the owner raises,
+  for a breaking change; a release never does) updates before its brain starts,
   bounded by `DAEX_UPDATE_SECONDS` / `DAEX_UPDATE_APPLY_SECONDS`. Any other
   drive starts its brain at once. Its supervisor looks up the channel feed's
   newest build beside it (the channel is `ADE_CLOUD_CHANNEL` from `bootMac`
@@ -375,7 +375,7 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   still respecting viewer takeovers). A stop keeps `~/drive` (repositories,
   chats, build caches); Simulator devices on `/` do not survive a stop, and
   `cloudMacDriveCare` cleans both Xcode's DerivedData and DAEX's per-worktree
-  `ios-simulator/DerivedData` under `~/drive/src/`. A brain of a
+  build folders (simulator, release, Expo, unsigned app) under `~/drive/src/`. A brain of a
   later release brings an older drive's scripts to its own. Details:
   `infra/ade-cloud-mac/README.md`.
 - **Commands and `--machine` calls.** A Mac takes minutes to start, longer
@@ -421,11 +421,14 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   `CloudServerClient.macView`. A 404 (an older server) reads as no link, and
   the Mac Desktop pane keeps its own video ([Mac Desktop](../mac-desktop/README.md#the-pane)).
 - **Waiting for the drive's last save.** A start NoMac holds because the
-  drive still saves (`drive_saving`, `label_busy`) is queued with
-  `MAC_DRIVE_SAVING_MARK`; the Mac's state says
+  drive still saves (`drive_saving`, `label_busy`) is queued, with the reason
+  and NoMac's own bounds in the Mac's `cloud_macs` row (`macWaits.ts`); the
+  Mac's state says
   `CLOUD_MAC_DRIVE_SAVING_SENTENCE` ("Finishing saving your Mac's drive...",
-  with the minutes left when NoMac gave them) in its `message`. The mark goes
-  when the Mac is ready, stops or ends.
+  with the minutes left when NoMac gave them) in its `message`. The wait counts
+  only for the state it was written in, so it ends when the Mac is ready, stops
+  or ends. A row queued by an older Worker has a mark in `mac_start_failed`
+  instead, which is read the same way and never written.
 - **What each computer used.** `GET /cloud/instances` carries each
   computer's spend this period (`usedMilli` in the server's units, `usedCredits`
   as the reading app shows credits; `cloudMachineOfInstance` keeps both). The
@@ -4077,18 +4080,34 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   read's `disk` and the list's `mac.drive.live`; a stopped Mac or a new run
   before its first report shows the saved number. The lane menu (desktop, web,
   iPhone) and `daex cloud status` show "Drive 17 of 20 GB used"; from 80% used
-  it is a warning with one line on what happens next (download caches go at
-  15% free, the Xcode build data at 10%; new agent work pauses at 5% free).
-- **A Mac's drive care** (`cloudMacDriveCare.ts`), stage A: on the
-  keep-awake's minute check (no timer of its own), below 15% free and at most
+  it is a warning with one line on what happens next (old Xcode build data goes
+  under 20% free, download caches at 15%, the Xcode build data at 10%; new agent work pauses at 5% free).
+- **A Mac's drive care** (`cloudMacDriveCare.ts`): on the
+  keep-awake's minute check (no timer of its own), below 20% free (over 16 of
+  20 GiB used) and at most
   once an hour (10 minutes after a run that left a cache because its tool ran:
   Xcode's app stays open about 70 s after each build; also across restarts:
-  the last report), the brain
-  removes download caches in a fixed order (what is usually biggest and
-  quickest first; nothing is measured before) until 20% is free: Xcode build
-  data of an earlier Mac session (only while Xcode's DerivedData link is
-  there), and project folders of a gone project or unused for 3 days (not
-  Xcode's shared caches beside them), then Xcode index data, then the npm,
+  the last report), the brain first **trims** Xcode build data until 25% is
+  free: that of an earlier Mac session (only while Xcode's DerivedData link is
+  there), of gone projects, then of projects unused for a day, the oldest first
+  (not Xcode's shared caches beside them, and never the project used last, so
+  the first build after a wake stays quick).
+  **Overflow**: still under 20%, or no run is due, or a build holds the build
+  data, and new Xcode build data goes to the Mac's own disk (`/`) until the Mac
+  stops, so a new project's build doesn't fail for lack of space on the drive.
+  Xcode's DerivedData link then names `~/.daex-scratch/DerivedData`, with a link
+  to each project already on the drive (those build on incrementally there), and
+  a build folder on the drive gets a link for each part it does not have
+  (`buildDataOverflow.ts`; `SourcePackages` always stays). It needs 10 GB free on
+  `/`. A stop erases that build data; the next start removes the links to it
+  (`layout.sh`) and uses the drive again. A build that already writes on the
+  drive keeps writing there. The log events are
+  `cloud.mac_derived_data_overflow` (`..._no_room`, `..._failed`) and
+  `ios_simulator.build_data_overflow`, and the report says `overflow`.
+  Stage A: below 15% free (at once when the last run only trimmed), the run goes
+  on with the download caches in a fixed order (what is usually biggest and
+  quickest first; nothing is measured before) until 20% is free: Xcode preview
+  and simulator caches and index data, then the npm,
   Yarn, CocoaPods, SwiftPM, Carthage, Homebrew, pip, Cargo, Gradle and Bun
   caches, then `pnpm store prune` (never a plain delete: `node_modules` may be
   hard links) and `git maintenance` (loose objects, incremental repack; no
@@ -4106,14 +4125,16 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   empty. The report is `<adeHome>/cloud/mac-drive-care.json` (written when a
   run starts, then with what each cache freed, or `skipped` with the program's
   name) and the log event `cloud.mac_drive_care`. On a Mac, Xcode's DerivedData
-  and the npm cache are on the drive (NoMac links them there), and pnpm keeps a
-  store at the drive's root for projects on it; the Yarn, pip and Homebrew
-  caches and the simulators default to the system disk, which a stop erases
+  is on the drive (NoMac links it there), and pnpm keeps a
+  store at the drive's root for projects on it; the npm (`layout.sh` moves it
+  off the drive at each start), Yarn, pip and Homebrew
+  caches and the simulators are on the system disk, which a stop erases
   and which is not the 20 GB, so they are skipped.
   Stage B: when the drive still has under 10% free after all of stage A, the
   same run removes this session's DerivedData but each project's package
   checkouts (`SourcePackages`) and plist: its build products, logs and index,
-  and the module caches beside the projects (the next build is a full one),
+  and the module caches beside the projects (the next build is a full one, on
+  the Mac's own disk),
   with the same checks (Xcode's programs not running, path rules). The
   report's `stage` is then `B`. When the build data went (or left for the
   trash, when the trash's delete failed), each chat on the Mac used in the

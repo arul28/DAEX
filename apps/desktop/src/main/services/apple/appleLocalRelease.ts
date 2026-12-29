@@ -33,6 +33,7 @@ import {
   readJsonOrNull,
 } from "../expo/expoProjectDetect";
 import { isCodesignDetritusError } from "../ios/appleTestRun";
+import { overflowMissingBuildData } from "../ios/buildDataOverflow";
 import { sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
 import { StalledCommandError, XCODEBUILD_STALL_MS } from "../ios/xcodebuildProcess";
 import { readSigningKeychains, SIGNING_KEY_UNUSABLE, signingKeychainCheck, signingKeyFailure } from "./appleSigningKeychains";
@@ -1588,6 +1589,7 @@ async function runAppleLocalReleaseSerialized(
 
   // Real build & export/upload inside ephemeral 0700 key dir (guaranteed wipe in finally + signals)
   await fs.promises.mkdir(derivedData, { recursive: true });
+  overflowMissingBuildData(derivedData, deps.logger);
   await fs.promises.mkdir(logDir, { recursive: true });
   const exportOutputDir = exportOnly
     ? (resolvedOutDir ?? path.join(path.dirname(derivedData), "release-export"))

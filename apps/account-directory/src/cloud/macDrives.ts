@@ -35,8 +35,10 @@ export const OWNER_MAC_TEMPLATE_PATH = "/cloud/owner/mac-template";
 
 /**
  * `POST /cloud/owner/mac-template` (the owner token, checked in `safety.ts`):
- * a channel's template drive (`mac_template_drive_<channel>`) and the DAEX
- * release its Macs start on (`mac_min_version_<channel>`). `{}` reads both
+ * a channel's template drive (`mac_template_drive_<channel>`) and its Macs'
+ * floor (`mac_min_version_<channel>`): an older drive updates before its brain
+ * starts, while the person waits, so it is raised only for a breaking change,
+ * never for a routine release. `{}` reads both
  * channels. A drive is accepted only under its own name in this environment
  * (`<prefix>template:<channel>`) and only once NoMac has it, so no setting
  * names a drive every first start would fail on. `""` clears either.
@@ -87,7 +89,7 @@ export async function handleOwnerMacTemplate(env: CloudEnv, body: Record<string,
 
 /**
  * The template drive a Mac of `row`'s channel starts from: its channel's, else stable's (beta's DAEX comes
- * from `mac_min_version_beta` at boot). Null when the owner set none: no Mac may start then, because NoMac
+ * from its own update, at an idle moment or below `mac_min_version_beta` at boot). Null when the owner set none: no Mac may start then, because NoMac
  * copies a template only into a drive it makes, so a drive made empty never gets one.
  */
 export async function templateDriveFor(env: CloudEnv, row: Pick<ComputerRow, "channel">): Promise<string | null> {
@@ -209,6 +211,8 @@ export async function upkeepClaimOf(env: CloudEnv, instanceId: string, sessionId
 export async function runMacDriveUpkeep(env: CloudEnv, now: number): Promise<number> {
   if (!env.NOMAC_API_KEY?.trim()) return 0;
   await settleUpkeepSessions(env, now);
+  // A Mac deleted by an older Worker (a deploy under way, a rollback) keeps its `cloud_macs` row: it goes here.
+  await env.DB.prepare("delete from cloud_macs where computer_id in (select instance_id from cloud_computers where provider = 'nomac' and deleted_at is not null)").run();
   const due = await env.DB.prepare(`
     select c.instance_id, c.user_id, c.mac_label from cloud_computers c
     where c.provider = 'nomac' and c.deleted_at is null and c.mac_delete_after_save_at is null and c.instance_id not like 'pending:%' and c.mac_session_id is null

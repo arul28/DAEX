@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_MAC_SHAPE } from "../src/cloud/contract";
 import { unexplainedMacMinutes } from "../src/cloud/cronReconcile";
 import { runMacDriveUpkeep } from "../src/cloud/macDrives";
-import { macDriveSavingMarkOf } from "../src/cloud/macNomac";
 import { runMacTick } from "../src/cloud/macProvider";
+import { driveSaveOfSession } from "../src/cloud/macWaits";
 import { MAC_MILLI_PER_MINUTE, utcDay } from "../src/cloud/plans";
 import { buildCloudHarness, computer, DAY, HOUR, MINUTE, NOW, OWNER, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { stubCloudMac } from "./cloudMacFixture";
@@ -219,14 +219,86 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     expect(computer(harness, MAC).mac_session_id).toBe(held);
   });
 
+  /* ---- Why a start waits (`cloud_macs`) ---- */
+
+  const waitRow = () => harness.rows("select queue_reason, drive_saving_until, queue_expires_at from cloud_macs where computer_id = ?", MAC)[0];
+  const message = async () => (await (await harness.send(OWNER, "GET", "/cloud/instances")).json() as { data: Array<{ id: string; mac: { message: string } }> })
+    .data.find((entry) => entry.id === MAC)?.mac.message;
+  const SAVING = "Finishing saving your Mac's drive…";
+
+  it("a start held for its drive's save says so from cloud_macs, and never as a failed start", async () => {
+    setting("mac_template_drive_stable", "adem:template:stable");
+    seedMac({ ...HELD, mac_start_failed: null, mac_state_at: NOW - 10 * MINUTE });
+    provider.startRefusal = "label_busy";
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC)).toMatchObject({ mac_state: "queued", mac_state_at: NOW - 10 * MINUTE, mac_start_failed: null });
+    expect(waitRow()).toEqual({ queue_reason: "drive_saving", drive_saving_until: null, queue_expires_at: NOW + 50 * MINUTE });
+    expect(await message()).toBe(SAVING);
+    // The line is full now: the same hold, for another reason, and still an hour in all.
+    provider.startRefusal = "queue_full";
+    clock = NOW + MINUTE;
+    await runMacTick(harness.env, clock);
+    expect(waitRow()).toEqual({ queue_reason: "queue_full", drive_saving_until: null, queue_expires_at: NOW + 50 * MINUTE });
+    expect(await message()).not.toContain(SAVING);
+    clock = NOW + 51 * MINUTE;
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC)).toMatchObject({ status: "stopped", mac_start_failed: "queue_expired" });
+  });
+
+  it("a session that waits for its drive's save shows the time left, until NoMac says it waits no more", async () => {
+    seedMac(STARTING);
+    Object.assign(session, { state: "starting", ready_at: null, drive: { waiting_for_save: { eta_seconds: 90 } } });
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC).mac_start_failed).toBeNull();
+    expect(await message()).toBe(`${SAVING} About 2 minutes left.`);
+    session.drive = {};
+    await runMacTick(harness.env, clock);
+    expect(waitRow()).toEqual({ queue_reason: null, drive_saving_until: null, queue_expires_at: null });
+    expect(await message()).not.toContain(SAVING);
+  });
+
+  // The Worker before migration 0169 wrote the wait into `mac_start_failed`: a start under way at the deploy.
+  it("a mark an older Worker left is still read, and moves to cloud_macs at the next read of the Mac", async () => {
+    seedMac({ ...STARTING, mac_start_failed: `drive_saving@${NOW + MINUTE}` });
+    expect(await message()).toBe(`${SAVING} About 1 minute left.`);
+    Object.assign(session, { state: "starting", ready_at: null, drive: { waiting_for_save: { eta_seconds: 60 } } });
+    await runMacTick(harness.env, clock);
+    expect([computer(harness, MAC).mac_start_failed, waitRow()?.drive_saving_until]).toEqual([null, NOW + MINUTE]);
+    expect(await message()).toBe(`${SAVING} About 1 minute left.`);
+  });
+
+  it("a wait of an earlier state is never shown, and never ends a newer hold early", async () => {
+    seedMac({ ...HELD, mac_start_failed: null, mac_state_at: NOW, mac_start_token: `${NOW}.other` });
+    // Left by a start before it, when a Worker that doesn't know the table moved the Mac on.
+    harness.insert("cloud_macs", { computer_id: MAC, wait_since: NOW - 2 * HOUR, queue_reason: "drive_saving", queue_expires_at: NOW - HOUR, updated_at: NOW - 2 * HOUR });
+    expect(await message()).not.toContain(SAVING);
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC)).toMatchObject({ status: "starting", mac_state: "queued", mac_start_failed: null });
+  });
+
+  it("a Mac's cloud_macs row follows its reservation's id and goes with the computer", async () => {
+    seedMac({ ...HELD, instance_id: "pending:1" });
+    harness.insert("cloud_macs", { computer_id: "pending:1", updated_at: NOW });
+    harness.exec("update cloud_computers set instance_id = ? where instance_id = 'pending:1'", MAC);
+    expect(harness.rows("select computer_id from cloud_macs")).toEqual([{ computer_id: MAC }]);
+    provider.labelDeleteStatus = 200;
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, { withoutCopy: true })).status).toBe(200);
+    expect(computer(harness, MAC).status).toBe("deleted");
+    expect(harness.rows("select computer_id from cloud_macs")).toEqual([]);
+    // An older Worker's delete leaves the row: the daily upkeep removes it.
+    harness.insert("cloud_macs", { computer_id: MAC, updated_at: NOW });
+    await runMacDriveUpkeep(harness.env, clock);
+    expect(harness.rows("select computer_id from cloud_macs")).toEqual([]);
+  });
+
   // `eta_seconds` as `@nomac/sdk` types it; the end is kept to the half minute, so a tick's read rarely rewrites the row.
-  it.each<[unknown, string | null]>([
-    [undefined, null], [false, null], [true, "drive_saving"], [90, `drive_saving@${NOW + 90_000}`],
-    [{ eta_seconds: 90 }, `drive_saving@${NOW + 90_000}`], [{ eta_seconds: 91 }, `drive_saving@${NOW + 120_000}`],
-    [{ eta_seconds: null }, "drive_saving"], [{ eta_seconds: 0 }, "drive_saving"], [{ seconds_remaining: 60 }, `drive_saving@${NOW + 60_000}`],
-  ])("a start that waits for its drive's save, as NoMac says it: %j", (waiting_for_save, mark) => {
+  it.each<[unknown, { until: number | null } | null]>([
+    [undefined, null], [false, null], [true, { until: null }], [90, { until: NOW + 90_000 }],
+    [{ eta_seconds: 90 }, { until: NOW + 90_000 }], [{ eta_seconds: 91 }, { until: NOW + 120_000 }],
+    [{ eta_seconds: null }, { until: null }], [{ eta_seconds: 0 }, { until: null }], [{ seconds_remaining: 60 }, { until: NOW + 60_000 }],
+  ])("a start that waits for its drive's save, as NoMac says it: %j", (waiting_for_save, save) => {
     expect(NOW % 30_000).toBe(0);
-    expect(macDriveSavingMarkOf({ id: "ses_mac", state: "queued", drive: { waiting_for_save } } as never, NOW)).toBe(mark);
+    expect(driveSaveOfSession({ id: "ses_mac", state: "queued", drive: { waiting_for_save } } as never, NOW)).toEqual(save);
   });
 
   // `mac.ending_soon` names its session by id and label alone.

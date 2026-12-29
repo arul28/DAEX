@@ -1,14 +1,16 @@
 // The DAEX Cloud Mac's update at each start (drive/update.sh): which build a
 // drive ends up running. It runs the real env.sh and update.sh in a made-up
-// home, with a stand-in `ade` binary and file:// feeds.
+// home, with a stand-in `ade` binary and file:// feeds. Then what stays off the
+// drive (drive/layout.sh), and what a promotion does to the server's floor.
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { settingsOfMove } from "../ade-cloud/move-settings.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -191,4 +193,86 @@ describe("ade-cloud-mac update", { concurrency: true }, () => {
   }
 });
 
+describe("ade-cloud-mac drive layout", () => {
+  // `$HOME` as a new session finds it: the provider's links into ~/drive/.cache.
+  function sessionHome() {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "daex-mac-layout-")));
+    const put = (relative) => {
+      mkdirSync(path.dirname(path.join(root, relative)), { recursive: true });
+      writeFileSync(path.join(root, relative), "x");
+    };
+    const link = (target, relative) => {
+      mkdirSync(path.dirname(path.join(root, relative)), { recursive: true });
+      symlinkSync(path.join(root, target), path.join(root, relative));
+    };
+    mkdirSync(path.join(root, "drive", ".daex"), { recursive: true });
+    return { root, put, link, has: (relative) => existsSync(path.join(root, relative)), isLink: (relative) => lstatSync(path.join(root, relative), { throwIfNoEntry: false })?.isSymbolicLink() === true };
+  }
+  const layout = async (root, env = {}) => (await execFileAsync("/bin/bash", ["-c", 'set -u; . "$1"; daex_layout "$HOME/log"; wait; echo "${npm_config_cache:-}"', "daex", path.join(drive, "layout.sh")], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: root, ...env } })).stdout.trim();
 
+  test("caches a tool makes again leave the drive; build data, npx installs and a repository stay", async () => {
+    const { root, put, link, has, isLink } = sessionHome();
+    try {
+      put("drive/.cache/npm/_cacache/x");
+      put("drive/.cache/npm/_npx/server/x");
+      link("drive/.cache/npm", ".npm");
+      put("drive/.cache/previews/x");
+      link("drive/.cache/previews", "Library/Developer/Xcode/UserData/Previews");
+      put("drive/.cache/DerivedData/ROOT/App/Build/x");
+      link("drive/.cache/DerivedData/ROOT", "Library/Developer/Xcode/DerivedData");
+      put("drive/.cache/clone/.git/HEAD");
+      link("drive/.cache/clone", "Library/Logs");
+      put("drive/src/app/logs/x");
+      link("drive/src/app/logs", "Library/Caches/Yarn");
+      put("Library/Caches/pnpm/x");
+
+      assert.equal(await layout(root, { npm_config_cache: path.join(root, "drive", ".cache", "npm") }), path.join(root, ".npm"));
+      writeFileSync(path.join(root, "Library/Developer/Xcode/UserData/Previews/new"), "x");
+      mkdirSync(path.join(root, ".npm/_cacache"));
+
+      assert.deepEqual({
+        npmOnDrive: has("drive/.cache/npm/_cacache"),
+        npx: has(".npm/_npx/server/x"),
+        previewsOnDrive: has("drive/.cache/previews"),
+        buildData: has("Library/Developer/Xcode/DerivedData/App/Build/x") && isLink("Library/Developer/Xcode/DerivedData"),
+        clone: has("drive/.cache/clone/.git/HEAD") && isLink("Library/Logs"),
+        repository: has("drive/src/app/logs/x") && isLink("Library/Caches/Yarn"),
+        ownFolder: has("Library/Caches/pnpm/x"),
+      }, { npmOnDrive: false, npx: true, previewsOnDrive: false, buildData: true, clone: true, repository: true, ownFolder: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a start removes the last session's dead build links, and nothing else the list names", async () => {
+    const { root, put, link, has, isLink } = sessionHome();
+    try {
+      const dd = "drive/src/my app/.daex/cache/ios-simulator/DerivedData";
+      link(".daex-scratch/build-data/gone/Build", `${dd}/Build`);
+      put(".daex-scratch/build-data/live/x");
+      link(".daex-scratch/build-data/live", `${dd}/Index.noindex`);
+      link("drive/nowhere", `${dd}/theirs`);
+      put(`${dd}/SourcePackages/x`);
+      const names = ["Build", "Index.noindex", "theirs", "SourcePackages"].map((name) => path.join(root, dd, name));
+      writeFileSync(path.join(root, "drive/.daex/scratch-links"), `${names.join("\n")}\n`);
+
+      await layout(root);
+
+      assert.deepEqual([isLink(`${dd}/Build`), isLink(`${dd}/Index.noindex`), isLink(`${dd}/theirs`), has(`${dd}/SourcePackages/x`)], [false, true, true, true]);
+      assert.equal(readFileSync(path.join(root, "drive/.daex/scratch-links"), "utf8"), `${names[1]}\n`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+// Every Mac below the floor makes its person wait for an update, so a routine release leaves the floor alone.
+test("a promotion never raises the Macs' floor, and a move back clears it", () => {
+  for (const channel of ["stable", "beta"]) {
+    const { entries, cleared } = settingsOfMove(12, channel, "v1.2.160");
+    assert.deepEqual([entries.some(([name]) => name.startsWith("mac_min_version")), cleared], [false, []]);
+    // A Mac goes back from Beta to Stable only when this says which release Stable is on.
+    assert.deepEqual(entries.find(([name]) => name === `mac_release_version_${channel}`), [`mac_release_version_${channel}`, "1.2.160"]);
+    assert.ok(settingsOfMove(11, channel, null, { back: true }).cleared.includes(`mac_min_version_${channel}`));
+  }
+});
