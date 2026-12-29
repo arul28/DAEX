@@ -2211,7 +2211,7 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   let description: String
   let background: Bool
   let label: String?
-  let model: String?
+  var model: String?
   let reasoningEffort: String?
   var status: Status
   let lastToolName: String?
@@ -2250,6 +2250,8 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   var childStatusNote: String? = nil
   /// What the row's child chat waits for while it does not work; nil else.
   var childWaitsLine: String? = nil
+  /// When the row's child chat failed, while it reads failed; nil else.
+  var childFailedAt: String? = nil
   /// The agent's first start is not in the loaded transcript: the snapshot
   /// began at a result or a resumed start whose spawn sits in an older page.
   var startNotLoaded: Bool = false

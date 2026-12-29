@@ -436,4 +436,59 @@ final class LeadThreadTests: XCTestCase {
     XCTAssertTrue(visible(expanded).contains("Check issues"))
     XCTAssertTrue(visible(expanded).contains("ade-card-watch"))
   }
+
+  func testLeadMovesOnFromAHelperFailureAndTheRowNamesTheModelItAskedFor() throws {
+    func date(_ iso: String) -> Date { ISO8601DateFormatter().date(from: iso)! }
+    let now = date("2026-12-24T12:10:00Z")
+    let leadConfig = createDefaultLeadConfig(seed: "lead-busy", promotedAt: "2026-12-24T08:00:00Z")
+    // The host clears the idle time for as long as a turn runs.
+    var lead = try session("lead-busy", lane: "lane-main", state: "running", startedAt: "2026-12-24T08:00:00Z")
+    lead.lead = leadConfig
+    var failed = try session("c-quota", lane: "lane-a", state: "failed", startedAt: "2026-12-24T09:00:00Z", parent: "lead-busy")
+    failed.lastTurnFailedAt = "2026-12-24T09:01:00Z"
+    // Bookkeeping long after the failure is not a new failure.
+    failed.lastActivityAt = "2026-12-24T12:09:00Z"
+
+    func settledAt(turn: String, helpers: [(start: String, parent: String)] = []) throws -> Date? {
+      lead.currentTurnStartedAt = turn
+      let started = try helpers.enumerated().map { index, helper in
+        try session("c-\(index)", lane: "lane-b", state: "running", startedAt: helper.start, parent: helper.parent)
+      }
+      return workLeadFailuresSettledAt(
+        session: lead, summary: nil, phase: .running,
+        latestOwnChildStartedAt: workLatestOwnChildStart(of: "lead-busy", in: [failed] + started)
+      )
+    }
+
+    let roster = workChatChildRoster(
+      parentId: "lead-busy", sessions: [lead, failed], chatSummaries: [:], workspaceMachineKey: nil, now: now
+    )
+    let row = try XCTUnwrap(workChatInfoSubagentsWithChildChats(
+      [], roster: roster, summary: { _ in nil }, rosterModel: { _ in "antigravity/claude-opus-5-5" }, now: now
+    ).first { $0.taskId == "chat:c-quota" })
+    XCTAssertEqual(row.status, .failed)
+    XCTAssertEqual(row.model, "antigravity/claude-opus-5-5")
+
+    // A later turn: history. The turn it failed in: not addressed yet.
+    XCTAssertTrue(try workSubagentFailureIsSettled(row, settledAt: settledAt(turn: "2026-12-24T12:00:00Z")))
+    let longTurn = "2026-12-24T08:55:00Z"
+    XCTAssertFalse(try workSubagentFailureIsSettled(row, settledAt: settledAt(turn: longTurn)))
+    // One long turn: history once the Lead starts another helper of its own,
+    // but not for the rest of the same batch, nor a helper's own helper.
+    XCTAssertTrue(try workSubagentFailureIsSettled(row, settledAt: settledAt(turn: longTurn, helpers: [("2026-12-24T09:30:00Z", "lead-busy")])))
+    XCTAssertFalse(try workSubagentFailureIsSettled(row, settledAt: settledAt(turn: longTurn, helpers: [("2026-12-24T09:02:00Z", "lead-busy")])))
+    XCTAssertFalse(try workSubagentFailureIsSettled(row, settledAt: settledAt(turn: longTurn, helpers: [("2026-12-24T09:30:00Z", "c-quota")])))
+  }
+
+  private func session(
+    _ id: String, lane: String, state: String, startedAt: String, parent: String? = nil
+  ) throws -> TerminalSessionSummary {
+    var row = try JSONDecoder().decode(TerminalSessionSummary.self, from: JSONSerialization.data(withJSONObject: [
+      "id": id, "laneId": lane, "laneName": lane, "tracked": false, "pinned": false, "toolType": "claude-chat",
+      "title": id, "status": state, "runtimeState": state, "startedAt": startedAt, "transcriptPath": "",
+    ]))
+    row.orchestrationParentSessionId = parent
+    row.spawnKind = parent == nil ? nil : .subagent
+    return row
+  }
 }

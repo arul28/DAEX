@@ -2563,6 +2563,11 @@ enum ADEPreviewScreen: String, CaseIterable {
   case leadAtRest = "lead-at-rest"
   /// A chat of the Lead needs the person: the line says what it asks.
   case leadNeedsYou = "lead-needs-you"
+  /// A Lead at work with one floating pill (one row), with several (its status
+  /// goes above them), and its Chat Info with an old helper failure under Done.
+  case leadOnePill = "lead-one-pill"
+  case leadManyPills = "lead-many-pills"
+  case leadChatInfo = "lead-chat-info"
   /// Delete Lead: closed, one lane open, while it checks, after a failure, one
   /// chat of the main checkout unticked, chats that are not the Lead's, and 12 lanes.
   case leadDelete = "lead-delete"
@@ -3338,6 +3343,15 @@ struct ADEPreviewScreenHost: View {
     case .leadPromotion: WorkLeadPromotionPreview()
     case .leadAtRest: NavigationStack { workLeadPreview(WorkListPreviewData.restingLeadId, status: "idle") }
     case .leadNeedsYou: NavigationStack { workLeadPreview("wl-lead-release", status: "active") }
+    case .leadOnePill: NavigationStack { workLeadPillsPreview(prBadge: nil) }
+    case .leadManyPills:
+      NavigationStack {
+        workLeadPillsPreview(prBadge: WorkChatPrBadgeModel(
+          label: "#412", title: "Ship the 2.0 release", state: "open", checksStatus: "passing",
+          checksReason: nil, reviewStatus: nil, updatedAt: WorkPreviewData.iso(minutesAgo: 4), stack: nil
+        ))
+      }
+    case .leadChatInfo: WorkLeadChatInfoPreview()
     case .leadDelete, .leadDeleteOpen, .leadDeleteChecking, .leadDeleteFailed, .leadDeleteMain, .leadDeleteStrangers, .leadDeleteNew, .leadDeleteMany, .leadDeleteOff, .leadDeleteAsleep, .leadDeleteChatsOnly:
       ADEColor.pageBackground.ignoresSafeArea()
         .sheet(isPresented: .constant(true)) { WorkLeadDeleteSheet(model: WorkListPreviewData.leadDeleteModel(screen)) }
@@ -7170,6 +7184,11 @@ struct WorkFreeModelErrorPreviewHarness: View {
 /// CLI error, expanded `Details`, and GitHub auth action).
 @MainActor
 private func workLeadPreview(_ leadId: String, status: String) -> some View {
+  workLeadPreviewSession(leadId, status: status)
+}
+
+@MainActor
+private func workLeadPreviewSession(_ leadId: String, status: String) -> WorkChatSessionView {
   let fixture = WorkListPreviewData.leadsFixture()
   let now = Date()
   // Run the same raw wake, diagnostics and reply through the Lead thread as
@@ -7218,6 +7237,98 @@ private func workLeadPreview(_ leadId: String, status: String) -> some View {
     now: now
   )
   return view
+}
+
+/// A Lead whose helper failed hours ago, with another one at work since.
+@MainActor
+private enum WorkLeadFailurePreviewData {
+  static let leadId = "wl-lead-release"
+  static let now = Date()
+
+  static let summaries: [String: AgentChatSessionSummary] = {
+    var summaries = WorkListPreviewData.leadsFixture().chatSummaries
+    summaries["wl-lead-3"]?.title = "Read the store rules"
+    summaries["wl-lead-3"]?.provider = "antigravity"
+    summaries["wl-lead-3"]?.model = "antigravity/claude-opus-5-5"
+    summaries["wl-lead-3"]?.modelId = nil
+    summaries["wl-lead-3"]?.idleSinceAt = nil
+    return summaries
+  }()
+
+  static let sessions: [TerminalSessionSummary] = WorkListPreviewData.leadsFixture().sessions.compactMap { row in
+    var row = row
+    switch row.id {
+    case leadId: row.currentTurnStartedAt = iso(4)
+    case "wl-lead-1": row.startedAt = iso(6)
+    case "wl-lead-2", "wl-lead-4": return nil
+    case "wl-lead-3":
+      row.title = "Read the store rules"
+      row.status = "failed"
+      row.runtimeState = "failed"
+      row.startedAt = iso(185)
+      row.lastTurnFailedAt = iso(182)
+      row.chatIdleSinceAt = nil
+    default: break
+    }
+    return row
+  }
+
+  static let roster = workChatChildRoster(
+    parentId: leadId, sessions: sessions, chatSummaries: summaries, workspaceMachineKey: nil, now: now
+  )
+  static let snapshots = workChatInfoSubagentsWithChildChats(
+    [], roster: roster, summary: { summaries[$0] }, now: now
+  )
+  static var settledAt: Date? {
+    guard let lead = sessions.first(where: { $0.id == leadId }) else { return nil }
+    return workLeadFailuresSettledAt(
+      session: lead, summary: nil, phase: .running,
+      latestOwnChildStartedAt: workLatestOwnChildStart(of: leadId, in: roster.childrenById.values)
+    )
+  }
+
+  private static func iso(_ minutesAgo: Double) -> String {
+    ISO8601DateFormatter().string(from: now.addingTimeInterval(-minutesAgo * 60))
+  }
+}
+
+@MainActor
+private func workLeadPillsPreview(prBadge: WorkChatPrBadgeModel?) -> some View {
+  var view = workLeadPreviewSession(WorkLeadFailurePreviewData.leadId, status: "active")
+  view.subagentSnapshots = WorkLeadFailurePreviewData.snapshots
+  let unresolved = WorkLeadFailurePreviewData.snapshots.filter {
+    $0.status == .failed && !workSubagentFailureIsSettled($0, settledAt: WorkLeadFailurePreviewData.settledAt)
+  }
+  view.leadFailureShortTag = unresolved.isEmpty ? nil : "\(unresolved.count) failed"
+  view.chatInfoPill = WorkChatInfoPillModel(running: 1, proof: 0)
+  view.onOpenChatInfo = {}
+  if let prBadge {
+    view.prBadge = prBadge
+    view.onOpenPrDetails = {}
+    view.onOpenSideChat = {}
+  }
+  return view
+}
+
+private struct WorkLeadChatInfoPreview: View {
+  @State private var expanded: Set<String> = []
+
+  var body: some View {
+    WorkChatInfoDetailsSheet(
+      sessionId: "preview-lead-chat-info",
+      subagentSnapshots: WorkLeadFailurePreviewData.snapshots,
+      managedChildIds: WorkLeadFailurePreviewData.roster.managedIds,
+      leadConfig: WorkLeadFailurePreviewData.sessions.first { $0.id == WorkLeadFailurePreviewData.leadId }?.lead,
+      failuresSettledAt: WorkLeadFailurePreviewData.settledAt,
+      scheduledWorkSnapshots: [],
+      scheduledWorkPaused: false,
+      nextWakeAt: nil,
+      provider: "antigravity",
+      expandedTaskIds: $expanded,
+      sessionModel: "antigravity/gemini-4-neon",
+      onSelect: { _ in }
+    )
+  }
 }
 
 private struct WorkLeadPromotionPreview: View {

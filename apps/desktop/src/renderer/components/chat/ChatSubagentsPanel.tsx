@@ -55,6 +55,7 @@ import type {
   AgentChatSessionStatus,
 } from "../../../shared/types";
 import { chatGoalIsLive } from "../../../shared/chatGoals";
+import { sessionFailureInstantMs } from "../../../shared/leadOperationalState";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import type { SubagentCapability } from "../../../shared/subagentCapabilities";
 import { BottomDrawerSection } from "./BottomDrawerSection";
@@ -1609,6 +1610,7 @@ export function ChatSubagentsPanel({
   sessionProvider = null,
   runtimeAlive,
   childChatStatuses,
+  failuresSettledMs = null,
   waitingSubagentKeys,
   workflowPlans,
   teamCard,
@@ -1707,6 +1709,12 @@ export function ChatSubagentsPanel({
    * (`useChatChildRoster`), which also give filing and "needs you".
    */
   childChatStatuses?: ReadonlyMap<string, AgentChatSessionStatus>;
+  /**
+   * A Lead's chat only: a failure before this instant is history, since the
+   * Lead has moved on (`LeadOperationalState.failuresSettledMs`). Its row files
+   * under Done instead of staying red at the top.
+   */
+  failuresSettledMs?: number | null;
   /**
    * Row keys (`subagentAgentKey`) of the provider-native subagents whose card
    * is open in this chat. Their rows read "needs you" like a waiting child chat.
@@ -1990,9 +1998,21 @@ export function ChatSubagentsPanel({
     [pinnedSubagentIds],
   );
 
+  const isEarlierSubagent = useCallback((snapshot: ChatSubagentSnapshot): boolean => {
+    if (isEarlierSubagentSnapshot(snapshot)) return true;
+    if (failuresSettledMs == null || snapshot.status !== "failed") return false;
+    const childId = paneRowChildSessionId(snapshot);
+    const child = childId ? childById.get(childId) : undefined;
+    if (child?.phase === "needs_you" || waitingSubagentKeys?.has(subagentAgentKey(snapshot) ?? snapshot.taskId)) return false;
+    const failedMs = child?.phase === "failed"
+      ? sessionFailureInstantMs(child.session)
+      : Date.parse(snapshot.updatedAt);
+    return failedMs != null && failedMs < failuresSettledMs;
+  }, [childById, failuresSettledMs, waitingSubagentKeys]);
+
   const subagentGroups = useMemo(() => {
     const grouped = groupPaneSectionItems(subagents, {
-      isEarlier: isEarlierSubagentSnapshot,
+      isEarlier: isEarlierSubagent,
       // Clear hides finished rows; a row that is running again comes back.
       isCleared: (snapshot) => snapshot.status !== "running" && clearedSubagentIds.has(snapshot.taskId),
       isPinned: isPinnedSubagent,
@@ -2003,10 +2023,10 @@ export function ChatSubagentsPanel({
       active: visible(grouped.active),
       earlier: visible(grouped.earlier),
     };
-  }, [clearedSubagentIds, hiddenDescendantIds, isPinnedSubagent, subagents]);
+  }, [clearedSubagentIds, hiddenDescendantIds, isEarlierSubagent, isPinnedSubagent, subagents]);
   const managedGroups = useMemo(() => {
     const grouped = groupPaneSectionItems(managed, {
-      isEarlier: isEarlierSubagentSnapshot,
+      isEarlier: isEarlierSubagent,
       // Same rule as Subagents: Clear hides finished chats, a working one comes back.
       isCleared: (snapshot) => snapshot.status !== "running" && clearedManagedIds.has(snapshot.taskId),
       isPinned: isPinnedSubagent,
@@ -2024,7 +2044,7 @@ export function ChatSubagentsPanel({
       ...grouped,
       active: [...grouped.active].sort((a, b) => managedRank(a) - managedRank(b)),
     };
-  }, [childById, clearedManagedIds, isPinnedSubagent, managed, waitingSubagentKeys]);
+  }, [childById, clearedManagedIds, isEarlierSubagent, isPinnedSubagent, managed, waitingSubagentKeys]);
   const backgroundGroups = useMemo(() => groupPaneSectionItems(healedBackgroundItems, {
     isEarlier: isEarlierBackgroundItem,
     isCleared: (snapshot) => clearedBackgroundIds.has(snapshot.id),

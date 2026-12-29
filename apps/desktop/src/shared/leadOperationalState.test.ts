@@ -177,13 +177,14 @@ describe("deriveLeadOperationalState", () => {
     expect(alongsideState.unresolvedFailedThreads.map((t) => t.id)).toEqual(["child-new-fail"]);
     expect(leadSidebarStatusLine(alongsideState)).toBe("iOS build · testing · 1 failed");
 
-    // In-progress Lead turn activity must NOT clear a child failure newer than the Lead's previous idle completion:
+    // A failure during the Lead's running turn is not addressed yet. Output of
+    // that turn (`lastActivityAt`) must NOT clear it:
     const runningLead = makeSession({
       id: "lead-ok",
       lead: createDefaultLeadConfig({ seed: "lead-ok" }),
       runtimeState: "running",
-      currentTurnStartedAt: "2026-12-27T12:07:00.000Z",
-      chatIdleSinceAt: "2026-12-27T12:00:00.000Z",
+      currentTurnStartedAt: "2026-12-27T12:04:00.000Z",
+      chatIdleSinceAt: null,
       lastActivityAt: "2026-12-27T12:09:00.000Z",
     });
     const activeTurnState = deriveLeadOperationalState(runningLead, [newChildFailure], NOW_MS);
@@ -230,6 +231,48 @@ describe("deriveLeadOperationalState", () => {
     const rateLimitState = deriveLeadOperationalState(healthyLead, [rateLimitedChild], NOW_MS);
     expect(rateLimitState.hasFailed).toBe(false);
     expect(rateLimitState.mode).toBe("idle");
+  });
+
+  it("stops showing a helper failure once the Lead has moved on, in a later turn or with a newer helper, while its turn still runs", () => {
+    const failedHelper = makeSession({
+      id: "child-quota",
+      title: "Quota check",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "lead-busy",
+      startedAt: "2026-12-27T09:00:00.000Z",
+      lastTurnFailedAt: "2026-12-27T09:01:00.000Z",
+      lastActivityAt: "2026-12-27T09:01:00.000Z",
+      chatIdleSinceAt: "2026-12-27T09:01:00.000Z",
+    });
+    const helperStartedAt = (startedAt: string, parentId = "lead-busy") => makeSession({
+      id: `child-${startedAt}-${parentId}`,
+      title: "Footer polish",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: parentId,
+      runtimeState: "running",
+      startedAt,
+      currentTurnStartedAt: startedAt,
+    });
+    // The host clears `chatIdleSinceAt` for as long as a turn runs.
+    const leadInTurnSince = (currentTurnStartedAt: string) => makeSession({
+      id: "lead-busy",
+      lead: createDefaultLeadConfig({ seed: "lead-busy" }),
+      runtimeState: "running",
+      currentTurnStartedAt,
+      chatIdleSinceAt: null,
+    });
+    const failedIds = (lead: TerminalSessionSummary, others: TerminalSessionSummary[] = []) =>
+      deriveLeadOperationalState(lead, [failedHelper, ...others], NOW_MS).unresolvedFailedThreads.map((t) => t.id);
+
+    // A later turn runs: the failure is history.
+    expect(failedIds(leadInTurnSince("2026-12-27T12:00:00.000Z"))).toEqual([]);
+    // One long turn: it is history once the Lead starts another helper of its own...
+    const longTurn = leadInTurnSince("2026-12-27T08:55:00.000Z");
+    expect(failedIds(longTurn)).toEqual(["child-quota"]);
+    expect(failedIds(longTurn, [helperStartedAt("2026-12-27T09:30:00.000Z")])).toEqual([]);
+    // ...but not for the rest of the same batch, nor a helper another helper started.
+    expect(failedIds(longTurn, [helperStartedAt("2026-12-27T09:02:00.000Z")])).toEqual(["child-quota"]);
+    expect(failedIds(longTurn, [helperStartedAt("2026-12-27T09:30:00.000Z", "child-quota")])).toEqual(["child-quota"]);
   });
 
   it("aggregates active helpers with stable ordering, separates waiting counts, and handles single-helper and generic fallbacks", () => {

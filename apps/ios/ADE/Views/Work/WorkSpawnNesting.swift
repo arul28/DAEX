@@ -818,10 +818,7 @@ func workNestedSubagentMarks(
       } else if status == .needsYou {
         needsYouCount += 1
       } else if status == .failed {
-        let failedAt = workParsedDate(child.lastTurnFailedAt)
-          ?? workParsedDate(child.endedAt)
-          ?? workParsedDate(child.lastActivityAt)
-        if let failedAt, latestFailedAt == nil || failedAt > latestFailedAt! {
+        if let failedAt = workSessionFailedAt(child), latestFailedAt == nil || failedAt > latestFailedAt! {
           latestFailedAt = failedAt
         }
       } else if workScheduledWakeIsPending(workEffectiveNextWakeAt(session: child, summary: chatSummaries[child.id]), now: now) {
@@ -844,10 +841,61 @@ func workNestedSubagentMarks(
       runningCount: runningCount,
       waitingCount: waitingCount,
       needsYouCount: needsYouCount,
-      latestFailedAt: latestFailedAt
+      latestFailedAt: latestFailedAt,
+      latestOwnChildStartedAt: workLatestOwnChildStart(of: parentId, in: children)
     )
   }
   return marks
+}
+
+/// When a failed session's failure happened. Mirrors desktop `sessionFailureInstantMs`.
+func workSessionFailedAt(_ session: TerminalSessionSummary) -> Date? {
+  workParsedDate(session.lastTurnFailedAt)
+    ?? workParsedDate(session.endedAt)
+    ?? workParsedDate(session.lastActivityAt)
+}
+
+/// When `parentId` last started a chat of its own (not one that a child of it started).
+func workLatestOwnChildStart(of parentId: String, in children: some Sequence<TerminalSessionSummary>) -> Date? {
+  children
+    .filter { $0.toolType != "shell" && workParentChatRowId($0.orchestrationParentSessionId) == parentId }
+    .compactMap { workParsedDate($0.startedAt) }
+    .max()
+}
+
+/// Helpers of one batch start this close together, so a sooner start says
+/// nothing about a failure in the batch.
+private let workHelperBatchWindow: TimeInterval = 2 * 60
+
+/// The instant before which a helper's failure is history, because the Lead
+/// has moved on: it began a later turn, finished one cleanly, or started
+/// another helper of its own after the failure. Nil when nothing says so.
+///
+/// The idle time alone is not enough: the host clears it while a turn runs, so
+/// every old failure came back red each time the Lead worked. Never use
+/// `lastActivityAt`, which bookkeeping also advances. Mirrors desktop
+/// `leadFailuresSettledMs`.
+func workLeadFailuresSettledAt(
+  session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?,
+  phase: CanonicalSessionPhase,
+  latestOwnChildStartedAt: Date?
+) -> Date? {
+  let interrupted = session.lastTurnInterrupted == true || summary?.lastTurnInterrupted == true
+  let turnLive = phase == .running || phase == .starting || phase == .needsYou
+  return [
+    turnLive ? workParsedDate(summary?.currentTurnStartedAt ?? session.currentTurnStartedAt) : nil,
+    phase != .failed && !interrupted ? workParsedDate(summary?.idleSinceAt ?? session.chatIdleSinceAt) : nil,
+    latestOwnChildStartedAt?.addingTimeInterval(-workHelperBatchWindow),
+  ].compactMap { $0 }.max()
+}
+
+/// A helper failure the Lead has moved on from (`workLeadFailuresSettledAt`).
+func workSubagentFailureIsSettled(_ snapshot: WorkSubagentSnapshot, settledAt: Date?) -> Bool {
+  guard let settledAt, snapshot.status == .failed, !snapshot.needsInput,
+        let failedAt = workParsedDate(snapshot.childFailedAt ?? snapshot.updatedAt)
+  else { return false }
+  return failedAt < settledAt
 }
 
 /// The chats a Lead manages, at each depth: every subagent of the Lead, and
@@ -921,9 +969,10 @@ struct WorkNestedSubagentMark: Hashable {
   let waitingCount: Int
   /// Children waiting on user input, even when another child is `.failed`.
   let needsYouCount: Int
-  /// Latest failure timestamp among `.failed` children, used to ignore historical child failures
-  /// superseded by a later clean Lead turn completion.
+  /// Latest failure among `.failed` children, for `workLeadFailuresSettledAt`.
   let latestFailedAt: Date?
+  /// When the parent last started a child of its own, for the same rule.
+  let latestOwnChildStartedAt: Date?
 
   init(
     count: Int,
@@ -932,7 +981,8 @@ struct WorkNestedSubagentMark: Hashable {
     runningCount: Int,
     waitingCount: Int = 0,
     needsYouCount: Int,
-    latestFailedAt: Date? = nil
+    latestFailedAt: Date? = nil,
+    latestOwnChildStartedAt: Date? = nil
   ) {
     self.count = count
     self.status = status
@@ -941,6 +991,7 @@ struct WorkNestedSubagentMark: Hashable {
     self.waitingCount = waitingCount
     self.needsYouCount = needsYouCount
     self.latestFailedAt = latestFailedAt
+    self.latestOwnChildStartedAt = latestOwnChildStartedAt
   }
 
   /// "2 subagents, 1 needs you". Mirrors desktop `nestedSubagentMarkLabel`.
@@ -1195,6 +1246,7 @@ func workChatInfoSubagentsWithChildChats(
   _ snapshots: [WorkSubagentSnapshot],
   roster: WorkChatChildRoster,
   summary: (String) -> AgentChatSessionSummary?,
+  rosterModel: (String) -> String? = { _ in nil },
   now: Date = Date()
 ) -> [WorkSubagentSnapshot] {
   guard !roster.childrenById.isEmpty else { return snapshots }
@@ -1205,6 +1257,12 @@ func workChatInfoSubagentsWithChildChats(
     let state = workCanonicalSessionState(session: child, summary: summary(child.id), now: now)
     guard state.restingOnPrWatch || state.phase == .idle || state.phase == .ready else { return nil }
     return workSessionWaitsLine(session: child, summary: summary(child.id), now: now)
+  }
+  func model(_ child: TerminalSessionSummary) -> String? {
+    nonEmptyTrimmed(summary(child.id)?.model) ?? nonEmptyTrimmed(rosterModel(child.id))
+  }
+  func failedAt(_ child: TerminalSessionSummary) -> String? {
+    child.lastTurnFailedAt ?? child.endedAt ?? child.lastActivityAt
   }
   var named: Set<String> = []
   var result = snapshots.map { snapshot -> WorkSubagentSnapshot in
@@ -1224,6 +1282,11 @@ func workChatInfoSubagentsWithChildChats(
     next.childAsk = next.needsInput ? workChildAskWords(child) : nil
     next.childStatusNote = child.statusNote
     next.childWaitsLine = waitsLine(child)
+    next.childFailedAt = childPhase == .failed ? failedAt(child) : nil
+    // The spawn row can lack them (it is on a page not loaded, or an older
+    // host left them out): the child knows what it was asked to run.
+    next.model = nonEmptyTrimmed(snapshot.model) ?? model(child)
+    next.provider = nonEmptyTrimmed(snapshot.provider) ?? nonEmptyTrimmed(summary(child.id)?.provider)
     // The row says what the child chat's card and Work row say. A row the
     // transcript left "running" (a child that never got a prompt, or whose
     // turn ended without a report) follows the child, which is idle. A child
@@ -1250,7 +1313,7 @@ func workChatInfoSubagentsWithChildChats(
       description: title,
       background: false,
       label: title.isEmpty ? nil : title,
-      model: childSummary?.model,
+      model: model(child),
       reasoningEffort: nil,
       status: workChildChatInfoStatus(childPhase),
       lastToolName: nil,
@@ -1262,7 +1325,8 @@ func workChatInfoSubagentsWithChildChats(
       needsInput: childPhase == .needsYou,
       childAsk: childPhase == .needsYou ? workChildAskWords(child) : nil,
       childStatusNote: child.statusNote,
-      childWaitsLine: waitsLine(child)
+      childWaitsLine: waitsLine(child),
+      childFailedAt: childPhase == .failed ? failedAt(child) : nil
     ))
   }
   return result

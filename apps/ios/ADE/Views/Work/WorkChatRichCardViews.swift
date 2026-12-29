@@ -4119,6 +4119,9 @@ struct WorkChatInfoDetailsSheet: View {
   var managedChildIds: Set<String> = []
   /// Optional Lead configuration for this chat, used to enrich the Managing section.
   var leadConfig: SessionLeadConfig? = nil
+  /// On a Lead's chat, a helper failure before this instant is history: its row
+  /// files under Done (`workLeadFailuresSettledAt`).
+  var failuresSettledAt: Date? = nil
   /// Optional lane display names keyed by managed child session id.
   var managedLaneNamesById: [String: String] = [:]
   let scheduledWorkSnapshots: [WorkScheduledWorkSnapshot]
@@ -4177,6 +4180,7 @@ struct WorkChatInfoDetailsSheet: View {
     subagentSnapshots: [WorkSubagentSnapshot],
     managedChildIds: Set<String> = [],
     leadConfig: SessionLeadConfig? = nil,
+    failuresSettledAt: Date? = nil,
     managedLaneNamesById: [String: String] = [:],
     scheduledWorkSnapshots: [WorkScheduledWorkSnapshot],
     scheduledWorkPaused: Bool,
@@ -4214,6 +4218,7 @@ struct WorkChatInfoDetailsSheet: View {
     self.subagentSnapshots = subagentSnapshots
     self.managedChildIds = managedChildIds
     self.leadConfig = leadConfig
+    self.failuresSettledAt = failuresSettledAt
     self.managedLaneNamesById = managedLaneNamesById
     self.scheduledWorkSnapshots = scheduledWorkSnapshots
     self.scheduledWorkPaused = scheduledWorkPaused
@@ -4400,7 +4405,7 @@ struct WorkChatInfoDetailsSheet: View {
         active.append(item)
       } else if cleared.contains(item.taskId) {
         clearedCount += 1
-      } else if workSubagentIsEarlier(item) {
+      } else if workSubagentIsEarlier(item) || workSubagentFailureIsSettled(item, settledAt: failuresSettledAt) {
         earlier.append(item)
       } else {
         active.append(item)
@@ -5227,7 +5232,12 @@ private struct WorkChatInfoSubagentRow: View {
       parts.append(Text(agentType))
     }
     if let elapsed { parts.append(Text(elapsed)) }
-    if let attribution = workSubagentModelAttribution(snapshotModel: snapshot.model, sessionModel: sessionModel) {
+    // A child chat never inherits this chat's model: it can run on another
+    // provider. With its own model unknown, the row names none.
+    if let attribution = workSubagentModelAttribution(
+      snapshotModel: snapshot.model,
+      sessionModel: workChatInfoChildSessionId(snapshot) == nil ? sessionModel : nil
+    ) {
       var model = Text(attribution.label)
       if attribution.inherited {
         let inherited = Text(" · inherited").foregroundStyle(ADEColor.textMuted)
