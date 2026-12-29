@@ -171,17 +171,22 @@ AGENT37_API_KEY=sk_live_... node infra/ade-cloud/promote-template.mjs --move-bac
 `wrangler d1 execute` (`--env` is `production`, `development` or `local`):
 
 - `--channel beta`: `template_version_beta`, `auto_update_beta`, and (when
-  `--expect-version` or the checked build's version is known) `mac_min_version_beta`.
+  `--expect-version` or the checked build's version is known) `mac_release_version_beta`.
 - `--channel stable`: `template_version_stable`, `template_version`,
-  `auto_update_stable`, and `mac_min_version_stable`. It refuses a prerelease build.
+  `auto_update_stable`, and `mac_release_version_stable`. It refuses a prerelease build.
+
+It never raises `mac_min_version_<channel>`, the floor a DAEX Cloud Mac waits
+for before its brain starts ("Min version" in
+[`../ade-cloud-mac/README.md`](../ade-cloud-mac/README.md)).
 
 `auto_update_<channel>` is the image a passed test lets that channel's
 computers update to on their own; a person's "Update this computer" goes to
 the channel's image whatever it says. `--move-back` is the same step for a
 previous build and runs no test: the channel's computers then move back to
-that build on their next wake or when idle (and `mac_min_version_<channel>` is
-updated to `--expect-version` if given, or cleared otherwise so Macs aren't
-pinned to the rolled-back release). Add `--min-version vX.Y.Z` to time the
+that build on their next wake or when idle (and `mac_min_version_<channel>` is cleared, so no
+Mac is forced onto the release you take back; `mac_release_version_<channel>`
+becomes `--expect-version`, or is cleared without it). If a breaking change
+still needs a floor, set it again with `cloud-owner.mjs mac-template`. Add `--min-version vX.Y.Z` to time the
 first-start install of a newer ADE.
 
 To stop automatic updates for a channel (new computers and a person's update

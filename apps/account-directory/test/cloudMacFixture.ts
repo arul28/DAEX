@@ -31,6 +31,10 @@ export function stubCloudMac(env: CloudEnv, instanceId: string, now: () => numbe
     readyAfterStart: false,
     /** NoMac's status for a stop: anything but 200 leaves the session as it is. */
     stopStatus: 200,
+    /** NoMac's code for a start it refuses (409); unset, it takes the start. */
+    startRefusal: undefined as string | undefined,
+    /** NoMac's status for a label's delete; unset, it isn't there. */
+    labelDeleteStatus: undefined as number | undefined,
     /** NoMac's status for a session's read. */
     readStatus: 200,
     /** Overrides where NoMac says the next page of `usagePages` starts. */
@@ -91,6 +95,7 @@ export function stubCloudMac(env: CloudEnv, instanceId: string, now: () => numbe
     if (call === "POST /mac/sessions") {
       provider.starts.push(JSON.parse(String(init?.body)));
       await meanwhile("start");
+      if (provider.startRefusal) return Response.json({ error: { code: provider.startRefusal } }, { status: 409 });
       Object.assign(session, { state: "starting", ready_at: null, shutdown_at: null });
       const answer = Response.json({ session }, { status: 201 });
       if (provider.readyAfterStart) Object.assign(session, { state: "ready", ready_at: new Date(now()).toISOString() });
@@ -103,6 +108,7 @@ export function stubCloudMac(env: CloudEnv, instanceId: string, now: () => numbe
       return Response.json({ labels: page, next_offset: provider.usageNext ?? (offset + 1 < provider.usagePages.length ? offset + 1 : null) });
     }
     if (call === "GET /mac/drives" && provider.drives) return Response.json({ drives: provider.drives });
+    if (call.startsWith("DELETE /labels/") && provider.labelDeleteStatus) return Response.json({}, { status: provider.labelDeleteStatus });
     if (call.startsWith("GET /mac/sessions?")) return Response.json({ sessions: [session] });
     if (call === "DELETE /mac/sessions/ses_mac?confirm=true") {
       await meanwhile("stop");

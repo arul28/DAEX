@@ -310,11 +310,11 @@ A web or server feature that needs a newer cloud computer stays off until this
 release's template is live for Stable: a merge puts the web app and the server
 live at once, a new cloud computer still runs the last release.
 
-DAEX Cloud Macs update themselves at each start from their channel's feed (stable
-for a stable release, the Beta feed for a beta). Rebuilding the channel's Mac
+DAEX Cloud Macs update themselves from their channel's feed (stable for a stable
+release, the Beta feed for a beta) at their first idle moment. Rebuilding the channel's Mac
 template is optional; it lets a new lane skip that first update and get the
 release's drive scripts: `daex secrets exec --env nomac_key -- sh -c 'NOMAC_API_KEY="$nomac_key" node infra/ade-cloud-mac/build-template.mjs --drive adem:template:<channel> --version <V>'`,
-then `daex secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/cloud-owner.mjs mac-template <channel> --drive adem:template:<channel> --min-version <V>` (owner's call: it changes a server setting).
+then `daex secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/cloud-owner.mjs mac-template <channel> --drive adem:template:<channel>` (owner's call: it changes a server setting). Leave `--min-version` out: it raises the floor that makes every older Mac update before it starts, while the person waits. Raise it only when a breaking change needs it, never for a routine release.
 
 ### 5. Cloudflare
 

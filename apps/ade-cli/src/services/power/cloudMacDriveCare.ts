@@ -1,21 +1,31 @@
 /**
- * A DAEX Cloud Mac's drive care: the download caches go when the drive runs
- * low (stage A), and the Xcode build data of the projects in use when it runs
- * very low (stage B). A Mac keeps only `~/drive`, a fixed 20 GB of its own (its
+ * A DAEX Cloud Mac's drive care: old Xcode build data goes when the drive is
+ * four fifths full (the trim), the download caches when it runs low (stage A),
+ * and the Xcode build data of the projects in use when it runs very low
+ * (stage B). A Mac keeps only `~/drive`, a fixed 20 GB of its own (its
  * own APFS container, so a statfs of it is the drive's, not the system
  * disk's), and it never grows. The repository, its dependencies, build output,
  * caches and DAEX's data all share it.
  *
  * The keep-awake's minute check calls {@link CloudMacDriveCare.check} with its
- * busy reasons (no timer of its own). Below {@link STAGE_A_START_FREE} free it
- * removes what a tool downloads or builds again by itself, in a fixed order
+ * busy reasons (no timer of its own). Below {@link HIGH_WATER_FREE} free it
+ * removes the build data of projects that are gone, then of the projects unused
+ * for a day, the oldest first (never the project used last), and stops once
+ * {@link TRIM_TARGET_FREE} is free. Still below: new Xcode build data goes to
+ * the Mac's own disk until the Mac stops (`buildDataOverflow.ts`), so a build
+ * doesn't fail for lack of space on the drive. That also starts at once when
+ * no run is due, or when a build holds the build data.
+ *
+ * Below {@link STAGE_A_START_FREE} free the same run also removes what a tool downloads or builds again by itself, in a fixed order
  * (what is usually biggest and quickest to remove first; nothing is measured
  * before), and stops once {@link STAGE_A_TARGET_FREE} is free. Below
  * {@link STAGE_B_START_FREE} free, after all of stage A, the same run also
  * removes the Xcode build data of the projects in use (the next build is a
- * full one) and the chats hear what went ({@link cloudMacDriveCareNotice}).
+ * full one, on the Mac's own disk) and the chats hear what went
+ * ({@link cloudMacDriveCareNotice}).
  * One run at a time, at most one an hour (10 minutes after a run that left a
- * cache because its tool ran), also across restarts (the last report).
+ * cache because its tool ran, and at once when only a trim ran and the drive
+ * now needs stage A), also across restarts (the last report).
  *
  * Safety, in order:
  * - Only named caches, each found where its tool keeps it; nothing else in
@@ -40,9 +50,23 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { removeTreeOffProcess } from "../../../../desktop/src/main/services/shared/removeTreeOffProcess";
+import {
+  buildDataOverflowOn,
+  isDeadLink,
+  linkUnlessThere,
+  overflowDriveRootLinkPath,
+  overflowMissingBuildData,
+  overflowRootPath,
+} from "../../../../desktop/src/main/services/ios/buildDataOverflow";
 import { parseDerivedDataInfoPlist } from "../../../../desktop/src/main/services/ios/xcodeDerivedData";
-import { ADE_DIR_NAMES, isAdeDirName } from "../../../../desktop/src/shared/adeDirNames";
+import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
 
+/** The high-water mark: 16 of the drive's 20 GiB used. Below this share free the trim starts, then the overflow. */
+export const HIGH_WATER_FREE = 0.2;
+/** The trim stops once this share is free, so a drive at the mark isn't trimmed every hour. */
+const TRIM_TARGET_FREE = 0.25;
+/** The Mac's own disk takes the overflow only with this much free. */
+const OVERFLOW_ROOM_BYTES = 10e9;
 /** Stage A starts below this share of the drive free (the storage guard warns at 15% too). */
 export const STAGE_A_START_FREE = 0.15;
 /** And stops once this share is free again. */
@@ -57,7 +81,7 @@ export const STAGE_B_START_FREE = 0.1;
 const WARN_STEPS: ReadonlyArray<{ below: number; note: (free: string) => string }> = [
   {
     below: 0.2,
-    note: (free) => `This Mac's drive (~/drive) has ${free} free. At 15% free DAEX deletes download caches by itself, at 10% the Xcode build data (DerivedData) of the projects here (the next build is then a full one), and at 5% new agent work pauses. Keep new files, clones and build output small, and delete what the task does not need (\`du -hd1 ~/drive\` shows what uses it).`,
+    note: (free) => `This Mac's drive (~/drive) has ${free} free. Under 20% free DAEX deletes old Xcode build data by itself, and new build data goes to the Mac's own disk (/) when that is not enough; a stop erases it. At 15% DAEX deletes download caches, at 10% the Xcode build data (DerivedData) of the projects here (the next build is then a full one), and at 5% new agent work pauses. Keep new files, clones and build output small, and delete what the task does not need (\`du -hd1 ~/drive\` shows what uses it).`,
   },
   {
     below: 0.12,
@@ -79,8 +103,18 @@ export const STAGE_A_EVERY_MS = 60 * 60_000;
  * NoMac Mac), so a run during builds would otherwise keep the Xcode data an hour.
  */
 export const STAGE_A_RETRY_HELD_MS = 10 * 60_000;
-/** Xcode build data of a project unused this long goes in stage A. */
-const DERIVED_DATA_STALE_MS = 3 * 24 * 60 * 60_000;
+/** Xcode build data of a project unused this long goes in the trim, unless it is the project used last. */
+const DERIVED_DATA_STALE_MS = 24 * 60 * 60_000;
+/**
+ * DAEX's own Xcode build folders in a repository or worktree, and one part of
+ * one: the simulator's, a release's, an unsigned app's, and an Expo app's (at
+ * the app's own path). Never a `SourcePackages` on its own.
+ */
+const DAEX_BUILD_FOLDER = (() => {
+  const dot = `(?:${ADE_DIR_NAMES.map((name) => name.replace(/\./g, "\\.")).join("|")})`;
+  const folder = "(?:ios-simulator/(?:Release)?DerivedData|ios-unsigned-ipa/DerivedData-[0-9a-f]+)";
+  return new RegExp(`^(?:[^/]+/){1,2}(?:${dot}/worktrees/[^/]+/)?${dot}/cache/(?:${folder}(?:/(?!SourcePackages$)[^/]+)?|ios-simulator/ExpoDerivedData(?:/(?!SourcePackages(?:/|$))[^/]+)+)$`);
+})();
 /** The drive's trash, on the drive, so a rename into it is one step. */
 const TRASH_NAME = ".daex-drive-care-trash";
 const PS_TIMEOUT_MS = 10_000;
@@ -147,14 +181,16 @@ export type CloudMacDriveCareItem =
 
 export type CloudMacDriveCareReport = {
   v: 1;
-  /** "B" once the run reached stage B (the drive still under {@link STAGE_B_START_FREE} free after stage A). */
-  stage: "A" | "B";
+  /** The deepest stage the run reached: "B" with the drive still under {@link STAGE_B_START_FREE} free after stage A. */
+  stage: "trim" | "A" | "B";
   at: number;
   totalBytes: number;
   freeBefore: number;
   freeAfter: number;
   /** The caches that freed space, or that it left (in use, or a failure). */
   items: CloudMacDriveCareItem[];
+  /** New Xcode build data goes to the Mac's own disk until it stops. */
+  overflow?: true;
 };
 
 export type CloudMacDriveCare = {
@@ -171,8 +207,8 @@ type Item = {
   id: string;
   label: string;
   family: Family;
-  /** Only below {@link STAGE_B_START_FREE} free, after every stage A item. */
-  stageB?: true;
+  /** When it goes; stage A when not said. The items are in this order. */
+  stage?: "trim" | "B";
 } & ({ targets: () => Target[] } | { command: () => Promise<void> });
 
 function readSpace(drive: string): Space | null {
@@ -301,6 +337,8 @@ export function createCloudMacDriveCare(options: {
   let lastRunAt: number | null = null;
   /** The last run left a cache because its tool ran. */
   let lastRunHeld = false;
+  /** The last run only trimmed: a drive that needs stage A now doesn't wait out its hour. */
+  let lastRunTrimOnly = false;
   /** How many warning steps the agents heard (in memory: a restart may say the deepest one again, once). */
   let warned = 0;
   /** The note on its way, with the step it counts as once a chat got it. */
@@ -338,41 +376,14 @@ export function createCloudMacDriveCare(options: {
   };
 
   /**
-   * Matches ONLY DAEX's own per-repo or per-worktree iOS Simulator DerivedData
-   * directory under `~/drive/src/` (`<repo>` or `<org>/<repo>`, optionally
-   * `(.ade|.daex)/worktrees/<name>`, then `(.ade|.daex)/cache/ios-simulator/DerivedData`,
-   * or one direct child of `DerivedData` other than `SourcePackages`).
+   * Matches ONLY DAEX's own Xcode build folders ({@link DAEX_BUILD_FOLDER})
+   * of a repository or worktree under `~/drive/src/` (`<repo>` or
+   * `<org>/<repo>`), or a part of one other than its `SourcePackages`.
    */
   const isDaexIosDerivedDataPath = (driveReal: string, real: string): boolean => {
     const srcReal = path.join(driveReal, "src");
     if (realOrNull(srcReal) !== srcReal || !real.startsWith(`${srcReal}${path.sep}`)) return false;
-    const rel = real.slice(srcReal.length + 1).split(path.sep);
-    const matchTail = (idx: number): boolean => {
-      if (
-        idx + 3 >= rel.length
-        || !isAdeDirName(rel[idx] ?? "")
-        || rel[idx + 1] !== "cache"
-        || rel[idx + 2] !== "ios-simulator"
-        || rel[idx + 3] !== "DerivedData"
-      ) {
-        return false;
-      }
-      if (rel.length === idx + 4) return true;
-      return rel.length === idx + 5 && rel[idx + 4] !== "SourcePackages";
-    };
-    for (const repoDepth of [1, 2]) {
-      if (matchTail(repoDepth)) return true;
-      if (
-        rel.length > repoDepth + 3
-        && isAdeDirName(rel[repoDepth] ?? "")
-        && rel[repoDepth + 1] === "worktrees"
-        && Boolean(rel[repoDepth + 2])
-        && matchTail(repoDepth + 3)
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return DAEX_BUILD_FOLDER.test(real.slice(srcReal.length + 1));
   };
 
   /**
@@ -413,8 +424,11 @@ export function createCloudMacDriveCare(options: {
   /** A cache folder, in each place its tool may keep it; one a link points at is made again, empty. */
   const folders = (...paths: string[]): Target[] => paths.map((target) => ({ path: target, recreate: true }));
 
+  const xcodeDerivedDataLink = path.join(home, "Library", "Developer", "Xcode", "DerivedData");
   const derivedDataRoots = (): { current: string | null; others: string[] } => {
-    const current = realOrNull(path.join(home, "Library", "Developer", "Xcode", "DerivedData"));
+    const linked = realOrNull(xcodeDerivedDataLink);
+    // During the overflow the link names its root on the Mac's own disk: the drive's own root is the one recorded beside it.
+    const current = linked && linked === realOrNull(overflowRootPath(home)) ? realOrNull(overflowDriveRootLinkPath(home)) : linked;
     // NoMac links Xcode's folder to one root under `~/drive/.cache/DerivedData`; another root there is no session's now.
     // With no link (a stop erases `~/Library`, and NoMac makes it again), no root is known to be old: none goes.
     const others = current ? childDirs(driveCache("DerivedData")).filter((dir) => realOrNull(dir) !== current) : [];
@@ -427,47 +441,77 @@ export function createCloudMacDriveCare(options: {
     return [...top, ...top.flatMap(childDirs)];
   };
 
-  /** DAEX's own per-repo / per-worktree iOS Simulator DerivedData directories under `~/drive/src/`. */
+  /** A folder xcodebuild was given as its DerivedData (a part may be a link: `buildDataOverflow.ts`). */
+  const isBuildFolder = (folder: string): boolean =>
+    ["info.plist", "Build", "SourcePackages"].some((name) => fs.lstatSync(path.join(folder, name), { throwIfNoEntry: false }) != null);
+
+  /** DAEX's own Xcode build folders of the repositories and worktrees under `~/drive/src/`, each once, by its real path. */
   const daexIosDerivedDataRoots = (): string[] => {
-    const candidates = new Set<string>();
+    const found = new Set<string>();
+    const add = (folder: string) => {
+      const real = realOrNull(folder);
+      if (real) found.add(real);
+    };
+    // One folder per app, at the app's own path in the repository.
+    const addExpoApps = (dir: string, depth: number) => {
+      for (const folder of childDirs(dir)) {
+        if (isBuildFolder(folder)) add(folder);
+        else if (depth > 1) addExpoApps(folder, depth - 1);
+      }
+    };
     const collectFrom = (root: string) => {
       for (const dot of ADE_DIR_NAMES) {
-        const dd = path.join(root, dot, "cache", "ios-simulator", "DerivedData");
-        if (fs.existsSync(dd)) candidates.add(dd);
+        const cache = path.join(root, dot, "cache");
+        add(path.join(cache, "ios-simulator", "DerivedData"));
+        add(path.join(cache, "ios-simulator", "ReleaseDerivedData"));
+        addExpoApps(path.join(cache, "ios-simulator", "ExpoDerivedData"), 4);
+        for (const folder of childDirs(path.join(cache, "ios-unsigned-ipa"))) add(folder);
       }
     };
     for (const repo of srcRepoDirs()) {
       collectFrom(repo);
       for (const dot of ADE_DIR_NAMES) {
-        for (const worktree of childDirs(path.join(repo, dot, "worktrees"))) {
-          collectFrom(worktree);
-        }
+        for (const worktree of childDirs(path.join(repo, dot, "worktrees"))) collectFrom(worktree);
       }
     }
-    return [...candidates];
+    return [...found];
   };
 
   const items: Item[] = [
     {
       id: "xcode_old_build_data",
-      label: "Xcode build data of projects gone or unused for 3 days, or of an earlier Mac session",
+      label: "Xcode build data of projects gone or unused for a day, or of an earlier Mac session",
       family: "xcode",
+      stage: "trim",
       targets: () => {
         const { current, others } = derivedDataRoots();
-        const stale = current
-          ? childDirs(current).filter((folder) => {
-            // Only a project's own folder (it has Xcode's plist). The shared caches beside them
-            // (`ModuleCache.noindex` and others) change deep inside, so their dates mislead: stage B's.
-            if (!fs.existsSync(path.join(folder, "info.plist"))) return false;
-            const plist = derivedDataPlist(folder);
-            return workspaceGone(plist.workspacePath) || now() - derivedDataLastUsed(folder, plist.lastAccessedAt) >= DERIVED_DATA_STALE_MS;
-          })
-          : [];
-        const staleDaexIos = daexIosDerivedDataRoots().filter(
-          (folder) => now() - derivedDataLastUsed(folder, null) >= DERIVED_DATA_STALE_MS,
-        );
-        return [...others, ...stale, ...staleDaexIos].map((target) => ({ path: target, recreate: false }));
+        const gone: string[] = [];
+        const kept: Array<{ folder: string; usedAt: number }> = [];
+        for (const folder of current ? childDirs(current) : []) {
+          // Only a project's own folder (it has Xcode's plist). The shared caches beside them
+          // (`ModuleCache.noindex` and others) change deep inside, so their dates mislead: stage B's.
+          if (!fs.existsSync(path.join(folder, "info.plist"))) continue;
+          const plist = derivedDataPlist(folder);
+          if (workspaceGone(plist.workspacePath)) gone.push(folder);
+          else kept.push({ folder, usedAt: derivedDataLastUsed(folder, plist.lastAccessedAt) });
+        }
+        for (const folder of daexIosDerivedDataRoots()) kept.push({ folder, usedAt: derivedDataLastUsed(folder, null) });
+        // The project used last stays however long ago that was: a Mac that wakes after days builds that one next.
+        const unused = kept.sort((a, b) => a.usedAt - b.usedAt).slice(0, -1)
+          .filter(({ usedAt }) => now() - usedAt >= DERIVED_DATA_STALE_MS)
+          .map(({ folder }) => folder);
+        return [...others, ...gone, ...unused].map((target) => ({ path: target, recreate: false }));
       },
+    },
+    {
+      id: "xcode_scratch",
+      label: "Xcode previews and simulator caches",
+      family: "xcode",
+      // On the Mac's own disk already (`layout.sh`), so off the drive and skipped; here for a provider image that links them back.
+      targets: () => folders(
+        path.join(home, "Library", "Developer", "Xcode", "UserData", "Previews"),
+        path.join(home, "Library", "Developer", "CoreSimulator", "Caches"),
+      ),
     },
     {
       id: "xcode_index",
@@ -537,7 +581,7 @@ export function createCloudMacDriveCare(options: {
       id: "xcode_build_data",
       label: "Xcode build data of the projects in use",
       family: "xcode",
-      stageB: true,
+      stage: "B",
       // All of this session's DerivedData (both Xcode's and DAEX's per-worktree ios-simulator DerivedData)
       // except each project's package checkouts (`SourcePackages`, git clones a build would fetch again)
       // and its plist: the build products, logs and index, and module caches. Xcode builds it again in full.
@@ -586,6 +630,7 @@ export function createCloudMacDriveCare(options: {
       const aside = path.join(trash, `${path.basename(real)}-${now()}-${Math.random().toString(16).slice(2, 10)}`);
       fs.renameSync(real, aside);
       moved = true;
+      dropDeadOverflowLinks();
       // A tool may have made it again already: that one stays as it is.
       if (recreate) fs.mkdirSync(real, { recursive: true, mode });
       await removeTreeOffProcess(aside);
@@ -611,6 +656,83 @@ export function createCloudMacDriveCare(options: {
     }
   };
 
+  /** The build folders on the drive: each project's in Xcode's root there, and DAEX's own. */
+  const buildFoldersOnDrive = (): string[] => {
+    const { current } = derivedDataRoots();
+    const projects = current ? childDirs(current).filter((folder) => fs.existsSync(path.join(folder, "info.plist"))) : [];
+    return [...projects, ...daexIosDerivedDataRoots()];
+  };
+
+  /** The Mac's own disk had no room for the overflow: said once. */
+  let overflowRefused = false;
+  /**
+   * Sends new Xcode build data to the Mac's own disk until the Mac stops. A
+   * running build is safe: every path it uses still resolves, because each
+   * folder of the drive's root has its link in the new root before Xcode's own
+   * link moves there (one rename), and again after for one made meanwhile.
+   */
+  const startOverflow = (space: Space): void => {
+    const root = overflowRootPath(home);
+    const on = buildDataOverflowOn(home);
+    let moved = on;
+    try {
+      const driveReal = realOrNull(drive);
+      const driveRoot = realOrNull(xcodeDerivedDataLink);
+      // Not a link into the drive: Xcode's root is on the Mac's own disk already (or not there yet), and only DAEX's own build folders overflow.
+      const swaps = driveReal != null && driveRoot != null && driveRoot.startsWith(`${driveReal}${path.sep}`)
+        && fs.lstatSync(xcodeDerivedDataLink).isSymbolicLink();
+      // On already, unless the provider made Xcode's link to the drive again.
+      if (on && !swaps) return;
+      const own = readSpace(home);
+      if (!own || own.freeBytes < OVERFLOW_ROOM_BYTES) {
+        if (!overflowRefused) options.logger?.warn("cloud.mac_derived_data_overflow_no_room", { driveFreeBytes: space.freeBytes, diskFreeBytes: own?.freeBytes ?? null });
+        overflowRefused = true;
+        return;
+      }
+      const linkProjects = (into: string) => {
+        for (const folder of swaps ? childDirs(driveRoot) : []) linkUnlessThere(folder, path.join(into, path.basename(folder)));
+      };
+      const staged = on ? root : `${root}.new`;
+      if (!on) fs.rmSync(staged, { recursive: true, force: true });
+      fs.mkdirSync(staged, { recursive: true, mode: 0o700 });
+      linkProjects(staged);
+      if (swaps) {
+        fs.rmSync(overflowDriveRootLinkPath(home), { force: true });
+        fs.symlinkSync(driveRoot, overflowDriveRootLinkPath(home));
+      }
+      if (!on) fs.renameSync(staged, root);
+      if (swaps) {
+        const link = `${xcodeDerivedDataLink}.daex-new`;
+        fs.rmSync(link, { force: true });
+        fs.symlinkSync(root, link);
+        fs.renameSync(link, xcodeDerivedDataLink);
+        moved = true;
+        linkProjects(root);
+      }
+      moved = true;
+      options.logger?.warn("cloud.mac_derived_data_overflow", {
+        driveFreeBytes: space.freeBytes,
+        driveTotalBytes: space.totalBytes,
+        diskFreeBytes: own.freeBytes,
+        xcodeRootMoved: swaps,
+      });
+    } catch (error) {
+      options.logger?.warn("cloud.mac_derived_data_overflow_failed", { error: error instanceof Error ? error.message : String(error) });
+      // Half on is off, and the next check tries again: Xcode's link still names the drive (this folder holds only links).
+      if (!moved) fs.rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  /** Xcode can't build through a link to a project folder that a run just removed. */
+  const dropDeadOverflowLinks = (): void => {
+    const root = overflowRootPath(home);
+    if (!fs.existsSync(root)) return;
+    for (const name of fs.readdirSync(root)) {
+      const at = path.join(root, name);
+      if (isDeadLink(at)) fs.unlinkSync(at);
+    }
+  };
+
   const writeReport = (report: CloudMacDriveCareReport): void => {
     try {
       fs.mkdirSync(path.dirname(reportFile), { recursive: true });
@@ -624,7 +746,7 @@ export function createCloudMacDriveCare(options: {
 
   const careRun = async (): Promise<CloudMacDriveCareReport | null> => {
     const before = readSpace(drive);
-    if (!before || before.freeBytes / before.totalBytes >= STAGE_A_START_FREE) return null;
+    if (!before || before.freeBytes / before.totalBytes >= HIGH_WATER_FREE) return null;
     const startedAt = now();
     lastRunAt = startedAt;
     // A run cut short (a stop, a crash) leaves its trash: it goes first.
@@ -633,14 +755,21 @@ export function createCloudMacDriveCare(options: {
     } catch (error) {
       options.logger?.warn("cloud.mac_drive_care_trash_failed", { error: error instanceof Error ? error.message : String(error) });
     }
-    const report: CloudMacDriveCareReport = { v: 1, stage: "A", at: startedAt, totalBytes: before.totalBytes, freeBefore: before.freeBytes, freeAfter: before.freeBytes, items: [] };
+    const report: CloudMacDriveCareReport = { v: 1, stage: "trim", at: startedAt, totalBytes: before.totalBytes, freeBefore: before.freeBytes, freeAfter: before.freeBytes, items: [] };
     // Its time is on the drive before anything goes: a stop midway still keeps the hour.
     writeReport(report);
     for (const item of items) {
       const space = readSpace(drive);
-      if (space && space.freeBytes / space.totalBytes >= STAGE_A_TARGET_FREE) break;
-      if (item.stageB) {
-        // Not knowing the space is not low enough: the build data of the projects in use stays.
+      const enough = item.stage === "trim" ? TRIM_TARGET_FREE : STAGE_A_TARGET_FREE;
+      if (space && space.freeBytes / space.totalBytes >= enough) break;
+      if (item.stage !== "trim" && report.stage === "trim") {
+        if (space) startOverflow(space);
+        // Not knowing the space is not low enough: the caches stay.
+        if (!space || space.freeBytes / space.totalBytes >= STAGE_A_START_FREE) break;
+        report.stage = "A";
+      }
+      if (item.stage === "B") {
+        // The same for the build data of the projects in use.
         if (!space || space.freeBytes / space.totalBytes >= STAGE_B_START_FREE) break;
         report.stage = "B";
       }
@@ -665,7 +794,7 @@ export function createCloudMacDriveCare(options: {
           // Again right before each move: enough free now, a tool that started, or a path that moved, since the last folder.
           if (index > 0) {
             const spaceNow = readSpace(drive);
-            if (spaceNow && spaceNow.freeBytes / spaceNow.totalBytes >= STAGE_A_TARGET_FREE) break;
+            if (spaceNow && spaceNow.freeBytes / spaceNow.totalBytes >= enough) break;
             heldBy = await familyRuns(item.family);
             if (heldBy) break;
           }
@@ -688,6 +817,11 @@ export function createCloudMacDriveCare(options: {
       if (heldBy) report.items.push({ id: item.id, label: item.label, skipped: "in_use", by: heldBy });
       else if (!ok && freedBytes === 0) report.items.push({ id: item.id, label: item.label, skipped: "failed" });
     }
+    if (buildDataOverflowOn(home)) {
+      report.overflow = true;
+      // What this run removed from a build folder on the drive is built again on the Mac's own disk.
+      for (const folder of buildFoldersOnDrive()) overflowMissingBuildData(folder, options.logger, home);
+    }
     report.freeAfter = readSpace(drive)?.freeBytes ?? report.freeBefore;
     writeReport(report);
     options.logger?.info("cloud.mac_drive_care", {
@@ -695,18 +829,20 @@ export function createCloudMacDriveCare(options: {
       freeBefore: report.freeBefore,
       freeAfter: report.freeAfter,
       totalBytes: report.totalBytes,
+      overflow: report.overflow === true,
       items: report.items.map(({ label: _label, ...entry }) => entry),
     });
     lastRunHeld = heldByTool(report);
+    lastRunTrimOnly = report.stage === "trim";
     return report;
   };
 
   /** The last run's start from its report on the drive: a restart or a stop keeps the hour. */
-  const readLastRun = (): { at: number; held: boolean } | null => {
+  const readLastRun = (): { at: number; held: boolean; trimOnly: boolean } | null => {
     try {
       const report = JSON.parse(fs.readFileSync(reportFile, "utf8")) as Partial<CloudMacDriveCareReport>;
       return typeof report.at === "number" && Number.isFinite(report.at)
-        ? { at: report.at, held: Array.isArray(report.items) && heldByTool(report as CloudMacDriveCareReport) }
+        ? { at: report.at, held: Array.isArray(report.items) && heldByTool(report as CloudMacDriveCareReport), trimOnly: report.stage === "trim" }
         : null;
     } catch {
       return null;
@@ -728,16 +864,21 @@ export function createCloudMacDriveCare(options: {
       try {
         const space = readSpace(drive);
         if (space) warnIfLower(space);
-        // A setup may be installing into these caches right now.
-        if (running || reasons.includes("setup") || reasons.includes("lane_setup")) return null;
+        if (running || !space || space.freeBytes / space.totalBytes >= HIGH_WATER_FREE) return null;
         if (lastRunAt == null) {
           const last = readLastRun();
           lastRunAt = last?.at ?? null;
           lastRunHeld = last?.held ?? false;
+          lastRunTrimOnly = last?.trimOnly ?? false;
         }
-        if (lastRunAt != null && now() - lastRunAt < (lastRunHeld ? STAGE_A_RETRY_HELD_MS : STAGE_A_EVERY_MS)) return null;
-        if (!space || space.freeBytes / space.totalBytes >= STAGE_A_START_FREE) return null;
-        return runOnce();
+        const waited = lastRunAt == null || now() - lastRunAt >= (lastRunHeld ? STAGE_A_RETRY_HELD_MS : STAGE_A_EVERY_MS);
+        const deeper = lastRunTrimOnly && space.freeBytes / space.totalBytes < STAGE_A_START_FREE;
+        // A setup may be installing into these caches right now.
+        const setup = reasons.includes("setup") || reasons.includes("lane_setup");
+        if (!setup && (waited || deeper)) return runOnce();
+        // No run now, and the drive is past the mark: a build must not wait for one.
+        startOverflow(space);
+        return null;
       } catch (error) {
         options.logger?.warn("cloud.mac_drive_care_check_failed", { error: error instanceof Error ? error.message : String(error) });
         return null;

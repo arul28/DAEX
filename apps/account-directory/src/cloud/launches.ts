@@ -127,6 +127,7 @@ import { deleteThroughGate, passOwedDelete } from "./deleteGate";
 import { createAnswerOf, type CreateComputerExtras, type CreateComputerOutcome } from "./createOutcome";
 import { accountOnBeta, channelTemplate, launchChannel, readUpdateChannel, readUpdateTargets } from "./updates";
 import { repoSnapshotsEnabled, resolveLaunchSnapshot } from "./repoSnapshots";
+import { withMacWaits } from "./macWaits";
 import { MAC_DELETE_FAILED_CODE, MAC_SIZE, isMacRow, macStateForClient, macsStoppedByPerson } from "./macProvider";
 import { finishAfterSteps, markSql, runAfterSteps, setMarkFacts, type AfterSteps } from "./computerDeleteAfter";
 import { providerCodeOf, tryOwedDelete, type DeleteOwed } from "./owedDeletes";
@@ -694,6 +695,7 @@ export async function withMacFacts(env: CloudEnv, record: CloudLaunchRecord, use
   if (!record.instanceId || !(record.state === "making" || record.state === "joining")) return { ...record, mac: null };
   const row = await env.DB.prepare("select * from cloud_computers where instance_id = ? and deleted_at is null").bind(record.instanceId).first<ComputerRow>();
   if (!row || !isMacRow(row) || row.mac_state === "running") return { ...record, mac: null };
+  await withMacWaits(env, [row]);
   // The person stopped the Mac while its launch still joins: the card says so as Settings does.
   const personStopped = (await macsStoppedByPerson(env, [row])).has(row.instance_id);
   return { ...record, mac: macStateForClient(row, personStopped) };

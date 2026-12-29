@@ -744,7 +744,9 @@ account bearer. The plan rules, hours, disk and cleanups are in
 | `POST /cloud/lanes/archived/:lane`, `POST /cloud/runner-chat/archived` (`laneArchive.ts`), `GET /cloud/lanes/deleted`, `POST …/:lane/restore`, `DELETE …/:lane` (`deletedLanes.ts`) | Archive a lane whose computer rests (409 `computer_awake` else) and what its chats borrowed; the 30-day undo of deleted lanes |
 
 - `cloud_computers` records each computer's owner. A call for another
-  account's or an unknown instance id is 404.
+  account's or an unknown instance id is 404. D1 allows 100 columns in a table
+  and it has 99, so a new fact about a DAEX Cloud Mac goes in `cloud_macs`
+  (one row for each Mac, `computer_id` = `instance_id`, deleted with it).
 - Every wake, start, send and create refusal is `{ code, message }` from
   `CLOUD_REFUSAL_CODES`. Clients show `message`. `computer_limit` adds
   `CloudComputerLimitDetail` (`planId`, `limit`, `total`, `lanes`,
