@@ -6131,7 +6131,11 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     const id = typeof payload.id === "string" ? payload.id.trim() : "";
     if (!id) throw new Error("Missing draft id.");
     return await requireService(args.agentChatService, "Agent chat service not available.")
-      .sendDraftNow(id);
+      .sendDraftNow({
+        id,
+        ...(payload.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: payload.expectedUpdatedAt as string } : {}),
+        ...(payload.expectedStatus !== undefined ? { expectedStatus: payload.expectedStatus as never } : {}),
+      });
   });
   // Thread comments: the user's pending notes on parts of an agent reply. The
   // host's chat service validates every field; these only route.

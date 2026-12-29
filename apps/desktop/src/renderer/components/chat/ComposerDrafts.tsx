@@ -34,6 +34,7 @@ import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { Banner } from "../ui/notice/Banner";
 import { DraftDetailPanel } from "./DraftDetailPanel";
+import { draftVersionGuard } from "./draftUpdateGuard";
 import {
   attachmentName,
   base64FromDataUrl,
@@ -617,7 +618,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const saveEdit = useCallback(async (entry: DraftEntry, text: string) => {
     const operationBinding = entriesOwnerBinding;
     await runDraftOperation("Could not save this draft.", async () => {
-      const updated = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.update({ id: entry.id, text }, chatPin));
+      const updated = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.update({ id: entry.id, text, ...draftVersionGuard(entry) }, chatPin));
       if (!updated) {
         setError("That draft was taken on another machine.");
         await refresh(operationBinding);
@@ -643,7 +644,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const sendNow = useCallback(async (entry: DraftEntry) => {
     const operationBinding = entriesOwnerBinding;
     await runDraftOperation("Could not send this draft.", async () => {
-      const result = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.sendNow({ id: entry.id }, chatPin));
+      const result = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.sendNow({ id: entry.id, ...draftVersionGuard(entry) }, chatPin));
       if (!result.ok) {
         throw new Error(result.error?.trim() || "Could not send this draft.");
       }

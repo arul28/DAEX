@@ -170,23 +170,26 @@ import {
 import { attachmentMedia, mediaNotSupportedHint } from "../../../shared/attachmentMedia";
 import { codexAudioAttachmentDecision, copilotAudioDecision, droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
 import {
+  claimDraftForManualSend,
   claimScheduledDraft,
   createDraft,
   draftLaunchModel,
-  getDraft,
   listDraftAttachmentPaths,
   listDueScheduledDrafts,
   nextScheduledDraftFireAt,
   nextWakeableDraftFireAt,
   releaseStaleSendingDrafts,
   setDraftStatus,
+  setDraftStatusIfClaimed,
   setDraftStatusIfSending,
   type DraftDb,
 } from "./draftService";
 import {
   deliverDraft,
   draftAttachmentsReady,
+  DraftDeliveryDeferredError,
   DraftDeliveryUnsupportedError,
+  type DraftDeliveryDeps,
   type DraftDeliveryOutcome,
 } from "./draftDelivery";
 import { createDraftScheduler } from "./draftScheduler";
@@ -1441,6 +1444,7 @@ import type {
   AgentChatSwitchAccountResult,
   AgentChatUsageLimitAlternateAccount,
   DraftEntry,
+  DraftSendNowArgs,
   DraftStatus,
 } from "../../../shared/types/chat";
 import {
@@ -118475,9 +118479,11 @@ ${schedule.prompt}`
           throw error;
         }
         if (delivered === "deferred") {
-          // Nothing was typed. A transient throw keeps the row armed and the
-          // scheduler comes back once the CLI's turn has ended.
-          throw new Error("The CLI session is mid-turn. This send goes out when its prompt is free.");
+          // Nothing was typed. A transient pre-delivery deferral keeps the row
+          // armed for the scheduler without marking a manual send ambiguous.
+          throw new DraftDeliveryDeferredError(
+            "The CLI session is mid-turn. This send goes out when its prompt is free.",
+          );
         }
         return;
       }
@@ -118634,7 +118640,15 @@ ${schedule.prompt}`
       const store = draftDb();
       // Claim before sending: only the runtime whose flip matched a row
       // delivers it, so an overlapping sweep or a restart cannot send twice.
-      const claimToken = store ? claimScheduledDraft(store, entry.id) : null;
+      // Conditioning on the listed version and current due time also stops a
+      // draft edited or rescheduled into the future while an earlier due row
+      // was dispatching from firing stale or early.
+      const claimToken = store
+        ? claimScheduledDraft(store, entry.id, {
+            expectedUpdatedAt: entry.updatedAt ?? entry.createdAt,
+            dueAtMs: draftDeliveryDeps.now(),
+          })
+        : null;
       if (store && !claimToken) {
         return { status: "skipped", error: "Another pass is already sending this draft." };
       }
@@ -118648,13 +118662,15 @@ ${schedule.prompt}`
         return outcome;
       } catch (deliveryError) {
         // deliverDraft reports failures rather than throwing, so reaching here
-        // means something outside it broke. Hand the claim back rather than
-        // leaving the row `sending` until the stale sweep notices.
+        // means something outside it broke. Hand the claim back under our own
+        // claim token rather than overwriting a superseded claim.
         if (store) {
-          setDraftStatus(store, entry.id, {
-            status: "scheduled",
+          const patch = {
+            status: "scheduled" as const,
             lastError: deliveryError instanceof Error ? deliveryError.message : String(deliveryError),
-          });
+          };
+          if (claimToken) setDraftStatusIfSending(store, entry.id, patch, claimToken);
+          else setDraftStatus(store, entry.id, patch);
         }
         throw deliveryError;
       }
@@ -118672,24 +118688,53 @@ ${schedule.prompt}`
 
   /**
    * Deliver one draft immediately, whatever its fire time. Used by "Send now"
-   * and by resending a blocked or missed row. The row is not unarmed first: a
-   * failed manual send leaves the schedule it already had.
+   * and by resending a blocked or missed row.
+   *
+   * Every manual send atomically takes a `sending` claim token in `updated_at`
+   * (enforcing optional `expectedUpdatedAt` / `expectedStatus` guards and
+   * refusing stale or unversioned sends on `sent`/`sending` rows). Definitive
+   * pre-delivery holds restore the previous status under the claim token;
+   * ambiguous post-dispatch throws transition to `blocked` rather than
+   * `scheduled` so the scheduler never auto-retries a send whose delivery is
+   * uncertain.
    */
-  const sendDraftNow = async (draftId: string): Promise<{ ok: boolean; error?: string }> => {
+  const sendDraftNow = async (
+    draftIdOrArgs: string | DraftSendNowArgs,
+  ): Promise<{ ok: boolean; error?: string }> => {
     const store = draftDb();
     if (!store) return { ok: false, error: "Chat storage is not available." };
-    const entry = getDraft(store, draftId);
-    if (!entry) return { ok: false, error: "That draft is gone." };
-    // An armed send takes the same claim the scheduler takes. Without it, a
-    // manual send racing a scheduler tick — or an overdue row the scheduler is
-    // already retrying — would be delivered twice.
-    const armed = entry.kind === "scheduled"
-      && (entry.status === "scheduled" || entry.status === "sending");
-    let claimToken: string | null = null;
-    if (armed) {
-      claimToken = claimScheduledDraft(store, entry.id);
-      if (!claimToken) return { ok: false, error: "This send is already going out." };
-    }
+    const claimed = claimDraftForManualSend(store, draftIdOrArgs);
+    if (!claimed.ok) return { ok: false, error: claimed.error };
+    const { entry, claimToken, previousStatus, claimedStatus, release } = claimed;
+
+    let dispatchAttempted = false;
+    let deferredPreDelivery = false;
+    const manualDeliveryDeps: DraftDeliveryDeps = {
+      ...draftDeliveryDeps,
+      sendToChat: async (sendArgs) => {
+        dispatchAttempted = true;
+        try {
+          await draftDeliveryDeps.sendToChat(sendArgs);
+        } catch (error) {
+          if (error instanceof DraftDeliveryDeferredError || isHeldForChatMove(error)) {
+            deferredPreDelivery = true;
+          }
+          throw error;
+        }
+      },
+      createChatAndSend: async (createArgs) => {
+        dispatchAttempted = true;
+        try {
+          await draftDeliveryDeps.createChatAndSend(createArgs);
+        } catch (error) {
+          if (error instanceof DraftDeliveryDeferredError || isHeldForChatMove(error)) {
+            deferredPreDelivery = true;
+          }
+          throw error;
+        }
+      },
+    };
+
     try {
       const outcome = await deliverDraft(
         // "Send now" is the user overriding the clock, so the lateness policy
@@ -118697,23 +118742,71 @@ ${schedule.prompt}`
         // simply set to now, the scheduler's clock has already moved on by the
         // time it checks, and a strict send came back `missed` without sending.
         { ...entry, scheduledAt: new Date().toISOString(), deliveryPolicy: "wait" },
-        draftDeliveryDeps,
+        manualDeliveryDeps,
       );
-      recordDraftOutcome(entry, outcome, claimToken);
-      return outcome.status === "sent"
-        ? { ok: true }
-        : { ok: false, error: outcome.error };
+      if (outcome.status === "sent") {
+        setDraftStatusIfClaimed(store, entry.id, {
+          status: "sent",
+          firedAt: outcome.firedAt,
+          lastError: null,
+          moveAwayHeldAt: null,
+        }, claimToken, claimedStatus);
+        return { ok: true };
+      }
+      if (outcome.status === "skipped") {
+        return { ok: false, error: outcome.error };
+      }
+      if (outcome.status === "retry") {
+        if (dispatchAttempted && !deferredPreDelivery) {
+          // Dispatch was attempted and threw an ambiguous error: never re-arm
+          // automatic background retries; surface as `blocked` so the user can
+          // check the chat before retrying.
+          setDraftStatusIfClaimed(store, entry.id, {
+            status: "blocked",
+            firedAt: null,
+            lastError: outcome.error,
+            moveAwayHeldAt: null,
+          }, claimToken, claimedStatus);
+        } else {
+          // Definitive pre-delivery hold (moved away, images missing, or CLI
+          // mid-turn deferral): restore the status the row had before claiming.
+          const keepScheduleHold = previousStatus === "scheduled";
+          setDraftStatusIfClaimed(store, entry.id, {
+            status: previousStatus,
+            firedAt: null,
+            lastError: outcome.error,
+            ...(keepScheduleHold && outcome.resumeScheduledAt
+              ? { scheduledAt: outcome.resumeScheduledAt }
+              : {}),
+            moveAwayHeldAt: keepScheduleHold
+              ? Object.hasOwn(outcome, "moveAwayHeldAt")
+                ? outcome.moveAwayHeldAt ?? null
+                : entry.moveAwayHeldAt ?? null
+              : null,
+          }, claimToken, claimedStatus);
+        }
+        return { ok: false, error: outcome.error };
+      }
+      setDraftStatusIfClaimed(store, entry.id, {
+        status: outcome.status,
+        firedAt: null,
+        lastError: outcome.error,
+        moveAwayHeldAt: null,
+      }, claimToken, claimedStatus);
+      return { ok: false, error: outcome.error };
     } catch (deliveryError) {
       // deliverDraft reports failures rather than throwing, so reaching here
-      // means something outside it broke. Hand the claim back instead of
-      // leaving the row `sending` until the stale sweep notices.
-      if (armed) {
-        setDraftStatus(store, entry.id, {
-          status: "scheduled",
-          lastError: deliveryError instanceof Error ? deliveryError.message : String(deliveryError),
-        });
-      }
+      // means something outside it broke. Release under our claim token and
+      // expected status only, and never auto-rearm an ambiguous post-dispatch
+      // failure.
+      setDraftStatusIfClaimed(store, entry.id, {
+        status: dispatchAttempted && !deferredPreDelivery ? "blocked" : previousStatus,
+        lastError: deliveryError instanceof Error ? deliveryError.message : String(deliveryError),
+        moveAwayHeldAt: null,
+      }, claimToken, claimedStatus);
       throw deliveryError;
+    } finally {
+      release();
     }
   };
 

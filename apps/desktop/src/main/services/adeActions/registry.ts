@@ -176,6 +176,7 @@ import type {
   DraftCreateArgs,
   DraftDeleteArgs,
   DraftGetArgs,
+  DraftSendNowArgs,
   DraftUpdateArgs,
 } from "../../../shared/types/chat";
 import type { AutomationRule } from "../../../shared/types/config";
@@ -1840,9 +1841,13 @@ function buildChatDomainService(
     // Delivers the draft as a real user turn now, whatever its fire time. Owned
     // by the chat service rather than the draft store: sending is a chat
     // concern, and this is the same path the scheduler uses at a fire time.
-    sendDraftNow: async (args?: { id?: string }) => {
+    sendDraftNow: async (args?: DraftSendNowArgs) => {
       const record = readObjectActionArg(args, "chat.sendDraftNow");
-      return await agentChatService.sendDraftNow(requireNonEmptyString(record.id, "id"));
+      return await agentChatService.sendDraftNow({
+        id: requireNonEmptyString(record.id, "id"),
+        ...(record.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: record.expectedUpdatedAt as string } : {}),
+        ...(record.expectedStatus !== undefined ? { expectedStatus: record.expectedStatus as DraftSendNowArgs["expectedStatus"] } : {}),
+      });
     },
     fileSearch: async (args?: AgentChatFileSearchArgs): Promise<AgentChatFileSearchResult[]> => {
       const sessionId = requireNonEmptyString(args?.sessionId, "sessionId");

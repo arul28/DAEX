@@ -9036,6 +9036,12 @@ export type DraftDeleteArgs = DraftIdArgs;
  */
 export type DraftClaimArgs = DraftIdArgs;
 
+/** Deliver a draft immediately, optionally guarded on the version the caller saw. */
+export type DraftSendNowArgs = DraftIdArgs & {
+  expectedUpdatedAt?: string;
+  expectedStatus?: DraftStatus;
+};
+
 /** Update a draft in place: edit its text, or retime/reconfigure a schedule. */
 export type DraftUpdateArgs = {
   id: string;
@@ -9043,6 +9049,16 @@ export type DraftUpdateArgs = {
   schedule?: DraftScheduleInput | null;
   /** Drop an armed schedule, returning the row to a plain draft. */
   unschedule?: boolean;
+  /**
+   * Optimistic concurrency guard: the `updatedAt` the caller observed when
+   * opening the draft. Rejected if the row changed in the meantime.
+   */
+  expectedUpdatedAt?: string;
+  /**
+   * Optimistic state guard: the `status` the caller observed when opening the
+   * draft. Rejected if the row moved to another state (e.g. `scheduled` -> `sent`).
+   */
+  expectedStatus?: DraftStatus;
 };
 
 export type TurnDiffFile = {

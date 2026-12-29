@@ -50,6 +50,7 @@ import type {
   DraftCreateArgs,
   DraftDeleteArgs,
   DraftEntry,
+  DraftSendNowArgs,
   DraftUpdateArgs,
 } from "../../../shared/types/chat";
 import { deriveSmartLinkPreview } from "../../../shared/smartLinks";
@@ -559,7 +560,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         const result = await callRequiredMutation<DraftEntry | null>("chat.claimDraft", args);
         return (result ?? null) as DraftEntry | null;
       },
-      sendNow: async (args: DraftDeleteArgs, pin?: RuntimePinArg) => {
+      sendNow: async (args: DraftSendNowArgs, pin?: RuntimePinArg) => {
         guardPin("drafts.sendNow", pin);
         return await callRequiredMutation<{ ok: boolean; error?: string }>("chat.sendDraftNow", args);
       },
