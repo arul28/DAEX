@@ -514,7 +514,26 @@ describe("persisted lane cache of another machine's copy", () => {
     expect(c3.changed).toBe(false);
     expect(c3.forceRefresh).toBe(false);
 
-    // 6. Account change clears remote ordering + cache cleanly.
+    // 6. Terminal error on newer read advances floor so older in-flight read
+    //    cannot later resurrect stale cached bytes, and 193 simultaneous active
+    //    distinct paths preserve the 193rd entry's invalidation floor.
+    const tOlderLate = fc.beginFileContentRead(scope, "ws-1", "missing.ts");
+    const tNewerErr = fc.beginFileContentRead(scope, "ws-1", "missing.ts");
+    expect(fc.shouldPublishFileContentError(tNewerErr, "ENOENT")).toBe(true);
+    expect(fc.commitFileContentRead(tOlderLate, makeText("stale-deleted-bytes")).committed).toBe(false);
+    expect(fc.getCachedFileContent(scope, "ws-1", "missing.ts")).toBeNull();
+
+    const active192: ReturnType<typeof fc.beginFileContentRead>[] = [];
+    for (let i = 0; i < 192; i += 1) {
+      active192.push(fc.beginFileContentRead(scope, "ws-1", `active-${i}.ts`));
+    }
+    const t193 = fc.beginFileContentRead(scope, "ws-1", "active-192.ts");
+    fc.invalidateFileContent(scope, "ws-1", "active-192.ts");
+    expect(fc.commitFileContentRead(t193, makeText("stale-193")).committed).toBe(false);
+    expect(fc.getCachedFileContent(scope, "ws-1", "active-192.ts")).toBeNull();
+    for (const tok of active192) fc.abandonFileContentRead(tok);
+
+    // 7. Account change clears remote ordering + cache cleanly.
     publishAccountStatus(status("user-b"));
     expect(fc.getCachedFileContent(scope, "ws-1", "doc.ts")).toBeNull();
     expect(fc.getCachedFileContent(scope, "ws-1", "paper.pdf")).toBeNull();

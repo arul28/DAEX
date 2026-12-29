@@ -73,11 +73,19 @@ type DeferredFallbackRead = {
   stamp: AccountReadStamp;
 };
 
+type DeferredFailureRead = {
+  ticket: number;
+  errorMessage: string;
+  savedVersionAtStart: number;
+  scopeKey: string;
+  stamp: AccountReadStamp;
+};
+
 type FileReadOrderState = {
   /**
-   * Hard floor: highest ticket of any committed read, explicit watcher
-   * invalidation, or save. No read with `ticket < floorSeq` may commit or
-   * publish an error.
+   * Hard floor: highest ticket of any committed read, authoritative terminal
+   * read error, explicit watcher invalidation, or save. No read with
+   * `ticket < floorSeq` may commit or publish an error.
    */
   floorSeq: number;
   /** Currently in-flight (non-abandoned, non-settled) read tickets for this key. */
@@ -97,10 +105,25 @@ type FileReadOrderState = {
    * in `"loading"`; discarded on commit, explicit failure, invalidation, or save.
    */
   deferredFallback: DeferredFallbackRead | null;
+  /**
+   * Latest valid (`ticket >= floorSeq`) error that rejected while a strictly
+   * newer read was still in flight. Promoted to waiting `"loading"` viewers
+   * only if the newer read is abandoned; discarded on commit, invalidation, or save.
+   */
+  deferredError: DeferredFailureRead | null;
 };
 
 let fileOrderSeq = 0;
 const orderStateByKey = new Map<string, FileReadOrderState>();
+
+function trimOrderStates(protectKey?: string): void {
+  if (orderStateByKey.size <= MAX_CACHE * 4) return;
+  for (const [candidateKey, candidateState] of orderStateByKey) {
+    if (orderStateByKey.size <= MAX_CACHE * 4) break;
+    if (candidateKey === protectKey || candidateState.activeTickets.size > 0) continue;
+    orderStateByKey.delete(candidateKey);
+  }
+}
 
 function getOrCreateOrderState(key: string): FileReadOrderState {
   const existing = orderStateByKey.get(key);
@@ -115,15 +138,12 @@ function getOrCreateOrderState(key: string): FileReadOrderState {
     invalidationSeq: 0,
     appliedInvalidationSeq: 0,
     deferredFallback: null,
+    deferredError: null,
   };
   orderStateByKey.set(key, created);
-  if (orderStateByKey.size > MAX_CACHE * 4) {
-    for (const [candidateKey, candidateState] of orderStateByKey) {
-      if (orderStateByKey.size <= MAX_CACHE * 4) break;
-      if (candidateState.activeTickets.size > 0) continue;
-      orderStateByKey.delete(candidateKey);
-    }
-  }
+  // Protect the just-created key so 192 simultaneous active distinct paths
+  // never prune the 193rd entry before its ticket is added.
+  trimOrderStates(key);
   return created;
 }
 
@@ -219,6 +239,7 @@ export function invalidateFileContent(
   order.floorSeq = Math.max(order.floorSeq, fileOrderSeq);
   order.invalidationSeq += 1;
   order.deferredFallback = null;
+  order.deferredError = null;
   bumpFileContentEpoch(key);
   deleteCacheEntry(key);
 }
@@ -305,6 +326,7 @@ export function primeFileContent(
 // without issuing a duplicate `readFile` round trip.
 const savedTextListeners = new Set<(key: string, text: string, fallbackContent?: FileContent) => void>();
 const revalidatedContentListeners = new Set<(key: string, content: FileContent, revision: number, forceRefresh: boolean) => void>();
+const revalidatedErrorListeners = new Set<(key: string, errorMessage: string) => void>();
 let savedTextVersionSeq = 0;
 const lastSavedByKey = new Map<string, { version: number; text: string }>();
 
@@ -329,6 +351,7 @@ function publishCommittedFileContent(
 ): { changed: boolean; revision: number; forceRefresh: boolean } {
   order.floorSeq = Math.max(order.floorSeq, ticket);
   order.deferredFallback = null;
+  order.deferredError = null;
   const forceRefresh = !comparesExactly(content) && invalidationSeqAtStart > order.appliedInvalidationSeq;
   if (invalidationSeqAtStart > order.appliedInvalidationSeq) {
     order.appliedInvalidationSeq = invalidationSeqAtStart;
@@ -348,10 +371,10 @@ function publishCommittedFileContent(
 
 /**
  * Release an in-flight read ticket when its caller unmounts, parks, or aborts
- * before settling. If an older still-valid read already returned bytes while
- * this read was in flight (and no newer read/invalidation/save supersedes it),
- * promote those bytes so concurrent mounted viewers are never stranded in
- * `"loading"`.
+ * before settling (including non-authoritative background revalidation aborts).
+ * If an older still-valid read already resolved or failed while this read was
+ * in flight (and no newer read/invalidation/save supersedes it), promote that
+ * outcome so concurrent mounted viewers are never stranded in `"loading"`.
  */
 export function abandonFileContentRead(token: FileContentReadToken): void {
   if (token.settled) return;
@@ -359,36 +382,57 @@ export function abandonFileContentRead(token: FileContentReadToken): void {
   const order = orderStateByKey.get(token.key);
   if (!order) return;
   order.activeTickets.delete(token.ticket);
-  const deferred = order.deferredFallback;
-  if (!deferred) return;
-  if (
-    deferred.ticket < order.floorSeq
-    || hasNewerActiveTicket(order, deferred.ticket)
-    || (lastSavedByKey.get(token.key)?.version ?? 0) !== deferred.savedVersionAtStart
-    || !isReadStillOwned(deferred.scopeKey, deferred.stamp)
-  ) {
-    if (deferred.ticket < order.floorSeq || !isReadStillOwned(deferred.scopeKey, deferred.stamp)) {
-      order.deferredFallback = null;
-    }
-    return;
-  }
-  publishCommittedFileContent(
-    deferred.scopeKey,
-    deferred.workspaceId,
-    deferred.path,
-    token.key,
-    order,
-    deferred.ticket,
-    deferred.invalidationSeqAtStart,
-    deferred.content,
-    true,
+  const currentSavedVersion = lastSavedByKey.get(token.key)?.version ?? 0;
+  const deferredOk = order.deferredFallback;
+  const okValid = Boolean(
+    deferredOk
+    && deferredOk.ticket >= order.floorSeq
+    && !hasNewerActiveTicket(order, deferredOk.ticket)
+    && currentSavedVersion === deferredOk.savedVersionAtStart
+    && isReadStillOwned(deferredOk.scopeKey, deferredOk.stamp),
   );
+  if (deferredOk && (deferredOk.ticket < order.floorSeq || !isReadStillOwned(deferredOk.scopeKey, deferredOk.stamp))) {
+    order.deferredFallback = null;
+  }
+  const deferredErr = order.deferredError;
+  const errValid = Boolean(
+    deferredErr
+    && deferredErr.ticket >= order.floorSeq
+    && !hasNewerActiveTicket(order, deferredErr.ticket)
+    && currentSavedVersion === deferredErr.savedVersionAtStart
+    && isReadStillOwned(deferredErr.scopeKey, deferredErr.stamp),
+  );
+  if (deferredErr && (deferredErr.ticket < order.floorSeq || !isReadStillOwned(deferredErr.scopeKey, deferredErr.stamp))) {
+    order.deferredError = null;
+  }
+
+  if (okValid && (!errValid || deferredOk!.ticket >= deferredErr!.ticket)) {
+    publishCommittedFileContent(
+      deferredOk!.scopeKey,
+      deferredOk!.workspaceId,
+      deferredOk!.path,
+      token.key,
+      order,
+      deferredOk!.ticket,
+      deferredOk!.invalidationSeqAtStart,
+      deferredOk!.content,
+      true,
+    );
+  } else if (errValid) {
+    const errToPublish = deferredErr!;
+    order.floorSeq = Math.max(order.floorSeq, errToPublish.ticket);
+    order.deferredFallback = null;
+    order.deferredError = null;
+    for (const listener of revalidatedErrorListeners) listener(token.key, errToPublish.errorMessage);
+  }
+  if (order.activeTickets.size === 0) trimOrderStates();
 }
 
 /**
  * Commit a `readFile` result under its start-time ordering ticket. Rejects
- * stale completions (when an invalidation, save, or newer read started/landed
- * after this read began) BEFORE touching the shared cache or any viewer.
+ * stale completions (when an invalidation, save, authoritative terminal error,
+ * or newer read started/landed after this read began) BEFORE touching the
+ * shared cache or any viewer.
  */
 export function commitFileContentRead(
   token: FileContentReadToken,
@@ -402,15 +446,18 @@ export function commitFileContentRead(
   if (!isReadStillOwned(token.scopeKey, token.stamp)) {
     const order = orderStateByKey.get(token.key);
     order?.activeTickets.delete(token.ticket);
+    if (order && order.activeTickets.size === 0) trimOrderStates();
     return { committed: false, changed: false, content, revision: null, forceRefresh: false };
   }
   const order = getOrCreateOrderState(token.key);
   order.activeTickets.delete(token.ticket);
   const latestSaved = lastSavedByKey.get(token.key);
   if ((latestSaved?.version ?? 0) !== token.savedVersionAtStart) {
+    if (order.activeTickets.size === 0) trimOrderStates();
     return { committed: false, changed: false, content, revision: null, forceRefresh: false };
   }
   if (token.ticket < order.floorSeq) {
+    if (order.activeTickets.size === 0) trimOrderStates();
     return { committed: false, changed: false, content, revision: null, forceRefresh: false };
   }
   if (hasNewerActiveTicket(order, token.ticket)) {
@@ -442,6 +489,7 @@ export function commitFileContentRead(
     content,
     options.broadcast !== false,
   );
+  if (order.activeTickets.size === 0) trimOrderStates();
   return {
     committed: true,
     changed: published.changed,
@@ -452,24 +500,60 @@ export function commitFileContentRead(
 }
 
 /**
- * Decide whether a failed `readFile` may surface an error state to viewers.
- * Returns `false` whenever an invalidation, save, or newer active/committed
- * read supersedes this ticket so a late rejection never replaces valid newer
- * content with an error.
+ * Decide whether an authoritative failed `readFile` may surface a terminal
+ * error state to viewers.
+ * - Returns `false` when superseded by an invalidation, save, or committed read
+ *   (`ticket < floorSeq`), so a late rejection never replaces newer content.
+ * - When a strictly newer read is still active, records `deferredError` (if
+ *   `errorMessage` is provided) so an abandoned newer viewer never strands the
+ *   older viewer in `"loading"`.
+ * - When this IS the newest authoritative read, advances `floorSeq` (blocking
+ *   older still-in-flight reads from later publishing stale bytes) and notifies
+ *   waiting `"loading"` viewers via `revalidatedErrorListeners`.
  */
-export function shouldPublishFileContentError(token: FileContentReadToken): boolean {
+export function shouldPublishFileContentError(
+  token: FileContentReadToken,
+  errorMessage?: string,
+): boolean {
   if (token.settled) return false;
   token.settled = true;
   const order = orderStateByKey.get(token.key);
   if (!order) return isReadStillOwned(token.scopeKey, token.stamp);
   order.activeTickets.delete(token.ticket);
-  if (!isReadStillOwned(token.scopeKey, token.stamp)) return false;
-  if ((lastSavedByKey.get(token.key)?.version ?? 0) !== token.savedVersionAtStart) return false;
-  if (token.ticket < order.floorSeq) return false;
-  if (hasNewerActiveTicket(order, token.ticket)) return false;
-  // This is the latest authoritative read and it genuinely failed: discard any
-  // older deferred payload so stale bytes do not mask a real error (e.g. ENOENT).
+  if (!isReadStillOwned(token.scopeKey, token.stamp)) {
+    if (order.activeTickets.size === 0) trimOrderStates();
+    return false;
+  }
+  if ((lastSavedByKey.get(token.key)?.version ?? 0) !== token.savedVersionAtStart) {
+    if (order.activeTickets.size === 0) trimOrderStates();
+    return false;
+  }
+  if (token.ticket < order.floorSeq) {
+    if (order.activeTickets.size === 0) trimOrderStates();
+    return false;
+  }
+  if (hasNewerActiveTicket(order, token.ticket)) {
+    if (errorMessage && (!order.deferredError || token.ticket > order.deferredError.ticket)) {
+      order.deferredError = {
+        ticket: token.ticket,
+        errorMessage,
+        savedVersionAtStart: token.savedVersionAtStart,
+        scopeKey: token.scopeKey,
+        stamp: token.stamp,
+      };
+    }
+    return false;
+  }
+  // This is the latest authoritative read and it genuinely failed: advance the
+  // floor so an older in-flight read resolving later cannot resurrect stale
+  // bytes, clear deferred payloads, and wake waiting `"loading"` viewers.
+  order.floorSeq = Math.max(order.floorSeq, token.ticket);
   order.deferredFallback = null;
+  order.deferredError = null;
+  if (errorMessage) {
+    for (const listener of revalidatedErrorListeners) listener(token.key, errorMessage);
+  }
+  if (order.activeTickets.size === 0) trimOrderStates();
   return true;
 }
 
@@ -569,6 +653,7 @@ export function updateCachedFileContentText(
   fileOrderSeq += 1;
   order.floorSeq = Math.max(order.floorSeq, fileOrderSeq);
   order.deferredFallback = null;
+  order.deferredError = null;
   bumpFileContentEpoch(key);
   lastSavedByKey.delete(key);
   lastSavedByKey.set(key, { version: savedTextVersionSeq, text });
@@ -687,8 +772,9 @@ export function useFileContent(
           abandonFileContentRead(readToken);
           return;
         }
-        if (!shouldPublishFileContentError(readToken)) return;
-        setState({ status: "error", error: plainErrorText(err, `${BRAND.NAME} couldn't open the file.`), ...tag });
+        const errorMessage = plainErrorText(err, `${BRAND.NAME} couldn't open the file.`);
+        if (!shouldPublishFileContentError(readToken, errorMessage)) return;
+        setState({ status: "error", error: errorMessage, ...tag });
       });
     return () => {
       cancelled = true;
@@ -727,11 +813,23 @@ export function useFileContent(
         return { status: "ready", content, revision: nextRevision, key, epoch: accountReadEpoch };
       });
     };
+    const onRevalidatedError = (updatedKey: string, errorMessage: string) => {
+      if (updatedKey !== key) return;
+      setState((prev) => {
+        const sameCurrentFile = prev.key === key && prev.epoch === accountReadEpoch;
+        // Propagate terminal failure to waiting ("loading") viewers without
+        // overwriting an already-ready viewer or dirty editor buffer.
+        if (sameCurrentFile && prev.status === "ready") return prev;
+        return { status: "error", error: errorMessage, key, epoch: accountReadEpoch };
+      });
+    };
     savedTextListeners.add(onSavedText);
     revalidatedContentListeners.add(onRevalidatedContent);
+    revalidatedErrorListeners.add(onRevalidatedError);
     return () => {
       savedTextListeners.delete(onSavedText);
       revalidatedContentListeners.delete(onRevalidatedContent);
+      revalidatedErrorListeners.delete(onRevalidatedError);
     };
   }, [accountReadEpoch, scopeKey, workspaceId, path]);
 
