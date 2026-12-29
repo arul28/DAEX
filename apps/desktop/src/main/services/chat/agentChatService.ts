@@ -1681,7 +1681,7 @@ import {
   writeRootFullAccessAllowed,
   type RootFullAccessState,
 } from "./claudeRootFullAccess";
-import { pathKey, pathsEqual, sameSocketEndpoint } from "../shared/pathCompare";
+import { canonicalizePosixPath, pathKey, pathsEqual, sameSocketEndpoint } from "../shared/pathCompare";
 import { stripHostRuntimeEnv, userProcessEnv } from "../shared/hostRuntimeEnv";
 import { isProviderDisabled } from "../../../shared/providerEnablement";
 import { isProviderOffHere } from "../ai/providerOffHere";
@@ -118237,7 +118237,18 @@ ${schedule.prompt}`
       return Boolean(row && !row.archivedAt);
     },
     isChatMovedAway: (sessionId: string) => Boolean(getCrossMachineMoveLock(sessionId, "draft_delivery")),
-    attachmentsReady: (draft: DraftEntry) => draftAttachmentsReady(draft, fs.existsSync),
+    attachmentsReady: (draft: DraftEntry) => draftAttachmentsReady(draft, (filePath) => {
+      const resolved = path.isAbsolute(filePath)
+        ? path.resolve(filePath)
+        : args.projectRoot
+          ? path.resolve(args.projectRoot, filePath.replace(/\\/g, "/"))
+          : path.resolve(filePath);
+      try {
+        return fs.statSync(resolved).isFile();
+      } catch {
+        return false;
+      }
+    }),
     sendToChat: async ({ sessionId, text, attachments, author, sentByUser }: {
       sessionId: string;
       text: string;
@@ -120556,22 +120567,44 @@ ${schedule.prompt}`
       try {
         const projectRoot = args.projectRoot;
         if (!projectRoot) return;
+        const resolveProjectAttachmentPath = (filePath: string): string => (
+          path.isAbsolute(filePath)
+            ? path.resolve(filePath)
+            : path.resolve(projectRoot, filePath.replace(/\\/g, "/"))
+        );
+        const canonicalAttachmentPathKey = (filePath: string): string => {
+          const resolved = resolveProjectAttachmentPath(filePath);
+          try {
+            return pathKey(fs.realpathSync.native(resolved));
+          } catch {
+            return pathKey(canonicalizePosixPath(resolved));
+          }
+        };
         const draftDb = args.db;
-        const protectedAttachmentPaths = draftDb
+        const protectedAttachmentPaths = new Set<string>();
+        if (
+          draftDb
           && typeof draftDb.get === "function"
           && typeof draftDb.all === "function"
           && typeof draftDb.run === "function"
-          ? new Set(Array.from(listDraftAttachmentPaths(
+        ) {
+          for (const filePath of listDraftAttachmentPaths(
             draftDb as Pick<AdeDb, "get" | "all" | "run"> & Partial<Pick<AdeDb, "sync">>,
-          ), (filePath) => path.resolve(filePath)))
-          : new Set<string>();
+          )) {
+            protectedAttachmentPaths.add(pathKey(resolveProjectAttachmentPath(filePath)));
+            protectedAttachmentPaths.add(canonicalAttachmentPathKey(filePath));
+          }
+        }
         const cleanupDir = (dirPath: string) => {
           if (!isAtOwnPlace(projectRoot, dirPath)) return;
           const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
           for (const entry of fs.readdirSync(dirPath)) {
             try {
               const filePath = path.join(dirPath, entry);
-              if (protectedAttachmentPaths.has(path.resolve(filePath))) continue;
+              if (
+                protectedAttachmentPaths.has(pathKey(path.resolve(filePath)))
+                || protectedAttachmentPaths.has(canonicalAttachmentPathKey(filePath))
+              ) continue;
               const stat = fs.statSync(filePath);
               if (stat.mtimeMs < cutoff) {
                 fs.rmSync(filePath, { recursive: true, force: true });

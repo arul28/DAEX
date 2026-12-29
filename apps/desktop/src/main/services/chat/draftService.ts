@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { HELD_ATTACHMENT_PATH_PREFIX } from "../../../shared/cloudLaneLaunch";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { parseMessageAuthor } from "../../../shared/messageAuthor";
 import {
@@ -129,6 +130,9 @@ function normalizeAttachments(value: unknown): AgentChatFileRef[] {
     }
     if (attachment.type !== "image") {
       throw new Error("Draft attachment type is invalid.");
+    }
+    if (path.startsWith(HELD_ATTACHMENT_PATH_PREFIX)) {
+      throw new Error("Draft image must be uploaded before saving.");
     }
     return { path, type: "image" };
   });
@@ -521,9 +525,13 @@ export function createDraft(
   const args = objectRecord(value);
   const text = typeof args.text === "string" ? args.text : "";
   const attachments = normalizeAttachments(args.attachments);
-  const attachmentOriginSiteId = attachments.some((attachment) => attachment.type === "image")
+  const hasLocalImages = attachments.some((attachment) => attachment.type === "image");
+  const attachmentOriginSiteId = hasLocalImages
     ? currentSiteId(db)
     : null;
+  if (hasLocalImages && !attachmentOriginSiteId) {
+    throw new Error("Cannot save draft images without a local database site id.");
+  }
   const schedule = args.schedule == null || args.schedule === undefined
     ? null
     : normalizeSchedule(args.schedule);

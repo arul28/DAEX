@@ -8,6 +8,7 @@ import {
   claimDraft,
   claimScheduledDraft,
   createDraft,
+  type DraftDb,
   getDraft,
   draftLaunchModel,
   deleteDraft,
@@ -137,6 +138,78 @@ describe("draftService", () => {
     expect(listDraftAttachmentPaths(db)).toEqual(
       new Set(available ? [localImage.path] : []),
     );
+  });
+
+  it("rejects transient held image paths and fails closed when no local site id exists", () => {
+    expect(() => createDraft(db, {
+      text: "held image",
+      attachments: [{ path: "ade-held:uuid-1/shot.png", type: "image" }],
+    })).toThrow(/upload|saved|held/i);
+
+    const dbWithoutSiteId: DraftDb = {
+      get: (<T extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+        if (sql.includes("crsql_site_id")) throw new Error("no crsql_site_id");
+        return db.get<T>(sql, params as never);
+      }) as DraftDb["get"],
+      all: (<T extends Record<string, unknown>>(sql: string, params?: unknown[]) => (
+        db.all<T>(sql, params as never)
+      )) as DraftDb["all"],
+      run: (sql, params) => db.run(sql, params),
+    };
+    expect(() => createDraft(dbWithoutSiteId, {
+      text: "local image without site id",
+      attachments: [localImage],
+    })).toThrow(/site id/i);
+    expect(listDrafts(db)).toEqual([]);
+  });
+
+  it("preserves multi-image and duplicate attachment entries through save, list, protection, and claim", () => {
+    const secondImage = { path: "/source/.daex/attachments/annotated.png", type: "image" as const };
+    const created = createDraft(db, {
+      text: "multi image",
+      attachments: [localImage, secondImage, localImage, portableImage],
+    });
+    expect(created.attachments).toEqual([localImage, secondImage, localImage, portableImage]);
+    expect(created.attachmentCount).toBe(4);
+    expect(created.attachmentsAvailable).toBe(true);
+    expect(listDraftAttachmentPaths(db)).toEqual(new Set([localImage.path, secondImage.path]));
+
+    const claimed = claimDraft(db, created.id);
+    expect(claimed?.attachments).toEqual([localImage, secondImage, localImage, portableImage]);
+    expect(listDraftAttachmentPaths(db)).toEqual(new Set());
+  });
+
+  it("retains local draft image ownership across database close and reopen (restart)", async () => {
+    const restartRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-drafts-restart-"));
+    fs.mkdirSync(path.join(restartRoot, ".ade", "artifacts"), { recursive: true });
+    const dbPath = path.join(restartRoot, ".ade", "ade.db");
+    try {
+      const firstDb = await openFreshKvDb(dbPath, createLogger() as never);
+      const imagePath = path.join(restartRoot, ".ade", "attachments", "restart.png");
+      const created = createDraft(firstDb, {
+        text: "survives restart",
+        attachments: [{ path: imagePath, type: "image" }],
+      });
+      firstDb.close();
+
+      const reopenedDb = await openFreshKvDb(dbPath, createLogger() as never);
+      try {
+        expect(listDrafts(reopenedDb)).toEqual([
+          expect.objectContaining({
+            id: created.id,
+            attachments: [{ path: imagePath, type: "image" }],
+            attachmentCount: 1,
+            attachmentsAvailable: true,
+          }),
+        ]);
+        expect(listDraftAttachmentPaths(reopenedDb)).toEqual(new Set([imagePath]));
+        expect(claimDraft(reopenedDb, created.id)?.attachments).toEqual([{ path: imagePath, type: "image" }]);
+      } finally {
+        reopenedDb.close();
+      }
+    } finally {
+      fs.rmSync(restartRoot, { recursive: true, force: true });
+    }
   });
 
   // Lane sharing: only the host names a draft's author. A value in the

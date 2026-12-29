@@ -32,6 +32,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { MAX_CHAT_ATTACHMENT_BYTES, attachmentTooLargeMessage } from "./chatAttachmentLimits";
 import { resolveProjectAdeDir } from "./adeDirNames";
+import { sniffImageMimeType } from "./imageSniff";
+import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "./types/chat";
 
 /** Extensions are the only client-controlled part of a staged attachment name. */
 const SAFE_ATTACHMENT_EXTENSION_PATTERN = /^\.[A-Za-z0-9]{1,16}$/;
@@ -76,6 +78,24 @@ export function resolveStagedAttachmentExtension(
   sourcePath: string | null | undefined,
 ): string {
   return safeAttachmentExtension(filename) || safeAttachmentExtension(sourcePath);
+}
+
+/**
+ * Extension matching the sniffed image MIME of `head`, keeping `namedExtension`
+ * when it already maps to that exact MIME (so `.jpg` and `.jpeg` stay intact).
+ * Returns null when `head` is not a supported image format.
+ */
+export function resolveSniffedImageExtension(
+  head: Uint8Array,
+  namedExtension: string,
+): string | null {
+  const mimeType = sniffImageMimeType(head);
+  if (!mimeType) return null;
+  if (namedExtension && IMAGE_ATTACHMENT_MEDIA_TYPES[namedExtension] === mimeType) {
+    return namedExtension;
+  }
+  return Object.entries(IMAGE_ATTACHMENT_MEDIA_TYPES)
+    .find(([, entryMime]) => entryMime === mimeType)?.[0] ?? null;
 }
 
 function assertContainedAttachmentPath(baseDir: string, destPath: string): string {
@@ -253,6 +273,9 @@ export async function stageAttachmentBytes(args: {
   filename?: string | null;
   attachmentsDir: string;
 }): Promise<{ path: string }> {
+  if (args.content.byteLength === 0) {
+    throw new Error("Temporary attachment data is empty.");
+  }
   const baseDir = path.resolve(args.attachmentsDir);
   await fs.promises.mkdir(baseDir, { recursive: true });
   const namedPath = stagedPastedAttachmentPath(baseDir, args.filename);
@@ -266,10 +289,10 @@ export async function stageAttachmentBytes(args: {
       if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw error;
     }
   }
-  const destPath = stagedAttachmentDestPath(
-    baseDir,
-    resolveStagedAttachmentExtension(args.filename, null) || ".png",
-  );
+  const namedExtension = resolveStagedAttachmentExtension(args.filename, null);
+  const extension = resolveSniffedImageExtension(args.content, namedExtension)
+    ?? (namedExtension || ".png");
+  const destPath = stagedAttachmentDestPath(baseDir, extension);
   await fs.promises.writeFile(destPath, args.content);
   return { path: destPath };
 }

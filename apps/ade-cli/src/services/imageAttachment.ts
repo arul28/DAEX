@@ -120,10 +120,19 @@ function parseTempAttachmentPayload(payload: Record<string, unknown>) {
   const base64 = typeof payload.base64 === "string"
     ? payload.base64
     : typeof payload.data === "string" ? payload.data : "";
-  const mimeType = normalizeImageMime(payload.mime ?? payload.mimeType, filename);
   const content = decodeBase64ImagePayload(base64);
-  if (sniffImageMimeType(content) !== mimeType) throw new Error("Temporary attachment MIME type does not match payload.");
-  return { content, filename, mimeType };
+  const declaredMime = payload.mime ?? payload.mimeType;
+  const hasExplicitMime = typeof declaredMime === "string" && declaredMime.trim().length > 0;
+  const sniffedMime = sniffImageMimeType(content);
+  if (hasExplicitMime) {
+    const mimeType = normalizeImageMime(declaredMime, filename);
+    if (sniffedMime !== mimeType) throw new Error("Temporary attachment MIME type does not match payload.");
+    return { content, filename, mimeType };
+  }
+  if (!sniffedMime || !Object.values(IMAGE_ATTACHMENT_MEDIA_TYPES).includes(sniffedMime)) {
+    throw new Error("Temporary attachment mime must be a supported image type.");
+  }
+  return { content, filename, mimeType: sniffedMime };
 }
 
 /** Whether `filePath` is a regular file that already holds exactly `content`. */
