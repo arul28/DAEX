@@ -622,6 +622,11 @@ export class SyncConnection {
     return this.shouldReconnect;
   }
 
+  /** Moves on every `disconnect()`, which `connect()` also runs. A dropped link that dials again keeps it. */
+  getOperationGeneration(): number {
+    return this.operationGeneration;
+  }
+
   getHelloOk(): SyncHelloOkPayload | null {
     return this.latestHello;
   }

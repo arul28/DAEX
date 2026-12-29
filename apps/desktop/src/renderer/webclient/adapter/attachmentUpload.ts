@@ -1,6 +1,10 @@
 import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../shared/chatAttachmentLimits";
+import { sniffImageMimeType } from "../../../shared/imageSniff";
+import { getImageAttachmentMediaType } from "../../../shared/types/chat";
 import { withAttachmentRetry } from "../../lib/attachmentRetry";
 import { bytesToBase64 } from "../../lib/base64";
+import { uuid } from "../sync/ids";
+import { CHUNKED_ATTACHMENT_BYTES, uploadChunkedAttachmentParts } from "./chunkedAttachmentUpload";
 import type { AdapterInfra } from "./types";
 import { assertWebRuntimePinRoutable } from "./runtimePinGuard";
 
@@ -10,6 +14,34 @@ const actions = [
   "chat.finishTempFileAttachment",
   "chat.abortTempFileAttachment",
 ] as const;
+
+/**
+ * Listed only by a host that stores the file privately and reports its size.
+ * `chat.saveTempAttachment` alone promises neither, so there the file goes in
+ * chunks.
+ */
+const saveImage = "chat.savePrivateTempAttachment";
+/** How long a retry waits for a dropped link: a few dials, then the usual manual retry. */
+const RECONNECT_WAIT_MS = 15_000;
+/** How long after the link is back `canRetry` may still say no: the page learns of it a render later. */
+const PAGE_CATCH_UP_MS = 1_000;
+
+/**
+ * The file as one `saveImage` payload, or null when it must go
+ * in chunks. That command takes only images and names the file after its bytes,
+ * so it stores what the chunked route would only when the extension already
+ * names the type of the bytes. A name that is only an extension (".png") has
+ * none to the host.
+ */
+async function smallImagePayload(file: File, filename: string) {
+  if (file.size > CHUNKED_ATTACHMENT_BYTES) return null;
+  const name = filename.trim();
+  const mimeType = getImageAttachmentMediaType(name);
+  if (!mimeType || /(^|[\\/])\.[^.]*$/.test(name)) return null;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length !== file.size || sniffImageMimeType(bytes) !== mimeType) return null;
+  return { filename, mimeType, base64: bytesToBase64(bytes) };
+}
 
 export function supportsChunkedUploads({ commands }: AdapterInfra): boolean {
   return commands.knowsActions() && actions.every((action) => commands.hasAction(action));
@@ -22,9 +54,10 @@ export function browserAttachmentUploader(infra: AdapterInfra): StageFile {
     const { client, commands } = infra;
     const projectId = infra.state.getProjectId();
     const environment = client.getStatus().selectedEnvId;
+    const linkEpoch = client.getLinkEpoch();
     const check = () => {
       assertWebRuntimePinRoutable("agentChat.stageBrowserAttachment", pin, infra);
-      if (environment !== client.getStatus().selectedEnvId || !projectId || projectId !== infra.state.getProjectId() || cancelled?.()) {
+      if (environment !== client.getStatus().selectedEnvId || linkEpoch !== client.getLinkEpoch() || !projectId || projectId !== infra.state.getProjectId() || cancelled?.()) {
         throw new Error("Attachment upload cancelled.");
       }
     };
@@ -33,49 +66,64 @@ export function browserAttachmentUploader(infra: AdapterInfra): StageFile {
       throw new Error("Unable to upload this file. Choose a nonempty file up to 50 MiB.");
     }
     // A timeout may mean the host already appended the bytes. Only a new begin is safe.
-    const write = <T>(action: string, args: Record<string, unknown>) => {
+    const write = <T>(action: string, args: Record<string, unknown>, commandId?: string) => {
       check();
-      return commands.call<T>(action, args, { idempotent: false });
+      return commands.call<T>(action, args, { idempotent: false, commandId });
     };
+
+    /**
+     * Waits for the link to come back by itself; never dials. True once a retry
+     * may go out. The page can say no to `canRetry` only because the link is
+     * down, so its answer counts when the link is back.
+     */
+    const linkSettled = async () => {
+      let deadline = Date.now() + RECONNECT_WAIT_MS;
+      for (let waitMs = 1_000; ; waitMs = 100) {
+        await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+        try { check(); } catch { return false; }
+        const ready = client.getStatus().readiness === "ready";
+        if (ready && canRetry?.()) return true;
+        if (!ready && !client.willReconnect()) return false;
+        if (ready) deadline = Math.min(deadline, Date.now() + PAGE_CATCH_UP_MS);
+        if (Date.now() >= deadline) return false;
+      }
+    };
+
+    // A small image needs one round trip, not begin + append + finish.
+    const image = commands.hasAction(saveImage) ? await smallImagePayload(file, filename) : null;
+    if (image) {
+      // The retry repeats this id, so a host that already saved the file
+      // answers with that file instead of saving a second one.
+      const commandId = uuid();
+      return await withAttachmentRetry(async () => {
+        const saved = await write<{ path: string; mimeType: string; byteLength: number }>(saveImage, image, commandId);
+        check();
+        if (!saved.path || saved.mimeType !== image.mimeType || saved.byteLength !== file.size) {
+          throw new Error("Incomplete attachment upload.");
+        }
+        return { path: saved.path, mimeType: saved.mimeType, byteLength: saved.byteLength };
+      }, canRetry, linkSettled);
+    }
+
     const abort = (uploadId: string) => {
       if (environment === client.getStatus().selectedEnvId) {
         void client.sendCommand(actions[3], { uploadId }, { projectId }).catch(() => {});
       }
     };
-    const uploadParts = async () => {
-      const { uploadId, chunkBytes, maxBytes } = await write<{
-        uploadId: string; chunkBytes: number; maxBytes: number;
-      }>(actions[0], { filename, totalBytes: file.size });
-      if (!uploadId) throw new Error("Missing attachment upload id.");
-      try {
-        if (file.size > maxBytes || chunkBytes < 524_288) throw new Error("Incompatible attachment limits.");
-        let received = 0;
-        while (received < file.size) {
-          check();
-          const end = Math.min(file.size, received + 524_288);
-          const base64 = bytesToBase64(new Uint8Array(await file.slice(received, end).arrayBuffer()));
-          const ack = await write<{ uploadId: string; receivedBytes: number }>(actions[1], { uploadId, base64 });
-          if (ack.uploadId !== uploadId || ack.receivedBytes !== end) throw new Error("Incomplete attachment chunk.");
-          received = end;
-        }
-        return uploadId;
-      } catch (error) {
-        abort(uploadId);
-        throw error;
-      }
-    };
-
     // An unacknowledged append needs a fresh upload. Once all chunks were
     // acknowledged, repeat only finish with the same ID to recover its result.
     let readyId: string | undefined;
     try {
       return await withAttachmentRetry(async () => {
-        readyId ??= await uploadParts();
+        readyId ??= await uploadChunkedAttachmentParts({
+          file, filename, check, write, abort,
+          actions: { begin: actions[0], append: actions[1] },
+        });
         const result = await write<Awaited<ReturnType<StageFile>>>(actions[2], { uploadId: readyId });
         check();
         if (result.byteLength !== file.size || !result.path) throw new Error("Incomplete attachment upload.");
         return result;
-      }, canRetry);
+      }, canRetry, linkSettled);
     } catch (error) {
       if (readyId) abort(readyId);
       throw error;
