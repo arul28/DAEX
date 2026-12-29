@@ -30,6 +30,7 @@ import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";
 import {
   cancelPendingStaleChunkReload,
+  getRecordedCssPreloadFailure,
   isChunkLoadFailure,
   reloadForStaleChunk,
   subscribeStaleChunkReloading,
@@ -88,6 +89,8 @@ function preloadSignedInWorkspace(): void {
     import("./webTargetPaths"),
     import("../adapter/federated"),
     import("../../components/app/App"),
+    import("../../components/onboarding/LaunchGate"),
+    import("../../lib/account"),
     import("../../components/app/RendererErrorBoundary"),
     import("../../state/appStore"),
     import("./WebOwnedLinkBanner"),
@@ -292,6 +295,8 @@ export function WebClientBoot() {
           sharedWebDomainCache().pruneForAccount(null).catch(() => undefined),
         ]);
         if (disposed) return;
+        const cssFailure = getRecordedCssPreloadFailure();
+        if (cssFailure) throw cssFailure;
         Object.assign(window.ade, { account: createAccountNamespace(accountClient) });
         window.history.replaceState(null, "", WELCOME_PATH);
         // A link waits for the sign-in; the card says so.

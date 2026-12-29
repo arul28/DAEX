@@ -16,10 +16,20 @@ let contentPromise: Promise<IssueLaunchHostContentComponent> | null = null;
 function loadIssueLaunchHostContent(): Promise<IssueLaunchHostContentComponent> {
   if (cachedContent) return Promise.resolve(cachedContent);
   if (!contentPromise) {
-    contentPromise = import("./IssueLaunchHostContent").then((module) => {
-      cachedContent = module.IssueLaunchHostContent;
-      return cachedContent;
-    });
+    contentPromise = import("./IssueLaunchHostContent").then(
+      (module) => {
+        cachedContent = module.IssueLaunchHostContent;
+        return cachedContent;
+      },
+      (error: unknown) => {
+        // Keep CSS preload failures rejected so explicit launch triggers recovery
+        // instead of rendering an unstyled dialog; clear transient/JS failures so
+        // a later click retries cleanly.
+        const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+        if (!/Unable to preload CSS for/i.test(message)) contentPromise = null;
+        throw error;
+      },
+    );
   }
   return contentPromise;
 }
@@ -40,6 +50,7 @@ export function IssueLaunchHost() {
   const [activated, setActivated] = useState(false);
   const [initialRequest, setInitialRequest] = useState<PendingIssueLaunchRequest | null>(null);
   const [Content, setContent] = useState<IssueLaunchHostContentComponent | null>(() => cachedContent);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   const Resolved = Content ?? cachedContent;
   const contentReady = activated && Resolved !== null;
@@ -56,6 +67,7 @@ export function IssueLaunchHost() {
         }
         return next;
       });
+      setLoadError(null);
       setActivated(true);
     };
     const pending = takePendingIssueLaunchRequest();
@@ -71,14 +83,20 @@ export function IssueLaunchHost() {
   useEffect(() => {
     if (!activated || Content) return undefined;
     let cancelled = false;
-    void loadIssueLaunchHostContent().then((Loaded) => {
-      if (!cancelled) setContent(() => Loaded);
-    });
+    void loadIssueLaunchHostContent().then(
+      (Loaded) => {
+        if (!cancelled) setContent(() => Loaded);
+      },
+      (error: unknown) => {
+        if (!cancelled) setLoadError(error);
+      },
+    );
     return () => {
       cancelled = true;
     };
   }, [activated, Content]);
 
+  if (loadError) throw loadError;
   if (!activated || !Resolved) return null;
   return <Resolved initialRequest={initialRequest} />;
 }
