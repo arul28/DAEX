@@ -1440,9 +1440,9 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     archive: boundChatRefusal("Archiving", where()),
     unarchive: boundChatRefusal("Unarchiving", where()),
     delete: boundChatRefusal(`Deleting a ${BRAND.BOT_NOUN}'s chat (delete the ${BRAND.BOT_NOUN} in its settings)`, where()),
-    listEventWaits: () => home.resting
+    listEventWaits: (args?: { includeHistory?: boolean }) => home.resting
       ? Promise.resolve([])
-      : call<ChatEventWait[]>("listEventWaits", {}),
+      : call<ChatEventWait[]>("listEventWaits", args?.includeHistory ? { includeHistory: true } : {}),
     cancelEventWait: ({ id }: { id: string }) =>
       call<ChatEventWait>("cancelEventWait", { id }),
     listScheduledWork: (args?: AgentChatListScheduledWorkArgs) => (home.resting

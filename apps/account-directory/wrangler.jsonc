@@ -416,6 +416,11 @@
       "binding": "CLOUD_CHATS",
       "bucket_name": "ade-cloud-chats"
     }
+    // Expo Go for cloud iPhones (src/cloud/phoneExpoGo.ts). A deploy that binds
+    // a bucket that does not exist fails, so this stays off until the bucket is
+    // there and filled (README, "Expo Go for cloud iPhones"). Without it the
+    // server offers no Expo Go, and DAEX uses its own copy.
+    // ,{ "binding": "EXPO_GO", "bucket_name": "ade-expo-go" }
   ],
   "env": {
     "production": {
@@ -564,6 +569,8 @@
           "binding": "CLOUD_CHATS",
           "bucket_name": "ade-cloud-chats-production"
         }
+        // Off until the bucket exists, as above.
+        // ,{ "binding": "EXPO_GO", "bucket_name": "ade-expo-go-production" }
       ]
     }
   }

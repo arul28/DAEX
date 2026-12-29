@@ -333,7 +333,7 @@ export const CLOUD_PATHS = {
   accountLedgerEntries: "/account/ledger/entries",
   /**
    * The ADE Cloud iPhone (`phones.ts`): `GET` its `CloudPhoneState`; `POST`
-   * `{ device?, attach?, providers?, needs?, appPackage?, buildVersion?, initialLocale? }` starts the account's phone or
+   * `{ device?, attach?, providers?, needs?, appPackage?, buildVersion?, initialLocale?, artifact? }` starts the account's phone or
    * answers its live one (`CloudPhoneStart`, a fresh token each time; with
    * `attach` it never starts one and answers 409 `phone_not_running`);
    * `providers` lists the `CloudPhoneProvider`s the client can drive (none
@@ -353,8 +353,19 @@ export const CLOUD_PATHS = {
    * a provider that has no per-phone token (Revyl). The server holds the key,
    * names the phone, and passes the provider's answer back as it is (JSON or
    * bytes). `PROXY_ACTIONS` and `BUILD_ACTIONS` in `phoneRevyl.ts` list the actions.
+   *
+   * Four actions work with every provider (`CLOUD_PHONE_ARTIFACT_ACTIONS`):
+   * `build.lookup` and `expo_go.resolve` need no phone, `app.install_artifact`
+   * and `app.install_status` need a live one. They name an app only by its
+   * identity (`CloudPhoneArtifact`), never by a link.
    */
   phoneCall: "/cloud/phone/call",
+  /**
+   * `GET|HEAD <prefix><sdk>/<version>/<sha256>.app.zip?exp=&sig=`: Expo Go's
+   * Simulator app for a phone to download (`phoneExpoGo.ts`). The signature is
+   * the permission. Only the server makes these links, and no client sees one.
+   */
+  phoneExpoGoFile: "/cloud/phone/expo-go/",
   /** `POST { provider }` (`CloudPhoneProviderChoice`): a tester picks the provider of their phones. 403 `phone_not_on_account` for anyone else. */
   phoneProvider: "/cloud/phone/provider",
   /**
@@ -6201,6 +6212,11 @@ export type CloudPhoneState = {
   usageTodayUtc?: { seconds: number; minutes: number; committedSeconds?: number; slotRemainingSeconds?: number };
   /** Signed App Store / TestFlight cloud builds (`build.release`) work on Free here. Absent from a server from before: Free is refused there (402). */
   freeSignedRelease?: true;
+  /**
+   * This server takes `CLOUD_PHONE_ARTIFACT_ACTIONS` and `artifact` on a start, so a build
+   * for one kind of phone runs on another. Absent from an older server: the phone that builds an app runs it.
+   */
+  installsByArtifact?: true;
 };
 
 /**
@@ -6289,7 +6305,74 @@ export type CloudPhoneStart = {
   provider?: CloudPhoneProvider;
   /** The phone's screen in points, when the provider says (Revyl does). */
   points?: { width: number; height: number } | null;
+  /**
+   * With `artifact` in the request: the app this start already puts on the
+   * phone. Absent when the phone was live already, when the phone takes no app
+   * at its start, or from an older server: `app.install_artifact` then.
+   */
+  artifact?: CloudPhoneAppInstall;
 };
+
+/**
+ * An app the server puts on a phone, by its identity alone. The server finds
+ * the download link itself, checks that a `simulator` build is this
+ * account's, and never answers the link. A request with any other field (a
+ * link, say) is refused.
+ * - `simulator`: a finished simulator build of this account.
+ * - `expo_go`: Expo's own Expo Go for one SDK (`expo_go.resolve` names the version).
+ */
+export type CloudPhoneArtifact =
+  | { kind: "simulator"; versionId: string }
+  | { kind: "expo_go"; sdkMajor: number; clientVersion: string };
+
+/** The actions on `CLOUD_PATHS.phoneCall` that every provider's phone takes. */
+export const CLOUD_PHONE_ARTIFACT_ACTIONS = ["build.lookup", "expo_go.resolve", "app.install_artifact", "app.install_status"] as const;
+export type CloudPhoneArtifactAction = (typeof CLOUD_PHONE_ARTIFACT_ACTIONS)[number];
+
+/**
+ * An install the server asked a phone for: the answer of `app.install_artifact
+ * { artifact, install_id? }` and `app.install_status { install_id, artifact }`,
+ * and `CloudPhoneStart.artifact`. A status only reads, so it may be asked again.
+ */
+export type CloudPhoneAppInstall = {
+  status: "pending" | "installed" | "failed";
+  install_id: string;
+  bundle_id: string | null;
+  /** Why it failed, in words for a person. Never a link. */
+  error?: string;
+  /** The download link ran out: `app.install_artifact` with this `install_id` asks once more, with a new one. */
+  needs_new_link?: true;
+};
+
+/**
+ * `build.lookup`: a finished simulator build that a new one would repeat.
+ * - `source`: the same source and choices. Nothing needs to build.
+ * - `native`: an Expo app's Debug build with the same native code. Its
+ *   JavaScript comes from the dev server, so nothing needs to build.
+ * - `shell`: an Expo app's Release build with the same native code. A build
+ *   must run, but it only replaces the JavaScript (`build.start` picks that).
+ * - null: a build must run.
+ */
+export type CloudPhoneBuildLookup = {
+  match: "source" | "native" | "shell" | null;
+  version_id?: string;
+  job?: string;
+  bundle_id?: string | null;
+  created_at?: number;
+};
+
+/** `expo_go.resolve { sdk_major, client_version? }`. `available: false`: the server has no Expo Go for it, so the client takes its own copy there. */
+export type CloudPhoneExpoGo =
+  | { available: false; sdk_major: number }
+  | { available: true; sdk_major: number; client_version: string; bundle_id: string; digest: string; size: number };
+
+/**
+ * The URL scheme every Debug build of an Expo app gets on the runner
+ * (`dev_client` on `build.start`), so the dev client opens the project's dev
+ * server whatever schemes the app has itself. It does not start with `exp+`:
+ * Expo's repack of an earlier build renames every scheme that does.
+ */
+export const cloudPhoneDevClientScheme = (cacheKey: string): string => `daex-${cacheKey.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
 
 /** `POST /cloud/phone/call`. */
 export type CloudPhoneCallRequest = {

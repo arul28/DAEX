@@ -134,7 +134,7 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     expect(cfg).toBe(seededConfig);
     expect(slash).toEqual(seededSlash);
     expect(commentsSeed).toEqual({ hit: true, comments: seededComments });
-    expect(summarySeed).toEqual({ hit: true, summary: seededSummary });
+    expect(summarySeed).toEqual({ hit: true, summary: seededSummary, seq: expect.any(Number) });
     expect(openBundle).toHaveBeenCalledTimes(1);
     expect(openBundle).toHaveBeenCalledWith(expect.objectContaining({
       includeLeadingMessage: true,

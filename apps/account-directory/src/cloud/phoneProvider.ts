@@ -7,6 +7,7 @@
  */
 
 import type { CloudPhoneDevice, CloudPhoneProvider, CloudPhoneStart, CloudPhoneView } from "./contract";
+import type { ArtifactPhone, ResolvedArtifact } from "./phoneArtifacts";
 import type { CloudEnv } from "./store";
 
 /** The token a brain drives the phone with. */
@@ -58,8 +59,21 @@ export const isoMs = (value: unknown): number | null => {
 /** A provider's code as a Sentry event name part: its own closed codes, or `http_<status>`. */
 export const sentryCode = (code: string): string => code.replace(/[^A-Za-z0-9_]/g, "").slice(0, 40) || "unknown";
 
-/** A rejected post-start session must still be saved for billing and stop retries. */
-export type PhoneStarted = { session: PhoneSession; reused: boolean; rejection?: Response };
+/** One app install as its provider answers it. `linkFailed`: the provider could not download from the link, so a new link may work. */
+export type ProviderInstall = {
+  /** The provider's own id for this install. */
+  id: string;
+  status: "pending" | "installed" | "failed";
+  bundleId: string | null;
+  error?: string;
+  linkFailed?: boolean;
+};
+
+/** A provider's words that say it could not download the app (a link that ran out, a refused or cut download). */
+export const saysLinkFailed = (text: string): boolean => /\b(?:url|link|download(?:ed|ing)?|fetch(?:ed|ing)?|expired|unreachable|http[ _]?(?:401|403|404|410|5\d\d))\b|_url_|download_|fetch_/i.test(text);
+
+/** A rejected post-start session must still be saved for billing and stop retries. `install`: the app this start already puts on the phone. */
+export type PhoneStarted = { session: PhoneSession; reused: boolean; rejection?: Response; install?: ProviderInstall };
 
 export type PhoneProviderServer = {
   /** It may start new phones here: its key set (and for Revyl, its switch on: `revylEnabled`). */
@@ -96,8 +110,14 @@ export type PhoneProviderServer = {
       appPackage?: string;
       buildVersion?: string;
       initialLocale?: string;
+      /** An app to put on the phone as it starts, where the provider can (NoMac). Never sent for a start that may have run before. */
+      app?: ResolvedArtifact;
     },
   ): Promise<PhoneStarted | Response>;
+  /** Puts an app on a live phone from its link (`app.install_artifact`). A phone whose install failed at once answers `failed`, not a refusal. */
+  installApp(env: CloudEnv, input: { userId: string; phone: ArtifactPhone; app: ResolvedArtifact }): Promise<ProviderInstall | Response>;
+  /** How an install goes now. */
+  installStatus(env: CloudEnv, input: { userId: string; phone: ArtifactPhone; installId: string }): Promise<ProviderInstall | Response>;
   /** Extends a running phone session by `minutes` (NoMac's `/extend`); absent when the server owns the time limit directly. */
   extend?(env: CloudEnv, userId: string, phoneId: string, minutes: number, idempotencyKey?: string): Promise<{ ok: true; session?: PhoneSession | null } | { ok: false; atLongest?: boolean; status: number; code: string }>;
   /** One phone as the provider answers it now, or null when it can't be read. */

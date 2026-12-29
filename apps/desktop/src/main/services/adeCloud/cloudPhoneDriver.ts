@@ -16,6 +16,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   withoutPhoneProviderNames,
+  type CloudPhoneAppInstall,
+  type CloudPhoneArtifact,
   type CloudPhoneBuildNeed,
   type CloudPhoneFold,
   type CloudPhoneMinutes,
@@ -225,6 +227,8 @@ export type CloudPhoneHeld = {
   startedAppContext?: { appPackage?: string; buildVersion?: string } | null;
   /** Last known server summary for this phone (avoids redundant `phoneState` round-trip right after `ensure()`). */
   summary?: CloudPhoneSummary;
+  /** The app this phone's start put on it (`CloudPhoneStart.artifact`), until the install reads it. */
+  startedInstall?: { artifact: CloudPhoneArtifact; install: CloudPhoneAppInstall };
 } & (
   /** NoMac: a token for this phone alone, and NoMac's REST base it calls. */
   | { provider: "nomac"; token: string; apiBase: string }
@@ -257,8 +261,8 @@ export type CloudPhoneToolAnswer = {
   stopNotice: string | null;
 };
 
-/** A `.tar.gz` on this machine, made by the service. */
-export type CloudPhonePacked = { file: string; size: number; sha256: string };
+/** A `.tar.gz` on this machine, made by the service. `fingerprint`: a project's packed files as a hash (they may have changed since the build was planned). */
+export type CloudPhonePacked = { file: string; size: number; sha256: string; fingerprint?: string };
 
 /**
  * What a person or an agent reads: never the provider's name (`withoutPhoneProviderNames`). Its message is DAEX's
@@ -355,6 +359,12 @@ export type CloudPhoneRunInput = {
   cacheKey?: string;
   /** An Xcode version to build with instead of the default (`27.1`). */
   xcode?: string;
+  /** The source's own hash, so the account finds this build again (`build.lookup`). */
+  fingerprint?: string;
+  /** An Expo app's native code as a hash (`expoNativeFingerprint.ts`), read once when it is first asked for; null when it can't be read. */
+  nativeFingerprint?: () => Promise<string | null>;
+  /** An Expo app's Debug build that opens its JavaScript from a dev server (`expo preview`). */
+  devClient?: boolean;
 };
 
 /**

@@ -986,6 +986,7 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
         // The row knows the provider on the switch frame; the pane does not (see
         // AgentChatPane's `lockSessionProvider` doc).
         lockSessionProvider={providerFromChatToolType(session.toolType)}
+        lockSessionReasoningEffort={session.reasoningEffort}
         sessionTitleById={sessionTitleById}
         hideSessionTabs
         hideLaneToolDrawers

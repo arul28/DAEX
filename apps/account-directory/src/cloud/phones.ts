@@ -88,12 +88,15 @@ import {
 import { readBoundedBody } from "../sinkUtils";
 import { ACCOUNT_DELETED_MESSAGE, deletedAccountKey, deletionRecorded, isDeletedAccountKey } from "./deletedAccount";
 import { CLOUD_PLANS } from "./plans";
+import { installAnswer, isArtifactAction, parseArtifact, resolveArtifact, routeArtifactInstall } from "./phoneArtifacts";
+import { pruneBuildCache, recordBuild, unrecordedBuilds } from "./phoneBuildCache";
+import { resolveExpoGo } from "./phoneExpoGo";
 import { forgetNomacLabelDetailed, isHashedPhoneLabel, nomac, nomacSignatureValid, nomacTunnel, parsePhoneLabel, phoneLabelFor, resolvedPhoneLabelFor, sessionOf, webhookEndReason, webhookQueueExpiresAt } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
 import { findUntrackedRevylSession, forgetRevylAccount, readRevylPhoneDetailed, revylCreateRelay, revylHeartbeatRelay, revylRevokeRelay } from "./phoneRevyl";
-import { REVYL_BUILD_MAX_SECONDS, buildRunning, dropEndedReleaseSecrets, isRevylBuildAction, reconcileActiveRevylBuild, reconcileBuild, routeRevylBuild, type DeviceBuildGrant, type RevylBuildEnd, type SimulatorBuildGrant } from "./phoneRevylBuild";
+import { REVYL_BUILD_MAX_SECONDS, buildRunning, dropEndedReleaseSecrets, isRevylBuildAction, reconcileActiveRevylBuild, reconcileBuild, routeBuildLookup, routeRevylBuild, type DeviceBuildGrant, type RevylBuildEnd, type SimulatorBuildGrant } from "./phoneRevylBuild";
 import { BUILD_MIN_SECONDS, buildAsPhone, buildHoldMilli, openBuildsRead, settleBuildAtEnd, simulatorBuildsRead, standaloneAllowance, type PhoneBuildKind, type PhoneBuildRow } from "./phoneBuildMeter";
-import { knownWorkspace } from "./phoneRevylWorkspace";
+import { UUID, callParts, knownWorkspace, workspaceJson } from "./phoneRevylWorkspace";
 import { routeRevylRelease } from "./phoneRevylRelease";
 import { routeRevylBuildDownloadUrl, routeRevylUnsignedIpa } from "./phoneRevylUnsignedIpa";
 import type { RelayEnv } from "./accountVault";
@@ -1403,7 +1406,7 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
       ...(context.live ? {} : abilitiesByRequest(env, picked)),
       toolchains: toolchainsOf(env, context, picked),
       usageTodayUtc: context.usageTodayUtc,
-      ...(PHONE_PROVIDERS.revyl.canStart(env) ? { freeSignedRelease: true as const } : {}),
+      ...(PHONE_PROVIDERS.revyl.canStart(env) ? { freeSignedRelease: true as const, installsByArtifact: true as const } : {}),
       ...(chat && CLOUD_PHONE_CHAT_ID_PATTERN.test(chat) ? { chatUse: await chatUseOf(env, userId, chat, context.rows, context.builds, now) } : {}),
     } satisfies CloudPhoneState);
   }
@@ -1979,6 +1982,10 @@ async function startPhone(
     }
     initialLocale = rawLocale.trim();
   }
+  // An app to put on the phone, by its identity alone: the server finds the link (`phoneArtifacts.ts`).
+  const artifact = body.artifact === undefined ? null : parseArtifact(body.artifact);
+  if (artifact instanceof Response) return artifact;
+  if (artifact?.kind === "simulator") buildVersion ??= artifact.versionId;
   let device = readDevice(body.device);
   if (device === null) return fail("bad_request", `device is one of ${CLOUD_PHONE_DEVICES.join(", ")}.`, 400);
   const needs = cloudPhoneAbilitiesOf(body.needs);
@@ -1988,7 +1995,8 @@ async function startPhone(
   const drives = needs.includes("launchEnv") && body.launchValues !== true
     ? (provider: CloudPhoneProvider) => provider !== "revyl" && drivesAny(provider)
     : drivesAny;
-  const builds = cloudPhoneBuildNeedsOf(body.builds);
+  // An app that is built already needs no phone that can build it.
+  const builds = artifact ? [] : cloudPhoneBuildNeedsOf(body.builds);
   // `missing` (an older brain's report that NoMac lacked the Metal toolchain) is read no more: NoMac has it.
   const free = routesAsFree(context.account);
   const gapped = buildGaps(builds);
@@ -2032,6 +2040,7 @@ async function startPhone(
   // can, but only once a start may go there; a refusal leaves the live phone as it is and burns no unverified quota.
   const swapping = session && body.attach !== true && builds.length && gapped.has(provider) && (!picked || !strict);
   let unverifiedChecked = false;
+  let install: CloudPhoneStart["artifact"];
   let claimHeld = false;
   const startingElsewhere = (): Response => fail("phone_starting", "Your DAEX Cloud iPhone is starting. Try again in a moment.", 409);
   try {
@@ -2134,6 +2143,10 @@ async function startPhone(
         logCloud("cloud.phone_start_refused", { userId, code: "phone_unreadable", phoneId: context.liveRowId });
         return fail("phone_unavailable", "Your DAEX Cloud iPhone isn't answering right now. Try again in a moment, or stop it first.", 503);
       }
+      // Before any phone starts: an app that isn't this account's, or has no link, starts none.
+      const app = artifact ? await resolveArtifact(env, userId, artifact, new URL(request.url).origin, now) : null;
+      if (app instanceof Response) return app;
+      if (app?.bundleId) appPackage ??= app.bundleId;
       // One start per account at a time, across providers and machines: enforces `count(live) < max_phones` atomically
       // and fences starts against account deletion, recorded or run.
       if (!claimHeld) {
@@ -2265,6 +2278,7 @@ async function startPhone(
           ...(appPackage ? { appPackage } : {}),
           ...(buildVersion ? { buildVersion } : {}),
           ...(initialLocale ? { initialLocale } : {}),
+          ...(app ? { app } : {}),
         },
         { priorUnsure: unsure, existingReservation: slotReservation },
       );
@@ -2434,6 +2448,7 @@ async function startPhone(
       if (started.rejection) return started.rejection;
       provider = begun.provider;
       ({ session, reused } = started);
+      if (started.install && !reused && app) install = installAnswer(started.install, 1, app);
       // If reservation recovery resolved a previously started session that has already ended, `savePhone` has now
       // settled its billing row and cleared the reservation; return retryable 409 so the caller starts a fresh phone.
       if (phoneFacts(session, now).ended) {
@@ -2495,7 +2510,7 @@ async function startPhone(
   }
   const drive = await PHONE_PROVIDERS[provider].startAnswer(env, session, userId, now);
   if (drive instanceof Response) return drive;
-  return json({ phone: summaryOfSession(session, null, null, slot), reused, token: drive.token, minutes: minutesOf(usage), apiBase: drive.apiBase, provider } satisfies CloudPhoneStart);
+  return json({ phone: summaryOfSession(session, null, null, slot), reused, token: drive.token, minutes: minutesOf(usage), apiBase: drive.apiBase, provider, ...(install ? { artifact: install } : {}) } satisfies CloudPhoneStart);
 }
 
 /** Calls and view links share the same deadline fence. A committed extension wins the race with a stale read. */
@@ -2565,6 +2580,12 @@ async function dispatchPhoneCall(
   request: Request, env: RelayEnv, userId: string, picked: CloudPhoneProvider | null, now: number,
   body: Record<string, unknown>, slot: string, waitUntil?: CloudWaitUntil,
 ): Promise<Response> {
+  // These two need no phone and spend nothing.
+  if (body.action === "build.lookup") return routeBuildLookup(env, userId, callParts(body).args, now);
+  if (body.action === "expo_go.resolve") {
+    const found = await resolveExpoGo(env, callParts(body).args);
+    return found instanceof Response ? found : json(found);
+  }
   // Look up by explicit phoneId when provided (so multi-slot callers always hit their exact phone), else by slot.
   // LEFT JOIN `cloud_phone_revyl` + include `recording_ref` in the same query to save 1-2 serial D1 round-trips per Revyl call.
   type CallPhoneRow = Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at" | "slot" | "stop_at" | "max_end_at" | "stopping_at"> & {
@@ -2641,12 +2662,16 @@ async function dispatchPhoneCall(
     return fail("phone_not_running", "Your DAEX Cloud iPhone reached its session time limit and has stopped.", 409);
   }
   const where = whereOfRow(row);
-  const call = PHONE_PROVIDERS[where.provider].call;
-  if (!call) return fail("bad_request", "This phone takes its calls directly.", 400);
-  if (row.ready_at == null) return fail("phone_starting", "Your DAEX Cloud iPhone is still starting. Try again in a moment.", 409);
   const workspace = row.revyl_external_id
     ? { user_id: userId, external_id: row.revyl_external_id, app_id: row.revyl_app_id ?? null }
     : null;
+  // An app by its identity goes on any provider's phone (`phoneArtifacts.ts`). A phone that still starts says so itself.
+  if (isArtifactAction(body.action)) {
+    return routeArtifactInstall(env, userId, PHONE_PROVIDERS[where.provider], { id: row.phone_id, ref: where.ref, workspace }, body, new URL(request.url).origin, now);
+  }
+  const call = PHONE_PROVIDERS[where.provider].call;
+  if (!call) return fail("bad_request", "This phone takes its calls directly.", 400);
+  if (row.ready_at == null) return fail("phone_starting", "Your DAEX Cloud iPhone is still starting. Try again in a moment.", 409);
   return call(env, userId, { id: row.phone_id, ref: where.ref, workspace, recordingRef: row.recording_ref ?? null }, body, now);
 }
 
@@ -3402,6 +3427,21 @@ async function endUnfollowedReleases(env: CloudEnv, now: number): Promise<void> 
   }
 }
 
+/** Finished builds that aren't on record for reuse yet (Revyl couldn't confirm the app then) are read once more, and old records go. */
+async function recordFinishedBuilds(env: CloudEnv, now: number): Promise<void> {
+  try {
+    for (const row of await unrecordedBuilds(env, now, 10)) {
+      const workspace = row.job && UUID.test(row.job) && !isDeletedAccountKey(row.user_id) ? await knownWorkspace(env, row.user_id) : null;
+      if (!workspace) continue;
+      const status = await workspaceJson(env, workspace, "GET", `/apps/remote/${encodeURIComponent(row.job!)}/status`);
+      if (status.status === 200) await recordBuild(env, workspace, row, status.body, now);
+    }
+    await pruneBuildCache(env, now);
+  } catch (error) {
+    reportCloudFailure("cloud.phone_build_cache_check_failed", { message: error instanceof Error ? error.message : "unknown" }, "cloud-builds");
+  }
+}
+
 export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> {
   if (!anyProviderKey(env)) return;
   await reconcileStartReservations(env, now);
@@ -3460,6 +3500,7 @@ export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> 
   }
 
   await endUnfollowedReleases(env, now);
+  await recordFinishedBuilds(env, now);
   await drainPendingLabelDeletes(env, now);
   await env.DB.prepare("delete from cloud_nomac_deliveries where received_at < ?").bind(now - DELIVERY_KEEP_MS).run();
 }

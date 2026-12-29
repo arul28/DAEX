@@ -34,28 +34,53 @@ function fakeIndexedDb() {
     else setTimeout(fire, 0);
     return request;
   };
-  const db = {
-    objectStoreNames: { contains: () => true },
-    createObjectStore: () => undefined,
-    close: () => undefined,
-    onversionchange: null as null | (() => void),
-    transaction: () => {
-      const transaction: { oncomplete?: () => void; objectStore: (name: string) => unknown } = {
-        objectStore: (name: string) => ({
-          get: (key: string) => answer(stores[name]!.get(key), holdGets && name === "bytes"),
-          getAll: () => answer([...stores[name]!.values()]),
-          put: (value: { path: string }) => void stores[name]!.set(value.path, value),
-          delete: (key: string) => void stores[name]!.delete(key),
-          clear: () => stores[name]!.clear(),
-        }),
-      };
-      setTimeout(() => transaction.oncomplete?.(), 0);
-      return transaction;
-    },
+  type FakeConnection = {
+    objectStoreNames: { contains: () => boolean };
+    createObjectStore: () => undefined;
+    close: () => void;
+    closed: boolean;
+    onclose: (() => void) | null;
+    onversionchange: (() => void) | null;
+    transaction: (names: string | string[], mode?: IDBTransactionMode) => unknown;
+  };
+  let failTransaction: ((names: string | string[], mode: IDBTransactionMode) => boolean) | null = null;
+  const connections: FakeConnection[] = [];
+  const open = () => {
+    const db: FakeConnection = {
+      objectStoreNames: { contains: () => true },
+      createObjectStore: () => undefined,
+      closed: false,
+      onclose: null,
+      onversionchange: null,
+      close: () => {
+        db.closed = true;
+      },
+      transaction: (names, mode = "readonly") => {
+        if (db.closed) throw invalidStateError();
+        if (failTransaction?.(names, mode)) {
+          failTransaction = null;
+          throw invalidStateError();
+        }
+        const transaction: { oncomplete?: () => void; objectStore: (name: string) => unknown } = {
+          objectStore: (name: string) => ({
+            get: (key: string) => answer(stores[name]!.get(key), holdGets && name === "bytes"),
+            getAll: () => answer([...stores[name]!.values()]),
+            put: (value: { path: string }) => void stores[name]!.set(value.path, value),
+            delete: (key: string) => void stores[name]!.delete(key),
+            clear: () => stores[name]!.clear(),
+          }),
+        };
+        setTimeout(() => transaction.oncomplete?.(), 0);
+        return transaction;
+      },
+    };
+    connections.push(db);
+    return db;
   };
   const indexedDB = {
     open: () => {
-      const request: { result: typeof db; onsuccess?: () => void; onupgradeneeded?: () => void } = { result: db };
+      const db = open();
+      const request: { result: FakeConnection; onsuccess?: () => void; onupgradeneeded?: () => void } = { result: db };
       setTimeout(() => request.onsuccess?.(), 0);
       return request;
     },
@@ -67,7 +92,17 @@ function fakeIndexedDb() {
     holdGets: (hold: boolean) => {
       holdGets = hold;
     },
+    openCount: () => connections.length,
+    failNextTransaction: (predicate: (names: string | string[], mode: IDBTransactionMode) => boolean) => {
+      failTransaction = predicate;
+    },
   };
+}
+
+function invalidStateError(): Error {
+  return Object.assign(new Error("Failed to execute 'transaction' on 'IDBDatabase': The database connection is closing."), {
+    name: "InvalidStateError",
+  });
 }
 
 describe("files held on this device for a resting DAEX Cloud chat", () => {
@@ -151,6 +186,71 @@ describe("files held on this device for a resting DAEX Cloud chat", () => {
         await vi.waitFor(() => expect(fake.stores.bytes.has(more)).toBe(true));
       }
     } finally {
+      window.localStorage.clear();
+      web.ade = previousAde;
+      delete web.__adeWebClient;
+    }
+  });
+
+  it("reopens the stored copy once when its connection closes before a write or read transaction", async () => {
+    const fake = fakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const before = await freshHeldModule();
+      fake.failNextTransaction((names, mode) => mode === "readwrite" && Array.isArray(names) && names.includes("bytes"));
+      const path = before.holdAttachmentBytes({ data: "UElDVFVSRQ==", filename: "screen.png", mimeType: "image/png" })!;
+      await vi.waitFor(() => expect(fake.stores.bytes.has(path)).toBe(true));
+      expect(fake.openCount()).toBe(2);
+
+      const afterReload = await freshHeldModule();
+      const opens = fake.openCount();
+      fake.failNextTransaction((names, mode) => mode === "readonly" && names === "bytes");
+      await expect(afterReload.heldAttachmentImageDataUrl(path)).resolves.toEqual({
+        dataUrl: "data:image/png;base64,UElDVFVSRQ==",
+      });
+      expect(fake.openCount()).toBe(opens + 2);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("a signed-out web attach opens the store so the previous account's files are pruned", async () => {
+    const fake = fakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    let userId: string | null = "user_a";
+    const web = window as unknown as { __adeWebClient?: boolean; ade?: unknown };
+    const previousAde = web.ade;
+    web.__adeWebClient = true;
+    web.ade = { account: { status: async () => ({ signedIn: userId !== null, userId }) } };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const before = await freshHeldModule();
+      const scopedBefore = await import("../../state/accountScopedStorage");
+      await vi.waitFor(() => expect(scopedBefore.accountScope()).toBe("user_a"));
+      const oldPath = before.holdAttachmentBytes({ data: "UElDVFVSRQ==", filename: "old.png", mimeType: "image/png" })!;
+      await vi.waitFor(() => expect(fake.stores.meta.has(oldPath)).toBe(true));
+
+      userId = null;
+      lastPageLoad = Math.max(lastPageLoad + 1, Date.now());
+      Object.defineProperty(performance, "timeOrigin", { configurable: true, value: lastPageLoad });
+      vi.resetModules();
+      const scoped = await import("../../state/accountScopedStorage");
+      await vi.waitFor(() => expect(scoped.accountScope()).toBeNull());
+      const opens = fake.openCount();
+      const signedOut = await import("./heldChatAttachments");
+      expect(fake.openCount()).toBe(opens);
+
+      const newPath = signedOut.holdAttachmentBytes({ data: "TkVX", filename: "new.png", mimeType: "image/png" })!;
+      expect(signedOut.hasHeldAttachmentBytesInMemory(newPath)).toBe(true);
+      await vi.waitFor(() => expect(fake.stores.bytes.has(oldPath)).toBe(false));
+      expect(fake.stores.meta.has(oldPath)).toBe(false);
+      expect(fake.stores.bytes.has(newPath)).toBe(false);
+      expect(fake.openCount()).toBe(opens + 1);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
       window.localStorage.clear();
       web.ade = previousAde;
       delete web.__adeWebClient;

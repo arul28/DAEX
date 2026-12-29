@@ -114,13 +114,18 @@ Run `"$DAEX_CLI_PATH" expo plan preview --ask --text` (alias for `daex apple
 plan preview --ask --text`) before choosing a peer Mac or the DAEX Cloud
 iPhone.
 
-- **DAEX Cloud iPhone:** `daex expo preview --machine cloud --text` runs Expo Go
-  and Fast Refresh over a tunnel on both kinds of phone. Install dependencies
+- **DAEX Cloud iPhone:** `daex expo preview --machine cloud --text` gives Fast
+  Refresh over a tunnel on both kinds of phone. It opens Expo Go, or for custom
+  native code the app's own Debug build: compiled once in the cloud (uses credits,
+  asks first), then used again until the native code changes. `--build` forces the
+  own build; `--expo-go` never compiles. DAEX adds `expo-dev-client` only on the
+  build runner. An app with a committed `ios/` must have it: run `npx expo install
+  expo-dev-client`, or use the Release launch below. Install dependencies
   locally first. Omit Mac-only `--install` on cloud. Check `daex expo status
   --machine cloud`, close with `daex expo stop --machine cloud`, and stop the
-  phone with `daex apple stop --machine cloud` when done. Custom native code on
-  the cloud iPhone needs `daex apple launch --machine cloud --configuration
-  Release` (every plan; the build uses credits, then the phone does). See **daex-apple**
+  phone with `daex apple stop --machine cloud` when done. For the Release app with
+  no dev server, run `daex apple launch --machine cloud --configuration Release`
+  (the build uses credits, then the phone does). See **daex-apple**
   (`references/cloud-iphone.md`).
 - **Another Mac:** `--machine "<Mac>"` syncs your code and runs Metro beside
   that Mac's simulator (add `--install` the first time). For the person's own

@@ -412,6 +412,12 @@ export type TerminalSessionSummary = {
    */
   model?: string | null;
   modelId?: ModelId;
+  /**
+   * The chat's own thinking level, so opening the chat shows it before the
+   * summary is read. Null: the chat has none and runs on the model's default.
+   * Absent: not known (a CLI row, or a brain that does not send it).
+   */
+  reasoningEffort?: string | null;
   title: string;
   status: TerminalSessionStatus;
   startedAt: string;
