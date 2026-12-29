@@ -5,6 +5,12 @@ on the project can read. A **scheduled send** is a draft with a fire time and a
 target, delivered later as a real user turn by the machine that owns the target.
 Both live in one synced table, `prompt_stashes`.
 
+> **Unsent personal New Chat and Browser dock drafts** live in client-local
+> renderer `localStorage` (not `prompt_stashes`) and are isolated by account
+> owner across sign-out, account switching, and cold start; see
+> [Personal chats](../personal-chats/README.md#client-routing). Saved Work
+> drafts in `prompt_stashes` and host storage are unaffected.
+
 ## Source file map
 
 | Path | Role |

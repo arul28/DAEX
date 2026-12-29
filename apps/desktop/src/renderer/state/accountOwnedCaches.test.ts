@@ -334,3 +334,261 @@ describe("persisted lane cache of another machine's copy", () => {
     await run();
   });
 });
+
+describe("unsent personal New Chat and Browser dock draft isolation", () => {
+  const FAKE_LEGACY_KEYS = [
+    "ade.chat.composerDraft.v1:personal:personal%3Adraft:standard:work-start",
+    "ade.chat.composerDraft.v1:personal:personal%3Adraft:standard:chat",
+    "ade.chat.composerDraft.v1:personal:personal%3Adraft:standard:cli",
+    "ade.chat.composerDraft.v1:personal:personal%3Abrowser-dock-draft:standard:work-start",
+    "ade.chat.composerDraft.v1:personal:personal%3Abrowser-dock-draft:standard:chat",
+    "ade.chat.composerDraft.v1:personal:personal%3Abrowser-dock-draft:standard:cli",
+  ] as const;
+  const LEGACY_DRAFT_MACHINE_KEY = "ade.chats.draftMachine.v1";
+
+  function seedLegacyUnownedData(): Map<string, string> {
+    const expected = new Map<string, string>();
+    for (const key of FAKE_LEGACY_KEYS) {
+      const payload = JSON.stringify({
+        version: 1,
+        text: `legacy secret for ${key}`,
+        attachments: [{ path: "/tmp/legacy-shot.png", type: "image" }],
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      });
+      window.localStorage.setItem(key, payload);
+      expected.set(key, payload);
+    }
+    window.localStorage.setItem(LEGACY_DRAFT_MACHINE_KEY, "legacy-remote-target");
+    expected.set(LEGACY_DRAFT_MACHINE_KEY, "legacy-remote-target");
+    return expected;
+  }
+
+  function assertLegacyUntouched(expected: Map<string, string>): void {
+    for (const [key, value] of expected) {
+      expect(window.localStorage.getItem(key)).toBe(value);
+    }
+  }
+
+  async function bootIsolation(options: { web?: boolean } = {}) {
+    vi.resetModules();
+    (window as unknown as { __adeWebClient?: boolean }).__adeWebClient = options.web === true;
+    const account = await import("../lib/account");
+    const scoped = await import("./accountScopedStorage");
+    scoped.accountScope();
+    const isolation = await import("../components/chat/personalDraftIsolation");
+    const presence = await import("./composerDraftPresenceStore");
+    return {
+      publish: account.publishAccountStatus,
+      scope: scoped.accountScope,
+      onScope: scoped.onAccountScope,
+      readStamp: scoped.accountReadStamp,
+      isCurrent: scoped.isAccountReadCurrent,
+      ...isolation,
+      ...presence,
+    };
+  }
+
+  it("keeps unowned legacy personal and browser-dock keys intact, never adopts them, and leaves Work drafts untouched", async () => {
+    const legacy = seedLegacyUnownedData();
+    const workDraftKey = "ade.chat.composerDraft.v1:%2Ffake%2Frepo:draft%3Awork-start:standard:work-start";
+    const workSessionKey = "ade.chat.composerDraft.v1:session:work-session-1:standard:work-start";
+    window.localStorage.setItem(workSessionKey, JSON.stringify({ version: 1, text: "work note", updatedAt: "2026-12-28T00:00:00.000Z" }));
+
+    const env = await bootIsolation({ web: false });
+    // Unknown/loading startup cannot read or write legacy or any owned keys.
+    expect(env.resolvePersonalDraftOwner(env.scope())).toBeNull();
+    expect(env.personalDraftStorageKey({ owner: null, companionStateKey: env.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" })).toBe("");
+    expect(env.personalDraftStorageKey({ owner: null, companionStateKey: env.BROWSER_DOCK_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" })).toBe("");
+    expect(env.personalDraftMachineStorageKey(env.scope())).toBeNull();
+
+    // Every legacy key is rejected for read, write, restore, and cross-window events.
+    for (const key of FAKE_LEGACY_KEYS) {
+      expect(env.isLegacyUnownedPersonalDraftStorageKey(key)).toBe(true);
+      expect(env.canReadComposerDraftStorageKey(key)).toBe(false);
+      expect(env.prepareComposerDraftWrite(key)).toEqual({ allowed: false });
+      expect(env.canRestoreUnsentPersonalDraftToKey(key)).toBe(false);
+      expect(env.canAcceptPersonalDraftWindowEvent(key, new Set([key]))).toBe(false);
+    }
+
+    // Presence store skips personal draft keys (owned & legacy) while preserving Work session presence.
+    expect(env.composerDraftPresence("personal:draft")).toBe(false);
+    expect(env.composerDraftPresence("personal:browser-dock-draft")).toBe(false);
+    expect(env.composerDraftPresence("work-session-1")).toBe(true);
+
+    // Work drafts are untouched.
+    expect(env.canReadComposerDraftStorageKey(workDraftKey)).toBe(true);
+    expect(env.prepareComposerDraftWrite(workDraftKey)).toEqual({ allowed: true });
+    expect(env.canReadComposerDraftStorageKey(workSessionKey)).toBe(true);
+    expect(env.prepareComposerDraftWrite(workSessionKey)).toEqual({ allowed: true });
+
+    // Signed-in users and signed-out desktop resolve distinct keys and never touch legacy entries.
+    env.publish(status("user-a"));
+    const keyA = env.personalDraftStorageKey({
+      owner: env.resolvePersonalDraftOwner(env.scope()),
+      companionStateKey: env.PERSONAL_DRAFT_COMPANION_STATE_KEY,
+      surfaceProfile: "standard",
+    });
+    const dockA = env.personalDraftStorageKey({
+      owner: env.resolvePersonalDraftOwner(env.scope()),
+      companionStateKey: env.BROWSER_DOCK_DRAFT_COMPANION_STATE_KEY,
+      surfaceProfile: "standard",
+    });
+    expect(FAKE_LEGACY_KEYS).not.toContain(keyA);
+    expect(FAKE_LEGACY_KEYS).not.toContain(dockA);
+    expect(keyA).not.toBe(dockA);
+
+    env.publish(status(null));
+    const keySignedOut = env.personalDraftStorageKey({
+      owner: env.resolvePersonalDraftOwner(env.scope()),
+      companionStateKey: env.PERSONAL_DRAFT_COMPANION_STATE_KEY,
+      surfaceProfile: "standard",
+    });
+    expect(keySignedOut).not.toBe(keyA);
+    expect(FAKE_LEGACY_KEYS).not.toContain(keySignedOut);
+    assertLegacyUntouched(legacy);
+  });
+
+  it("isolates owners on desktop and web, guards outgoing flushes, and bounds window-local unknown-startup memory to first resolution", async () => {
+    const legacy = seedLegacyUnownedData();
+
+    // 1. Unknown-startup window-local memory: persists only while unknown, survives
+    //    first identity resolution (undefined -> user-a), and drops on known switches.
+    const unknownEnv = await bootIsolation({ web: false });
+    unknownEnv.rememberUnknownPersonalDraft(unknownEnv.PERSONAL_DRAFT_COMPANION_STATE_KEY, { text: "early note" });
+    unknownEnv.rememberUnknownPersonalDraftMachine("remote-mac-early");
+    expect(unknownEnv.peekUnknownPersonalDraft(unknownEnv.PERSONAL_DRAFT_COMPANION_STATE_KEY)).toEqual({ text: "early note" });
+    expect(unknownEnv.peekUnknownPersonalDraftMachine()).toBe("remote-mac-early");
+    // No writes occurred to localStorage during unknown startup.
+    assertLegacyUntouched(legacy);
+    expect(window.localStorage.length).toBe(legacy.size);
+
+    // First identity resolution: window-local entries remain readable for first owner only.
+    unknownEnv.publish(status("user-a"));
+    expect(unknownEnv.consumeUnknownPersonalDraft(unknownEnv.PERSONAL_DRAFT_COMPANION_STATE_KEY)).toEqual({ text: "early note" });
+    expect(unknownEnv.consumeUnknownPersonalDraft(unknownEnv.PERSONAL_DRAFT_COMPANION_STATE_KEY)).toBeNull();
+    expect(unknownEnv.consumeUnknownPersonalDraftMachine()).toBe("remote-mac-early");
+    // Writes to unknown-startup memory are refused once identity is known.
+    unknownEnv.rememberUnknownPersonalDraft(unknownEnv.PERSONAL_DRAFT_COMPANION_STATE_KEY, { text: "should not store" });
+    unknownEnv.rememberUnknownPersonalDraftMachine("should-not-store");
+    expect(unknownEnv.peekUnknownPersonalDraft(unknownEnv.PERSONAL_DRAFT_COMPANION_STATE_KEY)).toBeNull();
+    expect(unknownEnv.peekUnknownPersonalDraftMachine()).toBeNull();
+
+    // Unconsumed unknown-startup entries are dropped immediately on a switch between known accounts.
+    const switchEnv = await bootIsolation({ web: false });
+    switchEnv.rememberUnknownPersonalDraft(switchEnv.PERSONAL_DRAFT_COMPANION_STATE_KEY, { text: "early for A only" });
+    switchEnv.rememberUnknownPersonalDraftMachine("remote-mac-a");
+    switchEnv.publish(status("user-a"));
+    switchEnv.publish(status("user-b"));
+    expect(switchEnv.peekUnknownPersonalDraft(switchEnv.PERSONAL_DRAFT_COMPANION_STATE_KEY)).toBeNull();
+    expect(switchEnv.peekUnknownPersonalDraftMachine()).toBeNull();
+
+    // 2. Owner-scoped keys, outgoing flush policy, and mismatched draftOwner guards.
+    const ownerA = switchEnv.resolvePersonalDraftOwner("user-a")!;
+    const ownerB = switchEnv.resolvePersonalDraftOwner("user-b")!;
+    const keyA = switchEnv.personalDraftStorageKey({ owner: ownerA, companionStateKey: switchEnv.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    const keyB = switchEnv.personalDraftStorageKey({ owner: ownerB, companionStateKey: switchEnv.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    expect(switchEnv.shouldFlushPendingPersonalDraftForOutgoingScope({
+      storageKey: keyA, pendingOwner: ownerA, pendingAccountScope: "user-a", previousScope: "user-a",
+    })).toBe(true);
+    expect(switchEnv.shouldFlushPendingPersonalDraftForOutgoingScope({
+      storageKey: keyA, pendingOwner: ownerA, pendingAccountScope: "user-a", previousScope: null,
+    })).toBe(false);
+    expect(switchEnv.shouldFlushPendingPersonalDraftForOutgoingScope({
+      storageKey: keyB, pendingOwner: ownerA, pendingAccountScope: "user-a", previousScope: "user-a",
+    })).toBe(false);
+    expect(switchEnv.shouldFlushPendingPersonalDraftForOutgoingScope({
+      storageKey: keyA, pendingOwner: ownerA, pendingAccountScope: "user-a", previousScope: undefined,
+    })).toBe(false);
+    expect(switchEnv.prepareComposerDraftWrite(keyB, ownerA)).toEqual({ allowed: false });
+    expect(switchEnv.canReadComposerDraftStorageKey(keyB, ownerA)).toBe(false);
+    expect(switchEnv.prepareComposerDraftWrite(keyB, ownerB)).toEqual({ allowed: true, draftOwner: ownerB });
+
+    // 3. Web client: signed-in A isolates by account, while signed-out web has NO persistent storage key.
+    const web = await bootIsolation({ web: true });
+    expect(web.resolvePersonalDraftOwner(web.scope(), true)).toBeNull();
+    web.publish(status("user-a"));
+    expect(web.resolvePersonalDraftOwner(web.scope(), true)).toBe(ownerA);
+    web.publish(status(null));
+    expect(web.resolvePersonalDraftOwner(web.scope(), true)).toBeNull();
+    expect(web.personalDraftStorageKey({ owner: web.resolvePersonalDraftOwner(web.scope(), true), companionStateKey: web.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" })).toBe("");
+    expect(web.personalDraftMachineStorageKey(web.scope(), true)).toBeNull();
+    assertLegacyUntouched(legacy);
+  });
+
+  it("blocks cross-account window storage events, pending-send restores, and retires only the submitting owner's exact record on late ACK", async () => {
+    const legacy = seedLegacyUnownedData();
+    const env = await bootIsolation({ web: false });
+    env.publish(status("user-a"));
+    const ownerA = env.resolvePersonalDraftOwner(env.scope())!;
+    const keyA = env.personalDraftStorageKey({ owner: ownerA, companionStateKey: env.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    const rawA = JSON.stringify({ version: 1, text: "hello from A", draftOwner: ownerA, updatedAt: "2026-12-29T10:10:00.000Z" });
+    window.localStorage.setItem(keyA, rawA);
+
+    // Same-account second window accepts storage updates for A's key.
+    const window2ExpectedKeysBeforeRerender = new Set([keyA]);
+    expect(env.canAcceptPersonalDraftWindowEvent(keyA, window2ExpectedKeysBeforeRerender)).toBe(true);
+
+    const savedAtDispatch = new Map<string, string | null>([[keyA, rawA]]);
+    const sendStamp = env.readStamp();
+
+    // Account switches to B while Window 2 has not yet re-rendered its expected key set.
+    env.publish(status("user-b"));
+    const ownerB = env.resolvePersonalDraftOwner(env.scope())!;
+    const keyB = env.personalDraftStorageKey({ owner: ownerB, companionStateKey: env.PERSONAL_DRAFT_COMPANION_STATE_KEY, surfaceProfile: "standard" });
+    const rawB = JSON.stringify({ version: 1, text: "hello from B", draftOwner: ownerB, updatedAt: "2026-12-29T10:11:00.000Z" });
+    window.localStorage.setItem(keyB, rawB);
+
+    expect(env.canAcceptPersonalDraftWindowEvent(keyA, window2ExpectedKeysBeforeRerender)).toBe(false);
+    expect(env.canRestoreUnsentPersonalDraftToKey(keyA)).toBe(false);
+    expect(env.canRestoreUnsentPersonalDraftToKey(FAKE_LEGACY_KEYS[0])).toBe(false);
+    expect(env.canRestoreUnsentPersonalDraftToKey(keyB)).toBe(true);
+
+    // Late ACK for A after switching to B retires ONLY A's exact tracked record; B and legacy stay intact.
+    expect(env.isCurrent(sendStamp)).toBe(false);
+    const retired = env.retirePersonalFirstSendStorage({
+      storageKey: keyA,
+      saved: savedAtDispatch,
+      accountChanged: !env.isCurrent(sendStamp),
+      storage: window.localStorage,
+      inspect: (raw) => {
+        const parsed = JSON.parse(raw) as { text: string; updatedAt: string };
+        return { updatedAtMs: Date.parse(parsed.updatedAt), matchesSent: parsed.text === "hello from A" };
+      },
+    });
+    expect(retired.removedKeys).toEqual([keyA]);
+    expect(window.localStorage.getItem(keyA)).toBeNull();
+    expect(window.localStorage.getItem(keyB)).toBe(rawB);
+
+    // Post-switch ACK refuses to remove a record whose bytes changed since dispatch.
+    const editedRawA = JSON.stringify({ version: 1, text: "hello from A", draftOwner: ownerA, updatedAt: "2026-12-29T10:15:00.000Z" });
+    window.localStorage.setItem(keyA, editedRawA);
+    expect(env.retirePersonalFirstSendStorage({
+      storageKey: keyA,
+      saved: savedAtDispatch,
+      accountChanged: true,
+      storage: window.localStorage,
+      inspect: (raw) => {
+        const parsed = JSON.parse(raw) as { text: string; updatedAt: string };
+        return { updatedAtMs: Date.parse(parsed.updatedAt), matchesSent: parsed.text === "hello from A" };
+      },
+    }).removedKeys).toEqual([]);
+    expect(window.localStorage.getItem(keyA)).toBe(editedRawA);
+
+    // Same-account two-window ACK removes a reopened identical draft on B's own key.
+    const reopenedRawB = JSON.stringify({ version: 1, text: "hello from B", draftOwner: ownerB, updatedAt: "2026-12-29T10:12:00.000Z" });
+    window.localStorage.setItem(keyB, reopenedRawB);
+    const retiredB = env.retirePersonalFirstSendStorage({
+      storageKey: keyB,
+      saved: new Map([[keyB, rawB]]),
+      accountChanged: false,
+      storage: window.localStorage,
+      inspect: (raw) => {
+        const parsed = JSON.parse(raw) as { text: string; updatedAt: string };
+        return { updatedAtMs: Date.parse(parsed.updatedAt), matchesSent: parsed.text === "hello from B" };
+      },
+    });
+    expect(retiredB.removedKeys).toEqual([keyB]);
+    expect(window.localStorage.getItem(keyB)).toBeNull();
+    assertLegacyUntouched(legacy);
+  });
+});

@@ -29,6 +29,13 @@ import { machineScopedId } from "../../state/foreignMachineReads";
 import { connectionOnline } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot, withMachineTimeout } from "../../state/projectMachines";
 import { useThisMachineKey } from "../../state/useRepositoryCopies";
+import { useAccountScope } from "../../state/accountScopedStorage";
+import {
+  consumeUnknownPersonalDraftMachine,
+  peekUnknownPersonalDraftMachine,
+  personalDraftMachineStorageKey,
+  rememberUnknownPersonalDraftMachine,
+} from "../chat/personalDraftIsolation";
 import { useWebChatsMachines } from "../../webclient/workspace/useWebChatsMachines";
 import { createPersonalAgentChatApi, personalCallResult, type PersonalChatsBridge } from "./personalAgentChatApi";
 import { BRAND } from "../../../shared/brand";
@@ -113,19 +120,24 @@ export type PersonalChatMachinesState = {
   boundMachineId: string | null;
 };
 
-const DRAFT_MACHINE_STORAGE_KEY = "ade.chats.draftMachine.v1";
-
-function readStoredDraftMachine(): string {
+function readStoredDraftMachine(storageKey: string | null): string {
+  const earlyPick = peekUnknownPersonalDraftMachine();
+  if (!storageKey) return earlyPick || THIS_MACHINE_ID;
+  if (earlyPick) return earlyPick;
   try {
-    return window.localStorage.getItem(DRAFT_MACHINE_STORAGE_KEY)?.trim() || THIS_MACHINE_ID;
+    return window.localStorage.getItem(storageKey)?.trim() || THIS_MACHINE_ID;
   } catch {
     return THIS_MACHINE_ID;
   }
 }
 
-function storeDraftMachine(machineId: string): void {
+function storeDraftMachine(storageKey: string | null, machineId: string): void {
+  if (!storageKey) {
+    rememberUnknownPersonalDraftMachine(machineId);
+    return;
+  }
   try {
-    window.localStorage.setItem(DRAFT_MACHINE_STORAGE_KEY, machineId);
+    window.localStorage.setItem(storageKey, machineId);
   } catch {
     // Storage unavailable: the pick holds for this visit.
   }
@@ -138,9 +150,29 @@ export function boundMachineIdFor(binding: OpenProjectBinding | null | undefined
 /** The machines the Chats page lists and creates on. */
 export function usePersonalChatMachines(): PersonalChatMachinesState {
   const webMachines = useWebChatsMachines();
+  const accountScopeValue = useAccountScope();
+  const draftMachineKey = personalDraftMachineStorageKey(accountScopeValue, Boolean(webMachines));
   const projectBinding = useAppStore((state) => state.projectBinding);
   const { snapshot, loaded } = useRemoteConnectionSnapshot(!webMachines);
-  const [storedDraft, setStoredDraft] = useState(readStoredDraftMachine);
+  const [storedDraftState, setStoredDraftState] = useState<{ key: string | null; value: string }>(() => ({
+    key: draftMachineKey,
+    value: readStoredDraftMachine(draftMachineKey),
+  }));
+  // Resolve synchronously when the account scope changes so the selected
+  // machine matches the hydrated draft on the very first render (including
+  // adopting an early pick made before the first account identity resolved).
+  const storedDraft = storedDraftState.key === draftMachineKey
+    ? storedDraftState.value
+    : readStoredDraftMachine(draftMachineKey);
+  useEffect(() => {
+    if (draftMachineKey) {
+      const earlyPick = consumeUnknownPersonalDraftMachine();
+      if (earlyPick) storeDraftMachine(draftMachineKey, earlyPick);
+    }
+    if (storedDraftState.key !== draftMachineKey) {
+      setStoredDraftState({ key: draftMachineKey, value: storedDraft });
+    }
+  }, [draftMachineKey, storedDraft, storedDraftState.key]);
   const cloudIndex = useAdeCloudLaneComputers();
   const thisMachineKey = useThisMachineKey(!webMachines);
 
@@ -162,10 +194,10 @@ export function usePersonalChatMachines(): PersonalChatMachinesState {
   }, [cloudIndex, snapshot, thisMachineKey]);
 
   const selectDesktopDraft = useCallback(async (machineId: string) => {
-    storeDraftMachine(machineId);
-    setStoredDraft(machineId);
+    storeDraftMachine(draftMachineKey, machineId);
+    setStoredDraftState({ key: draftMachineKey, value: machineId });
     return null;
-  }, []);
+  }, [draftMachineKey]);
 
   return useMemo<PersonalChatMachinesState>(() => {
     if (webMachines) {
