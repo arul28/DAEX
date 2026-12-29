@@ -195,10 +195,11 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
       // The rows changed while the host answered: ask again, so an older reply
       // never replaces a newer one on screen. A few times only, or steady
       // changes would keep the caller waiting.
-      for (let retry = 0; retry < OUTDATED_READ_RETRIES && answer.outdated; retry += 1) {
+      for (let retry = 0; answer.outdated; retry += 1) {
         if (disposed || (state.getProjectId() ?? "") !== projectId) return answer.rows;
         const newest = held.get(key) ?? null;
         if (newest?.verified && newest !== before && !dirty.has(key)) return newest.rows;
+        if (retry >= OUTDATED_READ_RETRIES) return answer.rows;
         before = newest;
         answer = await ask(args, key, subKey, before, read);
       }

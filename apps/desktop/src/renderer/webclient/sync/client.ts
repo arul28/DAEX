@@ -389,6 +389,22 @@ function timeout<T>(pending: PendingRequest<T>, requests: Map<string, PendingReq
  */
 const unsavedProjects = new Map<string, { projectId: string }>();
 
+/**
+ * One queue of environment writes per store. The clients of a page share the
+ * store, and each write reads the record first, so two queues could undo each
+ * other's change.
+ */
+const environmentWriteQueues = new WeakMap<object, { tail: Promise<void> }>();
+
+function environmentWriteQueue(storage: object): { tail: Promise<void> } {
+  let queue = environmentWriteQueues.get(storage);
+  if (!queue) {
+    queue = { tail: Promise.resolve() };
+    environmentWriteQueues.set(storage, queue);
+  }
+  return queue;
+}
+
 export class AdeSyncClient {
   private readonly envStore: WebClientEnvStore;
   private readonly connection: SyncConnection;
@@ -458,7 +474,7 @@ export class AdeSyncClient {
     envId: string | null;
     timer: ReturnType<typeof setTimeout>;
   }>();
-  private environmentPersistenceTail: Promise<void> = Promise.resolve();
+  private readonly environmentWrites: { tail: Promise<void> };
   private readonly restorationTimeoutMs: number;
   private readonly terminalInputAckTimeoutMs: number;
   private readonly terminalInputMaxAttempts: number;
@@ -501,7 +517,9 @@ export class AdeSyncClient {
     terminalInputMaxAttempts?: number;
     document?: Document | null;
   } = {}) {
-    this.envStore = new WebClientEnvStore(options.storage ?? sharedDefaultIndexedDbStorage());
+    const storage = options.storage ?? sharedDefaultIndexedDbStorage();
+    this.envStore = new WebClientEnvStore(storage);
+    this.environmentWrites = environmentWriteQueue(storage);
     this.connection = options.connection ?? new SyncConnection({
       socketFactory: options.socketFactory,
       transportOpenTimeoutMs: options.transportOpenTimeoutMs,
@@ -2769,7 +2787,7 @@ export class AdeSyncClient {
   ): Promise<void> {
     if (!envId) return;
     const unsaved = unsavedProjects.get(envId);
-    const persistence = this.environmentPersistenceTail
+    const persistence = this.environmentWrites.tail
       .catch(() => undefined)
       .then(async () => {
         const current = await this.envStore.getEnvironment(envId);
@@ -2782,12 +2800,12 @@ export class AdeSyncClient {
           unsavedProjects.delete(envId);
         }
       });
-    this.environmentPersistenceTail = persistence;
+    this.environmentWrites.tail = persistence;
     await persistence;
   }
 
   private async drainEnvironmentPersistence(): Promise<void> {
-    await this.environmentPersistenceTail.catch(() => undefined);
+    await this.environmentWrites.tail.catch(() => undefined);
   }
 
   private emitStatus(): void {

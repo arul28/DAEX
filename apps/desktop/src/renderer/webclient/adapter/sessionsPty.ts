@@ -67,11 +67,17 @@ export type SessionsPtyNamespaces = {
   terminal: AdeNamespace<"terminal">;
 };
 
+/**
+ * The lists that a roster asked for on this page. The roster opts in once, so a
+ * later adapter of the same project must still know to save them.
+ */
+const rosterLists = new Set<string>();
+
 export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNamespaces {
   const { client, commands, events, state, terminalRegistry } = infra;
   const terminalSubscriptions = new Map<string, () => void>();
   const lifecycle = new SessionLifecycleOverlay();
-  /** Lists a roster may read from the saved copy, each after its one look at it. No other list is saved. */
+  /** Lists whose saved copy a roster looked at already: only the first read may show it. */
   const savedListsTried = new Set<string>();
   let disposed = false;
 
@@ -253,9 +259,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
         terminalRegistry.registerSummaries(rows);
         rememberSessionRows(key, rows);
         currentMirrors.add(key);
-        // A copy from an earlier visit is a roster's too: keep it current.
-        const savedKey = stableCacheKey(args);
-        if (savedListsTried.has(key) || scope?.peek("sessions", savedKey)) scope?.put("sessions", savedKey, rows);
+        if (rosterLists.has(key)) scope?.put("sessions", stableCacheKey(args), rows);
       }
       return { rows, answered };
     })();
@@ -322,6 +326,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     const authoritative = options?.authoritative === true;
     const mirrored = sessionMirror.get(key);
     if (!authoritative && options?.allowSaved) {
+      rosterLists.add(key);
       const saved = readSavedSessions(key, record, mirrored !== undefined);
       if (saved) return lifecycle.decorateAll(saved);
     }
