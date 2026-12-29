@@ -29,7 +29,6 @@ import {
 } from "../../../shared/types";
 import { cn } from "../ui/cn";
 import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
-import { useStateSkippingSameValue } from "../../lib/stableIdentity";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { Banner } from "../ui/notice/Banner";
@@ -51,6 +50,9 @@ import {
 } from "./draftsFormat";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
+import { useProjectPageShown } from "../../lib/projectPageShown";
+import { isReadStillOwned, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
+import { accountReadStamp, sameReadStamp, type AccountReadStamp } from "../../state/accountScopedStorage";
 
 const DRAFTS_MENU_MAX_WIDTH = 380;
 const DRAFTS_MENU_VIEWPORT_MARGIN = 16;
@@ -58,12 +60,21 @@ const DRAFTS_MENU_GAP = 10;
 const LOCAL_RUNTIME_PROJECT_UNAVAILABLE_MESSAGE =
   "Local runtime project is not available for this window.";
 
+export type ComposerDraftsExpectedOwner = {
+  bindingKey: string | null;
+  draftScopeKey: string | null;
+  accountStamp: AccountReadStamp;
+};
+
 export type ComposerDraftsHandle = {
   activate: () => void;
   /** Save without clearing the active draft; used by keyboard history recall. */
   activatePreservingDraft: () => Promise<DraftEntry | null>;
   /** Save the composer as a scheduled draft, with its attachments staged. */
-  activateScheduled: (input: DraftScheduleInput) => Promise<DraftEntry | null>;
+  activateScheduled: (
+    input: DraftScheduleInput,
+    expectedOwner?: ComposerDraftsExpectedOwner,
+  ) => Promise<DraftEntry | null>;
   /** Consume the auto-saved entry when keyboard history restores its draft. */
   consume: (entry: DraftEntry) => Promise<boolean>;
   /** Re-read the list from the runtime (after an edit made elsewhere). */
@@ -186,6 +197,10 @@ export type ComposerDraftsProps = {
   provider?: string | null;
   modelId?: string | null;
   active: boolean;
+  /** False while the owning composer is parked behind another project or chat. */
+  isVisible?: boolean;
+  /** Draft scope key for the active composer; guards late save completion from clearing another chat's draft. */
+  draftScopeKey?: string | null;
   buttonVisible: boolean;
   shortcutLabel: string;
   disabled?: boolean;
@@ -206,6 +221,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   provider,
   modelId,
   active,
+  isVisible = true,
+  draftScopeKey = null,
   buttonVisible,
   shortcutLabel,
   disabled = false,
@@ -225,6 +242,12 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const readCurrentDraft = () => (latestGetDraftRef.current ? latestGetDraftRef.current() : latestDraftRef.current);
   const latestAttachmentsRef = useRef(attachments);
   latestAttachmentsRef.current = attachments;
+  const pageShown = useProjectPageShown();
+  const draftsVisible = pageShown && isVisible;
+  const draftsVisibleRef = useRef(draftsVisible);
+  draftsVisibleRef.current = draftsVisible;
+  const latestDraftScopeKeyRef = useRef(draftScopeKey);
+  latestDraftScopeKeyRef.current = draftScopeKey;
   const latestComposerMachineBindingRef = useRef(composerMachineBinding);
   latestComposerMachineBindingRef.current = composerMachineBinding;
   /** The machine each draft saved here went to, for `consume`. */
@@ -242,9 +265,32 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const [editText, setEditText] = useState<string>("");
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // Cleared on every draft change: a plain `useState` rendered this again per
-  // keystroke for the same-value write.
-  const [error, setError] = useStateSkippingSameValue<string | null>(null);
+  const currentBindingKey = composerMachineBinding?.key ?? null;
+  const accountReadEpoch = useAccountOwnedReadEpoch(currentBindingKey);
+  const accountReadEpochRef = useRef(accountReadEpoch);
+  accountReadEpochRef.current = accountReadEpoch;
+  // Owner- and account-scoped error: never leaks to another project/account
+  // and remains available on return without auto-opening a hidden portal.
+  const [errorState, setErrorState] = useState<{
+    ownerKey: string | null;
+    accountEpoch: number;
+    message: string;
+  } | null>(null);
+  const setError = useCallback((
+    message: string | null,
+    ownerKey: string | null = latestComposerMachineBindingRef.current?.key ?? null,
+    epoch: number = accountReadEpochRef.current,
+  ) => {
+    setErrorState((prev) => {
+      if (message == null) return prev === null ? prev : null;
+      if (prev && prev.ownerKey === ownerKey && prev.accountEpoch === epoch && prev.message === message) return prev;
+      return { ownerKey, accountEpoch: epoch, message };
+    });
+  }, []);
+  const error = errorState && errorState.ownerKey === currentBindingKey && errorState.accountEpoch === accountReadEpoch
+    ? errorState.message
+    : null;
+  const effectiveMenuOpen = draftsVisible && menuOpen;
   const [saveReceiptKey, setSaveReceiptKey] = useState(0);
   const [saveReceiptVisible, setSaveReceiptVisible] = useState(false);
   const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 });
@@ -252,7 +298,6 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     () => attachments.filter(isDraftableAttachment),
     [attachments],
   );
-  const currentBindingKey = composerMachineBinding?.key ?? null;
   const entriesOwnerBinding = draftSnapshot.ownerBinding;
   const entriesOwnerBindingKey = entriesOwnerBinding?.key ?? null;
   const entries = entriesOwnerBindingKey === currentBindingKey ? draftSnapshot.entries : [];
@@ -285,10 +330,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const capturedBinding = bindingOverride === undefined
       ? latestComposerMachineBindingRef.current
       : bindingOverride;
+    const capturedKey = capturedBinding?.key ?? null;
+    const readStamp = accountReadStamp();
+    const readEpoch = accountReadEpochRef.current;
     const sequence = ++refreshSequenceRef.current;
     try {
       const next = await withChatPin(capturedBinding, (chatPin) => window.ade.agentChat.drafts.list(chatPin));
       if (sequence !== refreshSequenceRef.current) return;
+      if (!isReadStillOwned(capturedKey, readStamp)) return;
       setDraftSnapshot({
         entries: next,
         ownerBinding: capturedBinding,
@@ -301,17 +350,35 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       setError(null);
     } catch (refreshError) {
       if (sequence !== refreshSequenceRef.current) return;
+      if (!isReadStillOwned(capturedKey, readStamp)) return;
       if (await isStaleLocalDraftRequest(refreshError, capturedBinding)) {
         return;
       }
-      if (sequence !== refreshSequenceRef.current) return;
-      setError(draftErrorMessage(refreshError, "Could not load drafts."));
+      if (sequence !== refreshSequenceRef.current || !isReadStillOwned(capturedKey, readStamp)) return;
+      setError(draftErrorMessage(refreshError, "Could not load drafts."), capturedKey, readEpoch);
     }
   }, [setError]);
 
+  // Dismiss body-portaled Drafts menu when parked so a hidden project never
+  // keeps a portal or document listeners active over another project.
   useEffect(() => {
-    if (active) void refresh();
-  }, [active, currentBindingKey, refresh]);
+    if (draftsVisible) return;
+    setMenuOpen(false);
+    setOpenEntry(null);
+  }, [draftsVisible]);
+
+  // Drop account-owned drafts state on account switch or sign-out.
+  useEffect(() => {
+    refreshSequenceRef.current += 1;
+    setDraftSnapshot({ entries: [], ownerBinding: null });
+    setErrorState(null);
+    setMenuOpen(false);
+    setOpenEntry(null);
+  }, [accountReadEpoch]);
+
+  useEffect(() => {
+    if (active && draftsVisible) void refresh();
+  }, [active, accountReadEpoch, currentBindingKey, draftsVisible, refresh]);
 
   useEffect(() => {
     if (!saveReceiptVisible) return;
@@ -329,14 +396,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   }, [error, setError, subscribeDraftChange]);
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!effectiveMenuOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       if (rootRef.current?.contains(event.target as Node) || menuRef.current?.contains(event.target as Node)) return;
       setMenuOpen(false);
     };
     document.addEventListener("pointerdown", handlePointerDown, true);
     return () => document.removeEventListener("pointerdown", handlePointerDown, true);
-  }, [menuOpen]);
+  }, [effectiveMenuOpen]);
 
   useEffect(() => {
     if (menuOpen && hasComposerContent && !error) {
@@ -351,7 +418,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   }, [busy, entries.length, error, menuOpen]);
 
   useLayoutEffect(() => {
-    if (!menuOpen) return;
+    if (!effectiveMenuOpen) return;
     const updatePosition = () => {
       const anchor = rootRef.current?.getBoundingClientRect();
       const menu = menuRef.current;
@@ -387,11 +454,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
-  }, [entries.length, error, menuOpen]);
+  }, [effectiveMenuOpen, entries.length, error]);
 
   useEffect(() => {
+    if (!draftsVisible) return undefined;
     const handleFocus = () => {
-      if ((active || menuOpen) && document.visibilityState === "visible") void refresh();
+      if ((active || effectiveMenuOpen) && draftsVisibleRef.current && document.visibilityState === "visible") {
+        void refresh();
+      }
     };
     window.addEventListener("focus", handleFocus);
     document.addEventListener("visibilitychange", handleFocus);
@@ -399,7 +469,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleFocus);
     };
-  }, [active, menuOpen, refresh]);
+  }, [active, draftsVisible, effectiveMenuOpen, refresh]);
 
   /**
    * Persist the composer as a draft. Shared by the plain save and the
@@ -408,20 +478,41 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const persistComposerDraft = useCallback(async (
     schedule: DraftScheduleInput | null,
     preserveDraft: boolean,
+    expectedOwner?: ComposerDraftsExpectedOwner,
   ): Promise<DraftEntry | null> => {
     if (disabled || operationInFlightRef.current) return null;
     const operationBinding = composerMachineBinding;
+    const operationBindingKey = operationBinding?.key ?? null;
+    const savedDraftScopeKey = latestDraftScopeKeyRef.current;
+    const opAccountStamp = accountReadStamp();
+    const opAccountEpoch = accountReadEpochRef.current;
+    if (expectedOwner) {
+      if (
+        expectedOwner.bindingKey !== operationBindingKey
+        || expectedOwner.draftScopeKey !== savedDraftScopeKey
+        || !sameReadStamp(expectedOwner.accountStamp, opAccountStamp)
+        || !isReadStillOwned(operationBindingKey, expectedOwner.accountStamp)
+      ) {
+        return null;
+      }
+    }
     const savedText = readCurrentDraft();
     const savedComposerAttachments = [...latestAttachmentsRef.current];
     const savedAttachments = savedComposerAttachments.filter(isDraftableAttachment);
     if (savedAttachments.length > MAX_DRAFT_ATTACHMENTS) {
-      setError(`A draft can hold up to ${MAX_DRAFT_ATTACHMENTS} images.`);
-      setMenuOpen(true);
+      const msg = `A draft can hold up to ${MAX_DRAFT_ATTACHMENTS} images.`;
+      if (schedule !== null) throw new Error(msg);
+      setError(msg, operationBindingKey, opAccountEpoch);
+      if (draftsVisibleRef.current) setMenuOpen(true);
       return null;
     }
     if (!savedText.trim() && savedAttachments.length === 0) {
-      if (!entries.length) return null;
-      setMenuOpen(true);
+      if (schedule !== null) return null;
+      if (!entries.length) {
+        if (error && draftsVisibleRef.current) setMenuOpen(true);
+        return null;
+      }
+      if (draftsVisibleRef.current) setMenuOpen(true);
       await refresh(operationBinding);
       return null;
     }
@@ -443,6 +534,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           filename: attachmentName(attachment.path),
         }, chatPin));
         storedAttachments.push({ path: saved.path, type: "image" });
+      }
+      if (!isReadStillOwned(operationBindingKey, opAccountStamp)) {
+        return null;
       }
       const created = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create({
         text: savedText,
@@ -467,8 +561,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           throw new Error(`The connected ${BRAND.NAME} runtime could not preserve the attached images. They are still in your composer.`);
         }
       }
-      const operationBindingKey = operationBinding?.key ?? null;
-      if ((latestComposerMachineBindingRef.current?.key ?? null) === operationBindingKey) {
+      const stillSameOwner = isReadStillOwned(operationBindingKey, opAccountStamp)
+        && (latestComposerMachineBindingRef.current?.key ?? null) === operationBindingKey;
+      if (stillSameOwner) {
         setDraftSnapshot((current) => ({
           entries: [
             created,
@@ -478,15 +573,16 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           ].slice(0, MAX_DRAFTS + MAX_SCHEDULED_DRAFTS),
           ownerBinding: operationBinding,
         }));
+        setHighlightedId(created.id);
+        setSaveReceiptKey((current) => current + 1);
+        setSaveReceiptVisible(true);
+        setMenuOpen(false);
       }
-      setHighlightedId(created.id);
-      setSaveReceiptKey((current) => current + 1);
-      setSaveReceiptVisible(true);
-      setMenuOpen(false);
       // The runtime has durably accepted the draft. Only now is it safe to
-      // clear the exact text that was saved. Input typed while a remote
-      // runtime acknowledged the write belongs to a newer draft and stays.
-      const composerUnchanged = (latestComposerMachineBindingRef.current?.key ?? null) === operationBindingKey
+      // clear the exact text that was saved — and only if this composer is
+      // still on the same binding, draft scope, account, and unchanged text.
+      const composerUnchanged = stillSameOwner
+        && latestDraftScopeKeyRef.current === savedDraftScopeKey
         && readCurrentDraft() === savedText
         && latestAttachmentsRef.current.length === savedComposerAttachments.length
         && latestAttachmentsRef.current.every((current, index) => (
@@ -500,14 +596,27 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       }
       return created;
     } catch (saveError) {
-      setError(draftErrorMessage(saveError, "Could not save this draft."));
-      setMenuOpen(true);
+      if (schedule !== null) {
+        // Scheduled-send failures are owned by AgentChatComposer (inline banner
+        // / popover) so a late failure never opens ComposerDrafts' body portal
+        // over another project.
+        throw saveError;
+      }
+      if (isReadStillOwned(operationBindingKey, opAccountStamp)) {
+        setError(draftErrorMessage(saveError, "Could not save this draft."), operationBindingKey, opAccountEpoch);
+        if (
+          draftsVisibleRef.current
+          && (latestComposerMachineBindingRef.current?.key ?? null) === operationBindingKey
+        ) {
+          setMenuOpen(true);
+        }
+      }
       return null;
     } finally {
       operationInFlightRef.current = false;
       setBusy(false);
     }
-  }, [composerMachineBinding, disabled, entries.length, modelId, onDraftChange, onRemoveAttachment, provider, refresh, setError]);
+  }, [composerMachineBinding, disabled, entries.length, error, modelId, onDraftChange, onRemoveAttachment, provider, refresh, setError]);
 
   const save = useCallback(
     (preserveDraft = false) => persistComposerDraft(null, preserveDraft),
@@ -674,7 +783,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     metaKey: boolean;
     ctrlKey: boolean;
   }): boolean => {
-    if (!menuOpen) return false;
+    if (!effectiveMenuOpen) return false;
     if (event.key === "Escape") {
       if (openEntry) {
         setOpenEntry(null);
@@ -701,14 +810,15 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       return true;
     }
     return false;
-  }, [highlightedEntry, menuOpen, openEntry, remove, visibleEntries]);
+  }, [effectiveMenuOpen, highlightedEntry, openEntry, remove, visibleEntries]);
 
   useImperativeHandle(ref, () => ({
     activate: () => {
       void save();
     },
     activatePreservingDraft: () => save(true),
-    activateScheduled: (input: DraftScheduleInput) => persistComposerDraft(input, false),
+    activateScheduled: (input: DraftScheduleInput, expectedOwner?: ComposerDraftsExpectedOwner) =>
+      persistComposerDraft(input, false, expectedOwner),
     // A history stash is consumed after its save resolves, maybe after the
     // composer moved on or unmounted: delete it on the machine that saved it.
     consume: (entry: DraftEntry) => {
@@ -749,12 +859,13 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           aria-label={hasComposerContent
             ? "Save draft"
             : `Open ${entries.length} draft${entries.length === 1 ? "" : "s"}`}
-          aria-expanded={menuOpen}
-          disabled={disabled || busy || nothingToShow}
+          aria-expanded={effectiveMenuOpen}
+          disabled={disabled || busy || (nothingToShow && !error)}
           className={cn(
             "relative inline-flex h-7 w-7 items-center justify-center rounded-lg transition-[color,background-color,transform] duration-150",
             "text-muted-fg/38 hover:bg-violet-500/[0.07] hover:text-violet-200/75",
-            menuOpen && "bg-violet-500/[0.09] text-violet-100/80",
+            effectiveMenuOpen && "bg-violet-500/[0.09] text-violet-100/80",
+            error && !effectiveMenuOpen && "text-red-300/80",
             saveReceiptVisible && "text-emerald-200/80",
             "disabled:cursor-not-allowed disabled:opacity-35",
           )}
@@ -763,7 +874,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         >
           {busy ? (
             <SpinnerGap size={14} className="animate-spin" aria-hidden />
-          ) : saveReceiptVisible && !menuOpen ? (
+          ) : saveReceiptVisible && !effectiveMenuOpen ? (
             <Check key={saveReceiptKey} size={14} weight="bold" className="animate-in zoom-in-75 fade-in duration-150" aria-hidden />
           ) : (
             <BookmarkSimple size={14} weight={entries.length ? "fill" : "regular"} aria-hidden />
@@ -775,17 +886,17 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           ) : null}
         </button>
       </SmartTooltip>
-  ) : null), [busy, disabled, entries.length, hasComposerContent, menuOpen, nothingToShow, renderButton, save, saveReceiptKey, saveReceiptVisible, shortcutLabel]);
+  ) : null), [busy, disabled, effectiveMenuOpen, entries.length, error, hasComposerContent, nothingToShow, renderButton, save, saveReceiptKey, saveReceiptVisible, shortcutLabel]);
 
   return (
     <div
       ref={rootRef}
       className={cn("relative shrink-0", renderButton ? "w-7" : "w-0")}
-      data-composer-drafts-idle={renderButton && nothingToShow && !menuOpen ? "" : undefined}
+      data-composer-drafts-idle={renderButton && nothingToShow && !effectiveMenuOpen && !error ? "" : undefined}
     >
       {saveButton}
 
-      {menuOpen ? (
+      {effectiveMenuOpen ? (
         // The composer's other menus anchor inside the named popover layer
         // rather than carrying their own fixed positioning and stacking
         // number; matching that keeps one idiom for the pane instead of two.
