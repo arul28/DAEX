@@ -591,6 +591,7 @@ vi.mock("@opencode/client", () => ({
         nextId += 1;
         const info = {
           id: `opencode-v2-session-${mockState.generation}-${nextId}`,
+          ...(args.parentID ? { parentID: args.parentID } : {}),
           title: args.title ?? "",
           metadata: args.metadata ?? {},
           agent: "build",
@@ -646,9 +647,19 @@ vi.mock("@opencode/client", () => ({
           }),
         },
         mcp: { list: vi.fn(async () => ({ data: [] })) },
-        permission: { reply: vi.fn(async () => ({ data: {} })) },
+        permission: {
+          reply: vi.fn(async () => ({ data: {} })),
+          request: { list: vi.fn(async () => ({ data: [] })) },
+        },
         question: { reply: vi.fn(async () => ({ data: {} })), reject: vi.fn(async () => ({ data: {} })) },
         session: {
+          active: vi.fn(async () => ({})),
+          list: vi.fn(async ({ parentID }: { parentID?: string | null } = {}) => ({
+            data: [...sessions.values()].filter((session) =>
+              parentID === undefined ? true : parentID === null ? !session.parentID : session.parentID === parentID
+            ),
+            cursor: {},
+          })),
           create: vi.fn(async (args: any) => {
             if (mockState.openCodeSessionCreateBarrier) await mockState.openCodeSessionCreateBarrier;
             return createSession(args);

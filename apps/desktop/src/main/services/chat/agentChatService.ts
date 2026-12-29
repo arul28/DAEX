@@ -2122,8 +2122,10 @@ import {
 import {
   buildOpenCodePermissionRequest,
   forgetOpenCodeSubagentCall,
+  hydrateOpenCodeChild,
   mapOpenCodeChildEvent,
   openCodeChildBlocked,
+  openCodeChildResumed,
   openCodeChildSettled,
   openCodeChildStarted,
   takeUnbilledOpenCodeChildCost,
@@ -15212,6 +15214,8 @@ function provesWorkAfterTurnFailure(event: AgentChatEvent): boolean {
  */
 type MessageSessionHostOptions = {
   trustedSpawnCompletion?: boolean;
+  /** Recheck these after a storage hold, before dispatching a late Codex result. */
+  codexHelperCompletionIds?: readonly string[];
   /** The child reports this wake delivers to a Lead (`missedLeadReports.ts`). */
   leadReports?: readonly MissedLeadReport[];
   sentByUser?: boolean;
@@ -27883,11 +27887,14 @@ export function createAgentChatService(args: {
     enforceManagedLocalHarnessPermissionMode(managed, descriptor);
     managed.session.capabilityMode = isLightweightSession(managed.session) ? "fallback" : "full_tooling";
     persistChatState(managed);
-    // A reopened session may still be running (a background child woke it
-    // while no runtime listened). Pick that execution up as a turn. Its goal
-    // may have moved on (reached, paused by a restart) while no one listened.
+    // A reopened session may have previously settled child sessions that a
+    // follow-up can resume, or may still be running (a background child woke
+    // it while no runtime listened). Hydrate verified children before the next
+    // prompt so resumed follow-ups are tracked immediately, then reconcile.
     if (handle.resumed) {
-      void reconcileOpenCodeRuntime(managed, runtime);
+      const hydrated = await hydrateOpenCodeChildSessions(managed, runtime);
+      if (managed.runtime !== runtime) return "handled";
+      void reconcileOpenCodeRuntime(managed, runtime, { hydrateChildren: !hydrated });
       void readOpenCodeGoal(managed, runtime);
     }
     return "handled";
@@ -54508,6 +54515,7 @@ export function createAgentChatService(args: {
     subagents: runtime.subagents,
     pendingSubagentCalls: runtime.pendingSubagentCalls,
     callForChild: (childId) => runtime.activeTurn?.mapper.callForChildSession(childId) ?? null,
+    activeTurnId: runtime.activeTurnId,
   });
 
   const emitOpenCodeChildEvent = (managed: ManagedChatSession, event: AgentChatEvent | null): void => {
@@ -55216,15 +55224,57 @@ export function createAgentChatService(args: {
     }
   };
 
+  // An OpenCode follow-up names an existing child, so it has no
+  // session.created event. Get the parent's direct children in pages,
+  // never by trusting a tool's sessionID on the shared event stream.
+  const hydrateOpenCodeChildSessions = async (
+    managed: ManagedChatSession,
+    runtime: OpenCodeRuntime,
+  ): Promise<boolean> => {
+    const { client, sessionId: parentID } = runtime.handle;
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    try {
+      do {
+        const page = await client.session.list({ parentID, limit: 100, cursor });
+        if (managed.runtime !== runtime) return false;
+        const state = openCodeChildState(runtime);
+        for (const info of page.data) {
+          if (info.parentID !== parentID || info.id === parentID || runtime.subagents.has(info.id)) continue;
+          hydrateOpenCodeChild(state, info, runtime.activeTurnId ?? randomUUID());
+        }
+        cursor = page.cursor.next ?? undefined;
+        if (!cursor || seen.has(cursor) || !page.data.length) break;
+        seen.add(cursor);
+      } while (managed.runtime === runtime);
+      return true;
+    } catch {
+      logger.warn("agent_chat.opencode_child_list_failed", { sessionId: managed.session.id });
+      return false;
+    }
+  };
+
   /**
    * Bring the runtime in line with the server after a gap in the event stream
    * (or on reopen): a turn whose execution ended while nobody listened is
    * settled with the server's recorded outcome, and an execution that started
    * during the gap becomes a turn.
    */
-  const reconcileOpenCodeRuntime = async (managed: ManagedChatSession, runtime: OpenCodeRuntime): Promise<void> => {
+  const reconcileOpenCodeRuntime = async (
+    managed: ManagedChatSession,
+    runtime: OpenCodeRuntime,
+    options?: { hydrateChildren?: boolean },
+  ): Promise<void> => {
     if (managed.runtime !== runtime) return;
     const client = runtime.handle.client;
+    if (options?.hydrateChildren !== false) {
+      await hydrateOpenCodeChildSessions(managed, runtime);
+      if (managed.runtime !== runtime) return;
+    }
+    // A child can finish and resume while active() or get() is in flight.
+    // Compare run identity and state, even for events in the same millisecond.
+    const runs = new Map([...runtime.subagents].map(([id, child]) =>
+      [id, { child, run: child.run, settled: child.settled }] as const));
     // The snapshot only speaks for a turn that was already live before it.
     const snapshotAt = Date.now();
     let active: Awaited<ReturnType<typeof client.session.active>>;
@@ -55260,18 +55310,23 @@ export function createAgentChatService(args: {
         else finishOpenCodeTurn(managed, runtime, { status: "completed" });
       }
     }
-    await recoverOpenCodePendingAsks(managed, runtime);
-    if (managed.runtime !== runtime) return;
-    await runtime.backgroundShells.reconcile();
-    if (managed.runtime !== runtime) return;
-    for (const [childId, child] of runtime.subagents) {
-      if (child.settled || active[childId]) continue;
+    for (const [childId, { child, run, settled }] of runs) {
+      if (runtime.subagents.get(childId) !== child || child.run !== run || child.settled !== settled) continue;
+      if (active[childId]) {
+        if (settled) emitOpenCodeChildEvent(managed, openCodeChildResumed(openCodeChildState(runtime), childId));
+        continue;
+      }
+      if (settled) continue;
       const info = await client.session.get({ sessionID: childId }).catch(() => null);
       if (managed.runtime !== runtime) return;
+      if (runtime.subagents.get(childId) !== child || child.run !== run || child.settled) continue;
       if (info?.outcome === "failed") settleOpenCodeChild(managed, runtime, childId, "failed", "Subagent failed");
       else if (info?.outcome === "interrupted") settleOpenCodeChild(managed, runtime, childId, "stopped", "Subagent stopped");
       else if (info) settleOpenCodeChild(managed, runtime, childId, "completed", child.description);
     }
+    await recoverOpenCodePendingAsks(managed, runtime);
+    if (managed.runtime !== runtime) return;
+    await runtime.backgroundShells.reconcile();
   };
 
   /** Whether the session has an assistant message created at or after `since`. */
@@ -55318,6 +55373,8 @@ export function createAgentChatService(args: {
       onOpenCodePermissionAsked(managed, runtime, request);
     }
     for (const sessionId of [parentId, ...runtime.subagents.keys()]) {
+      // Reopening a chat should not make a request for each historical helper.
+      if (runtime.subagents.get(sessionId)?.settled) continue;
       const forms = await client.session.form.list({ sessionID: sessionId }).catch(() => null);
       for (const form of forms ?? []) {
         if (managed.runtime !== runtime) return;
@@ -58515,6 +58572,8 @@ export function createAgentChatService(args: {
     childTurnId: string | null,
   ): void {
     const wasRunning = state.status === "running" || runtime.activeSubagents.has(state.threadId);
+    // Read before it is cleared: Codex can report "completed" for a turn a Stop interrupted.
+    const stopAsked = state.interruptPending;
     state.activeTurnId = null;
     state.agentMessagePhaseByItemId.clear();
     state.status = status;
@@ -58535,6 +58594,7 @@ export function createAgentChatService(args: {
       summary,
       finalSummary: summary,
     });
+    if (status !== "stopped" && !stopAsked) oweLateCodexHelperWake(managed, runtime, state, summary, childTurnId);
   }
 
   /**
@@ -59781,26 +59841,96 @@ export function createAgentChatService(args: {
     saveHeldCodexCompletions();
   };
 
-  function wakeForEndedHeldWork(sessionId: string, completions: readonly HeldCodexCompletion[]): void {
+  // A native Codex helper (a thread of the same app-server) that ends after
+  // its parent's turn: Codex starts no parent turn for it, so its result is
+  // owed through the same queue as a held command. Its id names the helper's
+  // thread and turn, so one run of a helper is owed once.
+  const CODEX_HELPER_COMPLETION_PREFIX = "codex-helper:";
+  const isCodexHelperCompletion = ({ id }: HeldCodexCompletion): boolean => id.startsWith(CODEX_HELPER_COMPLETION_PREFIX);
+  /**
+   * Forgets the helper results a wake still owes: one helper's (the parent
+   * read it with `wait`, closed it, or the helper runs again) or the whole
+   * chat's (a Stop). Held commands are kept.
+   */
+  function forgetCodexHelperCompletions(sessionId: string, threadId?: string): void {
+    const prefix = threadId ? `${CODEX_HELPER_COMPLETION_PREFIX}${threadId}:` : CODEX_HELPER_COMPLETION_PREFIX;
+    const pending = pendingHeldCodexTerminalCompletions.get(sessionId);
+    if (!pending) return;
+    const stale = [...pending.keys()].filter((id) => id.startsWith(prefix)).map((id) => ({ id, line: "" }));
+    if (stale.length) forgetHeldCodexCompletions(sessionId, stale);
+  }
+  /**
+   * The spawning turn can read its own results. Once that turn has ended,
+   * keep results even if a different turn (perhaps a sibling's wake) is
+   * running. The last helper flushes the batch, or the poll does it sooner.
+   */
+  function oweLateCodexHelperWake(
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    state: CodexSubagentThreadState,
+    summary: string,
+    childTurnId: string | null,
+  ): void {
+    if (runtime.activeTurnId != null && runtime.activeTurnId === state.parentTurnId) return;
+    if (stopStillRuns(managed.session.id)) return;
+    if (managed.runtime !== runtime || managed.closed || managed.deleted || serviceDisposed) return;
+    const sessionId = managed.session.id;
+    retainHeldCodexCompletion(sessionId, [{
+      id: `${CODEX_HELPER_COMPLETION_PREFIX}${state.threadId}:${childTurnId ?? "no-turn"}`,
+      // Saved to disk and shown to the parent: one line, secrets out.
+      line: oneLineRedacted(`${state.label} (${state.threadId}): ${summary}`, 200),
+    }]);
+    if (runtime.activeSubagents.size > 0 || heldCodexWakesInFlight.has(sessionId)) return;
+    const pending = pendingHeldCodexTerminalCompletions.get(sessionId);
+    if (pending?.size) wakeForEndedHeldWork(sessionId, [...pending].map(([id, line]) => ({ id, line })));
+  }
+  const heldWakeText = (completions: readonly HeldCodexCompletion[]): string => {
+    const list = (items: readonly HeldCodexCompletion[]): string => items.map(({ line }) => `- ${line}`).join("\n");
+    const helpers = completions.filter(isCodexHelperCompletion);
+    const commands = completions.filter((completion) => !isCodexHelperCompletion(completion));
+    const parts: string[] = [];
+    if (commands.length) {
+      parts.push(`${commands.length === 1 ? "A background command you were waiting on has finished" : "Background commands you were waiting on have finished"}:\n${list(commands)}\nCheck its output and carry on.`);
+    }
+    if (helpers.length) {
+      parts.push(`${helpers.length === 1 ? "A helper you started has finished" : "Helpers you started have finished"}:\n${list(helpers)}\nRead ${helpers.length === 1 ? "its result" : "their results"} and carry on.`);
+    }
+    return parts.join("\n\n");
+  };
+
+  function wakeForEndedHeldWork(sessionId: string, ended: readonly HeldCodexCompletion[]): void {
     if (chatMoveHoldsDeliveryLogged(sessionId, "held_completion")) {
-      retainHeldCodexCompletion(sessionId, completions);
+      retainHeldCodexCompletion(sessionId, ended);
       return;
     }
-    const lines = completions.map((completion) => completion.line);
+    // Keep helpers in the poll queue while the parent can read them via
+    // `wait`, or a question needs an answer. Queuing another turn here would
+    // outlive a `wait` or Stop that removes the pending completion.
+    const live = managedSessions.get(sessionId);
+    const deferHelpers = hasOpenQuestion(live) || (live && sessionTurnRunning(live))
+      || hasTurnStartInFlight(sessionId) || stopStillRuns(sessionId);
+    const completions = deferHelpers
+      ? ended.filter((completion) => !isCodexHelperCompletion(completion))
+      : ended;
+    if (!completions.length) return;
+    const helperIds = completions.filter(isCodexHelperCompletion).map(({ id }) => id);
     heldCodexWakesInFlight.set(sessionId, (heldCodexWakesInFlight.get(sessionId) ?? 0) + 1);
     void messageSession({
       sessionId,
       kind: "wake",
-      text: `${lines.length === 1 ? "A background command you were waiting on has finished" : "Background commands you were waiting on have finished"}:\n${lines.map((line) => `- ${line}`).join("\n")}\nCheck its output and carry on.`,
+      text: heldWakeText(completions),
       metadata: { hostContinuation: { reason: "background_work_ended" } },
-    }).then(() => {
+    }, helperIds.length ? { codexHelperCompletionIds: helperIds } : undefined).then(() => {
       // Accepted: what it named is no longer owed. A restart before this
       // point sends the wake again rather than losing it.
       forgetHeldCodexCompletions(sessionId, completions);
     }, (error: unknown) => {
       // Also held while a question a restart left open waits on the person.
-      if (isHeldForChatMove(error) || isChatWakeDeferredError(error)) {
-        retainHeldCodexCompletion(sessionId, completions);
+      if (isHeldForChatMove(error) || isChatWakeDeferredError(error) || error instanceof ScheduledWakeRetryableRefusalError) {
+        // Helper results were saved before dispatch. Re-adding one here
+        // could undo a Stop, a wait or a resume that arrived in flight.
+        const commands = completions.filter((entry) => !isCodexHelperCompletion(entry));
+        if (commands.length) retainHeldCodexCompletion(sessionId, commands);
         return;
       }
       logger.warn("agent_chat.held_background_wake_failed", {
@@ -60647,6 +60777,9 @@ export function createAgentChatService(args: {
         for (const targetId of targetIds) {
           const existing = runtime.activeSubagents.get(targetId);
           const threadState = runtime.codexSubagentThreads.get(targetId);
+          // A resumed run belongs to the turn that requested it.
+          if (threadState && turnId) threadState.parentTurnId = turnId;
+          forgetCodexHelperCompletions(managed.session.id, targetId);
           // From the request on: the child's turn can start before the call ends.
           if (threadState && (eventKind === "started" || threadState.status !== "running")) {
             threadState.resumeExpected = true;
@@ -60687,6 +60820,8 @@ export function createAgentChatService(args: {
             });
             continue;
           }
+          // The parent read this result itself: a wake would report it twice.
+          forgetCodexHelperCompletions(managed.session.id, agentThreadId);
           if (!existing && threadState && threadState.status !== "running") {
             continue;
           }
@@ -60711,6 +60846,7 @@ export function createAgentChatService(args: {
         for (const targetId of targetIds) {
           const existing = runtime.activeSubagents.get(targetId);
           const threadState = runtime.codexSubagentThreads.get(targetId);
+          forgetCodexHelperCompletions(managed.session.id, targetId);
           if (!existing && threadState && threadState.status !== "running") {
             continue;
           }
@@ -61901,6 +62037,7 @@ export function createAgentChatService(args: {
       runtime.startedTurnId = null;
       runtime.pendingTurnPlanningApprovalGuarded = null;
       // The thread is gone, so nothing here can be recovered or answered later.
+      forgetCodexHelperCompletions(managed.session.id);
       settleOpenCards(managed, { reason: "turn_failed", runtime });
       await interruptActiveCodexSubagentTurns(managed, runtime);
       markSessionIdleWithFreshCache(managed);
@@ -91591,6 +91728,7 @@ export function createAgentChatService(args: {
       // A card's hidden answer: its caller keeps the card open with the answer.
       if (args.metadata?.pendingInputAnswer) throw new Error(reason);
       if (args.metadata?.scheduledWake || args.metadata?.hostContinuation?.reason === "cto_child_report"
+        || args.metadata?.hostContinuation?.reason === "background_work_ended"
         || args.metadata?.hostContinuation?.reason === "event_wait") {
         if (retryable) throw new ScheduledWakeRetryableRefusalError(reason);
         throw new Error(reason);
@@ -94836,7 +94974,17 @@ export function createAgentChatService(args: {
     }
     // A match remains durable until we can start a fresh turn, even for
     // Scouts whose normal live-message path may interrupt a cloud run.
-    if (metadata?.hostContinuation?.reason === "event_wait" && (activeTarget || awaitingInputBefore || managed.turnAcceptedAt || hasTurnStartInFlight(sessionId))) {
+    if (options?.codexHelperCompletionIds) {
+      // A Stop, a wait, or a new run may have superseded this batch while
+      // the drive was unavailable. Retry only what remains in the queue.
+      if (managed.session.provider !== "codex") forgetCodexHelperCompletions(sessionId);
+      const pending = pendingHeldCodexTerminalCompletions.get(sessionId);
+      if (stopStillRuns(sessionId) || options.codexHelperCompletionIds.some((id) => !pending?.has(id))) {
+        throw new ChatWakeDeferredError(sessionId);
+      }
+    }
+    if ((metadata?.hostContinuation?.reason === "event_wait" || options?.codexHelperCompletionIds)
+      && (activeTarget || awaitingInputBefore || managed.turnAcceptedAt || hasTurnStartInFlight(sessionId))) {
       throw new ChatWakeDeferredError(sessionId);
     }
     const wakeNeedsQueue = normalizedKind === "wake"
@@ -96963,6 +97111,8 @@ export function createAgentChatService(args: {
     // redirect) take none.
     const takeBackIncoming = (): void => {
       if (!internalOptions.cancelAutoResume || internalOptions.keepProviderQueue) return;
+      // A person's Stop also cancels a pending helper wake, even after idle teardown.
+      forgetCodexHelperCompletions(args.sessionId);
       takeBackWaiting(args.sessionId, mode, Boolean(stopped
         && (runtimeMidTurn(stopped) || stopped.session.status === "active" || hasTurnStartInFlight(args.sessionId))));
       if (!stopped) return;
@@ -109256,6 +109406,7 @@ export function createAgentChatService(args: {
       tombstoned.deleted = true;
     }
 
+    forgetCodexHelperCompletions(trimmedSessionId);
     await cancelScheduledWorkFor(trimmedSessionId);
 
     if (existing.status === "running") {
@@ -109445,6 +109596,7 @@ export function createAgentChatService(args: {
     // Archiving a main chat ends its side chat: a side chat has no life of its own.
     await deleteSideChatOf(trimmedSessionId);
     await scheduledWorkReady;
+    forgetCodexHelperCompletions(trimmedSessionId);
     // Put away on purpose: its parent's card closes, and the parent is not woken.
     const heldStop = managedSessions.get(trimmedSessionId);
     if (heldStop) releaseRestartHeldStopReport(heldStop, { quietReport: true });
