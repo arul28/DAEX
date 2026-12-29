@@ -253,6 +253,7 @@ const CopilotShellAuthCard = lazy(() =>
 import { registerDraftModelSetter } from "./draftModelSeam";
 import { useClaudeModsPrompt } from "./useClaudeModsPrompt";
 import { isWebClientMode } from "../../lib/webClientMode";
+import { noteChatHistoryStarted } from "../../webclient/adapter/infra/bootPriority";
 import { isUnsupportedRemoteCommandError } from "../../webclient/adapter/infra/commandCaller";
 import { useMachineSlotHold } from "../../lib/machineSlotHolds";
 import { formatThreadReviewBlock, isThreadCommentsOnlyMetaEvent, threadReviewBatchSignature, threadReviewCountLabel, userMessageTextWithReview, type ChatThreadComment } from "../../../shared/threadComments";
@@ -14447,13 +14448,22 @@ function AgentChatPaneContent({
       if (freshMs > 0) {
         historyReadDueRef.current = false;
         markLiveHistorySettled(`${readableSessionId}\0${pin.key}\0${chatHistoryConnectionMark(pin, readableSessionId)}`);
+        // Visible chat already rendered from fresh cache: settle the boot gate
+        // so an earlier hung chat open cannot hold startup reads until hard cap.
+        let freshCancelled = false;
+        if (isWebClientMode() && isTileVisible) {
+          noteChatHistoryStarted({ active: isTileActive, isCurrent: () => !freshCancelled })();
+        }
         // A silent pump gap leaves the tail unchanged. If the chat stays
         // open until expiry and no newer read landed, reconcile it once.
         const timer = window.setTimeout(() => {
           if (chatRuntimePinRef.current?.key !== pin.key || remaining() > 0) return;
           void loadHistory(readableSessionId, { force: true, skipIfInFlight: true });
         }, freshMs);
-        return () => window.clearTimeout(timer);
+        return () => {
+          freshCancelled = true;
+          window.clearTimeout(timer);
+        };
       }
     }
     // The view cache is keyed by session alone. Without a fresh snapshot
@@ -14483,7 +14493,19 @@ function AgentChatPaneContent({
       if (isTileVisible) historyReadDueRef.current = false;
     };
     const runInitialHistoryRead = () => {
-      void loadHistory(readableSessionId, initialRefreshOptions).then(onHistoryRead);
+      // Bracket the visible foreground initial open synchronously (covering
+      // promoted hidden preloads, `shareOpeningHistory` reuse, bundle fallback,
+      // `readTranscriptTail`, and state commit). Background resync timers and
+      // maintenance `getEventHistory` reads never acquire a boot token.
+      const finishBootHistory = isWebClientMode() && isTileVisible
+        ? noteChatHistoryStarted({ active: isTileActive, isCurrent: () => !cancelled })
+        : null;
+      const read = loadHistory(readableSessionId, initialRefreshOptions);
+      if (finishBootHistory) {
+        void read.then(onHistoryRead, () => undefined).finally(finishBootHistory);
+      } else {
+        void read.then(onHistoryRead);
+      }
     };
     if (!lockedSingleSessionMode) {
       // Re-read the selected transcript on every tab switch so the selected

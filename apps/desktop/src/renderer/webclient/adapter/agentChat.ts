@@ -65,7 +65,6 @@ import type { AdapterInfra, AdeNamespace } from "./types";
 import { UnsupportedRemoteCommandError, type CommandCallOptions } from "./infra/commandCaller";
 import { openDomainScope, type DomainScope } from "./infra/domainReads";
 import { requestFileBlob } from "./infra/fileBlob";
-import { noteChatHistorySettled, noteChatHistoryStarted } from "./infra/bootPriority";
 import { chatEventDedupKey } from "./infra/chatEventDedup";
 import { chatSessionFromRemoteSummary } from "./infra/chatSessionShape";
 import { whenReconnected } from "./infra/reconnect";
@@ -1139,7 +1138,6 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       }
       const record = asRecord(args);
       const scope = openDomainScope(infra);
-      noteChatHistoryStarted();
       const bundle = await followAndRead(stringField(record, "sessionId"), () => commands.call<AgentChatOpenBundleResult | null>(
         "chat.openBundle",
         {
@@ -1155,7 +1153,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         },
         // Its caller times the answer against its own send, so it takes no earlier one's.
         { fallback: null, retainLastRead: false, joinInFlight: false },
-      ), (result) => result?.history).finally(noteChatHistorySettled);
+      ), (result) => result?.history);
       saveChatSummary(scope, bundle?.summary);
       dropMissingChat(scope, record, bundle?.history);
       return bundle;
@@ -1163,13 +1161,10 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     getEventHistory: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getEventHistory", pin);
       const record = asRecord(args);
-      // AgentChatPane requests history when a session becomes visible. Metadata
-      // reads such as list/getSummary are also used for background rows, so this
-      // is the adapter's authoritative selected-session signal.
-      // The heavy startup reads wait for this read, and go once its answer
-      // has painted (bootPriority.ts).
+      // Foreground chat opens own the boot-priority gate as one logical open
+      // in AgentChatPane, so stale fallbacks and background maintenance reads
+      // never take priority from the active chat.
       const scope = openDomainScope(infra);
-      noteChatHistoryStarted();
       const answer = await followAndRead(stringField(record, "sessionId"), () => callLargeRead(
         "chat.getChatEventHistory",
         {
@@ -1196,7 +1191,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
           unavailable: true,
         },
         false,
-      ), (history) => history).finally(noteChatHistorySettled);
+      ), (history) => history);
       dropMissingChat(scope, record, answer);
       return answer;
     },

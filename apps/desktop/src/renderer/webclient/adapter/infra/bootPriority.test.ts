@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   noteBootCriticalRead,
-  noteChatHistorySettled,
   noteChatHistoryStarted,
   noteLeftWorkSurface,
   noteWorkDraftVisible,
@@ -113,7 +112,7 @@ describe("webclient bootPriority gate", () => {
     void deferredPrs!.then(() => resolved.add("prs.list"));
     void bgOpen.then(() => resolved.add("whenBootPriorityOpen"));
 
-    noteChatHistoryStarted();
+    const finishHistory = noteChatHistoryStarted();
     // Non-deliberate (transient) draft visibility must not preempt pending chat history.
     noteWorkDraftVisible();
     await Promise.resolve();
@@ -130,7 +129,7 @@ describe("webclient bootPriority gate", () => {
     expect(resolved.has("whenBootPriorityOpen")).toBe(false);
 
     // Full gate opens once chat history settles.
-    noteChatHistorySettled();
+    finishHistory();
     await Promise.all([deferredPrs, bgOpen]);
     expect(resolved.has("prs.list")).toBe(true);
     expect(resolved.has("whenBootPriorityOpen")).toBe(true);
@@ -249,8 +248,8 @@ describe("webclient bootPriority gate", () => {
       const staleNoChatIdle = idleQueue.shift()!;
 
       // History starts AND settles BEFORE the stale no-chat idle callback executes.
-      noteChatHistoryStarted();
-      noteChatHistorySettled();
+      const finishHistory = noteChatHistoryStarted();
+      finishHistory();
       expect(rafQueue.length).toBe(1);
 
       // Running the stale no-chat idle callback MUST NOT bypass history's two-frame paint sequence.
@@ -300,6 +299,181 @@ describe("webclient bootPriority gate", () => {
       await vi.advanceTimersByTimeAsync(8_050);
       expect(resolved2.has("prs.list")).toBe(true);
       expect(resolved2.has("whenBootPriorityOpen")).toBe(true);
+
+      // Foreground history priority races: A/B orders, stale idle, active/terminal grid
+      // incl. demotion, failure settlement, non-chat Work tab, and deliberate +New.
+      const armGate = () => {
+        resetBootPriorityForTests();
+        rafQueue.length = 0;
+        idleQueue.length = 0;
+        const hit = new Set<string>();
+        void waitForBootPriority("prs.list")!.then(() => hit.add("prs"));
+        void whenBootPriorityOpen().then(() => hit.add("bg"));
+        return hit;
+      };
+      const flushFrames = async () => {
+        while (rafQueue.length) rafQueue.shift()!();
+        while (idleQueue.length) idleQueue.shift()!();
+        await Promise.resolve();
+      };
+
+      // A/B order 1: A settles after B starts -> ignored; B settling opens gate.
+      let hit = armGate();
+      const finishA1 = noteChatHistoryStarted();
+      const finishB1 = noteChatHistoryStarted();
+      finishA1();
+      await flushFrames();
+      expect(hit.size).toBe(0);
+      finishB1();
+      await flushFrames();
+      expect(hit.has("prs") && hit.has("bg")).toBe(true);
+
+      // A/B order 2: B settles before A -> opens gate; late A settlement is a no-op.
+      hit = armGate();
+      const finishA2 = noteChatHistoryStarted();
+      const finishB2 = noteChatHistoryStarted();
+      finishB2();
+      await flushFrames();
+      expect(hit.has("prs") && hit.has("bg")).toBe(true);
+      finishA2();
+      await flushFrames();
+      expect(hit.size).toBe(2);
+
+      // Stale A idle rejected once B starts (even if B already settled before stale idle runs).
+      hit = armGate();
+      noteChatHistoryStarted()();
+      rafQueue.shift()!();
+      rafQueue.shift()!();
+      const staleAIdle = idleQueue.shift()!;
+      const finishBAfter = noteChatHistoryStarted();
+      staleAIdle();
+      await Promise.resolve();
+      expect(hit.size).toBe(0);
+      finishBAfter();
+      staleAIdle();
+      await Promise.resolve();
+      expect(hit.size).toBe(0);
+      await flushFrames();
+      expect(hit.has("prs") && hit.has("bg")).toBe(true);
+
+      // Active tile retains priority through load & paint against unfocused U;
+      // terminal focus at boot lets unfocused U hold and settle the gate.
+      hit = armGate();
+      let aFocused = true;
+      const finishActive = noteChatHistoryStarted({ active: true, isCurrent: () => aFocused });
+      noteChatHistoryStarted({ active: false, isCurrent: () => true })();
+      await flushFrames();
+      expect(hit.size).toBe(0);
+      finishActive();
+      noteChatHistoryStarted({ active: false, isCurrent: () => true });
+      await flushFrames();
+      expect(hit.has("prs")).toBe(true);
+
+      hit = armGate();
+      const endListTerminal = noteBootCriticalRead("work.listSessions");
+      const finishTerminalU = noteChatHistoryStarted({ active: false, isCurrent: () => true });
+      endListTerminal();
+      await vi.advanceTimersByTimeAsync(4_050);
+      await flushFrames();
+      expect(hit.size).toBe(0);
+      finishTerminalU();
+      await flushFrames();
+      expect(hit.has("prs") && hit.has("bg")).toBe(true);
+
+      // Demoting hung A to terminal (cleanup alone never opens) lets U (in-flight or delayed)
+      // open, unless a newer active B takes over (even before U's stale idle runs).
+      hit = armGate();
+      aFocused = true;
+      noteChatHistoryStarted({ active: true, isCurrent: () => aFocused });
+      const finishUInFlight = noteChatHistoryStarted({ active: false, isCurrent: () => true });
+      aFocused = false;
+      await flushFrames();
+      expect(hit.size).toBe(0);
+      finishUInFlight();
+      await flushFrames();
+      expect(hit.has("prs")).toBe(true);
+
+      hit = armGate();
+      aFocused = true;
+      noteChatHistoryStarted({ active: true, isCurrent: () => aFocused });
+      aFocused = false;
+      const finishUDelayed = noteChatHistoryStarted({ active: false, isCurrent: () => true });
+      await flushFrames();
+      expect(hit.size).toBe(0);
+      finishUDelayed();
+      await flushFrames();
+      expect(hit.has("prs") && hit.has("bg")).toBe(true);
+
+      // Active B supersedes U's stale idle callback and blocks any live U completion.
+      hit = armGate();
+      aFocused = true;
+      noteChatHistoryStarted({ active: true, isCurrent: () => aFocused });
+      aFocused = false;
+      noteChatHistoryStarted({ active: false, isCurrent: () => true })();
+      rafQueue.shift()!();
+      rafQueue.shift()!();
+      const staleUIdle = idleQueue.shift()!;
+      const finishBOverU = noteChatHistoryStarted({ active: true, isCurrent: () => true });
+      noteChatHistoryStarted({ active: false, isCurrent: () => true })();
+      staleUIdle();
+      await Promise.resolve();
+      expect(hit.size).toBe(0);
+      finishBOverU();
+      await flushFrames();
+      expect(hit.has("prs") && hit.has("bg")).toBe(true);
+
+      // Failures still settle via .finally: failed stale A is ignored, failed latest B opens.
+      hit = armGate();
+      const finishAFail = noteChatHistoryStarted();
+      const finishBFail = noteChatHistoryStarted();
+      await Promise.reject(new Error("A failed")).catch(() => undefined).finally(finishAFail);
+      await flushFrames();
+      expect(hit.size).toBe(0);
+      await Promise.reject(new Error("B failed")).catch(() => undefined).finally(finishBFail);
+      await flushFrames();
+      expect(hit.has("prs") && hit.has("bg")).toBe(true);
+
+      // Unmounted A on a non-chat Work tab (no newer chat): cleanup alone does not open,
+      // but actual A completion still releases remaining heavy waiters before hard cap.
+      hit = armGate();
+      aFocused = true;
+      const finishANonChat = noteChatHistoryStarted({ active: true, isCurrent: () => aFocused });
+      aFocused = false;
+      await flushFrames();
+      expect(hit.size).toBe(0);
+      finishANonChat();
+      await flushFrames();
+      expect(hit.has("prs") && hit.has("bg")).toBe(true);
+
+      // Deliberate +New while A & U are pending: cleanup + U alone do not open heavy reads,
+      // while actual A completion opens absent a newer B — and a newer active B supersedes A.
+      hit = armGate();
+      aFocused = true;
+      const finishADraft = noteChatHistoryStarted({ active: true, isCurrent: () => aFocused });
+      const finishUDraft = noteChatHistoryStarted({ active: false, isCurrent: () => true });
+      aFocused = false;
+      noteWorkDraftVisible({ deliberate: true });
+      finishUDraft();
+      await flushFrames();
+      expect(hit.size).toBe(0);
+      finishADraft();
+      await flushFrames();
+      expect(hit.has("prs") && hit.has("bg")).toBe(true);
+
+      hit = armGate();
+      aFocused = true;
+      const finishADraftSuperseded = noteChatHistoryStarted({ active: true, isCurrent: () => aFocused });
+      const finishUDraftSuperseded = noteChatHistoryStarted({ active: false, isCurrent: () => true });
+      aFocused = false;
+      noteWorkDraftVisible({ deliberate: true });
+      const finishBAfterDraft = noteChatHistoryStarted({ active: true, isCurrent: () => true });
+      finishUDraftSuperseded();
+      finishADraftSuperseded();
+      await flushFrames();
+      expect(hit.size).toBe(0);
+      finishBAfterDraft();
+      await flushFrames();
+      expect(hit.has("prs") && hit.has("bg")).toBe(true);
     } finally {
       Object.defineProperty(globalThis, "requestAnimationFrame", {
         value: originalRaf,
