@@ -152,10 +152,12 @@ async function request(
 }
 
 it("sends a log line as its event name, counts and codes, and nothing that names a person or their work", async () => {
+  // A short ASN can occur by chance in the SDK's fractional timestamp or trace ID.
+  const asn = 4_200_007_922;
   const { items } = await request(() => {
     logCloud("cloud.launch_failed", {
       userId: "user_2abc", instanceId: "abc-instance", repo: "arul28/private-repo", email: "a@person.test", message: "secret sentence",
-      machineKeyPrefix: "deadbeef", asn: 7922, issue: 42, name: "privatename", detail: { repo: "x" },
+      machineKeyPrefix: "deadbeef", asn, issue: 42, name: "privatename", detail: { repo: "x" },
       reason: "timeout", plan: "a@person.test", attempts: 3, rollback: true,
     });
     console.warn("updates.feed_failed", JSON.stringify({ code: "TimeoutError", path: "/Users/person" }));
@@ -174,7 +176,9 @@ it("sends a log line as its event name, counts and codes, and nothing that names
     ["info", "cloud.promo.paid", { worker: "ade-account-directory", milli: 500 }],
     ["info", "cloud.owner_promo_changed", { worker: "ade-account-directory", enabled: true }],
   ]);
-  expect(JSON.stringify(logs)).not.toMatch(/user_2abc|person|private|deadbeef|7922|secret/);
+  const serialized = JSON.stringify(logs);
+  expect(serialized).not.toMatch(/user_2abc|person|private|deadbeef|secret/);
+  expect(serialized).not.toContain(String(asn));
 });
 
 it("reports failed saves behind a cap once per phase, without sending any lane or account details", async () => {
