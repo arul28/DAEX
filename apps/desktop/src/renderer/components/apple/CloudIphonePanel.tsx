@@ -32,7 +32,7 @@ import { PaneMessage } from "./PaneMessage";
 import { AppleDeviceRail } from "./AppleDeviceRail";
 import { AppleDeviceStage } from "./AppleDeviceStage";
 import { AppleDeviceStatusStrip } from "./AppleDeviceStatusStrip";
-import { CloudPhoneFact, CloudPhoneStatusCard, type CloudPhoneCardAction } from "./CloudPhoneStatusCard";
+import { CloudPhoneFact, CloudPhoneStatusCard, CloudPhoneStatusRegion, type CloudPhoneCardAction } from "./CloudPhoneStatusCard";
 import { readAppleViewMode, writeAppleViewMode, type AppleViewMode } from "./appleDeviceState";
 import { useCloudPhoneFrames } from "./useCloudPhoneFrames";
 import {
@@ -422,8 +422,17 @@ function CloudPhoneCreditsFact({ minutesLeft, words }: { minutesLeft: number; wo
   return <CloudPhoneFact value={value ?? ""} after={`${unit} left`} />;
 }
 
-/** The card on top: a failure, else the phone's state, its numbers and what to do about it. */
-function CloudPhoneStrip({ control, failure = control.failure }: { control: CloudPhoneControl; failure?: unknown }) {
+/** The card on top, and the one place its changes of state are said from. */
+function CloudPhoneStrip(props: { control: CloudPhoneControl; failure?: unknown }) {
+  return (
+    <CloudPhoneStatusRegion>
+      <CloudPhoneStateCard {...props} />
+    </CloudPhoneStatusRegion>
+  );
+}
+
+/** A failure, else the phone's state, its numbers and what to do about it. */
+function CloudPhoneStateCard({ control, failure = control.failure }: { control: CloudPhoneControl; failure?: unknown }) {
   const { status, phone, stranded, minutes, words, off, busy, run, dismiss } = control;
   // A live phone this pane can't reach through its computer still costs: never without Stop.
   if (stranded) {

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { cn } from "../ui/cn";
 
 export type CloudPhoneCardAction = {
@@ -22,6 +22,23 @@ export function CloudPhoneFact({ value, before, after }: { value: string; before
       <span className="font-medium tabular-nums text-fg/85">{value}</span>
       {after ? ` ${after}` : null}
     </span>
+  );
+}
+
+const SayContext = createContext<(words: string) => void>(() => {});
+
+/**
+ * Says each card's `announce` to a screen reader. It stays mounted while the
+ * cards inside it come and go: a live region that arrives with its words
+ * already in it is often not read out.
+ */
+export function CloudPhoneStatusRegion({ children }: { children: ReactNode }) {
+  const [said, setSaid] = useState("");
+  return (
+    <SayContext.Provider value={setSaid}>
+      {children}
+      <span role="status" className="sr-only">{said}</span>
+    </SayContext.Provider>
   );
 }
 
@@ -58,9 +75,14 @@ export function CloudPhoneStatusCard({
   note?: string | null;
   /** Takes the note's place, in red. */
   error?: string | null;
-  /** The state in words, said by a screen reader when it changes. Never a number that ticks. */
+  /** The state in words, said by `CloudPhoneStatusRegion` when it changes. Never a number that ticks. */
   announce: string;
 }) {
+  const say = useContext(SayContext);
+  useEffect(() => {
+    say(announce);
+    return () => say("");
+  }, [announce, say]);
   return (
     <div
       data-apple-status-strip={tone === "warn" ? "warning" : "notice"}
@@ -105,7 +127,6 @@ export function CloudPhoneStatusCard({
           {error ?? note}
         </p>
       ) : null}
-      <span role="status" className="sr-only">{announce}</span>
     </div>
   );
 }
