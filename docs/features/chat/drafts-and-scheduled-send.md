@@ -25,8 +25,8 @@ Both live in one synced table, `prompt_stashes`.
 ## Model
 
 - `kind`: `draft` (nothing armed) or `scheduled`.
-- `status`: `draft`, `scheduled` (armed; also where a transport failure
-  returns), `sending` (claimed, in flight), `sent`, `missed` (late and the
+- `status`: `draft`, `scheduled` (armed), `sending` (claimed, in flight),
+  `sent`, `missed` (late and the
   policy refused), `blocked` (needs the user: target gone, plain shell, images
   on a CLI target), `cancelled`.
 - **Target is explicit.** `targetKind: "existing"` + `targetSessionId`, or
@@ -47,8 +47,11 @@ Both live in one synced table, `prompt_stashes`.
 ## Retention
 
 Count-based: newest 20 plain drafts (`MAX_DRAFTS`) and newest 50 finished sends
-(`MAX_SCHEDULED_DRAFTS`). `scheduled`, `sending` and `blocked` rows are never
-pruned. The prune is a `DELETE … WHERE id IN (SELECT … LIMIT -1 OFFSET N)`, safe
+(`MAX_SCHEDULED_DRAFTS`). Scheduled rows with status `scheduled`, `sending` or
+`blocked` stay out of the finished count. During **Send now**, the same
+runtime also skips deleting the active row without evicting another in its
+place. The next cleanup checks it again.
+The prune is a `DELETE … WHERE id IN (SELECT … LIMIT -1 OFFSET N)`, safe
 on a partly converged replica. `createdAt` is a hybrid stamp (wall clock, or
 1 ms past the newest row seen), so a local draft stays on top despite clock
 skew. Live drafts protect their images from the temp-attachment sweep
@@ -60,6 +63,21 @@ Restoring a draft into a composer is `claimDraft`: read and delete in one
 SQLite connection; only the caller whose delete removed the row fills a
 composer. This stops the sequential two-machine case. Two simultaneous clicks
 on two machines are settled by CRR convergence afterwards.
+
+## Concurrent edits and sends
+
+The desktop and web clients pass the draft's observed `expectedStatus` and
+`expectedUpdatedAt` to `chat.updateDraft` and `chat.sendDraftNow`. The version
+is `updatedAt`, falling back to `createdAt`. A changed version or status
+stops the operation. Sending or scheduling a `sent` row again requires both
+its current version and an explicit `expectedStatus` of `sent`. Older hosts
+can ignore these checks.
+
+**Send now** advances the version before dispatch. An armed send takes the
+same `sending` claim as the scheduler. Other rows keep their previous status
+until delivery finishes, so a restart cannot turn them into scheduled sends.
+A lock in the runtime protects the row against competing sends, edits, opens
+and deletes. Separate machines can still act on the same version before sync.
 
 ## Delivery
 
@@ -81,17 +99,21 @@ on two machines are settled by CRR convergence afterwards.
      (`deliverWakeToSession`); mid-turn → retry; images or a plain shell →
      `blocked`.
 
-`DraftDeliveryUnsupportedError` → `blocked`. Any other throw is transport →
-the row stays `scheduled` and retries. `skipped` means another pass owns it and
-is never written back. `chat.sendDraftNow` runs the same path with fire time
-now and does not unarm the row first.
+`DraftDeliveryUnsupportedError` leads to `blocked`. The automatic scheduler
+retries transport failures. A `skipped` result means another pass owns the
+row. **Send now** overrides the clock and preserves the existing schedule
+on a temporary hold before dispatch. If the runtime cannot tell whether a
+manual send reached the chat, it marks the row `blocked`. Check the chat
+before trying again.
 
 ## Scheduler
 
 `createDraftScheduler` keeps no state; each tick re-reads due rows. It wakes at
 the soonest fire time, sweeps every 5 min (rows synced from another machine),
-retries after 60 s, and delivers overdue rows on start. Exactly-once per
-runtime: only the runtime whose `scheduled` → `sending` flip matched delivers.
+retries after 60 s, and delivers overdue rows on start. Immediately before
+dispatch, it checks that the listed version is still due and changes
+`scheduled` to `sending` atomically. An edit while another message goes out
+leaves the new version for a later pass.
 `releaseStaleSendingDrafts` returns rows stuck `sending` for 10 min to the
 queue on start.
 
@@ -121,6 +143,10 @@ actions; there is no `daex sends`. A schedule needs `--target <session>` or
 `--new-chat --lane <lane> --provider … --model …`; `--in 90m` or `--at <iso>`
 (offset or `Z` required); `--if-late`, `--grace`, `--machine`, `--permission`,
 `--thinking`. See `daex drafts --help`.
+
+Each `daex drafts now <id>` invocation reads the current version first.
+Running it again after a lost reply can resend an already delivered message.
+Check the target chat before repeating the command.
 
 ## iOS
 
