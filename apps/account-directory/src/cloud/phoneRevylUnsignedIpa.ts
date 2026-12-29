@@ -13,6 +13,7 @@
  */
 
 import { fail, json } from "./http";
+import { buildBundleId, buildDownloadLink } from "./phoneArtifacts";
 import {
   SCRIPT_START,
   buildCaches,
@@ -195,15 +196,11 @@ export async function routeRevylBuildDownloadUrl(
   if (build.status !== 200 || build.body?.app_id !== app) {
     return fail("build_not_found", "That build isn't one of this account's.", 404);
   }
-  const downloadUrl = typeof build.body?.download_url === "string" && build.body.download_url.startsWith("https://")
-    ? build.body.download_url
-    : null;
+  const downloadUrl = buildDownloadLink(build.body);
   if (!downloadUrl) {
     return fail("phone_unavailable", "The finished build has no downloadable .ipa artifact.", 502);
   }
-  const bundleId = typeof (build.body?.metadata as { bundle_id?: unknown } | undefined)?.bundle_id === "string"
-    ? (build.body!.metadata as { bundle_id: string }).bundle_id
-    : typeof build.body?.package_id === "string" ? build.body.package_id : null;
+  const bundleId = buildBundleId(build.body);
   return json({
     version_id: version,
     download_url: downloadUrl,

@@ -145,6 +145,8 @@ export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerToken
   POSTHOG_HOST?: string;
   /** Saved chats: sealed transcript parts. Created at rollout; missing answers 503. */
   CLOUD_CHATS?: R2Bucket;
+  /** Expo Go for cloud iPhones (`phoneExpoGo.ts`), and no account's data. Created at rollout; missing means the server offers none. */
+  EXPO_GO?: R2Bucket;
   /** 32 random bytes, base64. Seals each user's chat key. Required for saved chats. */
   CLOUD_CHAT_MASTER_KEY?: string;
   /** `production` only in the deployed config (`sentry.ts`). */

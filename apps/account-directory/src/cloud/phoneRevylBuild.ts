@@ -5,8 +5,10 @@
  * Xcode image ADE picks, with the project's dependency caches.
  */
 
-import { CLOUD_PHONE_CHAT_ID_PATTERN, CLOUD_PHONE_NATIVE_LOCKFILES, CLOUD_PHONE_NODE_LOCKFILES, CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS } from "./contract";
+import { cloudPhoneDevClientScheme, CLOUD_PHONE_CHAT_ID_PATTERN, CLOUD_PHONE_NATIVE_LOCKFILES, CLOUD_PHONE_NODE_LOCKFILES, CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS } from "./contract";
 import { fail, json } from "./http";
+import { buildCacheIdentity, hasReleaseShell, holdIdentity, lookupBuild, recordBuild, type BuildCacheIdentity } from "./phoneBuildCache";
+import { SKIP_WHEN_REPACKED, repackSteps, saveShellSteps, shellCache } from "./phoneExpoRepack";
 import { reportProviderFailure, type RevylStep } from "../operationalFailures";
 import { SLOW_REQUEST_TIMEOUT_MS, UUID, callParts, knownWorkspace, revylErrorOf, stringArg, workspaceApp, workspaceJson, workspaceOf, type RevylAnswer, type WorkspaceRow } from "./phoneRevylWorkspace";
 import { sha256Hex } from "../../../worker-common/src/crypto";
@@ -152,6 +154,13 @@ export type RevylBuildInput = {
    * (`expoSteps`).
    */
   expo: boolean;
+  /**
+   * An Expo app's Debug build that opens the dev server on the person's
+   * machine (`expo-dev-client`). An app without the package gets it on the
+   * runner alone (`devClientInstallSteps`), and every one gets a URL scheme
+   * that the brain knows (`devClientSchemeSteps`).
+   */
+  devClient?: boolean;
   /** Revyl's Xcode image (`revylBuildImage`). */
   image: string;
   /** The project's cache name (`CACHE_KEY`), so two projects of one account never trade dependency folders. */
@@ -370,10 +379,11 @@ export function xcodebuildWithMetalSteps(again: string, onFailure = ""): string[
  * a Swift package) fetches it, time-bound, and builds once more, so a project
  * without Metal never pays for the download.
  */
-function buildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean" | "expo">): string {
+function buildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean" | "expo">, { repacked = false, keepShell = false }: { repacked?: boolean; keepShell?: boolean } = {}): string {
   return [
     ...SCRIPT_START,
-    ...projectSteps(input),
+    ...(repacked ? SKIP_WHEN_REPACKED : []),
+    ...projectSteps(input, { installed: repacked }),
     "echo \"DAEX: building $SCHEME (" + input.configuration + ")\"",
     "mkdir -p \"$ROOT/build\"",
     "LOG=\"$ROOT/build/ade-xcodebuild.log\"",
@@ -385,6 +395,7 @@ function buildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configura
     // Simulator-only speed flags: disable index store and skip dSYM generation (never used on release/device builds).
     `ade_xcodebuild() { if xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$ROOT/build" ARCHS=arm64 CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf $CLEAN build; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
     ...xcodebuildWithMetalSteps("building"),
+    ...(keepShell ? saveShellSteps(input.configuration) : []),
   ].join("\n");
 }
 
@@ -414,7 +425,7 @@ function foldersUp(folder: string): string[] {
   return up;
 }
 
-export function buildCaches(input: Pick<RevylBuildInput, "sub" | "cacheKey" | "lockfiles" | "expo">): BuildCache[] {
+export function buildCaches(input: Pick<RevylBuildInput, "sub" | "cacheKey" | "lockfiles" | "expo"> & { devClient?: boolean }): BuildCache[] {
   const { folder } = buildFolderOf(input.sub);
   const inFolder = (file: string): boolean => folder === "." || file.startsWith(`${folder}/`);
   const resolved = input.lockfiles.filter((file) => /(^|\/)Package\.resolved$/.test(file) && inFolder(file));
@@ -423,12 +434,14 @@ export function buildCaches(input: Pick<RevylBuildInput, "sub" | "cacheKey" | "l
   ];
   const cocoapodsCache = "~/Library/Caches/CocoaPods";
   if (input.expo) {
+    // The runner may add `expo-dev-client` to a dev client's packages and pods: they stay apart, so no Release build finds it there.
+    const project = input.devClient ? `${input.cacheKey}-dev` : input.cacheKey;
     // The lockfile the build installs by (`expoSteps`): the nearest, from the app's folder up to the upload's top.
     const lock = foldersUp(folder).flatMap((dir) => NODE_LOCKFILES.map((file) => ({ dir, file: inFolderPath(dir, file) }))).find(({ file }) => input.lockfiles.includes(file));
     const modules = [...new Set([inFolderPath(folder, "node_modules"), ...(lock ? [inFolderPath(lock.dir, "node_modules")] : [])])];
     caches.push(
-      { key: `node-${input.cacheKey}`, paths: modules, ...(lock ? { hash: [lock.file] } : {}) },
-      { key: `pods-${input.cacheKey}`, paths: [inFolderPath(folder, "ios/Pods"), cocoapodsCache], hash: [inFolderPath(folder, "ios/Podfile.lock"), inFolderPath(folder, "ios/Podfile")] },
+      { key: `node-${project}`, paths: modules, ...(lock ? { hash: [lock.file] } : {}) },
+      { key: `pods-${project}`, paths: [inFolderPath(folder, "ios/Pods"), cocoapodsCache], hash: [inFolderPath(folder, "ios/Podfile.lock"), inFolderPath(folder, "ios/Podfile")] },
     );
     return caches;
   }
@@ -480,13 +493,49 @@ function expoDirectorySteps(folder: string, startedInSubdir: boolean): string[] 
   ];
 }
 
-/** `setup_steps` command for an Expo project: installs packages before Revyl's fingerprint step. */
-function expoSetupCommand(sub: string, startedInSubdir: boolean): string {
+/**
+ * `expo-dev-client` for a dev client build whose app has none, on the runner
+ * alone: the person's project never changes. The version is the one the
+ * installed Expo SDK names. Its native code needs a generated `ios/`: a
+ * committed one was made without it, so that build stops here (the brain says
+ * so before it uploads anything).
+ */
+function devClientInstallSteps(): string[] {
+  return [
+    "if ! node -e \"require.resolve('expo-dev-client/package.json')\" >/dev/null 2>&1; then",
+    "  if [ -n \"$(find ios -maxdepth 1 -name '*.xcodeproj' 2>/dev/null | head -n 1)\" ]; then echo 'error: This app has a committed ios/ folder without expo-dev-client. Run npx expo install expo-dev-client in the project and commit the change, or build with --configuration Release.' >&2; exit 66; fi",
+    "  DC=$(node -p \"require('expo/bundledNativeModules.json')['expo-dev-client'] || ''\" 2>/dev/null || true)",
+    "  if [ -z \"$DC\" ]; then echo 'error: The Expo SDK of this app names no expo-dev-client version. Run npx expo install expo-dev-client in the project, or build with --configuration Release.' >&2; exit 66; fi",
+    '  echo "DAEX: adding expo-dev-client@$DC on the build runner only."',
+    '  case "$PM" in bun) ade_run bun add "expo-dev-client@$DC" ;; pnpm) ade_run pnpm add "expo-dev-client@$DC" ;; yarn) if [ -f "$LOCKDIR/.yarnrc.yml" ]; then ade_run corepack yarn add "expo-dev-client@$DC"; else ade_run yarn add "expo-dev-client@$DC"; fi ;; *) npm install "expo-dev-client@$DC" --no-audit --no-fund ;; esac',
+    "  node -e \"require.resolve('expo-dev-client/package.json')\"",
+    "fi",
+  ];
+}
+
+/** The dev client's own URL scheme in the built app, first of its schemes, and the app signed again: a changed `Info.plist` breaks the signature. */
+function devClientSchemeSteps(input: Pick<RevylBuildInput, "cacheKey" | "configuration">): string[] {
+  const scheme = shellQuote(cloudPhoneDevClientScheme(input.cacheKey));
+  return [
+    "PB=/usr/libexec/PlistBuddy",
+    `find "$ROOT/build/Build/Products/${input.configuration}-iphonesimulator" -maxdepth 1 -name '*.app' | while IFS= read -r A; do`,
+    '  I="$A/Info.plist"',
+    `  if "$PB" -c 'Print :CFBundleURLTypes' "$I" 2>/dev/null | grep -qF -- ${scheme}; then continue; fi`,
+    "  \"$PB\" -c 'Print :CFBundleURLTypes' \"$I\" >/dev/null 2>&1 || \"$PB\" -c 'Add :CFBundleURLTypes array' \"$I\"",
+    `  "$PB" -c 'Add :CFBundleURLTypes:0 dict' -c 'Add :CFBundleURLTypes:0:CFBundleURLSchemes array' -c 'Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string '${scheme} "$I"`,
+    '  codesign --force --sign - --timestamp=none --preserve-metadata=identifier,entitlements,flags "$A"',
+    "done",
+  ];
+}
+
+/** `setup_steps` command for an Expo project: installs packages (and a dev client's own) before Revyl's fingerprint step. */
+function expoSetupCommand(sub: string, startedInSubdir: boolean, devClient = false): string {
   const { folder } = buildFolderOf(sub);
   return [
     ...SCRIPT_START,
     ...expoDirectorySteps(folder, startedInSubdir),
     ...expoInstallSteps(),
+    ...(devClient ? devClientInstallSteps() : []),
   ].join("\n");
 }
 
@@ -501,7 +550,7 @@ export function expoPackagesCommand(sub: string, hidden: string): string {
 }
 
 /** `build_steps` command for an Expo project after `setup_steps` and Revyl's fingerprint check. */
-function expoBuildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean">, startedInSubdir: boolean): string {
+function expoBuildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean" | "devClient" | "cacheKey">, startedInSubdir: boolean): string {
   const { folder } = buildFolderOf(input.sub);
   const defaultScheme = "if [ -z \"$SCHEME\" ]; then if [ -n \"$WS\" ]; then SCHEME=$(basename \"$WS\" .xcworkspace); else SCHEME=$(basename \"$PJ\" .xcodeproj); fi; fi";
   return [
@@ -520,6 +569,7 @@ function expoBuildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "confi
     // Simulator-only speed flags: disable index store and skip dSYM generation (never used on release/device builds).
     `ade_xcodebuild() { if xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$ROOT/build" ARCHS=arm64 CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf $CLEAN build; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
     ...xcodebuildWithMetalSteps("building"),
+    ...(input.devClient ? devClientSchemeSteps(input) : []),
   ].join("\n");
 }
 
@@ -531,19 +581,31 @@ function expoBuildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "confi
  * is enabled ONLY for Expo Debug builds (which load JavaScript from Metro at runtime).
  * Expo Release builds embed the JS bundle during `xcodebuild`, so skipping `build_steps`
  * on a native-only fingerprint match would install stale JavaScript.
+ *
+ * `shell`: an Expo Release build whose native code the brain named. It keeps
+ * its app for the next one (`saveShellSteps`), and with `ready` (one was kept)
+ * it takes the new JavaScript into that app first (`repackSteps`). The compile
+ * stays the last run step, where the brain reads a failed build's errors.
  */
-export function revylRecipe(app: string, input: RevylBuildInput): Record<string, unknown> {
+export function revylRecipe(app: string, input: RevylBuildInput, shell: { identity: string; native: string; ready: boolean } | null = null): Record<string, unknown> {
   const { folder } = buildFolderOf(input.sub);
   const allowNativeFingerprintReuse = !input.prebuilt && input.expo && input.configuration === "Debug";
   const startedInSubdir = allowNativeFingerprintReuse && folder !== ".";
   const setupSteps = allowNativeFingerprintReuse
-    ? [{ name: "Install packages", command: expoSetupCommand(input.sub, startedInSubdir), type: "run" }]
+    ? [{ name: "Install packages", command: expoSetupCommand(input.sub, startedInSubdir, input.devClient), type: "run" }]
     : undefined;
-  const buildSteps = [input.prebuilt
-    ? { name: "Hand back the app", command: "set -eu\nls -d ./*.app", type: "run" }
+  const repack = Boolean(shell?.ready);
+  const buildSteps = input.prebuilt
+    ? [{ name: "Hand back the app", command: "set -eu\nls -d ./*.app", type: "run" }]
     : allowNativeFingerprintReuse
-      ? { name: "Build the app", command: expoBuildCommand(input, startedInSubdir), type: "run" }
-      : { name: "Build the app", command: buildCommand(input), type: "run" }];
+      ? [{ name: "Build the app", command: expoBuildCommand(input, startedInSubdir), type: "run" }]
+      : [
+          ...(repack ? [
+            { name: "Install packages", command: expoSetupCommand(input.sub, false), type: "run" },
+            { name: "Bundle the JavaScript", command: repackCommand(input), type: "run" },
+          ] : []),
+          { name: "Build the app", command: buildCommand(input, { repacked: repack, keepShell: shell != null }), type: "run" },
+        ];
   return {
     app_id: app,
     artifacts: [{ name: "app", path: input.prebuilt ? "*.app" : `build/Build/Products/${input.configuration}-iphonesimulator/*.app`, type: "app" }],
@@ -555,8 +617,18 @@ export function revylRecipe(app: string, input: RevylBuildInput): Record<string,
     image: input.image,
     ...(allowNativeFingerprintReuse && folder !== "." ? { source_subdir: folder } : {}),
     // Clean builds bypass path caches and fingerprint reuse (`clean_build: true` in `startOnRunner`).
-    ...(input.prebuilt || input.clean ? {} : { caches: buildCaches(input) }),
+    ...(input.prebuilt || input.clean ? {} : { caches: [...buildCaches(input), ...(shell ? [shellCache(shell.identity, shell.native)] : [])] }),
   };
+}
+
+/** The repack as a step of its own, from the app's folder (`phoneExpoRepack.ts`). */
+function repackCommand(input: Pick<RevylBuildInput, "sub" | "configuration">): string {
+  return [
+    ...SCRIPT_START,
+    ...expoDirectorySteps(buildFolderOf(input.sub).folder, false),
+    'APP="$APP_DIR"',
+    ...repackSteps(input.configuration),
+  ].join("\n");
 }
 
 /* ---- Builds: the account's, with or without a phone (`cloud_phone_builds`) ---- */
@@ -603,6 +675,10 @@ function reportBuildFailure(userId: string, end: RevylBuildEnd, body: Record<str
   reportCloudFailure(`cloud.phone_${release ? "release" : "build"}_failed.${reason}`, { userId, reason, step: end.route }, "cloud-builds", { seconds: end.seconds });
 }
 
+/** The account's claim for `job` that a status read still has work for: the open one, or an ended one whose build is not on record yet (`recordBuild`). */
+const unsettledBuildOf = (env: Pick<CloudEnv, "DB">, userId: string, job: string): Promise<PhoneBuildRow | null> =>
+  env.DB.prepare("select * from cloud_phone_builds where user_id = ? and job = ? and (ended_at is null or cache_key is not null) order by ended_at is not null limit 1").bind(userId, job).first<PhoneBuildRow>();
+
 /** The account's open claim for `job`, or null: ended already, or another account's. */
 const openBuildOf = (env: Pick<CloudEnv, "DB">, userId: string, job: string): Promise<PhoneBuildRow | null> =>
   env.DB.prepare("select * from cloud_phone_builds where user_id = ? and job = ? and ended_at is null").bind(userId, job).first<PhoneBuildRow>();
@@ -620,6 +696,7 @@ async function endBuild(env: CloudEnv, workspace: WorkspaceRow, row: PhoneBuildR
   const outcome = gone ? "gone" : String(answer.body?.status ?? "ended").toLowerCase().slice(0, 40);
   const seconds = buildSecondsOf(gone ? null : answer.body, row, now);
   if (!(await settleBuildAtEnd(env, row, gone ? null : answer.body, { outcome, costSeconds: seconds }, now))) return null;
+  await recordBuild(env, workspace, row, gone ? null : answer.body, now);
   // A release's App Store Connect key leaves Revyl as its build ends (`dropEndedReleaseSecrets` retries a failure).
   if (row.secret_ref && await deleteReleaseSecret(env, workspace, row.secret_ref)) {
     await env.DB.prepare("update cloud_phone_builds set secret_ref = null where id = ?").bind(row.id).run();
@@ -786,10 +863,9 @@ export async function claimBuild(env: CloudEnv, workspace: WorkspaceRow, claim: 
 }
 
 /** A source build's choices from the brain's arguments (`parseSourceBuild`): `configuration` is null when it named none. */
-export type SourceBuild = Pick<RevylBuildInput, "sub" | "scheme" | "clean" | "prebuilt" | "expo" | "image" | "cacheKey" | "lockfiles"> & {
-  sourceKey: string;
-  configuration: string | null;
-};
+export type SourceBuild = BuildChoices & { sourceKey: string };
+/** The same with no source uploaded yet (`build.lookup`). */
+export type BuildChoices = Pick<RevylBuildInput, "sub" | "scheme" | "clean" | "prebuilt" | "expo" | "devClient" | "image" | "cacheKey" | "lockfiles"> & { configuration: string | null };
 
 /**
  * Whether an upload's key is this app's: `…/build-sources/<app>/…`, or with the
@@ -816,6 +892,12 @@ export async function parseSourceBuild(env: CloudEnv, app: string | null, args: 
   const sourceKey = stringArg(args.source_key);
   // Only a source this workspace's app uploaded to.
   if (!sourceKey || !isSourceOf(sourceKey, app) || sourceKey.length > 500) return fail("bad_request", "source_key is the key build.upload_url answered.", 400);
+  const choices = await parseBuildChoices(env, args);
+  return choices instanceof Response ? choices : { ...choices, sourceKey };
+}
+
+/** `parseSourceBuild` without the source: what a build of it would be. */
+export async function parseBuildChoices(env: CloudEnv, args: Record<string, unknown>): Promise<BuildChoices | Response> {
   const sub = stringArg(args.path) ?? ".";
   if (sub !== "." && !SUB_PATH.test(sub)) return fail("bad_request", "path is a folder inside the project.", 400);
   const scheme = stringArg(args.scheme);
@@ -830,18 +912,39 @@ export async function parseSourceBuild(env: CloudEnv, app: string | null, args: 
     ? args.lockfiles.filter((file): file is string => typeof file === "string" && SUB_PATH.test(file) && isLockfile(file)).slice(0, 20)
     : [];
   const prebuilt = args.prebuilt === true;
+  const expo = !prebuilt && args.expo === true;
+  const configuration = typeof args.configuration === "string" && BUILD_CONFIGURATION.test(args.configuration) ? args.configuration : null;
+  if (args.dev_client === true && (!expo || configuration !== "Debug")) return fail("bad_request", "dev_client is for an Expo app's Debug build.", 400);
   return {
-    sourceKey,
     sub,
     scheme,
-    configuration: typeof args.configuration === "string" && BUILD_CONFIGURATION.test(args.configuration) ? args.configuration : null,
+    configuration,
     clean: args.clean === true,
     prebuilt,
-    expo: !prebuilt && args.expo === true,
+    expo,
+    devClient: args.dev_client === true,
     image,
     cacheKey,
     lockfiles,
   };
+}
+
+/**
+ * The configuration a build runs when it names none. An Expo app builds Release: a Debug build loads its JavaScript
+ * from a dev server on the person's machine, which a cloud iPhone reaches only through `daex expo preview`, while
+ * Release has it inside the app.
+ */
+const configurationOf = (build: Pick<BuildChoices, "configuration" | "expo">): string => build.configuration ?? (build.expo ? "Release" : "Debug");
+
+/** `build.lookup`: a finished build that stands in for the one `build.start` would run with the same arguments. It spends nothing and starts nothing. */
+export async function routeBuildLookup(env: CloudEnv, userId: string, args: Record<string, unknown>, now: number): Promise<Response> {
+  const build = await parseBuildChoices(env, args);
+  if (build instanceof Response) return build;
+  const identity = build.clean ? null : await buildCacheIdentity(build, configurationOf(build), args);
+  const found = await lookupBuild(env, identity ? await knownWorkspace(env, userId) : null, identity, now);
+  if (found === "unread") return fail("phone_unavailable", "The cloud iPhone couldn't read the build right now. Try again in a moment.", 502);
+  if (identity) logCloud("cloud.phone_build_lookup", { userId, match: found.match, configuration: identity.configuration, expo: build.expo });
+  return json(found);
 }
 
 /** Revyl's sentence for a refused start, with what it may repeat of the request taken out: quoted words, paths, addresses and ids. */
@@ -972,8 +1075,10 @@ export async function routeRevylBuild(
     if (!workspace) return fail("build_not_found", "That build isn't one of this account's.", 404);
     const answer = await workspaceJson(env, workspace, "GET", `/apps/remote/${encodeURIComponent(job)}/${action === "build.status" ? "status" : "logs"}`, { query });
     // A finished build (whichever way) frees the account for the next one: only its own claim.
-    const row = action === "build.status" ? await openBuildOf(env, userId, job) : null;
-    if (row && buildEnded(answer)) {
+    const row = action === "build.status" ? await unsettledBuildOf(env, userId, job) : null;
+    if (row?.ended_at != null) {
+      if (answer.status === 200 && buildEnded(answer)) await recordBuild(env, workspace, row, answer.body, now);
+    } else if (row && buildEnded(answer)) {
       const ended = await endBuild(env, workspace, row, answer, now);
       if (ended) await onEnded(ended, job);
     } else if (row && answer.status === 200) {
@@ -1038,12 +1143,10 @@ export async function routeRevylBuild(
     if (claimed !== "stale") claim = claimed.id;
   }
   if (!claim) return fail("phone_starting", "Your DAEX Cloud iPhone is changing right now. Try again in a moment.", 409);
-  const recipe = revylRecipe(app, {
-    ...build,
-    // An Expo app builds Release unless asked: a Debug build loads its JavaScript from a dev server on the person's
-    // machine, which a cloud iPhone can't reach, while Release bundles it into the app.
-    configuration: build.configuration ?? (build.expo ? "Release" : "Debug"),
-  });
+  const configuration = configurationOf(build);
+  const identity = await buildCacheIdentity(build, configuration, args);
+  const recipe = revylRecipe(app, { ...build, configuration }, await shellOf(env, userId, build, identity, now));
+  if (identity) await holdIdentity(env, claim, recordedIdentity(build, identity));
   const started = await startOnRunner(env, workspace, claim, recipe, build.sourceKey, {
     clean: build.clean,
     timeoutSeconds: maxSeconds,
@@ -1051,10 +1154,20 @@ export async function routeRevylBuild(
   if (started.refused) await unclaimBuild(env, claim);
   if (started.refused || started.reused) await onUnused?.();
   const { answer } = started;
-  logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image: build.image, expo: build.expo });
+  logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image: build.image, expo: build.expo, devClient: build.devClient });
   // `ade_build_id`: the build where a phone's id is asked for (its chat's ad card), while no phone is up.
   return json(answer.status < 300 ? { ...(answer.body ?? {}), ade_build_id: buildPhoneId(claim) } : answer.body ?? {}, answer.status);
 }
+
+/** The Release shell a build may use and leaves behind (`revylRecipe`). A clean build uses none, and no cache keeps its own. */
+async function shellOf(env: CloudEnv, userId: string, build: BuildChoices, identity: BuildCacheIdentity | null, now: number): Promise<{ identity: string; native: string; ready: boolean } | null> {
+  if (build.clean || !build.expo || !identity?.native || identity.configuration !== "Release") return null;
+  return { identity: identity.cacheKey, native: identity.native, ready: await hasReleaseShell(env, userId, identity, now) };
+}
+
+/** A clean Release build leaves no shell, so it is on record by its source alone. */
+const recordedIdentity = (build: BuildChoices, identity: BuildCacheIdentity): BuildCacheIdentity =>
+  build.clean && identity.configuration === "Release" ? { ...identity, native: null } : identity;
 
 /** An app's content digest from the brain (`appDigest`): sha-256, hex. */
 const APP_DIGEST = /^[0-9a-f]{64}$/;

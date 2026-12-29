@@ -154,6 +154,7 @@ import { afterComputerDeleted, afterDeleteOptionsFor, deleteSavedDataWithCompute
 import { prepareStopBackupReportId } from "./cron";
 import { freeCapRefuses } from "./costReport";
 import { ACCOUNT_BLOCKED_MESSAGE, accountBlocked, isCloudBlocked, isCloudBlockedForRequest, newWorkRefusal } from "./blocks";
+import { handleExpoGoFile, isExpoGoFileRequest } from "./phoneExpoGo";
 import { enforcePhoneAllowance, handleNomacWebhook, handlePhoneViewer, isNomacWebhookRequest, isPhoneViewerRequest, routePhone } from "./phones";
 import { enforceBlockAfterCreate, handleCloudOwnerRequest, isCloudOwnerRequest } from "./safety";
 import { INSTANCE_LIST_TTL_S, keepInstanceList } from "./instanceListCache";
@@ -3922,6 +3923,8 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   if (isNomacWebhookRequest(path, request.method)) return handleNomacWebhook(request, env, Date.now(), waitUntil);
   // The phone viewer page is static: the view link's `#` part (never sent here) names the phone.
   if (isPhoneViewerRequest(path, request.method)) return handlePhoneViewer();
+  // Expo Go for a phone to download: the link's own signature is the proof, never an account token.
+  if (isExpoGoFileRequest(path, request.method)) return handleExpoGoFile(request, env, Date.now());
   // The provider's status webhook: its Standard Webhooks signature is the proof, never an account token.
   if (isAgent37WebhookRequest(path, request.method)) return handleAgent37Webhook(request, env, Date.now(), { provider: providerFor(env), waitUntil });
   // Photon's events for people texting their scout: its Standard Webhooks signature is the proof.

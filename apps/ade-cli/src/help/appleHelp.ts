@@ -1633,10 +1633,16 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   xcodebuild into the lane's cache, then launch against the same Metro.
   No Expo account is needed for either route.
 
-  Use daex expo preview --machine cloud to run Expo Go with Fast Refresh on
-  the DAEX Cloud iPhone. Install dependencies first. If the app needs its
-  own iOS build, run daex apple launch --machine cloud --configuration Release
-  (every plan; the build uses the phone's credits a minute, then the phone does).
+  Use daex expo preview --machine cloud for Fast Refresh on the DAEX Cloud
+  iPhone. Install dependencies first. It opens Expo Go when the app runs there.
+  An app with its own native code is compiled once as a Debug build with a dev
+  client (the build uses the phone's credits a minute, on every plan). Later
+  previews use that build again until the native code changes, on every
+  computer of the account. DAEX adds expo-dev-client only on the build runner,
+  never in your project: an app with a committed ios/ folder must have it.
+  --build always opens the app's own build; --expo-go never compiles.
+  daex apple launch --machine cloud --configuration Release runs the Release
+  build with no dev server (--clean uses no earlier build).
   Use daex expo status --machine cloud to see the preview and its tunnel.
   Use daex expo stop --machine cloud to close Metro and the tunnel.
 

@@ -65,6 +65,13 @@ export type PhoneBuildRow = {
   /** The end it gave each of `phone_cap_phones` live phones under the person's daily cap (`claimBuild`). */
   phone_cap_at: number | null;
   phone_cap_phones: number | null;
+  /** What a simulator build is recorded as when it works (`phoneBuildCache.ts`, migration 0171). `cache_key` is null once it is, and for a build that is never kept. */
+  cache_key: string | null;
+  source_fingerprint: string | null;
+  native_fingerprint: string | null;
+  cache_configuration: string | null;
+  cache_image: string | null;
+  recipe_version: number | null;
 };
 
 const secondsSince = (from: number, now: number): number => Math.ceil(Math.max(0, now - from) / 1000);
