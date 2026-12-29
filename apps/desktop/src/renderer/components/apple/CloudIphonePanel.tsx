@@ -25,6 +25,7 @@ import { noteDeviceInput } from "../device/deviceInputSignal";
 import { RecordingPill } from "../shared/RecordingReceipt";
 import { WorkToolPreviewControls } from "../terminals/workToolPreviewControls";
 import { Button } from "../ui/Button";
+import { cn } from "../ui/cn";
 import { AppleDeviceConfirmBar } from "./AppleDeviceConfirmBar";
 import { AppleDeviceLoadingCard } from "./AppleDeviceLoadingCard";
 import { PaneMessage } from "./PaneMessage";
@@ -51,13 +52,12 @@ import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 /*
  * The ADE Cloud iPhone in the tools pane (`ios@cloud`).
  *
- * The phone runs at NoMac; the chat's brain starts it and reads it
- * (`cloud_phone`, always on the chat's machine: `pin`). This panel shows it two
- * ways, both from the same picture, in the same pane as a Mac's simulator:
- * the 3D body or the flat screen, with the shared rail and strips. The
- * picture comes from NoMac's control page painted offscreen in the desktop's
- * main process (`useCloudPhoneFrames`). ADE Web has no main process to paint
- * it, so its pane (no rail) shows the link in a flat iframe instead.
+ * The chat's brain starts the phone and reads it (`cloud_phone`, always on the
+ * chat's machine: `pin`). This panel shows it two ways, both from the same
+ * picture, in the same pane as a Mac's simulator: the 3D body or the flat
+ * screen, with the shared rail and strips. `useCloudPhoneFrames` says where
+ * the picture comes from. DAEX Web has no main process and no direct stream,
+ * so its pane (no rail) shows the link in a flat iframe instead.
  *
  * While the phone runs the pane reads it every 30 s: the picture says when it
  * ends, but the idle countdown needs the brain's last call (an agent working
@@ -219,7 +219,12 @@ async function readAccountPhone(): Promise<{ id: string } | null | "unread"> {
  * expires; a failed fetch is tried again after 10 s. Not fetched while the pane
  * is hidden: it waits until the pane shows.
  */
-function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | null, hidden: boolean): { link: CloudPhoneView | null; error: string | null } {
+function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | null, hidden: boolean): {
+  link: CloudPhoneView | null;
+  error: string | null;
+  /** Fetch a new link for the same phone now, at most once every 10 s. */
+  renew: () => void;
+} {
   const [link, setLink] = useState<CloudPhoneView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const pinRef = useRef(pin);
@@ -228,6 +233,7 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
   hiddenRef.current = hidden;
   /** Wakes a fetch deferred while the pane was hidden when it shows again. */
   const wakeRef = useRef<(() => void) | null>(null);
+  const renewRef = useRef<(() => void) | null>(null);
   const pinKey = pin?.key ?? null;
   useEffect(() => {
     setLink(null);
@@ -236,6 +242,7 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
     let cancelled = false;
     let inFlight = false;
     let waitingForVisibility = false;
+    let lastFetchAt = 0;
     let timer: number | undefined;
     const clearTimer = () => {
       if (timer !== undefined) window.clearTimeout(timer);
@@ -251,6 +258,7 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
       }
       waitingForVisibility = false;
       inFlight = true;
+      lastFetchAt = Date.now();
       void window.ade?.cloudPhone?.view({ control: true }, pinRef.current).then((next) => {
         inFlight = false;
         if (cancelled) return;
@@ -268,10 +276,16 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
     wakeRef.current = () => {
       if (waitingForVisibility) fetchLink();
     };
+    renewRef.current = () => {
+      if (inFlight || waitingForVisibility) return;
+      clearTimer();
+      timer = window.setTimeout(fetchLink, Math.max(0, lastFetchAt + LINK_RETRY_MS - Date.now()));
+    };
     fetchLink();
     return () => {
       cancelled = true;
       wakeRef.current = null;
+      renewRef.current = null;
       clearTimer();
     };
   }, [phoneId, pinKey]);
@@ -279,7 +293,8 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
   useEffect(() => {
     if (!hidden) wakeRef.current?.();
   }, [hidden]);
-  return { link, error };
+  const renew = useCallback(() => renewRef.current?.(), []);
+  return { link, error, renew };
 }
 
 /**
@@ -296,7 +311,7 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
   const ready = phone?.state === "ready";
   // Pricing v3: the phone's price now (and why full) while it runs, else its two prices a minute.
   const price = cloudPhonePriceWords(account, words, ready);
-  const { link, error: linkError } = useCloudPhoneLink(pin, ready ? phone.id : null, hidden);
+  const { link, error: linkError, renew: renewLink } = useCloudPhoneLink(pin, ready ? phone.id : null, hidden);
   const device = cloudPhoneDeviceOf(phone?.device);
   const [error, setError] = useState<unknown>(null);
   // A dismissed read failure stays hidden until a different one comes (the reads go on retrying).
@@ -340,6 +355,7 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
     stranded,
     ready,
     link,
+    renewLink,
     /** What the strip shows first: a failed Start/Stop or capture, else a failed read not dismissed. */
     /** A failed Start/Stop. */
     actionError: error,
@@ -550,8 +566,8 @@ export function CloudIphonePanel(props: CloudIphonePanelProps) {
       />
     );
   }
-  // ADE Web has the phone's commands but no offscreen view (there is no main
-  // process to paint the phone): the link goes in a flat iframe instead.
+  // DAEX Web has the phone's commands but no view of its own (there is no main
+  // process to show the phone's page): the link goes in a flat iframe instead.
   return isAdeAvailable(window.ade?.cloudPhoneView)
     ? <CloudIphoneLive {...props} />
     : <CloudIphoneFlat {...props} />;
@@ -624,16 +640,23 @@ function usePhoneRecording(control: CloudPhoneControl, sessionId: string | null,
 function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }: CloudIphonePanelProps) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   // Off screen, the view stops painting and the status read stops, as the local pane's stream does.
-  // Parked too: the offscreen page only stops painting, so the phone is back at once.
+  // Parked too: the last picture stays up, so the phone is back at once.
   const offScreen = usePaneOffScreen(bodyRef, { parked: true });
   const hidden = hiddenProp || offScreen;
   const control = useCloudPhoneControl(pin, hidden);
-  const { ready, link, device, model, family, minutesLine, off, busy, refresh, run, setError, pinRef } = control;
-  const frames = useCloudPhoneFrames({ url: link?.url ?? null, family, pointSize: model.points, hidden });
-
+  const { ready, link, renewLink, device, model, family, minutesLine, off, busy, refresh, run, setError, pinRef } = control;
   const [mode, setModeState] = useState<AppleViewMode>(() => readAppleViewMode(null));
-  const [canUse3d, setCanUse3d] = useState(true);
-  const [threeDisabledReason, setThreeDisabledReason] = useState<string | null>(null);
+  /** Why the 3D body itself cannot be drawn here, once it has failed. */
+  const [bodyFailure, setBodyFailure] = useState<string | null>(null);
+  const frames = useCloudPhoneFrames({
+    url: link?.url ?? null,
+    family,
+    pointSize: model.points,
+    mode: bodyFailure ? "flat" : mode,
+    hidden,
+    onLinkStale: renewLink,
+  });
+  const threeDisabledReason = bodyFailure ?? frames.threeUnavailable;
   const [viewNonce, setViewNonce] = useState(0);
   const [screenshotPending, setScreenshotPending] = useState(false);
   const { recordingSince, nowTick, toggleRecording } = usePhoneRecording(control, sessionId, laneId);
@@ -654,10 +677,13 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
   // The phone ended under the view (idle, its limit, the plan's minutes): read why, at once.
   const frameState = frames.state;
   useEffect(() => {
-    if (frameState === "ended" || frameState === "error") void refresh();
-  }, [frameState, refresh]);
+    if (frameState !== "ended" && frameState !== "error") return;
+    void refresh();
+    // Or only its link did: a phone still running gets a new one.
+    renewLink();
+  }, [frameState, refresh, renewLink]);
 
-  const effectiveMode: AppleViewMode = canUse3d ? mode : "flat";
+  const effectiveMode = frames.mode;
   const setMode = (next: AppleViewMode) => {
     setModeState(next);
     writeAppleViewMode(null, next);
@@ -696,29 +722,27 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
 
   const viewport = cloudPhoneIdleViewport(control, live) ?? (
     <AppleDeviceStage
-      screenSource={{ canvas: frames.canvas, pixelSize: frames.pixelSize }}
+      screenSource={frames.source}
       mode={effectiveMode}
       viewNonce={viewNonce}
       family={family}
       deviceTypeName={model.deviceTypeName}
-      orientation="portrait"
-      devicePointSize={model.points}
+      orientation={frames.orientation}
+      devicePointSize={frames.points}
       interactive
       onDeviceInput={({ phase, x, y }) => { noteCloudPhoneInput(); frames.input(phase, x, y); }}
       onDeviceScroll={({ x, y, deltaX, deltaY }) => { noteCloudPhoneInput(); frames.scroll(x, y, deltaX, deltaY); }}
       onDeviceKey={(event) => {
         if (event.metaKey || event.ctrlKey || event.altKey) return false;
+        if (!frames.key(event.key)) return false;
         noteCloudPhoneInput();
-        frames.key(event.key);
         return true;
       }}
-      frames={frames.canvas ? frames.frames : null}
-      onThreeUnavailable={(reason) => {
-        setCanUse3d(false);
-        setThreeDisabledReason(reason);
-      }}
+      frames={null}
+      onThreeUnavailable={setBodyFailure}
       railInset={DEVICE_RAIL_WIDTH}
-      className="bg-transparent"
+      // A page's view lies over the pane: the recording pill needs a place beside it.
+      className={cn("bg-transparent", frames.source.kind === "native" && recordingSince != null && "pb-12")}
     />
   );
 
@@ -732,7 +756,19 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
       <CloudPhoneStrip control={control} failure={failure} />
       <div ref={bodyRef} className="@container relative flex min-h-0 min-w-0 flex-1">
         <div className="ade-tool-picker-static relative flex min-h-0 min-w-0 flex-1 flex-col">
-          {viewport}
+          {/* The device views take keys, not text: a paste is typed on the phone. */}
+          <div
+            className="contents"
+            onPaste={(event) => {
+              const text = event.clipboardData.getData("text/plain");
+              if (!live || !text || !(event.target instanceof HTMLElement) || event.target.getAttribute("role") !== "application") return;
+              event.preventDefault();
+              noteCloudPhoneInput();
+              frames.text(text);
+            }}
+          >
+            {viewport}
+          </div>
 
           {live ? (
             <AppleDeviceRail
@@ -741,13 +777,13 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
               deviceRuntime={`iOS 27 · ${BRAND.CLOUD_NAME}${minutesLine ? ` · ${minutesLine}` : ""}`}
               inputConnected={live}
               mode={effectiveMode}
-              canUse3d={canUse3d}
+              canUse3d={threeDisabledReason == null}
               threeDisabledReason={threeDisabledReason}
               toolsOpen={false}
               inspecting={false}
               recording={recordingSince != null}
               screenshotPending={screenshotPending}
-              orientation="portrait"
+              orientation={frames.orientation}
               onHome={() => { noteCloudPhoneInput(); noteControlInput(); frames.home(); }}
               onScreenshot={screenshot}
               onMode={setMode}
@@ -801,9 +837,9 @@ function cloudPhoneEmbedUrl(url: string): string {
 }
 
 /**
- * ADE Web's pane: the same strip, off state and Start as the desktop, with
+ * DAEX Web's pane: the same strip, off state and Start as the desktop, with
  * NoMac's view in an iframe. The connected brain can record the phone
- * independently of the desktop's offscreen view.
+ * independently of the desktop's view.
  */
 function CloudIphoneFlat({ pin, sessionId, laneId, hidden: hiddenProp = false }: CloudIphonePanelProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);

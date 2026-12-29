@@ -2,12 +2,13 @@
 // Adapted: the phone scene and the trackpad rule that ctrl-wheel and pinch
 // are camera zoom while a plain wheel is the DEVICE's scroll. The body and display live in `deviceScene.ts`.
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import type { CanvasTexture, MeshBasicMaterial, PerspectiveCamera, Scene, Texture, Vector3 } from "three";
+import type { MeshBasicMaterial, PerspectiveCamera, Scene, Texture, Vector3 } from "three";
 import { cn } from "../ui/cn";
 import { isInParkedSurface, observeSurfaceUnparked } from "../../lib/parkedSurface";
 import { deviceEaseFactor, createDeviceOrbit, type DeviceOrbit } from "./deviceOrbit";
 import { createDeviceRenderPass, type DeviceRenderer } from "./deviceRenderPass";
 import { noteDeviceInput } from "./deviceInputSignal";
+import { createLiveScreenTexture, type LiveScreenSource, type LiveScreenTexture } from "./deviceLiveTexture";
 import type { DeviceOrientation } from "../../../shared/types/deviceOrientation";
 import {
   deviceInputSize,
@@ -68,6 +69,8 @@ export type Device3DFailure =
 export type Device3DViewProps = {
   /** The decoded device screen. The stage draws every frame into this canvas; the view samples it as a texture. */
   screenCanvas: HTMLCanvasElement | null;
+  /** A video or GPU frames to sample instead of a canvas; `screenCanvas` and `frames` are null then. Memoize it. */
+  liveScreen?: LiveScreenSource | null | undefined;
   /** Each drawn frame; the view re-uploads the texture on each and otherwise renders only on interaction. */
   frames: DeviceFrameFeed | null;
   /** The body to show (see `DeviceBodySource`). Memoize it: a new object calls `update`. */
@@ -160,6 +163,7 @@ const CONTEXT_RESTORE_MS = 2_000;
  */
 const MIRROR_MIN_LONG_SIDE = 512;
 const MIRROR_MAX_LONG_SIDE = 1600;
+const LIVE_MIN_PIXEL_RATIO = 2;
 
 /**
  * §A3's one rule for a drag in 3D: on the glass it is the DEVICE's, off the
@@ -261,7 +265,10 @@ function createViewer(
   const motion: DeviceOrbit = createDeviceOrbit({ choose: (rotation) => rotation });
   motion.setPose(rest, performance.now(), true);
 
-  let texture: CanvasTexture | null = null;
+  let texture: Texture | null = null;
+  /** A source sampled straight from the GPU owns `texture`; the canvas and its mirror are unused then. */
+  let live: LiveScreenTexture | null = null;
+  let lastLiveScreen: LiveScreenSource | null = null;
   /**
    * The decoder's canvas, and our own copy of it.
    *
@@ -414,13 +421,16 @@ function createViewer(
     if (disposed || renderingOffscreen || !viewport.width || !viewport.height) return;
     if (isInParkedSurface(canvas)) return;
     try {
+      // A live frame is full size: drawn at twice a 1x display's pixels, its
+      // small text stays as sharp in 3D as it is flat.
+      const pixelRatio = live ? Math.max(LIVE_MIN_PIXEL_RATIO, viewport.pixelRatio) : viewport.pixelRatio;
       if (
         drawingBuffer.width !== viewport.width
         || drawingBuffer.height !== viewport.height
-        || drawingBuffer.pixelRatio !== viewport.pixelRatio
+        || drawingBuffer.pixelRatio !== pixelRatio
       ) {
-        renderer.setDrawingBufferSize(viewport.width, viewport.height, viewport.pixelRatio);
-        drawingBuffer = { ...viewport };
+        renderer.setDrawingBufferSize(viewport.width, viewport.height, pixelRatio);
+        drawingBuffer = { width: viewport.width, height: viewport.height, pixelRatio };
       }
       const blit = mirrorFrame();
       if (blit.resized) rebuildTexture();
@@ -519,12 +529,25 @@ function createViewer(
     paintDisplay();
   };
 
-  const attachTexture = (next: HTMLCanvasElement | null) => {
-    if (texture) {
-      texture.dispose();
-      texture = null;
+  const attachTexture = (next: HTMLCanvasElement | null, nextLive: LiveScreenSource | null) => {
+    live?.dispose();
+    live = null;
+    texture?.dispose();
+    texture = null;
+    source = nextLive ? null : next;
+    if (nextLive) {
+      let attaching = true;
+      live = createLiveScreenTexture(THREE, nextLive, {
+        texture(first) {
+          texture = first;
+          // `sync` paints the display itself once this returns.
+          if (!attaching) paintDisplay();
+        },
+        frame: () => invalidate(),
+      });
+      attaching = false;
+      return;
     }
-    source = next;
     if (!next) return;
     if (!mirror) {
       mirror = document.createElement("canvas");
@@ -668,13 +691,13 @@ function createViewer(
   const sync = (props: Device3DViewProps) => {
     if (disposed) return;
     layout = displayLayout(props.orientation, props.screenPixelSize, props.screenCanvas, props.framesUpright === true);
-    const canvasChanged = props.screenCanvas !== lastCanvas;
     // The mirror is resized by the blit, so a source that changes resolution
-    // mid-stream needs nothing here; only a different ELEMENT does.
-    const sizeChanged = false;
-    if (canvasChanged || sizeChanged) {
+    // mid-stream needs nothing here; only a different source does.
+    const liveScreen = props.liveScreen ?? null;
+    if (props.screenCanvas !== lastCanvas || liveScreen !== lastLiveScreen) {
       lastCanvas = props.screenCanvas;
-      attachTexture(props.screenCanvas);
+      lastLiveScreen = liveScreen;
+      attachTexture(props.screenCanvas, liveScreen);
       paintDisplay();
       invalidate();
     }
@@ -955,7 +978,10 @@ function createViewer(
         body.dispose();
         body = null;
       }
+      live?.dispose();
+      live = null;
       texture?.dispose();
+      texture = null;
       source = null;
       mirror = null;
       mirrorContext = null;
@@ -1139,6 +1165,7 @@ export function Device3DView(props: Device3DViewProps) {
     viewerRef.current?.sync(propsRef.current);
   }, [
     props.screenCanvas,
+    props.liveScreen,
     props.bodySource,
     props.orientation,
     props.framesUpright,
