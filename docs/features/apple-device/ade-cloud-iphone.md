@@ -24,9 +24,12 @@ access, credits and limits; clients only show the answer.
 | `apps/account-directory/src/cloud/contract.ts`, `apps/desktop/src/shared/cloudPhone.ts` | Shared shapes, `CLOUD_PHONE_PROVIDER_ABILITIES`, idle and max-time constants. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneService.ts`, `cloudPhonePack.ts`, `cloudPhoneEligibility.ts`, `zipWriter.ts` | The brain's `cloud_phone` action domain (holds per-slot phone tokens, lazy archive packing, and per-slot stop/launch isolation); ability-based eligibility and daily spend-cap enforcement; what a build uploads; the `.zip` an app is registered from. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneDriver.ts`, `cloudPhoneNomacDriver.ts`, `cloudPhoneRevylDriver.ts`, `cloudPhoneRevylBuilds.ts`, `cloudPhoneScreenText.ts` | One driver per provider (Revyl's account-scoped builds in their own module); the screen as text. |
-| `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts`, `cloudPhoneViewHost.ts` | Run bookkeeping and chat notices; the offscreen window that paints the provider's page for the desktop pane. |
+| `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts` | Run bookkeeping and chat notices. |
+| `apps/desktop/src/main/services/adeCloud/cloudPhoneViewHost.ts`, `cloudPhoneNomacSurface.ts` | The provider's own page for the desktop pane, when the phone has no direct link: a native view over the flat screen, or a hidden window whose GPU frames 3D draws. |
+| `apps/desktop/src/shared/cloudPhoneViewer.ts` | Reads a viewer link: which pages and stream addresses are allowed (the desktop CSP uses the same list), and the direct link in a Revyl viewer's fragment. |
 | `apps/ade-cli/src/cliCloudIphone.ts`, `cliDevices.ts` | `daex apple` verbs as `cloud_phone` actions; the `ios@cloud` device row. |
-| `apps/desktop/src/renderer/components/apple/CloudIphonePanel.tsx`, `useCloudPhoneFrames.ts`, `apps/desktop/src/renderer/state/cloudPhoneLive.ts` | The tools pane, its frames, and the live state the pane and top bar share. |
+| `apps/desktop/src/renderer/components/apple/CloudIphonePanel.tsx`, `useCloudPhoneFrames.tsx`, `useRevylPhone.ts`, `useCloudPhonePage.ts`, `apps/desktop/src/renderer/state/cloudPhoneLive.ts` | The tools pane, its live screen (direct or page), and the live state the pane and top bar share. |
+| `apps/desktop/src/renderer/components/apple/cloudPhoneRevylStream.ts`, `cloudPhoneRevylInput.ts` | The desktop's own WebRTC player and touch socket for a Revyl phone. |
 | `apps/ios/ADE/Services/SyncService+CloudPhone.swift`, `apps/ios/ADE/Views/Cloud/CloudIphoneLiveViewer.swift`, `apps/ios/ADE/Views/Cloud/CloudPhoneSheet.swift`, `CloudIphoneCard.swift`, `CloudPhoneProviderPicker.swift` | The iPhone app's `LiveStage` viewer (`CloudIphoneLiveStore`): it opens watching, and its floating orb holds Take over, Placement, the device tiles, More and Exit viewer, like the simulator viewer's; `CloudIphoneModel` lifecycle, Dusk hero/2x2 card, Keep on (`cloudPhone.keepAlive`), Phone inspector, and testers' provider pick. |
 
 ## Gotchas / fragile areas
@@ -411,7 +414,10 @@ credits when that switch is on. Out of credits with extra off, a start answers
 - **Revyl's pane** is DAEX's own viewer page,
   `<server>/cloud/phone/viewer#whep=…&ws=…`: Revyl's WebRTC video with a clear
   canvas for touches; input goes over Revyl's socket, keys batched every 25 ms.
-  The links stay after `#` so no server log sees them.
+  The links stay after `#` so no server log sees them. The desktop pane reads
+  the same links and plays the stream itself, so a change to that page's
+  protocol must also go into `cloudPhoneRevylStream.ts` and
+  `cloudPhoneRevylInput.ts`.
 
 ## Architecture
 
@@ -437,13 +443,25 @@ tools pane (CloudIphonePanel)   CLI (daex apple …)   any provider's agent
   phone is found ended (`cloudPhoneRun.ts`).
 - **CLI.** `cliCloudIphone.ts` maps each `daex apple` verb to one `cloud_phone`
   action on this machine's brain.
-- **Desktop pane.** `cloudPhoneViewHost.ts` paints the provider's control page
-  in an offscreen window and streams the cropped canvas as JPEG; input goes
-  through that page's debugger (`Input.dispatch*`), because `sendInputEvent`
-  lands off target on a scaled display. Frames are sent only on change plus one
-  keyframe a second, and a still page paints at 4 fps. Measured on Windows (the
-  perf baseline points here): idle 17.5% of a core before that change, 8.5%
-  after, 2.3% with the pane closed.
+- **Desktop pane.** 3D first, Flat one click away; a switch never restarts the
+  phone. No path sends pictures as JPEG or bytes.
+  - *Direct (Revyl).* The renderer plays the WebRTC stream in one `<video>` and
+    sends touches over the control socket. 3D samples that video as a texture
+    and draws only when a new frame arrives; Flat shows the element itself. The
+    renderer's CSP allows only the stream and socket hosts in
+    `CLOUD_PHONE_CONNECT_SOURCES`; a link to any other host, or a stream that
+    never connects, falls back to the page.
+  - *Page, Flat (NoMac).* The provider's page in a sandboxed, in-memory
+    `WebContentsView` laid over the screen box. The person touches it
+    directly. A menu or dialog over the phone moves the view aside and leaves
+    a still in its place.
+  - *Page, 3D (NoMac).* The page paints in a hidden window with
+    `useSharedTexture`; each GPU frame is lent to the pane as a `VideoFrame`
+    (at most 2 on their way, 4 held). Input goes through that page's debugger
+    (`Input.dispatch*`), because `sendInputEvent` lands off target on a scaled
+    display. Where the GPU can't share frames, the pane shows Flat and says why.
+  - A waiting native view keeps 2 px inside the window's corner: Chromium
+    stops a page that is fully outside from drawing.
 - **DAEX Web** has no main process, so its pane is an iframe of the provider's
   view (no rail, no 3D). Desktop reaches `cloud_phone` by its runtime pin; web
   through `cloudPhone.*` sync commands on the chat's machine.

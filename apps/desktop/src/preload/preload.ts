@@ -31,7 +31,7 @@ import type {
   AgentChatGetFallbackChainArgs,
   AgentChatSetFallbackChainArgs,
 } from "../shared/chatFallbackChain";
-import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
+import { contextBridge, ipcRenderer, sharedTexture, webFrame, webUtils } from "electron";
 import type { MessagesIntegrationSettings, MessagesIntegrationStatus } from "../shared/types/messagesIntegration";
 import type { MacAppId, MacAppSettings, MacAppStatus } from "../shared/types/macAppsIntegration";
 import type {
@@ -6528,8 +6528,40 @@ const macDesktopEventFanout = createIpcEventFanout<MacDesktopEventPayload>(
 const androidEmulatorEventFanout = createIpcEventFanout<AndroidEmulatorEvent>(
   IPC.androidEmulatorEvent,
 );
-const cloudPhoneViewFrameFanout = createIpcEventFanout<CloudPhoneViewFrame>(
-  IPC.cloudPhoneViewFrame,
+const cloudPhoneFrameListeners = new Set<(frame: CloudPhoneViewFrame) => void>();
+let cloudPhoneFramesReceived = false;
+/**
+ * A cloud iPhone's frames, painted by main on the GPU (`cloudPhoneNomacSurface.ts`).
+ * Main waits for this receiver before it takes a texture back, so it does no
+ * work of its own: each listener gets a `VideoFrame` of its own to close.
+ */
+function onCloudPhoneFrame(listener: (frame: CloudPhoneViewFrame) => void): () => void {
+  if (!cloudPhoneFramesReceived) {
+    cloudPhoneFramesReceived = true;
+    sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture }, meta: Omit<CloudPhoneViewFrame, "frame">) => {
+      try {
+        for (const deliver of [...cloudPhoneFrameListeners]) {
+          const frame = importedSharedTexture.getVideoFrame();
+          try {
+            deliver({ ...meta, frame });
+          } catch (error) {
+            // The bridge hands over this very frame, not a copy: the listener closes it.
+            frame.close();
+            console.error("cloud phone frame listener failed", error);
+          }
+        }
+      } finally {
+        importedSharedTexture.release();
+      }
+    });
+  }
+  cloudPhoneFrameListeners.add(listener);
+  return () => {
+    cloudPhoneFrameListeners.delete(listener);
+  };
+}
+const cloudPhoneViewActivityFanout = createIpcEventFanout<{ viewId: string }>(
+  IPC.cloudPhoneViewActivity,
 );
 const cloudPhoneViewStateFanout = createIpcEventFanout<CloudPhoneViewStateEvent>(
   IPC.cloudPhoneViewState,
@@ -12714,7 +12746,7 @@ const adeBridge = {
     onEvent: subscribeAndroidEmulatorEvents,
   }),
   /**
-   * The ADE Cloud iPhone, drawn by an offscreen page in this app's main
+   * A DAEX Cloud iPhone that only has a page, shown by this app's main
    * process. Desktop-only: a browser has no `cloudPhoneView`, and its callers
    * fall back to a flat iframe (`useCloudPhoneFrames`).
    */
@@ -12726,8 +12758,11 @@ const adeBridge = {
     key: (args) => ipcRenderer.send(IPC.cloudPhoneViewKey, args),
     home: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewHome, args),
     setHidden: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewSetHidden, args),
-    onFrame: cloudPhoneViewFrameFanout,
+    setBounds: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewSetBounds, args),
+    still: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewStill, args),
+    onFrame: onCloudPhoneFrame,
     onState: cloudPhoneViewStateFanout,
+    onActivity: cloudPhoneViewActivityFanout,
   } satisfies CloudPhoneViewPreloadApi,
   appControl: {
     // Every call names its lane: App Control keeps one session per lane, and

@@ -4098,7 +4098,8 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   Xcode's DerivedData link then names `~/.daex-scratch/DerivedData`, with a link
   to each project already on the drive (those build on incrementally there), and
   a build folder on the drive gets a link for each part it does not have
-  (`buildDataOverflow.ts`; `SourcePackages` always stays). It needs 10 GB free on
+  (`buildDataOverflow.ts`; its `SourcePackages` stays). A new project in Xcode's
+  own root goes to `/` whole, its package checkouts included. It needs 10 GB free on
   `/`. A stop erases that build data; the next start removes the links to it
   (`layout.sh`) and uses the drive again. A build that already writes on the
   drive keeps writing there. The log events are

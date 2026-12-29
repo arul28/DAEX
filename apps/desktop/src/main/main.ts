@@ -5,7 +5,7 @@ import "./services/git/inheritedGitEnvInit";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../shared/envAliases";
 import { closeAllCloudPhoneViews } from "./services/adeCloud/registerCloudPhoneViewIpc";
 import { reportCloudMacViewPages } from "./services/adeCloud/cloudMacViewPage";
-import { isCloudPhoneViewWindow } from "./services/adeCloud/cloudPhoneViewHost";
+import { isCloudPhoneViewWindow } from "./services/adeCloud/cloudPhoneNomacSurface";
 import { isQuickPromptWindow } from "./services/quickPrompt/quickPromptWindow";
 import { isPopoutWindow } from "./services/popout/popoutWindow";
 import { registerPopout } from "./services/popout/registerPopout";
@@ -5840,7 +5840,7 @@ app.whenReady().then(async () => {
     },
   });
   app.on("will-quit", () => openProjectDataWatch.dispose());
-  // The ADE Cloud iPhone's offscreen views (registerCloudPhoneViewIpc).
+  // The DAEX Cloud iPhone's page views (registerCloudPhoneViewIpc).
   app.on("will-quit", () => closeAllCloudPhoneViews());
   // The one recovery service for this machine. It owns `restartServiceAndWait`,
   // the verified restart sequence behind the Repair button, and the post-update
