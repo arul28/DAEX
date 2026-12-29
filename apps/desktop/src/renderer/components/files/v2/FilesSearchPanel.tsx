@@ -10,6 +10,9 @@ import { COLORS, MONO_FONT, outlineButton } from "../../lanes/laneDesignTokens";
 import { getFileIcon, useFileIconColor } from "../filePresentation";
 import { isImeComposing } from "../../../lib/imeComposition";
 import { ipcErrorMessage, isConnectionTroubleText } from "../../../lib/format";
+import { isInParkedSurface } from "../../../lib/parkedSurface";
+import { useProjectPageShown } from "../../../lib/projectPageShown";
+import { useProjectSidebarHeld } from "../../app/projectSidebar/ProjectSidebarSlot";
 import { isWebRuntimePinUnroutableError } from "../../../webclient/adapter/runtimePinGuard";
 import { BRAND } from "../../../../shared/brand";
 
@@ -164,6 +167,19 @@ function isNonOptionButton(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   const button = target.closest("button");
   return button != null && button.getAttribute("role") !== "option";
+}
+
+function isVisibleSearchElement(element: Element | null): element is HTMLElement {
+  if (!(element instanceof HTMLElement) || !element.isConnected) return false;
+  if (isInParkedSurface(element) || element.closest("[hidden]") != null) return false;
+  return true;
+}
+
+function isOwnedSearchField(panel: HTMLElement, target: HTMLElement): boolean {
+  if (target.dataset?.filesSearchField !== "1") return false;
+  const explorer = panel.closest("[data-files-explorer='1']");
+  if (explorer) return explorer.contains(target);
+  return panel.parentElement != null && panel.parentElement.contains(target);
 }
 
 function baseName(path: string): string {
@@ -631,19 +647,29 @@ export function FilesSearchPanel({
     return false;
   }, []);
 
+  const pageShown = useProjectPageShown();
+  const sidebarHeld = useProjectSidebarHeld();
+  // Listen only while this panel's page is active, or while its sidebar stays
+  // visible under History/CTO (`ProjectSidebarHold`). Runtime visibility and
+  // explorer-owner checks below still guard parked projects and sibling panels.
+  const sidebarKeysEnabled = variant === "sidebar" && hasQuery && ((pageShown && surfaceActive) || sidebarHeld);
+
   useEffect(() => {
-    if (variant !== "sidebar" || !hasQuery) return;
+    if (!sidebarKeysEnabled) return;
     const onDocumentKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      const fromPanel = target != null && panelRef.current?.contains(target) === true;
-      const fromField = target?.dataset?.filesSearchField === "1";
+      const panel = panelRef.current;
+      if (!isVisibleSearchElement(panel)) return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || !isVisibleSearchElement(target)) return;
+      const fromPanel = panel.contains(target);
+      const fromField = !fromPanel && isOwnedSearchField(panel, target);
       if (!fromPanel && !fromField) return;
       if (isImeComposing(event)) return;
       if (handleKey(event.key, event.target)) event.preventDefault();
     };
     document.addEventListener("keydown", onDocumentKeyDown);
     return () => document.removeEventListener("keydown", onDocumentKeyDown);
-  }, [variant, hasQuery, handleKey]);
+  }, [sidebarKeysEnabled, handleKey]);
 
   useEffect(() => {
     if (variant !== "overlay") return;
@@ -894,6 +920,7 @@ export function FilesSearchPanel({
         data-testid="files-search-panel"
         style={{ ...SEARCH_PANEL_SURFACE, width: 720, maxWidth: "92%" }}
         onKeyDown={(event) => {
+          if (!isVisibleSearchElement(panelRef.current)) return;
           if (isImeComposing(event)) return;
           if (handleKey(event.key, event.target)) event.preventDefault();
         }}
