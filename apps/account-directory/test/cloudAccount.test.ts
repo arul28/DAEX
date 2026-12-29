@@ -5096,10 +5096,8 @@ describe("ADE Cloud server launcher", () => {
         harness.exec("delete from cloud_free_model_consent where user_id = ?", OWNER);
         if (consent) harness.insert("cloud_free_model_consent", { user_id: OWNER, consent, email_hash: "f".repeat(64), decided_at: NOW, country: "US", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION });
       };
-      const moveRefusal = async (query: string) => {
-        const response = await harness.send(OWNER, "POST", `/cloud/launches/${LAUNCH}/free-model${query}`, {});
-        return [response.status, ((await response.json()) as { error?: { code?: string } }).error?.code];
-      };
+      const moveRefusal = (query: string, body: Row = {}) => harness.send(OWNER, "POST", `/cloud/launches/${LAUNCH}/free-model${query}`, body)
+        .then(async (response) => [response.status, ((await response.json()) as { error?: { code?: string } }).error?.code]);
       const offers: Array<[string, () => void, string | null, string]> = [
         ["yes", () => answered("granted"), DAEX, DAEX],
         ["no answer", () => answered(null), DAEX, DAEX],
@@ -5117,9 +5115,10 @@ describe("ADE Cloud server launcher", () => {
       expect(await moveRefusal(`?${CLOUD_LAUNCH_ZEN_QUERY}=1`)).toEqual([409, "free_models_consent"]);
       answered("declined");
       expect(await moveRefusal("")).toEqual([409, "free_models_consent"]);
+      expect(await moveRefusal(`?${CLOUD_LAUNCH_ZEN_QUERY}=1`, { modelId: DAEX })).toEqual([409, "free_models_consent"]); // the button named the DAEX model before the no
       harness.exec("delete from cloud_sponsored_testers where user_id = ?", OWNER);
       answered("granted");
-      expect(await moveRefusal("")).toEqual([409, "free_models_unavailable"]);
+      expect([await moveRefusal(""), await moveRefusal(`?${CLOUD_LAUNCH_ZEN_QUERY}=1`, { modelId: DAEX })]).toEqual([[409, "free_models_unavailable"], [409, "free_models_unavailable"]]);
       harness.insert("cloud_sponsored_testers", { user_id: OWNER, added_at: NOW });
       // A refused move changed nothing: the chat is still offered the way out.
       expect(await offered("")).toBe(DAEX);
@@ -11913,7 +11912,7 @@ describe("ADE Free Models", () => {
     ["the inference key is missing", () => { delete (harness.env as unknown as Row).GRAVITY_INFERENCE_KEY; }, {}, {}, 403, "free_models_off"],
     ["ads are test ads and the account is no tester", () => { setting("gravity_live", "off"); }, {}, {}, 403, "free_models_off"],
     ["the account never agreed", () => { harness.exec("delete from cloud_free_model_consent"); }, {}, {}, 403, "free_models_consent"],
-    ["the account agreed to older terms", () => { harness.exec("update cloud_free_model_consent set terms_version = 0"); }, {}, {}, 403, "free_models_consent"],
+    ["a yes nobody was asked for, from an unknown state", () => { harness.exec("update cloud_free_model_consent set terms_version = 0"); }, {}, {}, 403, "free_models_consent"],
     // The Free plan's GitHub rule (`freeModelsHoldOf`): the stored hold, checked before the yes.
     ["a Free account's GitHub account is too new", () => { harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'github_too_new'"); }, {}, {}, 403, "free_models_locked"],
     ["a Free account's GitHub check is still running", () => { harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'github_checking'"); }, {}, {}, 403, "free_models_locked"],
@@ -12415,6 +12414,7 @@ describe("ADE Free Models", () => {
     it.each<[string, Array<() => Response>, () => void, { gravity: number; cards: number; fallback: number; status: number }, Row?]>([
       ["uncovered: the server's card request covers it and Gravity answers", [UNCOVERED, streamed], () => undefined, { gravity: 2, cards: 1, fallback: 0, status: 200 }],
       ["uncovered after the server's card request: the fallback answers", [UNCOVERED, UNCOVERED], () => undefined, { gravity: 2, cards: 1, fallback: 1, status: 200 }],
+      ["uncovered, and the person turned ads off meanwhile: nothing more goes out", [() => { harness.exec("update cloud_free_model_consent set consent = 'declined', email_hash = null"); return UNCOVERED(); }, streamed], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 403 }],
       ["uncovered and Gravity's ads are down: the fallback answers", [UNCOVERED], () => { adsDown = true; }, { gravity: 1, cards: 1, fallback: 1, status: 200 }],
       ["uncovered, its minute of card requests used: the fallback answers", [UNCOVERED], () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models_cover", window_start: Math.floor(NOW / 60_000) * 60_000, count: 6 }); }, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
       ["uncovered with the fallback off: refused, never a loop", [UNCOVERED, UNCOVERED], () => { setting("free_models_fallback", "off"); }, { gravity: 2, cards: 1, fallback: 0, status: 424 }],

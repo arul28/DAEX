@@ -3301,27 +3301,37 @@ function keepFreeModelMove(existing: LaunchRow, parsed: ParsedLaunchRequest): Pa
  * (`ZEN_SWITCH_MODEL`, the one the step's `freeModel` then names) when they
  * can't or the account said no to them. Any other client gets 409
  * `free_models_unavailable` when they can't and `free_models_consent` after a
- * no. Once per launch: a later call answers the record as it is.
+ * no. `modelId` in the body is the free model the button named: the chat starts
+ * on that one or is refused, whatever the account's state became since. Once per
+ * launch: a later call answers the record as it is.
  */
 async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps): Promise<Response> {
   const body = (await readJson(request)) ?? {};
   // An outside agent never takes this step for the person.
   if (body.origin === "mcp") return fail("outside_agent", "Only you can choose this for your chat.", 403);
   const stored = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+  const asked = shortString(body.modelId, 200);
+  // Another device moved the chat first, to a free model this button didn't name: never told as this one's.
+  const canonical = (modelId: string) => adeFreeModelById(modelId)?.id ?? modelId;
+  const movedElsewhere = (modelId: string) => asked != null && canonical(asked) !== canonical(modelId);
+  const elsewhere = () => fail("launch_not_waiting", "This chat already started on another free model.", 409);
   // Already on a free model (this call ran before): the same answer again.
   if (row.kind === "chat" && stored?.chat && isFreeModelId(stored.chat.modelId)) {
+    if (movedElsewhere(stored.chat.modelId)) return elsewhere();
     const record = recordOf(row, deps.now);
     await withSignInFacts(env, [{ row, answer: record }], deps);
     return json(record);
   }
   if (!canSwitchToFreeModel(row, stored)) return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);
   const gate: FreeModelGate = deps.freeModelGate ? await deps.freeModelGate() : { kind: "unavailable", message: "DAEX Free Models aren't available right now." };
-  // No answer yet: the client asks, then calls again. A client that doesn't know Zen's free model is asked after a no too.
-  if (gate.kind === "consent" || (gate.kind === "declined" && !deps.zenFreeModel)) return fail("free_models_consent", "Turn on DAEX Free Models first.", 409);
-  // A client that doesn't know Zen's free model has no free way out when DAEX Free Models can't take it.
-  if (gate.kind === "unavailable" && !deps.zenFreeModel) return fail("free_models_unavailable", gate.message, 409);
-  // DAEX Free Models with the yes; else Zen's free model, which needs no yes.
-  const toDaex = gate.kind === "ok";
+  // Zen's free model needs no yes, so a button that named it asks nothing.
+  const namedZen = deps.zenFreeModel === true && asked === ZEN_SWITCH_MODEL.modelId;
+  // A client that doesn't know Zen's free model, or whose button named a DAEX one, never gets Zen's instead.
+  const daexOnly = !deps.zenFreeModel || isAdeFreeModelId(asked);
+  // No answer yet: the client asks, then calls again.
+  if (!namedZen && (gate.kind === "consent" || (gate.kind === "declined" && daexOnly))) return fail("free_models_consent", "Turn on DAEX Free Models first.", 409);
+  if (gate.kind === "unavailable" && daexOnly) return fail("free_models_unavailable", gate.message, 409);
+  const toDaex = gate.kind === "ok" && !namedZen;
   const toModelId = toDaex ? SWITCH_FREE_MODEL.id : ZEN_SWITCH_MODEL.modelId;
   const chat = stored!.chat!;
   const next: CloudServerLaunchRequest = {
@@ -3337,7 +3347,7 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
   if ((written.meta?.changes ?? 0) !== 1) {
     // Another call switched it, or the step ended meanwhile.
     const latestRequest = parseJsonColumn<CloudServerLaunchRequest | null>(latest.request_json, null, { launchId: latest.launch_id, column: "request_json" });
-    if (latestRequest?.chat && isFreeModelId(latestRequest.chat.modelId)) return json(recordOf(latest, deps.now));
+    if (latestRequest?.chat && isFreeModelId(latestRequest.chat.modelId)) return movedElsewhere(latestRequest.chat.modelId) ? elsewhere() : json(recordOf(latest, deps.now));
     return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);
   }
   noteSignInStep(env, deps, row, "free_model", signInClientOf(request), deps.now);

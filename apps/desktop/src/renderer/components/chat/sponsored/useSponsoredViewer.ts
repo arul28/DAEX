@@ -115,10 +115,20 @@ function reportFreeModelChatSeen(chatId: string, force = false): Promise<boolean
 /** Reports that this ADE Free Models chat is on screen, while `enabled` (the pane is visible). */
 export function useFreeModelViewer(chatId: string | null, enabled: boolean): void {
   const visible = useDocumentVisible();
-  const consent = useCloudAccount(Boolean(chatId) && enabled)?.freeModels?.consent ?? null;
+  const freeModels = useCloudAccount(Boolean(chatId) && enabled)?.freeModels;
+  const consent = freeModels?.consent ?? null;
+  // A yes nobody was asked for ends where the person must be asked. One look from here says so, or a turn that
+  // is still running would go on from the last place.
+  const ended = freeModels != null && consent === null;
   const generation = freeModelViewerGeneration();
   useEffect(() => {
-    if (!chatId || !enabled || !visible || consent !== "granted") return;
+    if (!chatId || !enabled || !visible) return;
+    if (ended) {
+      // After a report still on its way from the last place, or that one could land last and stand.
+      const earlier = freeModelSeenSending.get(chatId);
+      void Promise.resolve(earlier).then(() => reportFreeModelChatSeen(chatId, true));
+    }
+    if (consent !== "granted") return;
     const tell = () => {
       if (recentFreeModelLook(chatId, FREE_MODEL_SEEN_EVERY_MS)) return;
       void reportFreeModelChatSeen(chatId);
@@ -126,7 +136,7 @@ export function useFreeModelViewer(chatId: string | null, enabled: boolean): voi
     tell();
     const timer = window.setInterval(tell, FREE_MODEL_SEEN_EVERY_MS);
     return () => window.clearInterval(timer);
-  }, [chatId, enabled, visible, consent, generation]);
+  }, [chatId, enabled, visible, consent, ended, generation]);
 }
 
 /**

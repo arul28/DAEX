@@ -269,7 +269,7 @@ export function daexFreeModelsRunNow(free: CloudFreeModelsFacts, now = Date.now(
  * The first of `ADE_FREE_DEFAULT_MODEL_IDS` listed when the account state has `freeModels` and
  * they run for this person now (available, not locked, not paused, room left in the day or
  * no-bar models available at 0%) and the person has not said no to their ads (a yes, or no answer
- * yet: the first message of such a chat asks for it, in the composer's send); otherwise,
+ * yet: where they don't start on, the first message of such a chat asks for it at Send); otherwise,
  * and after a no, OpenCode Zen's free model (`zenFreeDefaultModelId`).
  *
  * iOS mirrors it in `workCloudFreeDefaultModelId` (`WorkFreeModels.swift`).

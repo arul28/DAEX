@@ -1195,6 +1195,8 @@ struct WorkSponsoredViewerBeacon: View {
   var slot: WorkSponsoredSlotModel? = nil
   /// The chat on screen when it runs an ADE Free Models model, on any machine.
   var freeModelsChatId: String? = nil
+  /// The chat on screen when it runs one with ads not on for the account here.
+  var unansweredFreeModelsChatId: String? = nil
   /// Chat id for turn pre-warming (`send` / `prefetch`); also used by tracked CLIs.
   var chatId: String? = nil
   /// Pricing v3: this chat holds (or recently held) the live cloud iPhone.
@@ -1219,6 +1221,11 @@ struct WorkSponsoredViewerBeacon: View {
   private var freeEnabled: Bool {
     guard let state = accountStore.account?.freeModels else { return false }
     return state.available && state.granted
+  }
+
+  /// The person is to be asked here: never answered, or a yes that doesn't hold where they are.
+  private var freeUnanswered: Bool {
+    accountStore.account?.freeModels.map { $0.consent == nil } ?? false
   }
 
   private var prewarmAllowed: Bool {
@@ -1268,6 +1275,12 @@ struct WorkSponsoredViewerBeacon: View {
           await store.noteFreeModelsSeen(chatId: chatId)
           try? await Task.sleep(for: .seconds(CloudSponsoredStore.seenInterval))
         }
+      }
+      // A yes nobody was asked for ends where the person must be asked: one look from here says so,
+      // or a turn that is still running would go on from the last place.
+      .task(id: "\(unansweredFreeModelsChatId ?? "")|\(freeUnanswered)|\(store.appActive)|\(visible)") {
+        guard let chatId = unansweredFreeModelsChatId, freeUnanswered, store.appActive, visible else { return }
+        await store.noteFreeModelsSeen(chatId: chatId)
       }
       // Parallel `phase: "send"` warm-up as soon as a turn starts streaming.
       .task(id: "\(chatId ?? "")|\(sentTurn?.turnId ?? "")|\(prewarmAllowed)|\(store.appActive)|\(visible)") {

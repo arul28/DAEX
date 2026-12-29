@@ -3284,6 +3284,8 @@ function renderEvent(
     onRetryCompaction?: () => void;
     /** Merge key of the chat's latest compaction; only that divider offers Retry. */
     latestCompactionKey?: string | null;
+    /** The composer shows a DAEX Free Model, the one a retry runs on. */
+    retriesOnAdeFreeModel?: boolean;
     onChooseProviderFailureModel?: () => void;
     onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
     onSwitchFreeModel?: (options?: { withoutDaex?: boolean; modelId?: string }) => void;
@@ -5179,8 +5181,10 @@ function renderEvent(
     // The account's day is over for metered DAEX Free Models; no-bar models (DeepSeek & GLM) may still be available.
     const daexDayUsed = freeModelsRefusal === "used_up" || freeModelsRefusal === "metered_day_used";
     const planRequired = freeModelsRefusal === "plan_required";
+    // Ads are off for the account: the way on is turning them on for this message, or a model without ads.
+    const adsOff = freeModelsRefusal === "consent";
     const switchFreeModel = options?.onSwitchFreeModel
-      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed })
+      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed || adsOff })
       : options?.onChooseProviderFailureModel;
     const selectFreeModel = options?.onSwitchFreeModel
       ? (modelId: string) => options.onSwitchFreeModel!({ modelId })
@@ -5200,6 +5204,9 @@ function renderEvent(
             mark={failureMark}
             daexDayUsed={daexDayUsed}
             planRequired={planRequired}
+            onTurnAdsOn={adsOff && options?.retriesOnAdeFreeModel && options.onRetryProviderFailure
+              ? () => options.onRetryProviderFailure!(event.turnId ?? null, undefined, true)
+              : undefined}
             resetAtMs={daexDayUsed ? (Date.parse(envelope.timestamp) || Date.now()) : undefined}
             repeatCount={envelope.repeatCount ?? 1}
             disabled={Boolean(options?.sessionTurnActive)}
@@ -5218,7 +5225,7 @@ function renderEvent(
       ? [{ label: "Switch model", onClick: options.onChooseProviderFailureModel }]
       : [];
     const failureActions = ((): TurnFailureAction[] => {
-      if (freeModelsRefusal === "consent" || freeModelsRefusal === "tracking") return switchModel;
+      if (freeModelsRefusal === "tracking") return switchModel;
       if (freeModelsRefusal === "locked") return [{ label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() }];
       if (freeModelsRefusal === "connect_github") {
         return [
@@ -5241,9 +5248,8 @@ function renderEvent(
           repeatCount={envelope.repeatCount ?? 1}
           disabled={Boolean(options?.sessionTurnActive)}
           actions={failureActions}
-          retryLabel={freeModelsRefusal === "consent" ? "Review and retry" : "Retry"}
           onRetry={options?.onRetryProviderFailure
-            ? () => options.onRetryProviderFailure!(event.turnId ?? null, undefined, freeModelsRefusal === "consent")
+            ? () => options.onRetryProviderFailure!(event.turnId ?? null)
             : undefined}
         />
         {renderAgentCliAuthCard()}
@@ -6146,6 +6152,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   onRetryCompaction?: () => void;
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
+  retriesOnAdeFreeModel?: boolean;
   onChooseProviderFailureModel?: () => void;
   onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
   onSwitchFreeModel?: (options?: { withoutDaex?: boolean; modelId?: string }) => void;
@@ -6247,6 +6254,7 @@ function EventRowContent({
   onRetryProviderFailure,
   onRetryCompaction,
   latestCompactionKey,
+  retriesOnAdeFreeModel,
   onChooseProviderFailureModel,
   onOpenModelPicker,
   onSwitchFreeModel,
@@ -6404,6 +6412,7 @@ function EventRowContent({
             onRetryProviderFailure,
             onRetryCompaction,
             latestCompactionKey,
+            retriesOnAdeFreeModel,
             onChooseProviderFailureModel,
             onOpenModelPicker,
             onSwitchFreeModel,
@@ -7161,6 +7170,7 @@ function AgentChatMessageListMain({
   onRetryProviderFailure,
   onRetryCompaction,
   latestCompactionKey,
+  retriesOnAdeFreeModel,
   onChooseProviderFailureModel,
   onOpenModelPicker,
   onSwitchFreeModel,
@@ -7266,6 +7276,7 @@ function AgentChatMessageListMain({
   onRetryCompaction?: () => void;
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
+  retriesOnAdeFreeModel?: boolean;
   onChooseProviderFailureModel?: () => void;
   onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
   onSwitchFreeModel?: (options?: { withoutDaex?: boolean; modelId?: string }) => void;
@@ -11611,6 +11622,7 @@ function AgentChatMessageListMain({
           onRetryProviderFailure={onRetryProviderFailure}
           onRetryCompaction={onRetryCompaction}
           latestCompactionKey={latestCompactionKey}
+          retriesOnAdeFreeModel={retriesOnAdeFreeModel}
           onChooseProviderFailureModel={onChooseProviderFailureModel}
           onOpenModelPicker={onOpenModelPicker}
           onSwitchFreeModel={onSwitchFreeModel}
@@ -11703,6 +11715,7 @@ function AgentChatMessageListMain({
         onRetryProviderFailure={onRetryProviderFailure}
         onRetryCompaction={onRetryCompaction}
         latestCompactionKey={latestCompactionKey}
+        retriesOnAdeFreeModel={retriesOnAdeFreeModel}
         onChooseProviderFailureModel={onChooseProviderFailureModel}
         onOpenModelPicker={onOpenModelPicker}
         onSwitchFreeModel={onSwitchFreeModel}
@@ -11767,7 +11780,7 @@ function AgentChatMessageListMain({
         turnWorkInFold={turnWorkInFold}
       />
     );
-  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onOpenModelPicker, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
+  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, retriesOnAdeFreeModel, onChooseProviderFailureModel, onOpenModelPicker, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
 
   // Compute the bottom spacer height for virtualized mode.
   const bottomSpacerHeight = useMemo(() => {

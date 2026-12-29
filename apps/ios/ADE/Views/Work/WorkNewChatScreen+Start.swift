@@ -43,11 +43,11 @@ extension WorkNewChatScreen {
       errorMessage = workNewChatLocalProjectCloudRefusal
       return false
     }
-    // The first message on a DAEX Free Model asks about its ads first; a no sends it on OpenCode Zen's.
-    guard await askCloudFreeModelsIfNeeded() else { return false }
+    // The first message on a DAEX Free Model asks about its ads first; a no sends nothing.
+    guard await askFreeModelsIfNeeded() else { return false }
     // The person signed out meanwhile: nothing starts for the next account.
     guard pendingSubmission.submission(submission.id) != nil else { return false }
-    // A no to the ads moved the model: the Mac's refusal reads the one that sends.
+    // Tracking left off can move the model: the Mac's refusal reads the one that sends.
     pick = cloudPick
     guard let entry = cloudProviderEntry, entry.models.contains(where: { $0.id == modelId }) else {
       errorMessage = "Pick a model \(Brand.cloudName) runs."
@@ -160,6 +160,9 @@ extension WorkNewChatScreen {
       errorMessage = "Pick a lane."
       return false
     }
+    // A computer's DAEX Free Models need the same answers as DAEX Cloud's.
+    guard await askFreeModelsIfNeeded(),
+          pendingSubmission.submission(submission.id) != nil else { return false }
     // Everything the start reads is fixed here: a late tap on the machine
     // pill, the lane or the issue list never moves a step that runs later.
     let request: WorkChatStartRequest

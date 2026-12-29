@@ -689,8 +689,9 @@ extension CloudServerClient {
     return try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/model", query: Self.launchQuery(), body: body))
   }
 
-  func startLaunchOnFreeModel(_ launchId: String) async throws -> CloudLaunchRecord {
-    try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/free-model", query: Self.launchQuery(), body: Data("{}".utf8)))
+  /// `modelId`: the free model the button named, so no other one starts.
+  func startLaunchOnFreeModel(_ launchId: String, modelId: String) async throws -> CloudLaunchRecord {
+    try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/free-model", query: Self.launchQuery(), body: try JSONEncoder().encode(["modelId": modelId])))
   }
 
 }

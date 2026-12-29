@@ -714,19 +714,25 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
 - **Home** (`resolveHomeDefaultModel` in `HomeComposer.tsx`) reads no sign-ins:
   a new project on DAEX Cloud starts on the DAEX Free Model by this rule, then
   the last-used model if DAEX Cloud lists it, then OpenCode Zen's free model.
-- **The yes is asked at the first message.** When a person sends the first
-  message of a new DAEX Cloud chat on a DAEX Free Model, the account state
-  lists them as available and not locked, and `freeModels.consent` is not
-  `granted`, Send opens the existing consent sheet once (desktop and web:
-  `confirmCloudFreeModelSend` in `useFreeModelsDraft`, called from
-  `AgentChatPane`'s cloud send; iPhone: `workCloudFreeModelsAsk` from
-  `submitOnCloud`). Otherwise the send goes on as it is. A yes is saved, then the
-  message goes. A no is saved, the draft moves to the Zen model the rule
-  picks, and the same message goes on it with no second press (no Zen model
-  listed: nothing is sent). Closing the sheet sends nothing and keeps the
-  composer as it was; a save that fails keeps the sheet open with its error.
-  A second press while the sheet is open does nothing, and a model the
-  picker already asked for (a yes) is not asked again.
+- **The first message, by where the person is.**
+  - *The US outside California, no Global Privacy Control:* nobody is asked.
+    The account state already reads `freeModels.consent: granted`
+    ([Starting on](#daex-free-models-starting-on)), so the message goes.
+  - *California, the UK, Australia, Canada, or a browser with Global Privacy
+    Control:* Send opens the consent sheet once (desktop and web:
+    `confirmFreeModelSend`, from `confirmCloudFreeModelSend` in
+    `useFreeModelsDraft` for a new chat; iPhone:
+    `NewChatCloudPick.askFreeModelsIfNeeded`). **Agree** saves the yes, then
+    the message goes. **Disable ads** saves the no and sends nothing: the
+    draft keeps its message and its model, and `FreeModelsAdsOffCard`
+    (iPhone: `WorkFreeModelsAdsOffCard`) shows above the prompt box with **Turn ads on** (the sheet again, then the
+    message goes), **Use OpenCode Zen** and the model picker. A later Send
+    after a no shows the card, not the sheet. iPhone apps from before this
+    say **Not now**, and their no sends the message on Zen.
+  - *Anywhere else:* the draft starts on Zen's free model, and nothing is asked.
+  - Closing the sheet sends nothing and keeps the composer as it was; a save
+    that fails keeps the sheet open with its error. A second press while the
+    sheet is open does nothing.
 - A model picked by hand, a restored draft, CLI mode, a parallel set and a
   subagent keep their model. The pick is not remembered as a launch default.
 - Only the composer does this. A launch from an automation, an outside agent
@@ -1828,12 +1834,36 @@ the inference keys and handles consent and country checks
   OpenAI-compatible
   `GET /cloud/free-models/v1/models` and `POST /cloud/free-models/v1/chat/completions`
   with the chat in `X-ADE-Chat-Id`.
-- **Sending and recovery on desktop and web.** Before a Free Model send,
+- <a id="daex-free-models-starting-on"></a>**Starting on, with nobody asked.**
+  Where `startsOnFor` (`sponsoredConsent.ts`) holds, the US outside
+  California with no Global Privacy Control, an account that never answered
+  reads `consent: granted`, so no app, older ones included, asks at Send. A
+  read saves nothing. The person's first use (`/seen`, or a launch they sent)
+  saves the yes with the hashed email Gravity needs (`startFreeModels`), with
+  `terms_version` 0 (`FREE_MODELS_UNASKED_VERSION`, no terms were shown) in
+  `cloud_free_model_consent`; an email that can't be read saves nothing, and
+  the next use tries again. A server from before this reads such a row as no
+  answer and asks, so a rollback is safe. That yes holds only where the
+  models start on: in California or the UK the same person is asked, and their
+  first look from there drops the viewer rows, so a running chat stops: an app
+  sends one look for an open chat even while `consent` is null. A no is
+  never overridden. An unknown state or country is asked. Global Privacy
+  Control over no answer, or over an unasked yes, saves an unasked no: no device
+  starts them on after it, and the person is asked (`consent: null`).
+- **A no while a request is out** stops what would follow it: the answer is read
+  again right before each call to Gravity, a card request or the fallback. A
+  card request that says `freeModels: true`, and a thumbs up on a card asked
+  for such a chat, follow this answer even where no record of the chat is left.
+- **Sending and recovery.** Before a Free Model send,
   the composer checks the account and asks for consent if needed. Closing
   the sheet cancels the send. If the server still returns
-  `free_models_consent`, **Review and retry** reopens the sheet for that
-  message. **Switch model** lets the person choose another model instead.
-  A tracking refusal on the watching iPhone has its own instructions.
+  `free_models_consent`, the turn shows `FreeModelFailureRecovery` with
+  **Turn ads on** (the sheet, then that message again), **Use OpenCode Zen**
+  and the model picker.
+  The iPhone's failure card (`WorkTurnErrorBlockView`) does the same.
+  A tracking refusal on the watching iPhone has its own instructions. The app
+  asks Apple's tracking question itself before such a send
+  ([iOS companion](../sync-and-multi-device/ios-companion.md)).
   Only a viewer report that returns `ok: true` counts as a recent look.
   A rejected report makes the next send refresh the account.
 - **Cards in the composer.** A visible desktop or web pane can claim a
@@ -3116,6 +3146,8 @@ and cloud automations send it with no computer. Routes:
   gate: DAEX Free Models when they can take the chat (409
   `free_models_consent` while there is no answer yet: the client asks, then
   calls again), Zen's model when they can't or the account said no to them.
+  `modelId` in the body is the model the button named: the chat starts on that
+  one or the call is refused, whatever the account's state became since.
   The first message, its files and its id
   stay, the computer stays, `chat.switchedFrom` keeps the first choice (a Retry
   that sends it again keeps the move), it runs once per launch, and an outside

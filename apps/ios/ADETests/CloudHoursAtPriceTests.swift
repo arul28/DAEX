@@ -73,4 +73,28 @@ final class CloudHoursAtPriceTests: XCTestCase {
     XCTAssertNil(old.noBarModelIds)
     XCTAssertEqual(workCloudFreeDefaultModelId(freeModels: old, listedModelIds: [glm, zen]), zen)
   }
+
+  /// Consent: no message goes to the ad partner before a yes, a no is never asked over or sent
+  /// elsewhere, and nothing goes without Apple's tracking answer.
+  func testFreeModelSendWaitsForAdsAndTracking() {
+    let granted = CloudSponsoredState.granted, declined = CloudSponsoredState.declined
+    let authorized = CloudSponsoredTracking.authorized, unasked = CloudSponsoredTracking.notDetermined
+    let cases: [(name: String, consent: String?, tracking: String, turningOn: Bool, expected: WorkFreeModelsSendStep)] = [
+      ("starts on or agreed, tracking allowed", granted, authorized, false, .send),
+      ("starts on or agreed, Apple never asked", granted, unasked, false, .askTracking),
+      ("starts on or agreed, tracking refused", granted, "denied", false, .sheet),
+      ("never answered where a yes is needed", nil, authorized, false, .sheet),
+      ("said no", declined, authorized, false, .adsOff),
+      ("said no, tracking off", declined, "denied", false, .adsOff),
+      ("Turn ads on after a no asks again", declined, authorized, true, .sheet),
+    ]
+    for item in cases {
+      let free = CloudFreeModelsState(modelIds: ["opencode/ade-free/glm-5.3-flash"], available: true, consent: item.consent)
+      XCTAssertEqual(workFreeModelsSendStep(free, tracking: item.tracking, turningOn: item.turningOn), item.expected, item.name)
+    }
+    XCTAssertEqual(workAdeFreeHeldRefusal(message: "Turn on DAEX Free Models first.", detail: "free_models_consent"), .consent)
+    XCTAssertNil(workAdeFreeHeldRefusal(
+      message: "DAEX Free Models need tracking allowed for DAEX on the iPhone watching this chat.", detail: "free_models_consent"
+    ))
+  }
 }

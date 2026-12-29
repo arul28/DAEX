@@ -855,8 +855,13 @@ struct WorkNewChatScreen: View {
   @State private var fallbackPageId = UUID()
   @State var errorMessage: String?
   @State private var modelPickerPresented = false
-  /// The DAEX Free Models sheet the first message of a DAEX Cloud chat opened.
+  /// The DAEX Free Models sheet a first message opened.
   @State private var cloudFreeModelsAsk: WorkCloudFreeModelsAsk?
+  /// The DAEX Free Model a send stopped on because ads are off. While the
+  /// composer has it, `WorkFreeModelsAdsOffCard` shows and the free default moves nothing.
+  @State private var adsOffModelId: String?
+  /// Goes up when Turn ads on worked: the message in the box goes.
+  @State private var sendAfterAdsOn = 0
   @Environment(\.duoLayout) private var duoLayout
   @State var runtimeMode: String = "full-auto"
   @State var reasoningEffort: String = ""
@@ -1479,6 +1484,17 @@ struct WorkNewChatScreen: View {
             .padding(.horizontal, 20)
         }
 
+        if adsOffHere {
+          WorkFreeModelsAdsOffCard(
+            modelId: modelId,
+            disabled: isSending,
+            onTurnAdsOn: turnFreeModelAdsOn,
+            onUseZen: freeModelsZenId.map { zen in { useFreeModel(zen) } },
+            onOtherModels: { modelPickerPresented = true }
+          )
+          .padding(.horizontal, 14)
+        }
+
         VStack(spacing: 0) {
           if let upgrade = shownModelUpgrade {
             // A tab on the prompt box, inset from its sides.
@@ -1828,7 +1844,9 @@ struct WorkNewChatScreen: View {
 
   /// The free default's rule, shared with the Hub (`NewChatCloudPick.takesFreeDefault`).
   private func takesFreeDefault(_ pick: String) -> Bool {
-    NewChatCloudPick.takesFreeDefault(
+    // Ads off never switches the model by itself: the card offers it.
+    guard !adsOffHere else { return false }
+    return NewChatCloudPick.takesFreeDefault(
       pick, modelId: modelId, onFreeDefault: isOnFreeDefault, pickedByPerson: modelPickedByPerson,
       hasHarness: selectedPreset != nil, busy: isSending, sessionMode: sessionMode
     )
@@ -1957,17 +1975,31 @@ struct WorkNewChatScreen: View {
     )
   }
 
-  /// Before a DAEX Cloud send: the DAEX Free Models question when the
-  /// message is the first on one (`NewChatCloudPick.askFreeModelsIfNeeded`).
-  /// A no moves the composer to OpenCode Zen's free model, as the person's
-  /// pick. False: send nothing (the draft stays), with the sentence if any.
+  /// A message waits here on a model whose ads are off (`WorkFreeModelsAdsOffCard`).
+  private var adsOffHere: Bool {
+    WorkFreeModelsAdsOffCard.shows(stoppedOn: adsOffModelId, modelId: modelId, freeModels: cloudStore.account?.freeModels)
+  }
+
+  /// OpenCode Zen's free model where this chat would run.
+  private var freeModelsZenId: String? {
+    NewChatCloudPick.zenModelId(onCloud: isCloudSelected, cloudLaunches: cloudLaunches)
+  }
+
+  /// Before a send: the DAEX Free Models question
+  /// (`NewChatCloudPick.askFreeModelsIfNeeded`). False: send nothing; the
+  /// draft stays, with the ads-off card or the sentence if any.
   @MainActor
-  func askCloudFreeModelsIfNeeded() async -> Bool {
-    let name = cloudProviderEntry?.models.first { $0.id == modelId }?.displayName ?? modelId
+  func askFreeModelsIfNeeded(turningOn: Bool = false) async -> Bool {
+    guard sessionMode == .chat, workIsAdeFreeModel(modelId) else { return true }
+    let asked = modelId
+    let name = cloudProviderEntry?.models.first { $0.id == asked }?.displayName ?? prettyNewChatModelName(asked)
     busy = true
     let answer = await NewChatCloudPick.askFreeModelsIfNeeded(
-      modelId: modelId, modelName: name, cloudStore: cloudStore, cloudLaunches: cloudLaunches, into: $cloudFreeModelsAsk
+      modelId: asked, modelName: name, turningOn: turningOn, cloudStore: cloudStore,
+      zenModelId: { freeModelsZenId }, into: $cloudFreeModelsAsk
     )
+    // Set before `busy` ends: a start ending runs the free default again.
+    adsOffModelId = answer == .adsOff ? asked : (answer == .stop(nil) ? adsOffModelId : nil)
     busy = false
     switch answer {
     case .send:
@@ -1978,9 +2010,20 @@ struct WorkNewChatScreen: View {
       selectedPreset = nil
       applyFreeModelSelection(freeModelSelection(zen))
       return true
+    case .adsOff:
+      return false
     case .stop(let message):
       if let message { errorMessage = message }
       return false
+    }
+  }
+
+  /// Turn ads on: the question again, then the message in the box goes.
+  private func turnFreeModelAdsOn() {
+    guard !isSending else { return }
+    errorMessage = nil
+    Task { @MainActor in
+      if await askFreeModelsIfNeeded(turningOn: true) { sendAfterAdsOn += 1 }
     }
   }
 
@@ -2005,6 +2048,7 @@ struct WorkNewChatScreen: View {
   /// Puts back what the page opened on when the free model ADE chose no
   /// longer applies (another machine, no machine, someone signed in).
   private func revertFreeDefault() {
+    guard !adsOffHere else { return }
     guard isOnFreeDefault else {
       freeDefaultSelection = nil
       return
@@ -2173,6 +2217,7 @@ struct WorkNewChatScreen: View {
       text: firstMessage.text,
       issues: launchIssues,
       modelPickedByPerson: modelPickedByPerson,
+      adsOffModelId: adsOffModelId == modelId ? adsOffModelId : nil,
       hostLaunchDefaultsChecked: hostLaunchDefaultsChecked,
       fastModeAllowed: fastModeAllowed,
       opening: openingPlace,
@@ -2213,6 +2258,13 @@ struct WorkNewChatScreen: View {
     launchIssues = kept.issues
     // The computer's launch defaults never replace a model picked before.
     modelPickedByPerson = kept.modelPickedByPerson
+    if let stopped = kept.adsOffModelId {
+      // The message waits on this model: the free default would put this copy on another one.
+      adsOffModelId = stopped
+      let selection = freeModelSelection(stopped)
+      freeDefaultSelection = selection
+      applyFreeModelSelection(selection)
+    }
     hostLaunchDefaultsChecked = kept.hostLaunchDefaultsChecked
     fastModeAllowed = kept.fastModeAllowed
   }
@@ -3340,6 +3392,7 @@ struct WorkNewChatScreen: View {
       launchMenu: AnyView(launchOptionsMenu),
       resumeSend: resumeSend,
       onResumeBlocked: noteCopiedWithoutSend,
+      sendAfterAdsOn: sendAfterAdsOn,
       onSend: send(text:attachments:),
       onTakeFailed: takeFailedSubmission(before:)
     )
@@ -3513,6 +3566,8 @@ private struct WorkNewChatComposerBar: View {
   var resumeSend = 0
   /// The message can't go after all: it stays here.
   var onResumeBlocked: () -> Void = {}
+  /// Goes up when ads were turned on for the message that waits here.
+  var sendAfterAdsOn = 0
   /// False when nothing was sent: the message stays here.
   let onSend: @MainActor (String, [WorkChatInputAttachment]) -> Bool
   /// Takes back a message whose start failed, joined with what is typed here.
@@ -3653,6 +3708,7 @@ private struct WorkNewChatComposerBar: View {
     .onChange(of: resumeSend) { _, _ in
       if canSend, !busy { dispatch() } else { onResumeBlocked() }
     }
+    .onChange(of: sendAfterAdsOn) { _, _ in dispatch() }
     .workChatFileAttachmentPickers(
       presentedPicker: $presentedPicker,
       attachments: $attachments,
@@ -3883,6 +3939,7 @@ final class WorkNewChatPoseCarry {
     var text: String
     var issues: [WorkLaunchIssue]
     var modelPickedByPerson: Bool
+    var adsOffModelId: String?
     var hostLaunchDefaultsChecked: Bool
     var fastModeAllowed: Bool
     var opening: WorkNewChatOpenTarget?

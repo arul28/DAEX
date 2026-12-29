@@ -46,10 +46,13 @@ const SEND_DEFERRED_TARGETS = "send_deferred_targets";
  */
 const PREFETCHED_AD = "prefetched";
 const PREFETCHED_PREFIX = "prefetched:";
+/** A kept card asked for a DAEX Free Models chat, with nothing else to note about it. */
+const FREE_MODELS_AD = "free_models";
+const FREE_MODELS_SUFFIX = `|${FREE_MODELS_AD}`;
 export type PrefetchTargets = { instanceId: string | null; phoneId: string | null; free: boolean };
 
-const encodePrefetchReason = (targets?: PrefetchTargets): string => (targets
-  ? `${PREFETCHED_PREFIX}${targets.instanceId ?? ""}|${targets.phoneId ?? ""}|${targets.free ? "1" : "0"}`
+const encodePrefetchReason = (targets: PrefetchTargets | undefined, freeModels: boolean): string => (targets
+  ? `${PREFETCHED_PREFIX}${targets.instanceId ?? ""}|${targets.phoneId ?? ""}|${targets.free ? "1" : "0"}${freeModels ? FREE_MODELS_SUFFIX : ""}`
   : PREFETCHED_AD);
 
 const decodePrefetchReason = (reason: string | null): { prefetched: boolean; prefetchTargets?: PrefetchTargets } => {
@@ -61,6 +64,14 @@ const decodePrefetchReason = (reason: string | null): { prefetched: boolean; pre
     prefetchTargets: { instanceId: instanceId || null, phoneId: phoneId || null, free: free === "1" },
   };
 };
+
+/**
+ * Whether a kept card was asked for a DAEX Free Models chat, so its thumbs up or down follows that answer. A
+ * prefetched card with no targets is the server's own cover request (`askFreeModelCoverage`), always theirs.
+ */
+export const askedForFreeModels = (reason: string | null): boolean =>
+  reason === FREE_MODELS_AD || reason === SEND_DEFERRED_TARGETS || reason === PREFETCHED_AD || reason?.endsWith(FREE_MODELS_SUFFIX) === true
+  || decodePrefetchReason(reason).prefetchTargets?.free === true;
 
 export const IS_PREFETCHED_SQL = `(coalesce(reason, '') = '${PREFETCHED_AD}' or substr(coalesce(reason, ''), 1, ${PREFETCHED_PREFIX.length}) = '${PREFETCHED_PREFIX}')`;
 
@@ -232,12 +243,13 @@ export async function cardRequestOut(env: GravityEnv, userId: string, chatId: st
  * message, whose no card the reply's end may ask about once more.
  * `sessionChatId`: the chat whose Gravity session the card was asked under,
  * when not `chatId` (a routed or sidebar card): its feedback goes under it.
+ * `freeModels`: the card was asked for a DAEX Free Models chat (`askedForFreeModels`).
  * `withIt`: writes in the answer's own transaction, each only while the guard
  * it is given holds (this claim saved the answer).
  */
-export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, deferredSendTargets = false, prefetchTargets, sessionChatId, withIt }: { fromSend?: boolean; fromPrefetch?: boolean; deferredSendTargets?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string; withIt?: (saved: { sql: string; binds: unknown[] }) => D1PreparedStatement[] } = {}): Promise<boolean> {
+export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, deferredSendTargets = false, prefetchTargets, sessionChatId, freeModels = false, withIt }: { fromSend?: boolean; fromPrefetch?: boolean; deferredSendTargets?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string; freeModels?: boolean; withIt?: (saved: { sql: string; binds: unknown[] }) => D1PreparedStatement[] } = {}): Promise<boolean> {
   const reason = answer.ad
-    ? (fromPrefetch ? encodePrefetchReason(prefetchTargets) : fromSend && deferredSendTargets ? SEND_DEFERRED_TARGETS : null)
+    ? (fromPrefetch ? encodePrefetchReason(prefetchTargets, freeModels) : fromSend && deferredSendTargets ? SEND_DEFERRED_TARGETS : freeModels ? FREE_MODELS_AD : null)
     : fromSend && (answer.reason ?? "no_fill") === "no_fill" ? SEND_NO_FILL : answer.reason ?? "no_fill";
   const save = env.DB.prepare(`
     update cloud_sponsored_turns set ad_json = ?, reason = ?, session_chat_id = ?

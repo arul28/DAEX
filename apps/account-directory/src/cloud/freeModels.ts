@@ -35,16 +35,20 @@ import {
 } from "./gravity";
 import {
   clearFreeViewers,
-  FREE_MODELS_OLDEST_ANSWER_VERSION,
   FREE_MODELS_OTHER_PROVIDERS_VERSION,
+  FREE_MODELS_UNASKED_VERSION,
+  FREE_YES_STORED_SQL,
   LAUNCH_CLAIM_MS,
+  freeStartsOn,
   freeYesHolds,
   honorFreeGpc,
   outsideInferenceCountries,
   readFreeConsent,
   shownFreeConsent,
   statedTermsVersion,
+  storedFreeYes,
   yesNamesOtherProviders,
+  type FreeConsentRow,
 } from "./freeModelsConsent";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, json, readJson, shortString } from "./http";
 import { utcDay } from "./plans";
@@ -114,7 +118,9 @@ import { isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportClo
  * - a Free account can use the models with smaller limits while admission is
  *   open. A hold (`freeModelsHoldOf`) locks them until it clears or the
  *   account adds a card or moves to a paid plan;
- * - the account's yes to the ADE Free Models sheet, for the current terms;
+ * - the account's yes to the ADE Free Models sheet, or, where these models
+ *   start on with nobody asked (`freeStartsOn`: the US outside California), the
+ *   yes saved at the person's first use there, which holds only there;
  * - someone has the chat open in ADE (`POST /seen` from their device): a
  *   record no older than 15 minutes, or a turn still running (a call in the
  *   last 10 minutes) slowed for up to 3 hours since the last look. Automations,
@@ -303,7 +309,7 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
   // Fallback-only countries require terms naming other providers (v2+).
   const shownConsent = outsideInference && available && consent?.consent === "granted" && !yesNamesOtherProviders(consent)
     ? null
-    : shownFreeConsent(consent, who);
+    : shownFreeConsent(env, consent, who);
   return {
     modelIds: visibleForPlan.map((model) => model.id),
     ...(upgradeModelIds.length ? { upgradeModelIds } : {}),
@@ -322,12 +328,48 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
 }
 
 /**
+ * The account's answer for a person's own use of these models (a chat open on
+ * their device, a launch they sent). Where the models start on
+ * (`freeStartsOn`), the first use saves the yes with the hashed email Gravity
+ * needs, never over an answer saved meanwhile. A read of the account saves
+ * nothing, so an account that never uses these models keeps no such row. An
+ * email that can't be read saves nothing either: a yes without its hash would
+ * refuse every call, and the next use tries again.
+ */
+async function startFreeModels(env: GravityEnv, userId: string, who: SponsoredRequester, now: number): Promise<FreeConsentRow | null> {
+  // A browser's Global Privacy Control from the US opts the whole account out (and clears every record).
+  const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
+  if (!freeStartsOn(env, consent, who)) {
+    // A yes whose email couldn't be read when it was saved: read now, or every call stays refused.
+    if (freeYesHolds(env, consent, who) && !consent.email_hash) {
+      const emailHash = await accountEmailHash(env, userId);
+      if (!emailHash) return consent;
+      await env.DB.prepare("update cloud_free_model_consent set email_hash = ? where user_id = ? and consent = 'granted' and decided_at = ? and email_hash is null")
+        .bind(emailHash, userId, consent.decided_at).run();
+      return readFreeConsent(env, userId);
+    }
+    // A yes nobody was asked for, and the person is now where they must be: their open chats' records still
+    // name the old place, and a running turn would keep going on them for hours.
+    if (storedFreeYes(consent) && !freeYesHolds(env, consent, who)) await clearFreeViewers(env, userId).run();
+    return consent;
+  }
+  const emailHash = await accountEmailHash(env, userId);
+  if (!emailHash) return null;
+  const saved = await env.DB.prepare(`
+    insert into cloud_free_model_consent (user_id, consent, email_hash, decided_at, country, region, gpc, terms_version)
+    values (?, 'granted', ?, ?, ?, ?, 0, ?) on conflict (user_id) do nothing
+  `).bind(userId, emailHash, now, who.country, who.region, FREE_MODELS_UNASKED_VERSION).run();
+  if (saved.meta?.changes) logCloud("cloud.free_models.consent", { consent: "granted", source: "auto" });
+  return readFreeConsent(env, userId);
+}
+
+/**
  * The person's answer to the sheet, on every machine. A yes keeps the SHA-256
  * of the account's email now (Gravity needs it on every call) and the terms
  * it was given for; a no keeps nothing of it, and where the person watched
  * from goes in the same transaction. A yes saves only over the answer it
- * read: a no saved meanwhile, on another screen while the email was read,
- * holds. A no saves while the switch is off too.
+ * read, or over one saved meanwhile with nobody asked: a no saved meanwhile,
+ * on another screen while the email was read, holds. A no saves while the switch is off too.
  */
 async function handleConsent(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const body = await readJson(request);
@@ -357,7 +399,10 @@ async function handleConsent(request: Request, env: GravityEnv, userId: string, 
   }
   const before = await readFreeConsent(env, userId);
   const emailHash = consent === "granted" ? await accountEmailHash(env, userId) : null;
-  const guard = consent === "declined" ? "" : before ? " where cloud_free_model_consent.decided_at = ?" : " where 0";
+  const overUnasked = `(cloud_free_model_consent.consent = 'granted' and cloud_free_model_consent.terms_version = ${FREE_MODELS_UNASKED_VERSION})`;
+  // The whole answer it read, not only its time: a no saved in the same millisecond is another answer.
+  const overRead = "(cloud_free_model_consent.decided_at = ? and cloud_free_model_consent.consent = ? and cloud_free_model_consent.terms_version = ?)";
+  const guard = consent === "declined" ? "" : ` where ${overUnasked}${before ? ` or ${overRead}` : ""}`;
   // A yes keeps the terms the app showed; one from an older app never lowers a newer yes. A no keeps none of it.
   const write = env.DB.prepare(`
     insert into cloud_free_model_consent (user_id, consent, email_hash, decided_at, country, region, gpc, terms_version) values (?, ?, ?, ?, ?, ?, ?, ?)
@@ -370,7 +415,7 @@ async function handleConsent(request: Request, env: GravityEnv, userId: string, 
     // A yes from a browser that sends Global Privacy Control is the person's own choice: it holds there.
     consent === "granted" && gpcOptsOut(who) ? 1 : 0,
     consent === "granted" ? statedTermsVersion(body.termsVersion) : CLOUD_FREE_MODELS_TERMS_VERSION,
-    ...(guard && before ? [before.decided_at] : []),
+    ...(guard && before ? [before.decided_at, before.consent, before.terms_version] : []),
   );
   const [saved] = consent === "declined" ? await env.DB.batch([write, clearFreeViewers(env, userId)]) : [await write.run()];
   if (saved?.meta?.changes) logCloud("cloud.free_models.consent", { consent });
@@ -412,21 +457,25 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
   const ip = clientIp(request);
   if (!ip || !(await inferenceReaches(env, userId, await inferenceSwitch(env)))) return json({ ok: false });
   const who = sponsoredRequester(request);
-  // A browser's Global Privacy Control from the US opts the whole account out (and clears every record), from any network: an opt-out is taken from anywhere.
-  const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
-  if (!freeYesHolds(consent, who) || await fromOwnComputer(env, userId, request, now)) return json({ ok: false });
+  // An opt-out is taken from any network, a browser's Global Privacy Control included; a yes and an open chat are not.
+  if (await fromOwnComputer(env, userId, request, now)) {
+    await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
+    return json({ ok: false });
+  }
+  if (!freeYesHolds(env, await startFreeModels(env, userId, who, now), who)) return json({ ok: false });
   // Written only while the answer is still yes, in the same statement: a no that lands meanwhile wins.
-  await env.DB.prepare(`
+  const looked = await env.DB.prepare(`
     insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at)
     select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-    where exists (select 1 from cloud_free_model_consent where user_id = ? and consent = 'granted' and terms_version >= ?)
+    where exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
     on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, device_type = excluded.device_type,
       os = excluded.os, os_version = excluded.os_version, tracking = excluded.tracking, country = excluded.country,
       region = excluded.region, seen_at = excluded.seen_at
   `).bind(
     userId, chatId, ip, clientUa(request, device), device.type, device.os, device.osVersion ?? null, device.tracking ?? null, who.country, who.region, now,
-    userId, FREE_MODELS_OLDEST_ANSWER_VERSION,
+    userId,
   ).run();
+  if (!looked.meta?.changes) return json({ ok: false });
   // The GitHub rule is settled here too, so an account that never read its state is held before its first call.
   const account = await loadAccount(env, userId, now);
   await settleForFreeModels(env, account, { now, waitUntil: waitUntilOr(waitUntil) });
@@ -448,9 +497,7 @@ async function handleModels(env: GravityEnv, userId: string, now: number): Promi
   });
 }
 
-type ViewerRow = { ip: string | null; ua: string | null; os: string | null; tracking: string | null; country: string | null; seen_at: number };
-/** No request's Global Privacy Control is read here: the call comes from the chat's machine, and a record exists only after a yes that held on the person's device. */
-const MACHINE: SponsoredRequester = { country: null, region: null, gpc: false };
+type ViewerRow = { ip: string | null; ua: string | null; os: string | null; tracking: string | null; country: string | null; region: string | null; seen_at: number };
 
 /** One model call, checked in the order the module comment lists, then sent to Gravity or on DAEX's own key. */
 async function handleChat(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
@@ -494,10 +541,10 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     return refuse("free_models_locked");
   }
   const consent = await readFreeConsent(env, userId);
-  if (!freeYesHolds(consent, MACHINE)) return refuse("free_models_consent");
+  if (!storedFreeYes(consent)) return refuse("free_models_consent");
   const chatId = shortString(request.headers.get(CLOUD_FREE_MODELS_CHAT_HEADER), 160);
   if (!chatId || !isChatId(chatId)) return refuse("free_models_not_watched", "DAEX Free Models run only in a DAEX chat.");
-  const readViewer = () => env.DB.prepare("select ip, ua, os, tracking, country, seen_at from cloud_free_model_viewers where user_id = ? and chat_id = ?")
+  const readViewer = () => env.DB.prepare("select ip, ua, os, tracking, country, region, seen_at from cloud_free_model_viewers where user_id = ? and chat_id = ?")
     .bind(userId, chatId).first<ViewerRow>();
   const [found, chat, meter] = await Promise.all([
     readViewer(),
@@ -513,6 +560,10 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   }
   const watchState = watched(viewer, chat, now);
   if (!viewer?.ip || watchState === "unwatched") return refuse("free_models_not_watched");
+  // Where the person is, from their device: a yes saved without asking holds only where these models start on. No
+  // Global Privacy Control is read here: the call comes from the chat's machine, and a record exists only after a yes
+  // that held on the person's device.
+  if (!freeYesHolds(env, consent, { country: viewer.country, region: viewer.region, gpc: false })) return refuse("free_models_consent");
   const backgroundSlowed = watchState === "background";
   // The inference caller may share a VM egress IP with unrelated accounts.
   // Only the trusted viewer record identifies the network that opened the chat.
@@ -662,12 +713,27 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     void keep(env.DB.prepare("update cloud_free_model_chats set last_at = max(last_at, ?) where user_id = ? and chat_id = ?")
       .bind(Date.now(), userId, chatId).run().catch(() => undefined));
   };
+  // Nothing more goes to Gravity or a provider for this call once the person says no, moves to where they must be
+  // asked, or turns tracking off, however long an earlier answer took.
+  const yesNow = async (otherProviders = false): Promise<boolean> => {
+    const [answer, look] = await Promise.all([readFreeConsent(env, userId), readViewer()]);
+    return look != null && freeYesHolds(env, answer, { country: look.country, region: look.region, gpc: false })
+      && hashedEmailFor(look, answer.email_hash) != null && (!otherProviders || yesNamesOtherProviders(answer));
+  };
+  const stopped = async (otherProviders = false): Promise<Response | null> => {
+    try {
+      return await yesNow(otherProviders) ? null : refuse("free_models_consent");
+    } catch (error) {
+      reportCloudFailure("cloud.free_models.consent_unread", { message: error instanceof Error ? error.message : "unknown" });
+      return refuse("free_models_unavailable");
+    }
+  };
   /** Why DAEX's key had no room for this call. */
   const ownKey: { full: HoldRefusal | null } = { full: null };
   const viaFallback = async (gravity: FallbackCall["gravity"], count: () => Promise<void>): Promise<Response | null> => {
     if (!(await mayUseOwnKey())) return null;
     const result = await callFallback({
-      env, userId, chatId, body, model, settings, now, signal: request.signal, gravity, count, keep,
+      env, userId, chatId, body, model, settings, now, signal: request.signal, gravity, stopped: () => stopped(true), count, keep,
       sessionId: await ownKeySessionId(userId, chatId),
       recordTokens: (usage) => recordUsage(env, userId, chatId, null, usage, Date.now()),
       onActivity: touchChat,
@@ -752,6 +818,8 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   let refused: UpstreamRefusal | null = null;
   // Uncovered, and every account's minute at Gravity has no room for a second call: busy, not failed.
   let minuteFull = false;
+  const ended = await stopped();
+  if (ended) return ended;
   try {
     upstream = await askGravityModel();
     // No recent card request in the chat's session covers the call: the server asks for one, then Gravity once
@@ -761,9 +829,14 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       const watcher = { ip: viewer.ip, ua: viewer.ua, os: viewer.os, tracking: viewer.tracking, country: viewer.country };
       // The minute first: with no room for the second call, no card request goes for it either.
       if (isUncovered(refused)) minuteFull = !(await takeRequest(env, ALL, "free_models_all", now));
-      if (isUncovered(refused) && !minuteFull && (await coverCall(env, { userId, chatId, watcher, emailHash, text: lastUserText(body.messages), live: inference.live, settings }, now, waitUntil))) {
-        upstream = await askGravityModel();
-        refused = null;
+      if (isUncovered(refused) && !minuteFull) {
+        const covered = await coverCall(env, { userId, chatId, watcher, emailHash, text: lastUserText(body.messages), live: inference.live, settings, stillYes: yesNow }, now, waitUntil);
+        const endedSince = await stopped();
+        if (endedSince) return endedSince;
+        if (covered) {
+          upstream = await askGravityModel();
+          refused = null;
+        }
       }
     }
   } catch (error) {
@@ -858,6 +931,7 @@ export async function noteFreeModelLaunch(env: GravityEnv, userId: string, reque
   // The launch says a person watches only where one sent it: their phone, laptop or browser, never a computer of theirs here.
   if (await fromOwnComputer(env, userId, request, now)) return;
   const who = sponsoredRequester(request);
+  if (!freeYesHolds(env, await startFreeModels(env, userId, who, now), who)) return;
   const ua = request.headers.get("user-agent")?.trim().slice(0, 512) || null;
   // The iPhone app (a native Apple client) says nothing of its tracking answer here: the
   // stand-in reads as that app with none, so no hashed email goes until the phone reports
@@ -866,12 +940,12 @@ export async function noteFreeModelLaunch(env: GravityEnv, userId: string, reque
   await env.DB.prepare(`
     insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, os, tracking, country, region, seen_at)
     select ?, ?, ?, ?, ?, null, ?, ?, ?
-    where exists (select 1 from cloud_free_model_consent where user_id = ? and consent = 'granted' and terms_version >= ?)
+    where exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
     on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, os = excluded.os, tracking = null,
       country = excluded.country, region = excluded.region, seen_at = excluded.seen_at
   `).bind(
     userId, `${LAUNCH_VIEWER_PREFIX}${launchId}`, ip, iPhoneApp ? `${IOS_APP_UA_PREFIX}launch` : ua, iPhoneApp ? "ios" : null, who.country, who.region, now,
-    userId, FREE_MODELS_OLDEST_ANSWER_VERSION,
+    userId,
   ).run();
 }
 

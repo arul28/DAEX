@@ -149,6 +149,8 @@ struct CloudSignInStepDetail: View {
     CloudSignInCodeOutcome.refusalFallback
   ]
 
+  private static let accessUnread = "Couldn't check Free Models access. Check your account and try again."
+
   private var isKey: Bool { signIn.kind == "api_key" }
   private var needsInput: Bool { isKey || signIn.kind == "url_paste" || signIn.needsPastedCode }
   private var busy: Bool { codeState == .checking }
@@ -266,6 +268,12 @@ struct CloudSignInStepDetail: View {
           resumeAfterConsent(token)
         } onClose: {
           if token == attempt { consentOpen = false }
+        } onDeclined: {
+          guard token == attempt else { return }
+          consentOpen = false
+          // A no moves nothing by itself: the server then offers a free model without ads.
+          freeModelError = "Ads are off, so \(label) can't start. Pick another model, or turn ads on in Settings › \(Brand.cloudName)."
+          Task { await onDone() }
         }
       }
     }
@@ -307,6 +315,17 @@ struct CloudSignInStepDetail: View {
     freeModelError = nil
     Task {
       defer { if token == attempt { freeModelBusy = false } }
+      guard let allowed = await trackingAllows(choice.modelId) else {
+        if token == attempt { freeModelError = Self.accessUnread }
+        return
+      }
+      guard allowed else {
+        guard token == attempt else { return }
+        consentChoice = choice
+        consentOpen = true
+        return
+      }
+      guard token == attempt else { return }
       do {
         try await launches.switchModel(launchId, provider: choice.provider, modelId: choice.modelId, label: choice.label, using: syncService)
       } catch CloudServerClient.Failure.refused(let code, _, _) where code == "free_models_consent" && !afterConsent {
@@ -317,6 +336,22 @@ struct CloudSignInStepDetail: View {
         if token == attempt { freeModelError = cloudServerFailureMessage(error) }
       }
     }
+  }
+
+  /// With ads already on, Apple's question is all a DAEX Free Model still needs, and no sheet of ours
+  /// asks it. False: tracking stays off, which the gate sheet explains. Nil: the account can't be
+  /// read, so nothing starts.
+  private func trackingAllows(_ modelId: String) async -> Bool? {
+    guard workIsAdeFreeModel(modelId) else { return true }
+    let sponsored = CloudSponsoredStore.shared
+    sponsored.refreshTracking()
+    if sponsored.tracking == CloudSponsoredTracking.authorized { return true }
+    // Not read yet: whether ads are on decides who asks first, Apple or the sheet.
+    if AccountCloudStore.shared.account == nil { await AccountCloudStore.shared.refreshFreeModelsUsage(using: syncService) }
+    guard let account = AccountCloudStore.shared.account else { return nil }
+    guard account.freeModels?.granted == true else { return true }
+    await sponsored.askTrackingOnce()
+    return sponsored.tracking == CloudSponsoredTracking.authorized
   }
 
   private var terminalStep: some View {
@@ -434,6 +469,15 @@ struct CloudSignInStepDetail: View {
     let token = attempt
     Task {
       defer { if token == attempt { freeModelBusy = false } }
+      guard let allowed = await trackingAllows(freeModel.modelId) else {
+        if token == attempt { freeModelError = Self.accessUnread }
+        return
+      }
+      guard allowed else {
+        if token == attempt { consentOpen = true }
+        return
+      }
+      guard token == attempt else { return }
       let answer = await launches.startOnFreeModel(launchId, freeModel: freeModel, using: syncService)
       guard token == attempt else { return }
       switch answer {

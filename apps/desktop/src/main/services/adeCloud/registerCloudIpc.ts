@@ -314,13 +314,14 @@ export function registerCloudIpc(args: {
   // "Start with a free model instead" on a launch waiting in its sign-in step:
   // the account server moves the chat to DAEX Free Models and the launch's
   // computer starts it. Account level, by the launch id: no pin.
-  ipcMain.handle(IPC.cloudLaunchFreeModel, async (event, arg?: { launchId?: unknown }): Promise<CloudLaunchFreeModelResult> => {
+  ipcMain.handle(IPC.cloudLaunchFreeModel, async (event, arg?: { launchId?: unknown; modelId?: unknown }): Promise<CloudLaunchFreeModelResult> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudLaunchFreeModel)) throw new Error(`${BRAND.NAME} can't do that from here.`);
     const launchId = typeof arg?.launchId === "string" ? arg.launchId.trim() : "";
     if (!launchId || launchId.length > 80) throw new Error(`${BRAND.NAME} doesn't know that start.`);
     const baseUrl = directoryBaseUrl();
     if (!baseUrl) throw new Error(`${BRAND.NAME}'s account service isn't set up on this computer.`);
-    return await launchFreeModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), launchId);
+    const modelId = typeof arg?.modelId === "string" ? arg.modelId.trim().slice(0, 200) : "";
+    return await launchFreeModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), launchId, modelId || undefined);
   });
   ipcMain.handle(IPC.cloudLaunchSwitchModel, async (event, arg?: { launchId?: unknown; provider?: unknown; modelId?: unknown }): Promise<CloudLaunchSwitchModelResult> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudLaunchSwitchModel)) throw new Error(`${BRAND.NAME} can't do that from here.`);

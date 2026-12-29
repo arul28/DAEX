@@ -1405,9 +1405,11 @@ struct WorkSessionDestinationContent: View {
   /// again when the account's live phone changes and after each turn (a turn
   /// is when a chat takes the phone); nil with none.
   @State var sponsoredHeldPhoneId: String?
-  /// Resumes the suspended `sendMessage` call once the user resolves or dismisses the tracking-off recovery sheet.
-  @State var trackingOffRecoveryContinuation: CheckedContinuation<Bool, Never>? = nil
-  @State var trackingOffRecoveryPresented = false
+  /// The DAEX Free Models sheet a send opened; `sendMessage` waits for its answer.
+  @State var freeModelsAsk: WorkCloudFreeModelsAsk?
+  @State var askingFreeModels = false
+  /// The DAEX Free Model a send stopped on because ads are off (`WorkFreeModelsAdsOffCard`).
+  @State var adsOffModelId: String?
   /// Counts this chat's finished turns, so the held phone is read again after each.
   @State private var sponsoredTurnsEnded = 0
   // Last non-nil summary this mounted instance ever observed. The composer's
@@ -1844,23 +1846,74 @@ struct WorkSessionDestinationContent: View {
     return state.lists(summary.modelId ?? "") || state.lists(summary.model) ? state : nil
   }
 
-  /// Resolves whether an outgoing send will actually run on a sponsored DAEX
-  /// Free Model: idle or resting-cloud sends carry any held model pick, whereas
-  /// active-turn steers still run on the active turn's model.
-  func sponsoredFreeModelsForOutgoingSend(useSteer: Bool) -> CloudFreeModelsState? {
-    guard let state = accountCloud.account?.freeModels, state.available, state.granted else { return nil }
+  /// The DAEX Free Model an outgoing send would run on: idle or resting-cloud
+  /// sends carry any held model pick, whereas active-turn steers still run on
+  /// the active turn's model. Nil also while the GitHub rule holds it (the line
+  /// above the prompt box says so) or the chat reports to a parent: the server's
+  /// or the computer's own refusal answers those. The model's own id says it is
+  /// one also before the account is read, and where it can't run them.
+  func freeModelForOutgoingSend(useSteer: Bool) -> String? {
+    let state = accountCloud.account?.freeModels
+    guard state?.locked == nil else { return nil }
     let summary = useSteer
       ? composerChatSummary
       : workSummaryShowingHeldPick(composerChatSummary, heldModelPick(for: sessionId))
-    guard let summary else { return nil }
-    return state.lists(summary.modelId ?? "") || state.lists(summary.model) ? state : nil
+    guard let summary,
+          !workChatReportsToParent(spawnKind: summary.spawnKind, parentSessionId: summary.orchestrationParentSessionId)
+    else { return nil }
+    return [summary.modelId ?? "", summary.model].first { state?.lists($0) == true || workIsAdeFreeModel($0) }
   }
 
-  func finishTrackingOffRecovery(shouldSend: Bool) {
-    let continuation = trackingOffRecoveryContinuation
-    trackingOffRecoveryContinuation = nil
-    trackingOffRecoveryPresented = false
-    continuation?.resume(returning: shouldSend)
+  /// The DAEX Free Model that stops an outgoing send until the person answers:
+  /// ads not agreed to, tracking not allowed on this iPhone, or a place they don't run in. The
+  /// server may know this chat from another device where all of that holds, so the phone decides.
+  /// Before the account is read, tracking alone does.
+  func freeModelHoldingSend(useSteer: Bool) -> String? {
+    guard let modelId = freeModelForOutgoingSend(useSteer: useSteer) else { return nil }
+    let tracking = CloudSponsoredStore.shared.tracking
+    let goes = accountCloud.account?.freeModels.map { $0.available && workFreeModelsSendStep($0, tracking: tracking, turningOn: false) == .send }
+      ?? (tracking == CloudSponsoredTracking.authorized)
+    return goes ? nil : modelId
+  }
+
+  /// Asks what `modelId` needs (`NewChatCloudPick.askFreeModelsIfNeeded`).
+  /// False: nothing is sent, and the message stays in the box.
+  @MainActor
+  func askFreeModels(_ modelId: String, turningOn: Bool = false) async -> Bool {
+    guard !askingFreeModels else { return false }
+    askingFreeModels = true
+    defer { askingFreeModels = false }
+    let answer = await NewChatCloudPick.askFreeModelsIfNeeded(
+      modelId: modelId, modelName: prettyWorkChatModelName(modelId), turningOn: turningOn, cloudStore: accountCloud,
+      zenModelId: { workFreeModelFallbackDefaultId }, into: $freeModelsAsk
+    )
+    switch answer {
+    case .send:
+      adsOffModelId = nil
+      return true
+    case .sendOn(let zen):
+      adsOffModelId = nil
+      return await selectModel(zen)
+    case .adsOff:
+      adsOffModelId = modelId
+      return false
+    case .stop(let message):
+      if let message { errorMessage = message }
+      return false
+    }
+  }
+
+  /// Turn ads on: whether the stopped message may go now.
+  @MainActor
+  func turnFreeModelAdsOn() async -> Bool {
+    // Not held any more (another model, turned on elsewhere): the send decides.
+    guard let modelId = freeModelForOutgoingSend(useSteer: false) else { return true }
+    return await askFreeModels(modelId, turningOn: true)
+  }
+
+  func cancelFreeModelsAsk() {
+    freeModelsAsk?.answer(nil)
+    freeModelsAsk = nil
   }
 
   var sessionCloudMachineKey: String? {
@@ -3702,20 +3755,7 @@ struct WorkSessionDestinationContent: View {
       // downward swipe, so pulling down at the top of the thread (to load
       // older messages) closed the chat. Back is the button or the edge swipe.
       .adeAnalyticsScreen(.workSession)
-      .sheet(
-        isPresented: $trackingOffRecoveryPresented,
-        onDismiss: { finishTrackingOffRecovery(shouldSend: false) }
-      ) {
-        WorkTrackingOffRecoverySheet(
-          onSwitchToOpenCodeZen: {
-            let switched = await selectModel(workFreeModelFallbackDefaultId)
-            finishTrackingOffRecovery(shouldSend: switched)
-          },
-          onAuthorized: {
-            finishTrackingOffRecovery(shouldSend: true)
-          }
-        )
-      }
+      .workCloudFreeModelsAsk($freeModelsAsk)
       .sheet(item: $fullscreenImage) { image in
         WorkFullscreenImageView(image: image)
       }
@@ -4153,7 +4193,7 @@ struct WorkSessionDestinationContent: View {
     // The unsubscribe task below outlives this view: it holds these, not the view.
     let syncService = self.syncService
     let sessionId = self.sessionId
-    finishTrackingOffRecovery(shouldSend: false)
+    cancelFreeModelsAsk()
     if chatDestinationVisible {
       chatDestinationVisible = false
       syncService.noteChatDestinationDisappeared(sessionId: sessionId)
@@ -4847,6 +4887,7 @@ struct WorkSessionDestinationContent: View {
     actions.onSendWithCompaction = { text, attachments, mode, enabled in
       await sendMessage(text, attachments: attachments, deliveryMode: mode, compactFirst: enabled)
     }
+    actions.onTurnFreeModelAdsOn = { await turnFreeModelAdsOn() }
     actions.onSteerPlainText = { text in await steerPlainText(text) }
     actions.onInterrupt = interruptSession
     actions.onRestoreCancelledQueue = restoreCancelledQueueAction
@@ -5089,6 +5130,9 @@ struct WorkSessionDestinationContent: View {
     chatView.cloudHeld = cloudHeldThread(frame: thread.frame)
     chatView.sponsoredInstanceId = sponsoredInstanceId
     chatView.sponsoredFreeModels = sponsoredFreeModels
+    chatView.adsOffModelId = WorkFreeModelsAdsOffCard.shows(
+      stoppedOn: adsOffModelId, modelId: freeModelForOutgoingSend(useSteer: false), freeModels: syncInputs.account.freeModels
+    ) ? adsOffModelId : nil
     chatView.sponsoredHoldsPhone = sponsoredHeldPhoneId != nil || CloudSponsoredStore.shared.recentPhoneId(chatId: sessionId) != nil
     chatView.sponsoredChatTitle = composerChatSummary?.title ?? session.title
     chatView.modelPickerCloudCatalog = restingCloudModelCatalog

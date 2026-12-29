@@ -17,7 +17,8 @@ import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentatio
  * reaches the transcript through OpenCode as its message (and, where OpenCode
  * keeps it, its code), so both are read. Any machine, any chat: the words are
  * the server's.
- * - `consent`: the person can review the terms and retry the same message.
+ * - `consent`: ads are off for the account (a no, or no yes yet where one is
+ *   needed first): turning them on sends the same message again.
  * - `tracking`: only the watching iPhone can fix it, never the terms sheet.
  * - `locked`: the GitHub rule holds them; a card (no charge) unlocks them.
  * - `no_cards`: a long stretch of work with no ad asked for; a message sent
@@ -39,6 +40,11 @@ export type AdeFreeModelsRefusal = "consent" | "tracking" | "locked" | "no_cards
 
 /** Whether an ad shown now can end the refusal, so its failed turn still asks for one (`sponsoredTurn.ts`). */
 export const adeFreeModelsRefusalWantsAd = (refusal: AdeFreeModelsRefusal | null): boolean => refusal === "no_cards" || refusal === "no_ads";
+
+/** The recovery card's title, in a thread and above the prompt box. */
+export const FREE_MODELS_ADS_OFF_TITLE = "Ads are off";
+/** Under the card, when a retry stopped because ads are still off. */
+export const FREE_MODELS_ADS_OFF_RETRY_MESSAGE = "Ads are still off, so the message was not sent.";
 
 const LOCKED = [/free_models_locked/, /to unlock (?:ADE|DAEX) Free Models/i];
 const NO_CARDS = [/free_models_no_cards/, /(?:ADE|DAEX) Free Models are paid for by the (?:sponsored cards|ads)/i];
@@ -81,10 +87,9 @@ export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, 
       return { title: "Allow tracking on the iPhone", body: ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL, technicalDetail };
     case "consent":
       return {
-        title: `Review ${BRAND.NAME} Free Models`,
-        body: /couldn't read your account's email/i.test(message)
-          ? message
-          : "These models show ads in chat. Review the terms and agree to resend this message, or switch models.",
+        ...(/couldn't read your account's email/i.test(message)
+          ? { title: `${BRAND.NAME} Free Models can't run yet`, body: message }
+          : { title: FREE_MODELS_ADS_OFF_TITLE, body: `Ads pay for ${BRAND.NAME} Free Models. Turn ads on to resend this message, or switch models.` }),
         technicalDetail,
       };
     case "used_up":
