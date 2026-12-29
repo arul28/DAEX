@@ -155,14 +155,23 @@ describe("Antigravity sign-in", () => {
     await prepareAntigravityNewChat(true);
     expect(fs.existsSync(settings)).toBe(false);
     summary.mockReturnValue({ ...row, useWhenSignedOut: false });
-    await prepareAntigravityNewChat(true);
-    expect(auth.readAntigravitySettings().method).toBe("gemini-api-key");
-    fs.unlinkSync(settings);
+    expect(await prepareAntigravityNewChat(true)).toBe(true);
     summary.mockReturnValue(row);
-    await prepareAntigravityNewChat();
-    expect(auth.readAntigravitySettings().method).toBe("gemini-api-key");
-    expect(auth.antigravityCredentialEnv({}, "gemini-api-key")).toEqual({ GEMINI_API_KEY: "saved-gemini" });
-    expect(fs.readFileSync(settings, "utf8")).not.toContain("saved-gemini");
+    expect(await prepareAntigravityNewChat()).toBe(true);
+    const { buildAntigravitySpawnPlan } = await import("../chat/acpHost/acpDialects/antigravity");
+    const geminiKeyDir = path.join(home, "chat-private");
+    const context = { binaryPath: "agy", baseEnv: {}, cwd: home };
+    const selected = buildAntigravitySpawnPlan({ ...context, geminiKeyDir });
+    expect(selected.args).toContain(geminiKeyDir);
+    expect(selected.cliDir).toBe(path.join(geminiKeyDir, "antigravity-cli"));
+    expect(selected.env.GEMINI_API_KEY).toBe("saved-gemini");
+    expect(JSON.parse(fs.readFileSync(path.join(geminiKeyDir, "antigravity-cli", "settings.json"), "utf8")))
+      .toEqual({ auth: { type: "gemini-api-key" } });
+    expect(buildAntigravitySpawnPlan(context).env).not.toHaveProperty("GEMINI_API_KEY");
+    summary.mockReturnValue({ ...row, useWhenSignedOut: false });
+    expect(await prepareAntigravityNewChat()).toBe(false);
+    expect(fs.existsSync(settings)).toBe(false);
+    expect(auth.antigravityCredentialEnv({}, auth.readAntigravitySettings().method)).not.toHaveProperty("GEMINI_API_KEY");
     auth.invalidateAntigravityAuthCache();
   });
 

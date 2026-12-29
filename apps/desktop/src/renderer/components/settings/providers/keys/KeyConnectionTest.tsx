@@ -19,23 +19,29 @@ export type KeyConnectionTest = {
   clear: () => void;
 };
 
-export function useKeyConnectionTest(keys: Pick<ProviderKeyState, "testConnection">): KeyConnectionTest {
+export function useKeyConnectionTest(keys: Pick<ProviderKeyState, "testConnection" | "provider" | "place" | "pin">): KeyConnectionTest {
+  // This computer and DAEX Cloud as a whole both have no pin, so the kind of place counts too.
+  const subject = `${keys.provider}:${keys.place.kind}:${keys.pin?.key ?? ""}`;
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<ProviderKeyTestResult | null>(null);
   const runningRef = useRef(false);
-  const aliveRef = useRef(true);
+  const generationRef = useRef(0);
+  // A test is about one key on one computer: its answer, late or shown, never carries over to another.
   useEffect(() => {
-    aliveRef.current = true;
-    return () => { aliveRef.current = false; };
-  }, []);
+    runningRef.current = false;
+    setTesting(false);
+    setResult(null);
+    return () => { generationRef.current += 1; };
+  }, [subject]);
   const run = async () => {
     if (runningRef.current) return;
     runningRef.current = true;
+    const generation = generationRef.current;
     setTesting(true);
     setResult(null);
     const next = await keys.testConnection();
+    if (generation !== generationRef.current) return;
     runningRef.current = false;
-    if (!aliveRef.current) return;
     setTesting(false);
     setResult(next);
   };

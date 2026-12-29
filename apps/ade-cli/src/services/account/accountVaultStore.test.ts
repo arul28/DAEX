@@ -956,12 +956,12 @@ describe("account vault store", () => {
         expect(store.get("all", "provider_api_key", "openai")).toBeNull();
         const stamp = "2026-09-18T00:00:00.000Z";
         relay.getAccountVault.mockResolvedValueOnce({
-          items: [{ ...item("anthropic", "remote-key", stamp), kind: "provider_api_key", where, whereAt: stamp }],
+          items: [{ ...item("anthropic", "remote-key", stamp), kind: "provider_api_key", keyRevision: "first-key", where, whereAt: stamp }],
           cursor: null, truncated: false,
         });
         await store.sync();
         expect(store.get("all", "provider_api_key", "anthropic")).toBeNull();
-        expect(store.list("all")).toContainEqual(expect.objectContaining({ key: "anthropic", readable: false, withheld: true }));
+        expect(store.list("all")).toContainEqual(expect.objectContaining({ key: "anthropic", readable: false, withheld: true, keyRevision: "first-key" }));
         const only = { mode: "only" as const, machines: ["this-machine"] };
         store.set("all", "provider_api_key", "openai", "explicit", { where: only });
         expect(store.get("all", "provider_api_key", "openai")).toBe("explicit");

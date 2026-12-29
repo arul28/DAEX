@@ -319,7 +319,7 @@ function OpenSheet({ provider, pin = null, defaultWhere, existing = null, onSave
   const thisComputer = useThisMachineKeyRead(own && !remote);
   const remoteKey = useRemoteTargetMachineKey(own && remote ? remote.targetId : null);
   const machineKey = (samePin ? pagePlace.whereKey : null) ?? (remote ? remoteKey : thisComputer.machineKey);
-  const place: KeyPlace = wholeCloud ? WHOLE_CLOUD_PLACE : cloudComputer ? CLOUD_COMPUTER_PLACE : { kind: "computer", whereKey: machineKey, answerKey: machineKey };
+  const place: KeyPlace = wholeCloud ? WHOLE_CLOUD_PLACE : cloudComputer ? CLOUD_COMPUTER_PLACE : { kind: "computer", whereKey: machineKey };
   const page = PAGE_PROVIDER[provider];
   // This computer's keys are read without a pin, also when the caller has its local one.
   const keys = useAccountProviderKeys({ provider: page, pin: wholeCloud ? null : remote, place, known: existing });

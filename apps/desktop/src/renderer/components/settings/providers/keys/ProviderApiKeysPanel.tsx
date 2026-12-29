@@ -101,7 +101,7 @@ function KeyRow({
           <code style={{ fontSize: 10, fontFamily: MONO_FONT, color: COLORS.textSecondary }}>{envVar}</code>
         ) : null}
         {credential.maskedTail ? (
-          <code style={{ fontSize: 10, fontFamily: MONO_FONT, color: COLORS.textDim, marginLeft: "auto" }}>
+          <code data-ph-mask="" data-streamer-private="" style={{ fontSize: 10, fontFamily: MONO_FONT, color: COLORS.textDim, marginLeft: "auto" }}>
             {credential.maskedTail}
           </code>
         ) : null}

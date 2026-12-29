@@ -1470,6 +1470,13 @@ struct SettingsProviderDetailPage: View {
   @State private var modelQuery = ""
   @State private var savingProject = false
   @State private var cloudAwakeSubscriptions: [String: Bool] = [:]
+  /// The account's keys, for the computer menu's one line on each computer.
+  @StateObject private var accountKeys = AccountProviderKeysStore()
+  /// Goes up when a key changed on this page, so the menu reads it again.
+  @State private var accountKeysEpoch = 0
+  /// What the open computer's section knows better than the status: whether it
+  /// runs on a key, or Antigravity's account.
+  @State private var openSummary: (computerId: String, text: String)?
   @State private var toast: ADEToastMessage?
 
   private var brand: SettingsProviderBrand { .of(provider.id) }
@@ -1513,11 +1520,12 @@ struct SettingsProviderDetailPage: View {
           computerStatus
           projectSection
           modelsSection(models: provider.models.isEmpty ? catalogModels : provider.models)
-          if let projectLink, syncService.connectionState == .connected {
+          if let projectLink, syncService.connectionState == .connected, let projectId = syncService.activeProjectId {
             SettingsProviderStartingContextSection(
               providerId: provider.id,
               providerLabel: provider.label,
               computerId: projectLink.id,
+              projectId: projectId,
               host: syncService
             )
           }
@@ -1536,6 +1544,15 @@ struct SettingsProviderDetailPage: View {
       cloudAwakeSubscriptions = [:]
       if projectLink != nil && !machineFirst { await loadUsage() }
     }
+    .task(id: accountKeysToken) {
+      guard machineFirst else { return }
+      await accountKeys.load(using: accountApiKeyHost)
+    }
+    // A cloud computer that slept or went away says nothing about sign-ins now.
+    .onChange(of: awakeCloudIds) { _, awake in
+      cloudAwakeSubscriptions = cloudAwakeSubscriptions.filter { awake.contains($0.key) }
+    }
+    .onDisappear { cloudAwakeSubscriptions = [:] }
     .sheet(isPresented: $signingIn) {
       makeProviderSignInSheet(
         provider: provider,
@@ -1661,11 +1678,7 @@ struct SettingsProviderDetailPage: View {
   /// Asks every live computer to look at its providers again, not to repeat
   /// what it last saw (`ai.getStatus` with `force: true`).
   private var recheckButton: some View {
-    Button {
-      Task {
-        await model.load(computers: computers, syncService: syncService, fleet: fleet, force: true, reprobe: true)
-      }
-    } label: {
+    Button(action: recheck) {
       HStack(spacing: 5) {
         if model.reprobing && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
           ProgressView().controlSize(.mini)
@@ -1679,6 +1692,33 @@ struct SettingsProviderDetailPage: View {
     .buttonStyle(ADEKitButtonStyle())
     .disabled(model.reprobing || computers.allSatisfy { !$0.isLive })
     .accessibilityLabel(model.reprobing ? "Checking each computer" : "Re-check \(provider.label) on each computer")
+  }
+
+  private func recheck() {
+    guard !model.reprobing else { return }
+    Task {
+      await model.load(computers: computers, syncService: syncService, fleet: fleet, force: true, reprobe: true)
+    }
+  }
+
+  /// What keeps the provider itself from running on a live computer. Each
+  /// account says how its own sign-in is.
+  private func providerProblem(on computer: SettingsProviderComputer) -> SettingsProviderProblem? {
+    guard computer.isLive, let read = model.read(for: computer.id) else { return nil }
+    let row = read.status.flatMap {
+      SettingsProviderRow.row(
+        provider: provider.id, status: $0, disabled: computer.kind == .projectLink ? model.disabled : []
+      )
+    }
+    return SettingsProviderProblem.find(label: provider.label, computerName: computer.name, row: row, readError: read.error)
+  }
+
+  private func report(_ text: String?, for computerId: String) {
+    if let text {
+      openSummary = (computerId, text)
+    } else if openSummary?.computerId == computerId {
+      openSummary = nil
+    }
   }
 
   // MARK: Project
@@ -2035,6 +2075,22 @@ struct SettingsProviderDetailPage: View {
     return nil
   }
 
+  private var accountKeysToken: String {
+    let host = accountApiKeyHost.map { "\(ObjectIdentifier($0))" } ?? "none"
+    return "\(provider.id)|\(AccountService.shared.identity?.userId ?? "-")|\(host)|\(accountKeysEpoch)"
+  }
+
+  private func keysChanged() {
+    accountKeysEpoch += 1
+    onChanged()
+  }
+
+  private var awakeCloudIds: Set<String> {
+    Set(syncService.cloudServerInstances
+      .filter { !$0.isGone && !$0.isBorrowed && $0.botId == nil && isCloudComputerAvailable($0) }
+      .map(\.id))
+  }
+
   private var apiKeyMachineOptions: [IntegrationMachineOption] {
     integrationMachineOptions(account: AccountService.shared, syncService: syncService)
   }
@@ -2066,9 +2122,7 @@ struct SettingsProviderDetailPage: View {
       machineBar
     }
     if let selected, selected.kind == .cloud {
-      let awakeCloudCount = syncService.cloudServerInstances
-        .filter { !$0.isGone && !$0.isBorrowed && $0.botId == nil && isCloudComputerAvailable($0) }
-        .count
+      let awakeIds = awakeCloudIds
       // Cloud API key section sits ABOVE the cloud computers list for all
       // three upgraded providers (claude, codex, antigravity), independent of catalog load.
       SettingsCloudNativeApiKeySection(
@@ -2077,9 +2131,9 @@ struct SettingsProviderDetailPage: View {
         catalogProvider: provider.catalog,
         accountKeyHost: accountApiKeyHost,
         machineOptions: scopeMachines,
-        awakeCloudCount: awakeCloudCount,
-        awakeSubscriptionSignedIn: cloudAwakeSubscriptions,
-        onChanged: onChanged
+        awakeCloudCount: awakeIds.count,
+        awakeSubscriptionSignedIn: cloudAwakeSubscriptions.filter { awakeIds.contains($0.key) },
+        onChanged: keysChanged
       )
       SettingsProviderCloudComputers(
         syncService: syncService,
@@ -2102,6 +2156,14 @@ struct SettingsProviderDetailPage: View {
       let known = live.map { directory.machine(id: identity, name: selected.name, host: $0) }
         ?? directory.lastKnown(id: identity)
       let targetMachineKey = selected.colorKey ?? selected.fleetKey
+      if let problem = providerProblem(on: selected) {
+        ADESettingsNotice(
+          message: problem.message,
+          tone: problem.state == .disabled ? .neutral : .warn,
+          actionTitle: model.reprobing ? "Checking…" : "Re-check",
+          action: { recheck() }
+        )
+      }
       if account == nil {
         if known != nil {
           AntigravityComputerSection(
@@ -2110,8 +2172,9 @@ struct SettingsProviderDetailPage: View {
             isCloudComputer: false,
             host: live,
             machineOptions: scopeMachines,
+            onSummaryChange: { report($0, for: selected.id) },
             route: $antigravityRoute,
-            onChanged: onChanged
+            onChanged: keysChanged
           )
           .id(identity)
         }
@@ -2124,6 +2187,8 @@ struct SettingsProviderDetailPage: View {
           machineKey: targetMachineKey,
           isCloudComputer: false,
           machineOptions: scopeMachines,
+          onSummaryChange: { report($0, for: selected.id) },
+          onKeysChanged: keysChanged,
           canChange: live?.canChangeProviderAccounts == true
         )
         .id(identity)
@@ -2143,11 +2208,13 @@ struct SettingsProviderDetailPage: View {
       if selected.isLive, let status = model.read(for: selected.id)?.status {
         modelsSection(models: status.models?[provider.id] ?? [])
       }
-      if selected.isLive, let host {
+      // The inventory is about the open project, and only the project link has one.
+      if selected.kind == .projectLink, let host, let projectId = syncService.activeProjectId {
         SettingsProviderStartingContextSection(
           providerId: provider.id,
           providerLabel: provider.label,
           computerId: selected.id,
+          projectId: projectId,
           host: host
         )
       }
@@ -2191,17 +2258,19 @@ struct SettingsProviderDetailPage: View {
 
   private func machineSummary(_ computer: SettingsProviderComputer) -> String {
     guard computer.isLive else { return "Offline" }
-    guard let place = provider.places.first(where: { $0.id == computer.id }) else { return "Checking…" }
-    if place.state == .attention { return "Sign-in expired" }
-    if multiAccount == nil {
-      switch place.state {
-      case .connected: return "Signed in"
-      case .unknown: return "\(Brand.name) can't tell"
-      default: return "Not signed in"
-      }
+    guard let place = provider.places.first(where: { $0.id == computer.id }) else {
+      return model.read(for: computer.id)?.error == nil ? "Checking…" : "Couldn't read it"
     }
-    if let count = place.inventoryAccounts, count > 0 { return count == 1 ? "1 account" : "\(count) accounts" }
-    return place.state == .connected ? "Signed in" : "No accounts"
+    let machineKey = computer.colorKey ?? computer.fleetKey
+    return settingsProviderComputerSummary(
+      place: place,
+      multiAccount: multiAccount != nil,
+      openSummary: computer.id == selectedId && openSummary?.computerId == computer.id ? openSummary?.text : nil,
+      accountKey: NativeApiKeyProvider(settingsProviderId: provider.id).flatMap { accountKeys.summary(for: $0) },
+      machineKey: machineKey,
+      keptSeparate: apiKeyMachineOptions.contains { $0.key == machineKey && $0.keptSeparate },
+      hidesAccount: streamerMode
+    )
   }
 
   private func choiceLabel(_ computer: SettingsProviderComputer?, cloud: Bool) -> some View {
@@ -2242,6 +2311,70 @@ struct SettingsProviderDetailPage: View {
     .overlay(shape.strokeBorder(active ? brand.accent : ADEKit.edge, lineWidth: 1))
     .contentShape(shape)
     .accessibilityAddTraits(active ? .isSelected : [])
+  }
+}
+
+/// Why a provider can't run on one computer, whatever its accounts say
+/// (desktop `providerProblem`). Nil when there is nothing to do.
+struct SettingsProviderProblem: Equatable {
+  /// Nil: the computer's status could not be read.
+  let state: SettingsProviderState?
+  let message: String
+
+  static func find(label: String, computerName: String, row: SettingsProviderRow?, readError: String?) -> SettingsProviderProblem? {
+    if let readError {
+      return SettingsProviderProblem(state: nil, message: "Couldn't check \(label) on \(computerName). \(readError)")
+    }
+    guard let row else { return nil }
+    switch row.state {
+    case .disabled:
+      return SettingsProviderProblem(state: .disabled, message: "\(label) is off on \(computerName). New chats there can't use it.")
+    case .notInstalled:
+      return SettingsProviderProblem(state: .notInstalled, message: "\(label) isn't ready on \(computerName). It isn't downloaded there yet.")
+    case .attention:
+      // The fact falls back to the account, which is not a reason.
+      let reason = row.fact.flatMap { $0 == row.account ? nil : $0 } ?? "Its sign-in is saved, but it can't use it."
+      return SettingsProviderProblem(state: .attention, message: "\(label) can't start on \(computerName). \(reason)")
+    case .connected, .signIn, .unknown:
+      return nil
+    }
+  }
+}
+
+/// The computer menu's one line for a live computer: its accounts, or the key
+/// that new chats start on there when nobody is signed in.
+func settingsProviderComputerSummary(
+  place: SettingsEverywhereProvider.Place,
+  multiAccount: Bool,
+  openSummary: String?,
+  accountKey: AccountProviderKeySummary?,
+  machineKey: String?,
+  keptSeparate: Bool,
+  hidesAccount: Bool
+) -> String {
+  if place.state == .attention { return "Sign-in expired" }
+  if let openSummary { return openSummary }
+  // Only a key that new chats start on by themselves says how a signed-out
+  // computer runs, and only where the key's own list lets it go.
+  let keyWord: String? = {
+    guard let accountKey, accountKey.useWhenSignedOut, let machineKey,
+          accountKey.whereScope.allowsMachine(machineKey, keptSeparate: keptSeparate) else { return nil }
+    return accountKey.isRejected ? "Key rejected" : "API key"
+  }()
+  if multiAccount {
+    if let count = place.inventoryAccounts, count > 0 { return count == 1 ? "1 account" : "\(count) accounts" }
+    switch place.state {
+    // Nobody is counted there, so what makes it run is the key.
+    case .connected: return place.inventoryAccounts == 0 && place.account == nil ? keyWord ?? "Signed in" : "Signed in"
+    case .signIn: return keyWord ?? "No accounts"
+    default: return "No accounts"
+    }
+  }
+  switch place.state {
+  case .connected: return hidesAccount ? "Signed in" : place.account ?? "Signed in"
+  case .unknown: return "\(Brand.name) can't tell"
+  case .signIn: return keyWord ?? "Not signed in"
+  default: return "Not signed in"
   }
 }
 
@@ -2343,7 +2476,9 @@ struct ProviderContextInventoryDTO: Decodable, Equatable {
   static let ownerOrder = ["harness", "ade", "user", "project"]
 }
 
-/// Fetches and caches `ai.getProviderContextInventory` for one `(computerId, providerId)` pair.
+/// Fetches and caches `ai.getProviderContextInventory` for one project on one
+/// computer. It names that project's files, so nothing of it may show for
+/// another project or another DAEX account.
 /// Suppresses cleanly on unsupported or legacy-refusal (`"Choose Claude Code."`) hosts.
 @MainActor
 final class ProviderContextInventoryStore: ObservableObject {
@@ -2355,13 +2490,36 @@ final class ProviderContextInventoryStore: ObservableObject {
     case failed(String)
   }
 
-  private static var cache: [String: ProviderContextInventoryDTO] = [:]
+  private struct Target: Hashable {
+    let userId: String?
+    let computerId: String
+    let projectId: String
+    let providerId: String
+  }
+
+  private static var cache: [Target: ProviderContextInventoryDTO] = [:]
   @Published private(set) var state: State = .idle
 
-  func load(providerId: String, computerId: String, host: ProviderAccountsHost?, force: Bool = false) async {
-    let cacheKey = "\(computerId)|\(providerId)"
+  /// What `state` is about.
+  private var target: Target?
+  /// Goes up with every load, so a slow answer never replaces a newer one.
+  private var loadGeneration = 0
+  private let currentUserId: @MainActor () -> String?
+
+  init(currentUserId: @escaping @MainActor () -> String? = { AccountService.shared.identity?.userId }) {
+    self.currentUserId = currentUserId
+  }
+
+  func load(providerId: String, computerId: String, projectId: String, host: ProviderAccountsHost?, force: Bool = false) async {
+    loadGeneration &+= 1
+    let generation = loadGeneration
+    let wanted = Target(userId: currentUserId(), computerId: computerId, projectId: projectId, providerId: providerId)
+    if target != wanted {
+      target = wanted
+      state = .idle
+    }
     guard let host, host.providerAccountsConnected else {
-      if let cached = Self.cache[cacheKey] {
+      if let cached = Self.cache[wanted] {
         state = .loaded(cached)
       } else {
         state = .unsupported
@@ -2372,28 +2530,35 @@ final class ProviderContextInventoryStore: ObservableObject {
       state = .unsupported
       return
     }
-    if !force, let cached = Self.cache[cacheKey] {
+    if !force, let cached = Self.cache[wanted] {
       state = .loaded(cached)
       return
     }
     state = .loading
+    let next: State
     do {
       let raw = try await host.runProviderAccountsCommand("ai.getProviderContextInventory", args: ["provider": providerId])
       if raw is NSNull {
-        state = .unsupported
-        return
+        next = .unsupported
+      } else {
+        let data = try JSONSerialization.data(withJSONObject: raw)
+        next = .loaded(try JSONDecoder().decode(ProviderContextInventoryDTO.self, from: data))
       }
-      let data = try JSONSerialization.data(withJSONObject: raw)
-      let decoded = try JSONDecoder().decode(ProviderContextInventoryDTO.self, from: data)
-      Self.cache[cacheKey] = decoded
-      state = .loaded(decoded)
     } catch {
       if isUnsupportedProviderActionError(error) {
-        state = .unsupported
+        next = .unsupported
       } else {
-        state = .failed(signInFailureMessage(error))
+        reportProviderReadFailure(error, op: "starting_context")
+        next = .failed(signInFailureMessage(error))
       }
     }
+    guard generation == loadGeneration else { return }
+    guard wanted.userId == currentUserId() else {
+      state = .idle
+      return
+    }
+    if case .loaded(let inventory) = next { Self.cache[wanted] = inventory }
+    state = next
   }
 }
 
@@ -2404,12 +2569,13 @@ struct SettingsProviderStartingContextSection: View {
   let providerId: String
   let providerLabel: String
   let computerId: String
+  let projectId: String
   let host: ProviderAccountsHost
   @StateObject private var store = ProviderContextInventoryStore()
   @State private var expanded = false
 
   private var taskToken: String {
-    "\(computerId)|\(providerId)|\(ObjectIdentifier(host))|\(host.providerAccountsConnected)"
+    "\(AccountService.shared.identity?.userId ?? "-")|\(computerId)|\(projectId)|\(providerId)|\(ObjectIdentifier(host))|\(host.providerAccountsConnected)"
   }
 
   var body: some View {
@@ -2428,7 +2594,7 @@ struct SettingsProviderStartingContextSection: View {
             tone: .warn,
             actionTitle: "Try again",
             action: {
-              Task { await store.load(providerId: providerId, computerId: computerId, host: host, force: true) }
+              Task { await store.load(providerId: providerId, computerId: computerId, projectId: projectId, host: host, force: true) }
             }
           )
         }
@@ -2437,7 +2603,7 @@ struct SettingsProviderStartingContextSection: View {
       }
     }
     .task(id: taskToken) {
-      await store.load(providerId: providerId, computerId: computerId, host: host)
+      await store.load(providerId: providerId, computerId: computerId, projectId: projectId, host: host)
     }
   }
 
@@ -2461,7 +2627,7 @@ struct SettingsProviderStartingContextSection: View {
             }
             Spacer(minLength: 8)
             Button {
-              Task { await store.load(providerId: providerId, computerId: computerId, host: host, force: true) }
+              Task { await store.load(providerId: providerId, computerId: computerId, projectId: projectId, host: host, force: true) }
             } label: {
               Image(systemName: "arrow.clockwise")
             }

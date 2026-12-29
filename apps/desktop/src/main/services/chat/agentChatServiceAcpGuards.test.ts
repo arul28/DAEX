@@ -289,7 +289,7 @@ describe("Antigravity chats", () => {
 
   function open(onPrompt: (agent: MockAcpAgent, sessionId: string) => Promise<void> = async () => {}) {
     const makeAgent = () => {
-      const agent = createMockAcpAgent({ agentCapabilities: { loadSession: true } });
+      const agent = createMockAcpAgent({ agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {} } } });
       for (const method of ["session/new", "session/load", "session/resume"]) {
         agent.on(method, () => ({ result: { sessionId: "agy-1", configOptions: [modelOption] } }));
       }
@@ -330,6 +330,111 @@ describe("Antigravity chats", () => {
     };
     return { agent, service, ofType, prompts, turn };
   }
+
+  it("sweeps only stale private Antigravity homes owned by this project and missing their session", async () => {
+    const { prepareAntigravityChatHome, sweepAntigravityChatHomes } = await import("./antigravityChatHome");
+    const machine = path.join(tmpRoot, "sweep");
+    const oldHome = (id: string, project = tmpRoot) => {
+      const home = prepareAntigravityChatHome(machine, id, project);
+      for (const marker of fs.readdirSync(home)) fs.utimesSync(path.join(home, marker), 1, 1);
+      return home;
+    };
+    const stale = oldHome("stale");
+    const active = oldHome("active");
+    const other = oldHome("other", path.join(tmpRoot, "other-project"));
+    const recent = prepareAntigravityChatHome(machine, "recent", tmpRoot);
+    const linked = oldHome("linked");
+    fs.symlinkSync(active, path.join(linked, "antigravity-cli"), process.platform === "win32" ? "junction" : "dir");
+    await sweepAntigravityChatHomes(machine, tmpRoot, () => ["active"]);
+    expect(fs.existsSync(stale)).toBe(false);
+    expect([active, other, recent, linked].every(dir => fs.existsSync(dir))).toBe(true);
+  });
+
+  it("keeps the project marker through a locked Antigravity delete and retries without blocking other orphans", async () => {
+    const { prepareAntigravityChatHome, removeAntigravityChatHome, sweepAntigravityChatHomes } = await import("./antigravityChatHome");
+    const { getMachineMainLogger } = await import("../logging/machineLogger");
+    const machine = path.join(tmpRoot, "locked-homes");
+    const homes = ["first", "second"].map(id => {
+      const home = prepareAntigravityChatHome(machine, id, tmpRoot);
+      const marker = path.join(home, fs.readdirSync(home)[0]!);
+      fs.utimesSync(marker, 1, 1);
+      fs.mkdirSync(path.join(home, "antigravity-cli"));
+      return { home, marker };
+    });
+    const warn = vi.spyOn(getMachineMainLogger(), "warn").mockImplementation(() => {});
+    const rm = fs.promises.rm;
+    // Fail the direct delete and the first sweep candidate, in either directory order.
+    let failures = 2;
+    const remove = vi.spyOn(fs.promises, "rm").mockImplementation(async (file, options) => {
+      if (failures && homes.some(({ home }) => file === path.join(home, "antigravity-cli"))) {
+        failures--;
+        throw Object.assign(new Error("private path"), { code: "EACCES" });
+      }
+      return rm(file, options);
+    });
+    try {
+      await expect(removeAntigravityChatHome(machine, "first")).rejects.toMatchObject({ code: "EACCES" });
+      expect(fs.existsSync(homes[0]!.marker)).toBe(true);
+      await sweepAntigravityChatHomes(machine, tmpRoot, () => []);
+      expect(warn).toHaveBeenCalledWith("agent_chat.antigravity_home_sweep_entry_failed", { reason: "EACCES" });
+      expect(homes.filter(({ marker }) => fs.existsSync(marker))).toHaveLength(1);
+      await sweepAntigravityChatHomes(machine, tmpRoot, () => []);
+      expect(homes.some(({ home }) => fs.existsSync(home))).toBe(false);
+    } finally {
+      remove.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it.each([false, true])("preserves a private Gemini fork and waits for exit before deleting the parent (dedicated Cloud key %s)", async dedicated => {
+    const keys = await import("../ai/apiKeyStore");
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+      provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store", createdAt: "", updatedAt: "",
+      ...(dedicated ? { rejectedAt: "2026-12-01", useWhenSignedOut: false } : {}),
+    });
+    if (dedicated) {
+      vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+      vi.stubEnv("GEMINI_API_KEY", "different-cloud-key");
+    }
+    const secret = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-gemini");
+    teardown.push(() => summary.mockRestore(), () => secret.mockRestore());
+    const { antigravityChatCliDir } = await import("./antigravityChatHome");
+    const machineDir = path.join(tmpRoot, "private-agy-test");
+    vi.stubEnv("ADE_HOME", machineDir);
+    teardown.push(() => vi.unstubAllEnvs());
+    const { loadNodeSqlite } = await import("../projects/readOnlySqlite");
+    const { DatabaseSync } = loadNodeSqlite();
+    const { service, agent, turn } = open();
+    const modelId = "antigravity/gemini-4-neon";
+    const source = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId, credentialId: "default",
+    });
+    const parent = antigravityChatCliDir(machineDir, source.id, source.credentialId)!;
+    const forkId = "8d0c5a1e-0000-4000-8000-000000000003";
+    agent.on("session/fork", () => {
+      fs.mkdirSync(path.join(parent, "conversations"), { recursive: true });
+      const log = new DatabaseSync(path.join(parent, "conversations", forkId + ".db"));
+      log.exec("CREATE TABLE history(text TEXT); INSERT INTO history VALUES ('before fork')");
+      log.close();
+      return { result: { sessionId: forkId } };
+    });
+    await turn(source.id, "start");
+    const { session } = await service.handoffSession({ sourceSessionId: source.id, mode: "fork", targetModelId: modelId });
+    const fork = antigravityChatCliDir(machineDir, session.id, session.credentialId)!;
+    let parentPresentAtExit = false;
+    agent.child.once("exit", () => { parentPresentAtExit = fs.existsSync(parent); });
+    await service.deleteSession({ sessionId: source.id });
+    expect(parentPresentAtExit).toBe(true);
+    expect(fs.existsSync(parent)).toBe(false);
+    const copy = new DatabaseSync(path.join(fork, "conversations", forkId + ".db"), { readOnly: true });
+    try {
+      expect(copy.prepare("SELECT text FROM history").get()?.text).toBe("before fork");
+    } finally {
+      copy.close();
+    }
+    await service.deleteSession({ sessionId: session.id });
+    expect(fs.existsSync(fork)).toBe(false);
+  });
 
   it("runs a call allowed for the chat without a card, and asks for every other call", async () => {
     const calls = [

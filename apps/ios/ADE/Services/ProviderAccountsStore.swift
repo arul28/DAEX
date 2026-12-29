@@ -295,6 +295,13 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
   var keyVersion: String? = nil
   var rejectedAt: String? = nil
   var rejectedReason: String? = nil
+  /// The computer that answered uses a different key of its own.
+  var localDiffers: Bool? = nil
+  /// The masked end of that key, never the key.
+  var localKeyHint: String? = nil
+  /// The settings of that key. The account's settings are for the account's key.
+  /// Read apart from this summary, so never on the wire.
+  var localSettings: LocalProviderKeySettings? = nil
 
   var id: String { "\(provider):\(credentialId)" }
   var nativeProvider: NativeApiKeyProvider? { NativeApiKeyProvider(rawValue: provider) }
@@ -306,12 +313,39 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     let trimmed = rejectedReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return trimmed.isEmpty ? nil : trimmed
   }
+  /// Why the provider refused the key, in a sentence. A host may store only
+  /// the provider's error code, which says nothing to a person.
+  var rejectionText: String {
+    guard let reason = effectiveRejectedReason, reason.contains(where: \.isWhitespace) else {
+      return "The provider rejected this API key."
+    }
+    return ".!?".contains(reason.last ?? " ") ? reason : reason + "."
+  }
+
+  /// The key a place starts chats on. A computer with a different key of its
+  /// own uses that one, with its own settings; `localDiffers` stays set, so
+  /// the caller can say that the account has another key. DAEX Cloud
+  /// always uses the account's key.
+  func keyInUse(isCloud: Bool) -> AccountProviderKeySummary {
+    var used = self
+    guard localDiffers == true, !isCloud else {
+      used.localDiffers = nil
+      return used
+    }
+    used.label = localSettings?.label ?? nativeProvider?.defaultLabel ?? label
+    used.maskedTail = localKeyHint
+    used.useWhenSignedOut = localSettings?.useWhenSignedOut ?? true
+    used.rejectedAt = localSettings?.rejectedAt
+    used.rejectedReason = localSettings?.rejectedReason
+    return used
+  }
 
   private enum CodingKeys: String, CodingKey {
     case provider, credentialId, label, maskedTail
     case whereScope = "where"
     case availableHere, availableOnCloud
     case useWhenSignedOut, keyVersion, rejectedAt, rejectedReason
+    case localDiffers, localKeyHint
   }
 
   init(
@@ -325,7 +359,9 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     useWhenSignedOut: Bool = true,
     keyVersion: String? = nil,
     rejectedAt: String? = nil,
-    rejectedReason: String? = nil
+    rejectedReason: String? = nil,
+    localDiffers: Bool? = nil,
+    localKeyHint: String? = nil
   ) {
     self.provider = provider
     self.credentialId = credentialId
@@ -338,6 +374,8 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     self.keyVersion = keyVersion
     self.rejectedAt = rejectedAt
     self.rejectedReason = rejectedReason
+    self.localDiffers = localDiffers
+    self.localKeyHint = localKeyHint
   }
 
   init(from decoder: Decoder) throws {
@@ -353,7 +391,25 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     keyVersion = try container.decodeIfPresent(String.self, forKey: .keyVersion)
     rejectedAt = try container.decodeIfPresent(String.self, forKey: .rejectedAt)
     rejectedReason = try container.decodeIfPresent(String.self, forKey: .rejectedReason)
+    localDiffers = try container.decodeIfPresent(Bool.self, forKey: .localDiffers)
+    localKeyHint = try container.decodeIfPresent(String.self, forKey: .localKeyHint)
   }
+}
+
+/// The part of an `ai.listProviderApiKeys` row that says how a computer's own
+/// key is used.
+struct LocalProviderKeySettings: Decodable, Equatable {
+  var credentialId: String?
+  /// What an older computer calls `credentialId`.
+  var id: String?
+  var source: String?
+  var label: String?
+  var useWhenSignedOut: Bool?
+  var rejectedAt: String?
+  var rejectedReason: String?
+
+  /// The saved key chats use. A key from the environment is not one.
+  var isSavedDefault: Bool { source == "store" && (credentialId ?? id) == "default" }
 }
 
 /// Wire reply returned by `ai.testProviderApiKey`.
@@ -365,6 +421,9 @@ struct ProviderKeyTestResult: Decodable, Equatable {
     case network
     case error
   }
+
+  /// Why a computer that doesn't hold the key can't test it.
+  static let needsComputerWithKey = "Only a computer that uses this key can test it."
 
   let ok: Bool
   let kind: Kind
@@ -566,25 +625,41 @@ extension ProviderAccountsHost {
   /// offer "Use the key already saved there" for an env-only key that cannot
   /// start `gemini-api-key`. Returns `nil` when unsupported or unreadable.
   func hasSavedDefaultApiKey(for provider: NativeApiKeyProvider) async -> Bool? {
-    if supportsProviderAccountsAction("ai.listAccountProviderApiKeys"),
-       let rows = try? await listAccountProviderApiKeys() {
-      if let match = rows.first(where: { $0.provider == provider.rawValue }) {
-        return match.availableHere
+    if supportsProviderAccountsAction("ai.listAccountProviderApiKeys") {
+      do {
+        if let match = try await listAccountProviderApiKeys().first(where: { $0.provider == provider.rawValue }) {
+          return match.availableHere
+        }
+      } catch {
+        reportProviderReadFailure(error, op: "list_account_keys")
       }
     }
-    if supportsProviderAccountsAction("ai.listProviderApiKeys"),
-       let raw = try? await runProviderAccountsCommand("ai.listProviderApiKeys", args: ["provider": provider.rawValue]) as? [[String: Any]] {
-      return raw.contains { row in
-        let id = (row["credentialId"] as? String) ?? (row["id"] as? String)
-        let source = row["source"] as? String
-        return source == "store" && id == "default"
-      }
+    guard supportsProviderAccountsAction("ai.listProviderApiKeys") else { return nil }
+    do {
+      return try await listLocalProviderApiKeys(provider: provider).contains(where: \.isSavedDefault)
+    } catch {
+      reportProviderReadFailure(error, op: "list_computer_keys")
+      return nil
     }
-    return nil
+  }
+
+  /// The keys this computer itself holds for `provider`, without their values.
+  func listLocalProviderApiKeys(provider: NativeApiKeyProvider) async throws -> [LocalProviderKeySettings] {
+    let raw = try await runProviderAccountsCommand("ai.listProviderApiKeys", args: ["provider": provider.rawValue])
+    let data = try JSONSerialization.data(withJSONObject: raw, options: .fragmentsAllowed)
+    return try JSONDecoder().decode([LocalProviderKeySettings].self, from: data)
   }
 
   /// A host that cannot say tries the command and reports its failure.
   func supportsProviderAccountsAction(_ action: String) -> Bool { true }
+}
+
+/// Reports a provider read that failed for a reason nobody expects. An older
+/// computer, or one that is away, is not a bug. A computer's answer can name a
+/// person or a folder, so only a decoding failure keeps its text.
+func reportProviderReadFailure(_ error: Error, op: String) {
+  guard !isUnsupportedProviderActionError(error), !isTransientSignInTransportError(error) else { return }
+  CrashReporting.capture(error, context: ["area": "provider_settings", "op": op], withText: error is DecodingError)
 }
 
 private struct RemoveProviderApiKeyReply: Decodable { var removed: Bool? }
@@ -1271,8 +1346,10 @@ final class ProviderAccountsMachine: ObservableObject, Identifiable {
   /// Quota is best-effort: a machine that cannot answer simply shows no meters.
   func loadQuota(refresh: Bool = false) async {
     guard let host else { return }
-    if let snapshot = try? await ProviderAccountsClient(host: host).quotaSnapshot(refresh: refresh) {
-      quota = snapshot
+    do {
+      quota = try await ProviderAccountsClient(host: host).quotaSnapshot(refresh: refresh)
+    } catch {
+      reportProviderReadFailure(error, op: "quota")
     }
   }
 }
@@ -1363,7 +1440,21 @@ final class AccountProviderKeysStore: ObservableObject {
   @Published private(set) var busy = false
   @Published var errorMessage: String?
 
-  private var lastHostId: ObjectIdentifier?
+  /// Whose keys `keys` holds: the computer that answered and the DAEX account.
+  private struct Target: Equatable {
+    let hostId: ObjectIdentifier
+    let userId: String?
+  }
+
+  private var target: Target?
+  /// Goes up with every read and every write. An answer from before then is
+  /// old, so it must not replace what is shown.
+  private var loadGeneration = 0
+  private let currentUserId: @MainActor () -> String?
+
+  init(currentUserId: @escaping @MainActor () -> String? = { AccountService.shared.identity?.userId }) {
+    self.currentUserId = currentUserId
+  }
 
   private static let dismissedDefaultsKey = "ade.providerApiKeys.dismissedMutedCards.v1"
   @Published private(set) var dismissedTargets: Set<String> = {
@@ -1374,63 +1465,149 @@ final class AccountProviderKeysStore: ObservableObject {
     keys[provider]
   }
 
+  /// A dismissal belongs to one DAEX account: the next person to sign in on
+  /// this phone sees their own suggestions.
+  private func dismissalPrefix(_ provider: NativeApiKeyProvider) -> String {
+    "\(currentUserId() ?? "-")|\(provider.rawValue)|"
+  }
+
   func isMutedDismissed(provider: NativeApiKeyProvider, targetId: String) -> Bool {
-    dismissedTargets.contains("\(provider.rawValue)|\(targetId)")
+    dismissedTargets.contains(dismissalPrefix(provider) + targetId)
   }
 
   func dismissMuted(provider: NativeApiKeyProvider, targetId: String) {
-    let token = "\(provider.rawValue)|\(targetId)"
-    dismissedTargets.insert(token)
+    dismissedTargets.insert(dismissalPrefix(provider) + targetId)
     UserDefaults.standard.set(Array(dismissedTargets), forKey: Self.dismissedDefaultsKey)
   }
 
   func clearDismissals(for provider: NativeApiKeyProvider) {
-    let prefix = "\(provider.rawValue)|"
+    let prefix = dismissalPrefix(provider)
     let filtered = dismissedTargets.filter { !$0.hasPrefix(prefix) }
     guard filtered.count != dismissedTargets.count else { return }
     dismissedTargets = filtered
     UserDefaults.standard.set(Array(dismissedTargets), forKey: Self.dismissedDefaultsKey)
   }
 
+  /// Drops the last target's keys, so one computer never shows another's.
+  private func aim(at next: Target) {
+    guard target != next else { return }
+    target = next
+    keys = [:]
+    loaded = false
+    unsupported = false
+    errorMessage = nil
+  }
+
+  private func markUnsupported() {
+    keys = [:]
+    loaded = false
+    unsupported = true
+    errorMessage = nil
+  }
+
   func load(using host: ProviderAccountsHost?) async {
-    guard let host, host.providerAccountsConnected else {
+    loadGeneration &+= 1
+    let generation = loadGeneration
+    guard let host else {
       loading = false
       return
     }
-    let hostId = ObjectIdentifier(host)
-    if lastHostId != hostId {
-      lastHostId = hostId
-      unsupported = false
-      errorMessage = nil
+    let wanted = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
+    aim(at: wanted)
+    guard host.providerAccountsConnected else {
+      loading = false
+      return
     }
     guard host.supportsProviderAccountsAction("ai.listAccountProviderApiKeys") else {
-      unsupported = true
-      loaded = true
-      errorMessage = nil
+      loading = false
+      markUnsupported()
       return
     }
     loading = true
-    defer { loading = false }
+    let result: Result<[NativeApiKeyProvider: AccountProviderKeySummary], Error>
     do {
-      let rows = try await host.listAccountProviderApiKeys()
-      var next: [NativeApiKeyProvider: AccountProviderKeySummary] = [:]
-      for row in rows {
-        if let native = row.nativeProvider {
-          next[native] = row
-        }
-      }
+      result = .success(try await readKeys(using: host))
+    } catch {
+      result = .failure(error)
+    }
+    // A newer read or write owns the state now, and it ends `loading` itself.
+    guard generation == loadGeneration else { return }
+    loading = false
+    guard wanted.userId == currentUserId() else {
+      // Another person signed in during the read.
+      aim(at: Target(hostId: wanted.hostId, userId: currentUserId()))
+      return
+    }
+    switch result {
+    case .success(let next):
       keys = next
       unsupported = false
       errorMessage = nil
-    } catch {
-      if isUnsupportedProviderActionError(error) {
-        unsupported = true
-        errorMessage = nil
-      } else {
-        errorMessage = signInFailureMessage(error)
-      }
+      loaded = true
+    case .failure(let error) where isUnsupportedProviderActionError(error):
+      markUnsupported()
+    case .failure where Task.isCancelled:
+      // The page closed or asks again: not a failure to show.
+      break
+    case .failure(let error):
+      reportProviderReadFailure(error, op: "list_account_keys")
+      errorMessage = signInFailureMessage(error)
+      loaded = true
     }
+  }
+
+  private func readKeys(using host: ProviderAccountsHost) async throws -> [NativeApiKeyProvider: AccountProviderKeySummary] {
+    var next: [NativeApiKeyProvider: AccountProviderKeySummary] = [:]
+    for row in try await host.listAccountProviderApiKeys() {
+      guard let native = row.nativeProvider else { continue }
+      next[native] = await withLocalSettings(row, native: native, using: host)
+    }
+    return next
+  }
+
+  /// The account's row can't say how a computer's own, different key is used.
+  /// Without an answer that key counts as an ordinary one.
+  private func withLocalSettings(
+    _ row: AccountProviderKeySummary,
+    native: NativeApiKeyProvider,
+    using host: ProviderAccountsHost
+  ) async -> AccountProviderKeySummary {
+    guard row.localDiffers == true, host.supportsProviderAccountsAction("ai.listProviderApiKeys") else { return row }
+    var row = row
+    do {
+      row.localSettings = try await host.listLocalProviderApiKeys(provider: native).first(where: \.isSavedDefault)
+    } catch {
+      reportProviderReadFailure(error, op: "list_computer_keys")
+    }
+    return row
+  }
+
+  /// Shows a write's result at once. A read that began before the write holds
+  /// the old list, so it no longer counts and the list is read again.
+  private func applyWrite(
+    _ provider: NativeApiKeyProvider,
+    _ summary: AccountProviderKeySummary?,
+    writtenFor written: Target,
+    using host: ProviderAccountsHost
+  ) async {
+    // The page shows another computer, or another person signed in, by now.
+    guard target == nil || target == written, written.userId == currentUserId() else { return }
+    target = written
+    let readWasRunning = loading
+    loadGeneration &+= 1
+    loading = false
+    keys[provider] = summary
+    unsupported = false
     loaded = true
+    if readWasRunning || summary?.localDiffers == true { await load(using: host) }
+  }
+
+  /// An older DAEX accepts "manual only", saves the key and drops the
+  /// setting. New chats could then use a key that the person kept back.
+  private func droppedManualOnly(_ wanted: Bool?, _ reply: AccountProviderKeySummary) -> Bool {
+    guard wanted == false, reply.useWhenSignedOut else { return false }
+    errorMessage = "The key is saved, but new chats can still use it by themselves. Update \(Brand.name) on the computer that saved it, then turn this off again."
+    return true
   }
 
   @discardableResult
@@ -1442,6 +1619,7 @@ final class AccountProviderKeysStore: ObservableObject {
     useWhenSignedOut: Bool? = nil,
     using host: ProviderAccountsHost
   ) async -> AccountProviderKeySummary? {
+    let written = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
     busy = true
     errorMessage = nil
     defer { busy = false }
@@ -1453,11 +1631,9 @@ final class AccountProviderKeysStore: ObservableObject {
         whereScope: whereScope,
         useWhenSignedOut: useWhenSignedOut
       )
-      keys[provider] = saved
       clearDismissals(for: provider)
-      unsupported = false
-      loaded = true
-      return saved
+      await applyWrite(provider, saved, writtenFor: written, using: host)
+      return droppedManualOnly(useWhenSignedOut, saved) ? nil : saved
     } catch {
       errorMessage = signInFailureMessage(error)
       return nil
@@ -1471,6 +1647,7 @@ final class AccountProviderKeysStore: ObservableObject {
     useWhenSignedOut: Bool? = nil,
     using host: ProviderAccountsHost
   ) async -> AccountProviderKeySummary? {
+    let written = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
     busy = true
     errorMessage = nil
     defer { busy = false }
@@ -1480,10 +1657,8 @@ final class AccountProviderKeysStore: ObservableObject {
         whereScope: whereScope,
         useWhenSignedOut: useWhenSignedOut
       )
-      keys[provider] = updated
-      unsupported = false
-      loaded = true
-      return updated
+      await applyWrite(provider, updated, writtenFor: written, using: host)
+      return droppedManualOnly(useWhenSignedOut, updated) ? nil : updated
     } catch {
       errorMessage = signInFailureMessage(error)
       return nil
@@ -1497,12 +1672,14 @@ final class AccountProviderKeysStore: ObservableObject {
     credentialId: String = "default",
     using host: ProviderAccountsHost
   ) async -> ProviderKeyTestResult? {
+    let tested = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
     busy = true
     errorMessage = nil
     defer { busy = false }
     do {
       let result = try await host.testProviderApiKey(provider: provider, credentialId: credentialId)
-      await load(using: host)
+      // The page may show another computer by now.
+      if target == nil || target == tested { await load(using: host) }
       return result
     } catch {
       errorMessage = signInFailureMessage(error)
@@ -1512,6 +1689,7 @@ final class AccountProviderKeysStore: ObservableObject {
 
   @discardableResult
   func remove(provider: NativeApiKeyProvider, using host: ProviderAccountsHost) async -> Bool {
+    let written = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
     busy = true
     errorMessage = nil
     defer { busy = false }
@@ -1521,8 +1699,8 @@ final class AccountProviderKeysStore: ObservableObject {
         errorMessage = "Couldn't remove \(provider.keyName). Try again."
         return false
       }
-      keys.removeValue(forKey: provider)
       clearDismissals(for: provider)
+      await applyWrite(provider, nil, writtenFor: written, using: host)
       return true
     } catch {
       errorMessage = signInFailureMessage(error)

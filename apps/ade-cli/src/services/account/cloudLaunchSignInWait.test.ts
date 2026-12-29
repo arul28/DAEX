@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } from "../providerInstances/providerInstanceStore";
 import { runCloudBootLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
 import { createProviderReady, waitForSignIn } from "./cloudLaunchSignInWait";
@@ -145,8 +145,16 @@ describe("Cloud boot sign-in wait contracts", () => {
     fs.writeFileSync(settings, JSON.stringify({ auth: { type: "gemini-api-key" } }));
     expect(await ready("antigravity", { cli: false })).toMatchObject({ kind: "failed" });
     expect(await ready("antigravity", selected)).toBe("ready");
+    vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("computer-key");
+    const cloudEnv = { HOME: dir, DAEX_CLOUD_INSTANCE_ID: "cloudbox01", GEMINI_API_KEY: "dedicated-cloud-key" };
+    const cloud = createProviderReady(async () => [], cloudEnv);
+    expect(await cloud("antigravity", { cli: false })).toBe("ready");
     summary.mockReturnValue({ ...row, rejectedAt: new Date().toISOString() });
     expect(await ready("antigravity", selected)).toMatchObject({ kind: "failed" });
+    expect(await cloud("antigravity", selected)).toBe("ready");
+    expect(await cloud("antigravity", { cli: false })).toBe("ready");
+    cloudEnv.GEMINI_API_KEY = "computer-key";
+    expect(await cloud("antigravity", selected)).toMatchObject({ kind: "failed" });
     auth.invalidateAntigravityAuthCache();
   });
 
@@ -300,7 +308,10 @@ describe("Cloud boot sign-in wait contracts", () => {
       label: "Key", source: "store" as const, createdAt: "", updatedAt: "", useWhenSignedOut: false };
     const summary = vi.spyOn(apiKeys, "getApiCredentialSummary").mockReturnValue(row);
     vi.spyOn(harness, "resolveLaunchBrain").mockReturnValue({ status: "ready", provider, instanceId: null, env: {} } as never);
-    const ready = createProviderReady(async () => [], { HOME: dir, ADE_HOME: dir });
+    const env = { HOME: dir, ADE_HOME: dir, CODEX_HOME: path.join(dir, ".codex"), CLAUDE_CONFIG_DIR: path.join(dir, ".claude") };
+    const sources = await import("../../../../desktop/src/main/services/ai/providerCredentialSources");
+    vi.spyOn(sources, "probeClaudeKeychainLogin").mockResolvedValue("absent");
+    const ready = createProviderReady(async () => [], env);
     const route = { cli: false, useStoredKey: vi.fn() };
     expect(await ready(provider, route)).toMatchObject({ kind: "failed" });
     expect(route.useStoredKey).not.toHaveBeenCalled();
@@ -308,6 +319,9 @@ describe("Cloud boot sign-in wait contracts", () => {
     expect(route.useStoredKey).toHaveBeenCalledWith("default");
     expect(await ready(provider, { ...route, credentialId: "default" })).toBe("ready");
     summary.mockReturnValue({ ...row, rejectedAt: new Date().toISOString() });
+    const independent = createProviderReady(async () => [], { ...env,
+      ...(provider === "claude" ? { CLAUDE_CODE_USE_BEDROCK: "1" } : { OPENAI_API_KEY: "independent", CODEX_HOME: dir }) });
+    expect(await independent(provider, { cli: false })).toBe("ready");
     expect(await ready(provider, { ...route, credentialId: "default" })).toMatchObject({ kind: "failed" });
     expect(await ready(provider, { ...route, preferApiKey: true })).toMatchObject({ kind: "failed" });
   });
@@ -371,9 +385,29 @@ describe("Cloud boot sign-in wait contracts", () => {
       chat: { provider, modelId: provider === "codex" ? "openai/gpt-5.4" : "anthropic/claude-sonnet-5", permissions: "default", prompt: "Fix it", messageId: "msg_1" },
       launch: { kind: "chat", chat: { create: {}, message: { text: "Fix it" } } },
     };
+    let writes = 0;
+    let reconciled = false;
+    let firstReadFailed = false;
     const api = {
-      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+      launchStatus: async () => {
+        if (writes === 3 && provider === "codex" && !firstReadFailed) {
+          firstReadFailed = true;
+          throw new Error("temporary status read failure");
+        }
+        if (writes === 3) reconciled = true;
+        const chat = reconciled && provider === "codex" ? { ...request.chat, credentialId: "default" } : request.chat;
+        return { launchId: LAUNCH, kind: "chat", state: "joined", request: { ...request, chat }, stages: [] };
+      },
       reportLaunchStages: async (_id: string, body: Record<string, any>) => {
+        if (body.selectedKey) {
+          writes++;
+          if (writes === 1) throw new Error("connection reset");
+          if (writes === 2) throw new CloudApiError("unavailable", "temporary", 503);
+          if (writes === 3) {
+            if (provider === "codex") reports.push(body);
+            throw new CloudApiError("conflict", "conflict", 409);
+          }
+        }
         reports.push(body);
         return {};
       },
@@ -392,6 +426,7 @@ describe("Cloud boot sign-in wait contracts", () => {
       launches: async () => ({
         start: async (args, beforeAgent) => {
           const finalArgs = beforeAgent ? await beforeAgent(new AbortController().signal) : args;
+          if (mode !== "retry") expect(reports).toContainEqual({ selectedKey: { provider, credentialId: "default" } });
           started.push(finalArgs as Record<string, any>);
           return {} as never;
         },
@@ -399,7 +434,7 @@ describe("Cloud boot sign-in wait contracts", () => {
         subscribe: () => () => {},
       }),
       providerReady: async (_provider, opts) => {
-        if (!synced) return "missing";
+        if (!synced) return { kind: "failed", error: "Previously rejected key" };
         opts?.useStoredKey?.("default");
         return "ready";
       },
@@ -412,6 +447,8 @@ describe("Cloud boot sign-in wait contracts", () => {
 
     expect(syncCalls).toEqual([provider]);
     expect(reports.some((entry) => entry.state === "waiting_for_sign_in")).toBe(false);
+    expect(writes).toBe(mode === "retry" ? 0 : provider === "codex" ? 3 : 4);
+    expect(reconciled).toBe(mode !== "retry");
     const create = started[0].chat.create;
     expect(create.credentialId).toBe(mode === "retry" ? undefined : "default");
     if (mode === "retry") expect(create.disableAutomaticApiKey).toBe(true);
@@ -481,7 +518,7 @@ describe("Cloud boot sign-in wait contracts", () => {
     expect(reports.some((entry) => entry.state === "failed" && (explicit ? /Selected key was rejected/ : /CLI session/i).test(String(entry.error ?? "")))).toBe(true);
   });
 
-  it("surfaces invalid-route errors immediately and respects cancellation after Codex SDK login sync", async () => {
+  it("surfaces persistent key errors and respects cancellation after Codex SDK login sync", async () => {
     const request = {
       launchId: LAUNCH,
       kind: "chat",
@@ -492,7 +529,7 @@ describe("Cloud boot sign-in wait contracts", () => {
       launch: { kind: "chat", chat: { create: {}, message: { text: "Fix it" } } },
     };
 
-    // 1. An invalid-route failure from providerReady fails immediately without running sync.
+    // 1. A refusal that survives the initial vault sync stops the chat.
     const invalidReports: Array<Record<string, any>> = [];
     const invalidSync = vi.fn(async () => {});
     const invalidStart = vi.fn();
@@ -522,7 +559,7 @@ describe("Cloud boot sign-in wait contracts", () => {
       waitForProviderLoginSync: invalidSync,
       sleep: async () => {},
     });
-    expect(invalidSync).not.toHaveBeenCalled();
+    expect(invalidSync).toHaveBeenCalledOnce();
     expect(invalidStart).not.toHaveBeenCalled();
     expect(invalidReports.some((entry) => entry.state === "failed" && /Saved key is missing\./.test(String(entry.error ?? "")))).toBe(true);
 

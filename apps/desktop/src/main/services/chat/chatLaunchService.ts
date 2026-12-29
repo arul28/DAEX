@@ -1686,6 +1686,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
           || ready.chat.create.presetId !== record.chat?.create.presetId
           || ready.chat.create.instanceId !== record.chat?.create.instanceId)) {
           record.chat = ready.chat;
+          publish(record);
         }
         if (ready.cli) record.cli = ready.cli;
       }

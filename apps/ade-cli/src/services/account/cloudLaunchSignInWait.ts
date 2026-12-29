@@ -5,7 +5,7 @@
  * chat starts.
  */
 
-import { nativeKeyProvider, providerKeyEligible } from "../../../../desktop/src/shared/types/apiCredentials";
+import { nativeKeyProvider, providerKeyEligible, providerKeyErrorName } from "../../../../desktop/src/shared/types/apiCredentials";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -179,10 +179,16 @@ export function createProviderReady(
     let instanceId = options?.instanceId?.trim();
     const native = nativeKeyProvider(provider);
     const selected = options?.credentialId?.trim();
-    const key = native ? await import("../../../../desktop/src/main/services/ai/apiKeyStore").then(store => {
+    const storedKey = native ? await import("../../../../desktop/src/main/services/ai/apiKeyStore").then(store => {
       try { return store.getApiCredentialSummary(native, selected || DEFAULT_API_CREDENTIAL_ID); }
-      catch { return null; }
+      catch (error) {
+        logger?.warn("cloud_launch.key_summary_unavailable", { reason: "store_error", name: providerKeyErrorName(error) });
+        return null;
+      }
     }) : null;
+    const key = provider === "antigravity" && (!selected || selected === DEFAULT_API_CREDENTIAL_ID)
+      ? (await import("../../../../desktop/src/main/services/ai/antigravityAuth")).geminiLaunchKeyPolicy(env, storedKey)
+      : storedKey;
     let explicit = Boolean(selected || options?.preferApiKey);
     let automaticKeyAllowed = false;
     if (!explicit && options?.useStoredKey && !instanceId && (provider === "claude" || provider === "codex")) {
@@ -195,10 +201,10 @@ export function createProviderReady(
         && !store.list(provider).some(account => account.signedIn || account.environmentLogin || account.loginBroken);
     }
     const blocked = key?.source === "store" && !providerKeyEligible(key, explicit);
-    const refusal = { kind: "failed" as const, error: key?.rejectedAt
+    const refusal = { kind: "failed" as const, reasonCode: "key-ineligible", error: key?.rejectedAt
       ? "Test or replace the rejected API key before using it."
       : "Automatic use of this API key is off. Select the key explicitly to use it." };
-    if (!options?.presetId && blocked && (explicit || (options?.cli === false && provider !== "antigravity"))) return refusal;
+    if (!options?.presetId && blocked && explicit) return refusal;
     if (options && (options.presetId?.trim() || (selected && provider !== "antigravity"))) {
       const plan = await launchPlan(provider, options);
       if (plan.status === "unsupported") {
@@ -222,7 +228,7 @@ export function createProviderReady(
       const { inspectAntigravityCredentials } = await import("../../../../desktop/src/main/services/ai/antigravityAuth");
       const auth = await inspectAntigravityCredentials(env);
       if (auth.effectiveMethod === "gemini-api-key" && blocked) return refusal;
-      if (explicit && (key?.source !== "store" || auth.effectiveMethod !== "gemini-api-key" || !auth.authenticated)) {
+      if (explicit && ((key?.source !== "store" && key?.source !== "cloud") || auth.effectiveMethod !== "gemini-api-key" || !auth.authenticated)) {
         return { kind: "failed", error: "Select an available Gemini API key in Antigravity settings first." };
       }
       if (auth.authenticated && (auth.effectiveMethod === "gemini-api-key" || auth.effectiveMethod === "agent-platform")) {
@@ -272,7 +278,7 @@ export function createProviderReady(
       return { kind: "failed", error: "The selected API key is unavailable on this computer." };
     }
     if (provider === "claude" || provider === "codex") {
-      const { savedSignInPresent, probeSavedClaudeLogin, probeSavedCodexLogin } = await import(
+      const { savedSignInPresent, probeSavedClaudeLogin, probeSavedCodexLogin, claudeRouteConfigured } = await import(
         "../../../../desktop/src/main/services/ai/providerConnectionStatus"
       );
       let loginEnv = env;
@@ -289,7 +295,7 @@ export function createProviderReady(
         loginEnv = { ...env, CODEX_HOME: codexTarget!.configHome };
       }
       const signedIn = await savedSignInPresent(provider, loginEnv);
-      if (options?.cli === false && (provider === "codex" || signedIn)) {
+      if (options?.cli === false) {
         // A subscription that cannot run in SDK Chat is still a login. Never
         // substitute a paid key for it. Existing non-subscription routes work.
         const { unattendedSubscriptionTurnRefusal } = await import("../../../../desktop/src/main/services/bots/unattendedClaude");
@@ -311,7 +317,8 @@ export function createProviderReady(
         }
         if (await codexCustomProviderRouteConfigured(routeEnv)) return "ready";
       }
-      if (blocked) return refusal;
+      if (provider === "claude" && await claudeRouteConfigured(loginEnv)) return "missing";
+      if (blocked && !instanceId && !options?.presetId) return refusal;
       if (automaticKeyAllowed) {
         // A locked keyring or broken login is not proof of sign-out.
         const login = provider === "claude"
@@ -522,12 +529,13 @@ export async function waitForSignIn(
     }
   };
   let state = await readiness(true);
-  if (typeof state !== "string") return state;
-  if (ready(state)) return { kind: "ready", waited: false };
+  const retryKey = typeof state !== "string" && state.reasonCode === "key-ineligible" && deps.waitForProviderLoginSync;
+  if (typeof state !== "string" && !retryKey) return state;
+  if (typeof state === "string" && ready(state)) return { kind: "ready", waited: false };
   // On a fresh boot or wake, wait (bounded) for the account's synced provider
   // logins to finish applying before deciding a sign-in is
   // needed and showing a sign-in card to the person.
-  if (provider !== "claude" && deps.waitForProviderLoginSync) {
+  if ((provider !== "claude" || retryKey) && deps.waitForProviderLoginSync) {
     const syncWaitMs = Math.max(0, Math.min(hooks.initialSyncWaitMs ?? INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, (hooks.deadline ?? Infinity) - Date.now()));
     const finished = await withTimeout(
       deps.waitForProviderLoginSync(provider).then(() => true, (error: unknown) => {

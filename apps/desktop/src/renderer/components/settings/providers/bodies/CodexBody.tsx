@@ -10,9 +10,12 @@ import { Banner } from "../../../ui/notice";
 import type { AgentChatCodexHook, AgentChatCodexPlugin } from "../../../../../shared/types";
 import type { ProvidersViewContext } from "../types";
 import { useSettingsReadPin } from "../../ProjectCopyScope";
+import { isAdeUnavailableError } from "../../../../lib/adeAvailability";
 import { extractError } from "../../../../lib/format";
 import { requirePin } from "../../../../state/repositoryScope";
 import { BRAND } from "../../../../../shared/brand";
+import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
+import { captureError } from "../../../../../shared/sentry/capture";
 
 function originLabel(origin: AgentChatCodexPlugin["origin"]): string {
   switch (origin) {
@@ -29,6 +32,24 @@ function originLabel(origin: AgentChatCodexPlugin["origin"]): string {
   }
 }
 
+/** An older brain, or DAEX Web, does not have the action: nothing failed. */
+function isMissingAction(error: unknown): boolean {
+  return isUnsupportedAdeActionError(error) || isAdeUnavailableError(error);
+}
+
+/** Hooks are extra: without them the plugins still show. A failure other than a missing action is reported. */
+function noHooks(error: unknown): AgentChatCodexHook[] {
+  if (!isMissingAction(error)) {
+    captureError(error, {
+      level: "warning",
+      handled: true,
+      tags: { area: "codex_settings", step: "list_hooks" },
+      fingerprint: ["codex-settings", "list-hooks"],
+    });
+  }
+  return [];
+}
+
 export function CodexBody(_props: { ctx: ProvidersViewContext }) {
   // A page about This computer has no scope pin; read through its own copy.
   const pin = useSettingsReadPin();
@@ -39,34 +60,46 @@ export function CodexBody(_props: { ctx: ProvidersViewContext }) {
   const [hooks, setHooks] = useState<AgentChatCodexHook[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  /** Plugins can't be listed here at all, so the page leaves the card out. */
+  const [missing, setMissing] = useState(false);
+  const requestRef = useRef(0);
 
   const loadPlugins = useCallback(async () => {
+    const request = ++requestRef.current;
     setRefreshing(true);
     setError(null);
     try {
       const target = requirePin(pinRef.current);
       const [nextPlugins, nextHooks] = await Promise.all([
         window.ade.agentChat.listCodexPlugins({}, target),
-        // An older brain without the action shows no hooks rather than failing the page.
-        window.ade.agentChat.listCodexHooks?.({}, target).catch(() => []) ?? Promise.resolve([]),
+        window.ade.agentChat.listCodexHooks?.({}, target).catch(noHooks) ?? Promise.resolve([]),
       ]);
+      if (request !== requestRef.current) return;
       setPlugins(nextPlugins);
       setHooks(nextHooks);
     } catch (err: unknown) {
+      if (request !== requestRef.current) return;
       setPlugins(null);
       setHooks(null);
-      setError(extractError(err));
+      if (isMissingAction(err)) setMissing(true);
+      else setError(extractError(err));
     } finally {
-      setRefreshing(false);
+      if (request === requestRef.current) setRefreshing(false);
     }
     // `pinKey` carries the pin's identity; a rebuilt pin is the same machine.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pinKey]);
 
   useEffect(() => {
+    // Another computer's plugins never stand in while this one answers.
+    setPlugins(null);
+    setHooks(null);
+    setMissing(false);
     void loadPlugins();
+    return () => { requestRef.current += 1; };
   }, [loadPlugins]);
 
+  if (missing) return null;
   return (
     <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <header className="kit-card-head">

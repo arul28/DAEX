@@ -342,8 +342,8 @@ describe("buildKeySourceLaunch", () => {
 });
 
 describe("resolveCredentialForLaunch — a key with no preset", () => {
-  it("refuses rejected Cloud credentials, including routes through a preset, before reading the key", () => {
-    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "1234567890");
+  it.each(["", "1234567890"])("refuses rejected credentials before reading a direct or preset key (Cloud id %s)", id => {
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", id);
     try {
       const getCredentialKey = vi.fn(() => "unused");
       const options = deps({ readPresets: () => [preset()], getCredentialKey,

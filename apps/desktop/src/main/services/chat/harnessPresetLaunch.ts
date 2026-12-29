@@ -119,7 +119,6 @@ import {
 } from "../../../shared/harnessRoutes";
 
 import { resolveCredentialForLaunch } from "./harnessPresetCredentialCatalog";
-import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 // The owner-only directory/file primitives live in the CLI's trusted-tools
 // module, which is also where `harnessPresetConfigHomes` takes them from.
 // Aliased so every call site in this file keeps the harness-facing spelling.
@@ -734,7 +733,7 @@ export function resolveHarnessPresetPlan(
     };
   }
 
-  if (preset.source.kind === "key" && isAdeCloudComputer()) {
+  if (preset.source.kind === "key") {
     const provider = preset.source.provider.trim() || credentialStoreProviderForHarness(harness);
     const summary = (deps.getCredentialSummary ?? getApiCredentialSummary)(provider, preset.source.credentialId.trim());
     if (summary?.rejectedAt) {

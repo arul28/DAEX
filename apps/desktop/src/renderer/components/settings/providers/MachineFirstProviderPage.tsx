@@ -6,7 +6,7 @@ import type { OpenProjectBinding, UsageSnapshot } from "../../../../shared/types
 import { providerKeyEligible } from "../../../../shared/types/apiCredentials";
 import { isProviderInstanceProvider, providerInstanceHasAccount, type ProviderInstance, type ProviderInstanceProvider } from "../../../../shared/types/providerInstances";
 import { isClaudePassAccountId } from "../../../../shared/types/providerLogins";
-import { DAEX_CLOUD_WHERE_KEY, whereAllowsMachine } from "../../../../shared/whereScope";
+import { whereAllowsMachine } from "../../../../shared/whereScope";
 import { useAccountOwnedDropEpoch } from "../../../state/accountOwnedCaches";
 import { CloudLogo } from "../../remoteTargets/cloudBrand";
 import { AnchoredMenu } from "../../ui/AnchoredMenu";
@@ -28,7 +28,7 @@ import { CloudComputerList, useProviderCloudLanes } from "./cloud/CloudComputerL
 import { providerDescriptor } from "./descriptors";
 import { useAddAccountLink, useFocusAccountLink, useReplaceSearch, type ProviderOnComputerView } from "./ProviderDetailPage";
 import { ProviderDetailsBody } from "./ProviderDetails";
-import { KeyPlaceProvider, useAccountProviderKeys, type KeyPlace } from "./keys/useAccountProviderKeys";
+import { KeyPlaceProvider, useAccountProviderKeys, WHOLE_CLOUD_PLACE, type KeyPlace } from "./keys/useAccountProviderKeys";
 import { ProviderLogo3d } from "./ProviderHero";
 import { providerBrand, providerThemeVars } from "./providerBrand";
 import { providerComputerRoute, type MachineFirstSettingsProvider } from "./providerPageModel";
@@ -193,18 +193,15 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
   }, [askAgain, pickedKind, pinKey, provider, reach, selectedId]);
 
   const pickedKey = picked?.machineKey ?? null;
-  const keyPlace = useMemo<KeyPlace>(() => ({ kind: "computer", whereKey: pickedKey, answerKey: pickedKey }), [pickedKey]);
+  const keyPlace = useMemo<KeyPlace>(() => ({ kind: "computer", whereKey: pickedKey }), [pickedKey]);
   // DAEX Cloud's key belongs to the account: any own computer that is online answers for it.
   const keyHost = computers.find((computer) => computer.kind === "this") ?? computers.find((computer) => reach(computer.id)) ?? null;
   const [lanePin, setLanePin] = useState<OpenProjectBinding | null>(null);
   const onLanePin = useCallback((pin: OpenProjectBinding, connected: boolean) => {
     setLanePin((current) => (connected ? current ?? pin : current?.key === pin.key ? null : current));
   }, []);
-  const cloudKeyPlace = useMemo<KeyPlace>(() => ({
-    kind: "cloud", whereKey: DAEX_CLOUD_WHERE_KEY, answerKey: keyHost ? keyHost.machineKey : DAEX_CLOUD_WHERE_KEY,
-  }), [keyHost]);
   const cloudKeys = useAccountProviderKeys({
-    provider, place: cloudKeyPlace, enabled: keyHost !== null || cloud,
+    provider, place: WHOLE_CLOUD_PLACE, enabled: keyHost !== null || cloud,
     pin: !keyHost ? lanePin : keyHost.kind === "this" ? null : reach(keyHost.id)?.pin ?? null,
   });
 

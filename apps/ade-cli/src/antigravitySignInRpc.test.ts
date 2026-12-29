@@ -118,6 +118,7 @@ describe("Antigravity machine sign-in contracts", () => {
     for (const [provider, envVar] of [["anthropic", "ANTHROPIC_API_KEY"], ["openai", "OPENAI_API_KEY"]]) {
       await save(provider, envVar, "test-one");
       expect(await save(provider, envVar, "test-two")).toEqual({ saved: true, credentialId: "default" });
+      expect(listApiCredentials(provider)).toHaveLength(1);
       await save(provider, envVar, "test-three", "alternate");
       await save(provider, envVar, "test-four", "alternate");
       expect(getApiCredentialKey(provider)).toBe("test-two");

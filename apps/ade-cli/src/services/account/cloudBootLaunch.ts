@@ -73,7 +73,7 @@ import {
   readCloudLaunchUploadedFiles,
 } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
-import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { repositoryLabel } from "../../../../desktop/src/shared/codeHost";
 import { DAEX_COMPUTER_NOT_REGISTERED_CODE, isCodedError, isDaexCredentialRefusal } from "../../../../desktop/src/shared/codedError";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
@@ -900,7 +900,6 @@ function beginLaunchSignIn(
       const initial = deps.providerReady
         ? await deps.providerReady(target.provider, { ...route, fresh: true, model: target.modelId })
         : "missing";
-      if (typeof initial === "object" && !route.credentialId) throw new Error(initial.error);
       let result = initial;
       if (initial !== "ready" && deps.waitForProviderLoginSync && !signal.aborted) {
         const syncWaitMs = Math.max(0, Math.min(INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, deadline - Date.now()));
@@ -1010,7 +1009,56 @@ function beginLaunchSignIn(
   };
   // Capture a rejection even if the clone is still running. A retry after a
   // setup failure starts a fresh check instead of using an aborted one.
-  const start = (expiresAt?: number | null) => check(attempt, expiresAt)
+  const start = (expiresAt?: number | null, current = attempt) => check(current, expiresAt)
+    .then(async () => {
+      if (storedKey !== "default" || !request.chat || request.chat.credentialId || current.signal.aborted
+        || !["claude", "codex", "antigravity"].includes(request.chat.provider)) return;
+      const api = deps.api();
+      if (!api) throw new Error("Could not save the selected Cloud key.");
+      const { provider, modelId } = request.chat;
+      // A lost response may mean the idempotent write already landed. Re-read
+      // a conflict before retrying, including on the final attempt.
+      const stopped = () => controller.signal.aborted || current.signal.aborted;
+      let retries = 0;
+      const retry = async (error: unknown) => {
+        if (stopped() || retries >= 3) throw error;
+        await sleep(250 * 2 ** retries++);
+      };
+      const readAfterConflict = async (): Promise<CloudLaunchRecord> => {
+        while (!stopped()) {
+          try {
+            return await api.launchStatus(deps.launchId);
+          } catch (error) {
+            if (isFinalRefusal(error)) throw error;
+            await retry(error);
+          }
+        }
+        throw new Error(STOPPED_ON_COMPUTER);
+      };
+      for (;;) {
+        if (stopped()) throw new Error(STOPPED_ON_COMPUTER);
+        try {
+          await api.reportLaunchStages(deps.launchId, { selectedKey: { provider, credentialId: "default" } });
+          break;
+        } catch (error) {
+          if (error instanceof CloudApiError && error.status === 409) {
+            // Don't repeat a conflicted write until we know the route is unchanged.
+            const latest = await readAfterConflict();
+            const chat = latest.request?.chat;
+            const controls = (latest.request?.launch as Partial<ChatLaunchArgs> | undefined)?.chat?.create;
+            if (stopped() || ["done", "cancelled", "failed", "retrying"].includes(latest.state)
+              || !chat || chat.provider !== provider || chat.modelId !== modelId
+              || latest.request?.disableAutomaticApiKey || latest.request?.continueChat
+              || (!chat.switchedFrom && (controls?.instanceId || controls?.presetId || controls?.disableAutomaticApiKey))) throw error;
+            if (chat.credentialId === "default") break;
+            if (chat.credentialId || (!chat.switchedFrom && controls?.credentialId)) throw error;
+          } else if (isFinalRefusal(error)) throw error;
+          await retry(error);
+        }
+      }
+      if (stopped()) throw new Error(STOPPED_ON_COMPUTER);
+      request.chat.credentialId = "default";
+    })
     .then(() => null, (error: unknown) => new Error(errorText(error)));
   let signIn = start(existing?.expiresAt);
   return {

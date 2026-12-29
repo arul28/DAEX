@@ -5076,6 +5076,8 @@ export type CloudLaunchJoinResult =
 
 /** `PUT /cloud/launches/:launch/stages`, from the computer once signed in: a handful of writes per launch. */
 export type CloudLaunchStagesUpdate = {
+  /** Confirm the native route before the first chat starts so retries keep it. */
+  selectedKey?: { provider: string; credentialId: "default" };
   /** Actual checkout id reported by a primary-aware brain. */
   laneId?: string;
   state?: "joined" | "waiting_for_sign_in" | "running" | "done" | "failed";

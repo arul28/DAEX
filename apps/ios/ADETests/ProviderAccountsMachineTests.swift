@@ -817,7 +817,7 @@ final class ProviderAccountsMachineTests: XCTestCase {
       throw NSError(domain: "ADE", code: 17, userInfo: [NSLocalizedDescriptionKey: "Choose Claude Code."])
     }
     let contextStore = ProviderContextInventoryStore()
-    await contextStore.load(providerId: "codex", computerId: "m-legacy", host: legacyHost, force: true)
+    await contextStore.load(providerId: "codex", computerId: "m-legacy", projectId: "p1", host: legacyHost, force: true)
     XCTAssertEqual(contextStore.state, .unsupported)
 
     // Valid inventory decodes file count and token totals.
@@ -840,7 +840,7 @@ final class ProviderAccountsMachineTests: XCTestCase {
         ]],
       ],
     ])
-    await contextStore.load(providerId: "codex", computerId: "m-live", host: liveHost, force: true)
+    await contextStore.load(providerId: "codex", computerId: "m-live", projectId: "p1", host: liveHost, force: true)
     if case .loaded(let inventory) = contextStore.state {
       XCTAssertEqual(inventory.fileCount, 1)
       XCTAssertEqual(inventory.totalTokens, 1200)
@@ -1014,5 +1014,252 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertEqual(okResult.kind, .ok)
     XCTAssertEqual(okResult.displayTone, .ok)
     XCTAssertEqual(okResult.keyVersion, "v-3")
+  }
+
+  // MARK: - Shared keys: whose they are and when an answer still counts
+
+  /// A computer that answers a read only when the test says so, oldest first,
+  /// to put a slow answer after a newer one. A write in `writes` ends at once.
+  private final class GatedHost: ProviderAccountsHost {
+    var supportsProviderAccounts: Bool { true }
+    var canChangeProviderAccounts: Bool { true }
+    var providerAccountsConnected: Bool { true }
+    private let writes: [String: Any]
+    private var pending: [CheckedContinuation<Any, Never>] = []
+    private var waiting: (count: Int, continuation: CheckedContinuation<Void, Never>)?
+
+    init(writes: [String: Any] = [:]) { self.writes = writes }
+
+    func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
+      if let written = writes[action] { return written }
+      return await withCheckedContinuation { continuation in
+        pending.append(continuation)
+        if let waiting, pending.count >= waiting.count {
+          self.waiting = nil
+          waiting.continuation.resume()
+        }
+      }
+    }
+
+    func waitUntilAsked(_ count: Int = 1) async {
+      guard pending.count < count else { return }
+      await withCheckedContinuation { waiting = (count, $0) }
+    }
+
+    func reply(_ value: Any) { pending.removeFirst().resume(returning: value) }
+  }
+
+  private func keyRow(_ tail: String, provider: String = "anthropic", extra: [String: Any] = [:]) -> [String: Any] {
+    [
+      "provider": provider, "credentialId": "default", "label": "Key", "maskedTail": tail,
+      "where": ["mode": "everywhere", "machines": []], "availableHere": true, "availableOnCloud": true,
+    ].merging(extra) { _, new in new }
+  }
+
+  private func decodedKey(_ row: [String: Any]) throws -> AccountProviderKeySummary {
+    try JSONDecoder().decode(AccountProviderKeySummary.self, from: JSONSerialization.data(withJSONObject: row))
+  }
+
+  func testKeptSeparateComputerGetsAKeyOnlyByName() throws {
+    func machine(_ key: String, _ extra: [String: Any]) throws -> AccountMachine {
+      let row = ["machineKey": key, "name": key, "platform": "darwin", "online": true].merging(extra) { _, new in new }
+      return try JSONDecoder().decode(AccountMachine.self, from: JSONSerialization.data(withJSONObject: row))
+    }
+    let options = try [
+      machine("work", ["keptSeparate": true]), machine("home", ["keptSeparate": false]),
+      // An older directory omits it, and a malformed one must not drop the computer.
+      machine("old", [:]), machine("odd", ["keptSeparate": "yes"]),
+    ].map { IntegrationMachineOption(key: $0.machineKey, machine: $0) }
+    XCTAssertEqual(options.map(\.keptSeparate), [true, false, false, false])
+
+    let everywhere = IntegrationWhereScope.everywhere
+    let except = IntegrationWhereScope(whereMode: .except, machines: ["work"])
+    let only = IntegrationWhereScope(whereMode: .only, machines: ["home"])
+    XCTAssertFalse(everywhere.allowsMachine(options[0]))
+    XCTAssertTrue(everywhere.allowsMachine(options[1]))
+    // "Use here" can't work where the scope has to name the computer.
+    XCTAssertTrue(everywhere.needsExplicitName(for: "work", in: options))
+    XCTAssertTrue(except.needsExplicitName(for: "work", in: options))
+    XCTAssertFalse(only.needsExplicitName(for: "work", in: options))
+    XCTAssertFalse(everywhere.needsExplicitName(for: "home", in: options))
+    XCTAssertTrue(only.addingMachine("work").allowsMachine(options[0]))
+  }
+
+  /// Antigravity names the key as its method when nothing else is signed in, so
+  /// a key kept for manual use runs new chats only after a person picked it.
+  func testAntigravityManualKeyStartsNewChatsOnlyWhenPicked() throws {
+    func state(recorded: String?) throws -> AntigravityComputerState {
+      var raw: [String: Any] = ["signedIn": true, "effectiveMethod": "gemini-api-key"]
+      raw["recordedMethod"] = recorded
+      return try XCTUnwrap(AntigravityComputerState(raw))
+    }
+    let automatic = try decodedKey(keyRow("••••1", provider: "antigravity-gemini"))
+    let manual = try decodedKey(keyRow("••••1", provider: "antigravity-gemini", extra: ["useWhenSignedOut": false]))
+    let rejected = try decodedKey(keyRow("••••1", provider: "antigravity-gemini", extra: ["rejectedAt": "2026-12-29T00:00:00Z"]))
+    let reported = try state(recorded: nil)
+    let picked = try state(recorded: "gemini-api-key")
+
+    XCTAssertTrue(reported.startsNewChats(on: automatic, signedIn: true, isCloudComputer: false))
+    XCTAssertFalse(reported.startsNewChats(on: manual, signedIn: true, isCloudComputer: false))
+    XCTAssertTrue(picked.startsNewChats(on: manual, signedIn: true, isCloudComputer: false))
+    // A cloud computer records the method by itself: nobody picked it there.
+    XCTAssertFalse(picked.startsNewChats(on: manual, signedIn: true, isCloudComputer: true))
+    XCTAssertFalse(picked.startsNewChats(on: rejected, signedIn: true, isCloudComputer: false))
+    XCTAssertFalse(picked.startsNewChats(on: automatic, signedIn: false, isCloudComputer: false))
+  }
+
+  /// A computer with a different key of its own runs on that key and its
+  /// settings; the account's rejection is about the account's key.
+  func testLocalKeyThatDiffersUsesItsOwnHintAndSettings() async throws {
+    let host = FakeHost(responses: [
+      "ai.listAccountProviderApiKeys": [keyRow("••••acct", extra: [
+        "localDiffers": true, "localKeyHint": "••••mine", "rejectedAt": "2026-12-29T00:00:00Z",
+      ])],
+      "ai.listProviderApiKeys": [["credentialId": "default", "source": "store", "label": "Mine", "useWhenSignedOut": false]],
+    ])
+    let store = AccountProviderKeysStore(currentUserId: { "u1" })
+    await store.load(using: host)
+    let account = try XCTUnwrap(store.summary(for: .anthropic))
+    XCTAssertEqual(account.localDiffers, true)
+    XCTAssertEqual(account.localKeyHint, "••••mine")
+
+    let here = account.keyInUse(isCloud: false)
+    XCTAssertEqual(here.localDiffers, true)
+    XCTAssertEqual(here.maskedTail, "••••mine")
+    XCTAssertEqual(here.label, "Mine")
+    XCTAssertFalse(here.isRejected)
+    XCTAssertFalse(here.useWhenSignedOut)
+
+    let cloud = account.keyInUse(isCloud: true)
+    XCTAssertNil(cloud.localDiffers)
+    XCTAssertEqual(cloud.maskedTail, "••••acct")
+    XCTAssertTrue(cloud.isRejected)
+
+    // An older host sends neither field.
+    XCTAssertNil(try decodedKey(keyRow("••••old")).localDiffers)
+  }
+
+  private func inventory(tokens: Int) -> [String: Any] {
+    ["provider": "codex", "coverage": "good", "listedTokens": tokens, "items": []]
+  }
+
+  private func shownTokens(_ store: ProviderContextInventoryStore) -> Int? {
+    if case .loaded(let inventory) = store.state { return inventory.listedTokens }
+    return nil
+  }
+
+  /// The inventory names a project's files: it must never show for another
+  /// project or another DAEX account, from the cache or from a slow answer.
+  func testStartingContextStaysWithItsProjectAndAccount() async {
+    var user = "u1"
+    let store = ProviderContextInventoryStore(currentUserId: { user })
+    let computer = "m-\(UUID().uuidString)"
+    let empty = FakeHost(responses: ["ai.getProviderContextInventory": NSNull()])
+    await store.load(providerId: "codex", computerId: computer, projectId: "a", host: FakeHost(responses: [
+      "ai.getProviderContextInventory": inventory(tokens: 100),
+    ]))
+    XCTAssertEqual(shownTokens(store), 100)
+    await store.load(providerId: "codex", computerId: computer, projectId: "b", host: empty)
+    XCTAssertEqual(store.state, .unsupported)
+    user = "u2"
+    await store.load(providerId: "codex", computerId: computer, projectId: "a", host: empty)
+    XCTAssertEqual(store.state, .unsupported)
+    // The first owner still has it, with no new read.
+    user = "u1"
+    await store.load(providerId: "codex", computerId: computer, projectId: "a", host: empty)
+    XCTAssertEqual(shownTokens(store), 100)
+
+    let slow = GatedHost()
+    let refresh = Task { await store.load(providerId: "codex", computerId: computer, projectId: "a", host: slow, force: true) }
+    await slow.waitUntilAsked()
+    await store.load(providerId: "codex", computerId: computer, projectId: "c", host: FakeHost(responses: [
+      "ai.getProviderContextInventory": inventory(tokens: 300),
+    ]))
+    slow.reply(inventory(tokens: 999))
+    await refresh.value
+    XCTAssertEqual(shownTokens(store), 300)
+  }
+
+  func testKeysNeverComeFromAnotherComputerOrAccount() async throws {
+    var user = "u1"
+    let store = AccountProviderKeysStore(currentUserId: { user })
+    let slow = GatedHost()
+    let fast = FakeHost(responses: ["ai.listAccountProviderApiKeys": [keyRow("••••fast")]])
+
+    // The person changed the computer while the first one still read.
+    let first = Task { await store.load(using: slow) }
+    await slow.waitUntilAsked()
+    await store.load(using: fast)
+    slow.reply([keyRow("••••slow")])
+    await first.value
+    XCTAssertEqual(store.summary(for: .anthropic)?.maskedTail, "••••fast")
+    XCTAssertFalse(store.loading)
+
+    // A write ends while an older read still runs: the old list is dropped and read again.
+    let busy = GatedHost(writes: ["ai.setProviderApiKeyWhere": keyRow("••••new")])
+    let older = Task { await store.load(using: busy) }
+    await busy.waitUntilAsked()
+    let write = Task { await store.setWhere(provider: .anthropic, whereScope: .everywhere, using: busy) }
+    await busy.waitUntilAsked(2)
+    busy.reply([keyRow("••••before")])
+    await older.value
+    XCTAssertEqual(store.summary(for: .anthropic)?.maskedTail, "••••new")
+    busy.reply([keyRow("••••new"), keyRow("••••openai", provider: "openai")])
+    _ = await write.value
+    XCTAssertEqual(store.summary(for: .openai)?.maskedTail, "••••openai")
+
+    // An older computer can't list keys, so it shows none, not the last computer's.
+    let old = SignInTestHost { _, _ in
+      throw NSError(domain: "ADE", code: 15, userInfo: ["ADEErrorCode": "unsupported_action"])
+    }
+    await store.load(using: old)
+    XCTAssertTrue(store.unsupported)
+    XCTAssertFalse(store.loaded)
+    XCTAssertNil(store.summary(for: .anthropic))
+
+    // Another person signed in during the read.
+    let shared = GatedHost()
+    let read = Task { await store.load(using: shared) }
+    await shared.waitUntilAsked()
+    user = "u2"
+    shared.reply([keyRow("••••u1")])
+    await read.value
+    XCTAssertNil(store.summary(for: .anthropic))
+    XCTAssertFalse(store.loading)
+
+    // Nor do they inherit what the first person put away.
+    user = "u1"
+    let target = "t-\(UUID().uuidString)"
+    store.dismissMuted(provider: .anthropic, targetId: target)
+    XCTAssertTrue(store.isMutedDismissed(provider: .anthropic, targetId: target))
+    user = "u2"
+    XCTAssertFalse(store.isMutedDismissed(provider: .anthropic, targetId: target))
+    store.clearDismissals(for: .anthropic)
+    user = "u1"
+    XCTAssertTrue(store.isMutedDismissed(provider: .anthropic, targetId: target))
+    store.clearDismissals(for: .anthropic)
+    XCTAssertFalse(store.isMutedDismissed(provider: .anthropic, targetId: target))
+  }
+
+  /// An older host saves the key and drops "manual only": that key could then
+  /// bill a person who kept it back, so the save must not read as a success.
+  func testManualOnlyDroppedByAnOlderHostIsAnError() async {
+    let older = FakeHost(responses: [
+      "ai.saveAccountProviderApiKey": keyRow("••••1"), "ai.setProviderApiKeyWhere": keyRow("••••1"),
+    ])
+    let store = AccountProviderKeysStore(currentUserId: { "u1" })
+    let saved = await store.save(provider: .anthropic, key: "fake-key", label: nil, whereScope: .everywhere, useWhenSignedOut: false, using: older)
+    XCTAssertNil(saved)
+    XCTAssertNotNil(store.errorMessage)
+    // The key itself is saved, so the page shows it.
+    XCTAssertNotNil(store.summary(for: .anthropic))
+    let moved = await store.setWhere(provider: .anthropic, whereScope: .everywhere, useWhenSignedOut: false, using: older)
+    XCTAssertNil(moved)
+    XCTAssertNotNil(store.errorMessage)
+
+    let current = FakeHost(responses: ["ai.saveAccountProviderApiKey": keyRow("••••1", extra: ["useWhenSignedOut": false])])
+    let kept = await store.save(provider: .anthropic, key: "fake-key", label: nil, whereScope: .everywhere, useWhenSignedOut: false, using: current)
+    XCTAssertEqual(kept?.useWhenSignedOut, false)
+    XCTAssertNil(store.errorMessage)
   }
 }

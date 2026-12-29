@@ -1425,7 +1425,7 @@ export async function startServerLaunch(
 
   const existing = await readLaunch(env, launchId);
   // A Retry of a chat the person moved to a free model: the request the record holds is what runs.
-  if (options.restarted && existing) {
+  if ((options.restarted || options.retry) && existing) {
     const kept = keepFreeModelMove(existing, parsed);
     // The person watches the DAEX Free Model the Retry starts (`freeModels.ts`): its first note may be too old to claim.
     if (kept !== parsed && isAdeFreeModelId(kept.chat?.modelId) && options.request && (!parsed.madeBy || parsed.madeBy.kind === "person")) {
@@ -2844,8 +2844,18 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   // A Mac that reports is signed in, and the person's from here: its screen and apps go past its brain, so nothing
   // could say later that nobody used it. No sweep and no Retry deletes it, and a cancel asks first (`launchComputerInUse`).
   const macUsedAt = isMacLaunch(row) ? now : null;
+  const selection = body.selectedKey;
+  if (selection !== undefined) {
+    const stored = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+    if (!selection || typeof selection !== "object" || !("credentialId" in selection) || selection.credentialId !== "default"
+      || !("provider" in selection) || !stored?.chat || stored.chat.provider !== selection.provider
+      || !["claude", "codex", "antigravity"].includes(stored.chat.provider) || stored.continueChat || stored.disableAutomaticApiKey) {
+      return badRequest("Invalid Cloud key selection.");
+    }
+  }
   const report = env.DB.prepare(`
     update cloud_launches set
+      ${selection ? "request_json = json_set(request_json, '$.chat.credentialId', 'default')," : ""}
       state = coalesce(?, state), lane_id = coalesce(?, lane_id), computer_used_at = coalesce(computer_used_at, ?),
       stages_json = coalesce(?, stages_json),
       session_id = case when ? then ? else session_id end,
@@ -2854,6 +2864,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
       sign_in_json = case when ? is not null then ? else sign_in_json end,
       updated_at = ?
     where launch_id = ? and instance_id = ? and state not in ('cancelled', 'retrying') and (state <> 'done' or ? = 'done')
+      ${selection ? "and request_json = ? and state not in ('failed', 'done')" : ""}
       and (? is null or lane_id = launch_id or lane_id = ?)
       and (state <> 'failed' or (coalesce(error, '') not in (?, ?, ?, ?, ?) and coalesce(error, '') not in (select value from json_each(?))
         and instr(coalesce(error, ''), ?) <> 1) or ? = 'failed')
@@ -2863,7 +2874,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
     error !== undefined ? 1 : 0, error ?? null,
     state,
     state, signInJson,
-    now, row.launch_id, row.instance_id, state, primaryId, primaryId,
+    now, row.launch_id, row.instance_id, state, ...(selection ? [row.request_json] : []), primaryId, primaryId,
     JOIN_NEVER_FINISHED, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, LAUNCH_COMPUTER_DELETED, LEGACY_LAUNCH_COMPUTER_DELETED,
     JSON.stringify(STOPPED_ENDINGS), CLOUD_LAUNCH_OUT_OF_CREDITS, state,
   );
@@ -3293,6 +3304,11 @@ function keepFreeModelMove(existing: LaunchRow, parsed: ParsedLaunchRequest): Pa
   if (prior?.switchedFrom && parsed.cli && (prior.messageId ?? existing.launch_id) === parsed.cli.messageId
     && parsed.cli.provider === prior.switchedFrom.provider && parsed.cli.modelId === prior.switchedFrom.modelId) {
     return { ...parsed, cli: { ...parsed.cli, provider: prior.provider, modelId: prior.modelId, switchedFrom: prior.switchedFrom } };
+  }
+  if (stored?.chat?.credentialId === "default" && parsed.chat
+    && (stored.chat.messageId ?? existing.launch_id) === parsed.chat.messageId
+    && stored.chat.provider === parsed.chat.provider && stored.chat.modelId === parsed.chat.modelId) {
+    return { ...parsed, chat: { ...parsed.chat, credentialId: "default" } };
   }
   const moved = stored?.chat?.switchedFrom;
   if (!moved || !stored?.chat || !parsed.chat) return parsed;

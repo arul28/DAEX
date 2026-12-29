@@ -333,6 +333,11 @@ struct ProviderAccountsInlineSection: View {
   var machineOptions: [IntegrationMachineOption] = []
   /// Reports whether this computer currently has a signed-in subscription account (for Cloud badge accuracy).
   var onSubscriptionStateChange: ((Bool) -> Void)? = nil
+  /// The computer menu's line while nobody is signed in here and a key decides
+  /// it; nil when the accounts do.
+  var onSummaryChange: ((String?) -> Void)? = nil
+  /// A key was saved, removed, tested or given to another computer here.
+  var onKeysChanged: (() -> Void)? = nil
   /// The phone may change these on that computer right now.
   var canChange = true
   @StateObject private var apiKeys = AccountProviderKeysStore()
@@ -355,7 +360,10 @@ struct ProviderAccountsInlineSection: View {
   }
 
   private var nativeKeyProvider: NativeApiKeyProvider { provider.nativeApiKeyProvider }
-  private var keySummary: AccountProviderKeySummary? { apiKeys.summary(for: nativeKeyProvider) }
+  /// The key this place starts chats on.
+  private var keySummary: AccountProviderKeySummary? {
+    apiKeys.summary(for: nativeKeyProvider)?.keyInUse(isCloud: isCloudComputer)
+  }
   private var targetScopeKey: String? { isCloudComputer ? IntegrationWhereScope.cloudKey : machineKey }
   private var dismissTargetId: String { targetScopeKey ?? machineName }
   private var keyAvailableHere: Bool {
@@ -365,7 +373,24 @@ struct ProviderAccountsInlineSection: View {
   /// The key has its own row here, with Manage or Use here on it, so the bar
   /// above doesn't offer the same key a second time.
   private var keyRowShown: Bool {
-    keySummary != nil && (keyAvailableHere || !apiKeys.isMutedDismissed(provider: nativeKeyProvider, targetId: dismissTargetId))
+    keySummary != nil && (keyAvailableHere || mutedKeyShown)
+  }
+  /// The cloud's key is managed at the top of its tab, for every cloud
+  /// computer at once, so one cloud computer never offers it.
+  private var mutedKeyShown: Bool {
+    !isCloudComputer && !apiKeys.isMutedDismissed(provider: nativeKeyProvider, targetId: dismissTargetId)
+  }
+  /// New chats are set to use a key that the provider refused, so they stop.
+  private func stoppedOnRejectedKey(_ choice: ProviderApiKeyChoice) -> Bool {
+    choice.rejected && store.settings?.prefersApiKey == true
+  }
+  /// Opens on the account's key when there is one.
+  private func openKeySheet() {
+    if let existing = apiKeys.summary(for: nativeKeyProvider) {
+      keySheetMode = .manage(existing)
+    } else {
+      keySheetMode = .add
+    }
   }
   private var keyChoice: ProviderApiKeyChoice {
     providerApiKeyChoice(
@@ -380,10 +405,17 @@ struct ProviderAccountsInlineSection: View {
     )
   }
   private var smartBalanceOn: Bool { keyChoice.smartBalance }
+  private var keySummaryLine: String? {
+    guard store.loaded, let keySummary, keyAvailableHere,
+          !store.accounts.contains(where: { $0.signedIn || $0.loginBroken == true }) else { return nil }
+    if keyChoice.inUse { return "API key" }
+    if keySummary.isRejected { return "Key rejected" }
+    return keySummary.useWhenSignedOut ? "API key" : nil
+  }
   private var apiKeySelectedForNewChats: Bool { keyChoice.inUse }
   private var hostTaskToken: String {
     guard let host = machine.host else { return "nil" }
-    return "\(ObjectIdentifier(host))|\(host.providerAccountsConnected)"
+    return "\(AccountService.shared.identity?.userId ?? "-")|\(ObjectIdentifier(host))|\(host.providerAccountsConnected)"
   }
 
   var body: some View {
@@ -402,13 +434,7 @@ struct ProviderAccountsInlineSection: View {
           addApiKeyDisabled: apiKeys.busy || machine.host == nil,
           headerPlacement: true,
           onAddAccount: { addAccount() },
-          onAddApiKey: keyRowShown ? nil : {
-            if let existing = keySummary {
-              keySheetMode = .manage(existing)
-            } else {
-              keySheetMode = .add
-            }
-          }
+          onAddApiKey: isCloudComputer || keyRowShown ? nil : { openKeySheet() }
         )
       }
       if let error = store.errorMessage {
@@ -422,6 +448,12 @@ struct ProviderAccountsInlineSection: View {
       if choice.missing {
         ADESettingsNotice(
           message: "New chats are set to use an API key that isn't on this computer. Choose an account below, or add the key.",
+          tone: .warn
+        )
+      }
+      if stoppedOnRejectedKey(choice) {
+        ADESettingsNotice(
+          message: "New chats are set to use an API key that was rejected. Test or replace the key, or choose an account below.",
           tone: .warn
         )
       }
@@ -454,15 +486,19 @@ struct ProviderAccountsInlineSection: View {
               onTestConnection: machine.host?.supportsProviderAccountsAction("ai.testProviderApiKey") == true ? {
                 testApiKey()
               } : nil,
-              onManage: { keySheetMode = .manage(keySummary) }
+              onManage: { openKeySheet() }
             )
-          } else if !apiKeys.isMutedDismissed(provider: nativeKeyProvider, targetId: dismissTargetId) {
+          } else if mutedKeyShown {
             AccountProviderApiKeyMutedCard(
               summary: keySummary,
               whereLabel: whereLabel,
+              placeName: machineName,
+              needsExplicitName: keySummary.whereScope.needsExplicitName(for: targetScopeKey, in: machineOptions),
               busy: apiKeys.busy,
               canUseHere: canChange && targetScopeKey != nil && machine.host != nil,
+              canManage: canChange && machine.host != nil,
               onUseHere: { useApiKeyHere(keySummary) },
+              onManage: { openKeySheet() },
               onDismiss: { apiKeys.dismissMuted(provider: nativeKeyProvider, targetId: dismissTargetId) }
             )
           }
@@ -507,6 +543,9 @@ struct ProviderAccountsInlineSection: View {
         onSubscriptionStateChange?(store.accounts.contains(where: \.canTakeChats))
       }
     }
+    .onAppear { onSummaryChange?(keySummaryLine) }
+    .onChange(of: keySummaryLine) { _, line in onSummaryChange?(line) }
+    .onDisappear { onSummaryChange?(nil) }
     .onChange(of: store.accounts) { _, next in
       if store.loaded {
         onSubscriptionStateChange?(next.contains(where: \.canTakeChats))
@@ -518,6 +557,7 @@ struct ProviderAccountsInlineSection: View {
         AccountProviderApiKeySheet(
           provider: nativeKeyProvider,
           host: host,
+          place: .init(name: machineName, scopeKey: targetScopeKey, isCloud: isCloudComputer),
           machineOptions: machineOptions,
           store: apiKeys,
           existing: {
@@ -526,17 +566,11 @@ struct ProviderAccountsInlineSection: View {
           }(),
           onSaved: { _ in
             toast = ADEToastMessage(text: "API key saved")
-            Task {
-              await store.load(refresh: true)
-              await apiKeys.load(using: machine.host)
-            }
+            Task { await refreshAfterKeyChange() }
           },
           onRemoved: {
             toast = ADEToastMessage(text: "API key removed")
-            Task {
-              await store.load(refresh: true)
-              await apiKeys.load(using: machine.host)
-            }
+            Task { await refreshAfterKeyChange() }
           }
         )
       }
@@ -549,7 +583,7 @@ struct ProviderAccountsInlineSection: View {
         onKeySaved: {
           signIn = nil
           toast = ADEToastMessage(text: "API key saved")
-          Task { await store.load(refresh: true) }
+          Task { await refreshAfterKeyChange() }
         },
         onDone: { email in
           signIn = nil
@@ -749,7 +783,7 @@ struct ProviderAccountsInlineSection: View {
       if await apiKeys.setWhere(provider: nativeKeyProvider, whereScope: nextWhere, using: host) != nil {
         ADEHaptics.success()
         toast = ADEToastMessage(text: "\(summary.label) enabled on \(machineName)")
-        await store.load(refresh: true)
+        await refreshAfterKeyChange()
       }
     }
   }
@@ -763,8 +797,15 @@ struct ProviderAccountsInlineSection: View {
           ADEHaptics.success()
           await store.load(refresh: true)
         }
+        onKeysChanged?()
       }
     }
+  }
+
+  private func refreshAfterKeyChange() async {
+    await store.load(refresh: true)
+    await apiKeys.load(using: machine.host)
+    onKeysChanged?()
   }
 
   private func routingBadge(_ account: ProviderAccount) -> String? {

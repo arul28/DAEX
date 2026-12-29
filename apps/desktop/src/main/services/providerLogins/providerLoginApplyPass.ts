@@ -1,4 +1,4 @@
-import { providerKeyEligible, providerKeyMetadataKey, readProviderKeySettings } from "../../../shared/types/apiCredentials";
+import { providerKeyEligible, providerKeyErrorName, providerKeyMetadataKey, readProviderKeySettings } from "../../../shared/types/apiCredentials";
 /**
  * Apply (P5): bring the files and env keys here in line with what the
  * account picked for ADE Cloud. The capture pass runs first in the same
@@ -347,15 +347,24 @@ export function createApplyPass(s: SyncShared) {
     // when the user has removed Cloud from the scope.
     const own = id === "codex" ? "openai" : id === "antigravity" ? "antigravity-gemini" : null;
     if (own) {
+      const rows = vault.list(ACCOUNT_SCOPE_ALL);
+      const row = rows.find(item => item.kind === "provider_api_key" && item.key === own && !item.deleted);
+      if (row?.withheld || (row?.where && !whereAllowsMachine(row.where, null, true))) return null;
+      const dedicated = rows.find(item => item.kind === "provider_api_key" && item.key === own + "#ade-cloud" && !item.deleted);
+      if (dedicated?.withheld || (dedicated?.where && !whereAllowsMachine(dedicated.where, null, true))) return null;
+      const selected = dedicated ?? row;
+      const metadata = (name: string) => rows.find(item => item.kind === "integration" && item.key === providerKeyMetadataKey(name) && !item.deleted);
+      const meta = dedicated ? metadata(dedicated.key) ?? (!row ? metadata(own) : undefined) : metadata(own);
+      if (meta?.withheld) return null;
       try {
-        const settings = readProviderKeySettings(vault.get(ACCOUNT_SCOPE_ALL, "integration", providerKeyMetadataKey(own)));
+        const settings = readProviderKeySettings(meta ? vault.get(ACCOUNT_SCOPE_ALL, "integration", meta.key) : null, selected, meta);
         if (!providerKeyEligible(settings)) return null;
-      } catch {
+      } catch (error) {
+        deps.logger.warn("provider_login.key_settings_unreadable", { reason: "invalid_metadata", name: providerKeyErrorName(error) });
         return null;
       }
-      const row = vault.list(ACCOUNT_SCOPE_ALL).find(item => item.kind === "provider_api_key" && item.key === own && !item.deleted);
-      if (row?.where) return !row.withheld && whereAllowsMachine(row.where, null, true)
-        ? vault.get(ACCOUNT_SCOPE_ALL, "provider_api_key", own) : null;
+      // Never fall through to another key after checking this one's metadata.
+      if (selected) return vault.get(ACCOUNT_SCOPE_ALL, "provider_api_key", selected.key);
     }
     return readCloudKeyToken(id, (kind, key) => vault.get(ACCOUNT_SCOPE_ALL, kind, key));
   }

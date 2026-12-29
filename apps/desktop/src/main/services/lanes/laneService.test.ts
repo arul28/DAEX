@@ -2622,14 +2622,14 @@ describe("laneService delete teardown + cancellation + streaming", () => {
   });
 
   it("keeps a deleted lane's chat history through the delete and gives it back when the lane is restored", async () => {
-    // DAEX's transcript is a chat's only full history (tool cards, compaction
-    // dividers, notices); the agent's own copy holds the messages only. Losing
-    // it at the lane delete is losing the chat as it was.
-    const events: any[] = [];
     const fake = makeFakeServices();
-    const { db, service, repoRoot } = await setupWithLane({ teardown: fake, events });
+    const { db, service, repoRoot } = await setupWithLane({ teardown: fake, events: [] });
     stubSuccessfulDeleteGit();
-
+    const { prepareAntigravityChatHome } = await import("../chat/antigravityChatHome");
+    const userHome = path.join(repoRoot, "test-home");
+    const privateHome = prepareAntigravityChatHome(path.join(userHome, ".daex"), "chat-agy", repoRoot);
+    db.run(`insert into terminal_sessions(id, lane_id, title, status, started_at, tool_type)
+            values ('chat-agy', 'lane-child', 'Gemini', 'exited', '2026-03-12T10:00:00.000Z', 'antigravity-chat')`);
     const threadId = "11111111-2222-4333-8444-555555555555";
     const layout = resolveAdeLayout(repoRoot);
     fs.mkdirSync(layout.chatSessionsDir, { recursive: true });
@@ -2652,10 +2652,8 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const copyRecordPath = path.join(layout.chatSessionsDir, "chat-copy.json");
     const copiedFrom = { provider: "opencode", sessionId: "ses_original", mode: "fork" };
     fs.writeFileSync(copyRecordPath, JSON.stringify({ provider: "opencode", providerSessionId: "ses_own_fork", importedFrom: copiedFrom }));
-    db.run(
-      `insert into terminal_sessions(id, lane_id, title, status, started_at, tool_type)
-       values ('chat-copy', 'lane-child', 'Reopened chat', 'running', '2026-03-12T11:00:00.000Z', 'opencode-chat')`,
-    );
+    db.run(`insert into terminal_sessions(id, lane_id, title, status, started_at, tool_type)
+            values ('chat-copy', 'lane-child', 'Reopened chat', 'running', '2026-03-12T11:00:00.000Z', 'opencode-chat')`);
     // The stop drops the copy's own session from its record (a closed chat must not resume).
     fake.agentChatService.countActiveForLane.mockReturnValue(1);
     fake.agentChatService.disposeForLane.mockImplementation(async () => {
@@ -2670,14 +2668,16 @@ describe("laneService delete teardown + cancellation + streaming", () => {
       const metadata = { provider: "opencode", targetKind: "session", targetId: "ses_on_exit", launch: {} };
       db.run("update terminal_sessions set resume_metadata_json = ? where id = 'cli-kept'", [JSON.stringify(metadata)]);
     });
-    await service.delete({ laneId: "lane-child", deleteBranch: false });
-
+    const home = vi.spyOn(os, "homedir").mockReturnValue(userHome);
+    vi.stubEnv("ADE_HOME", path.join(userHome, ".ade"));
+    try { await service.delete({ laneId: "lane-child", deleteBranch: false }); } finally { home.mockRestore(); vi.unstubAllEnvs(); }
+    expect(fs.existsSync(privateHome)).toBe(false);
     expect(db.get("select id from terminal_sessions where id = 'chat-kept'")).toBeNull();
     // Saved under its own session: one saved under the original would forget every turn since the reopen.
     expect(db.get("select external_id as externalId from deleted_chats where id = 'chat-copy'")).toEqual({ externalId: "ses_own_fork" });
     expect(db.get("select external_id from deleted_chats where id = 'cli-kept'")).toEqual({ external_id: "ses_on_exit" });
     // The restore below is about the kept history; no OpenCode store is set up here.
-    db.run("update deleted_chats set hidden_at = deleted_at, hidden_reason = 'removed' where id in ('chat-copy', 'cli-kept')");
+    db.run("update deleted_chats set hidden_at = deleted_at, hidden_reason = 'removed' where id in ('chat-copy', 'cli-kept', 'chat-agy')");
     // The agent's copy of the conversation, in the account folder the chat ran in.
     const codexHome = path.join(repoRoot, "codex-home");
     const dayDir = path.join(codexHome, "sessions", "2026", "03", "12");

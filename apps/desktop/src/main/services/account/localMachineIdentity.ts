@@ -29,6 +29,10 @@ import { BRAND } from "../../../shared/brand";
 import { DEFAULT_WHERE_SCOPE, whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 
+export function isLocalMachineKeptSeparate(): boolean {
+  return readRelayMachineScope(resolveMachineAdeLayout().secretsDir)?.keptSeparate === true;
+}
+
 /** Check the local scope without minting a relay identity or reading a key from the vault. */
 export function whereAllowsLocalMachine(where?: WhereScope | null): boolean {
   const local = readRelayMachineScope(resolveMachineAdeLayout().secretsDir);

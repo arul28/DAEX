@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const captureError = vi.hoisted(() => vi.fn());
+vi.mock("../../../shared/sentry/capture", () => ({ captureError }));
 const runReapedCommand = vi.hoisted(() => vi.fn());
 vi.mock("../shared/runReapedCommand", () => ({ runReapedCommand }));
 vi.mock("../ai/providerCredentialSources", () => ({ probeMacosLoginKeychainUnlockState: async () => "unlocked" }));
@@ -130,6 +132,24 @@ describe("Antigravity peer read request", () => {
     // The fresh reading stands for the 5 min cache.
     expect(reader.requestRead(Date.now() + 4 * 60_000)).toBe(false);
     expect(reader.requestRead(Date.now() + 5 * 60_000 + 1)).toBe(true);
+  });
+
+  it("reports a stalled quota read once at the shared deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      writeToken({ id_token_email: "a@example.com" });
+      runReapedCommand.mockImplementationOnce((_cmd, _args, options) => new Promise(resolve => {
+        setTimeout(() => resolve({ exitCode: null, timedOut: true }), options.timeoutMs);
+      }));
+      const reading = createAntigravityQuotaReader().poll({ reason: "user" });
+      await vi.advanceTimersByTimeAsync(12_000);
+      await reading;
+      expect(captureError).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({
+        level: "warning", tags: expect.objectContaining({ step: "timeout" }),
+      }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("skips Google quota for a saved Gemini fallback with no recorded method", async () => {

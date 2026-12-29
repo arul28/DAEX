@@ -71,6 +71,11 @@ describe("antigravityStatusEmail", () => {
     mockState.unlock = lock;
     const lookup = await load();
     expect(await lookup({ fresh: true })).toBeNull();
+    const { canProbeAntigravityLogin } = await import("./antigravityStatusEmail");
+    for (const method of ["gemini-api-key", "agent-platform"]) {
+      mockState.method = method;
+      expect(await canProbeAntigravityLogin()).toBe(true);
+    }
     expect(mockState.calls).toHaveLength(0);
   });
 

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { providerKeyErrorName } from "../../../../desktop/src/shared/types/apiCredentials";
 
 import { createPasswordService, getSharedPasswordService, passwordsCloudSwitch, type PasswordService, type PasswordsRelay } from "../passwords/passwordService";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -105,6 +106,7 @@ export function createHeadlessAccountVaultBridge(
           ...(item.withheld ? { withheld: true as const } : {}),
           ...(item.where ? { where: item.where } : {}),
           ...(item.deleted === true ? { deleted: true } : {}),
+          ...(item.keyRevision ? { keyRevision: item.keyRevision } : {}),
           revision: item.revision,
         })),
       };
@@ -366,8 +368,9 @@ export function createAccountRuntimeLifecycle(options: AccountRuntimeLifecycleOp
       }
       try {
         await hydrateApiKeysFromVault();
-      } catch {
-        options.logger.warn("account.vault_hydrate_failed", { source: "provider_api_keys" });
+      } catch (error) {
+        options.logger.warn("account.vault_hydrate_failed", { source: "provider_api_keys",
+          reason: "store_error", name: providerKeyErrorName(error) });
       }
     })().finally(() => {
       hydrationInFlight = null;

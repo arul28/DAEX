@@ -13,6 +13,7 @@ import {
   cursorModelsListMock,
   expectProcessTreeSignalled,
   fs,
+  installClaudeResponseFixture,
   mockState,
   os,
   parkCursorSend,
@@ -81,7 +82,7 @@ it("refuses ChatGPT/Codex subscription chats on DAEX Cloud even with ambient OPE
 });
 
 it.each(["claude", "codex"] as const)("pins the %s key only for new chats that select it", async provider => {
-  const { service } = createService();
+  const { service } = createService({ getAdeCliAgentEnv: () => ({ ...process.env }) });
   const home = fs.mkdtempSync(path.join(tmpRoot, "native-chat-selection-"));
   vi.stubEnv("ADE_HOME", home);
   vi.stubEnv("CODEX_HOME", home);
@@ -100,11 +101,13 @@ it.each(["claude", "codex"] as const)("pins the %s key only for new chats that s
     const store = accounts.getMachineProviderInstanceStore();
     expect((await create()).credentialId).toBeFalsy();
     store.setProviderSettings(provider, { preferApiKey: true });
+    if (provider === "claude") vi.stubEnv("ANTHROPIC_BASE_URL", "https://gateway.example");
     const selected = await create();
     expect(selected.credentialId).toBe("default");
     const plan = launch.resolveLaunchBrain(selected, { writeConfig: false });
     expect(plan?.status === "ready" && plan.env[provider === "claude" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"]).toBe("saved-native-key");
     if (provider === "claude") {
+      expect(plan?.status === "ready" && plan.env.ANTHROPIC_BASE_URL).toBe("");
       store.setProviderSettings(provider, { smartBalance: true });
       expect((await create()).credentialId).toBeFalsy();
       store.setProviderSettings(provider, { smartBalance: false });
@@ -112,8 +115,39 @@ it.each(["claude", "codex"] as const)("pins the %s key only for new chats that s
     store.setDefault(provider);
     expect((await create()).credentialId).toBeFalsy();
     expect(selected.credentialId).toBe("default");
-    if (provider === "codex") {
+    if (provider === "claude") {
+      vi.stubEnv("CLAUDE_CONFIG_DIR", home);
+      vi.stubEnv("ANTHROPIC_BASE_URL", "");
+      const settings = (env: Record<string, string>) => fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ env }));
+      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "gateway-token");
+      vi.stubEnv("ANTHROPIC_API_KEY", "ambient-key");
+      const launchWith = async (env: Record<string, string>) => {
+        settings(env);
+        installClaudeResponseFixture({ sdkSessionId: "sdk-" + env.ANTHROPIC_BASE_URL, responseText: "OK" });
+        await service.runSessionTurn({ sessionId: (await create()).id, text: "check route", timeoutMs: 15_000 });
+        return vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0].env;
+      };
+      expect((await launchWith({ ANTHROPIC_BASE_URL: "https://gateway.example" })).ANTHROPIC_AUTH_TOKEN).toBe("gateway-token");
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
+      const official = await launchWith({ ANTHROPIC_BASE_URL: "https://api.anthropic.com", CLAUDE_CODE_OAUTH_TOKEN: "subscription" });
+      expect(official).not.toHaveProperty("ANTHROPIC_API_KEY");
+      vi.stubEnv("ANTHROPIC_API_KEY", "");
+      settings({ ANTHROPIC_BASE_URL: "https://gateway.example" });
+      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
+      expect((await create()).credentialId).toBeFalsy();
+      settings({ CLAUDE_CODE_USE_BEDROCK: "1" });
+      expect((await create()).credentialId).toBeFalsy();
+    } else {
+      vi.stubEnv("OPENAI_API_KEY", "gateway-token");
+      fs.writeFileSync(path.join(home, "config.toml"), 'model_provider = "gateway"\n[model_providers.gateway]\nenv_key = "OPENAI_API_KEY"');
+      await service.sendMessage({ sessionId: (await create()).id, text: "check route" });
+      await vi.waitFor(() => expect(codexAppServerSpawns()[0]?.options?.env?.OPENAI_API_KEY).toBe("gateway-token"));
+      fs.unlinkSync(path.join(home, "config.toml"));
+      vi.stubEnv("OPENAI_API_KEY", "");
       fs.unlinkSync(path.join(home, "auth.json"));
+      vi.stubEnv("OPENAI_BASE_URL", "https://gateway.example/v1");
+      expect((await create()).credentialId).toBeFalsy();
+      vi.stubEnv("OPENAI_BASE_URL", "");
       expect((await create()).credentialId).toBe("default");
       const key = { provider: "openai", credentialId: "default", label: "Native", source: "store" as const, createdAt: "", updatedAt: "" };
       summary.mockReturnValue({ ...key, useWhenSignedOut: false });
@@ -127,6 +161,11 @@ it.each(["claude", "codex"] as const)("pins the %s key only for new chats that s
       expect((await create()).credentialId).toBeFalsy();
       summary.mockReturnValue(key);
       expect((await service.createSession({ ...args, automationId: "job" })).credentialId).toBeFalsy();
+      const subscription = await service.createSession({ ...args, instanceId: "codex" });
+      const kept = await service.handoffSession({ sourceSessionId: subscription.id, mode: "brief", targetModelId: "openai/gpt-5.5" });
+      expect(kept.session.credentialId).toBeFalsy();
+      const moved = await service.handoffSession({ sourceSessionId: selected.id, mode: "brief", targetModelId: "openai/gpt-5.5" });
+      expect(moved.session.credentialId).toBe("default");
     }
   } finally {
     summary.mockRestore();
@@ -146,39 +185,28 @@ it("keeps a secondary default and explicit base Codex account off the stored key
   vi.stubEnv("ADE_HOME", adeHome);
   vi.stubEnv("CODEX_HOME", codexHome);
   vi.stubEnv("OPENAI_API_KEY", "");
-  const { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } = await import(
-    "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore"
-  );
+  const accounts = await import("../../../../../ade-cli/src/services/providerInstances/providerInstanceStore");
+  const { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } = accounts;
   const apiKeyStore = await import("../ai/apiKeyStore");
   const harnessLaunch = await import("./harnessPresetLaunch");
   resetSharedProviderInstanceStoresForTests();
   const summarySpy = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockReturnValue({
-    provider: "openai",
-    credentialId: "default",
-    label: "OpenAI API key",
-    source: "store",
-    envVar: "OPENAI_API_KEY",
-    updatedAt: "2026-01-01T00:00:00.000Z",
+    provider: "openai", credentialId: "default", label: "OpenAI API key",
+    source: "store", envVar: "OPENAI_API_KEY", updatedAt: "2026-01-01T00:00:00.000Z",
   } as any);
   const brainSpy = vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
-    status: "ready",
-    provider: "codex",
-    instanceId: null,
-    env: {},
+    status: "ready", provider: "codex", instanceId: null, env: {},
   } as any);
   try {
     const store = getMachineProviderInstanceStore();
     const secondary = store.create({ provider: "codex", label: "Work" }).instance;
     store.setDefault(secondary.id);
 
-    // Omitting instanceId targets the secondary default account, so it must NOT silently bind the base stored OpenAI key.
-    await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" }))
-      .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
-
-    // The base id is also an explicit account choice, even if its login is missing.
-    await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", instanceId: "codex" }))
-      .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
-
+    // A secondary default and a selected base both stay off the stored key.
+    for (const instanceId of [undefined, "codex"]) {
+      await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", instanceId }))
+        .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
+    }
     // Explicitly selected credential route still works regardless of default Codex account.
     const explicitCredSession = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", credentialId: "default" });
     expect(explicitCredSession.credentialId).toBe("default");

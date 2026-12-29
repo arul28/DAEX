@@ -247,6 +247,7 @@ export type AccountVaultRow = {
   account?: { email: string | null; id: string | null };
   /** The computers the row is for, and when that last changed. Absent: every computer. */
   where?: WhereScope;
+  keyRevision?: string;
   whereAt?: string;
 };
 
@@ -287,13 +288,14 @@ function storedWhere(raw: string | null | undefined): WhereScope | null {
 }
 
 /** The computer that asks: its machine key, as every account route reads it, and whether it is a DAEX Cloud one. */
-type VaultCaller = { machineKey: string | null; cloud: boolean; knowsWhere: boolean };
+type VaultCaller = { machineKey: string | null; cloud: boolean; keptSeparate: boolean; knowsWhere: boolean };
 
 function vaultCaller(request: Request): VaultCaller {
   const key = request.headers.get("x-ade-machine-key")?.trim() ?? "";
   return {
     machineKey: key && key.length <= MAX_MACHINE_KEY_LENGTH ? key : null,
     cloud: request.headers.get("x-ade-machine-kind") === "cloud",
+    keptSeparate: request.headers.get("x-ade-machine-kept-separate") === "1",
     knowsWhere: request.headers.get("x-ade-vault-where") === "1",
   };
 }
@@ -420,11 +422,19 @@ function accountNamed(value: string | null): AccountVaultRow["account"] {
  */
 async function rowToVaultItem(key: CryptoKey, userId: string, row: VaultRowRecord, caller: VaultCaller): Promise<AccountVaultRow> {
   const where = storedWhere(row.where_scope);
-  const withheld = !row.deleted && where !== null && !whereAllowsMachine(where, caller.machineKey, caller.cloud);
+  const restriction = where ?? (row.item_kind === "provider_api_key" ? { mode: "everywhere" as const, machines: [] } : null);
+  const withheld = !row.deleted && restriction !== null
+    && !whereAllowsMachine(restriction, caller.machineKey, caller.cloud, caller.keptSeparate);
   const item = {
     scope: row.scope_key,
     kind: row.item_kind,
     key: row.item_key,
+    // Scope edits advance updated_at without replacing the encrypted key.
+    // Fingerprint ciphertext only, never the plaintext or its last digits.
+    ...(!row.deleted && row.item_kind === "provider_api_key" ? {
+      keyRevision: Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(row.ciphertext))),
+        byte => byte.toString(16).padStart(2, "0")).join(""),
+    } : {}),
     updatedAt: row.updated_at,
     writerDeviceId: row.writer_device_id,
     refreshOwner: row.refresh_owner,
@@ -914,12 +924,13 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     const scope = isRecord(value) ? parseAccountScopeKey(value.scope) : null;
     const kind = isRecord(value) ? requiredString(value.kind, 32) : null;
     const key = isRecord(value) ? parseItemKey(value.key) : null;
-    // Provider sign-ins, integrations (e.g., App Store Connect), and MCP server
-    // secrets (`secret` under `mcp/`) support per-computer sync scope.
+    // Manage and Use here can change a native default without resending its value.
+    const nativeKey = scope === "all" && kind === "provider_api_key"
+      && (key === "anthropic" || key === "openai" || key === "antigravity-gemini");
     const isProviderLogin = kind === "provider_login";
     const isIntegration = kind === "integration";
     const isMcpSecret = kind === "secret" && key !== null && key.startsWith("mcp/");
-    if (!scope || !key || (!isProviderLogin && !isIntegration && !isMcpSecret)) {
+    if (!scope || !key || (!nativeKey && !isProviderLogin && !isIntegration && !isMcpSecret)) {
       return json({ ok: false, error: "invalid item" }, { status: 400 });
     }
     if (change.kind === "end" && !isProviderLogin) {

@@ -842,29 +842,21 @@ function safeAntigravitySettings(dir: string): string | null {
   return file;
 }
 
-/**
- * On an own computer agy needs a selector as well as GEMINI_API_KEY. Only
- * install a missing selector at actual chat creation, after ruling out a
- * Google login. Passive status and draft prewarming never modify settings.
- */
-export async function prepareAntigravityNewChat(explicit = false): Promise<void> {
-  if (!storedAntigravityGeminiKey()) return;
+/** Select a per-chat Gemini route without changing the machine's agy login. */
+export async function prepareAntigravityNewChat(explicit = false): Promise<boolean> {
+  if (!storedAntigravityGeminiKey()) return false;
   const { getApiCredentialSummary } = await import("../ai/apiKeyStore");
   const key = getApiCredentialSummary("antigravity-gemini");
-  if (key?.rejectedAt || (!explicit && key?.useWhenSignedOut === false)) return;
+  if (key?.rejectedAt || (!explicit && key?.useWhenSignedOut === false)) return false;
+  if (explicit) return true;
   const state = await inspectAntigravityCredentials();
-  if (state.method !== null || state.effectiveMethod !== "gemini-api-key") return;
+  if (state.method !== null || state.effectiveMethod !== "gemini-api-key") return false;
   const dir = antigravityCliDir();
   const file = safeAntigravitySettings(dir);
-  if (!file || ANTIGRAVITY_TOKEN_FILES.some(name => fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false }))) return;
+  if (!file || ANTIGRAVITY_TOKEN_FILES.some(name => fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false }))) return false;
   const current = readJsonObject(file);
-  if (current === "unreadable") return;
-  const settings = current === "missing" ? {} : current;
-  if (settings.modelProvider || (settings.auth !== undefined && !isRecord(settings.auth))) return;
-  const auth = settings.auth ?? {};
-  const { type, ...rest } = auth;
-  if (type != null) return;
-  writePrivateFileAtomic(file, encodeJson({ ...settings, auth: { type: "gemini-api-key", ...rest } }));
+  return current === "missing" || (current !== "unreadable" && !current.modelProvider
+    && (current.auth === undefined || (isRecord(current.auth) && current.auth.type == null)));
 }
 
 /**

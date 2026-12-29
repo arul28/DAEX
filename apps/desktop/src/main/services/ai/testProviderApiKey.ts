@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isRecord } from "../../../shared/guards";
 import type { NativeKeyProvider, ProviderKeyTestResult } from "../../../shared/types/apiCredentials";
-import { getApiCredentialKey, getApiCredentialSummary, updateLocalKeySettings } from "./apiKeyStore";
+import { getApiCredentialKey, getApiCredentialSummary, updateLocalKeySettings, warnProviderKeyFailure } from "./apiKeyStore";
 import { clearProviderApiKeyRejection, markProviderApiKeyRejected } from "./accountProviderKeys";
 
 const endpoints = {
@@ -37,7 +37,8 @@ async function probe(provider: NativeKeyProvider, key: string): Promise<"ok" | "
       && /invalid[ _-](?:x-api-key|api[ _-]?key)|api[ _-]?key[ _-](?:not valid|invalid)|incorrect api key|authentication_error/i.test(code)) return "invalid";
     if (response.status === 401 && !/permission|scope|access_denied/i.test(code)) return "invalid";
     return "error";
-  } catch {
+  } catch (error) {
+    warnProviderKeyFailure("probe_network", error);
     return "network";
   }
 }
@@ -69,7 +70,8 @@ export async function testProviderApiKey(input: unknown): Promise<ProviderKeyTes
       : await markProviderApiKeyRejected({ ...guard, reason: message });
     if (!applied) return failure("The key changed or its status could not be saved. Refresh and try again.");
     return kind === "ok" ? { ok: true, kind, keyVersion } : { ok: false, kind, message, keyVersion };
-  } catch {
+  } catch (error) {
+    warnProviderKeyFailure("probe_store", error);
     return failure("The key or its settings could not be read or saved.");
   }
 }

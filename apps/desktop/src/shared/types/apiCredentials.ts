@@ -20,8 +20,26 @@ export function nativeKeyProvider(provider: string): NativeKeyProvider | null {
   return provider === "antigravity" ? "antigravity-gemini" : null;
 }
 
+/** Credential errors can contain secret values, including in provider-defined names. */
+export function providerKeyErrorName(error: unknown): string {
+  if (!(error instanceof Error)) return "unknown";
+  switch (error.name) {
+    case "SyntaxError":
+    case "TypeError":
+    case "AbortError":
+    case "TimeoutError":
+      return error.name;
+    default:
+      return "Error";
+  }
+}
+
 export const providerKeyMetadataKey = (provider: string) => "native-key-summary-" + provider;
-export function readProviderKeySettings(raw: string | null | undefined): ProviderKeySettings {
+export function readProviderKeySettings(
+  raw: string | null | undefined,
+  key?: { updatedAt?: string; keyRevision?: string } | null,
+  metadata?: { updatedAt?: string } | null,
+): ProviderKeySettings {
   let value: unknown;
   try {
     value = raw ? JSON.parse(raw) : {};
@@ -30,11 +48,21 @@ export function readProviderKeySettings(raw: string | null | undefined): Provide
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Unreadable API key settings.");
   const row = value as Record<string, unknown>;
+  // Old clients replace the secret without touching its companion row. Keep
+  // the billing preference, but never apply another revision's test result.
+  const revision = key?.keyRevision ?? key?.updatedAt;
+  const stale = key?.keyRevision && typeof row.keyRevision === "string"
+    ? row.keyRevision !== key.keyRevision
+    : key?.updatedAt && (typeof row.keyUpdatedAt === "string"
+      ? row.keyUpdatedAt !== key.updatedAt
+      : metadata?.updatedAt && Date.parse(metadata.updatedAt) < Date.parse(key.updatedAt));
+  const version = !stale && typeof row.keyVersion === "string" && row.keyVersion
+    ? row.keyVersion : revision ? "vault:" + revision : undefined;
   return {
     useWhenSignedOut: row.useWhenSignedOut !== false,
-    ...(typeof row.keyVersion === "string" && row.keyVersion ? { keyVersion: row.keyVersion } : {}),
-    rejectedAt: typeof row.rejectedAt === "string" ? row.rejectedAt : null,
-    rejectedReason: typeof row.rejectedReason === "string" ? row.rejectedReason : null,
+    ...(version ? { keyVersion: version } : {}),
+    rejectedAt: !stale && typeof row.rejectedAt === "string" ? row.rejectedAt : null,
+    rejectedReason: !stale && typeof row.rejectedReason === "string" ? row.rejectedReason : null,
   };
 }
 

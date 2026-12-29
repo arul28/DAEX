@@ -378,6 +378,17 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
   };
 
   const read = async (readGen: number): Promise<void> => {
+    const warning = setTimeout(() => {
+      if (generation === readGen) reportFailure("timeout", new Error("Antigravity quota exceeded its 12s budget."));
+    }, READ_TIMEOUT_MS);
+    try {
+      await readQuota(readGen);
+    } finally {
+      clearTimeout(warning);
+    }
+  };
+
+  const readQuota = async (readGen: number): Promise<void> => {
     const deadline = Date.now() + READ_TIMEOUT_MS;
     const state = await withTimeout(
       inspectAntigravityCredentials().catch((error: unknown) => reportFailure("sign_in", error)),

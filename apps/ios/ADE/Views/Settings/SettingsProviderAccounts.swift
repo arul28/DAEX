@@ -359,7 +359,10 @@ struct ProviderAccountsScreen: View {
   }
 
   private var nativeKeyProvider: NativeApiKeyProvider { provider.nativeApiKeyProvider }
-  private var keySummary: AccountProviderKeySummary? { apiKeys.summary(for: nativeKeyProvider) }
+  /// The key this place starts chats on.
+  private var keySummary: AccountProviderKeySummary? {
+    apiKeys.summary(for: nativeKeyProvider)?.keyInUse(isCloud: isCloudComputer)
+  }
   private var targetScopeKey: String? { isCloudComputer ? IntegrationWhereScope.cloudKey : machineKey }
   private var dismissTargetId: String { targetScopeKey ?? machine.name }
   private var keyAvailableHere: Bool {
@@ -369,7 +372,24 @@ struct ProviderAccountsScreen: View {
   /// The key has its own row here, with Manage or Use here on it, so the bar
   /// above doesn't offer the same key a second time.
   private var keyRowShown: Bool {
-    keySummary != nil && (keyAvailableHere || !apiKeys.isMutedDismissed(provider: nativeKeyProvider, targetId: dismissTargetId))
+    keySummary != nil && (keyAvailableHere || mutedKeyShown)
+  }
+  /// The cloud's key is managed at the top of its tab, for every cloud
+  /// computer at once, so one cloud computer never offers it.
+  private var mutedKeyShown: Bool {
+    !isCloudComputer && !apiKeys.isMutedDismissed(provider: nativeKeyProvider, targetId: dismissTargetId)
+  }
+  /// New chats are set to use a key that the provider refused, so they stop.
+  private func stoppedOnRejectedKey(_ choice: ProviderApiKeyChoice) -> Bool {
+    choice.rejected && store.settings?.prefersApiKey == true
+  }
+  /// Opens on the account's key when there is one.
+  private func openKeySheet() {
+    if let existing = apiKeys.summary(for: nativeKeyProvider) {
+      keySheetMode = .manage(existing)
+    } else {
+      keySheetMode = .add
+    }
   }
   private var keyChoice: ProviderApiKeyChoice {
     providerApiKeyChoice(
@@ -385,7 +405,7 @@ struct ProviderAccountsScreen: View {
   }
   private var hostTaskToken: String {
     guard let host = machine.host else { return "nil" }
-    return "\(ObjectIdentifier(host))|\(host.providerAccountsConnected)"
+    return "\(AccountService.shared.identity?.userId ?? "-")|\(ObjectIdentifier(host))|\(host.providerAccountsConnected)"
   }
 
   var body: some View {
@@ -433,6 +453,16 @@ struct ProviderAccountsScreen: View {
         }
       }
 
+      if stoppedOnRejectedKey(choice) {
+        Section {
+          ADEFlatInlineNotice(
+            message: "New chats are set to use an API key that was rejected. Test or replace the key, or choose an account below.",
+            tint: ADEColor.warning
+          )
+          .adeSettingsListRow()
+        }
+      }
+
       if let keyError = apiKeys.errorMessage {
         Section {
           ADEFlatInlineNotice(message: keyError, tint: ADEColor.danger) {
@@ -450,13 +480,7 @@ struct ProviderAccountsScreen: View {
             addApiKeyTitle: keySummary == nil ? "Add API key" : "Manage API key",
             addApiKeyDisabled: apiKeys.busy || machine.host == nil,
             onAddAccount: { addAccount() },
-            onAddApiKey: machine.host == nil || keyRowShown ? nil : {
-              if let existing = keySummary {
-                keySheetMode = .manage(existing)
-              } else {
-                keySheetMode = .add
-              }
-            }
+            onAddApiKey: machine.host == nil || isCloudComputer || keyRowShown ? nil : { openKeySheet() }
           )
           .adeSettingsListRow(insets: EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
         }
@@ -519,16 +543,20 @@ struct ProviderAccountsScreen: View {
               onTestConnection: machine.host?.supportsProviderAccountsAction("ai.testProviderApiKey") == true ? {
                 testApiKey()
               } : nil,
-              onManage: { keySheetMode = .manage(keySummary) }
+              onManage: { openKeySheet() }
             )
             .adeSettingsListRow(insets: EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-          } else if !apiKeys.isMutedDismissed(provider: nativeKeyProvider, targetId: dismissTargetId) {
+          } else if mutedKeyShown {
             AccountProviderApiKeyMutedCard(
               summary: keySummary,
               whereLabel: whereLabel,
+              placeName: machine.name,
+              needsExplicitName: keySummary.whereScope.needsExplicitName(for: targetScopeKey, in: machineOptions),
               busy: apiKeys.busy,
               canUseHere: canChange && targetScopeKey != nil && machine.host != nil,
+              canManage: canChange && machine.host != nil,
               onUseHere: { useApiKeyHere(keySummary) },
+              onManage: { openKeySheet() },
               onDismiss: { apiKeys.dismissMuted(provider: nativeKeyProvider, targetId: dismissTargetId) }
             )
             .adeSettingsListRow(insets: EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
@@ -574,6 +602,7 @@ struct ProviderAccountsScreen: View {
         AccountProviderApiKeySheet(
           provider: nativeKeyProvider,
           host: host,
+          place: .init(name: machine.name, scopeKey: targetScopeKey, isCloud: isCloudComputer),
           machineOptions: machineOptions,
           store: apiKeys,
           existing: {
@@ -605,7 +634,10 @@ struct ProviderAccountsScreen: View {
         onKeySaved: {
           signIn = nil
           toast = ADEToastMessage(text: "API key saved")
-          Task { await store.load(refresh: true) }
+          Task {
+            await store.load(refresh: true)
+            await apiKeys.load(using: machine.host)
+          }
         },
         onDone: { email in
           signIn = nil

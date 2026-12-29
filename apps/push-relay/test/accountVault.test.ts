@@ -63,6 +63,24 @@ describe("account vault", () => {
     ...over,
   });
 
+  it.each(["anthropic", "openai", "antigravity-gemini"])("withholds %s on separate machines and advances the revision only on replacement", async provider => {
+    const key = sealed({ key: provider, kind: "provider_api_key", where: { mode: "everywhere", machines: [] } });
+    expect((await put([key])).status).toBe(200);
+    const read = async (separate: boolean) => (await call("GET", "/attention/account/vault/item?scope=all&kind=provider_api_key&key=" + provider,
+      undefined, USER, { "x-ade-machine-key": "laptop", "x-ade-vault-where": "1", "x-ade-machine-kept-separate": separate ? "1" : "0" })).body.item;
+    const first = await read(false) as { keyRevision: string };
+    expect(first).toMatchObject({ value: key.value, keyRevision: expect.any(String) });
+    expect(await read(true)).toMatchObject({ value: null, withheld: true, keyRevision: first.keyRevision });
+    const targeted = await call("PUT", "/attention/account/vault/where", {
+      items: [{ scope: key.scope, kind: "provider_api_key", key: key.key }],
+      where: { mode: "only", machines: ["laptop"] },
+    });
+    expect(targeted.status).toBe(200);
+    expect(await read(true)).toMatchObject({ value: key.value, keyRevision: first.keyRevision });
+    await put([{ ...key, value: "new-key" }]);
+    expect(await read(false)).not.toMatchObject({ keyRevision: first.keyRevision });
+  });
+
   it("round-trips a credential", async () => {
     expect((await put([sealed()])).body).toMatchObject({ ok: true, written: 1 });
 

@@ -122,7 +122,7 @@ struct SettingsCloudNativeApiKeySection: View {
 
   private var hostTaskToken: String {
     guard let host = accountKeyHost else { return "\(providerId):none" }
-    return "\(providerId):\(ObjectIdentifier(host)):\(host.providerAccountsConnected)"
+    return "\(AccountService.shared.identity?.userId ?? "-"):\(providerId):\(ObjectIdentifier(host)):\(host.providerAccountsConnected)"
   }
 
   var body: some View {
@@ -135,6 +135,7 @@ struct SettingsCloudNativeApiKeySection: View {
               AccountProviderApiKeySheet(
                 provider: nativeProvider,
                 host: host,
+                place: .init(name: Brand.cloudName, scopeKey: IntegrationWhereScope.cloudKey, isCloud: true),
                 machineOptions: machineOptions,
                 store: apiKeys,
                 existing: {
@@ -181,7 +182,7 @@ struct SettingsCloudNativeApiKeySection: View {
 
   @ViewBuilder
   private func unifiedSection(_ nativeProvider: NativeApiKeyProvider, host: ProviderAccountsHost) -> some View {
-    let summary = apiKeys.summary(for: nativeProvider)
+    let summary = apiKeys.summary(for: nativeProvider)?.keyInUse(isCloud: true)
     ADESettingsSection(
       Self.title,
       hint: Self.hint,
@@ -222,9 +223,11 @@ struct SettingsCloudNativeApiKeySection: View {
             AccountProviderApiKeyMutedCard(
               summary: summary,
               whereLabel: whereLabel,
+              placeName: Brand.cloudName,
               busy: apiKeys.busy,
               canUseHere: true,
               onUseHere: { enableOnCloud(summary, provider: nativeProvider, host: host) },
+              onManage: { keySheetMode = .manage(summary) },
               onDismiss: { apiKeys.dismissMuted(provider: nativeProvider, targetId: IntegrationWhereScope.cloudKey) }
             )
           } else {

@@ -29,8 +29,10 @@ import {
   type WhereMachineOption,
   type WhereScope,
 } from "../../../../../shared/whereScope";
+import { isAdeUnavailableError } from "../../../../lib/adeAvailability";
 import { accountReadStamp, accountScopedKey, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
 import { BRAND } from "../../../../../shared/brand";
+import { captureError } from "../../../../../shared/sentry/capture";
 import { providerActionMessage } from "../providerErrorMessage";
 import type { MachineFirstSettingsProvider } from "../providerPageModel";
 
@@ -79,16 +81,14 @@ export type KeyPlace = {
   kind: "computer" | "cloud-computer" | "cloud";
   /** The place in a list of computers; null while unknown. */
   whereKey: string | null;
-  /** The computer that answers for the place, in a list of computers. */
-  answerKey: string | null;
 };
 
-export const CLOUD_COMPUTER_PLACE: KeyPlace = { kind: "cloud-computer", whereKey: DAEX_CLOUD_WHERE_KEY, answerKey: DAEX_CLOUD_WHERE_KEY };
+export const CLOUD_COMPUTER_PLACE: KeyPlace = { kind: "cloud-computer", whereKey: DAEX_CLOUD_WHERE_KEY };
 
-/** DAEX Cloud as a whole, where no page says which computer answers for it. */
-export const WHOLE_CLOUD_PLACE: KeyPlace = { kind: "cloud", whereKey: DAEX_CLOUD_WHERE_KEY, answerKey: null };
+/** DAEX Cloud as a whole. */
+export const WHOLE_CLOUD_PLACE: KeyPlace = { kind: "cloud", whereKey: DAEX_CLOUD_WHERE_KEY };
 
-const KeyPlaceContext = createContext<KeyPlace>({ kind: "computer", whereKey: null, answerKey: null });
+const KeyPlaceContext = createContext<KeyPlace>({ kind: "computer", whereKey: null });
 export const KeyPlaceProvider = KeyPlaceContext.Provider;
 export const useKeyPlace = (): KeyPlace => useContext(KeyPlaceContext);
 
@@ -145,13 +145,24 @@ const changeListeners = new Set<() => void>();
 
 /** Every open view of a key reads it again (the key is the account's, so it can show in several). */
 export function announceProviderKeys(): void {
-  for (const listener of [...changeListeners]) listener();
+  for (const listener of changeListeners) listener();
 }
 
 const pause = (ms: number) => new Promise<void>((resolve) => { window.setTimeout(resolve, ms); });
 
 function signedOutOfAccount(error: unknown): boolean {
   return /^Sign in to your account\b/i.test(parseCodedErrorMessage(error).message);
+}
+
+/** Reports a failed step the person is not told about. An older host, a window without the action, or a computer signed out of the account is no failure. */
+function reportKeyFailure(step: "legacy_cloud_cleanup" | "delete_confirmation", provider: NativeKeyProvider, error: unknown): void {
+  if (isUnsupportedAdeActionError(error) || isAdeUnavailableError(error) || signedOutOfAccount(error)) return;
+  captureError(error, {
+    level: "warning",
+    handled: true,
+    tags: { area: "provider_keys", step, provider },
+    fingerprint: ["provider-keys", step],
+  });
 }
 
 /** Deletes a key on the computer behind `pin`. Some hosts answer that nothing was deleted instead of failing. */
@@ -223,7 +234,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
   known?: AccountProviderKeySummary | null;
 }): ProviderKeyState {
   const spec = NATIVE_KEYS[provider];
-  const { kind, whereKey, answerKey } = place;
+  const { kind, whereKey } = place;
   // DAEX Cloud as a whole has no key store of its own; one of its computers does.
   const wholeCloud = kind === "cloud";
   const pinRef = useRef(pin);
@@ -280,6 +291,8 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       if (request === requestRef.current) setLoading(false);
     }
   }, [enabled, readAll, spec.name]);
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
 
   useEffect(() => {
     if (!enabled) {
@@ -287,6 +300,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       return undefined;
     }
     setRead(null);
+    setError(null);
     setLoading(true);
     void reload();
     const again = () => void reload();
@@ -296,6 +310,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     const offAccount = onAccountScopeChange(() => {
       requestRef.current += 1;
       setRead(null);
+      setError(null);
       setLoading(true);
       void reload();
     });
@@ -357,9 +372,10 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
 
   /** After a write: this view shows the new state before the write counts as done, then the others read it. */
   const settled = useCallback(async () => {
-    await reload();
+    // The view may be about another provider by now: a write that ends late must not read the old one into it.
+    await reloadRef.current();
     announceProviderKeys();
-  }, [reload]);
+  }, []);
 
   const sharing = read ? read.sharing : stand !== null;
   const cloudOnly = read?.cloudOnly === true;
@@ -381,7 +397,9 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     } else if (sharing && api?.saveAccount) {
       saved = await api.saveAccount({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, key, label: name, where, useWhenSignedOut }, pinRef.current);
       // The new key replaces DAEX Cloud's old copy, or it would come back once this one is deleted.
-      if (legacyCloud && !account && spec.cloudId) await removeLegacyCloudKey(spec.cloudId).catch(() => undefined);
+      if (legacyCloud && !account && spec.cloudId) {
+        await removeLegacyCloudKey(spec.cloudId).catch((err: unknown) => reportKeyFailure("legacy_cloud_cleanup", spec.store, err));
+      }
     } else {
       if (wholeCloud) throw new Error(`Sign in to ${BRAND.NAME} on an updated computer to save a key for ${BRAND.CLOUD_NAME}.`);
       if (!api?.store) throw new Error("This window cannot save API keys.");
@@ -428,44 +446,39 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
 
   const remove = useCallback(async () => {
     const api = window.ade?.apiCredentials;
+    const to = pinRef.current;
     try {
       if (account || localDefault) {
         if (!api?.remove) throw new Error("This window cannot remove API keys.");
-        // Only a computer that has the key can delete it from the account. The
-        // others lose it first, so the key never reaches one it was not for.
-        const narrowed = account !== null && !account.availableHere && !localDefault;
-        if (narrowed) {
-          if (!answerKey) throw new Error("Delete this key from a computer that uses it.");
-          await api.setWhere({ provider: spec.store, credentialId: "default", where: { mode: "only", machines: [answerKey] } }, pinRef.current);
-        }
-        try {
-          await removeKeyOn({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID }, `The ${spec.name}`, pinRef.current);
-        } catch (err) {
-          // Still saved, so the computers it was for keep it.
-          if (narrowed) await api.setWhere({ provider: spec.store, credentialId: "default", where: account.where }, pinRef.current).catch(() => undefined);
-          throw err;
-        }
+        // A host that lists the account's keys also deletes one it can't use itself (a key only for DAEX Cloud).
+        await removeKeyOn({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID }, `The ${spec.name}`, to);
       }
       if (spec.cloudId && (legacyCloud || account?.availableOnCloud)) {
         const cleared = removeLegacyCloudKey(spec.cloudId);
         // A copy DAEX Cloud is known to hold must go too. With none known, this only makes sure.
-        await (legacyCloud ? cleared : cleared.catch(() => undefined));
+        await (legacyCloud ? cleared : cleared.catch((err: unknown) => reportKeyFailure("legacy_cloud_cleanup", spec.store, err)));
       }
       // The account hears a delete a moment after the computer does.
       if (account && api?.listAccount) {
-        let listed = false;
-        for (let attempt = 0; attempt < 4; attempt += 1) {
+        // Null until a list is read: a read that failed says nothing about the key.
+        let listed: boolean | null = null;
+        let failure: unknown = null;
+        for (let attempt = 0; attempt < 4 && listed !== false; attempt += 1) {
           if (attempt > 0) await pause(500);
-          const rows = await api.listAccount(pinRef.current).catch(() => null);
-          listed = rows?.some((row) => row.provider === spec.store) === true;
-          if (!listed) break;
+          try {
+            listed = (await api.listAccount(to)).some((row) => row.provider === spec.store);
+          } catch (err) {
+            failure = err;
+          }
         }
+        // The host said it deleted the key, so the delete stands; only the check is missing.
+        if (listed === null) reportKeyFailure("delete_confirmation", spec.store, failure);
         if (listed) throw new Error(`Your account still has this ${spec.name}. Try to delete it again.`);
       }
     } finally {
       await settled();
     }
-  }, [account, answerKey, legacyCloud, localDefault, settled, spec]);
+  }, [account, legacyCloud, localDefault, settled, spec]);
 
   const removeExtra = useCallback(async (credential: ApiCredentialSummary) => {
     try {
@@ -479,10 +492,10 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
   const environment = useMemo(() => (read?.local ?? []).filter((row) => row.source !== "store"), [read]);
 
   return useMemo(
-    () => ({ provider, spec, place: { kind, whereKey, answerKey }, pin, saved, extra, environment, sharing, cloudOnly, loading, error, reload, save, setWhere, remove, testConnection, removeExtra }),
+    () => ({ provider, spec, place: { kind, whereKey }, pin, saved, extra, environment, sharing, cloudOnly, loading, error, reload, save, setWhere, remove, testConnection, removeExtra }),
     // `pin` by its key: a rebuilt pin is the same computer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [provider, spec, kind, whereKey, answerKey, pinKey, saved, extra, environment, sharing, cloudOnly, loading, error, reload, save, setWhere, remove, testConnection, removeExtra],
+    [provider, spec, kind, whereKey, pinKey, saved, extra, environment, sharing, cloudOnly, loading, error, reload, save, setWhere, remove, testConnection, removeExtra],
   );
 }
 

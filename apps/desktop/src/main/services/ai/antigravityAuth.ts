@@ -37,7 +37,7 @@ import {
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { getApiCredentialKey, getApiKeyStoreStatus, peekDefaultApiCredentialPresent } from "./apiKeyStore";
-import { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, ANTIGRAVITY_GEMINI_KEY_CREDENTIAL } from "../../../shared/types/apiCredentials";
+import { type ApiCredentialSummary, ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, ANTIGRAVITY_GEMINI_KEY_CREDENTIAL } from "../../../shared/types/apiCredentials";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { windowsPowerShellCommand } from "../shared/processExecution";
 import { writeFileAtomic } from "../state/durableFile";
@@ -195,6 +195,21 @@ function storedKey(credentialProvider: string): string | null {
 
 export function storedAntigravityGeminiKey(): string | null {
   return storedKey(ANTIGRAVITY_GEMINI_KEY_CREDENTIAL);
+}
+
+/** The Cloud login pass checks the dedicated row's eligibility before
+ * exporting it. Only apply the default's policy when agy will use that key. */
+export function geminiLaunchKeyPolicy(env: NodeJS.ProcessEnv, stored: ApiCredentialSummary | null) {
+  if (isAdeCloudComputer(env)) {
+    const selected = Object.entries(env).find(([name, value]) => name.toUpperCase() === "GEMINI_API_KEY" && value?.trim())?.[1]?.trim();
+    if (selected) {
+      const local = stored?.source === "store" ? storedAntigravityGeminiKey() : null;
+      if (stored?.source !== "store" || (local && selected !== local)) {
+        return { source: "cloud", rejectedAt: null, useWhenSignedOut: true } as const;
+      }
+    }
+  }
+  return stored;
 }
 
 export function storedAntigravityAgentPlatformKey(): string | null {

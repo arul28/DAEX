@@ -101,7 +101,7 @@ export function ProvidersSection(props: ProvidersSectionProps = {}) {
   const machineFirstProvider = isMachineFirstSettingsProvider(props.providerParam) ? props.providerParam : null;
   if (place === "ade-cloud" && !machineFirstProvider) return <AdeCloudProvidersView providerParam={props.providerParam ?? null} onProviderChange={props.onProviderChange} />;
   if (machineFirstProvider) {
-    return <MachineFirstProviderPage provider={machineFirstProvider} OnComputer={ProviderOnComputer} />;
+    return <MachineFirstProviderPage key={machineFirstProvider} provider={machineFirstProvider} OnComputer={ProviderOnComputer} />;
   }
   return <MachineProvidersSection {...props} />;
 }

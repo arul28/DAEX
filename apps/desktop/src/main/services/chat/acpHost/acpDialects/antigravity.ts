@@ -7,8 +7,8 @@
  *
  * Sign-in belongs to the CLI and is the user's own `agy` login: the default
  * `~/.gemini/antigravity-cli` folder and the OS keyring (Credential Manager,
- * Keychain, Secret Service; a file where none works). ADE never passes
- * `--gemini-dir`, so a sign-in in the user's terminal and in ADE is one login.
+ * Keychain, Secret Service; a file where none works). Only a chat bound to
+ * its own Gemini key uses a separate `--gemini-dir` for its selector.
  * Google sign-in uses agy login locally and agy acp --login remotely.
  *
  * ## Spawn
@@ -116,6 +116,7 @@
  *     the logs (`antigravityChildWork.ts`, `antigravitySubagentTranscript.ts`).
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import {
   capability,
@@ -146,6 +147,7 @@ import { normalizeAntigravitySessionUpdate } from "./antigravitySessionUpdates";
 import { antigravityChildQuestions } from "../antigravityChildToolFilter";
 import { createAntigravityBackgroundWork } from "./antigravityChildWork";
 import { antigravityStoredSubagentTranscript } from "./antigravitySubagentTranscript";
+import { ensurePrivateDirectory } from "../../../shared/trustedWindowsTools";
 import { antigravityCredentialEnv, readAntigravitySettings } from "../../../ai/antigravityAuth";
 import type { AntigravityAuthMethod } from "../../../../../shared/types/config";
 import { gitCommonDirOf } from "../../../projects/worktreeParent";
@@ -364,8 +366,20 @@ export function buildAntigravitySpawnPlan(
   method: AntigravityAuthMethod | null = readAntigravitySettings(context.baseEnv).method,
   extraArgs: readonly string[] = [],
 ): AcpSpawnPlan {
+  // Keep the selector stable for resume, separate from Google, probes and unattended sessions.
+  if (context.geminiKeyDir) {
+    method = "gemini-api-key";
+    const dir = path.join(context.geminiKeyDir, "antigravity-cli");
+    ensurePrivateDirectory(context.geminiKeyDir);
+    ensurePrivateDirectory(dir);
+    const settings = fs.lstatSync(path.join(dir, "settings.json"), { throwIfNoEntry: false });
+    if (settings && (!settings.isFile() || settings.nlink !== 1)) throw new Error("Unsafe Antigravity settings file.");
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ auth: { type: method } }), { mode: 0o600 });
+    extraArgs = [...extraArgs, "--gemini-dir", context.geminiKeyDir];
+  }
   const scratchDir = allocateAcpScratchDir("antigravity");
   return {
+    ...(context.geminiKeyDir ? { cliDir: path.join(context.geminiKeyDir, "antigravity-cli") } : {}),
     command: context.binaryPath,
     args: [...(context.binaryArgs ?? []), ...ANTIGRAVITY_ACP_ARGS, ...extraArgs],
     cwd: context.cwd,
@@ -378,7 +392,6 @@ function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
   return buildAntigravitySpawnPlan(context);
 }
 
-/** Who pays, from the recorded method only (no token read, no network). */
 /**
  * The account tier `session/new` names in `_meta.antigravity.tier`
  * (`{ name, id, upgradeUri }`, e.g. "Antigravity Starter Quota" on a Google
@@ -396,7 +409,7 @@ function antigravityTierName(sessionMeta: Readonly<Record<string, unknown>> | nu
 const readAntigravityAccount: AcpAccountReader = ({ env, sessionMeta }) => {
   const method = readAntigravitySettings(env).method;
   const plan = antigravityTierName(sessionMeta);
-  if (method === "gemini-api-key" || method === "agent-platform") return { provider: "antigravity", kind: "api_key" };
+  if (env.GEMINI_API_KEY || method === "gemini-api-key" || method === "agent-platform") return { provider: "antigravity", kind: "api_key" };
   if (method === "oauth-personal" || method === "oauth-business" || plan) {
     return { provider: "antigravity", kind: "subscription", ...(plan ? { plan } : {}) };
   }
@@ -515,7 +528,7 @@ export const antigravityDialect = defineAcpDialect({
   // when `auto` or `accept-edits` mode escalates a tool call to the user.
   permissionDecisionReason: extractAntigravityPermissionDecisionReason,
   // A quota or API error arrives as `end_turn`; the session log says it failed.
-  turnOutcome: watchAntigravityTurnOutcome,
+  turnOutcome: (args) => watchAntigravityTurnOutcome(args, args.cliDir),
   // Edit paths, a new file's text and command output (antigravitySessionUpdates.ts).
   normalizeSessionUpdate: normalizeAntigravitySessionUpdate,
   // 1.5.27 added media prompts and advertises `promptCapabilities.audio`; it

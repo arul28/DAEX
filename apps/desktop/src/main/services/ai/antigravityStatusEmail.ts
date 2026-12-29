@@ -74,6 +74,7 @@ function isKeyMethod(method: Login["method"]): boolean {
 
 /** A fresh attribute check cannot prove that the macOS login keychain is unlocked. */
 export async function canProbeAntigravityLogin(): Promise<boolean> {
+  if (isKeyMethod(readAntigravitySettings().method)) return true;
   const status = await probeAntigravityKeyringStatus(process.env, process.platform, { fresh: true });
   return status !== "unreadable" && await probeMacosLoginKeychainUnlockState() === "unlocked";
 }

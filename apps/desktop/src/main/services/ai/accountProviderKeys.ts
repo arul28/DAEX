@@ -11,7 +11,7 @@ import {
 } from "../../../shared/types/apiCredentials";
 import {
   currentProviderKeyAccount, getApiCredentialKey, getApiCredentialSummary, getApiKeyProvenance,
-  hydrateApiKeysFromVault, providerKeyAccount, removeApiCredential, updateLocalKeySettings,
+  hydrateApiKeysFromVault, providerKeyAccount, removeApiCredential, updateLocalKeySettings, recordApiCredentialRemoved, warnProviderKeyFailure,
 } from "./apiKeyStore";
 import { notifyProviderLoginsChanged } from "../providerLogins/providerLoginHooks";
 
@@ -66,23 +66,34 @@ async function accountRows(account: Account) {
 async function summaries(account: Account): Promise<AccountProviderKeySummary[]> {
   const { vault } = account;
   const result: AccountProviderKeySummary[] = [];
-  for (const item of await accountRows(account)) {
+  const rows = await accountRows(account);
+  for (const item of rows) {
     if (item.deleted || item.kind !== "provider_api_key" || !isNative(item.key)) continue;
     const provider = item.key;
     const where = item.where ?? DEFAULT_WHERE_SCOPE;
     const availableHere = whereAllowsLocalMachine(where) && !item.withheld && item.readable !== false && isAccountVaultItemUploaded(item);
     // A separate non-secret description keeps the original raw key compatible
     // with older hosts. Never open a withheld key to infer its last digits.
-    const meta = await vault.get("all", "integration", metadataKey(provider));
+    const description = rows.find(row => row.kind === "integration" && row.key === metadataKey(provider) && !row.deleted);
+    let settings: ProviderKeySettings;
+    let raw: string | null;
+    try {
+      const meta = await vault.get("all", "integration", metadataKey(provider));
+      if (!meta.ok) throw new Error("Unreadable key settings");
+      raw = meta.value ?? null;
+      settings = readProviderKeySettings(raw, item, description);
+      if (settings.keyVersion === "vault:" + (item.keyRevision ?? item.updatedAt)) raw = null;
+    } catch (error) {
+      account.checkOwner();
+      warnProviderKeyFailure("metadata_unreadable", error);
+      continue;
+    }
     account.checkOwner();
-    if (!meta.ok) throw new Error("Account key settings are unavailable.");
-    const settings = readProviderKeySettings(meta.value);
-    settings.keyVersion ??= "vault:" + item.updatedAt;
     let label: string = labels[provider];
     let maskedTail: string | null = null;
-    if (meta.ok && meta.value) {
+    if (raw) {
       try {
-        const parsed: unknown = JSON.parse(meta.value);
+        const parsed: unknown = JSON.parse(raw);
         if (isRecord(parsed) && typeof parsed.label === "string" && typeof parsed.maskedTail === "string"
           && /^••••\S{4}$/.test(parsed.maskedTail)) {
           label = parsed.label;
@@ -102,7 +113,7 @@ async function summaries(account: Account): Promise<AccountProviderKeySummary[]>
           // Tails may collide. Compare the full keys only on an authorized machine.
           const device = local?.source === "store" ? getApiCredentialKey(provider) : null;
           if (device && device !== shared) localKeyHint = device.length > 4 ? "••••" + device.slice(-4) : null;
-          else if (device && local && !(meta.ok && meta.value)) label = local.label;
+          else if (device && local && !raw) label = local.label;
         }
       }
     }
@@ -144,7 +155,9 @@ async function removeRows(account: Account, provider: NativeKeyProvider, include
   const targets = (await accountRows(account)).filter(row => {
     if (row.deleted) return false;
     if (row.kind === "provider_api_key") return row.key === provider + "#ade-cloud" || (includeDefault && row.key === provider);
-    return row.kind === "integration" && (row.key === legacyKey || (includeDefault && row.key === metadataKey(provider)));
+    return row.kind === "integration" && (row.key === legacyKey
+      || row.key === metadataKey(provider + "#ade-cloud")
+      || (includeDefault && row.key === metadataKey(provider)));
   });
   if (!targets.length) return false;
   for (const row of targets) {
@@ -163,7 +176,7 @@ async function removeRows(account: Account, provider: NativeKeyProvider, include
     && (!item.deleted || !isAccountVaultItemUploaded(item))))) {
     throw new Error("Account key removal was not confirmed.");
   }
-  return targets.some(row => row.kind === "provider_api_key" || row.key !== metadataKey(provider));
+  return targets.some(row => row.kind === "provider_api_key" || row.key === legacyKey);
 }
 
 export async function removeProviderApiKey(provider: string, credentialId = "default"): Promise<ApiCredentialRemoveResult> {
@@ -180,9 +193,13 @@ export async function removeProviderApiKey(provider: string, credentialId = "def
         account.checkOwner();
       }
     }
-    removed = removeApiCredential(provider, credentialId, { notifyVault: !native }) || removed;
-  } catch {
-    return { removed: false, credentialId };
+    const local = removeApiCredential(provider, credentialId, { notifyVault: !native });
+    if (removed && !local) recordApiCredentialRemoved(provider);
+    removed ||= local;
+  } catch (error) {
+    warnProviderKeyFailure("remove_failed", error);
+    if (native) notifyProviderLoginsChanged();
+    throw codedError("Could not confirm key removal everywhere. Refresh and retry.", "account_change_failed");
   }
   if (native && removed) notifyProviderLoginsChanged();
   return { removed, credentialId };
@@ -200,8 +217,11 @@ export async function saveAccountProviderApiKey(input: unknown): Promise<Account
   const saved = await account.vault.set("all", "provider_api_key", provider, key, { ...options, where });
   if (!saved.ok) throw new Error(saved.message);
   account.checkOwner();
+  await refresh(account);
+  const savedRow = (await accountRows(account)).find(row => row.kind === "provider_api_key" && row.key === provider && !row.deleted);
   const meta = await account.vault.set("all", "integration", metadataKey(provider),
     JSON.stringify({ label, maskedTail: "••••" + key.slice(-4), keyVersion: randomUUID(),
+      keyUpdatedAt: savedRow?.updatedAt, keyRevision: savedRow?.keyRevision,
       useWhenSignedOut: useWhenSignedOut ?? true, rejectedAt: null, rejectedReason: null }), options);
   if (!meta.ok) throw new Error(meta.message);
   account.checkOwner();
@@ -239,11 +259,10 @@ async function editMetadata(account: Account, provider: NativeKeyProvider, patch
   const read = await account.vault.get("all", "integration", name);
   account.checkOwner();
   if (!read.ok) return false;
-  const settings = readProviderKeySettings(read.value);
-  settings.keyVersion ??= "vault:" + item.updatedAt;
+  const settings = readProviderKeySettings(read.value, item, meta);
   if (expected && getApiCredentialSummary(provider)?.keyVersion !== expected) return false;
   if (expected !== undefined && settings.keyVersion !== expected) return false;
-  const next = { ...(read.value ? JSON.parse(read.value) : {}), ...settings, ...patch };
+  const next = { ...(read.value ? JSON.parse(read.value) : {}), ...settings, ...patch, keyUpdatedAt: item.updatedAt, keyRevision: item.keyRevision };
   const written = await account.vault.set("all", "integration", name, JSON.stringify(next), {
     expectedAccountUserId: account.userId, expectedRevision: meta?.revision ?? ACCOUNT_VAULT_NO_REVISION,
   });

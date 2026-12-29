@@ -113,7 +113,8 @@ export function useApiKeySheet(keys: ProviderKeyState | null, placeName: string,
       ...(draft.models.length ? { models: draft.models } : {}),
     }, keys.pin);
     await keys.reload();
-    onSaved?.(keys.saved?.here === true, keys.saved !== null && providerKeyEligible(keys.saved));
+    // New chats never start by themselves on a key with its own endpoint, so nothing switches to it.
+    onSaved?.(false, false);
     setOpen(null);
   };
   return {

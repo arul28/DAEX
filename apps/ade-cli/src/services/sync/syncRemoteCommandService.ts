@@ -9514,6 +9514,8 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     }
     const requestedId = payload.credentialId === undefined ? undefined : requireCredentialId(provider, payload.credentialId);
     const singleKey = isAntigravityKeyProvider(provider);
+    // iOS through v1.1.27 and ProviderSignInKeySheet omit credentialId on replacement.
+    // Keep those saves on the native default slot so older phones can still rotate a key.
     const defaultSlot = singleKey || provider === "anthropic" || provider === "openai";
     const hasDefault = !defaultSlot && listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
     if (hasDefault && provider === "cursor") throw new Error("Replace the saved Cursor key in Settings on that computer.");

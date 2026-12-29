@@ -30,6 +30,7 @@ import {
   initializeAcpConnection,
   type AcpConnection,
 } from "./acpConnection";
+import { trackAntigravityExit } from "../antigravityChatHome";
 import type { AcpDialect, AcpSpawnPlan } from "./acpHostTypes";
 
 /** How long an unused connection stays warm before the pool ends it. */
@@ -111,6 +112,7 @@ export function requiresPrivateAcpProcess(
   args: Pick<AcquireAcpConnectionArgs, "dialect" | "privateProcess" | "spawnPlan">,
 ): boolean {
   return args.dialect.oneProcessPerSession
+    || (args.dialect.providerId === "antigravity" && Boolean(args.spawnPlan.cliDir))
     || args.privateProcess === true
     || envRequiresPrivateAcpProcess(args.spawnPlan.env);
 }
@@ -255,6 +257,9 @@ export function createAcpSessionPool(): AcpSessionPool {
       logger: args.logger,
       spawnOverride: args.spawnOverride,
     });
+    if (args.dialect.providerId === "antigravity" && args.spawnPlan.cliDir) {
+      trackAntigravityExit(args.spawnPlan.cliDir, connection.waitForExit());
+    }
     try {
       await initializeAcpConnection({
         connection,

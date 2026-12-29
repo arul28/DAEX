@@ -16,12 +16,12 @@ import {
 import {
   DEFAULT_API_CREDENTIAL_ID,
   isAntigravityKeyProvider,
-  providerKeyMetadataKey, readProviderKeySettings, type ProviderKeySettings,
+  providerKeyErrorName, providerKeyMetadataKey, readProviderKeySettings, type ProviderKeySettings,
   type ApiCredentialStoreArgs,
   type ApiCredentialSummary,
 } from "../../../shared/types/apiCredentials";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { whereAllowsLocalMachine } from "../account/localMachineIdentity";
+import { isLocalMachineKeptSeparate, whereAllowsLocalMachine } from "../account/localMachineIdentity";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
 import { ACCOUNT_VAULT_NO_REVISION, isAccountVaultItemUploaded } from "../../../shared/types/accountVault";
 import {
@@ -1241,6 +1241,7 @@ export function initApiKeyStore(projectRoot: string, options: InitApiKeyStoreOpt
   productAnalytics = options.analytics ?? null;
   cursorKeyOrigin = null;
   configureOpenCodeApiConnections({
+    isKeptSeparate: isLocalMachineKeptSeparate,
     getAccountVault: options.getAccountVault ?? null,
     getAccountUserId: options.getAccountUserId ?? null,
     logger: options.logger ?? null,
@@ -1350,7 +1351,8 @@ function storeApiCredentialIn(
   const mirroredNativeKey = scope === projectScope && !args.deviceOnly && currentUserId
     && (storageKey === "anthropic" || storageKey === "openai" || storageKey === "antigravity-gemini")
     && resolveAccountVault("set", storageKey);
-  const source = options.source === "account" || mirroredNativeKey ? "account" : "device";
+  // A legacy save stays device-owned until its destination has been checked.
+  const source = options.source === "account" ? "account" : "device";
   const accountUserId = source === "account"
     ? options.accountUserId?.trim() || currentUserId
     : null;
@@ -1391,14 +1393,22 @@ function storeApiCredentialIn(
       "set",
       async (vault) => {
         if (!mirroredNativeKey || !currentUserId) return vault.set("all", "provider_api_key", storageKey, normalizedKey);
-        // Even a legacy save replaces the account default. Fence retries and
+        // A legacy save can replace an in-scope default. Fence retries and
         // the companion metadata write against a newer save or a sign-out.
         const current = () => getAccountUserId?.()?.trim() === currentUserId
           && projectScope.summaries?.find(row => summaryStorageKey(row) === storageKey)?.keyVersion === summary.keyVersion;
         const options = { expectedAccountUserId: currentUserId };
         if (!current()) return { ok: true };
-        const written = await vault.set("all", "provider_api_key", storageKey, normalizedKey, options);
+        const rows = await vault.list("all");
+        if (!rows.ok || !current()) return rows.ok ? { ok: true } : rows;
+        const existing = rows.value.find(row => row.scope === "all" && row.kind === "provider_api_key"
+          && row.key === storageKey && !row.deleted);
+        if (existing?.withheld || !whereAllowsLocalMachine(existing?.where)) return { ok: true };
+        const written = await vault.set("all", "provider_api_key", storageKey, normalizedKey, {
+          ...options, ...(existing?.revision ? { expectedRevision: existing.revision } : {}),
+        });
         if (!written.ok || !current()) return written;
+        setProvenance(projectScope, storageKey, { source: "account", accountUserId: currentUserId });
         return vault.set("all", "integration", providerKeyMetadataKey(storageKey), JSON.stringify({
           keyVersion: summary.keyVersion, useWhenSignedOut: summary.useWhenSignedOut,
           label: summary.label.includes(normalizedKey) ? storageKey : summary.label,
@@ -1635,13 +1645,21 @@ export function removeApiCredential(provider: string, credentialId = DEFAULT_CRE
   // Removing a credential that was never stored is a no-op, not a completed
   // removal: capturing it would inflate the funnel with phantom events.
   if (!removed) return false;
+  recordApiCredentialRemoved(provider);
+  return true;
+}
+
+export function warnProviderKeyFailure(reason: "probe_network" | "probe_store" | "remove_failed" | "metadata_unreadable", error: unknown) {
+  vaultLogger?.warn("ai.provider_key_failure", { reason, name: providerKeyErrorName(error) });
+}
+
+export function recordApiCredentialRemoved(provider: string): void {
   captureApiCredentialAnalytics({
     analytics: productAnalytics,
     surface: "api",
     action: "credential_removed",
     provider,
   });
-  return true;
 }
 
 export function deleteApiKey(provider: string): void {
@@ -1732,7 +1750,7 @@ export async function hydrateApiKeysFromVault(options: { replacing?: string; man
       // Account deletion applies only to the account-owned copy; a device-only
       // credential with the same name belongs to this machine.
       ensureStore(projectScope);
-      if (storageKey !== options.replacing && ensureProvenance(projectScope, [])[storageKey]?.source !== "account") continue;
+      if (ensureProvenance(projectScope, [])[storageKey]?.source !== "account") continue;
       const removedLocally = removeApiCredentialIn(
         projectScope,
         parsed.provider,
@@ -1769,8 +1787,9 @@ export async function hydrateApiKeysFromVault(options: { replacing?: string; man
         const meta = await vault.get("all", "integration", providerKeyMetadataKey(storageKey));
         if (getAccountUserId?.()?.trim() !== accountUserId) return { collisions };
         if (!meta.ok) continue;
-        settings = readProviderKeySettings(meta.value);
-        settings.keyVersion ??= "vault:" + item.updatedAt;
+        const description = listed.value.find(row => row.scope === "all" && row.kind === "integration"
+          && row.key === providerKeyMetadataKey(storageKey) && !row.deleted);
+        settings = readProviderKeySettings(meta.value, item, description);
       }
       const syncSettings = () => {
         if (!settings) return;
