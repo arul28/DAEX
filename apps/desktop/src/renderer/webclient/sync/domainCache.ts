@@ -625,6 +625,11 @@ export class WebDomainCache {
       this.dropRecord(key);
       removed += 1;
     }
+    const { projectId, domain, subKey } = filter;
+    if (removed === 0 && this.activeOwnerUserId && projectId !== undefined && domain && subKey !== undefined) {
+      // One exact row: another tab can have saved it after this page loaded.
+      this.enqueueDelete(buildWebDomainCacheKey(this.activeOwnerUserId, filter.machineKey, projectId, domain, subKey));
+    }
     return removed;
   }
 

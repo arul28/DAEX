@@ -47,7 +47,8 @@ export function sameJson(left: unknown, right: unknown): boolean {
 const HELD_LISTS_MAX_KEYS = 8;
 const CONDITIONAL_READ_TTL_MS = 3_000;
 
-type HeldList<T> = { rows: T[]; signature: string | null };
+/** `verified` false: rows from the saved copy that the host has not confirmed yet. */
+type HeldList<T> = { rows: T[]; signature: string | null; verified: boolean };
 
 export type ConditionalListRead<T> = {
   /** The answer when the host cannot serve the read. It may throw; it is never saved. */
@@ -82,6 +83,8 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
   const { commands, events, state } = infra;
   const held = new Map<string, HeldList<T>>();
   const dirty = new Set<string>();
+  /** The lists that a caller may read from the saved copy. No other list is saved. */
+  const savedKeys = new Set<string>();
   let epoch = 0;
   let showSaved = true;
   let disposed = false;
@@ -90,6 +93,7 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
     epoch += 1;
     held.clear();
     dirty.clear();
+    savedKeys.clear();
     showSaved = true;
   };
   infra.addDispose(events.on("projectBoundary", reset));
@@ -114,10 +118,12 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
     key: string,
     subKey: string,
     known: HeldList<T> | null,
-    unavailable: () => T[],
+    { unavailable, allowSaved = false }: ConditionalListRead<T>,
   ): Promise<{ rows: T[]; changed: boolean; outdated?: true }> {
     const startedEpoch = epoch;
     const scope = openDomainScope(infra);
+    // Saved rows that the host has not confirmed answer only a caller that takes them.
+    const shown = known && (known.verified || allowSaved) ? known.rows : null;
     let hostAnswered = true;
     let answer: unknown;
     try {
@@ -137,21 +143,21 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
         retainLastRead: false,
       });
     } catch (error) {
-      if (known && !dirty.has(key) && isTransportFailure(error)) return { rows: known.rows, changed: false };
+      if (shown && !dirty.has(key) && isTransportFailure(error)) return { rows: shown, changed: false };
       throw error;
     }
-    if (!hostAnswered) return { rows: known?.rows ?? (answer as T[]), changed: false };
+    if (!hostAnswered) return { rows: shown ?? (answer as T[]), changed: false };
     const bare = Array.isArray(answer);
     const signed = (bare ? {} : answer ?? {}) as Record<string, unknown>;
     const notModified = signed.notModified === true && known !== null;
     const rows = notModified ? known.rows : bare ? answer : signed[options.field];
-    if (!Array.isArray(rows)) return { rows: known?.rows ?? unavailable(), changed: false };
+    if (!Array.isArray(rows)) return { rows: shown ?? unavailable(), changed: false };
     if (disposed || startedEpoch !== epoch) return { rows: rows as T[], changed: false, outdated: true };
     const signature = typeof signed.signature === "string" && signed.signature.trim() ? signed.signature : null;
-    const next: HeldList<T> = { rows: rows as T[], signature: signature ?? (notModified ? known.signature : null) };
+    const next: HeldList<T> = { rows: rows as T[], signature: signature ?? (notModified ? known.signature : null), verified: true };
     dirty.delete(key);
     hold(key, next);
-    scope?.put(options.domain, subKey, next.rows, next.signature);
+    if (savedKeys.has(key)) scope?.put(options.domain, subKey, next.rows, next.signature);
     const changed = !notModified && (
       !known
       || known.signature !== next.signature
@@ -161,35 +167,37 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
   }
 
   return {
-    async read(args, { unavailable, allowSaved = false }) {
+    async read(args, read) {
       const subKey = stableCacheKey(args);
       const projectId = state.getProjectId() ?? "";
       const key = `${projectId}\u0000${subKey}`;
       const known = held.get(key) ?? null;
-      if (!known && allowSaved && showSaved) {
+      if (read.allowSaved) savedKeys.add(key);
+      if (!known && read.allowSaved && showSaved) {
         const saved = openDomainScope(infra)?.peek<T[]>(options.domain, subKey);
         if (saved && Array.isArray(saved.value) && saved.value.length > 0) {
-          const seed: HeldList<T> = { rows: saved.value, signature: saved.signature };
+          const seed: HeldList<T> = { rows: saved.value, signature: saved.signature, verified: false };
           hold(key, seed);
-          void ask(args, key, subKey, seed, unavailable).then(
+          void ask(args, key, subKey, seed, read).then(
             ({ rows, changed }) => {
               if (changed) options.onChanged(rows);
             },
             // The saved rows stay on screen. The next read asks the host and
             // reports its own error, and a reconnect invalidates every list.
-            () => {
-              if (held.get(key) === seed) dirty.add(key);
-            },
+            () => undefined,
           );
           return seed.rows;
         }
       }
-      const answer = await ask(args, key, subKey, known, unavailable);
+      const answer = await ask(args, key, subKey, known, read);
       // The rows changed while the host answered: ask once more, so an older
       // reply never replaces a newer one on screen. Once only, or steady
       // changes would keep the caller waiting.
       if (answer.outdated && !disposed && (state.getProjectId() ?? "") === projectId) {
-        return (await ask(args, key, subKey, held.get(key) ?? null, unavailable)).rows;
+        const before = held.get(key) ?? null;
+        const retry = await ask(args, key, subKey, before, read);
+        const newest = held.get(key);
+        return retry.outdated && newest?.verified && newest !== before ? newest.rows : retry.rows;
       }
       return answer.rows;
     },

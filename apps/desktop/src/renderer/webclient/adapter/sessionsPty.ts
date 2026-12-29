@@ -71,7 +71,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
   const { client, commands, events, state, terminalRegistry } = infra;
   const terminalSubscriptions = new Map<string, () => void>();
   const lifecycle = new SessionLifecycleOverlay();
-  /** Lists that already had their one look at the saved copy. */
+  /** Lists a roster may read from the saved copy, each after its one look at it. No other list is saved. */
   const savedListsTried = new Set<string>();
   let disposed = false;
 
@@ -215,6 +215,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       const oldest = sessionMirror.keys().next().value as string | undefined;
       if (!oldest) break;
       sessionMirror.delete(oldest);
+      currentMirrors.delete(oldest);
     }
   }
 
@@ -252,7 +253,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
         terminalRegistry.registerSummaries(rows);
         rememberSessionRows(key, rows);
         currentMirrors.add(key);
-        scope?.put("sessions", stableCacheKey(args), rows);
+        if (savedListsTried.has(key)) scope?.put("sessions", stableCacheKey(args), rows);
       }
       return { rows, answered };
     })();
@@ -277,9 +278,14 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
    * them, and the list is announced again only when its rows differ. Null when
    * nothing is saved.
    */
-  function readSavedSessions(key: string, args: Record<string, unknown>): TerminalSessionSummary[] | null {
+  function readSavedSessions(
+    key: string,
+    args: Record<string, unknown>,
+    hasNewerRows: boolean,
+  ): TerminalSessionSummary[] | null {
     if (savedListsTried.has(key)) return null;
     savedListsTried.add(key);
+    if (hasNewerRows) return null;
     const saved = openDomainScope(infra)?.peek<TerminalSessionSummary[]>("sessions", stableCacheKey(args))?.value;
     if (!Array.isArray(saved) || saved.length === 0) return null;
     rememberSessionRows(key, saved);
@@ -313,8 +319,8 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     const key = `${state.getProjectId() ?? ""}\u0000${stableCacheKey(record)}`;
     const authoritative = options?.authoritative === true;
     const mirrored = sessionMirror.get(key);
-    if (!authoritative && !mirrored && options?.allowSaved) {
-      const saved = readSavedSessions(key, record);
+    if (!authoritative && options?.allowSaved) {
+      const saved = readSavedSessions(key, record, mirrored !== undefined);
       if (saved) return lifecycle.decorateAll(saved);
     }
     // The mirror holds the last rows this client saw, not the host's answer, so an authoritative read skips it.

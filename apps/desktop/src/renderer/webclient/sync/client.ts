@@ -442,7 +442,7 @@ export class AdeSyncClient {
   private streamSubscriptionsPaused = false;
   private disposed = false;
   private projectSwitchTail: Promise<void> = Promise.resolve();
-  /** An in-place switch whose project is not in the saved environment yet. */
+  /** The project this browser moved to, until the saved environment names it. */
   private unsavedProject: { envId: string; projectId: string } | null = null;
   /** Switches sent over the live socket whose new project is not applied here yet. */
   private inPlaceProjectSwitchesInProgress = 0;
@@ -1593,17 +1593,14 @@ export class AdeSyncClient {
         }
         // Not awaited: the switch is announced below in this same turn, before
         // a newer catalog or a lost connection can make it out of date.
-        const unsaved = startEnvId ? { envId: startEnvId, projectId: targetProjectId } : null;
-        this.unsavedProject = unsaved;
+        this.noteUnsavedProject(targetProjectId);
         void this.persistCurrentEnvironment((environment) => ({
           ...environment,
           port: result.connection?.port ?? environment.port,
           addressCandidates: result.connection?.addressCandidates ?? environment.addressCandidates,
           hostIdentity: result.connection?.hostIdentity ?? environment.hostIdentity,
           activeProjectId: targetProjectId,
-        })).catch(() => undefined).finally(() => {
-          if (this.unsavedProject === unsaved) this.unsavedProject = null;
-        });
+        })).catch(() => undefined);
         if (updatedCatalog) {
           this.emit("projectCatalog", updatedCatalog);
           const nextProject = updatedCatalog.projects.find((entry) => entry.id === targetProjectId) ?? result.project ?? null;
@@ -1633,6 +1630,7 @@ export class AdeSyncClient {
     this.streamSubscriptionsPaused = true;
     try {
       this.activeProjectId = targetProjectId;
+      this.noteUnsavedProject(targetProjectId);
       if (envId) {
         this.connection.disconnect({ reconnect: false, code: 1000, reason: "Project switch" });
         this.currentCatalog = null;
@@ -2661,6 +2659,7 @@ export class AdeSyncClient {
       catalog,
     });
     this.emitStatus();
+    this.noteUnsavedProject(project.id);
     void this.persistCurrentEnvironment((environment) => ({
       ...environment,
       activeProjectId: project.id,
@@ -2756,6 +2755,10 @@ export class AdeSyncClient {
         ));
   }
 
+  private noteUnsavedProject(projectId: string): void {
+    this.unsavedProject = this.selectedEnvId ? { envId: this.selectedEnvId, projectId } : null;
+  }
+
   private async persistCurrentEnvironment(
     update: (environment: WebClientEnvironmentRecord) => WebClientEnvironmentRecord,
     envId = this.selectedEnvId,
@@ -2769,6 +2772,9 @@ export class AdeSyncClient {
         const next = update(current);
         if (next === current) return;
         await this.envStore.saveEnvironment(next);
+        if (this.unsavedProject?.envId === envId && this.unsavedProject.projectId === next.activeProjectId) {
+          this.unsavedProject = null;
+        }
       });
     this.environmentPersistenceTail = persistence;
     await persistence;

@@ -513,7 +513,7 @@ describe("Web instant sync architecture contracts", () => {
 
     const adapter1 = createAdeWebAdapter(fakeClient, [], undefined, cache);
     adapter1.bindProject(TEST_PROJECT, "project-1");
-    expect(await adapter1.ade.lanes.list({ includeArchived: false }, TEST_PIN)).toEqual([
+    expect(await adapter1.ade.lanes.list({ includeArchived: false }, TEST_PIN, { allowSaved: true })).toEqual([
       { id: "lane-1", name: "main" },
       { id: "lane-2", name: "feat" },
     ]);
@@ -526,7 +526,7 @@ describe("Web instant sync architecture contracts", () => {
     } finally {
       vi.useRealTimers();
     }
-    expect(await adapter1.ade.lanes.list({ includeArchived: false }, TEST_PIN)).toEqual([
+    expect(await adapter1.ade.lanes.list({ includeArchived: false }, TEST_PIN, { allowSaved: true })).toEqual([
       { id: "lane-1", name: "main" },
       { id: "lane-2", name: "feat" },
     ]);

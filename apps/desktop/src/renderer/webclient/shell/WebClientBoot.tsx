@@ -121,6 +121,8 @@ export function WebClientBoot() {
   ));
 
   useEffect(() => {
+    // Listens for a sign-out in another tab before this page reads the account.
+    sharedWebDomainCache();
     let disposed = false;
     let bootUpdating = false;
     const unsubscribeReloading = subscribeStaleChunkReloading((active) => {
