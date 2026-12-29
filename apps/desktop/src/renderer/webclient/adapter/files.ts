@@ -14,20 +14,67 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
   const { client, events, state } = infra;
   const knownWorkspaceIdsByProject = new Map<string, Set<string>>();
   const HOT_FILE_READ_TTL_MS = 3_000;
+  // Web `watchChanges` is a no-op, so external edits on the host do not push
+  // per-file invalidations to the browser. Use pure in-flight deduplication
+  // (0 ms post-resolution TTL) for search reads so overlapping equivalent
+  // queries share one request without serving stale results after edits.
+  const IN_FLIGHT_SEARCH_DEDUP_TTL_MS = 0;
+  const SEARCH_CACHE_MAX_ENTRIES = 64;
   const readCache = createCoalescingReadCache(HOT_FILE_READ_TTL_MS);
+  const searchCache = createCoalescingReadCache(IN_FLIGHT_SEARCH_DEDUP_TTL_MS, { maxEntries: SEARCH_CACHE_MAX_ENTRIES });
+  const inFlightQuickOpenRefreshes = new Map<string, number>();
   const KEY_SEPARATOR = "\u0000";
 
   function clearReadCache(): void {
     readCache.clear();
+    searchCache.clear();
+  }
+
+  function evictQuickOpenCache(workspaceId: string): void {
+    searchCache.invalidate((key) => {
+      const parsed = parsedReadCacheKey(key);
+      return !parsed || (parsed.action === "quickOpen" && (!workspaceId || parsed.workspaceId === workspaceId));
+    });
+  }
+
+  function hasInFlightQuickOpenRefresh(workspaceId: string): boolean {
+    if ((inFlightQuickOpenRefreshes.get("") ?? 0) > 0) return true;
+    return workspaceId ? (inFlightQuickOpenRefreshes.get(workspaceId) ?? 0) > 0 : inFlightQuickOpenRefreshes.size > 0;
+  }
+
+  function projectScopeKey(): string {
+    const projectId = state.getProjectId();
+    if (projectId) return `id:${projectId}`;
+    const rootPath = state.getProject()?.rootPath;
+    if (rootPath) return `root:${rootPath}`;
+    return "missing-project";
+  }
+
+  let projectEpoch = 0;
+  let currentProjectKey = projectScopeKey();
+
+  function advanceProjectBoundary(): void {
+    projectEpoch += 1;
+    currentProjectKey = projectScopeKey();
+    clearReadCache();
+  }
+
+  function isClientTemporarilyUnavailable(): boolean {
+    const status = typeof client.getStatus === "function" ? client.getStatus() : null;
+    if (!status) return false;
+    return status.readiness === "disconnected"
+      || status.readiness === "restoring"
+      || status.state === "disconnected"
+      || status.state === "reconnecting";
   }
 
   // Read-cache keys carry their scope in dedicated segments so eviction can match
   // project/action/workspace/path exactly instead of substring-matching the
   // serialized args.
-  function readCacheKey(action: string, args: Record<string, unknown>): string {
+  function readCacheKey(action: string, args: Record<string, unknown>, scopeKey = projectScopeKey()): string {
     const scopePath = args.parentPath ?? args.path;
     return [
-      state.getProjectId() ?? "missing-project",
+      scopeKey,
       action,
       stringField(args, "workspaceId"),
       typeof scopePath === "string" ? scopePath : "",
@@ -69,6 +116,10 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
       }
       return true;
     });
+    searchCache.invalidate((key) => {
+      const parsed = parsedReadCacheKey(key);
+      return !parsed || parsed.workspaceId === workspaceId;
+    });
   }
 
   function rememberWorkspaceId(workspaceId: string): void {
@@ -89,25 +140,43 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
     action: SupportedFileAction,
     args: unknown,
     fallback: T,
-    options: { cache?: boolean; surfaceErrors?: boolean } = {},
+    options: {
+      cache?: boolean;
+      surfaceErrors?: boolean;
+      cacheStore?: ReturnType<typeof createCoalescingReadCache>;
+      cacheArgs?: Record<string, unknown>;
+    } = {},
   ): Promise<T> {
+    const record = asRecord(args);
+    const startedEpoch = projectEpoch;
     const projectId = state.getProjectId();
-    const cacheKey = options.cache ? readCacheKey(action, asRecord(args)) : null;
+    const startedScopeKey = projectScopeKey();
+    const cacheStore = options.cacheStore ?? readCache;
+    const cacheKey = options.cache
+      ? readCacheKey(action, options.cacheArgs ?? record, startedScopeKey)
+      : null;
+
     const fetchResult = async (): Promise<T> => {
-      try {
-        const result = await client.requestFile(action, asRecord(args) as never, {
-          projectId,
-        });
-        return (result ?? fallback) as T;
-      } catch (error) {
-        if (options.surfaceErrors) throw error;
-        return fallback;
+      const result = await client.requestFile(action, record as never, {
+        projectId,
+      });
+      if (projectEpoch !== startedEpoch || projectScopeKey() !== startedScopeKey) {
+        throw new AdeSyncError(
+          "The active project changed before the request completed.",
+          "project_changed",
+        );
       }
+      return (result ?? fallback) as T;
     };
 
-    return cacheKey
-      ? await readCache.coalesce(cacheKey, fetchResult)
-      : await fetchResult();
+    try {
+      return cacheKey
+        ? await cacheStore.coalesce(cacheKey, fetchResult)
+        : await fetchResult();
+    } catch (error) {
+      if (options.surfaceErrors) throw error;
+      return fallback;
+    }
   }
 
   // Write failures must reach the caller. Swallowing them let the Files
@@ -130,6 +199,26 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
     }
     evictReadsForWrite(args, event ? [event.path, event.oldPath ?? ""] : []);
     if (event) events.emit("filesChanged", event);
+  }
+
+  infra.addDispose(
+    events.on("projectBoundary", () => {
+      advanceProjectBoundary();
+    })
+  );
+
+  infra.addDispose(
+    events.on("projectChanged", () => {
+      if (projectScopeKey() !== currentProjectKey) advanceProjectBoundary();
+    })
+  );
+
+  if (typeof client.onActiveProjectChanged === "function") {
+    infra.addDispose(
+      client.onActiveProjectChanged(() => {
+        if (projectScopeKey() !== currentProjectKey) advanceProjectBoundary();
+      })
+    );
   }
 
   infra.addDispose(
@@ -296,11 +385,44 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
     },
     quickOpen: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("quickOpen", pin);
-      return await requestResult("quickOpen", args, []);
+      const record = asRecord(args);
+      const workspaceId = stringField(record, "workspaceId");
+      rememberWorkspaceId(workspaceId);
+      const refreshIndex = record.refreshIndex === true;
+      if (refreshIndex) {
+        evictQuickOpenCache(workspaceId);
+        inFlightQuickOpenRefreshes.set(workspaceId, (inFlightQuickOpenRefreshes.get(workspaceId) ?? 0) + 1);
+        try {
+          return await requestResult("quickOpen", args, [], {
+            cache: false,
+            cacheStore: searchCache,
+            cacheArgs: normalizedQuickOpenCacheArgs(record),
+            surfaceErrors: true,
+          });
+        } finally {
+          const remaining = (inFlightQuickOpenRefreshes.get(workspaceId) ?? 1) - 1;
+          if (remaining > 0) inFlightQuickOpenRefreshes.set(workspaceId, remaining);
+          else inFlightQuickOpenRefreshes.delete(workspaceId);
+          evictQuickOpenCache(workspaceId);
+        }
+      }
+      return await requestResult("quickOpen", args, [], {
+        cache: !hasInFlightQuickOpenRefresh(workspaceId) && !isClientTemporarilyUnavailable(),
+        cacheStore: searchCache,
+        cacheArgs: normalizedQuickOpenCacheArgs(record),
+        surfaceErrors: true,
+      });
     },
     searchText: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("searchText", pin);
-      return await requestResult("searchText", args, []);
+      const record = asRecord(args);
+      rememberWorkspaceId(stringField(record, "workspaceId"));
+      return await requestResult("searchText", args, [], {
+        cache: !isClientTemporarilyUnavailable(),
+        cacheStore: searchCache,
+        cacheArgs: normalizedSearchTextCacheArgs(record),
+        surfaceErrors: true,
+      });
     },
     onChange: (listener: (event: unknown) => void) => events.on("filesChanged", listener as never),
   };
@@ -337,6 +459,35 @@ function parentDirectoryPath(path: string): string {
   const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
   const index = normalized.lastIndexOf("/");
   return index <= 0 ? "" : normalized.slice(0, index);
+}
+
+function normalizedQuickOpenCacheArgs(record: Record<string, unknown>): Record<string, unknown> {
+  const rawLimit = numberField(record, "limit");
+  const limit = rawLimit != null ? Math.max(1, Math.min(500, rawLimit)) : 120;
+  return {
+    ...record,
+    workspaceId: stringField(record, "workspaceId"),
+    query: stringField(record, "query").trim(),
+    limit,
+    includeIgnored: Boolean(record.includeIgnored),
+    allowComposerPrefixFallback: Boolean(record.allowComposerPrefixFallback),
+    includeDirectories: Boolean(record.includeDirectories),
+    refuseIgnored: Boolean(record.refuseIgnored),
+    refreshIndex: false,
+  };
+}
+
+function normalizedSearchTextCacheArgs(record: Record<string, unknown>): Record<string, unknown> {
+  const rawLimit = numberField(record, "limit");
+  const limit = rawLimit != null ? Math.max(1, Math.min(5000, rawLimit)) : 250;
+  return {
+    ...record,
+    workspaceId: stringField(record, "workspaceId"),
+    query: stringField(record, "query").trim(),
+    limit,
+    includeIgnored: Boolean(record.includeIgnored),
+    refuseIgnored: Boolean(record.refuseIgnored),
+  };
 }
 
 function isAtOrUnder(path: string, directory: string): boolean {

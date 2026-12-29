@@ -422,10 +422,24 @@ export function createFederatedWebAdapter({
     entry.adapter = null;
   };
 
-  /** Extract `onResync` callback strictly from `agentChat.onEvent` or `chatLaunch.onEvent` args. */
+  /** Extract `onResync` callback strictly from `agentChat.onEvent`, `chatLaunch.onEvent`, or `files.onChange` args. */
   const resyncCallbackFromArgs = (path: PropertyKey[], args: readonly unknown[]): (() => void) | null => {
     const ns = String(path[0] ?? "");
     const member = String(path[path.length - 1] ?? "");
+    if (ns === "files" && member === "onChange") {
+      const listener = args[0];
+      if (typeof listener === "function") {
+        return () => {
+          (listener as (event: { workspaceId: string; type: "modified"; path: string; ts: string }) => void)({
+            workspaceId: "*",
+            type: "modified",
+            path: "",
+            ts: new Date().toISOString(),
+          });
+        };
+      }
+      return null;
+    }
     if (member !== "onEvent") return null;
     if (ns === "agentChat") {
       const options = args[2];
