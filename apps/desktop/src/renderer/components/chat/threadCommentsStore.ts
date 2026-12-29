@@ -61,7 +61,11 @@ export function useThreadComments(
     const finishedWithComments = last?.turnActive && !turnActive && current.kind === "remote" && hostThreadComments(sessionId)?.length;
     if (reopened || reconnected) {
       if (hasUnsavedThreadComments(sessionId)) flushThreadCommentSync(sessionId, { pin: current, machineRests });
-      void refreshThreadComments(sessionId, current, { preferOpenBundle: true });
+      void refreshThreadComments(sessionId, current, {
+        preferOpenBundle: true,
+        connectionMark,
+        allowCachedReuse: !reconnected,
+      });
     } else if (finishedWithComments) {
       void refreshThreadComments(sessionId, current);
     }

@@ -5,6 +5,7 @@ import type { AdeSyncClient } from "../../sync";
 export type AdapterProjectState = {
   bindProject(project: ProjectInfo | null, projectId?: string | null): void;
   getProject(): ProjectInfo | null;
+  getBoundProjectId(): string | null;
   getProjectId(): string | null;
   getCatalogProjects(): SyncMobileProjectSummary[];
   getOpenProjectTabs(): ProjectInfo[];
@@ -46,6 +47,11 @@ export function createProjectState(client: AdeSyncClient): AdapterProjectState {
     },
     getProject(): ProjectInfo | null {
       return project;
+    },
+    getBoundProjectId(): string | null {
+      if (!project) return null;
+      if (boundProjectId !== null) return boundProjectId;
+      return catalogProjects.find((entry) => entry.rootPath === project?.rootPath)?.id ?? null;
     },
     getProjectId(): string | null {
       // The shell binds the selected project immediately after a switch. During
