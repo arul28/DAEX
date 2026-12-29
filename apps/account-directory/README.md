@@ -949,7 +949,7 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   its own digest, and a digest lookup never counts.
 - A simulator build on Revyl's runners (`build.start`) uses credits at the
   phone's price, by the second it ran (`src/cloud/phoneBuildMeter.ts`,
-  migration `0169_cloud_phone_build_credits.sql`). Deploy the migration before the
+  migration `0170_cloud_phone_build_metering.sql`). Deploy the migration before the
   Worker. The start needs `buildCredits: true`, else 409 `phone_needs_update`.
   Install links and TestFlight builds (`build.unsigned_ipa`, `build.release`)
   use no credits. They have a monthly allowance of their own

@@ -157,7 +157,7 @@ credits when that switch is on. Out of credits with extra off, a start answers
   stops it then (`stopPhonesDue`). DAEX never pays a provider for a minute
   nobody pays for.
 - **Simulator builds on a runner use credits too**, at the phone's price: 5 a
-  minute, or 4 with ads, by the second (`phoneBuildMeter.ts`, migration 0169).
+  minute, or 4 with ads, by the second (`phoneBuildMeter.ts`, migration 0170).
   A build that runs on the phone (NoMac) is part of the phone's own charge.
   - *What it charges:* the time Revyl reports that the build ran. A failed or a
     cancelled build charges the time it ran. The queue, the upload, the status,
@@ -177,7 +177,7 @@ credits when that switch is on. Out of credits with extra off, a start answers
     build. Each one adds only what `credited_milli` lacks, so a repeat adds
     nothing. A build that runs through the period's turn charges its time so
     far to the period that ends, and the rest to the new one. When Revyl names
-    no run time and nobody saw the build run, it charges nothing. A row from before migration 0169 has no `kind` and never charges.
+    no run time and nobody saw the build run, it charges nothing. A row from before migration 0170 has no `kind` and never charges.
   - *Ads:* the build is a target of its own (`phone:build:<id>`), so a chat's
     ads lower its price before any phone exists.
   - *Consent:* `build.start` needs `buildCredits: true` in its body. A DAEX
