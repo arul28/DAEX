@@ -59,7 +59,7 @@ import {
   overflowRootPath,
 } from "../../../../desktop/src/main/services/ios/buildDataOverflow";
 import { parseDerivedDataInfoPlist } from "../../../../desktop/src/main/services/ios/xcodeDerivedData";
-import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
+import { ADE_DIR_NAMES, isAtOwnPlace } from "../../../../desktop/src/shared/adeDirNames";
 
 /** The high-water mark: 16 of the drive's 20 GiB used. Below this share free the trim starts, then the overflow. */
 export const HIGH_WATER_FREE = 0.2;
@@ -448,30 +448,33 @@ export function createCloudMacDriveCare(options: {
   /** DAEX's own Xcode build folders of the repositories and worktrees under `~/drive/src/`, each once, by its real path. */
   const daexIosDerivedDataRoots = (): string[] => {
     const found = new Set<string>();
-    const add = (folder: string) => {
-      const real = realOrNull(folder);
+    // Only a folder really in its own repository or worktree: a link elsewhere names someone else's files.
+    const add = (owner: string, folder: string) => {
+      const real = isAtOwnPlace(owner, folder) ? realOrNull(folder) : null;
       if (real) found.add(real);
     };
     // One folder per app, at the app's own path in the repository.
-    const addExpoApps = (dir: string, depth: number) => {
+    const addExpoApps = (owner: string, dir: string, depth: number) => {
       for (const folder of childDirs(dir)) {
-        if (isBuildFolder(folder)) add(folder);
-        else if (depth > 1) addExpoApps(folder, depth - 1);
+        if (isBuildFolder(folder)) add(owner, folder);
+        else if (depth > 1) addExpoApps(owner, folder, depth - 1);
       }
     };
     const collectFrom = (root: string) => {
       for (const dot of ADE_DIR_NAMES) {
         const cache = path.join(root, dot, "cache");
-        add(path.join(cache, "ios-simulator", "DerivedData"));
-        add(path.join(cache, "ios-simulator", "ReleaseDerivedData"));
-        addExpoApps(path.join(cache, "ios-simulator", "ExpoDerivedData"), 4);
-        for (const folder of childDirs(path.join(cache, "ios-unsigned-ipa"))) add(folder);
+        add(root, path.join(cache, "ios-simulator", "DerivedData"));
+        add(root, path.join(cache, "ios-simulator", "ReleaseDerivedData"));
+        addExpoApps(root, path.join(cache, "ios-simulator", "ExpoDerivedData"), 4);
+        for (const folder of childDirs(path.join(cache, "ios-unsigned-ipa"))) add(root, folder);
       }
     };
     for (const repo of srcRepoDirs()) {
       collectFrom(repo);
       for (const dot of ADE_DIR_NAMES) {
-        for (const worktree of childDirs(path.join(repo, dot, "worktrees"))) collectFrom(worktree);
+        for (const worktree of childDirs(path.join(repo, dot, "worktrees"))) {
+          if (isAtOwnPlace(repo, worktree)) collectFrom(worktree);
+        }
       }
     }
     return [...found];
@@ -674,6 +677,7 @@ export function createCloudMacDriveCare(options: {
   const startOverflow = (space: Space): void => {
     const root = overflowRootPath(home);
     const on = buildDataOverflowOn(home);
+    let made = false;
     let moved = on;
     try {
       const driveReal = realOrNull(drive);
@@ -692,6 +696,9 @@ export function createCloudMacDriveCare(options: {
       const linkProjects = (into: string) => {
         for (const folder of swaps ? childDirs(driveRoot) : []) linkUnlessThere(folder, path.join(into, path.basename(folder)));
       };
+      // Everything below is made and removed in the scratch folder: one that is a link leads to someone else's files.
+      fs.mkdirSync(path.dirname(root), { recursive: true, mode: 0o700 });
+      if (!isAtOwnPlace(home, path.dirname(root))) throw new Error("the scratch folder is a link");
       const staged = on ? root : `${root}.new`;
       if (!on) fs.rmSync(staged, { recursive: true, force: true });
       fs.mkdirSync(staged, { recursive: true, mode: 0o700 });
@@ -700,7 +707,10 @@ export function createCloudMacDriveCare(options: {
         fs.rmSync(overflowDriveRootLinkPath(home), { force: true });
         fs.symlinkSync(driveRoot, overflowDriveRootLinkPath(home));
       }
-      if (!on) fs.renameSync(staged, root);
+      if (!on) {
+        fs.renameSync(staged, root);
+        made = true;
+      }
       if (swaps) {
         const link = `${xcodeDerivedDataLink}.daex-new`;
         fs.rmSync(link, { force: true });
@@ -719,14 +729,14 @@ export function createCloudMacDriveCare(options: {
     } catch (error) {
       options.logger?.warn("cloud.mac_derived_data_overflow_failed", { error: error instanceof Error ? error.message : String(error) });
       // Half on is off, and the next check tries again: Xcode's link still names the drive (this folder holds only links).
-      if (!moved) fs.rmSync(root, { recursive: true, force: true });
+      if (made && !moved) fs.rmSync(root, { recursive: true, force: true });
     }
   };
 
   /** Xcode can't build through a link to a project folder that a run just removed. */
   const dropDeadOverflowLinks = (): void => {
     const root = overflowRootPath(home);
-    if (!fs.existsSync(root)) return;
+    if (!buildDataOverflowOn(home)) return;
     for (const name of fs.readdirSync(root)) {
       const at = path.join(root, name);
       if (isDeadLink(at)) fs.unlinkSync(at);

@@ -251,6 +251,27 @@ describe("cloud Mac drive care", () => {
     expect(folders.filter((folder) => fs.existsSync(path.join(cache, folder, "Build", "x")))).toEqual(["ios-simulator/DerivedData"]);
   });
 
+  // Old enough to go, but not DAEX's: each is reached only through a link.
+  it("a very low drive's care never follows a linked build folder, worktree or scratch folder", async () => {
+    const old = new Date(Date.now() - 9 * 24 * 60 * 60_000);
+    const theirs = ["drive/.cache/shared/Build/x", "drive/.cache/tree/.daex/cache/ios-simulator/DerivedData/Build/x", "elsewhere/DerivedData.new/x"];
+    for (const file of theirs) {
+      put(path.join(root, file));
+      for (let at = path.join(root, file); at !== root && at !== drive; at = path.dirname(at)) fs.utimesSync(at, old, old);
+    }
+    const data = path.join(drive, "src", "app", ".daex");
+    link(path.join(drive, ".cache", "shared"), path.join(data, "cache", "ios-simulator", "ReleaseDerivedData"));
+    fs.mkdirSync(path.join(drive, ".cache", "trees"));
+    fs.renameSync(path.join(drive, ".cache", "tree"), path.join(drive, ".cache", "trees", "lane"));
+    link(path.join(drive, ".cache", "trees"), path.join(data, "worktrees"));
+    link(path.join(root, "elsewhere"), path.join(home, ".daex-scratch"));
+    freeShare(0.05);
+
+    await care().check([]);
+
+    expect(theirs.map((file) => fs.existsSync(path.join(root, file.replace(".cache/tree/", ".cache/trees/lane/"))))).toEqual([true, true, true]);
+  });
+
   // The overflow: a new project's build data is off the drive, and a project on the drive still builds in its own folder.
   it.each<[string, string[], string[], string]>([
     ["a trim that freed too little", [], [""], "trim"],

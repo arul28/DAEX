@@ -7,10 +7,11 @@
  * the overflow on; it lasts until the Mac stops. Then:
  * - Xcode's own DerivedData link points at `<scratch>/DerivedData`, a real
  *   folder with a link to each project already on the drive. Those projects
- *   build on incrementally; a new one goes to the Mac's own disk.
+ *   build on incrementally; a new one goes to the Mac's own disk whole, its
+ *   package checkouts included (the drive has no room for them).
  * - A build folder on the drive (a lane's `-derivedDataPath`) keeps the parts
  *   it has, and a missing part becomes a link to the Mac's own disk
- *   ({@link overflowMissingBuildData}). `SourcePackages` always stays on the drive.
+ *   ({@link overflowMissingBuildData}). Its `SourcePackages` stays on the drive.
  *
  * Such a link outlives the disk it points at. Each one is named in
  * {@link linkListPath} before it is made, and the next session removes it
@@ -20,6 +21,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { isAdeCloudMac } from "../adeCloud/cloudComputerRules";
 
 type OverflowLogger = { info: (event: string, data?: Record<string, unknown>) => void };
@@ -36,8 +38,9 @@ const linkListPath = (home: string): string => path.join(home, "drive", ".daex",
 /** The parts of a build folder that hold the space, and that Xcode makes again. */
 const BUILD_DATA_PARTS = ["Build", "Index.noindex", "ModuleCache.noindex", "CompilationCache.noindex", "SDKExplicitPrecompiledModules"];
 
+/** Only a real folder at its own place: one reached through a link is not DAEX's. */
 export function buildDataOverflowOn(home: string): boolean {
-  return fs.existsSync(overflowRootPath(home));
+  return isAtOwnPlace(home, overflowRootPath(home));
 }
 
 /** Makes the link unless something is there already. */
