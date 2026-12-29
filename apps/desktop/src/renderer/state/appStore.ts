@@ -2320,6 +2320,7 @@ export type AppState = {
    * show lane status and the branch may have moved.
    */
   requestLaneStatusRead: (options?: { maxAgeMs?: number }) => void;
+  cancelPendingLaneStatusRead: () => void;
   openRepo: () => Promise<ProjectInfo | null>;
   /**
    * Opens a folder of this computer in front. `carryWorkView`: the same tab
@@ -4230,6 +4231,17 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     scheduleLaneStatusRead(Math.max(0, options?.maxAgeMs ?? LANE_STATUS_MAX_AGE_MS));
   },
 
+  cancelPendingLaneStatusRead: () => {
+    if (laneStatusReadTimer != null) {
+      window.clearTimeout(laneStatusReadTimer);
+      laneStatusReadTimer = null;
+    }
+    if (warmupTimer != null) {
+      window.clearTimeout(warmupTimer);
+      warmupTimer = null;
+    }
+  },
+
   refreshProviderMode: async () => {
     const projectRoot = selectActiveProjectRoot(get());
     // The provider mode of the copy the tab shows. A tab on ADE Cloud has no
@@ -5456,6 +5468,7 @@ export function releaseProjectAppStore(
   store: AppStoreApi,
   binding: OpenProjectBinding,
 ): void {
+  store.getState().cancelPendingLaneStatusRead();
   unregisterProjectSurfaceStore(projectStateKeyForBinding(binding), store);
 }
 

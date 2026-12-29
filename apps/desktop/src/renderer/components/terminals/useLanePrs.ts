@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { GitHubPrListItem, LaneSummary, PrSummary } from "../../../shared/types";
 import { getGitHubSnapshotCoalesced, listPrsCoalesced } from "../../lib/prReadCache";
+import { isFreshSince } from "../../lib/parkedFreshness";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { isWebRuntimePinUnroutableError } from "../../webclient/adapter/runtimePinGuard";
 import { selectActiveProjectRoot, useAppStore, useRootAppStore } from "../../state/appStore";
 import { useActiveRepositoryReader, useTabCopyPin } from "../../state/repositoryScope";
@@ -204,6 +206,7 @@ export function lanePrsForMachine(
  */
 export function useLanePrsByLaneId(): Map<string, PrSummary[]> {
   const projectRoot = useAppStore(selectActiveProjectRoot);
+  const pageShown = useProjectPageShown();
   // The binding key keeps the snapshot's cache scope.
   const bindingKey = useAppStore((state) => state.projectBinding?.key ?? null);
   // The tab's lanes and their PR rows live on the tab's copy; GitHub is read
@@ -218,12 +221,27 @@ export function useLanePrsByLaneId(): Map<string, PrSummary[]> {
   const machines = useRootAppStore((state) => state.crossMachinePrsByMachineId);
   const [prs, setPrs] = useState<PrSummary[]>([]);
   const [githubPrs, setGithubPrs] = useState<GitHubPrListItem[]>([]);
+  const lastReadRef = useRef<{ scopeKey: string; at: number } | null>(null);
+  const parkedAtRef = useRef<number | null>(pageShown ? null : Date.now());
+  useEffect(() => {
+    if (!pageShown) {
+      if (parkedAtRef.current == null) parkedAtRef.current = Date.now();
+      return;
+    }
+    const parkedAt = parkedAtRef.current;
+    parkedAtRef.current = null;
+    if (parkedAt != null && !isFreshSince(parkedAt)) {
+      lastReadRef.current = null;
+    }
+  }, [pageShown]);
   useEffect(() => {
     // `window.ade.prs` is absent in some renders (e.g. tests with a partial
     // `window.ade` mock); no-op gracefully so the badge just doesn't render.
-    if (!window.ade?.prs) return;
+    // Parked project surfaces detach `prs.onEvent` so hidden tabs never poll `prs.list`.
+    if (!window.ade?.prs || !pageShown) return;
     let cancelled = false;
     const { tabCopyPin: listPin, readerPin: snapshotPin } = pinsRef.current;
+    const scopeKey = `${projectRoot ?? ""}\u0000${bindingKey ?? ""}\u0000${tabCopyPinKey ?? ""}\u0000${readerPinKey ?? ""}`;
     const readSnapshot = () => (snapshotPin
       ? getGitHubSnapshotCoalesced({}, { projectRoot, bindingKey, pin: snapshotPin })
       : Promise.resolve(null));
@@ -233,11 +251,14 @@ export function useLanePrsByLaneId(): Map<string, PrSummary[]> {
     ])
       .then(([list, snapshot]) => {
         if (cancelled) return;
+        lastReadRef.current = { scopeKey, at: Date.now() };
         setPrs(list);
         setGithubPrs(snapshot?.repoPullRequests ?? []);
       })
       .catch(() => {});
-    void refresh();
+    if (lastReadRef.current?.scopeKey !== scopeKey || !isFreshSince(lastReadRef.current.at)) {
+      void refresh();
+    }
     const subscribe = (): (() => void) => {
       if (!listPin) return () => undefined;
       try {
@@ -263,7 +284,7 @@ export function useLanePrsByLaneId(): Map<string, PrSummary[]> {
       cancelled = true;
       unsubscribe();
     };
-  }, [projectRoot, bindingKey, tabCopyPinKey, readerPinKey]);
+  }, [pageShown, projectRoot, bindingKey, tabCopyPinKey, readerPinKey]);
   // Derived, not searched. `isEligibleMachineOption` excludes the tab's own
   // machine from the union, so looking it up in `machines` would always miss and
   // the composite key would never be filled — leaving correctness resting on

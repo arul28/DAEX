@@ -11904,6 +11904,9 @@ function AgentChatPaneContent({
     const retry = lockedSummaryRetryRef.current;
     if (retry.timer != null) window.clearTimeout(retry.timer);
     retry.timer = null;
+    // Hidden/parked tiles do not poll in the background; returning to the tile
+    // triggers a fresh locked-summary read automatically.
+    if (!isTileVisibleRef.current) return true;
     if (outcome === "missing") {
       const now = Date.now();
       retry.missingSince ??= now;
@@ -12058,6 +12061,7 @@ function AgentChatPaneContent({
     if (!isTileVisible) {
       summaryHiddenRef.current = true;
       holdUnconfirmedSummary(lockSessionId);
+      resetLockedSummaryRetry();
     } else if (summaryHiddenRef.current) {
       summaryHiddenRef.current = false;
       // A read from before can miss a change made while it was hidden.
@@ -12067,7 +12071,7 @@ function AgentChatPaneContent({
       if (computerSleptRef.current && !away && refreshedGenerationRef.current !== generation) return;
       void refreshLockedSessionSummaryRef.current({ force: true }).catch(() => undefined);
     }
-  }, [beginListRead, holdUnconfirmedSummary, isTileVisible, lockSessionId, takeSummaryRead]);
+  }, [beginListRead, holdUnconfirmedSummary, isTileVisible, lockSessionId, resetLockedSummaryRetry, takeSummaryRead]);
   // Set during render, so a read in flight across a chat switch is already
   // stale by the time it resolves, even before the effects below run.
   lockedSummarySessionRef.current = lockSessionId ?? null;

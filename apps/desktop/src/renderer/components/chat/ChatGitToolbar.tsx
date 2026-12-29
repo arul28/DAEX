@@ -39,6 +39,8 @@ import { useMachineEntryForBinding } from "../../state/crossMachineLanes";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { restingPr } from "../../state/savedPullRequests";
 import { useElementOffScreen } from "../../lib/parkedSurface";
+import { isFreshSince } from "../../lib/parkedFreshness";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { keepEmptyArray, orKeepEmptyArray } from "../../lib/stableIdentity";
 import { useRestingPull } from "../../lib/useRestingPull";
 import { NO_LANE_PRS } from "../terminals/useLanePrs";
@@ -305,6 +307,12 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [laneForPr, laneId, prListBindingKey, projectRoot, runtimePinKey, sessionId]);
 
+  const pageShown = useProjectPageShown();
+  const pageShownRef = React.useRef(pageShown);
+  pageShownRef.current = pageShown;
+  const parkedAtRef = React.useRef<number | null>(pageShown ? null : Date.now());
+  const prReadPendingRef = React.useRef(false);
+
   const refreshPrRef = React.useRef(refreshPr);
   refreshPrRef.current = refreshPr;
   const sessionIdRef = React.useRef(sessionId);
@@ -319,8 +327,28 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
     setLiveRead("pending");
     setPrLoaded(false);
     setPrChecks(null);
+    if (!pageShownRef.current) {
+      prReadPendingRef.current = true;
+      return;
+    }
+    prReadPendingRef.current = false;
     void refreshPr();
   }, [refreshPr]);
+
+  // When a parked surface comes back to the front, run any deferred read or
+  // revalidate if parked past the freshness window (zero work while parked).
+  useEffect(() => {
+    if (!pageShown) {
+      if (parkedAtRef.current == null) parkedAtRef.current = Date.now();
+      return;
+    }
+    const parkedAt = parkedAtRef.current;
+    parkedAtRef.current = null;
+    if (prReadPendingRef.current || (parkedAt != null && !isFreshSince(parkedAt))) {
+      prReadPendingRef.current = false;
+      void refreshPrRef.current();
+    }
+  }, [pageShown]);
 
   // Back online (a computer that woke): read its PR again rather than wait for
   // a PR event or the focus reconcile.
@@ -328,7 +356,11 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   useEffect(() => {
     if (pinMachineOnline && wasOnline.current === false) {
       invalidatePrListCache({ projectRoot, pin: runtimePinRef.current, bindingKey: prListBindingKey });
-      void refreshPr();
+      if (pageShownRef.current) {
+        void refreshPr();
+      } else {
+        prReadPendingRef.current = true;
+      }
     }
     wasOnline.current = pinMachineOnline;
   }, [pinMachineOnline, prListBindingKey, projectRoot, refreshPr]);
@@ -340,17 +372,21 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
       // The action may have opened or changed a PR: read the list again
       // rather than the cached copy.
       invalidatePrListCache({ projectRoot, pin: runtimePinRef.current, bindingKey: prListBindingKey });
-      void refreshPr();
+      if (pageShownRef.current) {
+        void refreshPr();
+      } else {
+        prReadPendingRef.current = true;
+      }
     }
     prevBusy.current = runtime.busyAction;
   }, [prListBindingKey, projectRoot, runtime.busyAction, refreshPr]);
 
   // Backend reconcile-on-focus, in its OWN subscription keyed only on stable
   // machine/project deps — NOT `refreshPr` or `sessionId`, so switching threads
-  // never tears down and re-registers `prs.onEvent`.
+  // never tears down and re-registers `prs.onEvent`. Detached while parked.
   useEffect(() => {
     const feedPin = runtimePinRef.current;
-    if (!feedPin) return undefined;
+    if (!pageShown || !feedPin) return undefined;
     const unsubscribe = window.ade.prs.onEvent((event) => {
       if (event.type !== "pr-reconcile") return;
       if (event.state === "running") return;
@@ -361,28 +397,29 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
     return () => {
       unsubscribe();
     };
-  }, [prListBindingKey, projectRoot, runtimePinKey]);
+  }, [pageShown, prListBindingKey, projectRoot, runtimePinKey]);
 
   // See `requestMachinePrReconcile`; the subscription above re-reads the PR
-  // when the reconcile finishes.
+  // when the reconcile finishes. Detached while parked.
   const laneOnOtherMachine = !chatRunsOnThisComputer(scope);
   useEffect(() => {
-    if (!laneOnOtherMachine) return;
+    if (!pageShown || !laneOnOtherMachine) return;
     const request = () => requestMachinePrReconcile(projectRoot, runtimePinRef.current);
     request();
     window.addEventListener("focus", request);
     return () => {
       window.removeEventListener("focus", request);
     };
-  }, [laneOnOtherMachine, prListBindingKey, projectRoot, runtimePinKey]);
+  }, [laneOnOtherMachine, pageShown, prListBindingKey, projectRoot, runtimePinKey]);
 
   // Subscribe to backend PR events so the linked-PR pill reflects external
   // changes (PR closed, merged, checks finished, etc.) without a manual refresh.
   // Reads `laneId`, `sessionId`, and `refreshPr` from refs so thread switches
   // within the same machine do not tear down and re-subscribe `prs.onEvent`.
+  // Detached while parked so hidden tabs never poll `prs.list`.
   useEffect(() => {
     const feedPin = runtimePinRef.current;
-    if (!feedPin) return undefined;
+    if (!pageShown || !feedPin) return undefined;
     const unsubscribe = window.ade.prs.onEvent((event) => {
       const current = linkedPrRef.current;
       const activeLaneId = laneIdRef.current;
@@ -413,7 +450,7 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
     return () => {
       unsubscribe();
     };
-  }, [prListBindingKey, projectRoot, runtimePinKey]);
+  }, [pageShown, prListBindingKey, projectRoot, runtimePinKey]);
 
   const openPr = useCallback((pr: PrSummary) => {
     // The PRs tab resolves a PR id against the bound machine only, so a lane

@@ -331,6 +331,7 @@ const pinnedPtyExitUnsubs = new Map<string, () => void>();
 let pinnedPtyRuntimeCount = 0;
 let ptyDataSubscriptionSignature: string | null = null;
 const pinnedPtyDataSubscriptionSignatures = new Map<string, string>();
+const pinnedPtyDataSubscriptionSeq = new Map<string, number>();
 /**
  * The terminal list each machine is still taking, by pin. A machine that
  * sends output by list sends a terminal's output only once it has the list,
@@ -1333,9 +1334,20 @@ function updatePtyDataSubscriptions(removedRuntime?: CachedRuntime): void {
     const next = [...group.ptyIds].sort();
     const signature = next.join("\0");
     if (signature === pinnedPtyDataSubscriptionSignatures.get(key)) continue;
+    const seq = (pinnedPtyDataSubscriptionSeq.get(key) ?? 0) + 1;
+    pinnedPtyDataSubscriptionSeq.set(key, seq);
     pinnedPtyDataSubscriptionSignatures.set(key, signature);
     if (typeof setDataSubscriptions === "function") {
-      const update = setDataSubscriptions({ ptyIds: next }, group.pin).catch(() => {});
+      const update = setDataSubscriptions({ ptyIds: next }, group.pin).catch(() => {
+        // Never leave a rejected subscription memoized: if a warm switch or
+        // reconnect failed, retry / auto-recovery must resend this list.
+        if (
+          pinnedPtyDataSubscriptionSeq.get(key) === seq
+          && pinnedPtyDataSubscriptionSignatures.get(key) === signature
+        ) {
+          pinnedPtyDataSubscriptionSignatures.delete(key);
+        }
+      });
       pinnedPtyDataSubscriptionUpdates.set(key, update);
       void update.then(() => {
         if (pinnedPtyDataSubscriptionUpdates.get(key) === update) pinnedPtyDataSubscriptionUpdates.delete(key);
@@ -1353,6 +1365,7 @@ function updatePtyDataSubscriptions(removedRuntime?: CachedRuntime): void {
       && pinnedPtyDataSubscriptionSignatures.has(key)
     ) {
       pinnedPtyDataSubscriptionSignatures.delete(key);
+      pinnedPtyDataSubscriptionSeq.set(key, (pinnedPtyDataSubscriptionSeq.get(key) ?? 0) + 1);
       if (typeof setDataSubscriptions === "function") {
         setDataSubscriptions({ ptyIds: [] }, removedRuntime.runtimePin).catch(() => {});
       }

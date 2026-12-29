@@ -45,6 +45,7 @@ function optionValue(name, fallback) {
 
 const DIST_DIR = path.resolve(optionValue("--dist", path.join(repoRoot, "apps/desktop/dist/web-client")));
 const CYCLES = Math.max(1, Number(optionValue("--cycles", "10")));
+const COLD_SAMPLES = Math.max(0, Number(optionValue("--cold-samples", "10")));
 const RTT_MS = Math.max(0, Number(optionValue("--rtt", "80")));
 const BW_MBPS = Math.max(0, Number(optionValue("--bw", "4")));
 const JSON_OUTPUT = argv.includes("--json");
@@ -357,6 +358,7 @@ function startFakeSyncHost({ machineName, hostDeviceId, siteId, projects, active
     chatSubscribes: 0,
     bytesSentToClient: 0,
     messagesSentByProject: new Map(), // projectId -> string[]
+    sendEvents: [], // { projectId, text, receivedAtMs, ackSentAtMs, resultSentAtMs }
     resetWindow() {
       this.commands = [];
       this.projectSwitches = 0;
@@ -365,12 +367,16 @@ function startFakeSyncHost({ machineName, hostDeviceId, siteId, projects, active
     },
     snapshotWindow() {
       const byAction = {};
+      const byProject = {};
       for (const entry of this.commands) {
         byAction[entry.action] = (byAction[entry.action] || 0) + 1;
+        byProject[entry.projectId] = (byProject[entry.projectId] || 0) + 1;
       }
       return {
         commandCount: this.commands.length,
         byAction,
+        byProject,
+        commands: [...this.commands],
         projectSwitches: this.projectSwitches,
         chatSubscribes: this.chatSubscribes,
         bytesSentToClient: this.bytesSentToClient,
@@ -446,8 +452,9 @@ function startFakeSyncHost({ machineName, hostDeviceId, siteId, projects, active
     const commandId = payload.commandId || envelope.requestId;
     const requestedProjectId = payload.projectId || envelope.projectId || currentProjectId;
     const proj = resolveProject(requestedProjectId);
+    const receivedAtMs = performance.now();
 
-    metrics.commands.push({ action, projectId: requestedProjectId, activeAtArrival: currentProjectId });
+    metrics.commands.push({ host: machineName, action, projectId: requestedProjectId, activeAtArrival: currentProjectId });
 
     // Simulate realistic host project mismatch rejection if a project-scoped command arrives
     // for a non-active project while the host is on another project (mirrors syncHostService without cross-project executor).
@@ -593,6 +600,14 @@ function startFakeSyncHost({ machineName, hostDeviceId, siteId, projects, active
         const list = metrics.messagesSentByProject.get(proj.id) ?? [];
         list.push(text);
         metrics.messagesSentByProject.set(proj.id, list);
+        metrics.sendEvents.push({
+          host: machineName,
+          projectId: proj.id,
+          activeAtArrival: currentProjectId,
+          text,
+          receivedAtMs,
+          acceptedAtMs: performance.now(),
+        });
         // Broadcast to subscribed sockets
         for (const sock of sockets) {
           if (chatSubs.get(sock)?.has(sid)) {
@@ -836,6 +851,19 @@ function startFakeSyncHost({ machineName, hostDeviceId, siteId, projects, active
       };
       const summary = proj.chatSummaries.get(sid);
       if (summary) summary.updatedAt = ts;
+    },
+    emitInvalidation(projectId) {
+      for (const ws of sockets) {
+        sendDelayed(ws, {
+          type: "invalidation_batch",
+          projectId,
+          payload: {
+            projectId,
+            events: [{ kind: "lanes_changed" }, { kind: "work_sessions_changed" }],
+            emittedAt: new Date().toISOString(),
+          },
+        });
+      }
     },
     close() {
       for (const sock of sockets) {
@@ -1168,6 +1196,8 @@ async function seedBrowserState(cdp, origin, jwt, { wsPort1, wsPort2, openBindin
         };
       });
 
+      localStorage.setItem("ade.announcements.lastShownAt.v1", String(Date.now()));
+      localStorage.setItem("ade.announcements.lastAfterUpdateAt.v1", String(Date.now()));
       localStorage.setItem("ade-web:workspace:v1:user_fixture_001", JSON.stringify({
         version: 1,
         openBindings: ${JSON.stringify(openBindings)},
@@ -1199,6 +1229,64 @@ async function installBenchInstrumentation(cdp) {
         if (el.getAttribute("aria-hidden") === "true") return false;
         return true;
       };
+      const isVisibleEl = (el) => {
+        if (!el || !el.isConnected) return false;
+        const cs = getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const hasDisplayedMarker = (surface, marker) => {
+        const walker = document.createTreeWalker(surface, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          if ((node.nodeValue || "").includes(marker) && isVisibleEl(node.parentElement)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      const findUnobstructedComposer = (surface) => {
+        const candidates = [...surface.querySelectorAll('textarea, [contenteditable="true"]')];
+        for (const el of candidates) {
+          if (!isVisibleEl(el)) continue;
+          if (el.disabled || el.readOnly || el.getAttribute("aria-disabled") === "true") continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 20 || r.height < 12) continue;
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const hit = document.elementFromPoint(cx, cy);
+          if (hit && (el === hit || el.contains(hit) || hit.contains(el))) {
+            return el;
+          }
+        }
+        return null;
+      };
+      const readComposerValue = (el) => (
+        el.tagName === "TEXTAREA" || el.tagName === "INPUT"
+          ? String(el.value ?? "")
+          : String(el.textContent ?? "")
+      );
+      const setComposerValueReal = (el, nextValue) => {
+        el.focus();
+        if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+          const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+          if (setter) setter.call(el, nextValue);
+          else el.value = nextValue;
+          el.dispatchEvent(new InputEvent("input", { bubbles: true, data: nextValue, inputType: "insertText" }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        } else {
+          el.textContent = nextValue;
+          el.dispatchEvent(new InputEvent("input", { bubbles: true, data: nextValue, inputType: "insertText" }));
+        }
+      };
+      window.__longTasks = [];
+      try {
+        new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) window.__longTasks.push({ start: e.startTime, dur: e.duration });
+        }).observe({ entryTypes: ["longtask"] });
+      } catch {}
       window.__switchBench = {
         mutationCount: 0,
         veilSeen: false,
@@ -1232,21 +1320,26 @@ async function installBenchInstrumentation(cdp) {
           }));
         },
         /**
-         * Clicks the project tab in TopBar and waits in-page via rAF + MutationObserver
-         * for REAL usable content of the target project:
-         *  - target project surface visible (not parked/hidden)
-         *  - NO project-transition-veil covering the workspace
-         *  - target project's unique chat transcript marker text visible inside the active surface
-         *  - composer textarea/contenteditable present & enabled inside the active surface
+         * Clicks the project tab in TopBar and measures BOTH:
+         *  - prelimRenderMs: preliminary DOM presence (surface.textContent + any composer element)
+         *  - clickToEditableMs: strict click-to-editable verified on the measured paint frame:
+         *      * target surface active & visible, NO project-transition-veil
+         *      * displayed transcript marker visible in layout (TreeWalker + computed style + non-zero rect)
+         *      * active chat composer visible, enabled, unobstructed (elementFromPoint), focused,
+         *        and verified accepting real input (probe char written via InputEvent & restored)
+         *      * all conditions re-checked on the measured rAF frame itself
          */
         async clickTabAndMeasure(displayName, bindingKey, expectedMarker, timeoutMs = 15000) {
           const prevSurfaceId = this.surfaceIdFor(bindingKey);
           const tabs = [...document.querySelectorAll('.ade-shell-project-tab')];
           const tab = tabs.find((el) => (el.getAttribute('title') || el.textContent || '').trim().includes(displayName));
           if (!tab) throw new Error('Tab not found: ' + displayName + ' (available: ' + tabs.map((t) => t.getAttribute('title')).join(', ') + ')');
+          tab.scrollIntoView({ inline: "center", block: "nearest" });
 
           this.startObserve();
           const t0 = performance.now();
+          let prelimRenderMs = null;
+          let inputProbeVerified = false;
           tab.click();
 
           return await new Promise((resolve, reject) => {
@@ -1257,39 +1350,146 @@ async function installBenchInstrumentation(cdp) {
               if (veil) this.veilSeen = true;
               const surface = document.querySelector('[data-project-binding-key="' + CSS.escape(bindingKey) + '"]');
               if (!veil && surface && isVisibleSurface(surface)) {
-                const text = surface.textContent || "";
-                const hasMarker = text.includes(expectedMarker);
-                const composer = surface.querySelector('textarea, [contenteditable="true"]');
-                if (hasMarker && composer) {
-                  // Wait one paint frame so the browser actually commits the visible frame!
-                  requestAnimationFrame(() => {
-                    if (done) return;
-                    done = true;
-                    const usableMs = performance.now() - t0;
-                    const newSurfaceId = getSurfaceId(surface);
-                    const stats = this.stopObserve();
-                    resolve({
-                      usableMs: Number(usableMs.toFixed(2)),
-                      veilSeen: stats.veilSeen,
-                      domMutations: stats.mutationCount,
-                      surfaceRemounted: prevSurfaceId === null || newSurfaceId !== prevSurfaceId,
-                      prevSurfaceId,
-                      newSurfaceId,
+                if (prelimRenderMs === null) {
+                  const text = surface.textContent || "";
+                  if (text.includes(expectedMarker) && surface.querySelector('textarea, [contenteditable="true"]')) {
+                    prelimRenderMs = Number((performance.now() - t0).toFixed(2));
+                  }
+                }
+                const markerDisplayed = hasDisplayedMarker(surface, expectedMarker);
+                const composer = markerDisplayed ? findUnobstructedComposer(surface) : null;
+                if (markerDisplayed && composer) {
+                  if (!inputProbeVerified) {
+                    const beforeVal = readComposerValue(composer);
+                    const probeVal = beforeVal + "x";
+                    setComposerValueReal(composer, probeVal);
+                    const focused = document.activeElement === composer || composer.contains(document.activeElement);
+                    const accepted = readComposerValue(composer) === probeVal;
+                    setComposerValueReal(composer, beforeVal);
+                    inputProbeVerified = focused && accepted;
+                  }
+                  if (inputProbeVerified) {
+                    // Wait one paint frame, then RE-CHECK target, no veil, displayed marker,
+                    // unobstructed enabled focused composer on the measured frame itself.
+                    requestAnimationFrame(() => {
+                      if (done) return;
+                      const veilNow = document.querySelector('[data-testid="project-transition-veil"]');
+                      if (veilNow) this.veilSeen = true;
+                      const surfaceNow = document.querySelector('[data-project-binding-key="' + CSS.escape(bindingKey) + '"]');
+                      const composerNow = surfaceNow && isVisibleSurface(surfaceNow) ? findUnobstructedComposer(surfaceNow) : null;
+                      const markerNow = surfaceNow && isVisibleSurface(surfaceNow) ? hasDisplayedMarker(surfaceNow, expectedMarker) : false;
+                      const focusedNow = Boolean(composerNow && (document.activeElement === composerNow || composerNow.contains(document.activeElement)));
+                      if (!veilNow && surfaceNow && isVisibleSurface(surfaceNow) && markerNow && composerNow && focusedNow) {
+                        done = true;
+                        const clickToEditableMs = performance.now() - t0;
+                        const newSurfaceId = getSurfaceId(surfaceNow);
+                        const stats = this.stopObserve();
+                        resolve({
+                          prelimRenderMs: prelimRenderMs ?? Number(clickToEditableMs.toFixed(2)),
+                          clickToEditableMs: Number(clickToEditableMs.toFixed(2)),
+                          usableMs: Number(clickToEditableMs.toFixed(2)),
+                          inputProbeVerified: true,
+                          veilSeen: stats.veilSeen,
+                          domMutations: stats.mutationCount,
+                          surfaceRemounted: prevSurfaceId === null || newSurfaceId !== prevSurfaceId,
+                          prevSurfaceId,
+                          newSurfaceId,
+                        });
+                        return;
+                      }
+                      requestAnimationFrame(check);
                     });
-                  });
-                  return;
+                    return;
+                  }
                 }
               }
               if (performance.now() - t0 > timeoutMs) {
                 done = true;
                 const stats = this.stopObserve();
-                reject(new Error('Timed out waiting for usable content of ' + displayName + ' (' + expectedMarker + ')'));
+                reject(new Error('Timed out waiting for editable content of ' + displayName + ' (' + expectedMarker + ')'));
                 return;
               }
               requestAnimationFrame(check);
             };
             requestAnimationFrame(check);
           });
+        },
+        setActiveDraft(bindingKey, text) {
+          const surface = document.querySelector('[data-project-binding-key="' + CSS.escape(bindingKey) + '"]');
+          if (!surface || !isVisibleSurface(surface)) throw new Error("Surface not visible for draft: " + bindingKey);
+          const composer = findUnobstructedComposer(surface);
+          if (!composer) throw new Error("Composer not unobstructed/enabled for draft: " + bindingKey);
+          setComposerValueReal(composer, text);
+          return readComposerValue(composer);
+        },
+        readActiveDraft(bindingKey) {
+          const surface = document.querySelector('[data-project-binding-key="' + CSS.escape(bindingKey) + '"]');
+          if (!surface || !isVisibleSurface(surface)) return null;
+          const composer = findUnobstructedComposer(surface);
+          return composer ? readComposerValue(composer) : null;
+        },
+        async openColdAndMeasure(displayName, bindingKey, sessionId, expectedMarker, timeoutMs = 12000) {
+          const tabs = [...document.querySelectorAll('.ade-shell-project-tab')];
+          const tab = tabs.find((el) => (el.getAttribute('title') || el.textContent || '').trim().includes(displayName));
+          if (!tab) throw new Error('Tab not found: ' + displayName);
+          tab.scrollIntoView({ inline: "center", block: "nearest" });
+          const beforeKeys = [...document.querySelectorAll('[data-project-binding-key]')].map((el) => el.getAttribute('data-project-binding-key'));
+          window.__longTasks = [];
+          const t0 = performance.now();
+          let surfaceMountedMs = null, evictedMs = null, chatRowVisibleMs = null, clickToEditableMs = null;
+          let staleContentSeen = false;
+          let rowClicked = false;
+          tab.click();
+          while (performance.now() - t0 < timeoutMs) {
+            const now = performance.now() - t0;
+            const veil = document.querySelector('[data-testid="project-transition-veil"]');
+            const curKeys = [...document.querySelectorAll('[data-project-binding-key]')].map((el) => el.getAttribute('data-project-binding-key'));
+            const surface = document.querySelector('[data-project-binding-key="' + CSS.escape(bindingKey) + '"]');
+            if (surface && isVisibleSurface(surface) && surfaceMountedMs == null) {
+              surfaceMountedMs = now;
+              const txt = surface.textContent || "";
+              if (/TRANSCRIPT_MARKER_/.test(txt) && !txt.includes(expectedMarker)) staleContentSeen = true;
+            }
+            if (evictedMs == null && beforeKeys.some((k) => !curKeys.includes(k))) evictedMs = now;
+            if (!veil && surface && isVisibleSurface(surface)) {
+              const row = surface.querySelector('[data-session-row][data-session-id="' + CSS.escape(sessionId) + '"]')
+                || surface.querySelector('[data-session-id="' + CSS.escape(sessionId) + '"]');
+              if (row && isVisibleEl(row)) {
+                if (chatRowVisibleMs == null) chatRowVisibleMs = now;
+                if (!rowClicked) {
+                  const target = row.querySelector('[role="button"], button') || row;
+                  target.click();
+                  rowClicked = true;
+                }
+              }
+              if (rowClicked && hasDisplayedMarker(surface, expectedMarker)) {
+                const composer = findUnobstructedComposer(surface);
+                if (composer) {
+                  const beforeVal = readComposerValue(composer);
+                  setComposerValueReal(composer, beforeVal + "x");
+                  const ok = (document.activeElement === composer || composer.contains(document.activeElement))
+                    && readComposerValue(composer) === beforeVal + "x";
+                  setComposerValueReal(composer, beforeVal);
+                  if (ok) {
+                    clickToEditableMs = performance.now() - t0;
+                    break;
+                  }
+                }
+              }
+            }
+            await new Promise((r) => requestAnimationFrame(r));
+          }
+          const longTasks = window.__longTasks.filter((t) => t.start >= t0);
+          return {
+            ok: clickToEditableMs != null,
+            surfaceMountedMs: surfaceMountedMs == null ? null : Number(surfaceMountedMs.toFixed(1)),
+            evictedMs: evictedMs == null ? null : Number(evictedMs.toFixed(1)),
+            chatRowVisibleMs: chatRowVisibleMs == null ? null : Number(chatRowVisibleMs.toFixed(1)),
+            clickToEditableMs: clickToEditableMs == null ? null : Number(clickToEditableMs.toFixed(1)),
+            staleContentSeen,
+            longTaskMaxMs: Number((longTasks.length ? Math.max(...longTasks.map((t) => t.dur)) : 0).toFixed(1)),
+            longTaskSumMs: Number(longTasks.reduce((a, b) => a + b.dur, 0).toFixed(1)),
+          };
         },
         async openChatRow(sessionId, expectedMarker, timeoutMs = 10000) {
           const t0 = performance.now();
@@ -1340,18 +1540,38 @@ async function waitHostQuiet(hosts, quietMs = 180, maxWaitMs = 4000) {
   return Number((performance.now() - start).toFixed(1));
 }
 
+async function getPerfSnapshot(cdp) {
+  const { metrics } = await cdp.send("Performance.getMetrics");
+  const map = Object.fromEntries(metrics.map((m) => [m.name, m.value]));
+  return {
+    scriptMs: (map.ScriptDuration || 0) * 1000,
+    layoutMs: (map.LayoutDuration || 0) * 1000,
+    heapMB: (map.JSHeapUsedSize || 0) / (1024 * 1024),
+    nodes: map.Nodes || 0,
+  };
+}
+
 async function main() {
   const projA = makeProjectFixture({ id: "proj-a", displayName: "Alpha App", rootPath: "/Users/fixture/alpha-app", repoName: "alpha-app", tag: "ALPHA" });
   const projB = makeProjectFixture({ id: "proj-b", displayName: "Beta Service", rootPath: "/Users/fixture/beta-service", repoName: "beta-service", tag: "BETA" });
-  const projC = makeProjectFixture({ id: "proj-c", displayName: "Gamma Core", rootPath: "/Users/fixture/gamma-core", repoName: "gamma-core", tag: "GAMMA" });
-  const projD = makeProjectFixture({ id: "proj-d", displayName: "Delta CLI", rootPath: "/Users/fixture/delta-cli", repoName: "delta-cli", tag: "DELTA" });
   const projX = makeProjectFixture({ id: "proj-x", displayName: "Cloud Repo", rootPath: "/home/runner/cloud-repo", repoName: "cloud-repo", tag: "CLOUDX" });
+  // Same checkout rootPath on TWO different machines to prove zero path/store/draft/host collision
+  const projSharedM1 = makeProjectFixture({ id: "proj-shared-m1", displayName: "Shared M1", rootPath: "/Users/fixture/shared-monorepo", repoName: "shared-path-m1", tag: "SHARED_M1" });
+  const projSharedM2 = makeProjectFixture({ id: "proj-shared-m2", displayName: "Shared M2", rootPath: "/Users/fixture/shared-monorepo", repoName: "shared-path-m2", tag: "SHARED_M2" });
+
+  const coldM1 = [];
+  const coldM2 = [];
+  for (let i = 1; i <= COLD_SAMPLES; i += 1) {
+    const nn = String(i).padStart(2, "0");
+    coldM1.push(makeProjectFixture({ id: `cold-m1-${nn}`, displayName: `Studio Cold ${nn}`, rootPath: `/Users/fixture/cold-m1-${nn}`, repoName: `cold-m1-${nn}`, tag: `CM1_${nn}` }));
+    coldM2.push(makeProjectFixture({ id: `cold-m2-${nn}`, displayName: `Cloud Cold ${nn}`, rootPath: `/home/runner/cold-m2-${nn}`, repoName: `cold-m2-${nn}`, tag: `CM2_${nn}` }));
+  }
 
   const host1 = startFakeSyncHost({
     machineName: "Studio Mac",
     hostDeviceId: "host-device-1",
     siteId: "host-site-1",
-    projects: [projB, projA, projC, projD],
+    projects: [projB, projA, projSharedM1, ...coldM1],
     activeProjectId: "proj-b",
     rttMs: RTT_MS,
     bwMBps: BW_MBPS,
@@ -1360,7 +1580,7 @@ async function main() {
     machineName: "Cloud Runner",
     hostDeviceId: "host-device-2",
     siteId: "host-site-2",
-    projects: [projX],
+    projects: [projX, projSharedM2, ...coldM2],
     activeProjectId: "proj-x",
     rttMs: RTT_MS,
     bwMBps: BW_MBPS,
@@ -1385,7 +1605,7 @@ async function main() {
       lastSeenAt: new Date().toISOString(),
     },
   ];
-  const accountProjects = [projB, projA, projC, projD, projX].map((p) => ({
+  const accountProjects = [projB, projA, projX, projSharedM1, projSharedM2, ...coldM1, ...coldM2].map((p) => ({
     id: `ap-${p.id}`,
     name: p.displayName,
     displayName: p.displayName,
@@ -1411,8 +1631,10 @@ async function main() {
   const bindingB = makeBinding("env-machine-1", "Studio Mac", projB);
   const bindingA = makeBinding("env-machine-1", "Studio Mac", projA);
   const bindingX = makeBinding("env-machine-2", "Cloud Runner", projX);
-  const bindingC = makeBinding("env-machine-1", "Studio Mac", projC);
-  const bindingD = makeBinding("env-machine-1", "Studio Mac", projD);
+  const bindingSharedM1 = makeBinding("env-machine-1", "Studio Mac", projSharedM1);
+  const bindingSharedM2 = makeBinding("env-machine-2", "Cloud Runner", projSharedM2);
+  const coldM1Bindings = coldM1.map((p) => makeBinding("env-machine-1", "Studio Mac", p));
+  const coldM2Bindings = coldM2.map((p) => makeBinding("env-machine-2", "Cloud Runner", p));
 
   const chromeBin = resolveChromeBinary();
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-web-switch-bench-"));
@@ -1438,7 +1660,7 @@ async function main() {
     await seedBrowserState(cdp, origin, jwt, {
       wsPort1: host1.port,
       wsPort2: host2.port,
-      openBindings: [bindingB, bindingA, bindingX, bindingC, bindingD],
+      openBindings: [bindingB, bindingA, bindingX, bindingSharedM1, bindingSharedM2, ...coldM1Bindings, ...coldM2Bindings],
       activeBindingKey: bindingB.key,
     });
 
@@ -1497,26 +1719,31 @@ async function main() {
     const sameMachineSamples = [];
     for (let cycle = 1; cycle <= CYCLES; cycle += 1) {
       for (const step of [
-        { label: "B->A", name: "Alpha App", key: bindingA.key, marker: "TRANSCRIPT_MARKER_ALPHA_READY" },
-        { label: "A->B", name: "Beta Service", key: bindingB.key, marker: "TRANSCRIPT_MARKER_BETA_READY" },
+        { label: "B->A", name: "Alpha App", key: bindingA.key, projectId: "proj-a", marker: "TRANSCRIPT_MARKER_ALPHA_READY" },
+        { label: "A->B", name: "Beta Service", key: bindingB.key, projectId: "proj-b", marker: "TRANSCRIPT_MARKER_BETA_READY" },
       ]) {
         host1.metrics.resetWindow();
+        host2.metrics.resetWindow();
         const tClick = performance.now();
         const result = await evalJs(
           cdp,
           `window.__switchBench.clickTabAndMeasure(${JSON.stringify(step.name)}, ${JSON.stringify(step.key)}, ${JSON.stringify(step.marker)})`,
         );
         const quietAfterClickMs = await waitHostQuiet([host1], 180, 3000);
-        const settledMs = Number(Math.max(result.usableMs, performance.now() - tClick - 180).toFixed(1));
+        const settledMs = Number(Math.max(result.clickToEditableMs, performance.now() - tClick - 180).toFixed(1));
         const work = host1.metrics.snapshotWindow();
+        const wrongHostWork = host2.metrics.snapshotWindow();
         sameMachineSamples.push({
           cycle,
           direction: step.label,
-          usableMs: result.usableMs,
+          prelimRenderMs: result.prelimRenderMs,
+          clickToEditableMs: result.clickToEditableMs,
+          usableMs: result.clickToEditableMs,
           settledMs,
           veilSeen: result.veilSeen,
           surfaceRemounted: result.surfaceRemounted,
           domMutations: result.domMutations,
+          wrongHostCommands: wrongHostWork.commandCount,
           ...work,
           quietAfterClickMs,
         });
@@ -1527,8 +1754,8 @@ async function main() {
     const crossMachineSamples = [];
     for (let cycle = 1; cycle <= CYCLES; cycle += 1) {
       for (const step of [
-        { label: "M1:B->M2:X", name: "Cloud Repo", key: bindingX.key, marker: "TRANSCRIPT_MARKER_CLOUDX_READY" },
-        { label: "M2:X->M1:B", name: "Beta Service", key: bindingB.key, marker: "TRANSCRIPT_MARKER_BETA_READY" },
+        { label: "M1:B->M2:X", name: "Cloud Repo", key: bindingX.key, host: "Cloud Runner", marker: "TRANSCRIPT_MARKER_CLOUDX_READY" },
+        { label: "M2:X->M1:B", name: "Beta Service", key: bindingB.key, host: "Studio Mac", marker: "TRANSCRIPT_MARKER_BETA_READY" },
       ]) {
         host1.metrics.resetWindow();
         host2.metrics.resetWindow();
@@ -1538,17 +1765,21 @@ async function main() {
           `window.__switchBench.clickTabAndMeasure(${JSON.stringify(step.name)}, ${JSON.stringify(step.key)}, ${JSON.stringify(step.marker)})`,
         );
         await waitHostQuiet(allHosts, 180, 3000);
-        const settledMs = Number(Math.max(result.usableMs, performance.now() - tClick - 180).toFixed(1));
+        const settledMs = Number(Math.max(result.clickToEditableMs, performance.now() - tClick - 180).toFixed(1));
         const w1 = host1.metrics.snapshotWindow();
         const w2 = host2.metrics.snapshotWindow();
+        const wrongHostCommands = step.host === "Cloud Runner" ? w1.commandCount : w2.commandCount;
         crossMachineSamples.push({
           cycle,
           direction: step.label,
-          usableMs: result.usableMs,
+          prelimRenderMs: result.prelimRenderMs,
+          clickToEditableMs: result.clickToEditableMs,
+          usableMs: result.clickToEditableMs,
           settledMs,
           veilSeen: result.veilSeen,
           surfaceRemounted: result.surfaceRemounted,
           domMutations: result.domMutations,
+          wrongHostCommands,
           commandCount: w1.commandCount + w2.commandCount,
           projectSwitches: w1.projectSwitches + w2.projectSwitches,
           chatSubscribes: w1.chatSubscribes + w2.chatSubscribes,
@@ -1557,9 +1788,14 @@ async function main() {
       }
     }
 
-    // ---------- Scenario 3: Stale-data convergence (same-machine parked B updated while on A) ----------
+    // ---------- Scenario 3: Stale-data convergence + Persisted Draft Correctness ----------
     await evalJs(cdp, `window.__switchBench.clickTabAndMeasure("Alpha App", "${bindingA.key}", "TRANSCRIPT_MARKER_ALPHA_READY")`);
     await waitHostQuiet([host1], 200);
+
+    // Type a real draft in Alpha, switch to Beta, verify no bleed, type Beta draft, verify persistence both ways
+    const draftA = `DRAFT_ALPHA_${Date.now()}`;
+    const draftB = `DRAFT_BETA_${Date.now()}`;
+    await evalJs(cdp, `window.__switchBench.setActiveDraft(${JSON.stringify(bindingA.key)}, ${JSON.stringify(draftA)})`);
     const liveMarker = `PARKED_UPDATE_CONVERGED_${Date.now()}`;
     host1.appendParkedUpdate("proj-b", liveMarker);
     const staleReturnStart = performance.now();
@@ -1567,6 +1803,7 @@ async function main() {
       cdp,
       `window.__switchBench.clickTabAndMeasure("Beta Service", "${bindingB.key}", "TRANSCRIPT_MARKER_BETA_READY")`,
     );
+    const draftSeenOnBAfterA = await evalJs(cdp, `window.__switchBench.readActiveDraft(${JSON.stringify(bindingB.key)})`);
     const converged = await waitForCondition(
       cdp,
       `(() => {
@@ -1577,32 +1814,69 @@ async function main() {
       20,
     );
     const staleConvergenceMs = Number((performance.now() - staleReturnStart).toFixed(1));
+    await evalJs(cdp, `window.__switchBench.setActiveDraft(${JSON.stringify(bindingB.key)}, ${JSON.stringify(draftB)})`);
+    await evalJs(cdp, `window.__switchBench.clickTabAndMeasure("Alpha App", "${bindingA.key}", "TRANSCRIPT_MARKER_ALPHA_READY")`);
+    const draftASurvived = await evalJs(cdp, `window.__switchBench.readActiveDraft(${JSON.stringify(bindingA.key)})`);
+    await evalJs(cdp, `window.__switchBench.setActiveDraft(${JSON.stringify(bindingA.key)}, "")`);
+    await evalJs(cdp, `window.__switchBench.clickTabAndMeasure("Beta Service", "${bindingB.key}", "TRANSCRIPT_MARKER_BETA_READY")`);
+    const draftBSurvived = await evalJs(cdp, `window.__switchBench.readActiveDraft(${JSON.stringify(bindingB.key)})`);
+    await evalJs(cdp, `window.__switchBench.setActiveDraft(${JSON.stringify(bindingB.key)}, "")`);
+    const persistedDraftsOk = draftSeenOnBAfterA === "" && draftASurvived === draftA && draftBSurvived === draftB;
 
-    // ---------- Scenario 4: Mid-switch send & rapid switch cancellation correctness probes ----------
-    // Ensure we start cleanly on B
+    // ---------- Scenario 3b: Hidden-Tab Idle & Invalidation Audit ----------
+    await waitHostQuiet(allHosts, 450);
+    host1.metrics.resetWindow();
+    host2.metrics.resetWindow();
+    await new Promise((r) => setTimeout(r, 1200));
+    const idleParkedCmds = [...host1.metrics.commands, ...host2.metrics.commands]
+      .filter((c) => !(c.host === "Studio Mac" && c.projectId === "proj-b"))
+      .map((c) => `${c.host}:${c.projectId}:${c.action}`);
+    host1.metrics.resetWindow();
+    host2.metrics.resetWindow();
+    host1.emitInvalidation("proj-a");
+    host2.emitInvalidation("proj-x");
+    await new Promise((r) => setTimeout(r, 500));
+    const parkedInvalidationCmds = [...host1.metrics.commands, ...host2.metrics.commands]
+      .filter((c) => !(c.host === "Studio Mac" && c.projectId === "proj-b"))
+      .map((c) => `${c.host}:${c.projectId}:${c.action}`);
+
+    // ---------- Scenario 4: Mid-switch send (with host acceptance timing) & Rapid Switch Cancellation ----------
     await waitHostQuiet([host1], 200);
     host1.metrics.messagesSentByProject.clear();
+    host1.metrics.sendEvents.length = 0;
     const midSwitchMarker = `MID_SWITCH_SEND_${Date.now()}`;
+    const midSwitchClickStart = performance.now();
     const midSwitchSend = await evalJs(cdp, `
       (async () => {
         const tabs = [...document.querySelectorAll('.ade-shell-project-tab')];
         const tabA = tabs.find((el) => (el.getAttribute('title') || el.textContent || '').includes('Alpha App'));
         if (!tabA) return { ok: false, error: 'Alpha App tab missing' };
+        tabA.scrollIntoView({ inline: "center", block: "nearest" });
+        const tClick = performance.now();
         tabA.click();
         // Wait 5ms (well inside the ${RTT_MS}ms RTT switch window!) and fire a pinned send to Project A
         await new Promise((r) => setTimeout(r, 5));
+        const tSend = performance.now();
         try {
           const res = await window.ade.agentChat.send(
             { sessionId: "proj-a-chat-1", prompt: ${JSON.stringify(midSwitchMarker)}, text: ${JSON.stringify(midSwitchMarker)} },
             ${JSON.stringify(bindingA)},
           );
-          return { ok: true, res };
+          const tRes = performance.now();
+          return {
+            ok: true,
+            res,
+            clickToResultMs: Number((tRes - tClick).toFixed(1)),
+            sendToResultMs: Number((tRes - tSend).toFixed(1)),
+          };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
       })()
     `);
     await waitHostQuiet([host1], 200);
+    const sendEv = host1.metrics.sendEvents.find((e) => e.text === midSwitchMarker) ?? null;
+    const clickToHostAcceptMs = sendEv ? Number((sendEv.acceptedAtMs - midSwitchClickStart).toFixed(1)) : null;
     const midSwitchLandedOnA = (host1.metrics.messagesSentByProject.get("proj-a") ?? []).includes(midSwitchMarker);
     const midSwitchLeakedToB = (host1.metrics.messagesSentByProject.get("proj-b") ?? []).includes(midSwitchMarker);
 
@@ -1629,31 +1903,88 @@ async function main() {
         };
       })()
     `);
-
     const rapidCancelHostProjectId = host1.activeProjectId;
 
-    // ---------- Scenario 5: Cold project opens (C & D) + bounded DOM surfaces + JS heap ----------
-    const coldOpens = [];
-    for (const coldTarget of [
-      { name: "Gamma Core", key: bindingC.key, sessionId: "proj-c-chat-1", marker: "TRANSCRIPT_MARKER_GAMMA_READY" },
-      { name: "Delta CLI", key: bindingD.key, sessionId: "proj-d-chat-1", marker: "TRANSCRIPT_MARKER_DELTA_READY" },
-    ]) {
+    // ---------- Scenario 4b: Same Path, Different Machines Isolation ----------
+    host1.metrics.resetWindow();
+    host2.metrics.resetWindow();
+    const sharedM1Open = await evalJs(cdp, `window.__switchBench.openColdAndMeasure("Shared M1", ${JSON.stringify(bindingSharedM1.key)}, "proj-shared-m1-chat-1", "TRANSCRIPT_MARKER_SHARED_M1_READY")`);
+    await waitHostQuiet(allHosts, 200);
+    await evalJs(cdp, `window.__switchBench.setActiveDraft(${JSON.stringify(bindingSharedM1.key)}, "SHARED_M1_DRAFT")`);
+    const sharedM2Open = await evalJs(cdp, `window.__switchBench.openColdAndMeasure("Shared M2", ${JSON.stringify(bindingSharedM2.key)}, "proj-shared-m2-chat-1", "TRANSCRIPT_MARKER_SHARED_M2_READY")`);
+    await waitHostQuiet(allHosts, 450);
+    const sharedM2Draft = await evalJs(cdp, `window.__switchBench.readActiveDraft(${JSON.stringify(bindingSharedM2.key)})`);
+    await evalJs(cdp, `window.__switchBench.setActiveDraft(${JSON.stringify(bindingSharedM2.key)}, "SHARED_M2_DRAFT")`);
+    await waitHostQuiet(allHosts, 250);
+    host1.metrics.resetWindow();
+    host2.metrics.resetWindow();
+    const sharedBackToM1 = await evalJs(cdp, `window.__switchBench.clickTabAndMeasure("Shared M1", ${JSON.stringify(bindingSharedM1.key)}, "TRANSCRIPT_MARKER_SHARED_M1_READY")`);
+    const sharedM1DraftSurvived = await evalJs(cdp, `window.__switchBench.readActiveDraft(${JSON.stringify(bindingSharedM1.key)})`);
+    await waitHostQuiet(allHosts, 250);
+    const sharedWrongHostCmds = [
+      ...host2.metrics.commands.filter((c) => c.projectId === "proj-shared-m1"),
+      ...host1.metrics.commands.filter((c) => c.projectId === "proj-shared-m2"),
+      ...host2.metrics.commands,
+    ].map((c) => `${c.host}:${c.projectId}:${c.action}`);
+    await evalJs(cdp, `window.__switchBench.setActiveDraft(${JSON.stringify(bindingSharedM1.key)}, "")`);
+    const samePathDifferentMachinesDetails = {
+      sharedM1OpenOk: sharedM1Open.ok,
+      sharedM2OpenOk: sharedM2Open.ok,
+      sharedM2Draft,
+      sharedM1DraftSurvived,
+      sharedWrongHostCmds,
+      sharedBackToM1Editable: sharedBackToM1.inputProbeVerified,
+    };
+    const samePathDifferentMachinesOk = Boolean(
+      sharedM1Open.ok
+      && sharedM2Open.ok
+      && sharedM2Draft === ""
+      && sharedM1DraftSurvived === "SHARED_M1_DRAFT"
+      && sharedWrongHostCmds.length === 0
+      && sharedBackToM1.inputProbeVerified,
+    );
+
+    // ---------- Scenario 5: 10x Paired Cold Opens at Warm Cap + Bounds & Memory ----------
+    const coldSameMachine = [];
+    for (let i = 0; i < coldM1.length; i += 1) {
+      const p = coldM1[i];
+      const b = coldM1Bindings[i];
       host1.metrics.resetWindow();
-      const t0 = performance.now();
-      await evalJs(cdp, `(() => {
-        const tab = [...document.querySelectorAll('.ade-shell-project-tab')].find((el) => (el.getAttribute('title') || el.textContent || '').includes(${JSON.stringify(coldTarget.name)}));
-        if (!tab) throw new Error('Tab missing: ' + ${JSON.stringify(coldTarget.name)});
-        tab.click();
-      })()`);
-      const ok = await evalJs(cdp, `window.__switchBench.openChatRow(${JSON.stringify(coldTarget.sessionId)}, ${JSON.stringify(coldTarget.marker)})`);
-      const elapsedMs = Number((performance.now() - t0).toFixed(1));
-      await waitHostQuiet([host1], 200);
-      coldOpens.push({
-        name: coldTarget.name,
-        ok,
-        elapsedMs,
-        work: host1.metrics.snapshotWindow(),
-        mountedSurfaces: await evalJs(cdp, `window.__switchBench.mountedSurfaceKeys()`),
+      host2.metrics.resetWindow();
+      const perfBefore = await getPerfSnapshot(cdp);
+      const res = await evalJs(cdp, `window.__switchBench.openColdAndMeasure(${JSON.stringify(p.displayName)}, ${JSON.stringify(b.key)}, ${JSON.stringify(`${p.id}-chat-1`)}, ${JSON.stringify(`TRANSCRIPT_MARKER_${p.tag}_READY`)})`);
+      await waitHostQuiet(allHosts, 180, 3000);
+      const perfAfter = await getPerfSnapshot(cdp);
+      const allCmds = [...host1.metrics.commands, ...host2.metrics.commands];
+      const foreignCmds = allCmds.filter((c) => c.host !== "Studio Mac" || c.projectId !== p.id);
+      coldSameMachine.push({
+        name: p.displayName,
+        ...res,
+        scriptMs: Number((perfAfter.scriptMs - perfBefore.scriptMs).toFixed(1)),
+        totalCmds: allCmds.length,
+        foreignCmdCount: foreignCmds.length,
+        foreignCmds: foreignCmds.map((c) => `${c.host}:${c.projectId}:${c.action}`),
+      });
+    }
+    const coldCrossMachine = [];
+    for (let i = 0; i < coldM2.length; i += 1) {
+      const p = coldM2[i];
+      const b = coldM2Bindings[i];
+      host1.metrics.resetWindow();
+      host2.metrics.resetWindow();
+      const perfBefore = await getPerfSnapshot(cdp);
+      const res = await evalJs(cdp, `window.__switchBench.openColdAndMeasure(${JSON.stringify(p.displayName)}, ${JSON.stringify(b.key)}, ${JSON.stringify(`${p.id}-chat-1`)}, ${JSON.stringify(`TRANSCRIPT_MARKER_${p.tag}_READY`)})`);
+      await waitHostQuiet(allHosts, 180, 3000);
+      const perfAfter = await getPerfSnapshot(cdp);
+      const allCmds = [...host1.metrics.commands, ...host2.metrics.commands];
+      const foreignCmds = allCmds.filter((c) => c.host !== "Cloud Runner" || c.projectId !== p.id);
+      coldCrossMachine.push({
+        name: p.displayName,
+        ...res,
+        scriptMs: Number((perfAfter.scriptMs - perfBefore.scriptMs).toFixed(1)),
+        totalCmds: allCmds.length,
+        foreignCmdCount: foreignCmds.length,
+        foreignCmds: foreignCmds.map((c) => `${c.host}:${c.projectId}:${c.action}`),
       });
     }
 
@@ -1662,21 +1993,48 @@ async function main() {
     const domNodes = perfMetrics.metrics.find((m) => m.name === "Nodes")?.value ?? 0;
     const finalMountedSurfaces = await evalJs(cdp, `window.__switchBench.mountedSurfaceKeys()`);
 
+    // ---------- Scenario 6: Account Sign-Out / Surface Unmount Isolation ----------
+    await evalJs(cdp, `(async () => { await window.ade?.account?.signOut?.(); })()`);
+    const signedOutCleared = await waitForCondition(
+      cdp,
+      `document.querySelectorAll('[data-project-binding-key]').length === 0`,
+      5_000,
+      25,
+    );
+    const surfacesAfterSignOut = await evalJs(cdp, `document.querySelectorAll('[data-project-binding-key]').length`);
+
+    const summarizeCold = (arr) => ({
+      samples: arr.length,
+      clickToEditableMs: summarize(arr.map((x) => x.clickToEditableMs).filter((v) => v != null)),
+      surfaceMountedMs: summarize(arr.map((x) => x.surfaceMountedMs).filter((v) => v != null)),
+      evictedMs: summarize(arr.map((x) => x.evictedMs).filter((v) => v != null)),
+      scriptMs: summarize(arr.map((x) => x.scriptMs)),
+      longTaskMaxMs: summarize(arr.map((x) => x.longTaskMaxMs)),
+      avgCommands: arr.length ? Number((arr.reduce((a, b) => a + b.totalCmds, 0) / arr.length).toFixed(1)) : 0,
+      totalForeignCommands: arr.reduce((a, b) => a + b.foreignCmdCount, 0),
+      sampleForeignCommands: arr.flatMap((x) => x.foreignCmds).slice(0, 8),
+      staleContentCount: arr.filter((x) => x.staleContentSeen).length,
+    });
+
     const report = {
-      config: { distDir: DIST_DIR, cycles: CYCLES, rttMs: RTT_MS, bwMBps: BW_MBPS },
+      config: { distDir: DIST_DIR, cycles: CYCLES, coldSamples: COLD_SAMPLES, rttMs: RTT_MS, bwMBps: BW_MBPS },
       coldBootstrapOpens: {
         alphaFirstVisitMs: coldAMs,
         alphaFirstVisitWork: coldAWork,
         cloudXFirstVisitMs: coldXMs,
         cloudXFirstVisitWork: coldXWork,
-        additionalColdOpens: coldOpens,
+        sameMachineColdAtCap: summarizeCold(coldSameMachine),
+        crossMachineColdAtCap: summarizeCold(coldCrossMachine),
       },
       sameMachineWarm: {
         switches: sameMachineSamples.length,
-        usableMs: summarize(sameMachineSamples.map((s) => s.usableMs)),
+        prelimRenderMs: summarize(sameMachineSamples.map((s) => s.prelimRenderMs)),
+        clickToEditableMs: summarize(sameMachineSamples.map((s) => s.clickToEditableMs)),
+        usableMs: summarize(sameMachineSamples.map((s) => s.clickToEditableMs)),
         settledMs: summarize(sameMachineSamples.map((s) => s.settledMs)),
         veilSeenCount: sameMachineSamples.filter((s) => s.veilSeen).length,
         remountCount: sameMachineSamples.filter((s) => s.surfaceRemounted).length,
+        wrongHostCommands: sameMachineSamples.reduce((a, s) => a + s.wrongHostCommands, 0),
         avgCommands: Number((sameMachineSamples.reduce((a, s) => a + s.commandCount, 0) / sameMachineSamples.length).toFixed(1)),
         avgProjectSwitches: Number((sameMachineSamples.reduce((a, s) => a + s.projectSwitches, 0) / sameMachineSamples.length).toFixed(2)),
         avgChatSubscribes: Number((sameMachineSamples.reduce((a, s) => a + s.chatSubscribes, 0) / sameMachineSamples.length).toFixed(2)),
@@ -1686,10 +2044,13 @@ async function main() {
       },
       crossMachineWarm: {
         switches: crossMachineSamples.length,
-        usableMs: summarize(crossMachineSamples.map((s) => s.usableMs)),
+        prelimRenderMs: summarize(crossMachineSamples.map((s) => s.prelimRenderMs)),
+        clickToEditableMs: summarize(crossMachineSamples.map((s) => s.clickToEditableMs)),
+        usableMs: summarize(crossMachineSamples.map((s) => s.clickToEditableMs)),
         settledMs: summarize(crossMachineSamples.map((s) => s.settledMs)),
         veilSeenCount: crossMachineSamples.filter((s) => s.veilSeen).length,
         remountCount: crossMachineSamples.filter((s) => s.surfaceRemounted).length,
+        wrongHostCommands: crossMachineSamples.reduce((a, s) => a + s.wrongHostCommands, 0),
         avgCommands: Number((crossMachineSamples.reduce((a, s) => a + s.commandCount, 0) / crossMachineSamples.length).toFixed(1)),
         avgProjectSwitches: Number((crossMachineSamples.reduce((a, s) => a + s.projectSwitches, 0) / crossMachineSamples.length).toFixed(2)),
         avgChatSubscribes: Number((crossMachineSamples.reduce((a, s) => a + s.chatSubscribes, 0) / crossMachineSamples.length).toFixed(2)),
@@ -1697,23 +2058,34 @@ async function main() {
         avgDomMutations: Math.round(crossMachineSamples.reduce((a, s) => a + s.domMutations, 0) / crossMachineSamples.length),
       },
       staleConvergence: {
-        instantPaintMs: staleReturnInstant.usableMs,
+        prelimRenderMs: staleReturnInstant.prelimRenderMs,
+        clickToEditableMs: staleReturnInstant.clickToEditableMs,
         veilSeen: staleReturnInstant.veilSeen,
         remounted: staleReturnInstant.surfaceRemounted,
         converged: converged.ok,
-        convergenceMs: staleConvergenceMs,
+        dataConvergenceMs: staleConvergenceMs,
       },
       correctnessProbes: {
+        persistedDraftsOk,
+        samePathDifferentMachinesOk,
+        samePathDifferentMachinesDetails,
+        sharedWrongHostCmds: sharedWrongHostCmds.length,
+        idleParkedCommands: idleParkedCmds,
+        parkedInvalidationCommands: parkedInvalidationCmds,
         midSwitchSendOk: midSwitchSend.ok && midSwitchLandedOnA && !midSwitchLeakedToB,
         midSwitchSendError: midSwitchSend.error ?? null,
+        midSwitchClickToHostAcceptMs: clickToHostAcceptMs,
+        midSwitchClickToResultMs: midSwitchSend.clickToResultMs ?? null,
+        midSwitchSendToResultMs: midSwitchSend.sendToResultMs ?? null,
         midSwitchLandedOnA,
         midSwitchLeakedToB,
         rapidCancelOk: rapidCancel.ok && rapidCancelState.visibleKeys.length === 1 && rapidCancelState.visibleKeys[0] === bindingA.key && rapidCancelState.hasAlphaMarker && rapidCancelHostProjectId === "proj-a",
         rapidCancelVisibleKeys: rapidCancelState.visibleKeys,
         rapidCancelHostProjectId,
+        accountSignOutUnmountedAllSurfaces: signedOutCleared.ok && surfacesAfterSignOut === 0,
       },
       memoryAndBounds: {
-        mountedSurfaceCountAfter5Projects: finalMountedSurfaces.length,
+        mountedSurfaceCountAtCap: finalMountedSurfaces.length,
         mountedSurfaces: finalMountedSurfaces,
         jsHeapUsedMB: Number((heapBytes / (1024 * 1024)).toFixed(1)),
         domNodes,
@@ -1723,27 +2095,35 @@ async function main() {
     if (JSON_OUTPUT) {
       console.log(JSON.stringify(report, null, 2));
     } else {
-      console.log("=== DAEX Web Project Switching Benchmark ===");
-      console.log(`Config: dist=${DIST_DIR} | cycles=${CYCLES} (${CYCLES * 2} switches/mode) | rtt=${RTT_MS}ms | bw=${BW_MBPS}MB/s`);
+      console.log("=== DAEX Web Project Switching Benchmark (Tightened Audit) ===");
+      console.log(`Config: dist=${DIST_DIR} | cycles=${CYCLES} (${CYCLES * 2} warm/mode) | coldSamples=${COLD_SAMPLES}/mode | rtt=${RTT_MS}ms | bw=${BW_MBPS}MB/s`);
       console.log("\n[1] Same-Machine Warm Switching (Studio Mac: B <-> A)");
-      console.log(`  Click -> Usable:  p50=${report.sameMachineWarm.usableMs.p50}ms  p95=${report.sameMachineWarm.usableMs.p95}ms  max=${report.sameMachineWarm.usableMs.max}ms  mean=${report.sameMachineWarm.usableMs.mean}ms`);
-      console.log(`  Click -> Settled: p50=${report.sameMachineWarm.settledMs.p50}ms  p95=${report.sameMachineWarm.settledMs.p95}ms  max=${report.sameMachineWarm.settledMs.max}ms`);
-      console.log(`  Veil shown: ${report.sameMachineWarm.veilSeenCount}/${report.sameMachineWarm.switches} | Remounts: ${report.sameMachineWarm.remountCount}/${report.sameMachineWarm.switches}`);
+      console.log(`  Prelim render:    p50=${report.sameMachineWarm.prelimRenderMs.p50}ms  p95=${report.sameMachineWarm.prelimRenderMs.p95}ms`);
+      console.log(`  Click->Editable:  p50=${report.sameMachineWarm.clickToEditableMs.p50}ms  p95=${report.sameMachineWarm.clickToEditableMs.p95}ms  max=${report.sameMachineWarm.clickToEditableMs.max}ms  mean=${report.sameMachineWarm.clickToEditableMs.mean}ms`);
+      console.log(`  Click->Settled:   p50=${report.sameMachineWarm.settledMs.p50}ms  p95=${report.sameMachineWarm.settledMs.p95}ms  max=${report.sameMachineWarm.settledMs.max}ms`);
+      console.log(`  Veil: ${report.sameMachineWarm.veilSeenCount}/${report.sameMachineWarm.switches} | Remounts: ${report.sameMachineWarm.remountCount}/${report.sameMachineWarm.switches} | WrongHostCmds: ${report.sameMachineWarm.wrongHostCommands}`);
       console.log(`  Work/switch: cmds=${report.sameMachineWarm.avgCommands}  switches=${report.sameMachineWarm.avgProjectSwitches}  chatSubs=${report.sameMachineWarm.avgChatSubscribes}  bytes=${report.sameMachineWarm.avgBytesFromHost}  domMutations=${report.sameMachineWarm.avgDomMutations}`);
       console.log(`  Action breakdown (last switch):`, JSON.stringify(report.sameMachineWarm.sampleActionBreakdown));
       console.log("\n[2] Cross-Machine Warm Switching (Studio Mac: B <-> Cloud Runner: X)");
-      console.log(`  Click -> Usable:  p50=${report.crossMachineWarm.usableMs.p50}ms  p95=${report.crossMachineWarm.usableMs.p95}ms  max=${report.crossMachineWarm.usableMs.max}ms  mean=${report.crossMachineWarm.usableMs.mean}ms`);
-      console.log(`  Click -> Settled: p50=${report.crossMachineWarm.settledMs.p50}ms  p95=${report.crossMachineWarm.settledMs.p95}ms  max=${report.crossMachineWarm.settledMs.max}ms`);
-      console.log(`  Veil shown: ${report.crossMachineWarm.veilSeenCount}/${report.crossMachineWarm.switches} | Remounts: ${report.crossMachineWarm.remountCount}/${report.crossMachineWarm.switches}`);
+      console.log(`  Prelim render:    p50=${report.crossMachineWarm.prelimRenderMs.p50}ms  p95=${report.crossMachineWarm.prelimRenderMs.p95}ms`);
+      console.log(`  Click->Editable:  p50=${report.crossMachineWarm.clickToEditableMs.p50}ms  p95=${report.crossMachineWarm.clickToEditableMs.p95}ms  max=${report.crossMachineWarm.clickToEditableMs.max}ms  mean=${report.crossMachineWarm.clickToEditableMs.mean}ms`);
+      console.log(`  Click->Settled:   p50=${report.crossMachineWarm.settledMs.p50}ms  p95=${report.crossMachineWarm.settledMs.p95}ms  max=${report.crossMachineWarm.settledMs.max}ms`);
+      console.log(`  Veil: ${report.crossMachineWarm.veilSeenCount}/${report.crossMachineWarm.switches} | Remounts: ${report.crossMachineWarm.remountCount}/${report.crossMachineWarm.switches} | WrongHostCmds: ${report.crossMachineWarm.wrongHostCommands}`);
       console.log(`  Work/switch: cmds=${report.crossMachineWarm.avgCommands}  switches=${report.crossMachineWarm.avgProjectSwitches}  chatSubs=${report.crossMachineWarm.avgChatSubscribes}  bytes=${report.crossMachineWarm.avgBytesFromHost}  domMutations=${report.crossMachineWarm.avgDomMutations}`);
-      console.log("\n[3] Stale-Data Convergence (host updates B while user on A -> return to B)");
-      console.log(`  Instant paint=${report.staleConvergence.instantPaintMs}ms | veil=${report.staleConvergence.veilSeen} | remounted=${report.staleConvergence.remounted} | converged=${report.staleConvergence.converged} in ${report.staleConvergence.convergenceMs}ms`);
-      console.log("\n[4] Correctness Probes (Mid-Switch Send & Rapid Switch Cancellation)");
-      console.log(`  Mid-switch send: ok=${report.correctnessProbes.midSwitchSendOk} (landedOnA=${report.correctnessProbes.midSwitchLandedOnA}, leakedToB=${report.correctnessProbes.midSwitchLeakedToB}${report.correctnessProbes.midSwitchSendError ? `, err=${report.correctnessProbes.midSwitchSendError}` : ""})`);
+      console.log("\n[3] Stale-Data Convergence & Persisted Drafts");
+      console.log(`  Click->Editable=${report.staleConvergence.clickToEditableMs}ms (prelim=${report.staleConvergence.prelimRenderMs}ms) | veil=${report.staleConvergence.veilSeen} | remounted=${report.staleConvergence.remounted} | dataConvergence=${report.staleConvergence.dataConvergenceMs}ms (converged=${report.staleConvergence.converged})`);
+      console.log(`  Persisted drafts A<->B: ok=${report.correctnessProbes.persistedDraftsOk}`);
+      console.log("\n[4] Isolation, Hidden-Tab Audit & Correctness Probes");
+      console.log(`  Hidden-tab idle 1.2s parked cmds: ${report.correctnessProbes.idleParkedCommands.length} (${JSON.stringify(report.correctnessProbes.idleParkedCommands)})`);
+      console.log(`  Hidden-tab parked invalidation cmds: ${report.correctnessProbes.parkedInvalidationCommands.length} (${JSON.stringify(report.correctnessProbes.parkedInvalidationCommands)})`);
+      console.log(`  Same path / different machines: ok=${report.correctnessProbes.samePathDifferentMachinesOk} (wrongHostCmds=${report.correctnessProbes.sharedWrongHostCmds})`);
+      console.log(`  Mid-switch send: ok=${report.correctnessProbes.midSwitchSendOk} (hostAccept=${report.correctnessProbes.midSwitchClickToHostAcceptMs}ms, clickToResult=${report.correctnessProbes.midSwitchClickToResultMs}ms, sendToResult=${report.correctnessProbes.midSwitchSendToResultMs}ms, landedOnA=${report.correctnessProbes.midSwitchLandedOnA}, leakedToB=${report.correctnessProbes.midSwitchLeakedToB}${report.correctnessProbes.midSwitchSendError ? `, err=${report.correctnessProbes.midSwitchSendError}` : ""})`);
       console.log(`  Rapid A->B->A (15ms): ok=${report.correctnessProbes.rapidCancelOk} (visible=${report.correctnessProbes.rapidCancelVisibleKeys.join(",")}, hostActive=${report.correctnessProbes.rapidCancelHostProjectId})`);
-      console.log("\n[5] Cold Opens & Bounded Surfaces / Memory");
-      console.log(`  Cold opens: Alpha=${coldAMs}ms, CloudX=${coldXMs}ms, Gamma=${coldOpens[0]?.elapsedMs}ms, Delta=${coldOpens[1]?.elapsedMs}ms`);
-      console.log(`  Mounted surfaces after 5 open projects: ${report.memoryAndBounds.mountedSurfaceCountAfter5Projects} | JS Heap: ${report.memoryAndBounds.jsHeapUsedMB} MB | DOM nodes: ${report.memoryAndBounds.domNodes}`);
+      console.log(`  Sign-out unmounts all surfaces: ok=${report.correctnessProbes.accountSignOutUnmountedAllSurfaces}`);
+      console.log("\n[5] Paired Cold Opens at Warm Cap & Bounded Memory");
+      console.log(`  Same-Machine Cold (n=${report.coldBootstrapOpens.sameMachineColdAtCap.samples}): Click->Editable p50=${report.coldBootstrapOpens.sameMachineColdAtCap.clickToEditableMs.p50}ms p95=${report.coldBootstrapOpens.sameMachineColdAtCap.clickToEditableMs.p95}ms | surface=${report.coldBootstrapOpens.sameMachineColdAtCap.surfaceMountedMs.p50}ms | script=${report.coldBootstrapOpens.sameMachineColdAtCap.scriptMs.p50}ms | longTaskMax=${report.coldBootstrapOpens.sameMachineColdAtCap.longTaskMaxMs.p50}ms | cmds=${report.coldBootstrapOpens.sameMachineColdAtCap.avgCommands} | foreign=${report.coldBootstrapOpens.sameMachineColdAtCap.totalForeignCommands} | stale=${report.coldBootstrapOpens.sameMachineColdAtCap.staleContentCount}`);
+      console.log(`  Cross-Machine Cold (n=${report.coldBootstrapOpens.crossMachineColdAtCap.samples}): Click->Editable p50=${report.coldBootstrapOpens.crossMachineColdAtCap.clickToEditableMs.p50}ms p95=${report.coldBootstrapOpens.crossMachineColdAtCap.clickToEditableMs.p95}ms | surface=${report.coldBootstrapOpens.crossMachineColdAtCap.surfaceMountedMs.p50}ms | script=${report.coldBootstrapOpens.crossMachineColdAtCap.scriptMs.p50}ms | longTaskMax=${report.coldBootstrapOpens.crossMachineColdAtCap.longTaskMaxMs.p50}ms | cmds=${report.coldBootstrapOpens.crossMachineColdAtCap.avgCommands} | foreign=${report.coldBootstrapOpens.crossMachineColdAtCap.totalForeignCommands} | stale=${report.coldBootstrapOpens.crossMachineColdAtCap.staleContentCount}`);
+      console.log(`  Mounted surfaces at cap: ${report.memoryAndBounds.mountedSurfaceCountAtCap} | JS Heap: ${report.memoryAndBounds.jsHeapUsedMB} MB | DOM nodes: ${report.memoryAndBounds.domNodes}`);
     }
   } finally {
     try { cdp?.close(); } catch {}

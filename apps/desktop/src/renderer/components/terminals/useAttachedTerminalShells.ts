@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
+import { isFreshSince } from "../../lib/parkedFreshness";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { getWorkTerminalShellCount, subscribeWorkTerminalShells } from "./workTerminalShells";
 
 export type AttachedTerminalShells = {
@@ -39,6 +41,7 @@ export function useAttachedTerminalShells(
   { enabled = true, refreshKey = null }: { enabled?: boolean; refreshKey?: unknown } = {},
 ): AttachedTerminalShells {
   const owner = ownerId ?? null;
+  const pageShown = useProjectPageShown();
   const panelCount = useSyncExternalStore(
     subscribeWorkTerminalShells,
     () => getWorkTerminalShellCount(owner),
@@ -49,13 +52,30 @@ export function useAttachedTerminalShells(
   pinRef.current = runtimePin;
   const pinKey = runtimePin?.key ?? null;
   const firstReadRef = useRef<{ chatKey: string; dueAt: number } | null>(null);
+  const lastReadRef = useRef<{ chatKey: string; at: number } | null>(null);
+  const parkedAtRef = useRef<number | null>(pageShown ? null : Date.now());
+  const dirtyWhileParkedRef = useRef(false);
   const active = enabled && Boolean(owner);
+  const live = active && pageShown;
 
   const [epoch, setEpoch] = useState(0);
   useEffect(() => {
+    if (!pageShown) {
+      if (parkedAtRef.current == null) parkedAtRef.current = Date.now();
+      return;
+    }
+    const parkedAt = parkedAtRef.current;
+    parkedAtRef.current = null;
+    if (parkedAt != null && !isFreshSince(parkedAt)) {
+      dirtyWhileParkedRef.current = true;
+    }
+  }, [pageShown]);
+
+  useEffect(() => {
     // The shells live on the chat's machine; none known means no feed.
+    // Parked surfaces drop subscriptions so hidden tabs never poll `terminal.list`.
     const feedPin = pinRef.current;
-    if (!active || !feedPin) return undefined;
+    if (!live || !feedPin) return undefined;
     const bump = () => setEpoch((value) => value + 1);
     const disposers: Array<(() => void) | undefined> = [
       window.ade?.sessions?.onChanged?.(bump, feedPin),
@@ -64,21 +84,36 @@ export function useAttachedTerminalShells(
     return () => {
       for (const dispose of disposers) dispose?.();
     };
-  }, [active, pinKey]);
+  }, [live, pinKey]);
 
   useEffect(() => {
     if (!active || !owner) {
       setTitlesState(null);
       return undefined;
     }
+    if (!pageShown) {
+      // Keep the last known titles warm while parked; cancel any pending read timer.
+      return undefined;
+    }
     const terminal = window.ade?.terminal;
     const pin = pinRef.current;
     if (!terminal?.list || !pin) return undefined;
+    const chatKey = `${pinKey}\u0000${owner}`;
+    if (
+      !dirtyWhileParkedRef.current
+      && epoch === 0
+      && lastReadRef.current?.chatKey === chatKey
+      && isFreshSince(lastReadRef.current.at)
+    ) {
+      return undefined;
+    }
     let cancelled = false;
     const readShells = () => {
+      dirtyWhileParkedRef.current = false;
       void terminal.list({ chatSessionId: owner, limit: 20 }, pin)
         .then((sessions) => {
           if (cancelled) return;
+          lastReadRef.current = { chatKey, at: Date.now() };
           setTitlesState({
             owner,
             titles: sessions
@@ -95,7 +130,6 @@ export function useAttachedTerminalShells(
     // through. The wait counts from the switch: a busy chat bumps `epoch` more
     // often than the delay, and a new wait each time would never end.
     if (pin.kind === "remote") {
-      const chatKey = `${pinKey}\u0000${owner}`;
       if (firstReadRef.current?.chatKey !== chatKey) {
         firstReadRef.current = { chatKey, dueAt: performance.now() + REMOTE_FIRST_READ_DELAY_MS };
       }
@@ -113,7 +147,7 @@ export function useAttachedTerminalShells(
       cancelled = true;
     };
     // `panelCount`, `epoch` and `refreshKey` are triggers, not inputs.
-  }, [active, epoch, owner, panelCount, pinKey, refreshKey]);
+  }, [active, epoch, owner, pageShown, panelCount, pinKey, refreshKey]);
 
   const titles = active && owner && titlesState?.owner === owner ? titlesState.titles : null;
   return { panelCount, titles };

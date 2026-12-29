@@ -162,7 +162,19 @@ const WORKSPACE_STORAGE_PREFIX = "ade-web:workspace:v1:";
 // that load discards the retry. Background reconnects leave Home alone.
 const RESTORE_RETRY_KEY = "ade-web:restore-retry:v1";
 type RestoreRetry = { targetId: string; bindingKey: string | null };
-type PendingOpen = RestoreRetry & { seq: number; restoring: boolean };
+type PendingOpen = RestoreRetry & {
+  seq: number;
+  restoring: boolean;
+  replaced?: UnconfirmedFront | null;
+};
+type FailedFrontRecord = {
+  binding: RemoteBinding;
+  message: string;
+};
+type UnconfirmedFront = {
+  binding: RemoteBinding;
+  failed: FailedFrontRecord | null;
+};
 export type RestoreRetryPolicy = "home" | "chats" | "none";
 
 function takeRestoreRetry(accountKey: string): RestoreRetry | null {
@@ -539,22 +551,30 @@ export function createFederatedWebAdapter({
     resolveSettled: () => void;
   };
   let pendingFront: PendingFront | null = null;
-  let failedFront: FailedFrontSummary | null = null;
+  let failedFront: FailedFrontRecord | null = null;
+  let failedFrontView: FailedFrontSummary | null = null;
   const failedFrontListeners = new Set<(front: FailedFrontSummary | null) => void>();
 
-  const setFailedFront = (next: FailedFrontSummary | null): void => {
+  const setFailedFront = (next: FailedFrontRecord | null): void => {
     if (failedFront === next) return;
-    if (failedFront && next && failedFront.bindingKey === next.bindingKey && failedFront.message === next.message) {
+    if (failedFront && next && failedFront.binding.key === next.binding.key && failedFront.message === next.message) {
       return;
     }
     failedFront = next;
+    failedFrontView = next ? { bindingKey: next.binding.key, message: next.message } : null;
     for (const listener of [...failedFrontListeners]) {
       try {
-        listener(failedFront);
+        listener(failedFrontView);
       } catch {
         // Isolate listener failures from workspace transitions.
       }
     }
+  };
+
+  const unconfirmedFront = (): UnconfirmedFront | null => {
+    if (failedFront) return { binding: failedFront.binding, failed: failedFront };
+    if (pendingFront) return { binding: pendingFront.binding, failed: null };
+    return null;
   };
 
   const finishPendingFront = (entry: PendingFront | null): void => {
@@ -565,6 +585,68 @@ export function createFederatedWebAdapter({
 
   const clearPendingFront = (): void => {
     finishPendingFront(pendingFront);
+  };
+
+  const hasUnconfirmedReplacementInFlight = (): boolean =>
+    pendingOpen != null && pendingOpen.seq === openSeq && pendingOpen.replaced != null;
+
+  const supersededSwitchError = (): Error =>
+    markExpected(new AdeSyncError("Project switch superseded.", "project_changed"), "user");
+
+  /**
+   * Latest desired PTY data subscription list per remote project binding.
+   * Ensures rapid same-machine switches (A -> B -> A) never replay an older
+   * hidden `[]` after a newer visible list, and retries after a failed warm
+   * open immediately restore live terminal output once the open succeeds.
+   */
+  type DesiredPtyDataSubscription = {
+    binding: RemoteBinding;
+    ptyIds: string[];
+    version: number;
+    appliedVersion: number;
+    appliedAdapter: AdeWebAdapter | null;
+    appliedSeq: number;
+  };
+  const desiredPtyDataSubscriptions = new Map<string, DesiredPtyDataSubscription>();
+  let ptyDataSubVersion = 0;
+
+  const isPtySetDataSubscriptions = (path: readonly PropertyKey[]): boolean =>
+    path.length === 2 && path[0] === "pty" && path[1] === "setDataSubscriptions";
+
+  const extractPtyIds = (arg: unknown): string[] => {
+    if (!arg || typeof arg !== "object") return [];
+    const raw = (arg as { ptyIds?: unknown }).ptyIds;
+    if (!Array.isArray(raw)) return [];
+    return raw.map((entry) => String(entry));
+  };
+
+  const forgetDesiredPtyDataSubscriptionsForTarget = (targetId: string): void => {
+    for (const [key, entry] of desiredPtyDataSubscriptions) {
+      if (entry.binding.targetId === targetId) desiredPtyDataSubscriptions.delete(key);
+    }
+  };
+
+  const replayDesiredPtyDataSubscriptions = (binding: RemoteBinding, adapter: AdeWebAdapter, seq: number): void => {
+    const desired = desiredPtyDataSubscriptions.get(binding.key);
+    if (!desired || desired.ptyIds.length === 0) return;
+    if (desired.appliedVersion === desired.version && desired.appliedAdapter === adapter && desired.appliedSeq === seq) {
+      return;
+    }
+    const setDataSubscriptions = (adapter.ade.pty as { setDataSubscriptions?: (args: { ptyIds: string[] }, pin: RemoteBinding) => Promise<void> } | undefined)?.setDataSubscriptions;
+    if (typeof setDataSubscriptions !== "function") return;
+    const version = desired.version;
+    const ptyIds = [...desired.ptyIds];
+    desired.appliedVersion = version;
+    desired.appliedAdapter = adapter;
+    desired.appliedSeq = seq;
+    void Promise.resolve(setDataSubscriptions({ ptyIds }, binding)).catch(() => {
+      const latest = desiredPtyDataSubscriptions.get(binding.key);
+      if (latest && latest.version === version && latest.appliedAdapter === adapter && latest.appliedSeq === seq) {
+        latest.appliedVersion = 0;
+        latest.appliedAdapter = null;
+        latest.appliedSeq = 0;
+      }
+    });
   };
 
   const detachProjectDurableSubscriptions = (): void => {
@@ -580,7 +662,7 @@ export function createFederatedWebAdapter({
    * adapters' events to the same listener.
    */
   const reattachDurableSubscription = (entry: DurableSubscription): void => {
-    if (!isProjectIndependentMember(entry.path) && (pendingFront != null || failedFront != null)) {
+    if (!isProjectIndependentMember(entry.path) && (pendingFront != null || failedFront != null || hasUnconfirmedReplacementInFlight())) {
       detachDurableSubscription(entry);
       return;
     }
@@ -906,6 +988,9 @@ export function createFederatedWebAdapter({
 
   const disposeClosedProjectAdapters = (bindings: RemoteBinding[]) => {
     const referencedKeys = new Set(bindings.map((binding) => binding.key));
+    for (const key of desiredPtyDataSubscriptions.keys()) {
+      if (!referencedKeys.has(key)) desiredPtyDataSubscriptions.delete(key);
+    }
     for (const [key, entry] of adaptersByBinding) {
       if (entry.kind !== "project" || referencedKeys.has(key)) continue;
       entry.adapter.dispose();
@@ -954,15 +1039,41 @@ export function createFederatedWebAdapter({
     manager.setProtectedTargetId(null);
     persist();
   };
-  const cancelPendingOpen = (targetId?: string) => {
+  const preserveUnconfirmedFront = (binding: RemoteBinding, failed: FailedFrontRecord | null): void => {
+    rememberBinding(binding);
+    setFailedFront(failed);
+    // Never leave `currentAdapter` pointed at an outgoing project while this
+    // unconfirmed/failed tab remains visible on screen.
+    setCurrentAdapter(fallbackAdapter);
+    detachProjectDurableSubscriptions();
+  };
+
+  const restoreReplacedFront = (replaced: UnconfirmedFront): void => {
+    if (replaced.failed) {
+      preserveUnconfirmedFront(replaced.binding, replaced.failed);
+      return;
+    }
+    const tab = replaced.binding;
+    preserveUnconfirmedFront(tab, null);
+    void openProject(tab.targetId, tab.projectId, tab, { frontOnFailure: tab }).catch(() => undefined);
+  };
+
+  const cancelPendingOpen = (targetId?: string, options?: { preserveReplaced?: boolean }) => {
+    const preserveReplaced = options?.preserveReplaced !== false;
     if (!targetId || retry?.targetId === targetId) setRestoreRetry(null);
-    if (!targetId || failedFront?.bindingKey.startsWith(`remote:${targetId}:`)) {
+    if (!targetId || failedFront?.binding.targetId === targetId) {
       setFailedFront(null);
     }
     const current = pendingOpen?.seq === openSeq ? pendingOpen : null;
     if (targetId && current?.targetId !== targetId && pendingFront?.binding.targetId !== targetId) return;
+    const replaced = current?.replaced ?? null;
+    if (current) pendingOpen = null;
     ++openSeq;
     clearPendingFront();
+    if (preserveReplaced && replaced && (!targetId || replaced.binding.targetId !== targetId)) {
+      restoreReplacedFront(replaced);
+      return;
+    }
     // Otherwise a later manager snapshot can rebind the saved foreground.
     if (current?.restoring) endRestoreAtHome();
   };
@@ -1114,14 +1225,33 @@ export function createFederatedWebAdapter({
     options?: { frontOnFailure?: OpenProjectBinding | null; restoreAttempt?: PendingOpen },
   ): Promise<RemoteBinding> => {
     const restoreAttempt = options?.restoreAttempt;
-    const attempt = restoreAttempt ?? { targetId, bindingKey: bindingKey(targetId, projectId), seq: ++openSeq, restoring: false };
+    const warmFront = options?.frontOnFailure?.kind === "remote"
+      && options.frontOnFailure.targetId === targetId
+      && options.frontOnFailure.projectId === projectId
+      ? options.frontOnFailure
+      : null;
+    // Capture any unconfirmed warm/failed tab sitting on screen BEFORE this
+    // press clears `failedFront` / `pendingFront`. If a cold first-open fails
+    // or is cancelled, that tab is still on screen and must stay the active
+    // binding (with its error or a fresh warm retry), never reverting to the
+    // previous confirmed project.
+    const replaced = restoreAttempt || warmFront ? null : unconfirmedFront();
+    const attempt: PendingOpen = restoreAttempt ?? {
+      targetId,
+      bindingKey: bindingKey(targetId, projectId),
+      seq: ++openSeq,
+      restoring: false,
+      replaced,
+    };
     const { seq } = attempt;
     setFailedFront(null);
     if (isAdeCloudTargetId(targetId)) {
+      pendingOpen = null;
       clearPendingFront();
       return openAdeCloudProject(projectId, adeCloud);
     }
     if (savedChatsMachineKey(targetId) != null) {
+      pendingOpen = null;
       clearPendingFront();
       return openRestingSavedMachineProject(targetId, projectId, adeCloud);
     }
@@ -1139,8 +1269,10 @@ export function createFederatedWebAdapter({
       clearPendingFront();
       const binding = bindingOfProject(targetId, liveProject);
       const info = projectInfo(liveProject);
-      setCurrentAdapter(adapterForBinding(binding));
+      const targetAdapter = adapterForBinding(binding);
+      setCurrentAdapter(targetAdapter);
       rememberBinding(binding);
+      replayDesiredPtyDataSubscriptions(binding, targetAdapter, seq);
       for (const listener of bindingListeners) listener(binding);
       for (const listener of projectListeners) listener(info);
       return binding;
@@ -1149,11 +1281,6 @@ export function createFederatedWebAdapter({
     // a restore. A new project won't be in the strip until its first open.
     pendingOpen = attempt;
     const choice = newChoice(seq);
-    const warmFront = options?.frontOnFailure?.kind === "remote"
-      && options.frontOnFailure.targetId === targetId
-      && options.frontOnFailure.projectId === projectId
-      ? options.frontOnFailure
-      : null;
     clearPendingFront();
     let ownPendingFront: PendingFront | null = null;
     if (warmFront) {
@@ -1163,9 +1290,17 @@ export function createFederatedWebAdapter({
       });
       ownPendingFront = { binding: warmFront, seq, settled, resolveSettled };
       pendingFront = ownPendingFront;
+      // Record the displayed warm tab immediately so reload/status match the
+      // visible surface and never fall back to the outgoing project.
+      rememberBinding(warmFront);
       // Detach project-scoped durable subscriptions from the outgoing adapter
       // immediately so outgoing project events never leak into the incoming
       // warm surface while the host switch is in flight.
+      detachProjectDurableSubscriptions();
+    } else if (replaced) {
+      // Cold open over an unconfirmed warm/failed tab: never let subscriptions
+      // re-attach to an older confirmed project while this open runs.
+      setCurrentAdapter(fallbackAdapter);
       detachProjectDurableSubscriptions();
     }
     activationsInFlight += 1;
@@ -1208,29 +1343,35 @@ export function createFederatedWebAdapter({
       const info = projectInfo(project);
       const binding = bindingOfProject(targetId, project);
       if (!choice.isCurrent()) return binding;
-      // Clear pendingFront before `setCurrentAdapter` so durable subscriptions
-      // re-attach to the newly bound adapter cleanly, and resolve waiters only
-      // after `currentAdapter` and `activeBinding` point at the target project.
+      // Clear pendingFront and pendingOpen before `setCurrentAdapter` so durable
+      // subscriptions re-attach to the newly bound adapter cleanly, and resolve
+      // waiters only after `currentAdapter` and `activeBinding` point at the
+      // target project.
       if (pendingFront === ownPendingFront) pendingFront = null;
+      if (!restoreAttempt && pendingOpen === attempt) pendingOpen = null;
       // The guard has to span the commit, not just the await: binding the new
       // adapter can drive the client and the manager synchronously, and until
       // `rememberBinding` runs `activeBinding` still names the tab being left.
-      setCurrentAdapter(adapterForBinding(binding));
+      const targetAdapter = adapterForBinding(binding);
+      setCurrentAdapter(targetAdapter);
       rememberBinding(binding);
+      replayDesiredPtyDataSubscriptions(binding, targetAdapter, seq);
       ownPendingFront?.resolveSettled();
       for (const listener of bindingListeners) listener(binding);
       for (const listener of projectListeners) listener(info);
       return binding;
     } catch (error) {
-      if (choice.isCurrent() && warmFront) {
+      if (choice.isCurrent()) {
         if (pendingFront === ownPendingFront) pendingFront = null;
-        const message = error instanceof Error && error.message.trim()
-          ? error.message
-          : `Could not open ${warmFront.displayName}.`;
-        setFailedFront({ bindingKey: warmFront.key, message });
-        // Never leave `currentAdapter` pointed at the outgoing tab while the
-        // failed warm tab remains on screen with its "Can't reach" banner.
-        setCurrentAdapter(fallbackAdapter);
+        if (!restoreAttempt && pendingOpen === attempt) pendingOpen = null;
+        if (warmFront) {
+          const message = error instanceof Error && error.message.trim()
+            ? error.message
+            : `Could not open ${warmFront.displayName}.`;
+          preserveUnconfirmedFront(warmFront, { binding: warmFront, message });
+        } else if (replaced) {
+          restoreReplacedFront(replaced);
+        }
       }
       throw error;
     } finally {
@@ -1320,7 +1461,7 @@ export function createFederatedWebAdapter({
       const openingKey = pendingOpen?.bindingKey ?? retry?.bindingKey;
       if (openingKey && workspace.openBindings.some((entry) => entry.key === openingKey)
         && !remoteBindings.some((entry) => entry.key === openingKey)) cancelPendingOpen();
-      if (failedFront && !remoteBindings.some((entry) => entry.key === failedFront?.bindingKey)) {
+      if (failedFront && !remoteBindings.some((entry) => entry.key === failedFront?.binding.key)) {
         setFailedFront(null);
       }
       workspace = {
@@ -1407,7 +1548,8 @@ export function createFederatedWebAdapter({
   };
 
   const forgetBindings = (targetId: string): void => {
-    cancelPendingOpen(targetId);
+    forgetDesiredPtyDataSubscriptionsForTarget(targetId);
+    cancelPendingOpen(targetId, { preserveReplaced: false });
     const removesActiveBinding =
       activeBinding?.targetId === targetId
       || workspace.openBindings.some(
@@ -1578,13 +1720,14 @@ export function createFederatedWebAdapter({
       adeCloud?: OpenProjectBinding | null,
       options?: { frontOnFailure?: OpenProjectBinding | null },
     ) => openProject(targetId, projectId, adeCloud, options),
-    failedFront: (): FailedFrontSummary | null => failedFront,
+    failedFront: (): FailedFrontSummary | null => failedFrontView,
     onFailedFrontChanged(listener: (front: FailedFrontSummary | null) => void): () => void {
       failedFrontListeners.add(listener);
       return () => failedFrontListeners.delete(listener);
     },
     async disconnect(targetId: string) {
       // The person's Disconnect: a repository tab that opens later leaves it off.
+      forgetDesiredPtyDataSubscriptionsForTarget(targetId);
       cancelPendingOpen(targetId);
       await manager.disconnectByUser(targetId);
       return { disconnected: true };
@@ -2161,7 +2304,8 @@ export function createFederatedWebAdapter({
     },
   });
   const sessionClearDispose = accountClient.onSessionCleared?.(() => {
-    cancelPendingOpen();
+    desiredPtyDataSubscriptions.clear();
+    cancelPendingOpen(undefined, { preserveReplaced: false });
     ++accountSessions;
     cloudChatLaunches.reset();
   });
@@ -2240,25 +2384,109 @@ export function createFederatedWebAdapter({
         const pinned = bindingFromArgs(args);
         let pinnedAdapter: AdeWebAdapter | null = null;
         if (pinned) {
+          if (!isAccountAnsweredPin(pinned) && isPtySetDataSubscriptions(path)) {
+            const ptyIds = extractPtyIds(args[0]);
+            const version = ++ptyDataSubVersion;
+            const sessionAtStart = accountSessions;
+            const desiredEntry: DesiredPtyDataSubscription = {
+              binding: pinned,
+              ptyIds,
+              version,
+              appliedVersion: 0,
+              appliedAdapter: null,
+              appliedSeq: 0,
+            };
+            desiredPtyDataSubscriptions.set(pinned.key, desiredEntry);
+            const runLatestPtySubscription = async (): Promise<unknown> => {
+              while (pendingFront != null && pinned.targetId === pendingFront.binding.targetId) {
+                const pf = pendingFront;
+                await pf.settled;
+                if (accountSessions !== sessionAtStart) throw supersededSwitchError();
+                const latest = desiredPtyDataSubscriptions.get(pinned.key);
+                if (!latest || latest.version !== version) return undefined;
+                if (pinned.key === pf.binding.key && pf.seq !== openSeq) throw supersededSwitchError();
+                if (failedFront?.binding.key === pinned.key) {
+                  throw markExpected(new Error(failedFront.message), "network");
+                }
+              }
+              if (accountSessions !== sessionAtStart) throw supersededSwitchError();
+              const latest = desiredPtyDataSubscriptions.get(pinned.key);
+              if (!latest || latest.version !== version) return undefined;
+              if (failedFront?.binding.key === pinned.key) {
+                throw markExpected(new Error(failedFront.message), "network");
+              }
+              if (!routableClientFor(pinned.targetId)) {
+                const notConnected = () => markExpected(new Error("The machine is not connected."), "network");
+                try {
+                  await manager.connectEnvironment(pinned.targetId, { activate: false, background: true });
+                } catch (error) {
+                  throw error instanceof WebMachineConnectSkipped ? notConnected() : error;
+                }
+                if (accountSessions !== sessionAtStart) throw supersededSwitchError();
+                const afterConnect = desiredPtyDataSubscriptions.get(pinned.key);
+                if (!afterConnect || afterConnect.version !== version) return undefined;
+                if (!routableClientFor(pinned.targetId)) throw notConnected();
+              }
+              const targetAdapter = adapterForBinding(pinned);
+              const currentDesired = desiredPtyDataSubscriptions.get(pinned.key);
+              if (!currentDesired || currentDesired.version !== version) return undefined;
+              if (
+                currentDesired.appliedVersion === version
+                && currentDesired.appliedAdapter === targetAdapter
+                && currentDesired.appliedSeq === openSeq
+              ) {
+                return undefined;
+              }
+              const { parent, value } = readPath(targetAdapter, path);
+              if (typeof value !== "function") return value;
+              const nextArgs = args.length > 0 && args[0] && typeof args[0] === "object"
+                ? [{ ...(args[0] as Record<string, unknown>), ptyIds: [...currentDesired.ptyIds] }, ...args.slice(1)]
+                : [{ ptyIds: [...currentDesired.ptyIds] }, pinned];
+              const appliedSeq = openSeq;
+              currentDesired.appliedVersion = version;
+              currentDesired.appliedAdapter = targetAdapter;
+              currentDesired.appliedSeq = appliedSeq;
+              try {
+                const res = await Reflect.apply(value, parent, nextArgs);
+                if (currentDesired.ptyIds.length === 0 && desiredPtyDataSubscriptions.get(pinned.key)?.version === version) {
+                  desiredPtyDataSubscriptions.delete(pinned.key);
+                }
+                return res;
+              } catch (error) {
+                const afterErr = desiredPtyDataSubscriptions.get(pinned.key);
+                if (afterErr && afterErr.version === version && afterErr.appliedAdapter === targetAdapter && afterErr.appliedSeq === appliedSeq) {
+                  afterErr.appliedVersion = 0;
+                  afterErr.appliedAdapter = null;
+                  afterErr.appliedSeq = 0;
+                }
+                throw error;
+              }
+            };
+            return runLatestPtySubscription();
+          }
           if (!isAccountAnsweredPin(pinned) && !isSubscriptionMember(path) && !isProjectIndependentMember(path)) {
             if (pendingFront != null && pinned.targetId === pendingFront.binding.targetId) {
               // Wait for the in-flight warm switch on this machine so commands
               // (including mid-switch chat sends) neither race the host handoff
               // nor get aborted by `advanceActiveProjectBoundary()`.
               const pf = pendingFront;
+              const sessionAtStart = accountSessions;
               return pf.settled.then(() => {
+                if (accountSessions !== sessionAtStart) {
+                  return Promise.reject(supersededSwitchError());
+                }
                 if (pinned.key === pf.binding.key) {
                   if (pf.seq !== openSeq) {
-                    return Promise.reject(markExpected(new Error("Project switch superseded."), "user"));
+                    return Promise.reject(supersededSwitchError());
                   }
-                  if (failedFront?.bindingKey === pf.binding.key) {
+                  if (failedFront?.binding.key === pf.binding.key) {
                     return Promise.reject(markExpected(new Error(failedFront.message), "network"));
                   }
                 }
                 return callDynamic(...args);
               });
             }
-            if (failedFront?.bindingKey === pinned.key) {
+            if (failedFront?.binding.key === pinned.key) {
               return Promise.reject(markExpected(new Error(failedFront.message), "network"));
             }
           }
@@ -2275,6 +2503,7 @@ export function createFederatedWebAdapter({
             // for room, which the next read dials back. Neither happens
             // here; the call fails as "not connected" instead.
             const notConnected = () => markExpected(new Error("The machine is not connected."), "network");
+            const sessionAtStart = accountSessions;
             const connectPinned = () => manager.connectEnvironment(pinned.targetId, { activate: false, background: true });
             if (isListenerMember(path)) {
               // It attaches when the machine's client arrives (see `pinnedSubscriptions`).
@@ -2286,7 +2515,10 @@ export function createFederatedWebAdapter({
               return () => {};
             }
             return connectPinned().then(
-              (): unknown => (routableClientFor(pinned.targetId) ? callDynamic(...args) : Promise.reject(notConnected())),
+              (): unknown => {
+                if (accountSessions !== sessionAtStart) return Promise.reject(supersededSwitchError());
+                return routableClientFor(pinned.targetId) ? callDynamic(...args) : Promise.reject(notConnected());
+              },
               (error: unknown) => Promise.reject(error instanceof WebMachineConnectSkipped ? notConnected() : error),
             );
           }
@@ -2309,7 +2541,7 @@ export function createFederatedWebAdapter({
           : null;
         if (!pinnedAdapter && !isProjectIndependentMember(path)) {
           if (isSubscriptionMember(path)) {
-            if (pendingFront != null || failedFront != null) {
+            if (pendingFront != null || failedFront != null || hasUnconfirmedReplacementInFlight()) {
               // Keep project-scoped unpinned subscriptions detached while a warm
               // switch is in flight or failed; they attach automatically once
               // `setCurrentAdapter` commits the settled target adapter.
@@ -2323,23 +2555,35 @@ export function createFederatedWebAdapter({
             }
           } else if (pendingFront != null) {
             const pf = pendingFront;
+            const sessionAtStart = accountSessions;
             return pf.settled.then(() => {
-              if (pf.seq !== openSeq) {
-                return Promise.reject(markExpected(new Error("Project switch superseded."), "user"));
+              if (pf.seq !== openSeq || accountSessions !== sessionAtStart) {
+                return Promise.reject(supersededSwitchError());
               }
-              if (failedFront?.bindingKey === pf.binding.key) {
+              if (failedFront?.binding.key === pf.binding.key) {
                 return Promise.reject(markExpected(new Error(failedFront.message), "network"));
+              }
+              if (activeBinding?.key !== pf.binding.key) {
+                return Promise.reject(supersededSwitchError());
               }
               return callDynamic(...args);
             });
           } else if (failedFront != null) {
             return Promise.reject(markExpected(new Error(failedFront.message), "network"));
+          } else if (hasUnconfirmedReplacementInFlight()) {
+            const replacedFront = pendingOpen?.replaced ?? null;
+            if (replacedFront?.failed) {
+              return Promise.reject(markExpected(new Error(replacedFront.failed.message), "network"));
+            }
+            return Promise.reject(supersededSwitchError());
           }
         }
         if (!pinnedAdapter && !isSubscriptionMember(path) && accountWideReadWaitsForComputer(path, args)) {
           // Home reads these once as the page opens, which is before the
           // first computer has connected.
+          const sessionAtStart = accountSessions;
           return waitForConnectedComputer(ACCOUNT_WIDE_READ_WAIT_MS).then(() => {
+            if (accountSessions !== sessionAtStart) return Promise.reject(supersededSwitchError());
             const refused = noComputerForKey();
             if (refused) return refused;
             const { parent, value } = readPath(adapterForUnpinnedCall(path, args), path);
@@ -2437,6 +2681,7 @@ export function createFederatedWebAdapter({
    */
   const restoreCurrentAdapterForDisplayedSurface = (): void => {
     try {
+      if (pendingFront != null || failedFront != null || hasUnconfirmedReplacementInFlight()) return;
       if (workspace.activeSurface === "chats") {
         const targetId = workspace.selectedChatsTargetId;
         if (targetId && manager.getClient(targetId)) setCurrentAdapter(adapterForChats(targetId));
@@ -2467,6 +2712,12 @@ export function createFederatedWebAdapter({
       entry.adapter.dispose();
       adapters.delete(entry.adapter);
       adaptersByBinding.delete(key);
+      const desired = desiredPtyDataSubscriptions.get(key);
+      if (desired && desired.appliedAdapter === entry.adapter) {
+        desired.appliedVersion = 0;
+        desired.appliedAdapter = null;
+        desired.appliedSeq = 0;
+      }
       if (currentAdapter === entry.adapter) setCurrentAdapter(fallbackAdapter);
     }
     // Covers both the reconnect that just replaced a client above and a later
@@ -2483,10 +2734,10 @@ export function createFederatedWebAdapter({
     const connectionSnapshot = getConnectionSnapshot();
     for (const listener of connectionListeners) listener(connectionSnapshot);
     if (workspace.activeSurface !== "project" || !activeBinding) return;
-    // Mid-activation the displayed binding is already stale: the user asked for
-    // another tab and `openProject` has not committed it yet. Rebinding here
-    // would write the outgoing tab back over the incoming one.
-    if (activationsInFlight > 0) return;
+    // Mid-activation or while holding an unconfirmed/failed warm front, do not
+    // let host snapshots overwrite the displayed binding or re-attach outgoing
+    // subscriptions.
+    if (activationsInFlight > 0 || pendingFront != null || failedFront != null || hasUnconfirmedReplacementInFlight()) return;
     const displayedBinding = activeBinding;
     // Look up only the displayed machine's own session. A host reports its own
     // active project; following any other machine's report would move a tab off
@@ -2539,7 +2790,7 @@ export function createFederatedWebAdapter({
       // Welcome also synchronizes on every machine snapshot while already home.
       if (options?.passive && workspace.activeSurface === "hub") return;
       // The hub replaces an open still on its way, as a press of a tab does.
-      cancelPendingOpen();
+      cancelPendingOpen(undefined, { preserveReplaced: false });
       if (workspace.activeSurface === "hub") return;
       setCurrentAdapter(fallbackAdapter);
       workspace = { ...workspace, activeSurface: "hub" };
@@ -2554,9 +2805,23 @@ export function createFederatedWebAdapter({
       return await openProject(targetId, projectId, adeCloud, options);
     },
     async activateChats(target) {
+      const replaced = workspace.activeSurface === "project" ? unconfirmedFront() : null;
       setFailedFront(null);
       clearPendingFront();
-      const choice = newChoice();
+      const seq = ++openSeq;
+      const attempt: PendingOpen = {
+        targetId: typeof target === "string" ? target : "",
+        bindingKey: null,
+        seq,
+        restoring: false,
+        replaced,
+      };
+      pendingOpen = attempt;
+      if (replaced) {
+        setCurrentAdapter(fallbackAdapter);
+        detachProjectDurableSubscriptions();
+      }
+      const choice = newChoice(seq);
       activationsInFlight += 1;
       try {
         const targetId = typeof target === "string" ? target : await target(choice);
@@ -2566,6 +2831,7 @@ export function createFederatedWebAdapter({
           if (!choice.isCurrent()) return false;
           manager.activateLiveSession(targetId);
         }
+        if (pendingOpen === attempt) pendingOpen = null;
         setCurrentAdapter(adapterForChats(targetId));
         workspace = {
           ...workspace,
@@ -2582,8 +2848,13 @@ export function createFederatedWebAdapter({
       } catch (error) {
         // The person has moved on: a replaced choice has no failure to show.
         if (!choice.isCurrent()) return false;
+        if (pendingOpen === attempt) pendingOpen = null;
+        if (replaced && workspace.activeSurface === "project") {
+          restoreReplacedFront(replaced);
+        }
         throw error;
       } finally {
+        if (pendingOpen === attempt) pendingOpen = null;
         activationsInFlight -= 1;
         manager.endChoice(choice);
       }
@@ -2662,6 +2933,7 @@ export function createFederatedWebAdapter({
     dispose() {
       // A connect still on its way belongs to the account that is leaving.
       ++openSeq;
+      desiredPtyDataSubscriptions.clear();
       clearPendingFront();
       setFailedFront(null);
       failedFrontListeners.clear();

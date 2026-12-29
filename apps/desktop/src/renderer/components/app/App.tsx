@@ -147,6 +147,7 @@ import { hydrateFastModeEnabled } from "../../lib/fastModePolicy";
 import { cn } from "../ui/cn";
 import { isInParkedSurface, parkedSurfaceProps, useParkedSurfaceFocus } from "../../lib/parkedSurface";
 import { ProjectPageScope, usePageReadGateOwner } from "./pageReadGate";
+import { ProjectPageShownContext } from "../../lib/projectPageShown";
 import { useRemoteOpenStillConnecting } from "./useRemoteOpenWait";
 import { AppearanceRoot } from "./AppearanceRoot";
 import { AppearanceScheduleHost } from "./AppearanceScheduleHost";
@@ -898,19 +899,21 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
               <React.Suspense fallback={<div className="h-full w-full bg-bg" role="status" aria-label="Loading Work" />}>
                 <ProjectSidebarHold held={heldWork} onShowPage={showHeldPage}>
                   <CloudViewsShownContext.Provider value={workShown}>
-                    <TerminalsPage
-                      active={workShown}
-                      scoutOpen={workShown && isCtoRoute}
-                      scout={ctoRendered ? (
-                        <PageErrorBoundary active={workShown && isCtoRoute}>
-                          <React.Suspense fallback={isCtoRoute ? LazyFallback : null}>
-                            <ProjectPageScope shown={workShown && isCtoRoute}>
-                              <CtoPage active={workShown && isCtoRoute} warm={active && ctoWarm && onNewChatPage} />
-                            </ProjectPageScope>
-                          </React.Suspense>
-                        </PageErrorBoundary>
-                      ) : null}
-                    />
+                    <ProjectPageShownContext.Provider value={workShown}>
+                      <TerminalsPage
+                        active={workShown}
+                        scoutOpen={workShown && isCtoRoute}
+                        scout={ctoRendered ? (
+                          <PageErrorBoundary active={workShown && isCtoRoute}>
+                            <React.Suspense fallback={isCtoRoute ? LazyFallback : null}>
+                              <ProjectPageScope shown={workShown && isCtoRoute}>
+                                <CtoPage active={workShown && isCtoRoute} warm={active && ctoWarm && onNewChatPage} />
+                              </ProjectPageScope>
+                            </React.Suspense>
+                          </PageErrorBoundary>
+                        ) : null}
+                      />
+                    </ProjectPageShownContext.Provider>
                   </CloudViewsShownContext.Provider>
                 </ProjectSidebarHold>
               </React.Suspense>
@@ -1189,6 +1192,12 @@ const ProjectSurface = React.memo(function ProjectSurface({
     void state.refreshKeybindings().catch(() => {});
     void state.refreshProviderMode().catch(() => {});
   }, [readGate.epoch, readGate.shownRef]);
+
+  React.useEffect(() => {
+    if (!active) {
+      store.getState().cancelPendingLaneStatusRead();
+    }
+  }, [active, store]);
 
   useParkedSurfaceFocus(surfaceRef, !active);
 
