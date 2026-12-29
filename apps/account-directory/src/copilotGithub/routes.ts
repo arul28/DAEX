@@ -44,6 +44,7 @@ import {
   saveCopilotAppGrant,
   serveCopilotGithubToken,
   setCopilotAccountWhere,
+  setCopilotCloudDefault,
   type CopilotGithubEnv,
   type CopilotGithubRuntime,
 } from "./grants";
@@ -84,6 +85,7 @@ function withCors(response: Response, origin: string): Response {
 
 type Route =
   | { kind: "accounts" }
+  | { kind: "defaultCloud" }
   | { kind: "reuseGithub" }
   | { kind: "accountWhere"; githubUserId: number }
   | { kind: "accountDelete"; githubUserId: number }
@@ -100,6 +102,7 @@ function parsePositiveInt(raw: string): number | null {
 
 function matchRoute(path: string, method: string): Route | null {
   if (path === COPILOT_GITHUB_PATHS.callback) return { kind: "callback" };
+  if (path === COPILOT_GITHUB_PATHS.defaultCloud) return { kind: "defaultCloud" };
   if (path === COPILOT_GITHUB_PATHS.accounts) return { kind: "accounts" };
   if (path === COPILOT_GITHUB_PATHS.reuseGithub) return { kind: "reuseGithub" };
   if (path === COPILOT_GITHUB_PATHS.signIn) return { kind: "signIn" };
@@ -123,6 +126,7 @@ function methodsFor(route: Route): string[] {
     case "accounts":
     case "signInRead":
       return ["GET"];
+    case "defaultCloud":
     case "accountWhere":
       return ["PUT"];
     case "accountDelete":
@@ -440,6 +444,23 @@ export async function handleCopilotGithubRequest(
       const machineKey = url.searchParams.get("machineKey")?.trim() || null;
       const isCloud = url.searchParams.get("isCloud") === "1";
       response = json(await listCopilotGithubAccounts(env, userId, { machineKey, isCloud }));
+    } else if (route.kind === "defaultCloud") {
+      const body = await readBody(request);
+      const id = body && body !== "too_large" ? body.githubUserId : undefined;
+      if (id !== null && (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)) {
+        response = fail("bad_request", "Choose a Copilot GitHub account or clear the default.", 400);
+      } else {
+        const listed = await listCopilotGithubAccounts(env, userId, { isCloud: true });
+        const account = listed.accounts.find((entry) => entry.githubUserId === id);
+        if (id !== null && !account) {
+          response = fail("not_found", "That Copilot GitHub account was not found.", 404);
+        } else if (account && account.state !== "active") {
+          response = fail("needs_reauth", "Sign in to this GitHub Copilot account again.", 409);
+        } else {
+          await setCopilotCloudDefault(env.DB, userId, id);
+          response = json({ ...listed, defaultCloudGithubUserId: id });
+        }
+      }
     } else if (route.kind === "reuseGithub") {
       const result = await reuseConnectedGithubAccount(env, userId);
       if (!result.ok) {
@@ -489,12 +510,13 @@ export async function handleCopilotGithubRequest(
             : undefined;
           const machineKey = typeof body.machineKey === "string" && body.machineKey.trim()
             ? body.machineKey.trim()
-            : null;
+            : undefined;
           const isCloud = body.isCloud === true;
           const rejectedSha256 = typeof body.rejectedSha256 === "string" && /^[0-9a-f]{64}$/i.test(body.rejectedSha256)
             ? body.rejectedSha256.toLowerCase()
-            : null;
-          const outcome = await serveCopilotGithubToken(env, userId, { githubUserId, machineKey, isCloud, rejectedSha256 }, now);
+            : undefined;
+          const purpose = body.purpose === "existing_chat" ? "existing_chat" : "new_chat";
+          const outcome = await serveCopilotGithubToken(env, userId, { githubUserId, machineKey, isCloud, rejectedSha256, purpose }, now);
           if (outcome.kind === "token") {
             const payload: CopilotGithubTokenResponse = {
               accessToken: outcome.token.accessToken,

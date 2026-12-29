@@ -4177,16 +4177,11 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       invalidateReadiness("copilot");
       return result;
     },
-    copilotAccountsSetDefault: async (args?: { githubUserId?: number | null }) => {
-      const { setCopilotDefaultGithubUserId, getCopilotMachineAccountsSnapshot } = await import("../ai/copilotAccountAuth");
-      const githubUserId = args?.githubUserId == null
-        ? null
-        : typeof args.githubUserId === "number" && Number.isSafeInteger(args.githubUserId) && args.githubUserId > 0
-          ? args.githubUserId
-          : null;
-      setCopilotDefaultGithubUserId(githubUserId);
+    copilotAccountsSetDefault: async (args: import("../../../shared/types/copilotAccounts").CopilotAccountsSetDefaultArgs) => {
+      const { setCopilotAccountsDefault } = await import("../ai/copilotAccountAuth");
+      const result = await setCopilotAccountsDefault(args);
       invalidateReadiness("copilot");
-      return getCopilotMachineAccountsSnapshot();
+      return result;
     },
     // An agent CLI's own sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi) on
     // THIS machine: ADE's pinned copy runs here in a private PTY, and the

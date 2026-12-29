@@ -31,6 +31,7 @@ import {
   type CopilotGithubAccountSource,
   type CopilotGithubAccountSummary,
   type CopilotGithubAccountsResponse,
+  type CopilotGithubTokenRequest,
 } from "./contract";
 
 export type CopilotGithubEnv = GithubAppEnv & {
@@ -143,19 +144,31 @@ export async function lookupMachineKeptSeparate(
   }
 }
 
-async function isReuseGithubOptedOut(db: D1Database, userId: string): Promise<boolean> {
-  const row = await db.prepare(
-    "select reuse_github_opt_out from copilot_github_preferences where user_id = ?",
-  ).bind(userId).first<{ reuse_github_opt_out: number }>();
-  return row?.reuse_github_opt_out === 1;
+function readCopilotPreferences(db: D1Database, userId: string) {
+  return db.prepare(
+    "select reuse_github_opt_out, default_cloud_github_user_id from copilot_github_preferences where user_id = ?",
+  ).bind(userId).first<{ reuse_github_opt_out: number; default_cloud_github_user_id: number | null }>();
 }
 
-export async function setReuseGithubOptOut(db: D1Database, userId: string, optedOut: boolean, now = Date.now()): Promise<void> {
+export async function setCopilotCloudDefault(db: D1Database, userId: string, githubUserId: number | null): Promise<void> {
   await db.prepare(`
+    insert into copilot_github_preferences (user_id, default_cloud_github_user_id, updated_at)
+    values (?, ?, ?)
+    on conflict(user_id) do update set default_cloud_github_user_id = excluded.default_cloud_github_user_id,
+      updated_at = excluded.updated_at
+  `).bind(userId, githubUserId, Date.now()).run();
+}
+
+function reusePreference(db: D1Database, userId: string, optedOut: boolean, now: number) {
+  return db.prepare(`
     insert into copilot_github_preferences (user_id, reuse_github_opt_out, updated_at)
     values (?, ?, ?)
     on conflict(user_id) do update set reuse_github_opt_out = excluded.reuse_github_opt_out, updated_at = excluded.updated_at
-  `).bind(userId, optedOut ? 1 : 0, now).run();
+  `).bind(userId, optedOut ? 1 : 0, now);
+}
+
+export async function setReuseGithubOptOut(db: D1Database, userId: string, optedOut: boolean, now = Date.now()): Promise<void> {
+  await reusePreference(db, userId, optedOut, now).run();
 }
 
 export async function listCopilotGithubAccounts(
@@ -165,10 +178,10 @@ export async function listCopilotGithubAccounts(
 ): Promise<CopilotGithubAccountsResponse> {
   const db = env.DB;
   const copilotAppConfigured = Boolean(await copilotGithubRuntime(env));
-  const [rowsResult, ghGrant, optedOut, keptSeparate] = await Promise.all([
+  const [rowsResult, ghGrant, preferences, keptSeparate] = await Promise.all([
     db.prepare("select * from copilot_github_grants where user_id = ? order by created_at asc").bind(userId).all<CopilotGrantRow>(),
     loadGithubAppGrant({ db, app: DAEX_GITHUB_APP }, userId),
-    isReuseGithubOptedOut(db, userId),
+    readCopilotPreferences(db, userId),
     lookupMachineKeptSeparate(db, userId, caller.machineKey),
   ]);
   const rows = rowsResult.results ?? [];
@@ -228,7 +241,7 @@ export async function listCopilotGithubAccounts(
 
   let reusableGithubApp: CopilotGithubAccountsResponse["reusableGithubApp"] = null;
   if (ghGrant && !seenIds.has(ghGrant.github_user_id)) {
-    if (!optedOut) {
+    if (preferences?.reuse_github_opt_out !== 1) {
       // Automatic upgrade by default: connected `DAEX for GitHub` immediately works for Copilot everywhere.
       accounts.unshift(toSummary({
         githubUserId: ghGrant.github_user_id,
@@ -245,7 +258,9 @@ export async function listCopilotGithubAccounts(
     }
   }
 
-  return { accounts, reusableGithubApp, copilotAppConfigured };
+  const preferred = preferences?.default_cloud_github_user_id;
+  const defaultCloudGithubUserId = accounts.find((account) => account.githubUserId === preferred)?.githubUserId ?? null;
+  return { accounts, reusableGithubApp, copilotAppConfigured, defaultCloudGithubUserId };
 }
 
 /** True when the user has at least one active Copilot GitHub OAuth account allowed on DAEX Cloud. */
@@ -373,7 +388,7 @@ export async function setCopilotAccountWhere(
   }
   // Virtual auto-upgraded `DAEX for GitHub` account: materialize it with the new scope.
   const ghGrant = await loadGithubAppGrant({ db: env.DB, app: DAEX_GITHUB_APP }, userId);
-  const optedOut = await isReuseGithubOptedOut(env.DB, userId);
+  const optedOut = (await readCopilotPreferences(env.DB, userId))?.reuse_github_opt_out === 1;
   if (!ghGrant || optedOut || ghGrant.github_user_id !== githubUserId) return false;
   await env.DB.prepare(`
     insert into copilot_github_grants (
@@ -395,38 +410,33 @@ export async function removeCopilotAccount(
   ).bind(userId, githubUserId).first<CopilotGrantRow>();
   const ghGrant = await loadGithubAppGrant({ db: env.DB, app: DAEX_GITHUB_APP }, userId);
 
-  if (existing) {
-    let revokedAtGitHub = false;
-    if (existing.source === "copilot_app" && existing.access_token_sealed) {
-      const rt = await copilotGithubRuntime(env);
-      if (rt) {
-        try {
-          const accessToken = await unseal(rt.key, existing.access_token_sealed, copilotGrantAad(userId, githubUserId, "access"));
-          revokedAtGitHub = await deleteToken(rt.config, accessToken);
-        } catch {
-          revokedAtGitHub = false;
-        }
+  const optOut = ghGrant?.github_user_id === githubUserId;
+  if (!existing && (!optOut || (await readCopilotPreferences(env.DB, userId))?.reuse_github_opt_out === 1)) {
+    return { removed: false, revokedAtGitHub: false };
+  }
+  let revokedAtGitHub = false;
+  if (existing?.source === "copilot_app" && existing.access_token_sealed) {
+    const rt = await copilotGithubRuntime(env);
+    if (rt) {
+      try {
+        const accessToken = await unseal(rt.key, existing.access_token_sealed, copilotGrantAad(userId, githubUserId, "access"));
+        revokedAtGitHub = await deleteToken(rt.config, accessToken);
+      } catch {
+        revokedAtGitHub = false;
       }
     }
-    await env.DB.prepare(
-      "delete from copilot_github_grants where user_id = ? and github_user_id = ?",
-    ).bind(userId, githubUserId).run();
-    // If this was the same GitHub user as `DAEX for GitHub`, opt out of auto-reuse so it stays disconnected.
-    if (ghGrant && ghGrant.github_user_id === githubUserId) {
-      await setReuseGithubOptOut(env.DB, userId, true, now);
-    }
-    logGithubApp({ app: "copilot", event: "github_app.disconnected", userId, githubUserId, source: existing.source });
-    return { removed: true, revokedAtGitHub };
   }
-
-  // Disconnecting the virtual auto-upgraded `DAEX for GitHub` account: opt out without touching `github_app_grants`.
-  const optedOut = await isReuseGithubOptedOut(env.DB, userId);
-  if (ghGrant && !optedOut && ghGrant.github_user_id === githubUserId) {
-    await setReuseGithubOptOut(env.DB, userId, true, now);
-    logGithubApp({ app: "copilot", event: "github_app.disconnected", userId, githubUserId, source: "github_app" });
-    return { removed: true, revokedAtGitHub: false };
-  }
-  return { removed: false, revokedAtGitHub: false };
+  // Opt out atomically so deleting the grant cannot briefly re-enable automatic reuse.
+  await env.DB.batch([
+    env.DB.prepare("delete from copilot_github_grants where user_id = ? and github_user_id = ?").bind(userId, githubUserId),
+    ...(optOut ? [reusePreference(env.DB, userId, true, now)] : []),
+    env.DB.prepare(`
+      update copilot_github_preferences set default_cloud_github_user_id = null, updated_at = ?
+      where user_id = ? and default_cloud_github_user_id = ?
+    `).bind(now, userId, githubUserId),
+  ]);
+  logGithubApp({ app: "copilot", event: "github_app.disconnected", userId, githubUserId, source: existing?.source ?? "github_app" });
+  return { removed: true, revokedAtGitHub };
 }
 
 export type CopilotServedToken = {
@@ -629,7 +639,7 @@ async function renewCopilotAppRow(
 export async function serveCopilotGithubToken(
   env: CopilotGithubEnv,
   userId: string,
-  request: { githubUserId?: number; machineKey?: string | null; isCloud?: boolean; rejectedSha256?: string | null },
+  request: CopilotGithubTokenRequest,
   now = Date.now(),
 ): Promise<CopilotTokenOutcome> {
   const listed = await listCopilotGithubAccounts(env, userId, {
@@ -643,7 +653,8 @@ export async function serveCopilotGithubToken(
       ?? listed.accounts[0]
       ?? null;
   if (!target) return { kind: "not_connected" };
-  if (!target.availableHere) return { kind: "scope_excluded" };
+  const pinnedResume = request.purpose === "existing_chat" && request.githubUserId != null;
+  if (!target.availableHere && !pinnedResume) return { kind: "scope_excluded" };
   if (target.state === "needs_reauth") return { kind: "needs_reauth", reason: target.reason ?? "bad_refresh_token" };
 
   if (target.source === "github_app") {
@@ -654,6 +665,7 @@ export async function serveCopilotGithubToken(
       minRemainingMs: COPILOT_GITHUB_TOKEN_MARGIN_MS,
     }, now);
     if (outcome.kind !== "token") return outcome;
+    if (outcome.token.githubUserId !== target.githubUserId) return { kind: "not_connected" };
     return {
       kind: "token",
       reason: outcome.reason,

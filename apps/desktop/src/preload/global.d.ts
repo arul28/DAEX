@@ -2204,6 +2204,7 @@ declare global {
         copilotAccountsSignInRead?: (args: CopilotAccountsSignInReadArgs, pin?: OpenProjectBinding | null) => Promise<CopilotGithubSignInReadResponse>;
         copilotAccountsSetWhere?: (args: CopilotAccountsSetWhereArgs, pin?: OpenProjectBinding | null) => Promise<CopilotGithubAccountsResponse>;
         copilotAccountsRemove?: (args: CopilotAccountsRemoveArgs, pin?: OpenProjectBinding | null) => Promise<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }>;
+        /** Sets the pinned computer's default, or the DAEX Cloud default with isCloud: true. */
         copilotAccountsSetDefault?: (args: CopilotAccountsSetDefaultArgs, pin?: OpenProjectBinding | null) => Promise<CopilotMachineAccountsSnapshot>;
         /**
          * An agent CLI's own sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi)

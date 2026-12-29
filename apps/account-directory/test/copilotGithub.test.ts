@@ -238,10 +238,16 @@ describe("GitHub Copilot multi-account OAuth routes", () => {
     });
     expect((tok.body as { useForSec: number }).useForSec).toBeGreaterThan(3600);
 
+    const selected = await w.callCopilot("PUT", "/github/copilot/default-cloud", { githubUserId: 1001 });
+    expect(selected.status).toBe(200);
+    expect(selected.body).toMatchObject({ defaultCloudGithubUserId: 1001 });
+    expect((await w.callCopilot("GET", COPILOT_GITHUB_PATHS.accounts)).body).toMatchObject({ defaultCloudGithubUserId: 1001 });
+
     // 3. Disconnecting it from Copilot opts out of reuse WITHOUT deleting `github_app_grants`.
     const removed = await w.callCopilot("DELETE", `${COPILOT_GITHUB_PATHS.accounts}/1001`);
     expect(removed.status).toBe(200);
     expect(removed.body).toMatchObject({
+      defaultCloudGithubUserId: null,
       accounts: [],
       reusableGithubApp: { githubUserId: 1001, login: "personal-octo" },
     });
@@ -249,13 +255,14 @@ describe("GitHub Copilot multi-account OAuth routes", () => {
     expect(ghGrant?.github_login).toBe("personal-octo");
 
     // 4. Token request is now refused since the account opted out.
-    const refused = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 1001, isCloud: true });
+    const refused = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 1001, isCloud: true, purpose: "existing_chat" });
     expect(refused.status).toBe(404);
 
     // 5. 1-click reuse immediately restores Copilot access everywhere + Cloud.
     const reused = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.reuseGithub, {});
     expect(reused.status).toBe(200);
     expect(reused.body).toMatchObject({
+      defaultCloudGithubUserId: null,
       reusableGithubApp: null,
       accounts: [{ githubUserId: 1001, login: "personal-octo", source: "github_app", availableOnCloud: true }],
     });
@@ -290,6 +297,14 @@ describe("GitHub Copilot multi-account OAuth routes", () => {
     const studioDenied = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 2002, machineKey: "mk-studio" });
     expect(studioDenied.status).toBe(403);
 
+    for (const target of [{ machineKey: "mk-studio" }, { isCloud: true }]) {
+      const request = { ...target, githubUserId: 2002 };
+      expect((await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { ...request, purpose: "new_chat" })).status).toBe(403);
+      const resumed = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { ...request, purpose: "existing_chat" });
+      expect(resumed.status).toBe(200);
+      expect(resumed.body).toMatchObject({ githubUserId: 2002 });
+    }
+
     // On `mk-sep` (`kept_separate = 1`): `personal-octo` (mode: everywhere) is excluded, `work-corp` (explicitly listed) is allowed!
     const onSep = await w.callCopilot("GET", `${COPILOT_GITHUB_PATHS.accounts}?machineKey=mk-sep`);
     const sepAccounts = (onSep.body as { accounts: Array<{ githubUserId: number; availableHere: boolean }> }).accounts;
@@ -299,6 +314,30 @@ describe("GitHub Copilot multi-account OAuth routes", () => {
     expect(sepDenied.status).toBe(403);
     const sepAllowed = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 2002, machineKey: "mk-sep" });
     expect(sepAllowed.status).toBe(200);
+    const unbound = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { machineKey: "mk-other", purpose: "existing_chat" });
+    expect(unbound.body).toMatchObject({ githubUserId: 1001 });
+  });
+
+  it("keeps Cloud defaults account-scoped and refuses a disconnected or expired account even on resume", async () => {
+    const w = createTestWorld();
+    await w.connectCopilotApp("user_1", { id: 2002, login: "work-corp" });
+    const path = "/github/copilot/default-cloud";
+    const choice = { githubUserId: 2002 };
+    expect((await w.callCopilot("PUT", path, choice, "user_2")).status).toBe(404);
+    expect((await w.callCopilot("PUT", path, choice)).status).toBe(200);
+    expect((await w.callCopilot("PUT", path, {})).status).toBe(400);
+    expect((await w.callCopilot("GET", COPILOT_GITHUB_PATHS.accounts)).body).toMatchObject({ defaultCloudGithubUserId: 2002 });
+    expect((await w.callCopilot("PUT", path, { githubUserId: null })).body).toMatchObject({ defaultCloudGithubUserId: null });
+    await w.callCopilot("PUT", path, choice);
+    const resume = { ...choice, isCloud: true, purpose: "existing_chat" };
+    await w.callCopilot("PUT", COPILOT_GITHUB_PATHS.accounts + "/2002/where", { where: { mode: "only", machines: [] } });
+    expect((await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { isCloud: true, purpose: "existing_chat" })).status).toBe(403);
+    w.db.raw.prepare("update copilot_github_grants set state = 'needs_reauth' where github_user_id = ?").run(2002);
+    expect((await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, resume)).status).toBe(401);
+    expect((await w.callCopilot("PUT", path, choice)).status).toBe(409);
+    const removed = await w.callCopilot("DELETE", COPILOT_GITHUB_PATHS.accounts + "/2002");
+    expect(removed.body).toMatchObject({ defaultCloudGithubUserId: null });
+    expect((await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, resume)).status).toBe(404);
   });
 
   it("proactively refreshes tokens within the 75-minute margin and wipes data on account erasure", async () => {

@@ -4,7 +4,7 @@ import type {
   CopilotGithubSignInReadResponse,
   CopilotGithubSignInStartResponse,
 } from "../../../../account-directory/src/copilotGithub/contract";
-import type { WhereScope } from "../whereScope";
+import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../whereScope";
 
 export type {
   CopilotGithubAccountsResponse,
@@ -45,4 +45,26 @@ export type CopilotAccountsRemoveArgs = {
 
 export type CopilotAccountsSetDefaultArgs = {
   githubUserId: number | null;
+  /** True selects the account-wide Cloud preference. Otherwise use the pinned computer. */
+  isCloud?: boolean;
 };
+
+/** Toggle one target without changing access for offline or future computers. */
+export function toggleCopilotWhereTarget(
+  where: WhereScope,
+  targetKey: string,
+  enabled: boolean,
+  knownMachineKeys: readonly string[] = [],
+): WhereScope {
+  const key = targetKey.trim();
+  if (!key) return where;
+  const only = where.mode === "only";
+  const listed = new Set(where.machines);
+  if (only === enabled) listed.add(key);
+  else listed.delete(key);
+  if (!only && !listed.size) return { mode: "everywhere", machines: [] };
+
+  // Keep the menu's order, including Cloud, without dropping unlisted computers.
+  const order = new Set([...knownMachineKeys, DAEX_CLOUD_WHERE_KEY, ...listed]);
+  return { mode: only ? "only" : "except", machines: [...order].filter((entry) => listed.has(entry)) };
+}

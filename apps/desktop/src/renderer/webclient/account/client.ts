@@ -1529,6 +1529,7 @@ export class BrowserAccountClient {
     const allowed = (request.method === "GET" && pathname === "/github/copilot/accounts")
       || (request.method === "POST" && pathname === "/github/copilot/accounts/reuse-github")
       || (request.method === "POST" && pathname === "/github/copilot/sign-in")
+      || (request.method === "PUT" && pathname === "/github/copilot/default-cloud")
       || (request.method === "GET" && /^\/github\/copilot\/sign-in\/gc_[0-9a-f]{32}$/.test(pathname ?? ""))
       || (request.method === "PUT" && /^\/github\/copilot\/accounts\/\d+\/where$/.test(pathname ?? ""))
       || (request.method === "DELETE" && /^\/github\/copilot\/accounts\/\d+$/.test(pathname ?? ""));

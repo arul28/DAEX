@@ -123,6 +123,10 @@ export function createCopilotAccountClient(deps: CopilotAccountClientDeps) {
     return requestJson<CopilotGithubAccountsResponse>("PUT", copilotGithubAccountWherePath(githubUserId), { where });
   }
 
+  async function setCloudDefault(githubUserId: number | null): Promise<CopilotGithubAccountsResponse> {
+    return requestJson<CopilotGithubAccountsResponse>("PUT", COPILOT_GITHUB_PATHS.defaultCloud, { githubUserId });
+  }
+
   async function removeAccount(githubUserId: number): Promise<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }> {
     clearCache(githubUserId);
     return requestJson<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }>(
@@ -133,11 +137,13 @@ export function createCopilotAccountClient(deps: CopilotAccountClientDeps) {
 
   async function getToken(options?: {
     githubUserId?: number;
+    forExistingChat?: boolean;
     forceRefresh?: boolean;
     rejectedSha256?: string;
   }): Promise<CopilotGithubTokenResponse & { expiresInSec: number }> {
     const now = Date.now();
-    if (options?.githubUserId != null && !options.forceRefresh && !options.rejectedSha256) {
+    // A cached renewal is not authorization to start a new chat after a remote scope change.
+    if (options?.forExistingChat && options.githubUserId != null && !options.forceRefresh && !options.rejectedSha256) {
       const cached = tokenCache.get(options.githubUserId);
       if (cached && now < cached.stopAt && cached.expiresAtMs - now > COPILOT_SDK_MIN_REMAINING_MS) {
         return {
@@ -150,6 +156,7 @@ export function createCopilotAccountClient(deps: CopilotAccountClientDeps) {
     const isCloud = deps.isCloud?.() === true;
     const token = await requestJson<CopilotGithubTokenResponse>("POST", COPILOT_GITHUB_PATHS.token, {
       ...(options?.githubUserId != null ? { githubUserId: options.githubUserId } : {}),
+      purpose: options?.forExistingChat && options.githubUserId != null ? "existing_chat" : "new_chat",
       ...(machineKey ? { machineKey } : {}),
       ...(isCloud ? { isCloud: true } : {}),
       ...(options?.rejectedSha256 ? { rejectedSha256: options.rejectedSha256 } : {}),
@@ -170,6 +177,7 @@ export function createCopilotAccountClient(deps: CopilotAccountClientDeps) {
     startSignIn,
     readSignIn,
     setWhere,
+    setCloudDefault,
     removeAccount,
     getToken,
     clearCache,

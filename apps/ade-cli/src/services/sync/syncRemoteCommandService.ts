@@ -9640,15 +9640,14 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     return result;
   }, "runtime");
   register("ai.copilotAccountsSetDefault", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
-    const mod = await copilotAccounts();
-    const githubUserId = payload.githubUserId == null
-      ? null
-      : typeof payload.githubUserId === "number" && Number.isSafeInteger(payload.githubUserId) && payload.githubUserId > 0
-        ? payload.githubUserId
-        : null;
-    mod.setCopilotDefaultGithubUserId(githubUserId);
+    const { githubUserId, isCloud } = payload;
+    if ((githubUserId !== null && (typeof githubUserId !== "number" || !Number.isSafeInteger(githubUserId) || githubUserId <= 0))
+      || (isCloud !== undefined && typeof isCloud !== "boolean")) {
+      throw codedError("Choose a valid Copilot account and target.", "invalid_args");
+    }
+    const result = await (await copilotAccounts()).setCopilotAccountsDefault({ githubUserId, isCloud });
     invalidateReadinessAfterSignIn();
-    return mod.getCopilotMachineAccountsSnapshot();
+    return result;
   }, "runtime");
   // ADE's pinned copy of a provider's tool on THIS machine, the same calls as
   // the desktop's `ai.pinnedToolStatus` / `ai.pinnedToolDownload` actions. The

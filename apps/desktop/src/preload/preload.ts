@@ -8092,9 +8092,11 @@ const adeBridge = {
       return result;
     },
     copilotAccountsSetDefault: async (args: CopilotAccountsSetDefaultArgs, pin?: OpenProjectBinding | null): Promise<CopilotMachineAccountsSnapshot> => {
-      const result = await callPinnedOrBoundRuntimeActionOr<CopilotMachineAccountsSnapshot>(pin, "ai", "copilotAccountsSetDefault", { args }, () =>
-        ipcRenderer.invoke(IPC.aiCopilotAccountsSetDefault, args),
-      );
+      const local = () => ipcRenderer.invoke(IPC.aiCopilotAccountsSetDefault, args);
+      // Cloud preferences belong to the account. A sleeping pinned computer need not wake.
+      const result = args.isCloud === true
+        ? await local()
+        : await callPinnedOrBoundRuntimeActionOr<CopilotMachineAccountsSnapshot>(pin, "ai", "copilotAccountsSetDefault", { args }, local);
       aiStatusCache.clear();
       return result;
     },

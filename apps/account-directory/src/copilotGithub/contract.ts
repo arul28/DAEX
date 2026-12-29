@@ -15,6 +15,7 @@ export const COPILOT_GITHUB_PATHS = {
   signIn: "/github/copilot/sign-in",
   callback: "/github/copilot/callback",
   token: "/github/copilot/token",
+  defaultCloud: "/github/copilot/default-cloud",
 } as const;
 
 export const copilotGithubSignInPath = (id: string): string =>
@@ -62,6 +63,8 @@ export type CopilotReusableGithubApp = {
 
 export type CopilotGithubAccountsResponse = {
   accounts: CopilotGithubAccountSummary[];
+  /** Preferred OAuth account for new Cloud chats. Null selects the first available account. */
+  defaultCloudGithubUserId: number | null;
   /** Set when `DAEX for GitHub` is connected, active, and opted out of Copilot reuse (for the 1-click button). */
   reusableGithubApp: CopilotReusableGithubApp | null;
   /** True when the dedicated `DAEX for Copilot` app is configured on this server. */
@@ -92,6 +95,8 @@ export type CopilotGithubWhereRequest = {
 };
 
 export type CopilotGithubTokenRequest = {
+  /** Only a chat pinned to an explicit GitHub user can renew outside the current scope. */
+  purpose?: "new_chat" | "existing_chat";
   githubUserId?: number;
   machineKey?: string;
   isCloud?: boolean;

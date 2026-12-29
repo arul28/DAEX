@@ -17,6 +17,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  CopilotAccountsSetDefaultArgs,
   CopilotGithubAccountsResponse,
   CopilotGithubAccountSummary,
   CopilotGithubSignInReadResponse,
@@ -24,7 +25,7 @@ import type {
   CopilotMachineAccountsSnapshot,
 } from "../../../shared/types/copilotAccounts";
 import type { WhereScope } from "../../../shared/whereScope";
-import { DEFAULT_API_CREDENTIAL_ID, providerKeyEligible } from "../../../shared/types/apiCredentials";
+import { DEFAULT_API_CREDENTIAL_ID, cloudProviderKeyEligible, providerKeyEligible } from "../../../shared/types/apiCredentials";
 import {
   configureCopilotAccountAuth,
   getCachedCopilotAccounts,
@@ -34,6 +35,7 @@ import {
   setCachedCopilotAccounts,
   type CopilotAccountAuthBridge,
 } from "./copilotAccountConfig";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { notifyProviderLoginsChanged } from "../providerLogins/providerLoginHooks";
 import { copilotConfigHome, ghHostsFiles } from "../shared/providerConfigHomes";
 
@@ -45,7 +47,7 @@ export type CopilotResolvedSessionAuth =
       githubUserId: number;
       login: string;
       source: "copilot_app" | "github_app";
-      acquireToken: (options?: { forceRefresh?: boolean }) => Promise<{ accessToken: string; expiresInSec: number }>;
+      acquireToken: (options?: { forceRefresh?: boolean; forExistingChat?: boolean }) => Promise<{ accessToken: string; expiresInSec: number }>;
     }
   | { kind: "pat"; token: string; credentialId: string }
   | { kind: "local" }
@@ -88,6 +90,24 @@ export function setCopilotDefaultGithubUserId(githubUserId: number | null): void
   } catch {
     // Non-fatal preference write failure.
   }
+}
+
+export async function setCopilotCloudDefaultGithubUserId(githubUserId: number | null): Promise<CopilotGithubAccountsResponse> {
+  const client = getCopilotAccountClient();
+  if (!client) throw new Error("Sign in to DAEX first.");
+  const next = await client.setCloudDefault(githubUserId);
+  // The PUT returns a Cloud-scoped list. Never cache it as this computer's list.
+  setCachedCopilotAccounts(null);
+  notifyProviderLoginsChanged();
+  return next;
+}
+
+export async function setCopilotAccountsDefault(args: CopilotAccountsSetDefaultArgs): Promise<CopilotMachineAccountsSnapshot> {
+  const id = args?.githubUserId;
+  if (id !== null && (!Number.isSafeInteger(id) || id <= 0)) throw new Error("Choose a valid GitHub user ID.");
+  if (args.isCloud === true) await setCopilotCloudDefaultGithubUserId(id);
+  else setCopilotDefaultGithubUserId(id);
+  return getCopilotMachineAccountsSnapshot();
 }
 
 function parseCopilotConfigLogins(raw: string): string[] {
@@ -186,6 +206,7 @@ export async function getCopilotMachineAccountsSnapshot(options?: {
       accounts: [],
       reusableGithubApp: null,
       copilotAppConfigured: false,
+      defaultCloudGithubUserId: null,
       defaultGithubUserId,
       localCopilotLogin,
       localGhLogin,
@@ -207,6 +228,7 @@ export async function getCopilotMachineAccountsSnapshot(options?: {
       accounts: [],
       reusableGithubApp: null,
       copilotAppConfigured: false,
+      defaultCloudGithubUserId: null,
       defaultGithubUserId,
       localCopilotLogin,
       localGhLogin,
@@ -220,7 +242,7 @@ export async function reuseConnectedGithubForCopilot(): Promise<CopilotGithubAcc
   const client = getCopilotAccountClient();
   if (!client) throw new Error("Sign in to DAEX first.");
   const next = await client.reuseGithub();
-  setCachedCopilotAccounts({ at: Date.now(), data: next });
+  setCachedCopilotAccounts(null);
   notifyProviderLoginsChanged();
   return next;
 }
@@ -252,7 +274,7 @@ export async function setCopilotGithubAccountWhere(
   const client = getCopilotAccountClient();
   if (!client) throw new Error("Sign in to DAEX first.");
   const next = await client.setWhere(githubUserId, where);
-  setCachedCopilotAccounts({ at: Date.now(), data: next });
+  setCachedCopilotAccounts(null);
   notifyProviderLoginsChanged();
   return next;
 }
@@ -264,23 +286,25 @@ export async function removeCopilotGithubAccount(
   if (!client) throw new Error("Sign in to DAEX first.");
   const next = await client.removeAccount(githubUserId);
   if (getCopilotDefaultGithubUserId() === githubUserId) setCopilotDefaultGithubUserId(null);
-  setCachedCopilotAccounts({ at: Date.now(), data: next });
+  setCachedCopilotAccounts(null);
   notifyProviderLoginsChanged();
   return next;
 }
 
 function pickActiveOAuthAccount(
-  accounts: readonly CopilotGithubAccountSummary[],
+  listed: CopilotGithubAccountsResponse,
+  isCloud: boolean,
   requestedGithubUserId?: number | null,
+  forExistingChat = false,
 ): CopilotGithubAccountSummary | null {
+  const available = (account: CopilotGithubAccountSummary) => isCloud ? account.availableOnCloud : account.availableHere;
   if (requestedGithubUserId != null) {
-    const match = accounts.find((a) => a.githubUserId === requestedGithubUserId) ?? null;
-    return match && match.state === "active" && match.availableHere ? match : null;
+    return listed.accounts.find((a) => a.githubUserId === requestedGithubUserId
+      && a.state === "active" && (forExistingChat || available(a))) ?? null;
   }
-  const usable = accounts.filter((a) => a.state === "active" && a.availableHere);
-  if (!usable.length) return null;
-  const preferredId = getCopilotDefaultGithubUserId();
-  return (preferredId != null ? usable.find((a) => a.githubUserId === preferredId) : null) ?? usable[0]!;
+  const usable = listed.accounts.filter((a) => a.state === "active" && available(a));
+  const preferredId = isCloud ? listed.defaultCloudGithubUserId : getCopilotDefaultGithubUserId();
+  return usable.find((a) => a.githubUserId === preferredId) ?? usable[0] ?? null;
 }
 
 /**
@@ -291,45 +315,28 @@ export async function resolveCopilotSessionAuth(options?: {
   githubUserId?: number | null;
   credentialId?: string | null;
   explicitPat?: boolean;
+  forExistingChat?: boolean;
   env?: NodeJS.ProcessEnv;
 }): Promise<CopilotResolvedSessionAuth> {
   const env = options?.env ?? process.env;
+  const isCloud = getCopilotAccountBridge()?.isCloud() ?? isAdeCloudComputer(env);
+  const eligible = isCloud ? cloudProviderKeyEligible : providerKeyEligible;
   const requestedPatId = options?.credentialId?.trim() || (options?.explicitPat ? DEFAULT_API_CREDENTIAL_ID : null);
 
   // 1. Explicit Fine-Grained PAT selection
   if (requestedPatId) {
     const { getApiCredentialKey, getApiCredentialSummary } = await import("./apiKeyStore");
     const summary = getApiCredentialSummary("copilot", requestedPatId);
-    const token = summary?.source === "store" && providerKeyEligible(summary, true)
+    const token = summary?.source === "store" && eligible(summary, true)
       ? getApiCredentialKey("copilot", requestedPatId)
       : null;
     return token ? { kind: "pat", token, credentialId: requestedPatId } : { kind: "none" };
   }
 
-  // 2. Explicit OAuth GitHub account selection
+  // Recheck the scope and default at session open, including changes made from another device.
   const activeClient = getCopilotAccountClient();
-  if (options?.githubUserId != null) {
-    const listed = await listCopilotOAuthAccounts();
-    const match = listed ? pickActiveOAuthAccount(listed.accounts, options.githubUserId) : null;
-    if (!match || !activeClient) return { kind: "none" };
-    return {
-      kind: "oauth",
-      githubUserId: match.githubUserId,
-      login: match.login,
-      source: match.source,
-      acquireToken: async (opts) => {
-        const res = await activeClient.getToken({
-          githubUserId: match.githubUserId,
-          forceRefresh: opts?.forceRefresh,
-        });
-        return { accessToken: res.accessToken, expiresInSec: res.expiresInSec };
-      },
-    };
-  }
-
-  // 3. Default / active DAEX Copilot OAuth account allowed on this machine
-  const listed = await listCopilotOAuthAccounts();
-  const oauth = listed ? pickActiveOAuthAccount(listed.accounts) : null;
+  const listed = await listCopilotOAuthAccounts({ force: options?.forExistingChat !== undefined });
+  const oauth = listed ? pickActiveOAuthAccount(listed, isCloud, options?.githubUserId, options?.forExistingChat) : null;
   if (oauth && activeClient) {
     return {
       kind: "oauth",
@@ -339,12 +346,15 @@ export async function resolveCopilotSessionAuth(options?: {
       acquireToken: async (opts) => {
         const res = await activeClient.getToken({
           githubUserId: oauth.githubUserId,
+          forExistingChat: opts?.forExistingChat ?? options?.forExistingChat,
           forceRefresh: opts?.forceRefresh,
         });
         return { accessToken: res.accessToken, expiresInSec: res.expiresInSec };
       },
     };
   }
+
+  if (options?.githubUserId != null) return { kind: "none" };
 
   // 4. Local `copilot login` or `gh auth` (or explicit shell `COPILOT_GITHUB_TOKEN`)
   if (env.COPILOT_GITHUB_TOKEN?.trim() || readLocalCopilotLogin(env) || readLocalGhLogin(env)) {
@@ -355,7 +365,7 @@ export async function resolveCopilotSessionAuth(options?: {
   try {
     const { getApiCredentialKey, getApiCredentialSummary } = await import("./apiKeyStore");
     const summary = getApiCredentialSummary("copilot", DEFAULT_API_CREDENTIAL_ID);
-    if (summary?.source === "store" && providerKeyEligible(summary, false)) {
+    if (summary?.source === "store" && eligible(summary, false)) {
       const token = getApiCredentialKey("copilot", DEFAULT_API_CREDENTIAL_ID);
       if (token) return { kind: "pat", token, credentialId: DEFAULT_API_CREDENTIAL_ID };
     }

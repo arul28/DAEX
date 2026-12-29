@@ -873,13 +873,14 @@ export function createMiscNamespaces(
           accounts: [],
           reusableGithubApp: null,
           copilotAppConfigured: false,
+          defaultCloudGithubUserId: null,
           defaultGithubUserId: null,
           localCopilotLogin: null,
           localGhLogin: null,
           accountReachable: false,
         };
       }
-      const query = !pin ? "?isCloud=true" : "";
+      const query = !pin ? "?isCloud=1" : "";
       const response = await accountClient.copilotGithubRequest({
         method: "GET",
         path: `/github/copilot/accounts${query}`,
@@ -890,6 +891,7 @@ export function createMiscNamespaces(
           accounts: [],
           reusableGithubApp: null,
           copilotAppConfigured: false,
+          defaultCloudGithubUserId: null,
           defaultGithubUserId: null,
           localCopilotLogin: null,
           localGhLogin: null,
@@ -965,6 +967,24 @@ export function createMiscNamespaces(
       return response.body as CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean };
     },
     copilotAccountsSetDefault: async (args: CopilotAccountsSetDefaultArgs, pin?: RuntimePinArg): Promise<CopilotMachineAccountsSnapshot> => {
+      if (args.isCloud === true) {
+        if (!accountClient) throw new Error("Sign in to DAEX first.");
+        const response = await accountClient.copilotGithubRequest({
+          method: "PUT",
+          path: "/github/copilot/default-cloud",
+          body: { githubUserId: args.githubUserId },
+        });
+        if (response.status < 200 || response.status >= 300) {
+          throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not update the default Copilot account on DAEX Cloud.");
+        }
+        return {
+          ...response.body as CopilotGithubAccountsResponse,
+          defaultGithubUserId: null,
+          localCopilotLogin: null,
+          localGhLogin: null,
+          accountReachable: true,
+        };
+      }
       resolveWebPinScope("ai.copilotAccountsSetDefault", pin, infra);
       return await call<CopilotMachineAccountsSnapshot>("ai.copilotAccountsSetDefault", args, () => {
         throw new Error("Could not update the default Copilot account on that computer.");

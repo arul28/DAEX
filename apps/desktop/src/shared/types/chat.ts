@@ -4048,6 +4048,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   /** Muse Code MSP session id (UUIDv7) used for `session/resume` and CLI handoff. */
   museSessionId?: string | null;
   droidPermissionMode?: AgentChatDroidPermissionMode;
+  /** Copilot GitHub OAuth account for this chat. Use credentialId for a PAT instead. */
+  githubUserId?: number;
   copilotPermissionMode?: AgentChatCopilotPermissionMode;
   copilotContextTier?: AgentChatCopilotContextTier;
   copilotAutoTier?: AgentChatCopilotAutoTier | null;
@@ -4328,6 +4330,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   /** Muse Code MSP session id (UUIDv7) used for `session/resume` and CLI handoff. */
   museSessionId?: string | null;
   droidPermissionMode?: AgentChatDroidPermissionMode;
+  /** Copilot GitHub OAuth account for this chat. Use credentialId for a PAT instead. */
+  githubUserId?: number;
   copilotPermissionMode?: AgentChatCopilotPermissionMode;
   copilotContextTier?: AgentChatCopilotContextTier;
   copilotAutoTier?: AgentChatCopilotAutoTier | null;
@@ -5470,6 +5474,8 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   /** Muse Code MSP session id (UUIDv7) used for `session/resume` and CLI handoff. */
   museSessionId?: string | null;
   droidPermissionMode?: AgentChatDroidPermissionMode;
+  /** Copilot GitHub OAuth account for this chat. Use credentialId for a PAT instead. */
+  githubUserId?: number;
   copilotPermissionMode?: AgentChatCopilotPermissionMode;
   copilotContextTier?: AgentChatCopilotContextTier;
   copilotAutoTier?: AgentChatCopilotAutoTier | null;

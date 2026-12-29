@@ -66,5 +66,6 @@ create index if not exists copilot_github_sign_ins_created on copilot_github_sig
 create table if not exists copilot_github_preferences (
   user_id text primary key,
   reuse_github_opt_out integer not null default 0,
+  default_cloud_github_user_id integer,
   updated_at integer not null
 );

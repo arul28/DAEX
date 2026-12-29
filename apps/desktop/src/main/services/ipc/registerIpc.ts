@@ -6490,11 +6490,11 @@ export function registerIpc({
     getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
     return result;
   });
-  handle(IPC.aiCopilotAccountsSetDefault, async (_event, arg: { githubUserId: number | null }) => {
-    const { setCopilotDefaultGithubUserId, getCopilotMachineAccountsSnapshot } = await import("../ai/copilotAccountAuth");
-    setCopilotDefaultGithubUserId(arg?.githubUserId ?? null);
+  handle(IPC.aiCopilotAccountsSetDefault, async (_event, arg: import("../../../shared/types/copilotAccounts").CopilotAccountsSetDefaultArgs) => {
+    const { setCopilotAccountsDefault } = await import("../ai/copilotAccountAuth");
+    const result = await setCopilotAccountsDefault(arg);
     getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
-    return getCopilotMachineAccountsSnapshot();
+    return result;
   });
 
   // The unpinned route for an agent CLI's sign-in (Grok, Devin, Muse,
