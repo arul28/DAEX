@@ -303,11 +303,13 @@ describe("attachmentUploadService", () => {
     expect(registry.pendingCount()).toBe(1);
   });
 
-  it("rejects empty uploads and cleans up truncated mid-stream disconnects without committing", async () => {
-    const emptyTicket = registry.issue({ projectRoot: tempRoot, filename: "empty.png" });
-    const emptyResponse = await upload(emptyTicket.ticket, Buffer.alloc(0));
-    expect(emptyResponse.status).toBe(400);
-    expect(listedAttachments()).toEqual([]);
+  it("rejects empty image uploads and cleans up truncated mid-stream disconnects without committing", async () => {
+    for (const filename of ["empty.png", "clipboard"]) {
+      const emptyTicket = registry.issue({ projectRoot: tempRoot, filename });
+      const emptyResponse = await upload(emptyTicket.ticket, Buffer.alloc(0));
+      expect(emptyResponse.status).toBe(400);
+      expect(listedAttachments()).toEqual([]);
+    }
 
     const truncatedTicket = registry.issue({ projectRoot: tempRoot, filename: "shot.png" });
     await new Promise<void>((resolve) => {

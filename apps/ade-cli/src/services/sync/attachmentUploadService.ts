@@ -216,7 +216,6 @@ async function resolveUploadedImageDestPath(
   attachmentsDir: string,
   ext: string,
 ): Promise<string> {
-  if (ext && !IMAGE_ATTACHMENT_MEDIA_TYPES[ext]) return destPath;
   const handle = await fs.promises.open(partPath, "r");
   try {
     const head = Buffer.alloc(1024);
@@ -388,8 +387,9 @@ export function createAttachmentUploadRegistry(options?: {
         return;
       }
 
-      const rejectEmpty = Boolean(IMAGE_ATTACHMENT_MEDIA_TYPES[entry.ext]);
-      const result = await streamBodyToFile(request, partPath, maxBytes, declaredLength, rejectEmpty);
+      // Clipboard images can arrive without an extension. Require bytes before sniffing their format.
+      const mayBeImage = !entry.ext || Boolean(IMAGE_ATTACHMENT_MEDIA_TYPES[entry.ext]);
+      const result = await streamBodyToFile(request, partPath, maxBytes, declaredLength, mayBeImage);
       if (!result.ok) {
         await unlinkStagedAttachmentQuietly(partPath);
         if (result.reason === "too_large") {
@@ -415,7 +415,9 @@ export function createAttachmentUploadRegistry(options?: {
         if (isPastedDest) {
           destPath = await commitPastedAttachmentPart(partPath, destPath, attachmentsDir, entry.ext);
         } else {
-          destPath = await resolveUploadedImageDestPath(partPath, destPath, attachmentsDir, entry.ext);
+          if (mayBeImage) {
+            destPath = await resolveUploadedImageDestPath(partPath, destPath, attachmentsDir, entry.ext);
+          }
           await commitStagedAttachmentPart(partPath, destPath);
         }
       } catch (error) {
