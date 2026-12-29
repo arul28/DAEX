@@ -182,6 +182,7 @@ export async function deleteCloudAccount(
     env.DB.prepare("delete from cloud_revyl_days where user_id = ?").bind(userId),
     // Its builds (settled in `deleteAccountPhone`): what they cost is in `cloud_revyl_days` above, so they go.
     env.DB.prepare("delete from cloud_phone_builds where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_phone_build_cache where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_phone_app_uploads where user_id = ?").bind(userId),
     // Which chat drove which phone (`cloud_phone_chats`): the person's own, so it goes.
     env.DB.prepare("delete from cloud_phone_chats where user_id = ?").bind(userId),

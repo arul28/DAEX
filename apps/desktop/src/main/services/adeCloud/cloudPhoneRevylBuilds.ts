@@ -49,6 +49,8 @@ export const SAFE_TO_REPEAT = new Set([
   "build.status",
   "build.logs",
   "build.app_version",
+  "build.lookup",
+  "expo_go.resolve",
 ]);
 /** The server's refusal of a new app past the account's daily uploads (`build.app_upload`). */
 const APP_UPLOAD_LIMIT = "app_upload_limit";
@@ -116,29 +118,10 @@ export function refusedError(raw: Raw): CloudPhoneError {
   return new CloudPhoneError(message || `The cloud iPhone answered ${raw.status}.`, code);
 }
 
-/**
- * The account's builds. `touch`: one cheap call to a phone that is up, made
- * every minute while a build runs beside it.
- */
-export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: CloudPhoneHeld) => Promise<unknown>) {
-  /**
-   * Work that runs with a phone up but makes no call to it (a build): the
-   * phone is touched every minute meanwhile, so its idle stop doesn't come
-   * first and the build isn't installed on a fresh phone by building again.
-   */
-  async function whileAwake<T>(phone: CloudPhoneHeld, work: () => Promise<T>): Promise<T> {
-    const awake = setInterval(() => {
-      void touch(phone).catch((error: unknown) => {
-        ctx.logger?.warn?.("cloud_phone.build_keep_awake_failed", { error: error instanceof Error ? error.message : String(error) });
-      });
-    }, BUILD_KEEP_AWAKE_MS);
-    try {
-      return await work();
-    } finally {
-      clearInterval(awake);
-    }
-  }
+export type AccountCallOptions = { query?: Record<string, string>; timeoutMs?: number; builds?: readonly CloudPhoneBuildNeed[]; slot?: string; phoneId?: string; run?: CloudPhoneRunnerRun };
 
+/** Calls to `POST /cloud/phone/call` for one account (`cloudPhoneArtifacts.ts` makes its own through these). */
+export function createAccountCalls(ctx: Pick<CloudPhoneDriverContext, "client">) {
   /**
    * One build call for the account, with or without a phone up: a build
    * belongs to the account, so it names no phone. Checked against the account
@@ -149,7 +132,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     account: string | null,
     action: string,
     body: Record<string, unknown>,
-    options: { query?: Record<string, string>; timeoutMs?: number; builds?: readonly CloudPhoneBuildNeed[]; slot?: string; phoneId?: string; run?: CloudPhoneRunnerRun } = {},
+    options: AccountCallOptions = {},
   ): Promise<Raw> {
     const by = Date.now() + CONNECT_WAIT_MS;
     let retryAttempt = 0;
@@ -183,11 +166,59 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     }
   }
 
-  async function accountJson(account: string | null, action: string, body: Record<string, unknown>, options: Parameters<typeof accountCall>[3] = {}): Promise<Record<string, unknown>> {
+  async function accountJson(account: string | null, action: string, body: Record<string, unknown>, options: AccountCallOptions = {}): Promise<Record<string, unknown>> {
     const raw = await accountCall(account, action, body, options);
     if (raw.status >= 400) throw refusedError(raw);
     return parseJson(raw) ?? {};
   }
+
+  return { accountCall, accountJson };
+}
+
+/** A build's choices, as `build.start`, `build.release` and `build.lookup` take them (`parseBuildChoices` on the server). */
+const buildChoiceArgs = (input: CloudPhoneRunInput): Record<string, unknown> => ({
+  ...(input.expo ? { expo: true } : {}),
+  ...(input.sub ? { path: input.sub.replace(/\\/g, "/") } : {}),
+  ...(input.scheme ? { scheme: input.scheme } : {}),
+  ...(input.configuration ? { configuration: input.configuration } : {}),
+  ...(input.clean ? { clean: true } : {}),
+  ...(input.cacheKey ? { cache_key: input.cacheKey } : {}),
+  ...(input.lockfiles?.length ? { lockfiles: input.lockfiles } : {}),
+  ...(input.xcode ? { xcode: input.xcode } : {}),
+});
+
+/** A simulator build's choices, with what the account finds the finished build by. */
+export const simulatorBuildArgs = (input: CloudPhoneRunInput, nativeFingerprint: string | null): Record<string, unknown> => ({
+  ...buildChoiceArgs(input),
+  ...(input.devClient ? { dev_client: true } : {}),
+  ...(input.fingerprint ? { source_fingerprint: input.fingerprint } : {}),
+  ...(nativeFingerprint ? { native_fingerprint: nativeFingerprint } : {}),
+});
+
+/**
+ * The account's builds. `touch`: one cheap call to a phone that is up, made
+ * every minute while a build runs beside it.
+ */
+export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: CloudPhoneHeld) => Promise<unknown>) {
+  /**
+   * Work that runs with a phone up but makes no call to it (a build): the
+   * phone is touched every minute meanwhile, so its idle stop doesn't come
+   * first and the build isn't installed on a fresh phone by building again.
+   */
+  async function whileAwake<T>(phone: CloudPhoneHeld, work: () => Promise<T>): Promise<T> {
+    const awake = setInterval(() => {
+      void touch(phone).catch((error: unknown) => {
+        ctx.logger?.warn?.("cloud_phone.build_keep_awake_failed", { error: error instanceof Error ? error.message : String(error) });
+      });
+    }, BUILD_KEEP_AWAKE_MS);
+    try {
+      return await work();
+    } finally {
+      clearInterval(awake);
+    }
+  }
+
+  const { accountCall, accountJson } = createAccountCalls(ctx);
 
   /** This account's builds run on the phone itself (NoMac's): the server's answer to a build with no phone. */
   const buildsOnPhone = (raw: Raw): boolean => raw.status === 409 && refusalOf(raw).code === "phone_builds_on_phone";
@@ -218,18 +249,8 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     return fields.key;
   }
 
-  /** A build of an uploaded source's choices, as `build.start` and `build.release` take them (`parseSourceBuild` on the server). */
-  const sourceBuildArgs = (key: string, input: CloudPhoneRunInput): Record<string, unknown> => ({
-    source_key: key,
-    ...(input.expo ? { expo: true } : {}),
-    ...(input.sub ? { path: input.sub.replace(/\\/g, "/") } : {}),
-    ...(input.scheme ? { scheme: input.scheme } : {}),
-    ...(input.configuration ? { configuration: input.configuration } : {}),
-    ...(input.clean ? { clean: true } : {}),
-    ...(input.cacheKey ? { cache_key: input.cacheKey } : {}),
-    ...(input.lockfiles?.length ? { lockfiles: input.lockfiles } : {}),
-    ...(input.xcode ? { xcode: input.xcode } : {}),
-  });
+  /** An uploaded source and its build's choices. */
+  const sourceBuildArgs = (key: string, input: CloudPhoneRunInput): Record<string, unknown> => ({ source_key: key, ...buildChoiceArgs(input) });
 
   /** The build's own step (ADE's, `type: run` — the last `run` step when `setup_steps` precede it). */
   const runStepOf = (status: Record<string, unknown>): Record<string, unknown> | null => {
@@ -392,15 +413,24 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     const target = { slot: awake?.slot ?? slot, phoneId: awake?.phoneId };
     const run = async (): Promise<CloudPhoneBuilt | "phone_builds"> => {
       await runner?.approve?.();
+      runner?.check?.();
       runner?.progress?.({ tool: "app_run", line: "Uploading the project" });
+      // After the approval: it runs the project's own `@expo/fingerprint` on this computer. Before the pack: with the same
+      // source hash before and after it, it is the native code that goes up.
+      const native = await input.nativeFingerprint?.().catch(() => null) ?? null;
+      runner?.check?.();
       const packed = await resolvePackedProject(input.project);
+      // A stop during the approval or the pack uploads nothing.
+      runner?.check?.();
+      const planned = input.fingerprint;
+      if (packed.fingerprint) input.fingerprint = packed.fingerprint;
       const key = await uploadSource(account, packed, input.builds, {}, target);
       if (key === "phone_builds") return key;
       runner?.check?.();
       const raw = await accountCall(
         account,
         "build.start",
-        { ...sourceBuildArgs(key, input), ...(input.prebuilt ? { prebuilt: true } : {}) },
+        { source_key: key, ...simulatorBuildArgs(input, planned === input.fingerprint ? native : null), ...(input.prebuilt ? { prebuilt: true } : {}) },
         { timeoutMs: SLOW_CALL_MS, builds: input.builds, run: runner, ...target },
       );
       // Moved between the upload and the start (the route changed): the phone builds.

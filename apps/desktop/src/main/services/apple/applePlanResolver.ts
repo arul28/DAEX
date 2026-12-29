@@ -948,8 +948,11 @@ function previewOrTestSteps(input: {
   if (input.intent === "test") {
     return [{ label: `Run tests on ${BRAND.CLOUD_NAME} iPhone`, argv: [...input.workspaceCli, "apple", "test", "--machine", "cloud", ...lFlags, ...pFlags, "--text"] }];
   }
-  if (isExpoGo) {
-    return [{ label: `Open in Expo Go on ${BRAND.CLOUD_NAME} iPhone`, argv: [...input.workspaceCli, "expo", "preview", "--machine", "cloud", ...lFlags, ...pFlags, "--text"] }];
+  if (isExpo) {
+    return [{
+      label: isExpoGo ? `Open in Expo Go on ${BRAND.CLOUD_NAME} iPhone` : `Build with a dev client and open on ${BRAND.CLOUD_NAME} iPhone with Fast Refresh`,
+      argv: [...input.workspaceCli, "expo", "preview", "--machine", "cloud", ...lFlags, ...pFlags, "--text"],
+    }];
   }
   return [{
     label: `Build and launch on ${BRAND.CLOUD_NAME} iPhone`,

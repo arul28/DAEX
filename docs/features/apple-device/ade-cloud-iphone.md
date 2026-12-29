@@ -327,7 +327,8 @@ credits when that switch is on. Out of credits with extra off, a start answers
   cloud-iPhone start or simulator build always routes to Revyl, on every plan,
   and NoMac's toolchain row lists `lacks: ["expo"]`. A tester who picked NoMac gets
   `EXPO_NEEDS_RUNNER` instead of a doomed build, and `daex apple test` on an
-  Expo app is refused before any phone starts.
+  Expo app is refused before any phone starts. The gap is about the compile
+  only: the finished app runs on either provider's phone (**Artifacts**).
   `metal` moves nothing now: NoMac's Xcode 27.2 has Apple's Metal Toolchain.
   The need and a start's `missing` report stay on the wire for older apps, and
   the server ignores both. It also ignores the old rows of
@@ -363,11 +364,48 @@ credits when that switch is on. Out of credits with extra off, a start answers
   good build in memory (12 hours, 50 projects, keyed by the source's paths,
   sizes and change times), so a `launch` of the same source installs it
   without building. NoMac always builds with the phone up. The brain decides
-  before it packs (`mayBuildBeforePhone`), as the server routes: the route's
+  before it packs (`buildFirstRoute`), as the server routes: the route's
   first stop, or for an Expo app (read before packing)
   the first stop not found without that build tool (`toolchains[].lacks`). The busy fallback later in the route
   never takes a build the first stop can do, so on an auto route that starts
   with NoMac `daex apple build` refuses at once (exit 1) with nothing packed.
+- **Artifacts** (`phoneArtifacts.ts`, `cloudPhoneArtifacts.ts`). An app goes on
+  a phone by its identity, `CloudPhoneArtifact`: `{ kind: "simulator",
+  versionId }` or `{ kind: "expo_go", sdkMajor, clientVersion }`. The Worker
+  checks that the build is the account's own simulator build, makes the signed
+  download link, and gives it only to the phone's provider. A request with any
+  other field (a link) is refused. No answer, log, report or row has a link.
+  `POST /cloud/phone` takes `artifact` for the start; `app.install_artifact` and
+  `app.install_status` on `/cloud/phone/call` put it on a running phone of either
+  provider. When the link ran out, the status answers `needs_new_link`, and the
+  brain asks for the install once more with that `install_id`: the Worker makes a
+  new link, and a status stays a read. So an Expo app compiles on Revyl's runner and runs on a NoMac phone at the
+  usual price. A Revyl phone starts only for what only Revyl does (`perf`,
+  `network`, `rotate`, `pinch`, `a11y`, device state) or a launch with `--env`.
+  A running phone stays up during the compile and gets the app in place.
+  `GET /cloud/phone` says `installsByArtifact: true`; without it (an older
+  server) the brain keeps the older routes.
+- **Build cache** (`phoneBuildCache.ts`, migration 0171). The brain's memory of
+  a project's last build comes first. Then `build.lookup` asks D1, before
+  anything is packed, uploaded or approved. It finds, for this account:
+  - the exact same source: installed with no upload, no runner and no credits;
+  - for a Debug build of an Expo app, the same native code: also installed as it
+    is, because Metro sends the JavaScript;
+  - for a Release build of an Expo app, the same native code: a build still runs
+    and uses credits, but it only bundles the new JavaScript into the saved app
+    (`phoneExpoRepack.ts`). If a step of that repack fails, the same build
+    compiles in full.
+
+  The server hashes the project, folder, scheme, configuration, Xcode image and
+  recipe version into the key, so a Debug build never answers for a Release one.
+  Only a build that succeeded, and whose app Revyl confirms, is recorded: by the
+  status read that ends it, or by the minute tick. A source that changed while it
+  packed (`volatile-…`) is never recorded. `--clean` uses no earlier build. A
+  build that Revyl no longer has leaves the record. Rows go after 28 days, past
+  40 an account, and with the account. The native code's name comes from the
+  project's own `@expo/fingerprint` (`expoNativeFingerprint.ts`), with the native
+  code of each package read file by file, plus lockfiles and patches; without it
+  only the exact source matches.
 - **Signing.** Every Revyl build is signed ad hoc for the Simulator
   (`CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES`), never unsigned: an
   unsigned `.app` installs but has no entitlements, so Keychain calls fail
@@ -386,15 +424,17 @@ credits when that switch is on. Out of credits with extra off, a start answers
   `ios/` out of git; a committed `ios/` is never regenerated or cleaned);
   writes `ios/.xcode.env.local` with `NODE_BINARY` (Xcode's bundling phase
   otherwise misses node); runs `pod install`; builds the workspace's own
-  scheme. It builds **Release** unless `--configuration` names another: a
-  Debug build loads its JavaScript from a dev server the cloud iPhone can't
-  reach. Nothing in it uses git (absent from Revyl's Xcode 27 images) or a
+  scheme. `launch`, `install` and `build` make **Release** unless
+  `--configuration` names another: a Debug build loads its JavaScript from a dev
+  server, which `daex expo preview --machine cloud` runs. That preview's Debug
+  build (`devClient`) gets `expo-dev-client` for the app's SDK in the runner's own copy
+  only, never in the person's project. Nothing in it uses git (absent from Revyl's Xcode 27 images) or a
   bash newer than 3.2. npm 12 (Xcode 27 images) runs no dependency install
   script unless `package.json` allows it (`allowScripts`, from `npm
   approve-scripts <package>`); the log says so up front when none is allowed.
   Revyl's `REVYL_USE_FINGERPRINT` repack is not used: it needs Revyl's own
-  setup/build split, and DAEX's own reuse (an unchanged source installs the
-  last good build) plus the caches below cover the repeat case.
+  setup/build split. DAEX's **Build cache** and the caches below cover the
+  repeat case.
 - **Path caches.** Each Revyl build caches its Swift packages
   (`spm-<cache_key>`) and `Pods` beside a `Podfile.lock` (`pods-<cache_key>`),
   saved only after a build that worked and only when a lockfile changed. An
@@ -530,11 +570,27 @@ WebSocket reconnects. Tunnels close when the phone ends or the brain shuts
 down. The phone's idle timer still runs while only tunnel traffic is flowing.
 
 `daex expo preview --machine cloud` also follows `daex devices use ios@cloud`.
-It reuses the Expo Go install on the same phone and advertises the phone's
-loopback port to Metro through `EXPO_PACKAGER_PROXY_URL`. When the tunnel
-reconnects on a different phone port, rerun preview to reopen the app there.
-Projects that need custom native code on the cloud iPhone are directed to
-`daex apple launch --machine cloud --configuration Release`, on every plan.
+It advertises the phone's loopback port, not the local one, to Metro through
+`EXPO_PACKAGER_PROXY_URL`. When the tunnel reconnects on a different phone port,
+rerun preview to reopen the app there. The app on the phone is one of two
+(`cloudExpoPreview.ts`):
+
+- **Expo Go**, when it can run the project. If the account server has the SDK's
+  Expo Go (`expo_go.resolve`, `phoneExpoGo.ts`), the phone gets it from there with
+  no upload. Otherwise DAEX sends its own copy, as before.
+- **The app's own Debug build**, for custom native code or an SDK with no Expo Go.
+  It is compiled once with a dev client (credits, with the usual approval), then
+  used again until the native code changes. The phone installs it while Metro
+  starts, and DAEX opens
+  `daex-<key>://expo-development-client/?url=<the phone's address of Metro>`.
+
+`auto` picks. `--build` always takes the app's own build. `--expo-go` never
+compiles: it refuses (`expo_needs_build`) and names `--build`. An app with a
+committed `ios/` and no `expo-dev-client` is refused before anything is spent
+(`expo_dev_client_missing`), because DAEX does not change a native project. The
+refusal names both ways on: add the package, or
+`daex apple launch --machine cloud --configuration Release`, which needs no dev
+server.
 `daex expo stop --machine cloud`
 stops Metro and its tunnel. Stop the
 phone separately with `daex apple stop --machine cloud`.

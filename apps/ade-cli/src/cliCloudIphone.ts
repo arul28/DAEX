@@ -276,7 +276,15 @@ function expoPreviewCall(args: Args): Call {
       ...(needs.length ? { needs } : {}),
     },
     label: "preview Expo on the cloud iPhone", timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS,
-    format: (value) => `Expo Go opened ${value.openedUrl} on the cloud iPhone. Fast Refresh is on.${value.installSkippedSameBuild ? " Expo Go was already installed." : ""}\n${tunnelIdleNote(value)}\n`,
+    format: (value) => {
+      const own = value.route === "dev-build";
+      const made = isRecord(value.build) ? value.build : null;
+      const how = made?.reused === true ? ` It used a finished build with the same native code (build ${made.job}).` : made ? ` It was built in ${made.seconds} s (build ${made.job}).` : "";
+      const opened = own
+        ? `The app's own Debug build is open on the cloud iPhone, with its JavaScript from Metro on this computer.${how} Fast Refresh is on.`
+        : `Expo Go opened ${value.openedUrl} on the cloud iPhone. Fast Refresh is on.`;
+      return `${opened}${value.installSkippedSameBuild ? ` ${own ? "The app" : "Expo Go"} was already installed.` : ""}\n${tunnelIdleNote(value)}\n`;
+    },
   };
 }
 
@@ -402,13 +410,13 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     format: (value) => {
       const servers = Array.isArray(value.servers) ? value.servers.filter(isRecord) : [];
       return servers.length
-        ? `${servers.map((server) => `Metro on local port ${server.port} · ${server.state}${server.phonePort ? ` · exp://127.0.0.1:${server.phonePort}` : ""}${server.needsPreview ? " · rerun daex expo preview after the phone port changed" : ""}`).join("\n")}\n${tunnelIdleNote(value)}\n`
+        ? `${servers.map((server) => `Metro on local port ${server.port} · ${server.state}${server.phonePort ? ` · ${server.route === "dev-build" ? "its own build, Metro at http" : "exp"}://127.0.0.1:${server.phonePort}` : ""}${server.needsPreview ? " · rerun daex expo preview after the phone port changed" : ""}`).join("\n")}\n${tunnelIdleNote(value)}\n`
         : "No cloud Expo previews here.\n";
     },
   }),
   "expo-stop": (args) => ({
     action: "expoStop", args: { root: args.root(), laneId: flag(args, "--lane") ?? process.env.ADE_LANE_ID?.trim() ?? null, all: args.flags.has("--all") }, timeoutMs: 30_000, label: "stop cloud Expo preview",
-    format: (value) => Array.isArray(value.stopped) && value.stopped.length ? "Stopped Metro and the cloud iPhone tunnel.\n" : "No matching cloud Expo previews.\n",
+    format: (value) => Array.isArray(value.stopped) && value.stopped.length ? "Stopped Metro and the cloud iPhone tunnel.\n" : value.cancelled ? "Stopped the cloud Expo preview that was starting.\n" : "No matching cloud Expo previews.\n",
   }),
   status: (args) => {
     const laneId = flag(args, "--lane") ?? process.env.ADE_LANE_ID?.trim() ?? null;

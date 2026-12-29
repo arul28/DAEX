@@ -30,6 +30,7 @@ import type {
   CloudMoveRecord,
   CloudMoveRequest,
   CloudPaidPlanId,
+  CloudPhoneArtifact,
   CloudPhoneCallRequest,
   CloudPhoneAbility,
   CloudPhoneBuildNeed,
@@ -324,8 +325,8 @@ export type CloudProvider = {
   phoneChat?(input: { phoneId: string; chatId: string }): Promise<void>;
   /** Starts the account's phone, or answers its live one, with a token for that phone only. */
   /** `attach`: only the live phone's token; never starts one (`phone_not_running`). */
-  /** `builds`: build tools the project needs. */
-  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; slot?: string; strictProvider?: boolean; maxMinutes?: number; dailyCapMinutes?: number; appPackage?: string; buildVersion?: string }, beforeSend?: () => void): Promise<CloudPhoneStart>;
+  /** `builds`: build tools the project needs. `artifact`: an app to put on a new phone, by its identity. */
+  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; slot?: string; strictProvider?: boolean; maxMinutes?: number; dailyCapMinutes?: number; appPackage?: string; buildVersion?: string; artifact?: CloudPhoneArtifact }, beforeSend?: () => void): Promise<CloudPhoneStart>;
   /** A link that shows the live phone to this account alone. */
   phoneView?(input: { control: boolean; phoneId?: string; slot?: string }): Promise<CloudPhoneView>;
   /**
