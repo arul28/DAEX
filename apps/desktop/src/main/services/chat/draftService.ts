@@ -280,7 +280,53 @@ function nextUpdatedAt(
   )).toISOString();
 }
 
-type DraftRetentionDb = Pick<AdeDb, "run">;
+type DraftLockDb = Partial<Pick<AdeDb, "sync">> & object;
+type DraftRetentionDb = Pick<AdeDb, "run"> & Partial<Pick<AdeDb, "sync">>;
+
+/**
+ * Per-DB, per-draft-id same-host serialization for in-flight manual sends.
+ *
+ * Only genuinely armed scheduled rows (`kind = 'scheduled'`, `status = 'scheduled'`)
+ * persist `status = 'sending'` into SQLite (so `releaseStaleSendingDrafts` never
+ * re-arms plain, sent, cancelled, missed, or blocked rows after a crash). Other
+ * manual sends keep their persisted status, atomically bump `updated_at`, and hold
+ * this in-process lock through dispatch so competing same-host sends, edits,
+ * claims, deletes, and retention prunes cannot race them.
+ */
+const inFlightManualSendsByDb = new WeakMap<object, Set<string>>();
+
+function manualSendLockKey(db: DraftLockDb): object {
+  return db.sync ?? db;
+}
+
+function activeManualSendIds(db: DraftLockDb): string[] {
+  const active = inFlightManualSendsByDb.get(manualSendLockKey(db));
+  return active && active.size > 0 ? Array.from(active) : [];
+}
+
+function isDraftManualSendInFlight(db: DraftLockDb, id: string): boolean {
+  return inFlightManualSendsByDb.get(manualSendLockKey(db))?.has(id) ?? false;
+}
+
+function acquireDraftManualSendLock(db: DraftLockDb, id: string): (() => void) | null {
+  const key = manualSendLockKey(db);
+  let active = inFlightManualSendsByDb.get(key);
+  if (active?.has(id)) return null;
+  if (!active) {
+    active = new Set();
+    inFlightManualSendsByDb.set(key, active);
+  }
+  active.add(id);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    active.delete(id);
+    if (active.size === 0) {
+      inFlightManualSendsByDb.delete(key);
+    }
+  };
+}
 
 function pruneStatusList(): string {
   return PENDING_DRAFT_STATUSES.map((status) => `'${status}'`).join(", ");
@@ -295,9 +341,23 @@ function pruneStatusList(): string {
  * The cap is a count, never an age. Skew is handled at the stamp instead —
  * `nextCreatedAt` never issues a timestamp older than the newest row this
  * machine has already seen — and a send armed on another machine is exempt.
+ *
+ * Same-DB in-flight manual sends are excluded only on the outer DELETE so the
+ * inner OFFSET cap never shifts to evict a different row while they dispatch;
+ * once `release()` runs in `finally`, the next retention pass prunes normally.
  */
 function pruneDraftRetention(db: DraftRetentionDb): void {
   const pending = pruneStatusList();
+  const inFlightIds = activeManualSendIds(db);
+  const excludeInFlightClause = inFlightIds.length > 0
+    ? `\n      and id not in (${inFlightIds.map(() => "?").join(", ")})`
+    : "";
+  const plainParams: SqlValue[] = inFlightIds.length > 0
+    ? [MAX_DRAFTS, ...inFlightIds]
+    : [MAX_DRAFTS];
+  const scheduledParams: SqlValue[] = inFlightIds.length > 0
+    ? [MAX_SCHEDULED_DRAFTS, ...inFlightIds]
+    : [MAX_SCHEDULED_DRAFTS];
 
   db.run(
     `
@@ -308,9 +368,9 @@ function pruneDraftRetention(db: DraftRetentionDb): void {
         where coalesce(kind, 'draft') = 'draft'
         order by created_at desc, id desc
         limit -1 offset ?
-      )
+      )${excludeInFlightClause}
     `,
-    [MAX_DRAFTS],
+    plainParams,
   );
 
   db.run(
@@ -323,9 +383,9 @@ function pruneDraftRetention(db: DraftRetentionDb): void {
           and coalesce(status, 'draft') not in (${pending})
         order by created_at desc, id desc
         limit -1 offset ?
-      )
+      )${excludeInFlightClause}
     `,
-    [MAX_SCHEDULED_DRAFTS],
+    scheduledParams,
   );
 }
 
@@ -637,46 +697,6 @@ export function createDraft(
 
   pruneDraftRetention(db);
   return entry;
-}
-
-/**
- * Per-DB, per-draft-id same-host serialization for in-flight manual sends.
- *
- * Only genuinely armed scheduled rows (`kind = 'scheduled'`, `status = 'scheduled'`)
- * persist `status = 'sending'` into SQLite (so `releaseStaleSendingDrafts` never
- * re-arms plain, sent, cancelled, missed, or blocked rows after a crash). Other
- * manual sends keep their persisted status, atomically bump `updated_at`, and hold
- * this in-process lock through dispatch so competing same-host sends, edits,
- * claims, and deletes cannot race them.
- */
-const inFlightManualSendsByDb = new WeakMap<object, Set<string>>();
-
-function manualSendLockKey(db: DraftDb): object {
-  return db.sync ?? db;
-}
-
-function isDraftManualSendInFlight(db: DraftDb, id: string): boolean {
-  return inFlightManualSendsByDb.get(manualSendLockKey(db))?.has(id) ?? false;
-}
-
-function acquireDraftManualSendLock(db: DraftDb, id: string): (() => void) | null {
-  const key = manualSendLockKey(db);
-  let active = inFlightManualSendsByDb.get(key);
-  if (active?.has(id)) return null;
-  if (!active) {
-    active = new Set();
-    inFlightManualSendsByDb.set(key, active);
-  }
-  active.add(id);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    active.delete(id);
-    if (active.size === 0) {
-      inFlightManualSendsByDb.delete(key);
-    }
-  };
 }
 
 export function deleteDraft(db: DraftDb, id: string): boolean {

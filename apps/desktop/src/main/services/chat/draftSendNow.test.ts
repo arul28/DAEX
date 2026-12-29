@@ -1,6 +1,7 @@
 import os from "node:os";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { openFreshKvDb } from "../../../test/freshKvDb";
+import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import type { AdeDb } from "../state/kvDb";
 import {
   createService,
@@ -8,6 +9,7 @@ import {
   installClaudeResponseFixture,
   path,
 } from "./agentChatService.testHarness";
+import { DraftDeliveryDeferredError } from "./draftDelivery";
 import {
   claimDraft,
   claimDraftForManualSend,
@@ -15,7 +17,11 @@ import {
   createDraft,
   deleteDraft,
   getDraft,
+  listDraftAttachmentPaths,
+  listDrafts,
   listDueScheduledDrafts,
+  MAX_DRAFTS,
+  MAX_SCHEDULED_DRAFTS,
   releaseStaleSendingDrafts,
   setDraftStatus,
   setDraftStatusIfSending,
@@ -365,6 +371,206 @@ describe("agentChatService.sendDraftNow race guards", () => {
     } finally {
       db2.close();
       fs.rmSync(secondRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("excludes in-flight manual sends from outer retention pruning without shifting caps, preserves active image pins, and prunes normally after release and on unrelated DBs", async () => {
+    const attachmentsDir = projectAttachmentsDir(dbRoot);
+    fs.mkdirSync(attachmentsDir, { recursive: true });
+    const stageAgedImage = (name: string): string => {
+      const filePath = path.join(attachmentsDir, name);
+      fs.writeFileSync(filePath, "fake-png");
+      const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+      fs.utimesSync(filePath, tenDaysAgo, tenDaysAgo);
+      return filePath;
+    };
+
+    const newSchedule = () => ({
+      scheduledAt: inAnHour(),
+      deliveryPolicy: "strict" as const,
+      targetKind: "new" as const,
+      targetLaneId: "lane-1",
+      provider: "claude",
+      model: "claude-sonnet-5",
+      modelId: "anthropic/claude-sonnet-5",
+    });
+
+    type Mode = "success" | "rejected" | "ambiguous";
+    const modes: Mode[] = ["success", "rejected", "ambiguous"];
+
+    // 1) Full plain-draft list (MAX_DRAFTS = 20): oldest plain draft in slow manual send
+    // stays retained + image stays pinned across createDraft & cleanupStaleAttachments,
+    // second-oldest plain draft is never evicted in the meantime, and release unblocks normal pruning.
+    for (const mode of modes) {
+      db.run("delete from prompt_stashes");
+      let settle!: () => void;
+      const startLaunch = vi.fn(async () => {
+        await new Promise<void>((resolve, reject) => {
+          settle = () => {
+            if (mode === "success") resolve();
+            else if (mode === "rejected") reject(new DraftDeliveryDeferredError("CLI busy mid-turn"));
+            else reject(new Error("Transport dropped after dispatch"));
+          };
+        });
+      });
+      const { service } = createService({
+        db,
+        projectRoot: dbRoot,
+        getChatLaunchService: () => ({ start: startLaunch }),
+      });
+      try {
+        const imgPath = stageAgedImage(`plain-${mode}.png`);
+        const oldest = createDraft(db, {
+          text: `oldest plain ${mode}`,
+          attachments: [{ path: imgPath, type: "image" }],
+        });
+        // Give the plain draft a launch target so manual send awaits async dispatch.
+        db.run(
+          `update prompt_stashes
+             set target_kind = 'new', target_lane_id = 'lane-1', provider = 'claude',
+                 model = 'claude-sonnet-5', model_id = 'anthropic/claude-sonnet-5'
+           where id = ?`,
+          [oldest.id],
+        );
+        const secondOldest = createDraft(db, { text: `plain-second-${mode}` });
+        for (let i = 2; i < MAX_DRAFTS; i++) {
+          createDraft(db, { text: `plain-${i}` });
+        }
+
+        const snap = getDraft(db, oldest.id)!;
+        const sendPromise = service.sendDraftNow({
+          id: snap.id,
+          expectedUpdatedAt: snap.updatedAt!,
+          expectedStatus: snap.status,
+        });
+        await vi.waitFor(() => expect(startLaunch).toHaveBeenCalledTimes(1));
+
+        // Overflow plain list + run stale attachment cleanup while in flight.
+        createDraft(db, { text: "plain-overflow-21" });
+        expect(getDraft(db, oldest.id)).not.toBeNull();
+        expect(getDraft(db, secondOldest.id)).not.toBeNull();
+        expect(listDraftAttachmentPaths(db).has(imgPath)).toBe(true);
+        service.cleanupStaleAttachments();
+        expect(fs.existsSync(imgPath)).toBe(true);
+
+        // Unrelated DB with the exact same draft ID still prunes normally while db holds lock.
+        if (mode === "success") {
+          const otherRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-draft-unrelated-prune-"));
+          fs.mkdirSync(path.join(otherRoot, ".ade", "artifacts"), { recursive: true });
+          const otherDb = await openFreshKvDb(path.join(otherRoot, ".ade", "ade.db"), quietLogger as never);
+          try {
+            const oldIso = new Date(Date.now() - 60_000).toISOString();
+            otherDb.run(
+              `insert into prompt_stashes(id, text, attachments_json, created_at, updated_at, kind, status)
+               values (?, 'same-id-other-db', '[]', ?, ?, 'draft', 'draft')`,
+              [oldest.id, oldIso, oldIso],
+            );
+            for (let i = 1; i <= MAX_DRAFTS; i++) {
+              createDraft(otherDb, { text: `other-plain-${i}` });
+            }
+            expect(getDraft(otherDb, oldest.id)).toBeNull();
+          } finally {
+            otherDb.close();
+            fs.rmSync(otherRoot, { recursive: true, force: true });
+          }
+        }
+
+        settle();
+        const result = await sendPromise;
+        expect(result.ok).toBe(mode === "success");
+        const expectedStatus = mode === "success" ? "sent" : mode === "rejected" ? "draft" : "blocked";
+        expect(getDraft(db, oldest.id)?.status).toBe(expectedStatus);
+
+        // Lock released in finally: next retention pass prunes the overflow plain row and unblocks image cleanup.
+        const remaining = listDrafts(db);
+        expect(remaining.length).toBe(MAX_DRAFTS);
+        expect(getDraft(db, oldest.id)).toBeNull();
+        expect(getDraft(db, secondOldest.id)).not.toBeNull();
+        service.cleanupStaleAttachments();
+        expect(fs.existsSync(imgPath)).toBe(false);
+      } finally {
+        service.forceDisposeAll();
+      }
+    }
+
+    // 2) Full finished-scheduled list (MAX_SCHEDULED_DRAFTS = 50): oldest missed draft in slow manual send.
+    for (const mode of modes) {
+      db.run("delete from prompt_stashes");
+      let settle!: () => void;
+      const startLaunch = vi.fn(async () => {
+        await new Promise<void>((resolve, reject) => {
+          settle = () => {
+            if (mode === "success") resolve();
+            else if (mode === "rejected") reject(new DraftDeliveryDeferredError("CLI busy mid-turn"));
+            else reject(new Error("Transport dropped after dispatch"));
+          };
+        });
+      });
+      const { service } = createService({
+        db,
+        projectRoot: dbRoot,
+        getChatLaunchService: () => ({ start: startLaunch }),
+      });
+      try {
+        const imgPath = stageAgedImage(`missed-${mode}.png`);
+        const oldestMissed = createDraft(db, {
+          text: `oldest missed ${mode}`,
+          attachments: [{ path: imgPath, type: "image" }],
+          schedule: newSchedule(),
+        });
+        setDraftStatus(db, oldestMissed.id, { status: "missed", lastError: "Missed earlier" });
+
+        const secondFinished = createDraft(db, { text: `sent-second-${mode}`, schedule: newSchedule() });
+        setDraftStatus(db, secondFinished.id, { status: "sent", firedAt: new Date().toISOString() });
+        for (let i = 2; i < MAX_SCHEDULED_DRAFTS; i++) {
+          const d = createDraft(db, { text: `sent-${i}`, schedule: newSchedule() });
+          setDraftStatus(db, d.id, { status: "sent", firedAt: new Date().toISOString() });
+        }
+        const armed51 = createDraft(db, { text: `armed-51-${mode}`, schedule: newSchedule() });
+
+        const snap = getDraft(db, oldestMissed.id)!;
+        const sendPromise = service.sendDraftNow({
+          id: snap.id,
+          expectedUpdatedAt: snap.updatedAt!,
+          expectedStatus: "missed",
+        });
+        await vi.waitFor(() => expect(startLaunch).toHaveBeenCalledTimes(1));
+
+        // 51st finished scheduled row arrives + createDraft + stale cleanup run while oldestMissed is in flight.
+        setDraftStatus(db, armed51.id, { status: "sent", firedAt: new Date().toISOString() });
+        createDraft(db, { text: "triggers retention prune" });
+        expect(getDraft(db, oldestMissed.id)).not.toBeNull();
+        expect(getDraft(db, secondFinished.id)).not.toBeNull();
+        expect(listDraftAttachmentPaths(db).has(imgPath)).toBe(true);
+        service.cleanupStaleAttachments();
+        expect(fs.existsSync(imgPath)).toBe(true);
+
+        settle();
+        const result = await sendPromise;
+        expect(result.ok).toBe(mode === "success");
+        const expectedStatus = mode === "success" ? "sent" : mode === "rejected" ? "missed" : "blocked";
+        expect(getDraft(db, oldestMissed.id)?.status).toBe(expectedStatus);
+
+        // After finally release:
+        // - success (`sent`) & rejected (`missed`) are finished scheduled rows -> pruned normally, image cleaned up.
+        // - ambiguous (`blocked`) is now a pending scheduled status -> retained with warning & image stays pinned.
+        listDrafts(db);
+        service.cleanupStaleAttachments();
+        expect(getDraft(db, secondFinished.id)).not.toBeNull();
+        if (mode === "ambiguous") {
+          expect(getDraft(db, oldestMissed.id)).toMatchObject({
+            status: "blocked",
+            lastError: "Transport dropped after dispatch",
+          });
+          expect(fs.existsSync(imgPath)).toBe(true);
+          fs.rmSync(imgPath, { force: true });
+        } else {
+          expect(getDraft(db, oldestMissed.id)).toBeNull();
+          expect(fs.existsSync(imgPath)).toBe(false);
+        }
+      } finally {
+        service.forceDisposeAll();
+      }
     }
   });
 });
