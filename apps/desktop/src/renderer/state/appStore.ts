@@ -110,6 +110,7 @@ import {
   type InterfacePreferences,
   type ThemeId,
 } from "./appearanceStore";
+import { isWebDefaultScene } from "../scene/scenePreferences";
 
 // The appearance values and their parsing live in `appearanceStore.ts`, so the
 // components that paint the look do not have to import this file. Everything
@@ -1647,7 +1648,8 @@ function withScheduledLook<T extends Pick<PersistedUserPreferences, "theme" | "t
     ...prefs.interfacePreferences,
     sansFont: look.sansFont,
     monoFont: look.monoFont,
-    scene: { ...look.scene, choiceMade: true },
+    // The web client's untouched default stays one: it has its own loader and light-theme veil.
+    scene: { ...look.scene, choiceMade: !isWebDefaultScene(look.scene) },
   });
   const theme = baseModeForThemeId(
     effectiveThemeId(themeId, look.followsSystem, systemColorScheme),

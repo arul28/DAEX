@@ -18,7 +18,8 @@ import {
   type InterfaceMonoFont,
   type InterfaceSansFont,
 } from "../../state/appStore";
-import { DEFAULT_SCENE_PREFERENCES, defaultScenePreferences, type SceneShuffleEvery, type SceneTexture } from "../../scene/scenePreferences";
+import { DEFAULT_SCENE_PREFERENCES, defaultScenePreferences, isWebDefaultScene, maxSceneDim, type SceneShuffleEvery, type SceneTexture } from "../../scene/scenePreferences";
+import { webDefaultDim } from "../../scene/webDefaultScene";
 import { usePageKeydown } from "../app/usePageKeydown";
 import {
   ADE_THEME_FAMILIES,
@@ -163,10 +164,12 @@ export function AppearanceSection() {
   const resetAll = () => {
     resetThemeAndChatFontDefaults();
     // Resetting is a choice, so it is kept as is on reload rather than read as the untouched default.
+    // The web client's default is the untouched one, with its own loader and light-theme veil.
+    const scene = defaultScenePreferences();
     setInterfacePreferences({
       sansFont: "geist",
       monoFont: "jetbrains",
-      scene: { ...defaultScenePreferences(), choiceMade: true },
+      scene: { ...scene, choiceMade: !isWebDefaultScene(scene) },
     });
   };
 
@@ -481,6 +484,9 @@ function BackgroundPicker() {
   const hiDpi = useSyncExternalStore(subscribeHiDpi, readHiDpi);
   const screen = useScreenPixels();
   const pickedId = scenePrefs.mode === "image" ? scenePrefs.imageId : null;
+  // The web client's default has a stronger veil in a light theme, also while its picture is not on show.
+  const theme = useAppStore((s) => s.theme);
+  const dim = isWebDefaultScene(scenePrefs) ? webDefaultDim(theme) : scenePrefs.dim;
   const usingPicture = scenePrefs.mode === "image" || scenePrefs.mode === "shuffle";
   const hasMatchedScene =
     scenePrefs.mode === "plain"
@@ -706,10 +712,10 @@ function BackgroundPicker() {
                   <SettingsSlider
                     ariaLabel="How much the theme veils the picture"
                     min={0}
-                    max={60}
+                    max={maxSceneDim()}
                     step={2}
-                    value={scenePrefs.dim}
-                    valueLabel={`${scenePrefs.dim}%`}
+                    value={dim}
+                    valueLabel={`${dim}%`}
                     onChange={(dim) => setScene({ dim })}
                   />
                 )}
@@ -1001,7 +1007,7 @@ function AppearancePreview() {
         data-kit-theme-scope={previewing ? (scene.kind === "image" && scene.showImage ? "image" : "flat") : undefined}
         style={previewing ? (resolved.cssVars as React.CSSProperties) : undefined}
       >
-        <PreviewBackdrop scene={scene} palette={palette} />
+        <PreviewBackdrop scene={scene} palette={palette} baseMode={painted.baseMode} />
         <div className="ade-ap-preview-top">
           <span className="ade-ap-dots"><i /><i /><i /></span>
           <span className="ade-ap-preview-tab">{BRAND.NAME}</span>
@@ -1071,15 +1077,21 @@ function sceneStatus(scene: ActiveScene): string {
   return scene.showImage ? scene.name : `${scene.name} colors`;
 }
 
-function PreviewBackdrop({ scene, palette }: { scene: ActiveScene; palette: ResolvedAdeThemePalette }) {
+function PreviewBackdrop({ scene, palette, baseMode }: {
+  scene: ActiveScene;
+  palette: ResolvedAdeThemePalette;
+  /** The mode of the theme in the preview, which may not be the active one. */
+  baseMode: "dark" | "light";
+}) {
   const mode = useAppStore((s) => s.theme);
   // Plain is the theme's flat background: no mesh, so no radial gradients.
   if (scene.kind === "plain") return <div className="ade-ap-preview-bg" style={{ background: palette.bg }} />;
   if (scene.kind === "image" && scene.showImage && scene.url) {
+    const dim = scene.webDefault ? webDefaultDim(baseMode) : scene.dim;
     return (
       <div className="ade-ap-preview-bg">
         <img src={scene.url} alt="" draggable={false} style={{ objectPosition: scene.position }} />
-        <div style={{ position: "absolute", inset: 0, background: `color-mix(in srgb, var(--color-bg) ${scene.dim}%, transparent)` }} />
+        <div style={{ position: "absolute", inset: 0, background: `color-mix(in srgb, var(--color-bg) ${dim}%, transparent)` }} />
         {scene.texture === "dots" ? <div className="ade-ap-preview-dots" /> : null}
       </div>
     );
