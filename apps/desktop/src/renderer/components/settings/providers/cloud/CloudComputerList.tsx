@@ -316,13 +316,19 @@ function CloudAntigravityLane({ lane, label, expanded, toggle, autoStartSignIn =
       if (aliveRef.current) setLoading(false);
       return;
     }
+    const attempt = startAttemptRef.current;
     try {
-      const next = await retryTransientSignInCall(() => read(pinRef.current), { isCancelled: () => !aliveRef.current });
-      if (!aliveRef.current) return;
+      const next = await retryTransientSignInCall(
+        () => read(pinRef.current),
+        { isCancelled: () => !aliveRef.current || startAttemptRef.current !== attempt },
+      );
+      if (!aliveRef.current || startAttemptRef.current !== attempt) return;
       setState(next);
       setError(null);
     } catch (err) {
-      if (aliveRef.current) setError(providerActionMessage(err, "Couldn't check Antigravity sign-in."));
+      if (aliveRef.current && startAttemptRef.current === attempt) {
+        setError(providerActionMessage(err, "Couldn't check Antigravity sign-in."));
+      }
     } finally {
       if (aliveRef.current) setLoading(false);
     }
@@ -335,7 +341,7 @@ function CloudAntigravityLane({ lane, label, expanded, toggle, autoStartSignIn =
   }, [pinKey, readStatus]);
 
   useSignInPoll({
-    active: isAntigravitySignInRunning(state),
+    active: isAntigravitySignInRunning(state) && busy !== "start",
     intervalMs: ANTIGRAVITY_POLL_MS,
     immediate: true,
     onError: (err) => {
@@ -347,8 +353,15 @@ function CloudAntigravityLane({ lane, label, expanded, toggle, autoStartSignIn =
     poll: async () => {
       const read = window.ade?.ai?.antigravitySignInStatus;
       if (!read) return;
-      const next = await read(pinRef.current);
-      if (!aliveRef.current) return;
+      const attempt = startAttemptRef.current;
+      let next: AntigravitySignInState | null;
+      try {
+        next = await read(pinRef.current);
+      } catch (err) {
+        if (!aliveRef.current || startAttemptRef.current !== attempt) return;
+        throw err;
+      }
+      if (!aliveRef.current || startAttemptRef.current !== attempt) return;
       if (!next) return false;
       setError(null);
       setState(next);
@@ -362,6 +375,7 @@ function CloudAntigravityLane({ lane, label, expanded, toggle, autoStartSignIn =
       return;
     }
     const attempt = ++startAttemptRef.current;
+    let settledHere = false;
     setBusy("start");
     setError(null);
     setSheet({ fresh: true, since: sinceState ?? null });
@@ -373,13 +387,15 @@ function CloudAntigravityLane({ lane, label, expanded, toggle, autoStartSignIn =
         }
         return;
       }
+      settledHere = true;
+      startAttemptRef.current += 1;
       if (next) setState(next);
     } catch (err) {
       if (aliveRef.current && startAttemptRef.current === attempt) {
         setError(providerActionMessage(err, "Couldn't start Antigravity sign-in."));
       }
     } finally {
-      if (aliveRef.current && startAttemptRef.current === attempt) setBusy(null);
+      if (aliveRef.current && (settledHere || startAttemptRef.current === attempt)) setBusy(null);
     }
   }, [machineName]);
 

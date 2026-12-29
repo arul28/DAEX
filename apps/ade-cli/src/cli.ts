@@ -41250,8 +41250,8 @@ async function runServe(
   // and status polls do not: an idle window polling one must not bill it all month.
   // A launch's sign-in wait is free until someone uses the computer (`signInWait.ts` on the server):
   // a person who only has Files, Git or a terminal's output open (the desktop's once-a-minute
-  // "still watching") hasn't used it; a screen, a preview, a device or any write has. Outside the
-  // wait every "still watching" counts as before. An older desktop names no tool: it counts.
+  // "still watching") hasn't used it. A screen, a preview, a device or a write outside sign-in counts.
+  // Outside the wait every "still watching" counts as before. An older desktop names no tool: it counts.
   const READ_ONLY_WATCH_TOOLS = new Set(["files", "git", "terminal", "side-chat"]);
   const isWatchingReadOnlyTool = (params: unknown): boolean => {
     if (!isRecord(params) || params.name !== "run_ade_action" || !isRecord(params.arguments)) return false;
@@ -41291,7 +41291,10 @@ async function runServe(
     return Object.assign(async (request: Parameters<JsonRpcHandler>[0]) => {
       // The server runs remote sign-in over exec. Its local socket has no peer
       // id, but the write must still meet the idle-sleep freeze before dispatch.
-      const signInWrite = cloudKeepAwakeModule?.isRemoteSignInWrite(request.method) === true;
+      // Paired Settings wraps its sign-in writes in run_ade_action.
+      const signInWrite = cloudKeepAwakeModule?.isRemoteSignInWrite(
+        request.method, peerDeviceId ? request.params : undefined,
+      ) === true;
       if (!peerDeviceId && !signInWrite) return handler(request);
       const directUseKind = signInWrite ? "work" : classifyRemoteRpcUse(request);
       if (!cloudKeepAwake) {

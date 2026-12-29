@@ -348,9 +348,16 @@ export function isStillWatchingCall(domain: unknown, action: unknown): boolean {
   return (domain === "work_tools" || domain === "workTools") && action === "noteWatching";
 }
 
-/** The server also sends these writes over exec on the computer's local socket. */
-export function isRemoteSignInWrite(method: string | undefined): boolean {
-  return method === "providers.remoteSignInStart" || method === "providers.remoteSignInCode";
+function isAntigravitySignInWrite(domain: unknown, action: unknown): boolean {
+  return domain === "ai" && (action === "antigravitySignInStart" || action === "antigravitySignInComplete");
+}
+
+/** Sign-in work keeps the computer awake without ending a launch's free sign-in wait. */
+export function isRemoteSignInWrite(method: string | undefined, params?: unknown): boolean {
+  if (method === "providers.remoteSignInStart" || method === "providers.remoteSignInCode") return true;
+  if (method !== "ade/actions/call") return false;
+  const call = params as { name?: unknown; arguments?: { domain?: unknown; action?: unknown } } | null;
+  return call?.name === "run_ade_action" && isAntigravitySignInWrite(call.arguments?.domain, call.arguments?.action);
 }
 
 /**
@@ -400,7 +407,7 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
   if ((domain === "session" || domain === "work") && action === "generateLeadAvatar") return "work";
   // A sign-in can keep an awake computer busy without waking a sleeping one.
   if (domain === "providers" && action.startsWith("remoteSignIn")) return isRemoteSignInWrite(`providers.${action}`) ? "work" : null;
-  if (domain === "ai" && (action === "antigravitySignInStart" || action === "antigravitySignInComplete")) return "work";
+  if (isAntigravitySignInWrite(domain, action)) return "work";
   if (domain === "chat" && action === "warmupModel") {
     return args && typeof args === "object" && (args as { sdkOnly?: unknown }).sdkOnly === true ? "typing" : null;
   }

@@ -2108,7 +2108,7 @@ struct SettingsProviderDetailPage: View {
   private func choiceLabel(_ computer: SettingsProviderComputer?, cloud: Bool) -> some View {
     let active = computer != nil && computer?.id == selectedId
     let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-    return HStack(spacing: 7) {
+    return HStack(spacing: 5) {
       if cloud { CloudLogo(size: 16) }
       else if let computer {
         SettingsMachineIdentityTile(colorKey: computer.identityColorKey, symbol: computer.symbol, size: 24)
@@ -2116,7 +2116,8 @@ struct SettingsProviderDetailPage: View {
         Image(systemName: "desktopcomputer")
       }
       VStack(alignment: .leading, spacing: 2) {
-        Text(computer?.name ?? "Choose computer").font(.subheadline.weight(.semibold)).lineLimit(2)
+        Text(computer?.name ?? "Choose computer").font(.subheadline.weight(.semibold))
+          .lineLimit(1).minimumScaleFactor(0.82)
         if !cloud, let computer {
           Text(machineSummary(computer)).font(.caption).foregroundStyle(ADEColor.textSecondary)
         }
@@ -2211,7 +2212,7 @@ struct SettingsProviderBrand {
     case "antigravity":
       return .init(accentHex: 0x4B8DF8, stops: [0x1B1C20, 0x0E0F12],
                    glows: [glow(0x4285F4, 0.50, 0.7, 0, reach: 0.6), glow(0x9B72CB, 0.42, 0.88, 1, reach: 0.55),
-                           glow(0x34A853, 0.24, 0.52, 1.1, reach: 0.5)], side: 0x1A3C7A)
+                           glow(0x34A853, 0.24, 0.52, 1.1, reach: 0.5)], side: 0x22242C)
     case "cursor":
       return .init(accentHex: 0x9A9AA4, neutral: true, stops: [0x1B1B1F, 0x0B0B0D, 0x26262B],
                    glows: [white(0.16, 0.85, 0.1)], side: 0x3A3A42)

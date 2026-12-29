@@ -228,7 +228,7 @@ function MachineSignIn({
   }, [pinKey, readAttempt]);
 
   useSignInPoll({
-    active: isAntigravitySignInRunning(state),
+    active: isAntigravitySignInRunning(state) && action.busy !== "start",
     intervalMs: POLL_MS,
     immediate: true,
     onError: (err) => {
@@ -285,6 +285,8 @@ function MachineSignIn({
       }
       return;
     }
+    // Invalidate any status read started while `begin` was in flight before applying the new flow.
+    flowGenRef.current += 1;
     apply(next);
     setPlatform((current) => ({ ...current, apiKey: "" }));
   }), [runAction, apply, defaultGoogleTransport, platform, where]);
@@ -339,6 +341,8 @@ function MachineSignIn({
         }
         return;
       }
+      // Invalidate any status read started mid-cancel/mid-start so it cannot overwrite the paste flow.
+      flowGenRef.current += 1;
       apply(next);
     });
   }, [apply, runAction, state, where]);

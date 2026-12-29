@@ -376,6 +376,9 @@ struct AntigravityComputerSection: View {
   /// The last Re-check's definite answer, until the sign-in changes or the
   /// computer reconnects.
   @State private var checked: Answer?
+  /// Goes up when `checked` stops counting, so a Re-check still on its way
+  /// from before then can't bring an old answer back.
+  @State private var checkEpoch = 0
   @State private var account: String?
   @State private var readFailed = false
   @State private var checking = false
@@ -462,6 +465,7 @@ struct AntigravityComputerSection: View {
       // The sign-in may have changed while the computer was away, so the last
       // Re-check no longer counts. Not in `load()`: a Re-check reruns that.
       guard connected else { return }
+      checkEpoch += 1
       checked = nil
       account = nil
     }
@@ -497,6 +501,7 @@ struct AntigravityComputerSection: View {
   }
 
   private func changed() {
+    checkEpoch += 1
     checked = nil
     account = nil
     refresh += 1
@@ -515,10 +520,12 @@ struct AntigravityComputerSection: View {
     guard let host, !checking else { return }
     checking = true
     note = nil
+    let epoch = checkEpoch
     Task {
       defer { checking = false }
       do {
         let result = try await host.runProviderAccountsCommand("ai.verifyProviderSignIn", args: ["provider": "antigravity"]) as? [String: Any]
+        guard epoch == checkEpoch else { return }
         let reason = (result?["reason"] as? String).flatMap { nonEmptyTrimmed($0) }
         switch result?["state"] as? String {
         case "signed-in":
@@ -535,6 +542,7 @@ struct AntigravityComputerSection: View {
         refresh += 1
         onChanged()
       } catch {
+        guard epoch == checkEpoch else { return }
         note = (signInFailureMessage(error), .crit)
       }
     }
