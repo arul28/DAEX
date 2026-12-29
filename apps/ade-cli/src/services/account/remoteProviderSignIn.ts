@@ -24,7 +24,7 @@ import {
   isAgentCliLoginProvider,
   type AgentCliLoginStartArgs,
 } from "../../../../desktop/src/shared/types/agentCliLogin";
-import { isAntigravitySignInRunning, type AntigravitySignInState } from "../../../../desktop/src/shared/types/config";
+import type { AntigravitySignInState } from "../../../../desktop/src/shared/types/config";
 import type { ProviderLoginState } from "../../../../desktop/src/shared/types/providerInstances";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
@@ -46,7 +46,7 @@ type Runner = {
 };
 
 type AntigravityRunner = Pick<typeof import("../../../../desktop/src/main/services/ai/antigravitySignIn"),
-  "startAntigravitySignIn" | "getAntigravitySignInState" | "completeAntigravitySignIn" | "cancelAntigravitySignIn">;
+  "startOrJoinAntigravityPasteSignIn" | "getAntigravitySignInState" | "completeAntigravitySignIn" | "cancelAntigravitySignIn">;
 
 export type RemoteProviderSignInDeps = {
   antigravity: () => Promise<AntigravityRunner>;
@@ -160,18 +160,15 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
   const timeoutOf = (options?: { timeoutMs?: number }): number | undefined =>
     typeof options?.timeoutMs === "number" && options.timeoutMs > 0 ? Math.min(MAX_REMOTE_TIMEOUT_MS, Math.round(options.timeoutMs)) : undefined;
 
-  // Serialize the read/start pair. A launch and a queued message can arrive
-  // together before either sees the other’s flow. Only the last waiter may
-  // stop a login we started, and Settings owns any flow we merely joined.
+  // Share the in-flight start so concurrent waiters agree on ownership.
+  // Only the last waiter may stop a login we started. Settings owns its own flow.
   let googleStart: Promise<AntigravitySignInState> | undefined;
   let googleJob: { id: string; waiters: Set<string>; anonymous: number; owned: boolean } | undefined;
   const startOrJoinGoogle = async (runner: AntigravityRunner, timeoutMs?: number) => {
-    const current = await runner.getAntigravitySignInState();
-    const join = current.method === "oauth-personal" && current.transport === "paste" && isAntigravitySignInRunning(current);
-    const flow = join ? current : await runner.startAntigravitySignIn({ method: "oauth-personal", transport: "paste", timeoutMs });
+    const { flow, joined } = await runner.startOrJoinAntigravityPasteSignIn(timeoutMs);
     if (!flow.flowId) throw new Error("Antigravity could not start sign-in.");
     const id = ANTIGRAVITY + flow.flowId;
-    if (googleJob?.id !== id) googleJob = { id, waiters: new Set(), anonymous: 0, owned: !join };
+    if (googleJob?.id !== id) googleJob = { id, waiters: new Set(), anonymous: 0, owned: !joined };
     return flow;
   };
 

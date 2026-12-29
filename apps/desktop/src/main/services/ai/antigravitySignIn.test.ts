@@ -7,7 +7,7 @@ import * as auth from "./antigravityAuth";
 import { initApiKeyStore, listApiCredentials } from "./apiKeyStore";
 import {
   cancelAntigravitySignIn, completeAntigravitySignIn, disposeAntigravitySignIn,
-  getAntigravitySignInState, isAntigravitySignInActive, startAntigravitySignIn,
+  getAntigravitySignInState, isAntigravitySignInActive, startAntigravitySignIn, startOrJoinAntigravityPasteSignIn,
 } from "./antigravitySignIn";
 
 // No CLI, browser, account vault or keyring access.
@@ -194,6 +194,24 @@ describe("Antigravity sign-in", () => {
     await vi.waitFor(() => expect(fake.changed).toHaveBeenCalledWith("antigravity"));
     expect(await retry()).toMatchObject({ phase: "succeeded" });
     expect(child.stdin.write).toHaveBeenCalledOnce();
+  });
+
+  it("joins the Settings paste flow while an earlier status read is pending", async () => {
+    const staleRead = getAntigravitySignInState();
+    const settingsStart = startAntigravitySignIn({ method: "oauth-personal", transport: "paste" });
+    const remoteStart = startOrJoinAntigravityPasteSignIn();
+    const settingsFlow = await settingsStart;
+    expect((await staleRead).flowId).not.toBe(settingsFlow.flowId);
+    expect(await remoteStart).toMatchObject({ joined: true, flow: { flowId: settingsFlow.flowId, transport: "paste" } });
+    expect(fake.spawn).toHaveBeenCalledOnce();
+    expect(fake.kill).not.toHaveBeenCalled();
+  });
+
+  it("starts a single paste flow when two remote callers arrive together", async () => {
+    const [first, second] = await Promise.all([startOrJoinAntigravityPasteSignIn(), startOrJoinAntigravityPasteSignIn()]);
+    expect(first).toMatchObject({ joined: false, flow: { method: "oauth-personal", transport: "paste" } });
+    expect(second).toMatchObject({ joined: true, flow: { flowId: first.flow.flowId } });
+    expect(fake.spawn).toHaveBeenCalledOnce();
   });
 
   it("never accepts a zero exit before a paste", async () => {

@@ -1472,8 +1472,8 @@ export function getApiKey(provider: string): string | null {
 }
 
 export function storeApiCredential(args: ApiCredentialStoreArgs): string {
-  const storageKey = storeApiCredentialIn(projectScope, isAntigravityKeyProvider(args.provider)
-    ? { ...args, credentialId: DEFAULT_API_CREDENTIAL_ID }
+  const storageKey = storeApiCredentialIn(projectScope, args.credentialId === undefined && isAntigravityKeyProvider(args.provider)
+    ? { ...args, credentialId: DEFAULT_CREDENTIAL_ID }
     : args);
   captureApiCredentialAnalytics({
     analytics: productAnalytics,

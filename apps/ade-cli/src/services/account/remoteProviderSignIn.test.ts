@@ -13,7 +13,7 @@ function fixture() {
     signedIn: false, message: null, expiresAt: null, agentPlatform: { project: null, location: null },
   };
   const runner = {
-    startAntigravitySignIn: vi.fn(async () => ({ ...flow, phase: "starting" as const, authorizationUrl: null })),
+    startOrJoinAntigravityPasteSignIn: vi.fn(async () => ({ flow, joined: true })),
     getAntigravitySignInState: vi.fn(async () => flow),
     completeAntigravitySignIn: vi.fn(async () => ({ ...flow, acceptsCallbackUrl: false })),
     cancelAntigravitySignIn: vi.fn(async () => flow),
@@ -29,11 +29,11 @@ function fixture() {
 describe("Antigravity remote sign-in", () => {
   it("waits for the paste link, isolates jobs across replacements and cancels by flow id", async () => {
     const { remote, runner, flow } = fixture();
-    runner.getAntigravitySignInState.mockResolvedValueOnce({ ...flow, phase: "idle", flowId: null });
+    runner.startOrJoinAntigravityPasteSignIn.mockResolvedValueOnce({ flow: { ...flow, phase: "starting", authorizationUrl: null }, joined: false });
     expect(await remote.start("antigravity", { timeoutMs: 120_000 })).toMatchObject({
       jobId, state: "running", url, userCode: null, needsPastedCode: true,
     });
-    expect(runner.startAntigravitySignIn).toHaveBeenCalledWith({ method: "oauth-personal", transport: "paste", timeoutMs: 120_000 });
+    expect(runner.startOrJoinAntigravityPasteSignIn).toHaveBeenCalledWith(120_000);
     flow.phase = "cancelled";
     flow.message = "Cancelled";
     expect(await remote.status(jobId)).toMatchObject({ state: "failed", reason: "Cancelled" });
@@ -49,12 +49,12 @@ describe("Antigravity remote sign-in", () => {
 
   it("shares one paste link across simultaneous starts and stops only after the final waiter", async () => {
     const { runner, remote, flow } = fixture();
-    runner.getAntigravitySignInState.mockResolvedValueOnce({ ...flow, phase: "idle", flowId: null });
+    runner.startOrJoinAntigravityPasteSignIn.mockResolvedValueOnce({ flow: { ...flow, phase: "starting", authorizationUrl: null }, joined: false });
     const jobs = await Promise.all([remote.start("antigravity"), remote.start("antigravity")]);
     expect(jobs[0]).toMatchObject({ jobId, url, state: "running" });
     expect(jobs[1]).toEqual(jobs[0]);
     expect(await remote.start("antigravity")).toEqual(jobs[0]);
-    expect(runner.startAntigravitySignIn).toHaveBeenCalledOnce();
+    expect(runner.startOrJoinAntigravityPasteSignIn).toHaveBeenCalledTimes(2);
     await remote.cancel(jobId);
     await remote.cancel(jobId);
     expect(runner.cancelAntigravitySignIn).not.toHaveBeenCalled();
@@ -64,11 +64,11 @@ describe("Antigravity remote sign-in", () => {
 
   it("releases a retried start with one cancel after the original response was lost", async () => {
     const { runner, remote, flow } = fixture();
-    runner.getAntigravitySignInState.mockResolvedValueOnce({ ...flow, phase: "idle", flowId: null });
+    runner.startOrJoinAntigravityPasteSignIn.mockResolvedValueOnce({ flow: { ...flow, phase: "starting", authorizationUrl: null }, joined: false });
     const waiterId = "launch-1";
     await remote.start("antigravity", { waiterId });
     const retry = await remote.start("antigravity", { waiterId });
-    expect(runner.startAntigravitySignIn).toHaveBeenCalledOnce();
+    expect(runner.startOrJoinAntigravityPasteSignIn).toHaveBeenCalledTimes(2);
     await remote.cancel(retry.jobId, waiterId);
     expect(runner.cancelAntigravitySignIn).toHaveBeenCalledOnce();
     expect(runner.cancelAntigravitySignIn).toHaveBeenCalledWith({ flowId });
@@ -78,7 +78,7 @@ describe("Antigravity remote sign-in", () => {
     const { runner, remote } = fixture();
     expect(await remote.start("antigravity")).toMatchObject({ jobId, url, state: "running" });
     await remote.cancel(jobId);
-    expect(runner.startAntigravitySignIn).not.toHaveBeenCalled();
+    expect(runner.getAntigravitySignInState).not.toHaveBeenCalled();
     expect(runner.cancelAntigravitySignIn).not.toHaveBeenCalled();
   });
 

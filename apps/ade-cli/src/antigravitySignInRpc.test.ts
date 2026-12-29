@@ -9,7 +9,7 @@ import * as login from "../../desktop/src/main/services/ai/antigravitySignIn";
 import { initApiKeyStore, getApiCredentialKey, listApiCredentials } from "../../desktop/src/main/services/ai/apiKeyStore";
 import { createMultiProjectRpcRequestHandler } from "./multiProjectRpcServer";
 import { createSyncRemoteCommandService } from "./services/sync/syncRemoteCommandService";
-import { cloudRemoteUseKind } from "./services/power/cloudKeepAwake";
+import { cloudRemoteUseKind, isRemoteSignInWrite } from "./services/power/cloudKeepAwake";
 import "./adeRpcServer";
 
 describe("Antigravity machine sign-in contracts", () => {
@@ -70,6 +70,12 @@ describe("Antigravity machine sign-in contracts", () => {
       expect(cloudRemoteUseKind("ai", action)).toBe("work");
     }
     expect(cloudRemoteUseKind("ai", "antigravitySignInStatus")).toBeNull();
+    for (const action of ["remoteSignInStart", "remoteSignInCode"]) {
+      expect(isRemoteSignInWrite(`providers.${action}`)).toBe(true);
+      expect(cloudRemoteUseKind("providers", action)).toBe("work");
+    }
+    expect(isRemoteSignInWrite("providers.remoteSignInStatus")).toBe(false);
+    expect(cloudRemoteUseKind("providers", "remoteSignInStatus")).toBeNull();
   });
 
   it("replaces each key in place and returns the saved id over sync", async () => {

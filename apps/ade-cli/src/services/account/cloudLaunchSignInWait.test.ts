@@ -139,22 +139,35 @@ describe("Cloud boot sign-in wait contracts", () => {
     auth.invalidateAntigravityAuthCache();
   });
 
+  it("lets the chat attempt authentication when the initial Google keyring read is unknown", async () => {
+    const show = vi.fn(async () => true);
+    const start = vi.fn(async () => { throw new Error("unexpected sign-in"); });
+    const result = await waitForSignIn({
+      logger, providerReady: async () => "unknown",
+      remoteSignIn: { start, status: async () => { throw new Error("unexpected poll"); } },
+    }, "antigravity", { show, logMeta: {} }, async () => { throw new Error("unexpected wait"); });
+    expect(result).toEqual({ kind: "ready", waited: false });
+    expect(start).not.toHaveBeenCalled();
+    expect(show).not.toHaveBeenCalled();
+  });
+
   it.each(["verifying", "unreadable"])("keeps the Google probe alive when the token is on disk and status is %s", async status => {
     const job = { jobId: "a_12345678", url: "https://accounts.google.com/", needsPastedCode: true, userCode: null, reason: null };
     let polls = 0;
     const show = vi.fn(async () => true);
     const result = await waitForSignIn({
-      logger, providerReady: async () => polls === 1 ? "ready" : "unknown",
+      logger, providerReady: async (_provider, options) => options?.fresh ? "missing" : polls === 2 ? "ready" : "unknown",
       remoteSignIn: {
         start: async () => ({ ...job, state: "running" }),
         status: async () => {
-          if (++polls === 1 && status === "unreadable") throw new Error("status unavailable");
-          return { ...job, needsPastedCode: false, state: polls === 1 ? "verifying" : "done" };
+          if (++polls === 1) return { ...job, state: "running" };
+          if (polls === 2 && status === "unreadable") throw new Error("status unavailable");
+          return { ...job, needsPastedCode: false, state: polls === 2 ? "verifying" : "done" };
         },
       },
     }, "antigravity", { show, logMeta: {}, route: { cli: false } }, async () => {});
     expect(show).toHaveBeenCalledWith(expect.objectContaining({ kind: "url_paste", signInId: "antigravity", jobId: job.jobId }));
-    expect(polls).toBe(2);
+    expect(polls).toBe(3);
     expect(result).toEqual({ kind: "ready", waited: true });
   });
 

@@ -348,6 +348,11 @@ export function isStillWatchingCall(domain: unknown, action: unknown): boolean {
   return (domain === "work_tools" || domain === "workTools") && action === "noteWatching";
 }
 
+/** The server also sends these writes over exec on the computer's local socket. */
+export function isRemoteSignInWrite(method: string | undefined): boolean {
+  return method === "providers.remoteSignInStart" || method === "providers.remoteSignInCode";
+}
+
 /**
  * What a call from another machine is to the keep-awake: `work` (a write a
  * person asked for), `typing` (a composer keystroke, `noteTyping`), or null
@@ -394,6 +399,7 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
   // avatar before idle sleep, without waking a sleeping computer.
   if ((domain === "session" || domain === "work") && action === "generateLeadAvatar") return "work";
   // A sign-in can keep an awake computer busy without waking a sleeping one.
+  if (domain === "providers" && action.startsWith("remoteSignIn")) return isRemoteSignInWrite(`providers.${action}`) ? "work" : null;
   if (domain === "ai" && (action === "antigravitySignInStart" || action === "antigravitySignInComplete")) return "work";
   if (domain === "chat" && action === "warmupModel") {
     return args && typeof args === "object" && (args as { sdkOnly?: unknown }).sdkOnly === true ? "typing" : null;

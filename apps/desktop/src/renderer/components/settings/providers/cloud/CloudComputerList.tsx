@@ -492,6 +492,7 @@ function CloudGeminiApiKeyCard() {
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const readGenRef = useRef(0);
+  const removeConfirmAbortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(() => {
     const gen = ++readGenRef.current;
@@ -529,6 +530,8 @@ function CloudGeminiApiKeyCard() {
     const offCloud = window.ade?.cloud?.onCloudSignInChanged?.(load);
     const offAccount = onAccountScopeChange(() => {
       readGenRef.current += 1;
+      removeConfirmAbortRef.current?.abort();
+      removeConfirmAbortRef.current = null;
       setKeyState("loading");
       setEditing(false);
       setDraft("");
@@ -538,6 +541,8 @@ function CloudGeminiApiKeyCard() {
     return () => {
       mountedRef.current = false;
       readGenRef.current += 1;
+      removeConfirmAbortRef.current?.abort();
+      removeConfirmAbortRef.current = null;
       offCloud?.();
       offAccount();
     };
@@ -585,14 +590,23 @@ function CloudGeminiApiKeyCard() {
 
   const remove = async () => {
     if (removing) return;
-    const ok = await confirmDialog({
-      title: `Remove your ${spec.keyName}?`,
-      message: `${BRAND.CLOUD_NAME} computers signed in with Google keep working; computers without a Google sign-in will ask you to sign in.`,
-      confirmLabel: "Remove",
-      destructive: true,
-    });
-    if (!ok) return;
     const stamp = accountReadStamp();
+    removeConfirmAbortRef.current?.abort();
+    const controller = new AbortController();
+    removeConfirmAbortRef.current = controller;
+    let ok = false;
+    try {
+      ok = await confirmDialog({
+        title: `Remove your ${spec.keyName}?`,
+        message: `${BRAND.CLOUD_NAME} computers signed in with Google keep working; computers without a Google sign-in will ask you to sign in.`,
+        confirmLabel: "Remove",
+        destructive: true,
+        signal: controller.signal,
+      });
+    } finally {
+      if (removeConfirmAbortRef.current === controller) removeConfirmAbortRef.current = null;
+    }
+    if (!ok || !mountedRef.current || !isAccountReadCurrent(stamp)) return;
     readGenRef.current += 1;
     setRemoving(true);
     setError(null);

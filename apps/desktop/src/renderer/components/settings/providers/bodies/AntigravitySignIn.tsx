@@ -164,12 +164,14 @@ function MachineSignIn({
   /** The flow this page watched run, so an old success read on open does not start a check. */
   const watchedFlowRef = useRef<string | null>(null);
   const aliveRef = useRef(true);
+  const flowGenRef = useRef(0);
   const activeFlowIdRef = useRef<string | null>(null);
   activeFlowIdRef.current = state?.flowId ?? null;
   useEffect(() => {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      flowGenRef.current += 1;
     };
   }, []);
   const supported = Boolean(window.ade?.ai?.antigravitySignInStatus);
@@ -208,14 +210,15 @@ function MachineSignIn({
     const read = window.ade?.ai?.antigravitySignInStatus;
     if (!read) return undefined;
     let cancelled = false;
+    const gen = flowGenRef.current;
     setPollError(null);
-    void retryTransientSignInCall(() => read(pinRef.current), { isCancelled: () => cancelled })
+    void retryTransientSignInCall(() => read(pinRef.current), { isCancelled: () => cancelled || flowGenRef.current !== gen })
       .then((next) => {
         if (!next) throw new Error(`Update ${BRAND.NAME} on ${where} to check Antigravity sign-in.`);
-        if (!cancelled) apply(next);
+        if (!cancelled && flowGenRef.current === gen) apply(next);
       })
       .catch((err) => {
-        if (!cancelled) setPollError(providerActionMessage(err, "Could not check Antigravity sign-in."));
+        if (!cancelled && flowGenRef.current === gen) setPollError(providerActionMessage(err, "Could not check Antigravity sign-in."));
       });
     return () => {
       cancelled = true;
@@ -237,8 +240,15 @@ function MachineSignIn({
     poll: async () => {
       const read = window.ade?.ai?.antigravitySignInStatus;
       if (!read) return;
-      const next = await read(pinRef.current);
-      if (!aliveRef.current) return;
+      const gen = flowGenRef.current;
+      let next: AntigravitySignInState | null;
+      try {
+        next = await read(pinRef.current);
+      } catch (err) {
+        if (!aliveRef.current || flowGenRef.current !== gen) return;
+        throw err;
+      }
+      if (!aliveRef.current || flowGenRef.current !== gen) return;
       if (!next) return false;
       setPollError(null);
       apply(next);
@@ -246,11 +256,12 @@ function MachineSignIn({
   });
 
   const start = useCallback((method: AntigravityAuthMethod, transport?: GoogleTransport) => runAction("start", async () => {
+    const gen = ++flowGenRef.current;
     setPollError(null);
     const begin = window.ade?.ai?.antigravitySignInStart;
     if (!begin) throw new Error(`${BRAND.NAME} on ${where} cannot sign in to Antigravity yet. Update ${BRAND.NAME} there and try again.`);
     const resolvedTransport = transport ?? defaultGoogleTransport;
-    apply(await begin({
+    const next = await begin({
       method,
       ...(method === "oauth-personal"
         ? {
@@ -267,7 +278,14 @@ function MachineSignIn({
             },
           }
         : {}),
-    }, pinRef.current));
+    }, pinRef.current);
+    if (!aliveRef.current || flowGenRef.current !== gen) {
+      if (next?.flowId && isAntigravitySignInRunning(next)) {
+        void window.ade?.ai?.antigravitySignInCancel?.({ flowId: next.flowId }, pinRef.current).catch(() => undefined);
+      }
+      return;
+    }
+    apply(next);
     setPlatform((current) => ({ ...current, apiKey: "" }));
   }), [runAction, apply, defaultGoogleTransport, platform, where]);
 
@@ -275,17 +293,21 @@ function MachineSignIn({
     const flowId = state?.flowId;
     const stop = window.ade?.ai?.antigravitySignInCancel;
     if (!flowId || !stop) return;
-    apply(await stop({ flowId }, pinRef.current));
+    const gen = ++flowGenRef.current;
+    const next = await stop({ flowId }, pinRef.current);
+    if (aliveRef.current && flowGenRef.current === gen) apply(next);
   }), [runAction, apply, state?.flowId]);
 
   const complete = useCallback((address: string) => runAction("complete", async () => {
     const flowId = state?.flowId;
     const send = window.ade?.ai?.antigravitySignInComplete;
     if (!flowId || !send) return;
-    apply(await retryTransientSignInCall(
+    const gen = flowGenRef.current;
+    const next = await retryTransientSignInCall(
       () => send({ flowId, callbackUrl: address.trim() }, pinRef.current),
-      { isCancelled: () => !aliveRef.current || activeFlowIdRef.current !== flowId },
-    ));
+      { isCancelled: () => !aliveRef.current || flowGenRef.current !== gen || activeFlowIdRef.current !== flowId },
+    );
+    if (aliveRef.current && flowGenRef.current === gen) apply(next);
   }), [runAction, apply, state?.flowId]);
 
   const openSheetAndStart = useCallback((method: AntigravityAuthMethod, transport: GoogleTransport = defaultGoogleTransport) => {
@@ -298,6 +320,7 @@ function MachineSignIn({
   const switchToPasteCode = useCallback(() => {
     const flowId = state?.flowId;
     const stop = window.ade?.ai?.antigravitySignInCancel;
+    const gen = ++flowGenRef.current;
     setPicked("oauth-personal");
     setPickedTransport("paste");
     setSheet({ fresh: true, since: state });
@@ -305,14 +328,23 @@ function MachineSignIn({
       if (flowId && isAntigravitySignInRunning(state) && stop) {
         await stop({ flowId }, pinRef.current).catch(() => undefined);
       }
+      if (!aliveRef.current || flowGenRef.current !== gen) return;
       setPollError(null);
       const begin = window.ade?.ai?.antigravitySignInStart;
       if (!begin) throw new Error(`${BRAND.NAME} on ${where} cannot sign in to Antigravity yet. Update ${BRAND.NAME} there and try again.`);
-      apply(await begin({ method: "oauth-personal", transport: "paste", timeoutMs: SIGN_IN_TIMEOUT_MS }, pinRef.current));
+      const next = await begin({ method: "oauth-personal", transport: "paste", timeoutMs: SIGN_IN_TIMEOUT_MS }, pinRef.current);
+      if (!aliveRef.current || flowGenRef.current !== gen) {
+        if (next?.flowId && isAntigravitySignInRunning(next)) {
+          void window.ade?.ai?.antigravitySignInCancel?.({ flowId: next.flowId }, pinRef.current).catch(() => undefined);
+        }
+        return;
+      }
+      apply(next);
     });
   }, [apply, runAction, state, where]);
 
   const closeSheet = useCallback(() => {
+    flowGenRef.current += 1;
     if (isAntigravitySignInRunning(state)) void cancel();
     setSheet(null);
   }, [cancel, state]);

@@ -456,10 +456,10 @@ export async function waitForSignIn(
   const meta = hooks.logMeta;
   const providerReady = deps.providerReady;
   if (!providerReady) return { kind: "ready", waited: false };
-  // An unreadable keyring is not evidence of a usable Google login.
-  // Claude and Codex likewise need a positive answer on every poll.
+  // An initial unknown lets the chat try authentication itself. Only the
+  // native terminal providers require positive evidence before showing a card.
   const terminalProvider = provider === "claude" || provider === "codex";
-  const ready = (state: ProviderReadiness) => terminalProvider || provider === "antigravity" ? state === "ready" : state !== "missing";
+  const ready = (state: ProviderReadiness) => terminalProvider ? state === "ready" : state !== "missing";
   let accountId = hooks.route?.instanceId?.trim();
   // A failed ACP probe can leave a token on disk across multiple replacement
   // links. Only a successful job or an independent credential clears that wait.
@@ -652,7 +652,9 @@ export async function waitForSignIn(
       await stopSignIn();
       return state;
     }
-    if (ready(state)) {
+    // Once a Google sign-in is underway, an unreadable keyring cannot
+    // release the wait or cancel the job before verification finishes.
+    if (provider === "antigravity" ? state === "ready" : ready(state)) {
       logger.info("cloud_boot_launch.signed_in", { ...meta, provider });
       await stopSignIn();
       await hooks.ready?.(signIn);

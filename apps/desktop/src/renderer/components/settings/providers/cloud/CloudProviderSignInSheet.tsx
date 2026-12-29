@@ -214,7 +214,7 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, a
       }
       const answer = await send({ instanceId, jobId, code: value });
       if (!mountedRef.current || mine !== attempt.current) return;
-      if (answer.verdict === "refused") {
+      if (answer.verdict === "refused" && answer.state !== "failed") {
         setCodeError(answer.reason ?? CLOUD_SIGN_IN_CODE_REFUSED);
         if (isCloudJobActive(answer.state)) {
           apply(answer);

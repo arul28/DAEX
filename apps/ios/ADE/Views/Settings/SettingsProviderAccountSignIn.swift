@@ -373,7 +373,8 @@ struct AntigravityComputerSection: View {
 
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   @State private var state: AntigravityComputerState?
-  /// The last Re-check's definite answer, until the sign-in changes.
+  /// The last Re-check's definite answer, until the sign-in changes or the
+  /// computer reconnects.
   @State private var checked: Answer?
   @State private var account: String?
   @State private var readFailed = false
@@ -457,6 +458,13 @@ struct AntigravityComputerSection: View {
       }
     }
     .task(id: "\(host != nil)|\(refresh)") { await load() }
+    .onChange(of: host != nil) { _, connected in
+      // The sign-in may have changed while the computer was away, so the last
+      // Re-check no longer counts. Not in `load()`: a Re-check reruns that.
+      guard connected else { return }
+      checked = nil
+      account = nil
+    }
     .onChange(of: route?.id) { _, id in
       // A sheet closed: it may have changed the sign-in here.
       guard id == nil else { return }

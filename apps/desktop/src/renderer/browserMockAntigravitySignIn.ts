@@ -36,7 +36,23 @@ export function applyBrowserMockAntigravitySignIn(ade: any): void {
     ...(MODE === "unknown" ? { authUnknown: true } : {}),
     agentPlatform: { project: null, location: null },
   };
+  let gen = 0;
+  const timers = new Set<number>();
+  const clearTimers = () => {
+    for (const id of timers) window.clearTimeout(id);
+    timers.clear();
+  };
+  const schedule = (delayMs: number, expectedGen: number, fn: () => void) => {
+    const id = window.setTimeout(() => {
+      timers.delete(id);
+      if (gen !== expectedGen) return;
+      fn();
+    }, delayMs);
+    timers.add(id);
+  };
   const waiting = (method: AntigravityAuthMethod, transport?: "browser-loopback" | "paste") => {
+    gen += 1;
+    clearTimers();
     const resolvedTransport = method === "oauth-personal"
       ? (transport === "browser-loopback" ? "browser-loopback" : "paste")
       : undefined;
@@ -55,6 +71,8 @@ export function applyBrowserMockAntigravitySignIn(ade: any): void {
   };
   if (MODE === "running") waiting("oauth-personal", "paste");
   const end = (phase: AntigravitySignInState["phase"], message: string | null) => {
+    gen += 1;
+    clearTimers();
     state = { ...state, phase, message, authorizationUrl: null, licensePickerUrl: null, acceptsCallbackUrl: false };
   };
   ade.ai = {
@@ -64,19 +82,23 @@ export function applyBrowserMockAntigravitySignIn(ade: any): void {
       return state;
     },
     antigravitySignInStart: async (args: AntigravitySignInStartArgs) => {
+      const startGen = ++gen;
+      clearTimers();
       await new Promise((resolve) => { window.setTimeout(resolve, 700); });
+      if (gen !== startGen) return state;
       waiting(args.method, args.transport);
       const flow = state.flowId;
+      const activeGen = gen;
       if (MODE === "loopback-fail" && args.transport === "browser-loopback") {
-        window.setTimeout(() => {
+        schedule(2_000, activeGen, () => {
           if (state.flowId === flow) {
             end("failed", "Antigravity could not open the browser or receive the local callback. Start sign-in again using a pasted code.");
           }
-        }, 2_000);
+        });
       } else if (MODE === "fail") {
-        window.setTimeout(() => {
+        schedule(3_000, activeGen, () => {
           if (state.flowId === flow) end("failed", "Google signed you in, but this account has no Antigravity access.");
-        }, 3_000);
+        });
       }
       return state;
     },
@@ -86,16 +108,18 @@ export function applyBrowserMockAntigravitySignIn(ade: any): void {
     },
     antigravitySignInComplete: async () => {
       const flow = state.flowId;
+      const completeGen = ++gen;
+      clearTimers();
       state = { ...state, phase: "waiting", acceptsCallbackUrl: false, message: "Checking Antigravity access." };
-      window.setTimeout(() => {
+      schedule(500, completeGen, () => {
         if (state.flowId !== flow) return;
         state = { ...state, phase: "verifying", authorizationUrl: null, acceptsCallbackUrl: false, message: "Checking Antigravity access." };
-        window.setTimeout(() => {
+        schedule(700, completeGen, () => {
           if (state.flowId !== flow) return;
           end("succeeded", "Signed in.");
           state = { ...state, recordedMethod: state.method, signedIn: true, authUnknown: undefined };
-        }, 700);
-      }, 500);
+        });
+      });
       return state;
     },
   };

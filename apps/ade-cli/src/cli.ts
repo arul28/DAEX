@@ -41287,9 +41287,13 @@ async function runServe(
     return null;
   };
   const withRemoteUseNoted = <H extends JsonRpcHandler>(peerDeviceId: string | null, handler: H): H => {
-    if (!peerDeviceId) return handler;
+    if (!peerDeviceId && !cloudKeepAwake) return handler;
     return Object.assign(async (request: Parameters<JsonRpcHandler>[0]) => {
-      const directUseKind = classifyRemoteRpcUse(request);
+      // The server runs remote sign-in over exec. Its local socket has no peer
+      // id, but the write must still meet the idle-sleep freeze before dispatch.
+      const signInWrite = cloudKeepAwakeModule?.isRemoteSignInWrite(request.method) === true;
+      if (!peerDeviceId && !signInWrite) return handler(request);
+      const directUseKind = signInWrite ? "work" : classifyRemoteRpcUse(request);
       if (!cloudKeepAwake) {
         const toolWrite = !directUseKind && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
         const toolWork = toolWrite != null && !CLEANUP_ADE_TOOLS.has(toolWrite);
@@ -41362,7 +41366,7 @@ async function runServe(
         // A tool called by its name never ends a sign-in wait. A chat's completion wake is work, but no person sent it.
         const refusal = await cloudRest?.noteRemoteWork({
           report: useKind === "work" || toolWork,
-          signInUse: remoteWork && !isWatchingReadOnlyTool(request.params),
+          signInUse: remoteWork && !signInWrite && !isWatchingReadOnlyTool(request.params),
           person: !deliverWakeWakesParent,
         });
         if (refusal) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, refusal);

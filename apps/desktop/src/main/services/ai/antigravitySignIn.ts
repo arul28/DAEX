@@ -539,6 +539,17 @@ export async function getAntigravitySignInState(): Promise<AntigravitySignInStat
   return snapshot(current);
 }
 
+/** Decide ownership before any asynchronous status read. A new start sets
+ * current synchronously, so it cannot replace a paste flow started by Settings
+ * while a remote caller was waiting on the keyring. */
+export async function startOrJoinAntigravityPasteSignIn(timeoutMs?: number): Promise<{ flow: AntigravitySignInState; joined: boolean }> {
+  if (current && !current.done && current.method === "oauth-personal" && !current.loopback) {
+    return { flow: await snapshot(current), joined: true };
+  }
+  const flow = await startAntigravitySignIn({ method: "oauth-personal", transport: "paste", timeoutMs });
+  return { flow, joined: false };
+}
+
 export async function startAntigravitySignIn(args: AntigravitySignInStartArgs): Promise<AntigravitySignInState> {
   const method = args?.method;
   if (!isAntigravityAuthMethod(method)) throw new Error("Choose an Antigravity sign-in method.");

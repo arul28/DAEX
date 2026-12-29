@@ -284,15 +284,18 @@ function AntigravityMachineProviderBody({ descriptor, ctx }: { descriptor: Provi
   const report = useContext(ReportSummary);
   const { machineId } = useSettingsMachineScope();
   const [signInState, setSignInState] = useState<AntigravitySignInState | null>(null);
+  const [signOutGen, setSignOutGen] = useState(0);
   const summary = status.state === "checking"
     ? null
     : status.state === "connected"
       ? status.account?.trim() || "Signed in"
-      : status.state === "unknown"
-        ? "Unknown"
-        : status.state === "not-installed"
-          ? "Not downloaded"
-          : "Not signed in";
+      : status.state === "disabled"
+        ? "Disabled"
+        : status.state === "unknown"
+          ? "Unknown"
+          : status.state === "not-installed"
+            ? "Not downloaded"
+            : "Not signed in";
   useEffect(() => {
     if (!summary || !report) return;
     report({ id: machineId, text: summary });
@@ -314,13 +317,17 @@ function AntigravityMachineProviderBody({ descriptor, ctx }: { descriptor: Provi
               <SignOutHere
                 provider="antigravity"
                 label={descriptor.label}
-                onDone={() => void ctx.actions.refreshStatus({ force: true, silent: true, refreshProvider: "antigravity" })}
+                onDone={() => {
+                  setSignInState(null);
+                  setSignOutGen((gen) => gen + 1);
+                  void ctx.actions.refreshStatus({ force: true, silent: true, refreshProvider: "antigravity" });
+                }}
               />
             </span>
           ) : null}
         </header>
         <div className="kit-card-body ade-pv-signin-body">
-          <AntigravitySignIn ctx={ctx} onStateChange={setSignInState} />
+          <AntigravitySignIn key={signOutGen} ctx={ctx} onStateChange={setSignInState} />
         </div>
       </section>
       <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineFirst />
