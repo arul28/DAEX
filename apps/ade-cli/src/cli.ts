@@ -17863,12 +17863,20 @@ function buildDraftsUpdatePlan(args: string[]): CliPlan {
             throw new CliUsageError(`No draft ${id} on this machine; it may have been sent or taken.`);
           }
           const schedule = buildDraftScheduleInput(args, existing);
+          const expectedUpdatedAt = asString(existing.updatedAt) ?? asString(existing.createdAt);
+          const expectedStatus = asString(existing.status);
           return {
             name: "run_ade_action",
             arguments: {
               domain: "chat",
               action: "updateDraft",
-              args: { id, schedule, ...(prompt !== null ? { text: prompt } : {}) },
+              args: {
+                id,
+                schedule,
+                ...(prompt !== null ? { text: prompt } : {}),
+                ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
+                ...(expectedStatus ? { expectedStatus } : {}),
+              },
             },
           };
         },

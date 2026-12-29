@@ -261,6 +261,25 @@ function nextCreatedAt(db: DraftDb): string {
   )).toISOString();
 }
 
+/**
+ * Strictly-increasing `updated_at` stamp for one row. Stays a plain ISO instant
+ * (so `releaseStaleSendingDrafts`'s `updated_at < cutoff` comparison still
+ * works), while ensuring same-millisecond edits, claim -> outcome transitions,
+ * and first writes to legacy rows (`updated_at IS NULL`) always produce a
+ * distinct version token.
+ */
+function nextUpdatedAt(
+  previousUpdatedAt: string | null | undefined,
+  fallbackCreatedAt?: string | null,
+): string {
+  const baseline = previousUpdatedAt ?? fallbackCreatedAt ?? null;
+  const previousMs = baseline ? Date.parse(baseline) : Number.NaN;
+  return new Date(Math.max(
+    Date.now(),
+    Number.isFinite(previousMs) ? previousMs + 1 : 0,
+  )).toISOString();
+}
+
 type DraftRetentionDb = Pick<AdeDb, "run">;
 
 function pruneStatusList(): string {
@@ -695,6 +714,66 @@ type DraftPatchColumn =
   | "move_away_held_at"
   | "created_by_person";
 
+function draftConflictError(
+  row: DraftRow,
+  intent: { hasSchedule: boolean; unschedule: boolean },
+  guards: { expectedUpdatedAt: string | null; expectedStatus: DraftStatus | null },
+): AdeExpectedError | null {
+  const currentStatus = asEnum(row.status, DRAFT_STATUSES) ?? "draft";
+  const currentUpdatedAt = row.updated_at ?? row.created_at;
+
+  // Never mutate a row whose delivery is in flight: changing `updated_at`
+  // invalidates the claim token (`setDraftStatusIfSending`), and changing
+  // `status` can re-arm or revert an already-delivering send.
+  if (currentStatus === "sending") {
+    return new AdeExpectedError(
+      "This draft is currently being sent and cannot be changed right now.",
+      "user",
+    );
+  }
+  if (intent.unschedule && currentStatus === "sent") {
+    return new AdeExpectedError(
+      "This draft was already sent and cannot be unscheduled.",
+      "user",
+    );
+  }
+  // Re-arming an already-sent row requires the caller to explicitly prove it
+  // observed `status: "sent"`. That preserves intentional re-scheduling from a
+  // refreshed view while stopping both stale forms and unversioned old clients
+  // from silently re-arming a delivered message.
+  if (intent.hasSchedule && currentStatus === "sent" && guards.expectedStatus !== "sent") {
+    return new AdeExpectedError(
+      "This draft was already sent. Refresh drafts before scheduling it again.",
+      "user",
+    );
+  }
+  if (guards.expectedStatus !== null && currentStatus !== guards.expectedStatus) {
+    if (currentStatus === "sent") {
+      return new AdeExpectedError(
+        "This draft was already sent and was not updated.",
+        "user",
+      );
+    }
+    return new AdeExpectedError(
+      `This draft changed while you were editing it (status is now ${currentStatus}). Refresh drafts and try again.`,
+      "user",
+    );
+  }
+  if (guards.expectedUpdatedAt !== null && currentUpdatedAt !== guards.expectedUpdatedAt) {
+    if (currentStatus === "sent") {
+      return new AdeExpectedError(
+        "This draft was already sent and was not updated.",
+        "user",
+      );
+    }
+    return new AdeExpectedError(
+      "This draft was updated elsewhere while you were editing it. Refresh drafts and try again.",
+      "user",
+    );
+  }
+  return null;
+}
+
 /**
  * Edit a draft's text, or arm/retime/clear its schedule. Returns the updated
  * row, or null when the draft is gone (taken on another machine).
@@ -707,11 +786,37 @@ export function updateDraft(db: DraftDb, value: unknown, options: { byPerson?: b
   const args = objectRecord(value);
   const id = optionalString(args.id);
   if (!id) throw new Error("A draft id is required.");
+  let expectedUpdatedAt: string | null = null;
+  if (args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== null) {
+    const parsed = optionalString(args.expectedUpdatedAt);
+    if (!parsed) {
+      throw new AdeExpectedError("Expected draft version is invalid.", "user");
+    }
+    expectedUpdatedAt = parsed;
+  }
+  let expectedStatus: DraftStatus | null = null;
+  if (args.expectedStatus !== undefined && args.expectedStatus !== null) {
+    const parsed = asEnum(args.expectedStatus, DRAFT_STATUSES);
+    if (!parsed) {
+      throw new AdeExpectedError("Expected draft status is invalid.", "user");
+    }
+    expectedStatus = parsed;
+  }
+
   const existing = db.get<DraftRow>(
     `select ${DRAFT_COLUMNS} from prompt_stashes where id = ? limit 1`,
     [id],
   );
   if (!existing) return null;
+
+  const unschedule = args.unschedule === true;
+  const hasSchedule = !unschedule && args.schedule !== undefined && args.schedule !== null;
+  const conflict = draftConflictError(
+    existing,
+    { hasSchedule, unschedule },
+    { expectedUpdatedAt, expectedStatus },
+  );
+  if (conflict) throw conflict;
 
   const patch: Partial<Record<DraftPatchColumn, SqlValue>> = {};
   if (typeof args.text === "string") {
@@ -725,7 +830,7 @@ export function updateDraft(db: DraftDb, value: unknown, options: { byPerson?: b
     patch.text = args.text;
   }
 
-  if (args.unschedule === true) {
+  if (unschedule) {
     patch.kind = "draft";
     patch.status = "draft";
     patch.scheduled_at = null;
@@ -746,7 +851,7 @@ export function updateDraft(db: DraftDb, value: unknown, options: { byPerson?: b
     patch.armed_by_site_id = null;
     patch.last_error = null;
     patch.move_away_held_at = null;
-  } else if (args.schedule !== undefined && args.schedule !== null) {
+  } else if (hasSchedule) {
     const existingStatus = asEnum(existing.status, DRAFT_STATUSES) ?? "draft";
     const wasPending = (PENDING_DRAFT_STATUSES as readonly string[]).includes(existingStatus);
     if (!wasPending && countPendingScheduledDrafts(db) >= MAX_SCHEDULED_DRAFTS) {
@@ -781,10 +886,53 @@ export function updateDraft(db: DraftDb, value: unknown, options: { byPerson?: b
   }
   if (options.byPerson !== true && existing.created_by_person != null) patch.created_by_person = null;
   const keys = Object.keys(patch) as DraftPatchColumn[];
-  const updatedAt = new Date().toISOString();
+  const updatedAt = nextUpdatedAt(existing.updated_at, existing.created_at);
   const assignments = [...keys, "updated_at"].map((key) => `${key} = ?`).join(", ");
   const values = keys.map((key) => patch[key as DraftPatchColumn] as SqlValue);
-  db.run(`update prompt_stashes set ${assignments} where id = ?`, [...values, updatedAt, id]);
+  const whereClauses = [
+    "id = ?",
+    "coalesce(status, 'draft') != 'sending'",
+  ];
+  const whereValues: SqlValue[] = [id];
+  if (unschedule || (hasSchedule && expectedStatus !== "sent")) {
+    whereClauses.push("coalesce(status, 'draft') != 'sent'");
+  }
+  if (expectedUpdatedAt !== null) {
+    whereClauses.push("coalesce(updated_at, created_at) = ?");
+    whereValues.push(expectedUpdatedAt);
+  }
+  if (expectedStatus !== null) {
+    whereClauses.push("coalesce(status, 'draft') = ?");
+    whereValues.push(expectedStatus);
+  }
+  const sql = `update prompt_stashes set ${assignments} where ${whereClauses.join(" and ")}`;
+  const sqlValues = [...values, updatedAt, ...whereValues];
+  const changed = db.runChanged
+    ? db.runChanged(sql, sqlValues)
+    : (() => {
+        db.run(sql, sqlValues);
+        return db.get<{ updated_at: string | null }>(
+          "select updated_at from prompt_stashes where id = ? limit 1",
+          [id],
+        )?.updated_at === updatedAt
+          ? 1
+          : 0;
+      })();
+  if (changed !== 1) {
+    const latest = db.get<DraftRow>(
+      `select ${DRAFT_COLUMNS} from prompt_stashes where id = ? limit 1`,
+      [id],
+    );
+    if (!latest) return null;
+    throw draftConflictError(
+      latest,
+      { hasSchedule, unschedule },
+      { expectedUpdatedAt, expectedStatus },
+    ) ?? new AdeExpectedError(
+      "This draft changed while you were editing it. Refresh drafts and try again.",
+      "user",
+    );
+  }
   return getDraft(db, id);
 }
 
@@ -803,15 +951,11 @@ export function claimScheduledDraft(db: DraftDb, id: string): string | null {
   // otherwise be indistinguishable, letting a superseded delivery write its
   // outcome over the claim that replaced it. It stays a plain ISO instant so
   // the stale sweep's `updated_at < cutoff` comparison keeps working.
-  const previous = db.get<{ updated_at: string | null }>(
-    "select updated_at from prompt_stashes where id = ? limit 1",
+  const previous = db.get<{ updated_at: string | null; created_at: string | null }>(
+    "select updated_at, created_at from prompt_stashes where id = ? limit 1",
     [id],
-  )?.updated_at;
-  const previousMs = previous ? Date.parse(previous) : Number.NaN;
-  const claimedAt = new Date(Math.max(
-    Date.now(),
-    Number.isFinite(previousMs) ? previousMs + 1 : 0,
-  )).toISOString();
+  );
+  const claimedAt = nextUpdatedAt(previous?.updated_at, previous?.created_at);
   const claimSql =
     "update prompt_stashes set status = 'sending', updated_at = ? where id = ? and status = 'scheduled'";
   if (db.runChanged) {
@@ -850,7 +994,7 @@ export function setDraftStatusIfSending(
   },
   claimedAt: string,
 ): boolean {
-  const now = new Date().toISOString();
+  const now = nextUpdatedAt(claimedAt);
   const updateScheduledAt = patch.scheduledAt !== undefined;
   const updateMoveAwayHeldAt = patch.moveAwayHeldAt !== undefined;
   const sql = `update prompt_stashes
@@ -894,6 +1038,11 @@ export function setDraftStatus(db: DraftDb,
     moveAwayHeldAt?: string | null;
   },
 ): void {
+  const previous = db.get<{ updated_at: string | null; created_at: string | null }>(
+    "select updated_at, created_at from prompt_stashes where id = ? limit 1",
+    [id],
+  );
+  const now = nextUpdatedAt(previous?.updated_at, previous?.created_at);
   const updateScheduledAt = patch.scheduledAt !== undefined;
   const updateMoveAwayHeldAt = patch.moveAwayHeldAt !== undefined;
   db.run(
@@ -913,7 +1062,7 @@ export function setDraftStatus(db: DraftDb,
       patch.scheduledAt ?? null,
       updateMoveAwayHeldAt ? 1 : 0,
       patch.moveAwayHeldAt ?? null,
-      new Date().toISOString(),
+      now,
       id,
     ],
   );

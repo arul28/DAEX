@@ -559,7 +559,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       },
       update: async (args: DraftUpdateArgs, pin?: RuntimePinArg) => {
         guardPin("drafts.update", pin);
-        const result = await call<unknown>("chat.updateDraft", args, null);
+        const result = await callRequiredMutation<unknown>("chat.updateDraft", args);
         return (result ?? null) as DraftEntry | null;
       },
       claim: async (args: DraftClaimArgs, pin?: RuntimePinArg) => {

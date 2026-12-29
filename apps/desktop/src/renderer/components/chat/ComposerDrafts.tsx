@@ -33,6 +33,7 @@ import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { Banner } from "../ui/notice/Banner";
 import { DraftDetailPanel } from "./DraftDetailPanel";
+import { draftVersionGuard } from "./draftUpdateGuard";
 import {
   attachmentName,
   base64FromDataUrl,
@@ -1311,7 +1312,11 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       ) {
         return;
       }
-      const updated = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.update({ id: entry.id, text }, chatPin));
+      const updated = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.update({
+        id: entry.id,
+        text,
+        ...draftVersionGuard(entry),
+      }, chatPin));
       if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
         return;
       }

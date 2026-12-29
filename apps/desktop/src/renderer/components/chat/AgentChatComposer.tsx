@@ -405,6 +405,12 @@ import {
   type DraftScheduleConfig,
   type DraftScheduleTargets,
 } from "./DraftSchedulePopover";
+import {
+  draftVersionGuard,
+  formatDraftActionError,
+  rescheduleDraftWithGuards,
+  type DraftVersionGuard,
+} from "./draftUpdateGuard";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { isPromptSearchShortcut, type AgentChatPromptHistoryEntry } from "./chatPromptHistory";
 import { PromptHistorySearch } from "./PromptHistorySearch";
@@ -3442,7 +3448,7 @@ function AgentChatComposerImpl({
   };
   type PendingScheduleRequest = (
     | { mode: "composer" }
-    | { mode: "draft"; entry: DraftEntry }
+    | { mode: "draft"; entry: DraftEntry; expectedVersion: DraftVersionGuard }
   ) & {
     owner: ScheduleOwner;
     targets: DraftScheduleTargets;
@@ -9578,6 +9584,7 @@ function AgentChatComposerImpl({
     setScheduleRequest({
       mode: "draft",
       entry,
+      expectedVersion: draftVersionGuard(entry),
       owner,
       targets: scheduleTargets,
       config: scheduleConfig,
@@ -9635,17 +9642,36 @@ function AgentChatComposerImpl({
     setScheduleError(null);
     try {
       if (request.mode === "draft") {
-        if (!isScheduleBindingStillOwned(submitOwner.bindingKey, submitOwner.accountStamp)) {
+        const isRescheduleAuthorized = () => (
+          scheduleRequestIdRef.current === submitSeq
+          && isScheduleBindingStillOwned(submitOwner.bindingKey, submitOwner.accountStamp)
+          && sameScheduleOwner(submitOwner, latestScheduleOwnerRef.current)
+        );
+        if (!isRescheduleAuthorized()) {
           return;
         }
         const draftsApi = agentChatApiRef.current?.drafts;
-        const updated = draftsApi && typeof draftsApi.update === "function"
-          ? await withChatPin(request.binding, (chatPin) => draftsApi.update({ id: request.entry.id, schedule: input }, chatPin))
-          : await withChatPin(request.binding, (chatPin) => window.ade.agentChat.drafts.update(
-            { id: request.entry.id, schedule: input },
-            chatPin,
-          ));
-        if (!updated) throw new Error("That draft was taken on another machine.");
+        const listDraftsForCheck = draftsApi && typeof draftsApi.list === "function"
+          ? () => withChatPin(request.binding, (chatPin) => draftsApi.list(chatPin))
+          : typeof window.ade?.agentChat?.drafts?.list === "function"
+            ? () => withChatPin(request.binding, (chatPin) => window.ade.agentChat.drafts.list(chatPin))
+            : null;
+        const updateDraftGuarded = (payload: Parameters<typeof window.ade.agentChat.drafts.update>[0]) => (
+          draftsApi && typeof draftsApi.update === "function"
+            ? withChatPin(request.binding, (chatPin) => draftsApi.update(payload, chatPin))
+            : withChatPin(request.binding, (chatPin) => window.ade.agentChat.drafts.update(payload, chatPin))
+        );
+        const rescheduleResult = await rescheduleDraftWithGuards({
+          entryId: request.entry.id,
+          expected: request.expectedVersion,
+          schedule: input,
+          listDrafts: listDraftsForCheck,
+          updateDraft: updateDraftGuarded,
+          isStillAuthorized: isRescheduleAuthorized,
+        });
+        if (rescheduleResult.status === "superseded") {
+          return;
+        }
       } else {
         const created = await draftsRef.current?.activateScheduled(input, {
           sessionId: submitOwner.sessionId,
@@ -9673,9 +9699,14 @@ function AgentChatComposerImpl({
       if (!isScheduleBindingStillOwned(submitOwner.bindingKey, submitOwner.accountStamp)) {
         return;
       }
-      const message = scheduleFailure instanceof Error
-        ? scheduleFailure.message
-        : "Could not schedule this send.";
+      const message = formatDraftActionError(scheduleFailure, "Could not schedule this send.");
+      if (
+        request.mode === "draft"
+        && isScheduleBindingStillOwned(submitOwner.bindingKey, submitOwner.accountStamp)
+        && latestScheduleOwnerRef.current.bindingKey === submitOwner.bindingKey
+      ) {
+        draftsRef.current?.reload();
+      }
       if (
         scheduleRequestIdRef.current === submitSeq
         && composerVisibleRef.current

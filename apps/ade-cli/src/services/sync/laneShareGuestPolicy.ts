@@ -225,7 +225,7 @@ export const LANE_SHARE_GUEST_COMMANDS: Readonly<Record<string, LaneShareGuestCo
     needs: (rights) => rights.speak.drafts,
     kind: "write",
   },
-  "chat.updateDraft": { scope: "none", args: ["id", "text"], needs: (rights) => rights.speak.drafts, kind: "write" },
+  "chat.updateDraft": { scope: "none", args: ["id", "text", "expectedUpdatedAt", "expectedStatus"], needs: (rights) => rights.speak.drafts, kind: "write" },
   "chat.deleteDraft": { scope: "none", args: ["id"], needs: (rights) => rights.speak.drafts, kind: "write" },
   "chat.send": { scope: "session", kinds: CHAT, args: ["text", "clientSendId"], needs: (rights) => rights.speak.send, kind: "write" },
   "chat.steer": { scope: "session", kinds: CHAT, args: ["text", "dispatchMode", "clientSendId"], needs: (rights) => rights.speak.steer, kind: "write" },

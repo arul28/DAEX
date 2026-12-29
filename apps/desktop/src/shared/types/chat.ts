@@ -9041,6 +9041,16 @@ export type DraftUpdateArgs = {
   schedule?: DraftScheduleInput | null;
   /** Drop an armed schedule, returning the row to a plain draft. */
   unschedule?: boolean;
+  /**
+   * Optimistic concurrency guard: the `updatedAt` the caller observed when
+   * opening the draft. Rejected if the row changed in the meantime.
+   */
+  expectedUpdatedAt?: string;
+  /**
+   * Optimistic state guard: the `status` the caller observed when opening the
+   * draft. Rejected if the row moved to another state (e.g. `scheduled` -> `sent`).
+   */
+  expectedStatus?: DraftStatus;
 };
 
 export type TurnDiffFile = {
