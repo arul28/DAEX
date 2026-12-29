@@ -402,4 +402,121 @@ describe("persisted lane cache of another machine's copy", () => {
     expect(fc.getCachedFileContent(scope, "ws-1", "notes.txt")).toBeNull();
     expect(fc.getCachedFileContent(scope, "ws-1", "spec.pdf")).toBeNull();
   });
+
+  it("coordinates per-file start-time read ordering across watcher, revalidation, openFile, saves, abandon, and same-mtime PDF invalidations", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    (await import("./accountScopedStorage")).accountScope();
+    publishAccountStatus(status("user-a"));
+    const fc = await import("../components/files/v2/useFileContent");
+    const scope = `${REMOTE_KEY}::/repo-order`;
+    const makeText = (content: string) => ({
+      path: "doc.ts",
+      content,
+      size: content.length,
+      totalSize: content.length,
+      truncated: false,
+      isBinary: false,
+      encoding: "utf-8" as const,
+      languageId: "typescript",
+      nextOffset: null,
+    });
+
+    // 1. Reverse order A: watcher starts v2 -> return starts v3 -> v2 resolves FIRST -> v3 still wins!
+    const wA = fc.beginFileContentRead(scope, "ws-1", "doc.ts");
+    const rA = fc.beginFileContentRead(scope, "ws-1", "doc.ts");
+    const epochBeforeA = fc.getFileContentEpoch(scope, "ws-1", "doc.ts");
+    expect(fc.commitFileContentRead(wA, makeText("v2-watcher")).committed).toBe(false);
+    expect(fc.getCachedFileContent(scope, "ws-1", "doc.ts")).toBeNull();
+    expect(fc.applyRevalidatedFileContent(
+      scope,
+      "ws-1",
+      "doc.ts",
+      makeText("v3-return"),
+      rA.savedVersionAtStart,
+      epochBeforeA,
+      rA,
+    )).toEqual({ applied: true, changed: true });
+    expect(fc.getCachedFileContent(scope, "ws-1", "doc.ts")?.content).toBe("v3-return");
+
+    // 2. Reverse order B + old rejection: watcher starts v2 -> return starts v3 -> v3 resolves FIRST -> v2 success & error both rejected!
+    const wB = fc.beginFileContentRead(scope, "ws-1", "doc.ts");
+    const rB = fc.beginFileContentRead(scope, "ws-1", "doc.ts");
+    const epochBeforeB = fc.getFileContentEpoch(scope, "ws-1", "doc.ts");
+    expect(fc.applyRevalidatedFileContent(
+      scope,
+      "ws-1",
+      "doc.ts",
+      makeText("v4-return"),
+      rB.savedVersionAtStart,
+      epochBeforeB,
+      rB,
+    )).toEqual({ applied: true, changed: true });
+    expect(fc.commitFileContentRead(wB, makeText("v2-stale-rollback")).committed).toBe(false);
+    expect(fc.getCachedFileContent(scope, "ws-1", "doc.ts")?.content).toBe("v4-return");
+
+    const wErr = fc.beginFileContentRead(scope, "ws-1", "doc.ts");
+    const rOk = fc.beginFileContentRead(scope, "ws-1", "doc.ts");
+    expect(fc.commitFileContentRead(rOk, makeText("v5-ok")).committed).toBe(true);
+    expect(fc.shouldPublishFileContentError(wErr)).toBe(false);
+
+    // 3. Parallel uncached openFile resolving after newer watcher content or save cannot poison cache.
+    const openBeforeSave = fc.beginFileContentRead(scope, "ws-1", "doc.ts");
+    fc.updateCachedFileContentText(scope, "ws-1", "doc.ts", "v6-saved");
+    expect(fc.commitFileContentRead(openBeforeSave, makeText("v1-stale-open")).committed).toBe(false);
+    expect(fc.getCachedFileContent(scope, "ws-1", "doc.ts")?.content).toBe("v6-saved");
+
+    // 4. Abandoned newer reader promotes still-valid older deferred read (never strands concurrent viewer),
+    //    but NEVER promotes after an explicit invalidation.
+    const tOld = fc.beginFileContentRead(scope, "ws-1", "conc.ts");
+    const tNew = fc.beginFileContentRead(scope, "ws-1", "conc.ts");
+    expect(fc.commitFileContentRead(tOld, makeText("v1-conc")).committed).toBe(false);
+    fc.abandonFileContentRead(tNew);
+    expect(fc.getCachedFileContent(scope, "ws-1", "conc.ts")?.content).toBe("v1-conc");
+
+    const tOldInv = fc.beginFileContentRead(scope, "ws-1", "conc2.ts");
+    const tNewInv = fc.beginFileContentRead(scope, "ws-1", "conc2.ts");
+    expect(fc.commitFileContentRead(tOldInv, makeText("v1-pre-inv")).committed).toBe(false);
+    fc.invalidateFileContent(scope, "ws-1", "conc2.ts");
+    fc.abandonFileContentRead(tNewInv);
+    expect(fc.getCachedFileContent(scope, "ws-1", "conc2.ts")).toBeNull();
+
+    // 5. Explicit watcher invalidation refreshes partial PDF even with identical size and modifiedAtMs.
+    const pdfPayload = {
+      path: "paper.pdf",
+      content: "",
+      size: 8192,
+      totalSize: 8192,
+      modifiedAtMs: 1_700_000_000_000,
+      truncated: false,
+      isBinary: true,
+      isPartial: true,
+      contentOmitted: true,
+      encoding: "utf-8" as const,
+      languageId: "plaintext",
+      nextOffset: null,
+    };
+    const p1 = fc.beginFileContentRead(scope, "ws-1", "paper.pdf");
+    const c1 = fc.commitFileContentRead(p1, { ...pdfPayload });
+    expect(c1.committed).toBe(true);
+    // Explicit watcher invalidation with preserved size & modifiedAtMs -> MUST force refresh!
+    fc.invalidateFileContent(scope, "ws-1", "paper.pdf");
+    const p2 = fc.beginFileContentRead(scope, "ws-1", "paper.pdf");
+    const c2 = fc.commitFileContentRead(p2, { ...pdfPayload });
+    expect(c2.committed).toBe(true);
+    expect(c2.changed).toBe(true);
+    expect(c2.forceRefresh).toBe(true);
+    expect(c2.revision!).toBeGreaterThan(c1.revision!);
+    // Subsequent non-invalidated revalidation with identical size & modifiedAtMs -> unchanged (no flicker).
+    const p3 = fc.beginFileContentRead(scope, "ws-1", "paper.pdf");
+    const c3 = fc.commitFileContentRead(p3, { ...pdfPayload });
+    expect(c3.committed).toBe(true);
+    expect(c3.changed).toBe(false);
+    expect(c3.forceRefresh).toBe(false);
+
+    // 6. Account change clears remote ordering + cache cleanly.
+    publishAccountStatus(status("user-b"));
+    expect(fc.getCachedFileContent(scope, "ws-1", "doc.ts")).toBeNull();
+    expect(fc.getCachedFileContent(scope, "ws-1", "paper.pdf")).toBeNull();
+  });
 });

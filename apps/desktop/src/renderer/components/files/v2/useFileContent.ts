@@ -9,7 +9,7 @@ import {
   registerAccountOwnedCache,
   useAccountOwnedReadEpoch,
 } from "../../../state/accountOwnedCaches";
-import { accountReadStamp } from "../../../state/accountScopedStorage";
+import { accountReadStamp, type AccountReadStamp } from "../../../state/accountScopedStorage";
 
 type CachedFileEntry = {
   content: FileContent;
@@ -62,6 +62,120 @@ export function getFileContentEpoch(
   return contentEpochByKey.get(cacheKey(scope, workspaceId, path)) ?? 0;
 }
 
+type DeferredFallbackRead = {
+  ticket: number;
+  content: FileContent;
+  invalidationSeqAtStart: number;
+  savedVersionAtStart: number;
+  scopeKey: string;
+  workspaceId: string;
+  path: string;
+  stamp: AccountReadStamp;
+};
+
+type FileReadOrderState = {
+  /**
+   * Hard floor: highest ticket of any committed read, explicit watcher
+   * invalidation, or save. No read with `ticket < floorSeq` may commit or
+   * publish an error.
+   */
+  floorSeq: number;
+  /** Currently in-flight (non-abandoned, non-settled) read tickets for this key. */
+  activeTickets: Set<number>;
+  /**
+   * Explicit watcher invalidation counter (`invalidateFileContent`). A
+   * partial/decoded reload started at or after an invalidation must advance
+   * viewer `revision` even when `size` and `modifiedAtMs` match.
+   */
+  invalidationSeq: number;
+  /** Highest `invalidationSeq` already surfaced to viewers via a committed read. */
+  appliedInvalidationSeq: number;
+  /**
+   * Latest valid (`ticket >= floorSeq`) payload that resolved while a strictly
+   * newer read was still in flight. Promoted only if the newer read is
+   * abandoned (e.g. concurrent viewer unmounts) so no live viewer is stranded
+   * in `"loading"`; discarded on commit, explicit failure, invalidation, or save.
+   */
+  deferredFallback: DeferredFallbackRead | null;
+};
+
+let fileOrderSeq = 0;
+const orderStateByKey = new Map<string, FileReadOrderState>();
+
+function getOrCreateOrderState(key: string): FileReadOrderState {
+  const existing = orderStateByKey.get(key);
+  if (existing) {
+    orderStateByKey.delete(key);
+    orderStateByKey.set(key, existing);
+    return existing;
+  }
+  const created: FileReadOrderState = {
+    floorSeq: 0,
+    activeTickets: new Set(),
+    invalidationSeq: 0,
+    appliedInvalidationSeq: 0,
+    deferredFallback: null,
+  };
+  orderStateByKey.set(key, created);
+  if (orderStateByKey.size > MAX_CACHE * 4) {
+    for (const [candidateKey, candidateState] of orderStateByKey) {
+      if (orderStateByKey.size <= MAX_CACHE * 4) break;
+      if (candidateState.activeTickets.size > 0) continue;
+      orderStateByKey.delete(candidateKey);
+    }
+  }
+  return created;
+}
+
+function hasNewerActiveTicket(state: FileReadOrderState, ticket: number): boolean {
+  for (const activeTicket of state.activeTickets) {
+    if (activeTicket > ticket) return true;
+  }
+  return false;
+}
+
+export type FileContentReadToken = {
+  readonly key: string;
+  readonly scopeKey: string;
+  readonly workspaceId: string;
+  readonly path: string;
+  readonly ticket: number;
+  readonly savedVersionAtStart: number;
+  readonly invalidationSeqAtStart: number;
+  readonly stamp: AccountReadStamp;
+  settled: boolean;
+};
+
+/**
+ * Claim a per-file start-time ordering ticket BEFORE issuing `files.readFile`.
+ * Shared across `useFileContent`, `revalidateOpenedFile`, and uncached
+ * `openFile` so an earlier read can never overwrite or reject over a newer one
+ * in either completion order.
+ */
+export function beginFileContentRead(
+  scope: PinnedFilesApi | string,
+  workspaceId: string,
+  path: string,
+): FileContentReadToken {
+  const scopeKey = resolveScopeKey(scope);
+  const key = cacheKey(scopeKey, workspaceId, path);
+  const order = getOrCreateOrderState(key);
+  fileOrderSeq += 1;
+  const ticket = fileOrderSeq;
+  order.activeTickets.add(ticket);
+  return {
+    key,
+    scopeKey,
+    workspaceId,
+    path,
+    ticket,
+    savedVersionAtStart: lastSavedByKey.get(key)?.version ?? 0,
+    invalidationSeqAtStart: order.invalidationSeq,
+    stamp: accountReadStamp(),
+    settled: false,
+  };
+}
+
 function estimateContentBytes(content: FileContent): number {
   const strBytes = typeof content.content === "string" ? content.content.length * 2 : 0;
   return Math.max(strBytes, typeof content.size === "number" && Number.isFinite(content.size) ? content.size : 0, 64);
@@ -100,6 +214,11 @@ export function invalidateFileContent(
   path: string,
 ): void {
   const key = cacheKey(scope, workspaceId, path);
+  const order = getOrCreateOrderState(key);
+  fileOrderSeq += 1;
+  order.floorSeq = Math.max(order.floorSeq, fileOrderSeq);
+  order.invalidationSeq += 1;
+  order.deferredFallback = null;
   bumpFileContentEpoch(key);
   deleteCacheEntry(key);
 }
@@ -185,7 +304,7 @@ export function primeFileContent(
 // Mounted hooks subscribe so a save or background revalidation reaches them
 // without issuing a duplicate `readFile` round trip.
 const savedTextListeners = new Set<(key: string, text: string) => void>();
-const revalidatedContentListeners = new Set<(key: string, content: FileContent, revision: number) => void>();
+const revalidatedContentListeners = new Set<(key: string, content: FileContent, revision: number, forceRefresh: boolean) => void>();
 let savedTextVersionSeq = 0;
 const lastSavedByKey = new Map<string, { version: number; text: string }>();
 
@@ -197,12 +316,169 @@ export function getSavedFileTextVersion(
   return lastSavedByKey.get(cacheKey(scope, workspaceId, path))?.version ?? 0;
 }
 
+function publishCommittedFileContent(
+  scopeKey: string,
+  workspaceId: string,
+  path: string,
+  key: string,
+  order: FileReadOrderState,
+  ticket: number,
+  invalidationSeqAtStart: number,
+  content: FileContent,
+  broadcast: boolean,
+): { changed: boolean; revision: number; forceRefresh: boolean } {
+  order.floorSeq = Math.max(order.floorSeq, ticket);
+  order.deferredFallback = null;
+  const forceRefresh = !comparesExactly(content) && invalidationSeqAtStart > order.appliedInvalidationSeq;
+  if (invalidationSeqAtStart > order.appliedInvalidationSeq) {
+    order.appliedInvalidationSeq = invalidationSeqAtStart;
+  }
+  const existing = cache.get(key);
+  if (!forceRefresh && existing && sameFileContent(existing.content, content) && provesUnchanged(content)) {
+    return { changed: false, revision: existing.revision, forceRefresh: false };
+  }
+  const nextRevision = nextFileContentRevision();
+  bumpFileContentEpoch(key);
+  primeFileContent(scopeKey, workspaceId, path, content, nextRevision);
+  if (broadcast) {
+    for (const listener of revalidatedContentListeners) listener(key, content, nextRevision, forceRefresh);
+  }
+  return { changed: true, revision: nextRevision, forceRefresh };
+}
+
+/**
+ * Release an in-flight read ticket when its caller unmounts, parks, or aborts
+ * before settling. If an older still-valid read already returned bytes while
+ * this read was in flight (and no newer read/invalidation/save supersedes it),
+ * promote those bytes so concurrent mounted viewers are never stranded in
+ * `"loading"`.
+ */
+export function abandonFileContentRead(token: FileContentReadToken): void {
+  if (token.settled) return;
+  token.settled = true;
+  const order = orderStateByKey.get(token.key);
+  if (!order) return;
+  order.activeTickets.delete(token.ticket);
+  const deferred = order.deferredFallback;
+  if (!deferred) return;
+  if (
+    deferred.ticket < order.floorSeq
+    || hasNewerActiveTicket(order, deferred.ticket)
+    || (lastSavedByKey.get(token.key)?.version ?? 0) !== deferred.savedVersionAtStart
+    || !isReadStillOwned(deferred.scopeKey, deferred.stamp)
+  ) {
+    if (deferred.ticket < order.floorSeq || !isReadStillOwned(deferred.scopeKey, deferred.stamp)) {
+      order.deferredFallback = null;
+    }
+    return;
+  }
+  publishCommittedFileContent(
+    deferred.scopeKey,
+    deferred.workspaceId,
+    deferred.path,
+    token.key,
+    order,
+    deferred.ticket,
+    deferred.invalidationSeqAtStart,
+    deferred.content,
+    true,
+  );
+}
+
+/**
+ * Commit a `readFile` result under its start-time ordering ticket. Rejects
+ * stale completions (when an invalidation, save, or newer read started/landed
+ * after this read began) BEFORE touching the shared cache or any viewer.
+ */
+export function commitFileContentRead(
+  token: FileContentReadToken,
+  content: FileContent,
+  options: { broadcast?: boolean } = {},
+): { committed: boolean; changed: boolean; content: FileContent; revision: number | null; forceRefresh: boolean } {
+  if (token.settled) {
+    return { committed: false, changed: false, content, revision: null, forceRefresh: false };
+  }
+  token.settled = true;
+  if (!isReadStillOwned(token.scopeKey, token.stamp)) {
+    const order = orderStateByKey.get(token.key);
+    order?.activeTickets.delete(token.ticket);
+    return { committed: false, changed: false, content, revision: null, forceRefresh: false };
+  }
+  const order = getOrCreateOrderState(token.key);
+  order.activeTickets.delete(token.ticket);
+  const latestSaved = lastSavedByKey.get(token.key);
+  if ((latestSaved?.version ?? 0) !== token.savedVersionAtStart) {
+    return { committed: false, changed: false, content, revision: null, forceRefresh: false };
+  }
+  if (token.ticket < order.floorSeq) {
+    return { committed: false, changed: false, content, revision: null, forceRefresh: false };
+  }
+  if (hasNewerActiveTicket(order, token.ticket)) {
+    // A strictly newer read is still in flight. Never publish these older
+    // bytes now; retain only as a fallback in case the newer read is abandoned
+    // (e.g. a concurrent viewer unmounts before settling).
+    if (!order.deferredFallback || token.ticket > order.deferredFallback.ticket) {
+      order.deferredFallback = {
+        ticket: token.ticket,
+        content,
+        invalidationSeqAtStart: token.invalidationSeqAtStart,
+        savedVersionAtStart: token.savedVersionAtStart,
+        scopeKey: token.scopeKey,
+        workspaceId: token.workspaceId,
+        path: token.path,
+        stamp: token.stamp,
+      };
+    }
+    return { committed: false, changed: false, content, revision: null, forceRefresh: false };
+  }
+  const published = publishCommittedFileContent(
+    token.scopeKey,
+    token.workspaceId,
+    token.path,
+    token.key,
+    order,
+    token.ticket,
+    token.invalidationSeqAtStart,
+    content,
+    options.broadcast !== false,
+  );
+  return {
+    committed: true,
+    changed: published.changed,
+    content,
+    revision: published.revision,
+    forceRefresh: published.forceRefresh,
+  };
+}
+
+/**
+ * Decide whether a failed `readFile` may surface an error state to viewers.
+ * Returns `false` whenever an invalidation, save, or newer active/committed
+ * read supersedes this ticket so a late rejection never replaces valid newer
+ * content with an error.
+ */
+export function shouldPublishFileContentError(token: FileContentReadToken): boolean {
+  if (token.settled) return false;
+  token.settled = true;
+  const order = orderStateByKey.get(token.key);
+  if (!order) return isReadStillOwned(token.scopeKey, token.stamp);
+  order.activeTickets.delete(token.ticket);
+  if (!isReadStillOwned(token.scopeKey, token.stamp)) return false;
+  if ((lastSavedByKey.get(token.key)?.version ?? 0) !== token.savedVersionAtStart) return false;
+  if (token.ticket < order.floorSeq) return false;
+  if (hasNewerActiveTicket(order, token.ticket)) return false;
+  // This is the latest authoritative read and it genuinely failed: discard any
+  // older deferred payload so stale bytes do not mask a real error (e.g. ENOENT).
+  order.deferredFallback = null;
+  return true;
+}
+
 /**
  * Apply a background revalidation payload to the cache and any mounted
  * `useFileContent` subscribers in place (no duplicate `readFile` round trip).
- * Rejects stale reads when a save, watcher invalidation, or newer cross-view
- * read landed after `savedVersionAtStart` / `contentEpochAtStart` BEFORE
- * touching the cache.
+ * Rejects stale reads when a save, watcher invalidation, or newer read started
+ * or landed after `savedVersionAtStart` / `contentEpochAtStart` / `readToken`
+ * BEFORE touching the cache.
  */
 export function applyRevalidatedFileContent(
   scope: PinnedFilesApi | string,
@@ -211,24 +487,39 @@ export function applyRevalidatedFileContent(
   content: FileContent,
   savedVersionAtStart: number,
   contentEpochAtStart?: number,
+  readToken?: FileContentReadToken,
 ): { applied: boolean; changed: boolean } {
   const key = cacheKey(scope, workspaceId, path);
   const latestSaved = lastSavedByKey.get(key);
   if ((latestSaved?.version ?? 0) !== savedVersionAtStart) {
+    if (readToken) abandonFileContentRead(readToken);
     return { applied: false, changed: false };
   }
   if (contentEpochAtStart !== undefined && (contentEpochByKey.get(key) ?? 0) !== contentEpochAtStart) {
+    if (readToken) abandonFileContentRead(readToken);
     return { applied: false, changed: false };
   }
-  const existing = cache.get(key);
-  if (existing && sameFileContent(existing.content, content) && provesUnchanged(content)) {
-    return { applied: true, changed: false };
+  if (readToken) {
+    const result = commitFileContentRead(readToken, content, { broadcast: true });
+    return { applied: result.committed, changed: result.changed };
   }
-  const nextRevision = nextFileContentRevision();
-  bumpFileContentEpoch(key);
-  primeFileContent(scope, workspaceId, path, content, nextRevision);
-  for (const listener of revalidatedContentListeners) listener(key, content, nextRevision);
-  return { applied: true, changed: true };
+  const order = getOrCreateOrderState(key);
+  if (order.activeTickets.size > 0) {
+    return { applied: false, changed: false };
+  }
+  fileOrderSeq += 1;
+  const published = publishCommittedFileContent(
+    resolveScopeKey(scope),
+    workspaceId,
+    path,
+    key,
+    order,
+    fileOrderSeq,
+    order.invalidationSeq,
+    content,
+    true,
+  );
+  return { applied: true, changed: published.changed };
 }
 
 registerAccountOwnedCache("files: file content cache", () => {
@@ -240,6 +531,7 @@ registerAccountOwnedCache("files: file content cache", () => {
   }
   deleteAccountOwnedKeys(lastSavedByKey, copyKeyOfFileContentKey);
   deleteAccountOwnedKeys(contentEpochByKey, copyKeyOfFileContentKey);
+  deleteAccountOwnedKeys(orderStateByKey, copyKeyOfFileContentKey);
 });
 
 function contentAcceptsTextUpdate(content: FileContent): boolean {
@@ -272,6 +564,10 @@ export function updateCachedFileContentText(
 ): void {
   const key = cacheKey(scope, workspaceId, path);
   savedTextVersionSeq += 1;
+  const order = getOrCreateOrderState(key);
+  fileOrderSeq += 1;
+  order.floorSeq = Math.max(order.floorSeq, fileOrderSeq);
+  order.deferredFallback = null;
   bumpFileContentEpoch(key);
   lastSavedByKey.delete(key);
   lastSavedByKey.set(key, { version: savedTextVersionSeq, text });
@@ -330,7 +626,7 @@ export function useFileContent(
       setState({ status: "ready", content: cachedEntry.content, revision: cachedEntry.revision, ...tag });
       return;
     }
-    const savedVersionAtStart = lastSavedByKey.get(key)?.version ?? 0;
+    const readToken = beginFileContentRead(scopeKey, workspaceId, path);
     // A reload of the file already on screen (it changed on disk) keeps it
     // there until the new bytes land, so a file that keeps being written is
     // never stuck behind a loading screen that restarts on every change. The
@@ -340,37 +636,54 @@ export function useFileContent(
     files
       .readFile({ workspaceId, path })
       .then((content) => {
-        if (cancelled || !isReadStillOwned(scopeKey, stamp)) return;
-        // If a save completed while this read was in flight, never replace the
-        // saved text with pre-save bytes returned by the earlier read.
-        const latestSaved = lastSavedByKey.get(key);
-        const resolved = latestSaved && latestSaved.version !== savedVersionAtStart && contentAcceptsTextUpdate(content)
-          ? withSavedText(content, latestSaved.text)
-          : content;
-        const freshRevision = nextFileContentRevision();
-        bumpFileContentEpoch(key);
-        primeFileContent(scopeKey, workspaceId, path, resolved, freshRevision);
+        if (cancelled || !isReadStillOwned(scopeKey, stamp)) {
+          abandonFileContentRead(readToken);
+          return;
+        }
+        const committed = commitFileContentRead(readToken, content, { broadcast: true });
+        if (!committed.committed) {
+          // Superseded by a newer read, invalidation, or save. Never regress a
+          // ready viewer or poison the cache; if this viewer is still loading
+          // after a concurrent save/commit, adopt the newer cached/saved text
+          // so it is never stranded in `"loading"`.
+          setState((prev) => {
+            if (isThisFile(prev) && prev.status === "ready") return prev;
+            const cachedNow = cache.get(key);
+            if (cachedNow) {
+              return { status: "ready", content: cachedNow.content, revision: cachedNow.revision, ...tag };
+            }
+            const latestSaved = lastSavedByKey.get(key);
+            if (latestSaved && latestSaved.version !== readToken.savedVersionAtStart && contentAcceptsTextUpdate(content)) {
+              return { status: "ready", content: withSavedText(content, latestSaved.text), revision: nextFileContentRevision(), ...tag };
+            }
+            return prev;
+          });
+          return;
+        }
+        const resolved = committed.content;
+        const freshRevision = committed.revision ?? nextFileContentRevision();
         setState((prev) => {
           if (!isThisFile(prev) || prev.status !== "ready") {
             return { status: "ready", content: resolved, revision: freshRevision, ...tag };
           }
-          if (!sameFileContent(prev.content, resolved)) {
-            const nextRevision = Math.max(freshRevision, prev.revision + 1);
-            return { status: "ready", content: resolved, revision: nextRevision, ...tag };
+          if (!committed.forceRefresh && !committed.changed && sameFileContent(prev.content, resolved) && provesUnchanged(resolved)) {
+            return prev;
           }
-          // Unchanged: nothing redraws. When the payload cannot show that, a
-          // strictly monotonic revision has self-reading viewers read it again.
-          if (provesUnchanged(resolved)) return prev;
           const nextRevision = Math.max(freshRevision, prev.revision + 1);
-          return { ...prev, content: resolved, revision: nextRevision };
+          return { status: "ready", content: resolved, revision: nextRevision, ...tag };
         });
       })
       .catch((err: unknown) => {
-        if (cancelled || !isReadStillOwned(scopeKey, stamp)) return;
+        if (cancelled || !isReadStillOwned(scopeKey, stamp)) {
+          abandonFileContentRead(readToken);
+          return;
+        }
+        if (!shouldPublishFileContentError(readToken)) return;
         setState({ status: "error", error: plainErrorText(err, `${BRAND.NAME} couldn't open the file.`), ...tag });
       });
     return () => {
       cancelled = true;
+      abandonFileContentRead(readToken);
     };
   }, [accountReadEpoch, files, scopeKey, workspaceId, path, reloadToken]);
 
@@ -388,11 +701,11 @@ export function useFileContent(
           : prev
       ));
     };
-    const onRevalidatedContent = (updatedKey: string, content: FileContent, revision: number) => {
+    const onRevalidatedContent = (updatedKey: string, content: FileContent, revision: number, forceRefresh: boolean) => {
       if (updatedKey !== key) return;
       setState((prev) => {
         const sameCurrentFile = prev.key === key && prev.epoch === accountReadEpoch;
-        if (sameCurrentFile && prev.status === "ready" && sameFileContent(prev.content, content) && provesUnchanged(content)) {
+        if (!forceRefresh && sameCurrentFile && prev.status === "ready" && sameFileContent(prev.content, content) && provesUnchanged(content)) {
           return prev;
         }
         const nextRevision = sameCurrentFile && prev.status === "ready"

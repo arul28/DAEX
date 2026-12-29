@@ -60,12 +60,14 @@ import {
 } from "./filesTreeCache";
 import { resolveViewerKind } from "./viewerRegistry";
 import {
+  abandonFileContentRead,
   applyRevalidatedFileContent,
+  beginFileContentRead,
+  commitFileContentRead,
   getCachedFileContent,
   getFileContentEpoch,
   getSavedFileTextVersion,
   invalidateFileContent,
-  primeFileContent,
 } from "./useFileContent";
 import { useProjectPageShown } from "../../../lib/projectPageShown";
 import { forgetRecentFilesUnder, getRecentFiles, isNestedFilePath, pruneMissingRootRecentFiles, recordRecentFile } from "./recentFiles";
@@ -1376,6 +1378,15 @@ function FilesWorkbenchOnCopy({
   const displayedOnParkIdsRef = useRef<Set<string>>(new Set());
   const inFlightRevalidateTabIdsRef = useRef<Set<string>>(new Set());
   const revalidateRequestSeqRef = useRef<Map<string, number>>(new Map());
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  // Tracks reconnects occurring while a revalidation read is already in flight
+  // so a read that rejects AFTER the 50 ms reconnect timer still gets exactly
+  // one bounded retry without causing a loop.
+  const reconnectSeqRef = useRef(0);
+  const lastReconnectAtMsRef = useRef(0);
+  const reconnectRetryConsumedForSeqRef = useRef<Map<string, number>>(new Map());
+  const postFailureReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [reconnectRetrySeq, setReconnectRetrySeq] = useState(0);
 
   // Strict Mode safe mount lifecycle: reset mounted flag on remount, invalidate
@@ -1387,6 +1398,10 @@ function FilesWorkbenchOnCopy({
       isMountedRef.current = false;
       workbenchEpochRef.current += 1;
       inFlight.clear();
+      if (postFailureReconnectTimerRef.current) {
+        clearTimeout(postFailureReconnectTimerRef.current);
+        postFailureReconnectTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -1402,14 +1417,18 @@ function FilesWorkbenchOnCopy({
     const unsub = onSnapshot((snapshot) => {
       const conn = snapshot.connections.find((entry) => entry.target.id === remoteTargetId);
       const isConnected = conn?.state === "connected";
-      if (isConnected && wasConnected !== true && (parkedRevalidateTabIdsRef.current?.size ?? 0) > 0) {
-        if (retryTimer) clearTimeout(retryTimer);
-        retryTimer = setTimeout(() => {
-          retryTimer = null;
-          if ((parkedRevalidateTabIdsRef.current?.size ?? 0) > 0) {
-            setReconnectRetrySeq((seq) => seq + 1);
-          }
-        }, 50);
+      if (isConnected && wasConnected !== true) {
+        reconnectSeqRef.current += 1;
+        lastReconnectAtMsRef.current = Date.now();
+        if ((parkedRevalidateTabIdsRef.current?.size ?? 0) > 0) {
+          if (retryTimer) clearTimeout(retryTimer);
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if ((parkedRevalidateTabIdsRef.current?.size ?? 0) > 0) {
+              setReconnectRetrySeq((seq) => seq + 1);
+            }
+          }, 50);
+        }
       }
       wasConnected = isConnected;
     });
@@ -1439,16 +1458,22 @@ function FilesWorkbenchOnCopy({
       const savedVersionAtStart = getSavedFileTextVersion(files, revalidateWorkspaceId, path);
       const contentEpochAtStart = getFileContentEpoch(files, revalidateWorkspaceId, path);
       const epochAtStart = workbenchEpochRef.current;
+      const reconnectSeqAtStart = reconnectSeqRef.current;
       const reqSeq = (revalidateRequestSeqRef.current.get(tabId) ?? 0) + 1;
       revalidateRequestSeqRef.current.set(tabId, reqSeq);
       inFlightRevalidateTabIdsRef.current.add(tabId);
+      const readToken = beginFileContentRead(files, revalidateWorkspaceId, path);
       let fresh: FileContent;
       try {
         fresh = await files.readFile({ workspaceId: revalidateWorkspaceId, path });
       } catch {
+        abandonFileContentRead(readToken);
         // Keep the tab pending (and retain `displayedOnParkIdsRef` for uncached
         // >16MB tabs!) so a subsequent reconnect or return retries cleanly
-        // without causing an immediate error-retry loop.
+        // without causing an immediate error-retry loop. If a reconnect already
+        // happened while this read was in flight (and its 50 ms timer passed
+        // while `inFlightRevalidateTabIdsRef` still held this tab), consume
+        // exactly one bounded retry for that reconnect.
         if (
           opts.retryOnError
           && isMountedRef.current
@@ -1458,6 +1483,26 @@ function FilesWorkbenchOnCopy({
           && allOpenTabsRef.current.some((candidate) => candidate.id === tabId)
         ) {
           parkedRevalidateTabIdsRef.current?.add(tabId);
+          const latestReconnectSeq = reconnectSeqRef.current;
+          if (
+            activeRef.current
+            && latestReconnectSeq > reconnectSeqAtStart
+            && reconnectRetryConsumedForSeqRef.current.get(tabId) !== latestReconnectSeq
+          ) {
+            reconnectRetryConsumedForSeqRef.current.set(tabId, latestReconnectSeq);
+            const remainingYieldMs = Math.max(0, 50 - (Date.now() - lastReconnectAtMsRef.current));
+            if (postFailureReconnectTimerRef.current) clearTimeout(postFailureReconnectTimerRef.current);
+            postFailureReconnectTimerRef.current = setTimeout(() => {
+              postFailureReconnectTimerRef.current = null;
+              if (
+                isMountedRef.current
+                && activeRef.current
+                && (parkedRevalidateTabIdsRef.current?.size ?? 0) > 0
+              ) {
+                setReconnectRetrySeq((seq) => seq + 1);
+              }
+            }, remainingYieldMs);
+          }
         }
         return;
       } finally {
@@ -1470,31 +1515,39 @@ function FilesWorkbenchOnCopy({
       }
       // Guard BEFORE touching the cache on disposal, park/pin change, account
       // ownership, watcher/open superseding, close, dirty edits, and saves.
-      if (!isMountedRef.current) return;
-      if (workbenchEpochRef.current !== epochAtStart) return;
-      if (filesRef.current !== files) return;
-      if (!isReadStillOwned(copyKey, readStamp)) return;
-      if (revalidateRequestSeqRef.current.get(tabId) !== reqSeq) return;
-      if (!allOpenTabsRef.current.some((candidate) => candidate.id === tabId)) return;
+      if (
+        !isMountedRef.current
+        || workbenchEpochRef.current !== epochAtStart
+        || filesRef.current !== files
+        || !isReadStillOwned(copyKey, readStamp)
+        || revalidateRequestSeqRef.current.get(tabId) !== reqSeq
+        || !allOpenTabsRef.current.some((candidate) => candidate.id === tabId)
+      ) {
+        abandonFileContentRead(readToken);
+        return;
+      }
       if (isTabDirty(tabId)) {
         parkedRevalidateTabIdsRef.current?.delete(tabId);
         displayedOnParkIdsRef.current.delete(tabId);
+        abandonFileContentRead(readToken);
         return;
       }
       if (getSavedFileTextVersion(files, revalidateWorkspaceId, path) !== savedVersionAtStart) {
         parkedRevalidateTabIdsRef.current?.delete(tabId);
         displayedOnParkIdsRef.current.delete(tabId);
+        abandonFileContentRead(readToken);
         return;
       }
       if (getFileContentEpoch(files, revalidateWorkspaceId, path) !== contentEpochAtStart) {
         parkedRevalidateTabIdsRef.current?.delete(tabId);
         displayedOnParkIdsRef.current.delete(tabId);
+        abandonFileContentRead(readToken);
         return;
       }
       parkedRevalidateTabIdsRef.current?.delete(tabId);
       displayedOnParkIdsRef.current.delete(tabId);
       // Applies to cache + mounted `useFileContent` subscribers in place with
-      // atomic save-generation and content-epoch protection and zero duplicate reads.
+      // atomic save-generation, content-epoch, and start-time ticket ordering.
       applyRevalidatedFileContent(
         files,
         revalidateWorkspaceId,
@@ -1502,6 +1555,7 @@ function FilesWorkbenchOnCopy({
         fresh,
         savedVersionAtStart,
         contentEpochAtStart,
+        readToken,
       );
     },
     [files, isTabDirty],
@@ -1531,6 +1585,10 @@ function FilesWorkbenchOnCopy({
         }
         workbenchEpochRef.current += 1;
         inFlightRevalidateTabIdsRef.current.clear();
+        if (postFailureReconnectTimerRef.current) {
+          clearTimeout(postFailureReconnectTimerRef.current);
+          postFailureReconnectTimerRef.current = null;
+        }
       }
       wasActiveRef.current = false;
       return;
@@ -1581,10 +1639,29 @@ function FilesWorkbenchOnCopy({
         const readStamp = accountReadStamp();
         const copyKey = files.pin?.key ?? null;
         const cached = getCachedFileContent(files, workspaceId, path);
-        const content = cached ?? await files.readFile({ workspaceId, path });
-        if (!cached && !isReadStillOwned(copyKey, readStamp)) return;
-        if (workspaceIdRef.current !== workspaceId) return;
-        primeFileContent(files, workspaceId, path, content);
+        let content: FileContent;
+        if (cached) {
+          content = cached;
+        } else {
+          const readToken = beginFileContentRead(files, workspaceId, path);
+          let fetched: FileContent;
+          try {
+            fetched = await files.readFile({ workspaceId, path });
+          } catch (readErr) {
+            abandonFileContentRead(readToken);
+            throw readErr;
+          }
+          if (!isReadStillOwned(copyKey, readStamp) || workspaceIdRef.current !== workspaceId) {
+            abandonFileContentRead(readToken);
+            return;
+          }
+          // Coordinate with concurrent watcher reloads and saves so a slow
+          // parallel uncached openFile never poisons the cache with stale bytes.
+          const committed = commitFileContentRead(readToken, fetched, { broadcast: true });
+          content = committed.committed
+            ? committed.content
+            : (getCachedFileContent(files, workspaceId, path) ?? fetched);
+        }
         const viewerKind = resolveViewerKind({
           path,
           previewKind: content.previewKind,
