@@ -404,6 +404,42 @@ describe("webclient bootPriority gate", () => {
       await flushFrames();
       expect(hit.size).toBe(0);
 
+      // New can also win between grid settlement and its queued idle callback.
+      hit = armGate();
+      noteChatHistoryStarted({ active: false })();
+      rafQueue.shift()!();
+      rafQueue.shift()!();
+      noteWorkDraftVisible({ deliberate: true });
+      await flushFrames();
+      expect.soft(hit.size).toBe(0);
+      expect(waitForBootPriority("chat.modelCatalog")).toBeNull();
+
+      // An active chat replaces the draft, but the draft fast path stays open.
+      hit = armGate();
+      noteWorkDraftVisible();
+      aFocused = true;
+      noteChatHistoryStarted({ isCurrent: () => aFocused });
+      const finishAfterDraft = noteChatHistoryStarted({ active: false });
+      expect(waitForBootPriority("ai.getStatus")).toBeNull();
+      aFocused = false;
+      finishAfterDraft();
+      await flushFrames();
+      expect.soft(hit).toEqual(new Set(["prs", "bg"]));
+
+      // A second New cancels grid idle again. The last active read can still finish.
+      hit = armGate();
+      noteWorkDraftVisible();
+      aFocused = true;
+      const finishBetweenDrafts = noteChatHistoryStarted({ isCurrent: () => aFocused });
+      aFocused = false;
+      noteChatHistoryStarted({ active: false })();
+      noteWorkDraftVisible({ deliberate: true });
+      await flushFrames();
+      expect(hit.size).toBe(0);
+      finishBetweenDrafts();
+      await flushFrames();
+      expect(hit).toEqual(new Set(["prs", "bg"]));
+
       // Demoting hung A to terminal (cleanup alone never opens) lets U (in-flight or delayed)
       // open, unless a newer active B takes over (even before U's stale idle runs).
       hit = armGate();

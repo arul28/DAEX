@@ -100,6 +100,8 @@ type GateWaiter = {
 type Gate = {
   open: boolean;
   draftReadsOpen: boolean;
+  /** Draft reads stay open permanently, but a new active chat takes priority. */
+  draftHasPriority: boolean;
   waiters: GateWaiter[];
   historyStarted: boolean;
   historyGeneration: number;
@@ -109,7 +111,7 @@ type Gate = {
   activeHistoryStillFocused: (() => boolean) | null;
   noChatTimer: ReturnType<typeof setTimeout> | null;
   hardCapTimer: ReturnType<typeof setTimeout> | null;
-  openingKind: "none" | "no_chat" | "history_settled";
+  openingKind: "none" | "no_chat" | "history_settled" | "grid_settled";
 };
 
 let gate: Gate | null = null;
@@ -120,6 +122,7 @@ function getGate(): Gate {
   gate = {
     open: !active,
     draftReadsOpen: !active,
+    draftHasPriority: false,
     waiters: [],
     historyStarted: false,
     historyGeneration: 0,
@@ -173,7 +176,7 @@ function afterPaintThenIdle(run: () => void): void {
 }
 
 function openWhenSettled(
-  kind: "no_chat" | "history_settled",
+  kind: "no_chat" | "history_settled" | "grid_settled",
   expectedGeneration?: number,
 ): void {
   const current = getGate();
@@ -192,11 +195,11 @@ function openWhenSettled(
     return;
   }
   const generation = expectedGeneration ?? current.historyGeneration;
-  if (current.openingKind === "history_settled") return;
-  current.openingKind = "history_settled";
+  if (current.openingKind === "history_settled" || current.openingKind === kind) return;
+  current.openingKind = kind;
   afterPaintThenIdle(() => {
     if (gate !== current || current.open) return;
-    if (current.openingKind !== "history_settled" || current.historyGeneration !== generation) return;
+    if (current.openingKind !== kind || current.historyGeneration !== generation) return;
     openNow();
   });
 }
@@ -272,6 +275,7 @@ export function noteChatHistoryStarted(
   const stillCurrent = () => !isCurrent || isCurrent();
 
   if (isActive) {
+    current.draftHasPriority = false;
     current.gridOwner = null;
     current.historyStarted = true;
     current.historyGeneration += 1;
@@ -292,7 +296,7 @@ export function noteChatHistoryStarted(
   }
 
   const tile = Symbol();
-  if (!hasFocusedActiveHistory(current) && !current.draftReadsOpen) {
+  if (!hasFocusedActiveHistory(current) && !current.draftHasPriority) {
     current.gridOwner = tile;
     current.historyStarted = true;
     clearNoChatTimer(current);
@@ -303,14 +307,13 @@ export function noteChatHistoryStarted(
     if (settled) return;
     settled = true;
     if (gate !== current || current.open) return;
-    if (hasFocusedActiveHistory(current) || current.draftReadsOpen) return;
+    if (hasFocusedActiveHistory(current) || current.draftHasPriority) return;
     // The grid can close while Work stays on a terminal. Its last owning
     // read still has to settle the gate, even after the tile unmounts.
     if (!stillCurrent() && current.gridOwner !== tile) return;
-    if (current.openingKind === "history_settled") return;
-    current.historyGeneration += 1;
-    current.activeHistoryStillFocused = null;
-    openWhenSettled("history_settled", current.historyGeneration);
+    // Grid idle is provisional. Keep the last active read eligible to
+    // settle if New takes priority before the grid gets to paint.
+    openWhenSettled("grid_settled");
   };
 }
 
@@ -331,8 +334,11 @@ export function noteChatHistoryStarted(
  */
 export function noteWorkDraftVisible(options?: { deliberate?: boolean }): void {
   const current = getGate();
-  if (current.open || current.draftReadsOpen) return;
+  if (current.open || current.draftHasPriority) return;
   if (current.historyStarted && !options?.deliberate) return;
+  current.draftHasPriority = true;
+  if (current.openingKind === "grid_settled") current.openingKind = "none";
+  if (current.draftReadsOpen) return;
   current.draftReadsOpen = true;
   const remaining: GateWaiter[] = [];
   const released: GateWaiter[] = [];
