@@ -67,40 +67,6 @@
   cursor: inherit;
 }
 
-/* Partial-progress summary bar when a retry is in progress */
-.lane-del-progress {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 12px;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--kit-warn) 26%, transparent);
-  background: color-mix(in srgb, var(--kit-warn) 6%, rgba(0, 0, 0, 0.2));
-  font-size: 12px;
-  color: var(--color-fg);
-}
-
-.lane-del-progress-counts {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.lane-del-progress-done {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  color: var(--kit-ok, #34d399);
-  font-weight: 500;
-}
-
-.lane-del-progress-left {
-  color: var(--kit-warn);
-  font-weight: 500;
-}
-
 /* Section blocks & header bars */
 .lane-del-section {
   display: flex;

@@ -975,12 +975,46 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     },
   );
 
+  const finalizeDeletedChatUi = useCallback(
+    async (
+      session: TerminalSessionSummary,
+      pin: OpenProjectBinding | null,
+      recoverable: boolean,
+      takeBack?: () => Promise<boolean>,
+    ) => {
+      const label = (session.goal ?? session.title).trim() || "this chat";
+      invalidateSessionListCache();
+      if (pin) {
+        cancelCrossMachineOptimisticChatSession(pin, session.id);
+      }
+      clearAgentChatSessionViewCacheForSessions([session.id]);
+      releaseRetainedChatSession(session.id);
+      work.removeSessionFromList(session.id);
+      work.closeTab(session.id);
+      setContextMenu((current) => (current?.session.id === session.id ? null : current));
+      setInfoPopover((current) => (current?.session.id === session.id ? null : current));
+      showDeletedChatToast(session, label, pin ?? null, recoverable, takeBack);
+      if (recoverable) noteTipMoment("deleted-chat");
+      await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
+        console.error("[TerminalsPage] refresh after delete failed", { sessionId: session.id, refreshErr });
+      });
+    },
+    [showDeletedChatToast, work],
+  );
+
+  const finalizeReconciledLeadDelete = useCallback(
+    async (session: TerminalSessionSummary, runtimePin: OpenProjectBinding | null) => {
+      await finalizeDeletedChatUi(session, runtimePin ?? resolveSessionRuntimePin(session), true);
+    },
+    [finalizeDeletedChatUi, resolveSessionRuntimePin],
+  );
+
   /** Deletes a chat the person already agreed to delete. Throws when it could not: the caller says so. */
   const executeDeleteChatConfirmed = useCallback(
     async (
       session: TerminalSessionSummary,
       runtimePin?: OpenProjectBinding | null,
-      options: { keepSubagents?: boolean } = {},
+      options: { keepSubagents?: boolean; allowAtRest?: boolean; beforeRetry?: () => Promise<void | "proceed" | "already_deleted"> } = {},
     ) => {
       const label = (session.goal ?? session.title).trim() || "this chat";
       // A caller supplies a binding only when the row was rendered under a
@@ -1008,25 +1042,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         const result = await deleteChatOrThrow(session.id, pin, {
           permanent: cloudComputerGone(pin),
           keepSubagents: options.keepSubagents,
+          allowAtRest: options.allowAtRest,
+          beforeRetry: options.beforeRetry,
         });
-        invalidateSessionListCache();
-        if (pin) {
-          cancelCrossMachineOptimisticChatSession(pin, session.id);
-        }
-        clearAgentChatSessionViewCacheForSessions([session.id]);
-        releaseRetainedChatSession(session.id);
-        work.removeSessionFromList(session.id);
-        work.closeTab(session.id);
-        closeMenus();
         // An older machine returns nothing: keep its Undo.
         const recoverable = result?.recoverable !== false;
-        showDeletedChatToast(session, label, pin ?? null, recoverable, result?.takeBack);
-        if (recoverable) noteTipMoment("deleted-chat");
-        // Refresh is post-delete housekeeping; a failure here must not be
-        // reported as "Delete failed" because the delete itself succeeded.
-        await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
-          console.error("[TerminalsPage] refresh after delete failed", { sessionId: session.id, refreshErr });
-        });
+        await finalizeDeletedChatUi(session, pin ?? null, recoverable, result?.takeBack);
       } catch (err: unknown) {
         console.error("[TerminalsPage] delete chat failed", { sessionId: session.id, err });
         throw err;
@@ -1034,7 +1055,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         setDeletingSessionId((current) => (current === session.id ? null : current));
       }
     },
-    [resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
+    [finalizeDeletedChatUi, resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
   );
 
   const handleDeleteChat = useCallback(
@@ -1074,6 +1095,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     },
     [executeDeleteChatConfirmed, resolveSessionRuntimePin, setSessionActionError],
   );
+
+  const liveLeadLocalStateRef = useRef({ lanes: sortedLanes, sessions: work.listSessions });
+  liveLeadLocalStateRef.current = { lanes: sortedLanes, sessions: work.listSessions };
 
   const leadActions = useLeadActions({
     listSessions: work.listSessions,
@@ -2505,8 +2529,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           binding={leadActions.deleteTarget.binding}
           localSessions={work.listSessions}
           localLanes={sortedLanes}
+          getLocalState={() => liveLeadLocalStateRef.current}
           onClose={leadActions.closeDelete}
           onDeleteLeadChat={executeDeleteChatConfirmed}
+          onLeadReconciledDeleted={finalizeReconciledLeadDelete}
         />
       ) : null}
 

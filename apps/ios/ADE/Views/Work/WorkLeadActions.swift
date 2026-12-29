@@ -236,14 +236,22 @@ extension SyncService {
   }
 
   /// Deletes the Lead's chat and nothing else. On a deleted computer only saved
-  /// copies are left, and they go with it.
-  func deleteLeadChat(_ plan: WorkLeadDeletePlan) async throws {
+  /// copies are left, and they go with it. On a sleeping computer with no kept
+  /// children on that computer (`allowAtRest`), deletes at rest without waking it.
+  func deleteLeadChat(
+    _ plan: WorkLeadDeletePlan,
+    allowAtRest: Bool = false,
+    beforeRetry: (@MainActor () async throws -> ChatDeleteRetryPreflight)? = nil
+  ) async throws {
     try await withLeadThreadRoute(plan.lead) {
       try await deleteChatSession(
         sessionId: plan.lead.id,
         at: plan.place,
         permanent: plan.leadComputerGone,
-        keepSubagents: !plan.leadComputerGone
+        keepSubagents: !plan.leadComputerGone,
+        allowAtRest: allowAtRest,
+        queueWhenOffline: false,
+        beforeRetry: beforeRetry
       )
     }
   }

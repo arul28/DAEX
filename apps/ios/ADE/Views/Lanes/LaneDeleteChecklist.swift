@@ -233,7 +233,8 @@ struct LaneDeleteRisk: Decodable, Equatable {
           isCheckedOut: true,
           existsLocal: true,
           existsRemote: nil,
-          otherLaneNames: []
+          otherLaneNames: [],
+          otherLanesUnchecked: true
         ))
       }
     }
@@ -392,7 +393,9 @@ struct LaneDeleteRowAssessment: Equatable {
     checkFailed: Bool,
     deleteLocalBranch: Bool,
     deleteRemoteBranch: Bool,
-    extraRemoteBranches: [String] = []
+    extraRemoteBranches: [String] = [],
+    deleteOriginalLocalBranch: Bool? = nil,
+    extraLocalBranches: [String] = []
   ) -> LaneDeleteRowAssessment {
     var hard: [LaneDeleteHardBlocker] = []
     var reasons: [LaneDeleteRiskReason] = []
@@ -439,9 +442,19 @@ struct LaneDeleteRowAssessment: Equatable {
       if hasMismatch {
         let expected = normalizedPrBranchName(risk.branchRef ?? branchName ?? "")
         let actual = risk.checkedOutBranchRef.map { normalizedPrBranchName($0) }.flatMap { $0.isEmpty ? nil : $0 }
+        let deletesActual = actual.map { extraLocalBranches.contains($0) } ?? false
+        let deletesOriginal = deleteOriginalLocalBranch ?? (deleteLocalBranch && extraLocalBranches.isEmpty)
         let text: String
         if let actual, !expected.isEmpty {
-          text = "Switched from \(expected) to \(actual)"
+          if deletesActual && deletesOriginal {
+            text = "Switched from \(expected) to \(actual) — deletes \(actual) and \(expected)"
+          } else if deletesActual {
+            text = "Switched from \(expected) to \(actual) — deletes \(actual); \(expected) stays unless selected"
+          } else if deletesOriginal {
+            text = "Switched from \(expected) to \(actual) — deletes \(expected); \(actual) stays"
+          } else {
+            text = "Switched from \(expected) to \(actual) — neither branch is selected unless chosen below"
+          }
         } else if let actual {
           text = "Checked out on \(actual)"
         } else {
@@ -1172,16 +1185,37 @@ struct LaneDeleteSingleTargetsView: View {
             let expected = normalizedPrBranchName(risk.branchRef ?? fallbackBranch)
             let actual = normalizedPrBranchName(rawChecked)
             if !expected.isEmpty && !actual.isEmpty {
+              let deletesActual = extraBranches.local.contains(actual)
+              let deletesOriginal = deleteLocalBranch
               rule
-              HStack(spacing: 6) {
+              HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "arrow.triangle.branch")
                   .font(.caption.weight(.semibold))
                   .foregroundStyle(ADEColor.warningText)
-                (Text("Switched from ")
+                (Text("Branch switched: this folder is on ")
                   .foregroundStyle(ADEColor.textSecondary)
+                  + Text(actual).font(.caption.monospaced()).foregroundStyle(ADEColor.textPrimary)
+                  + Text(", not the lane’s original branch ").foregroundStyle(ADEColor.textSecondary)
                   + Text(expected).font(.caption.monospaced()).foregroundStyle(ADEColor.textPrimary)
-                  + Text(" to ").foregroundStyle(ADEColor.textSecondary)
-                  + Text(actual).font(.caption.monospaced()).foregroundStyle(ADEColor.textPrimary))
+                  + (deletesActual && deletesOriginal
+                    ? (Text(". Delete removes ").foregroundStyle(ADEColor.textSecondary)
+                      + Text(actual).font(.caption.monospaced()).foregroundStyle(ADEColor.textPrimary)
+                      + Text(" and ").foregroundStyle(ADEColor.textSecondary)
+                      + Text(expected).font(.caption.monospaced()).foregroundStyle(ADEColor.textPrimary)
+                      + Text(".").foregroundStyle(ADEColor.textSecondary))
+                    : deletesActual
+                      ? (Text(". Delete removes ").foregroundStyle(ADEColor.textSecondary)
+                        + Text(actual).font(.caption.monospaced()).foregroundStyle(ADEColor.textPrimary)
+                        + Text("; ").foregroundStyle(ADEColor.textSecondary)
+                        + Text(expected).font(.caption.monospaced()).foregroundStyle(ADEColor.textPrimary)
+                        + Text(" stays unless you also select it below.").foregroundStyle(ADEColor.textSecondary))
+                      : deletesOriginal
+                        ? (Text(". Delete removes ").foregroundStyle(ADEColor.textSecondary)
+                          + Text(expected).font(.caption.monospaced()).foregroundStyle(ADEColor.textPrimary)
+                          + Text("; ").foregroundStyle(ADEColor.textSecondary)
+                          + Text(actual).font(.caption.monospaced()).foregroundStyle(ADEColor.textPrimary)
+                          + Text(" stays.").foregroundStyle(ADEColor.textSecondary))
+                        : Text(". Neither branch is selected — choose below if you want to delete one.").foregroundStyle(ADEColor.textSecondary)))
                   .font(.caption)
                   .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
@@ -1375,16 +1409,38 @@ struct LaneDeleteSingleTargetsView: View {
 
       HStack(spacing: 6) {
         if branch.isCheckedOut == true && risk.branchMismatch == true {
-          Text("Current")
+          Text("Current branch")
             .font(.caption2.weight(.semibold))
             .foregroundStyle(ADEColor.workingText)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(ADEColor.info.opacity(0.14), in: Capsule())
         }
+        if branch.isLaneBranch == true && risk.branchMismatch == true && branch.isCheckedOut != true {
+          Text("Original branch")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(ADEColor.textSecondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(ADEKit.track.opacity(0.8), in: Capsule())
+        }
         LaneDeleteBranchBadge(branch: branch)
       }
       .padding(.leading, 20)
+
+      if !branch.otherLaneNames.isEmpty {
+        Text("In use by \(branch.otherLaneNames.joined(separator: ", ")) — deleting it affects that lane too.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.warningText)
+          .padding(.leading, 20)
+          .fixedSize(horizontal: false, vertical: true)
+      } else if branch.otherLanesUnchecked == true {
+        Text("Couldn’t check whether another lane uses this branch.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.warningText)
+          .padding(.leading, 20)
+          .fixedSize(horizontal: false, vertical: true)
+      }
 
       if branch.isProtected == true {
         Text("Base branch — kept safe")
@@ -1430,7 +1486,11 @@ struct LaneDeleteSingleTargetsView: View {
             .accessibilityLabel("\(hostKind.remoteCheckLabel), origin/\(branch.name)")
             .accessibilityValue(remoteOn ? "On" : "Off")
           } else if !hostKind.isLocalOnly && branch.existsRemote == false {
-            Text("Local only")
+            Text("Not on \(hostKind.displayName ?? "remote")")
+              .font(.caption)
+              .foregroundStyle(ADEColor.textMuted)
+          } else if !hostKind.isLocalOnly && branch.existsRemote == nil {
+            Text("Couldn’t check \(hostKind.displayName ?? "remote")")
               .font(.caption)
               .foregroundStyle(ADEColor.textMuted)
           }
@@ -1497,6 +1557,27 @@ struct LaneDeleteBranchPickerRows: View {
         Text(branches.count == 1 ? "Branch" : "Branches (\(branches.count))")
           .font(.caption.weight(.semibold))
           .foregroundStyle(ADEColor.textMuted)
+        if risk?.branchMismatch == true, let rawChecked = risk?.checkedOutBranchRef {
+          let expected = normalizedPrBranchName(risk?.branchRef ?? fallbackBranch ?? "")
+          let actual = normalizedPrBranchName(rawChecked)
+          if !expected.isEmpty && !actual.isEmpty {
+            let deletesActual = extraBranches.local.contains(actual)
+            let deletesOriginal = deleteLocalBranch
+            let detail: String = if deletesActual && deletesOriginal {
+              "Folder is on \(actual). Delete removes \(actual) and \(expected)."
+            } else if deletesActual {
+              "Folder is on \(actual). Delete removes \(actual); original \(expected) stays unless selected."
+            } else if deletesOriginal {
+              "Folder is on \(actual). Delete removes \(expected); \(actual) stays."
+            } else {
+              "Folder is on \(actual). Neither branch is selected — choose below if you want to delete one."
+            }
+            Text(detail)
+              .font(.caption)
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
 
         ForEach(branches) { branch in
           let localDisabled = disabled || branch.isProtected == true || branch.existsLocal == false
@@ -1519,14 +1600,34 @@ struct LaneDeleteBranchPickerRows: View {
 
             HStack(spacing: 6) {
               if branch.isCheckedOut == true && risk?.branchMismatch == true {
-                Text("Current")
+                Text("Current branch")
                   .font(.caption2.weight(.semibold))
                   .foregroundStyle(ADEColor.workingText)
                   .padding(.horizontal, 5)
                   .padding(.vertical, 1.5)
                   .background(ADEColor.info.opacity(0.14), in: Capsule())
               }
+              if branch.isLaneBranch == true && risk?.branchMismatch == true && branch.isCheckedOut != true {
+                Text("Original branch")
+                  .font(.caption2.weight(.semibold))
+                  .foregroundStyle(ADEColor.textSecondary)
+                  .padding(.horizontal, 5)
+                  .padding(.vertical, 1.5)
+                  .background(ADEKit.track.opacity(0.8), in: Capsule())
+              }
               LaneDeleteBranchBadge(branch: branch)
+            }
+
+            if !branch.otherLaneNames.isEmpty {
+              Text("In use by \(branch.otherLaneNames.joined(separator: ", ")) — deleting it affects that lane too.")
+                .font(.caption)
+                .foregroundStyle(ADEColor.warningText)
+                .fixedSize(horizontal: false, vertical: true)
+            } else if branch.otherLanesUnchecked == true {
+              Text("Couldn’t check whether another lane uses this branch.")
+                .font(.caption)
+                .foregroundStyle(ADEColor.warningText)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             if branch.isProtected == true {
@@ -1572,7 +1673,11 @@ struct LaneDeleteBranchPickerRows: View {
                   .accessibilityLabel("\(hostKind.remoteCheckLabel) \(branch.name)")
                   .accessibilityValue(remoteOn ? "On" : "Off")
                 } else if !hostKind.isLocalOnly && branch.existsRemote == false {
-                  Text("Local only")
+                  Text("Not on \(hostKind.displayName ?? "remote")")
+                    .font(.caption)
+                    .foregroundStyle(ADEColor.textMuted)
+                } else if !hostKind.isLocalOnly && branch.existsRemote == nil {
+                  Text("Couldn’t check \(hostKind.displayName ?? "remote")")
                     .font(.caption)
                     .foregroundStyle(ADEColor.textMuted)
                 }

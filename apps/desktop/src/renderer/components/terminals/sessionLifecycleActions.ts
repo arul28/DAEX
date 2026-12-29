@@ -6,6 +6,7 @@ import type {
   TerminalSessionSummary,
 } from "../../../shared/types";
 import { isTurnInFlightError } from "../../../shared/codedError";
+import { isRemoteCallNotSentError, isRemoteMachineAwayError, isRemoteOutcomeUnknownError } from "../../../shared/runtimeErrors";
 import { READABLE_TOAST_DURATION_MS, dismissToast, showToast } from "../app/toast/toastStore";
 import { ADE_FREE_MODELS_REPORTING_CHANGE_MESSAGE } from "../../../shared/adeFreeModels";
 import { confirmDialog, promptDialog } from "../ui/dialog";
@@ -24,7 +25,9 @@ import { machineErrorText } from "../../lib/machineErrorText";
 import {
   awakeSessionPin,
   cloudMachineKeyAtRest,
+  machineOnline,
   sendWithCloudWakeMark,
+  subscribeCloudConnectionOnline,
 } from "../../state/cloudSavedChatsSync";
 import { PartialSavedChatsSettleError, editSavedCloudSessions, savedDeleteFamily, settleSavedCloudChats } from "../../state/cloudSavedSessionEdits";
 import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
@@ -171,22 +174,194 @@ export async function deleteAtRest(sessionId: string, pin: OpenProjectBinding, p
 }
 
 /**
+ * Deletes multiple sessions whose DAEX Cloud computer is not awake in one
+ * batched account edit (chunked at 200 ids by `editSavedCloudSessions`).
+ * Returns false when the computer is awake to do the delete itself.
+ */
+export async function deleteManyAtRest(
+  sessionIds: readonly string[],
+  pin: OpenProjectBinding,
+  permanent: boolean,
+): Promise<boolean> {
+  const machineKey = cloudMachineKeyAtRest(pin);
+  if (!machineKey) return false;
+  const ids = [...new Set(sessionIds.filter(Boolean))];
+  if (ids.length === 0) return true;
+  const finalize = (deletedIds: readonly string[]) => {
+    for (const sessionId of deletedIds) {
+      for (const id of savedDeleteFamily(sessionId)) cancelCrossMachineOptimisticChatSession(pin, id);
+    }
+    if (deletedIds.length > 0) requestCloudSavedChatsRead();
+  };
+  try {
+    await editSavedCloudSessions(machineKey, ids, { deleted: true, ...(permanent ? { permanent } : {}) }, pin);
+  } catch (error) {
+    if (error instanceof PartialSavedChatsSettleError) {
+      finalize(error.changed);
+    }
+    throw error;
+  }
+  finalize(ids);
+  return true;
+}
+
+const CHAT_DELETE_RETRY_WAITS_MS = [800, 1_500, 3_000] as const;
+
+function isTransientChatDeleteRetryError(error: unknown): boolean {
+  if (isRemoteOutcomeUnknownError(error) || isRemoteCallNotSentError(error) || isRemoteMachineAwayError(error)) return true;
+  if (error && typeof error === "object") {
+    const code = (error as { code?: unknown }).code;
+    if (
+      code === "not_connected"
+      || code === "disconnected"
+      || code === "host_unavailable"
+      || code === "restoration_missing"
+      || code === "timeout"
+    ) return true;
+  }
+  return false;
+}
+
+function waitForReconnectOrDelay(targetId: string | null, delayMs: number): Promise<void> {
+  if (delayMs <= 0) return Promise.resolve();
+  if (targetId && machineOnline(targetId)) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let unsubscribe: (() => void) | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsubscribe?.();
+      resolve();
+    };
+    const timer = setTimeout(finish, delayMs);
+    if (targetId) {
+      unsubscribe = subscribeCloudConnectionOnline(() => {
+        if (machineOnline(targetId)) finish();
+      });
+    }
+  });
+}
+
+export type ChatDeleteRetryPreflight = "proceed" | "already_deleted";
+
+async function reconcileOrRetryChatDelete(
+  args: { sessionId: string; keepSubagents?: boolean },
+  livePin: OpenProjectBinding,
+  originalError: unknown,
+  options?: { retryWaitsMs?: readonly number[]; beforeRetry?: () => Promise<void | ChatDeleteRetryPreflight> },
+): Promise<{ recoverable?: boolean } | null> {
+  const retryWaitsMs = options?.retryWaitsMs ?? CHAT_DELETE_RETRY_WAITS_MS;
+  const targetId = livePin.kind === "remote" ? livePin.targetId : null;
+  const listDeleted = window.ade.agentChat?.listDeleted;
+  for (const waitMs of retryWaitsMs) {
+    await waitForReconnectOrDelay(targetId, waitMs);
+    // Check Recently Deleted first so a chat already deleted before the socket
+    // dropped succeeds immediately and preserves Undo (`recoverable: true`).
+    if (typeof listDeleted === "function") {
+      try {
+        const listed = await listDeleted({}, livePin);
+        if (Array.isArray(listed?.chats) && listed.chats.some((chat) => chat.id === args.sessionId)) {
+          return { recoverable: true };
+        }
+      } catch (listError) {
+        if (!isTransientChatDeleteRetryError(listError)) {
+          console.warn("[sessionLifecycle] checking Recently Deleted after lost delete reply failed", {
+            sessionId: args.sessionId,
+            error: listError,
+          });
+        }
+      }
+    }
+    try {
+      // Re-verify caller ownership/membership before replaying a delete whose
+      // initial send may never have reached the host (e.g. helper reparented during reconnect).
+      if (options?.beforeRetry) {
+        const preflight = await options.beforeRetry();
+        if (preflight === "already_deleted") {
+          return { recoverable: true };
+        }
+      }
+      // Host `deleteSession` is idempotent: a repeat after a dropped reply either
+      // completes the delete or sees it is already gone.
+      const replayed = await window.ade.agentChat.delete(args, livePin) ?? null;
+      // If Attempt 1 already deleted the chat, the host's absent-session replay
+      // returns `{ recoverable: false }`. Re-check Recently Deleted so Undo isn't lost.
+      if (replayed?.recoverable === false && typeof listDeleted === "function") {
+        try {
+          const listed = await listDeleted({}, livePin);
+          if (Array.isArray(listed?.chats) && listed.chats.some((chat) => chat.id === args.sessionId)) {
+            return { recoverable: true };
+          }
+        } catch (recheckError) {
+          // Best-effort Undo recovery; the delete itself already succeeded.
+          console.warn("[sessionLifecycle] re-checking Recently Deleted after chat.delete replay failed", {
+            sessionId: args.sessionId,
+            error: recheckError,
+          });
+        }
+      }
+      return replayed;
+    } catch (retryError) {
+      if (!isTransientChatDeleteRetryError(retryError)) throw retryError;
+    }
+  }
+  // If the final replay's reply was also lost, check Recently Deleted one last
+  // time so a completed delete still succeeds and preserves Undo.
+  if (retryWaitsMs.length > 0 && typeof listDeleted === "function") {
+    await waitForReconnectOrDelay(targetId, retryWaitsMs[0] ?? 800);
+    try {
+      const listed = await listDeleted({}, livePin);
+      if (Array.isArray(listed?.chats) && listed.chats.some((chat) => chat.id === args.sessionId)) {
+        return { recoverable: true };
+      }
+    } catch (listError) {
+      if (!isTransientChatDeleteRetryError(listError)) {
+        console.warn("[sessionLifecycle] final Recently Deleted check after lost delete reply failed", {
+          sessionId: args.sessionId,
+          error: listError,
+        });
+      }
+    }
+  }
+  throw originalError;
+}
+
+/**
  * Deletes a chat on the machine that has it, or at the account while that
  * computer rests. A saved delete always takes the chat's subagents with it, so
- * `keepSubagents` wakes the computer and lets it delete only the chat.
+ * `keepSubagents` wakes the computer and lets it delete only the chat unless
+ * `allowAtRest` explicitly permits deleting at rest (when no child on that
+ * sleeping computer is being kept).
  */
 export async function deleteChatOrThrow(
   sessionId: string,
   pin: OpenProjectBinding | null | undefined,
-  options: { permanent: boolean; keepSubagents?: boolean },
+  options: {
+    permanent: boolean;
+    keepSubagents?: boolean;
+    allowAtRest?: boolean;
+    retryWaitsMs?: readonly number[];
+    beforeRetry?: () => Promise<void | ChatDeleteRetryPreflight>;
+  },
 ): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null> {
   return await withChatPin(pin, async (target): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null> => {
-    if (!options.keepSubagents) {
+    if (!options.keepSubagents || options.allowAtRest) {
       const atRest = await deleteAtRest(sessionId, target, options.permanent);
       if (atRest) return atRest;
     }
     const args = { sessionId, ...(options.keepSubagents ? { keepSubagents: true } : {}) };
-    return await window.ade.agentChat.delete(args, await awakeSessionPin(target, sessionId)) ?? null;
+    const livePin = await awakeSessionPin(target, sessionId);
+    try {
+      return await window.ade.agentChat.delete(args, livePin) ?? null;
+    } catch (error) {
+      if (!isRemoteOutcomeUnknownError(error)) throw error;
+      return await reconcileOrRetryChatDelete(args, livePin, error, {
+        retryWaitsMs: options.retryWaitsMs,
+        beforeRetry: options.beforeRetry,
+      });
+    }
   });
 }
 

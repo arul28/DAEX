@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { isRemoteOutcomeUnknownError } from "../../../shared/runtimeErrors";
 import type { LaneDeleteRisk, LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
+import { deleteChatOrThrow } from "../terminals/sessionLifecycleActions";
 import {
+  applyLaneDeleteChoice,
   assessLaneDeleteRowRisk,
   defaultExtraBranchSelected,
   keepChatsDestinationCopy,
@@ -11,6 +14,7 @@ import {
 } from "../lanes/laneDelete/laneDeletePlan";
 import { comparePreflightWork } from "../lanes/laneDelete/laneDeleteRun";
 import { chatKey, leadAttempt, leadProgress } from "./deleteLeadAttempt";
+import { evaluateSleepingLeadAtRest } from "./DeleteLeadDialog";
 import { buildLeadLaneRows, readLeadSource, type LeadSource } from "./deleteLeadPlan";
 
 const REMOTE_PIN: OpenProjectBinding = {
@@ -537,5 +541,335 @@ describe("Delete Lead preflight, stale-cache isolation, and partial-retry reconc
 
     await attempt.removeLead();
     expect(order).toEqual(["delete:h-del", "release:h-keep", "delete:lead"]);
+  });
+
+  it("reconciles a Lead already deleted on the host after connection_lost_outcome_unknown and retries idempotent chat.delete", async () => {
+    const primary = makeLane("primary", "Primary", "main", "primary");
+    const lead = makeSession({ id: "lead-1", laneId: "primary", laneName: "Main checkout" });
+    const source = makeSource([lead], [primary]);
+    const rows = buildLeadLaneRows(lead, REMOTE_PIN, [source]);
+
+    // `connection_lost_outcome_unknown` code must classify as outcome-unknown even when message omits "connection lost".
+    const codedDrop = Object.assign(new Error("Connection changed before the request completed."), {
+      code: "connection_lost_outcome_unknown",
+    });
+    expect(isRemoteOutcomeUnknownError(codedDrop)).toBe(true);
+
+    let leadDeletedOnHost = false;
+    installWindowAde({
+      sessions: {
+        list: async () => (leadDeletedOnHost ? [] : [lead]),
+      },
+      agentChat: {
+        listDeleted: async () => ({
+          chats: leadDeletedOnHost
+            ? [{ id: "lead-1", title: "lead-1", provider: "claude", sourceProvider: "claude", modelId: null, laneId: "primary", laneName: "Main checkout", laneColor: null, laneExists: true, createdAt: null, lastActiveAt: null, deletedAt: "2026-12-29T08:00:00Z" }]
+            : [],
+        }),
+      },
+    });
+
+    const progress = leadProgress();
+    const attempt = leadAttempt({
+      lead,
+      pin: REMOTE_PIN,
+      sources: [source],
+      rows,
+      current: () => [source],
+      picks: [],
+      selected: new Set(),
+      locked: new Map(),
+      progress,
+      protectedComputers: new Set(),
+      deleteLead: async () => {
+        leadDeletedOnHost = true;
+        throw codedDrop;
+      },
+    });
+
+    await attempt.removeLead();
+    expect(progress.leadDeleted).toBe(true);
+  });
+
+  it("preserves Undo on absent-session chat.delete replay and enforces beforeRetry ownership checks", async () => {
+    const codedDrop = Object.assign(new Error("Connection changed before the request completed."), {
+      code: "connection_lost_outcome_unknown",
+    });
+
+    // `deleteChatOrThrow` preserves Undo (`recoverable: true`) when an absent-session replay
+    // returns `{ recoverable: false }` after Attempt 1 already moved the chat to Recently Deleted.
+    let deleteAttempts = 0;
+    let deletedOnAttemptOne = false;
+    installWindowAde({
+      agentChat: {
+        listDeleted: async () => ({
+          chats: deletedOnAttemptOne && deleteAttempts >= 2
+            ? [{ id: "chat-retry-1" }]
+            : [],
+        }),
+        delete: async () => {
+          deleteAttempts += 1;
+          if (deleteAttempts === 1) {
+            deletedOnAttemptOne = true;
+            throw codedDrop;
+          }
+          return { recoverable: false };
+        },
+      },
+    });
+    const res = await deleteChatOrThrow("chat-retry-1", REMOTE_PIN, {
+      permanent: false,
+      keepSubagents: true,
+      retryWaitsMs: [0],
+    });
+    expect(deleteAttempts).toBe(2);
+    expect(res).toEqual({ recoverable: true });
+
+    // Outcome-unknown retry re-verifies ownership via `beforeRetry` before replaying chat.delete.
+    let retryDeleteCalls = 0;
+    installWindowAde({
+      agentChat: {
+        listDeleted: async () => ({ chats: [] }),
+        delete: async () => {
+          retryDeleteCalls += 1;
+          throw codedDrop;
+        },
+      },
+    });
+    await expect(deleteChatOrThrow("chat-moved", REMOTE_PIN, {
+      permanent: false,
+      keepSubagents: true,
+      retryWaitsMs: [0],
+      beforeRetry: async () => { throw new Error("A chat moved or changed ownership. Reopen Delete Lead."); },
+    })).rejects.toThrow(/moved or changed ownership/i);
+    expect(retryDeleteCalls).toBe(1);
+  });
+
+  it("evaluates sleeping Lead at-rest eligibility across kept, deleting, and off cloud descendants, and rejects checkout switchbacks", () => {
+    const primary = makeLane("primary", "Primary", "main", "primary");
+    const sleepingPin: OpenProjectBinding = {
+      kind: "remote",
+      key: "remote:cloud-saved:mk-lead:proj-1",
+      targetId: "cloud-saved:mk-lead",
+      runtimeName: "DAEX Cloud",
+      projectId: "proj-1",
+      rootPath: "/repo",
+      displayName: "DAEX",
+    };
+    const otherCloudPin: OpenProjectBinding = {
+      kind: "remote",
+      key: "remote:cloud-saved:mk-other:proj-1",
+      targetId: "cloud-saved:mk-other",
+      runtimeName: "Other Cloud",
+      projectId: "proj-1",
+      rootPath: "/repo",
+      displayName: "DAEX",
+    };
+    const sleepLead = makeSession({ id: "lead-s", laneId: "primary", laneName: "Main checkout" });
+    const otherHelper = makeSession({
+      id: "h-other",
+      laneId: "cloud-lane-b",
+      laneName: "Cloud B",
+      laneType: "worktree",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "lead-s",
+    });
+    const ownSleepSource: LeadSource = {
+      pin: sleepingPin,
+      name: "DAEX Cloud",
+      lanes: [primary],
+      sessions: [sleepLead],
+      state: "asleep",
+      cloud: null,
+      savedKey: "mk-lead",
+      generation: 1,
+    };
+    const otherCloudSource: LeadSource = {
+      pin: otherCloudPin,
+      name: "Other Cloud",
+      lanes: [makeLane("cloud-lane-b", "Cloud B", "refs/heads/feat/b")],
+      sessions: [otherHelper],
+      state: "asleep",
+      cloud: {
+        instanceId: "inst-b",
+        laneId: "cloud-lane-b",
+        laneName: "Cloud B",
+        machineKey: "mk-other",
+        state: "asleep",
+        projectOrigin: null,
+      } as never,
+      savedKey: "mk-other",
+      generation: 1,
+    };
+    const sleepRows = buildLeadLaneRows(sleepLead, sleepingPin, [ownSleepSource, otherCloudSource]);
+    const ownSleepRow = sleepRows.find((r) => r.own)!;
+    const otherCloudRow = sleepRows.find((r) => !r.own)!;
+    // Keeping a child on another sleeping cloud computer that STAYS permits at-rest Lead delete and protects that computer.
+    const staysEval = evaluateSleepingLeadAtRest({
+      own: ownSleepRow,
+      rows: sleepRows,
+      selectedChats: new Set(),
+      deletingCloudRowKeys: new Set(),
+    });
+    expect(staysEval.leadDeletesAtRest).toBe(true);
+    expect(staysEval.extraProtectedComputers).toEqual([otherCloudSource]);
+    // Deleting that other cloud computer with Keep chats forces waking the Lead so the kept child cannot cascade.
+    const deletingCloudEval = evaluateSleepingLeadAtRest({
+      own: ownSleepRow,
+      rows: sleepRows,
+      selectedChats: new Set(),
+      deletingCloudRowKeys: new Set([otherCloudRow.key]),
+    });
+    expect(deletingCloudEval.leadDeletesAtRest).toBe(false);
+    // An `off` or `unavailable` helper cloud computer cannot be verified as protected, so the Lead must wake instead of failing after lane deletes.
+    const offOtherCloudSource: LeadSource = { ...otherCloudSource, state: "off" };
+    const offRows = buildLeadLaneRows(sleepLead, sleepingPin, [ownSleepSource, offOtherCloudSource]);
+    const offEval = evaluateSleepingLeadAtRest({
+      own: offRows.find((r) => r.own)!,
+      rows: offRows,
+      selectedChats: new Set(),
+      deletingCloudRowKeys: new Set(),
+    });
+    expect(offEval.leadDeletesAtRest).toBe(false);
+    expect(offEval.extraProtectedComputers).toEqual([]);
+
+    // Toggling an unrelated choice (`keepChats`) only records that field so a later branch-mismatch refresh does not pin `localBranch: true`.
+    const choiceState = applyLaneDeleteChoice(
+      { shared: { localBranch: true, githubBranch: false, keepChats: false }, own: {} },
+      "keepChats",
+      true,
+      "lane-1",
+    );
+    expect(choiceState.own["lane-1"]).toEqual({ keepChats: true });
+
+    // Preflight rejects mismatch -> match switchback so stale confirmation for branch B cannot remove worktree now on A.
+    const mismatchPick: LaneDeletePick = {
+      target: {
+        key: "lane:m",
+        laneId: "lane-m",
+        laneName: "m",
+        branchRef: "refs/heads/feat/a",
+        usedBy: null,
+        place: { kind: "local", pin: REMOTE_PIN },
+      },
+      choices: { localBranch: false, githubBranch: false, keepChats: false },
+      work: makeWork({ checkedBranchRef: "refs/heads/feat/a", checkedOutBranchRef: "feat/b", branchMismatch: true }),
+      takeWork: false,
+      extraLocalBranches: ["feat/b"],
+      repositoryPin: REMOTE_PIN,
+    };
+    const switchedBackWork = makeWork({ checkedBranchRef: "refs/heads/feat/a", checkedOutBranchRef: "feat/a", branchMismatch: false });
+    expect(comparePreflightWork(mismatchPick, switchedBackWork)).toMatch(/switched to "feat\/a"/i);
+  });
+
+  it("batches sleeping cloud helper deletes into one saved-chats edit call with a single verification read", async () => {
+    const savedPin: OpenProjectBinding = {
+      kind: "remote",
+      key: "remote:cloud-saved:mk-sleep:proj-1",
+      targetId: "cloud-saved:mk-sleep",
+      runtimeName: "DAEX Cloud",
+      projectId: "proj-1",
+      rootPath: "/repo",
+      displayName: "DAEX",
+    };
+    const primary = makeLane("primary", "Primary", "main", "primary");
+    const lead = makeSession({ id: "lead-sleep", laneId: "primary", laneName: "Main checkout" });
+    const h1 = makeSession({ id: "h-1", laneId: "primary", spawnKind: "subagent", orchestrationParentSessionId: "lead-sleep" });
+    const h2 = makeSession({ id: "h-2", laneId: "primary", spawnKind: "subagent", orchestrationParentSessionId: "lead-sleep" });
+    const h3 = makeSession({ id: "h-3", laneId: "primary", spawnKind: "subagent", orchestrationParentSessionId: "lead-sleep" });
+    const sleepingSource: LeadSource = {
+      pin: savedPin,
+      name: "DAEX Cloud",
+      lanes: [primary],
+      sessions: [lead, h1, h2, h3],
+      state: "asleep",
+      cloud: null,
+      savedKey: "mk-sleep",
+      generation: 1,
+    };
+    const rows = buildLeadLaneRows(lead, savedPin, [sleepingSource]);
+    const ownRow = rows.find((r) => r.own)!;
+
+    let savedListCalls = 0;
+    const editBatches: string[][] = [];
+    installWindowAde({
+      cloud: {
+        savedChats: {
+          list: async () => {
+            savedListCalls += 1;
+            return {
+              chats: [lead, h1, h2, h3].map((s) => ({
+                machineKey: "mk-sleep",
+                chatId: s.id,
+                laneId: "primary",
+                laneName: "Main checkout",
+                laneType: "primary",
+                title: s.title,
+                provider: "claude",
+                toolType: "claude-chat",
+                spawnKind: s.spawnKind ?? null,
+                parentChatId: s.orchestrationParentSessionId ?? null,
+                startedAt: s.startedAt,
+                lastActivityAt: s.lastActivityAt,
+              })),
+              nextCursor: null,
+            };
+          },
+          edit: async (args: { machineKey: string; sessionIds: string[]; edit: { deleted?: boolean } }) => {
+            editBatches.push([...args.sessionIds]);
+            return { sessionIds: args.sessionIds };
+          },
+        },
+      },
+      adeCloud: {
+        savedSessions: async () => ({ sessions: [], nextCursor: null }),
+      },
+    });
+
+    const ownPick: LaneDeletePick = {
+      target: {
+        key: ownRow.key,
+        laneId: ownRow.laneId,
+        laneName: ownRow.laneName,
+        branchRef: null,
+        usedBy: null,
+        place: { kind: "chats", individualTicks: true, remove: async () => undefined },
+      },
+      choices: { localBranch: false, githubBranch: false, keepChats: false },
+      work: makeWork({ canKeepChats: false }),
+      takeWork: false,
+      repositoryPin: savedPin,
+    };
+
+    const progress = leadProgress();
+    const attempt = leadAttempt({
+      lead,
+      pin: savedPin,
+      sources: [sleepingSource],
+      rows,
+      current: () => [sleepingSource],
+      picks: [ownPick],
+      selected: new Set([chatKey(ownRow, "h-1"), chatKey(ownRow, "h-2"), chatKey(ownRow, "h-3")]),
+      locked: new Map(),
+      progress,
+      protectedComputers: new Set(),
+      leadDeletesAtRest: true,
+      deleteLead: async () => {
+        await deleteChatOrThrow(lead.id, savedPin, { permanent: false, keepSubagents: true, allowAtRest: true });
+      },
+    });
+
+    for (const pick of attempt.picks) {
+      if (pick.target.place.kind === "chats") await pick.target.place.remove(false);
+    }
+    // 1 single read verification + 1 single batched edit for all 3 helpers (not 3 reads + 3 edits).
+    expect(savedListCalls).toBe(1);
+    expect(editBatches).toEqual([["h-1", "h-2", "h-3"]]);
+    expect(progress.chats.size).toBe(3);
+
+    // Lead deletes at rest without waking (using the same savedChats.edit API).
+    await attempt.removeLead();
+    expect(editBatches).toEqual([["h-1", "h-2", "h-3"], ["lead-sleep"]]);
+    expect(progress.leadDeleted).toBe(true);
   });
 });

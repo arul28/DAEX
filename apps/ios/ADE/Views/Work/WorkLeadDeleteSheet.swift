@@ -679,6 +679,8 @@ struct WorkLeadDeleteSheet: View {
 
       Button {
         model.confirm()
+        model.hide()
+        dismiss()
       } label: {
         HStack(spacing: 8) {
           if model.isRunning || model.isChecking { ProgressView().controlSize(.small) }

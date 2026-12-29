@@ -60,12 +60,15 @@ function count(value: number, noun: string): string {
 }
 
 function lossFingerprint(pick: LaneDeletePick, answer: LaneDeleteWork): string {
-  const loss = laneDeleteLoss(pick.target, answer, pick.choices)
+  const effectiveLocalBranch = pick.choices.localBranch || Boolean(pick.extraLocalBranches?.length);
+  const loss = laneDeleteLoss(pick.target, answer, { ...pick.choices, localBranch: effectiveLocalBranch })
     .map(({ kind, laneId, branchRef, dirty, files, ahead, reason }) =>
       JSON.stringify([kind, laneId, branchRef, dirty, files, ahead, reason]))
     .sort();
   const changedFiles = answer.changedFiles ? [...answer.changedFiles].sort() : [];
-  return JSON.stringify({ loss, changedFiles });
+  const extraLocal = [...(pick.extraLocalBranches ?? [])].sort();
+  const extraRemote = [...(pick.extraRemoteBranches ?? [])].sort();
+  return JSON.stringify({ loss, changedFiles, extraLocal, extraRemote });
 }
 
 /**
@@ -75,12 +78,25 @@ function lossFingerprint(pick: LaneDeletePick, answer: LaneDeleteWork): string {
 export function comparePreflightWork(pick: LaneDeletePick, fresh: LaneDeleteWork): string | null {
   const { target, work, choices } = pick;
   if (target.place.kind === "local") {
-    // Only stop preflight if the worktree switched branches AFTER the dialog previewed it.
-    if (fresh.branchMismatch && (!work.branchMismatch || fresh.checkedOutBranchRef !== work.checkedOutBranchRef)) {
+    // Stop preflight if the worktree checkout changed in ANY direction after
+    // preview (match->mismatch, mismatch->match, branch B->C, or detached<->branch).
+    // Compare raw trimmed checkout refs (without stripping `origin/`) and only
+    // compare detached (`null`) transitions when at least one side reported checkout binding.
+    const rawCheckout = (ref: string | null | undefined): string | null => {
+      const trimmed = ref?.trim() ?? "";
+      return trimmed.length > 0 ? trimmed.replace(/^refs\/heads\//, "") : null;
+    };
+    const confirmedCheckedOut = rawCheckout(work.checkedOutBranchRef);
+    const freshCheckedOut = rawCheckout(fresh.checkedOutBranchRef);
+    const canCompareDetached = work.canBindBranch === true || fresh.canBindBranch === true
+      || confirmedCheckedOut != null || freshCheckedOut != null;
+    const checkoutChanged = Boolean(fresh.branchMismatch) !== Boolean(work.branchMismatch)
+      || (!work.unchecked && canCompareDetached && freshCheckedOut !== confirmedCheckedOut);
+    if (checkoutChanged) {
       const expected = branchName(target.branchRef) || "this lane's branch";
-      return fresh.checkedOutBranchRef
-        ? `Folder switched to "${branchName(fresh.checkedOutBranchRef)}" instead of "${expected}". Review the branches and try again.`
-        : `Checked-out branch changed from "${expected}". Review the branches and try again.`;
+      return freshCheckedOut
+        ? `Folder switched to "${freshCheckedOut}" instead of "${confirmedCheckedOut ?? expected}". Review the branches and try again.`
+        : `Checked-out branch changed from "${confirmedCheckedOut ?? expected}". Review the branches and try again.`;
     }
     if (fresh.nestedRepoWarning) return fresh.nestedRepoWarning;
     if (target.branchRef != null && fresh.checkedBranchRef !== target.branchRef) {
@@ -97,7 +113,7 @@ export function comparePreflightWork(pick: LaneDeletePick, fresh: LaneDeleteWork
   if (
     (fresh.unchecked && (!work.unchecked || !work.asleep || !fresh.asleep))
     || restedChanged
-    || fresh.asleep !== work.asleep
+    || (work.asleep != null && fresh.asleep !== work.asleep)
     || (work.copyKept && !fresh.copyKept)
     || fresh.running > work.running
     || lossFingerprint(pick, fresh) !== lossFingerprint(pick, work)
@@ -147,19 +163,32 @@ type RowMark = {
   leaveWhenGone: () => void;
 };
 
+/**
+ * Tracks the latest active delete operation per row key separately from the
+ * mutable `LaneDeleteProgress` payload, so host progress events replacing the
+ * store entry never orphan cleanup while overlapping deletes keep ownership.
+ */
+const rowDeleteOwnerByKey = new Map<string, symbol>();
+
 /** Marks a lane's row as deleting, on the page of the project it is in. */
 function markRow(store: AppStoreApi, pin: OpenProjectBinding, laneId: string): RowMark {
   const onTab = sameBindingKey(pin.key, store.getState().projectBinding?.key);
   // A lane on another computer is keyed the way the lists name it: a bare id would be this one's lane.
   const machineId = onTab ? null : unionSlotIdForBinding(pin);
   const key = machineId ? foreignLaneKey(machineId, laneId) : laneId;
+  const owner = Symbol(key);
+  rowDeleteOwnerByKey.set(key, owner);
   const { setLaneDeleteProgressByLaneId: setProgress } = store.getState();
   setProgress((rows) => ({ ...rows, [key]: createPendingLaneDeleteProgress(key) }));
-  const leave = () => setProgress((rows: Record<string, LaneDeleteProgress>) => {
-    if (!rows[key]) return rows;
-    const { [key]: _gone, ...others } = rows;
-    return others;
-  });
+  const leave = () => {
+    if (rowDeleteOwnerByKey.get(key) !== owner) return;
+    rowDeleteOwnerByKey.delete(key);
+    setProgress((rows: Record<string, LaneDeleteProgress>) => {
+      if (!rows[key]) return rows;
+      const { [key]: _gone, ...others } = rows;
+      return others;
+    });
+  };
   return {
     machineId,
     leave,
@@ -174,11 +203,25 @@ function markRow(store: AppStoreApi, pin: OpenProjectBinding, laneId: string): R
   };
 }
 
+function mentionsBranchName(text: string, branch: string): boolean {
+  if (!branch) return false;
+  const escaped = branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^A-Za-z0-9_./-])${escaped}(?:$|[^A-Za-z0-9_./-])`).test(text);
+}
+
 function whatStayed(result: DeleteLaneResult, branch: string, hostLabel: string | null): string[] {
   return (result.warnings ?? []).map(({ step, message }) => {
     const why = plainErrorText(new Error(message), "Try again in a moment.");
-    if (step === "git_branch_delete") return `The branch ${branch} stays on that computer: ${why}`;
-    if (step === "git_remote_branch_delete") return `The branch ${branch} stays on ${hostLabel ?? "remote"}: ${why}`;
+    if (step === "git_branch_delete") {
+      return mentionsBranchName(why, branch)
+        ? `The branch ${branch} stays on that computer: ${why}`
+        : `A branch stayed on that computer: ${why}`;
+    }
+    if (step === "git_remote_branch_delete") {
+      return mentionsBranchName(why, branch)
+        ? `The branch ${branch} stays on ${hostLabel ?? "remote"}: ${why}`
+        : `A branch stayed on ${hostLabel ?? "remote"}: ${why}`;
+    }
     return why;
   });
 }
@@ -435,10 +478,12 @@ export function laneDeleteStoreInFront(): AppStoreApi {
 }
 
 export type RunLaneDeletesOptions = {
-  /** Run a preflight check across all selected picks before deleting anything. Defaults to true when not a Lead run (Lead runs its own full preflight). */
+  /** Preflight before deleting: omitted preflights local lanes only; `true` preflights both local and cloud lanes; `false` skips preflight when the caller already ran it. */
   preflight?: boolean;
-  /** Suppress failure toast when the calling dialog stays open and shows inline row errors. */
+  /** Suppress failure toast when a caller renders inline failures instead of a toast. */
   inlineFailures?: boolean;
+  /** Reuse a toast id already opened by the caller (e.g. Delete Lead preflight) so the progress toast never flickers. */
+  toastId?: string;
 };
 
 export type RunLaneDeletesResult = {
@@ -450,10 +495,10 @@ export type RunLaneDeletesResult = {
 };
 
 /**
- * Deletes the lanes the person confirmed and says how it went: one toast that
- * follows it and turns into the result (what went, what stayed and why), and a
- * "deleting" mark on each lane's row. Dialogs stay open on partial failure so
- * completed items collapse and failed items explain themselves inline.
+ * Deletes the lanes the person confirmed in the background and says how it
+ * went: one toast that follows it and turns into the result (what went, what
+ * stayed and why), and a "deleting" mark on each lane's row. Callers close
+ * their dialog before starting it so the person can walk away immediately.
  */
 export async function runLaneDeletes(
   store: AppStoreApi,
@@ -461,20 +506,7 @@ export async function runLaneDeletes(
   subject?: LaneDeleteSubject,
   options?: RunLaneDeletesOptions,
 ): Promise<RunLaneDeletesResult> {
-  const shouldPreflight = options?.preflight === true && picks.length > 0;
-  if (shouldPreflight) {
-    const check = await preflightLaneDeletePicks(picks);
-    if (!check.ok) {
-      const outcomes: LaneDeleteOutcome[] = picks.map((pick) => ({
-        pick,
-        deleted: false,
-        stays: check.issues[pick.target.key] ? [check.issues[pick.target.key]!] : [],
-      }));
-      return { outcomes, done: false, preflightFailed: true, freshWork: check.freshWork };
-    }
-  }
-
-  const id = laneDeleteToastId(picks);
+  const id = options?.toastId ?? laneDeleteToastId(picks);
   const outcomes = new Map<LaneDeletePick, LaneDeleteOutcome>();
   const what = subject?.name ?? (picks.length === 1 ? picks[0]!.target.laneName : count(picks.length, "lane"));
   const follow = (step?: string) => showToast({
@@ -487,13 +519,49 @@ export async function runLaneDeletes(
     dismissible: false,
     replayMask: { title: true },
   });
+  // Run preflight by default for local lanes even in background deletes (after
+  // the dialog has closed) so newly switched checkouts, nested repos, or new
+  // dirty work abort before deleting anything. Cloud lanes already run their
+  // own freshness check and confirmation inside `removeCloudLane` unless the
+  // caller explicitly requests full preflight (`preflight: true`). Callers that
+  // already ran their own preflight (e.g. Delete Lead) pass `preflight: false`.
+  const preflightPicks = options?.preflight === false
+    ? []
+    : options?.preflight === true
+      ? picks
+      : picks.filter((pick) => pick.target.place.kind === "local");
+  let effectivePicks: readonly LaneDeletePick[] = picks;
+  if (preflightPicks.length > 0) {
+    follow();
+    const check = await preflightLaneDeletePicks(preflightPicks);
+    if (!check.ok) {
+      const blockedOutcomes: LaneDeleteOutcome[] = picks.map((pick) => ({
+        pick,
+        deleted: false,
+        stays: check.issues[pick.target.key] ? [check.issues[pick.target.key]!] : [],
+      }));
+      if (options?.inlineFailures) {
+        dismissToast(id);
+      } else {
+        const result = resultToast(blockedOutcomes, subject ? { name: subject.name, error: null } : null);
+        if (result) showToast({ id, ...result });
+        else dismissToast(id);
+      }
+      return { outcomes: blockedOutcomes, done: false, preflightFailed: true, freshWork: check.freshWork };
+    }
+    effectivePicks = picks.map((pick) => {
+      const fresh = check.freshWork[pick.target.key];
+      return fresh ? { ...pick, work: fresh } : pick;
+    });
+  }
+
   const settle = (outcome: LaneDeleteOutcome) => {
     outcomes.set(outcome.pick, outcome);
     follow();
   };
   follow();
-  const here = picks.filter((pick) => pick.target.place.kind === "local");
-  const elsewhere = picks.filter((pick) => pick.target.place.kind !== "local");
+  const here = effectivePicks.filter((pick) => pick.target.place.kind === "local");
+  const elsewhere = effectivePicks.filter((pick) => pick.target.place.kind !== "local");
   await Promise.all([
     runLaneDeleteBatchWithConcurrency(here, async (pick) => {
       settle(await deleteLocalLane(store, pick, pick.target.place.kind === "local" ? pick.target.place.pin : null));
@@ -503,7 +571,7 @@ export async function runLaneDeletes(
       for (const pick of elsewhere) settle(await deleteElsewhere(store, pick, follow));
     })(),
   ]);
-  const all = picks.map((pick) => outcomes.get(pick) ?? { pick, deleted: false, stays: [`${BRAND.NAME} didn't get to it.`] });
+  const all = effectivePicks.map((pick) => outcomes.get(pick) ?? { pick, deleted: false, stays: [`${BRAND.NAME} didn't get to it.`] });
   const rowsDone = all.every((outcome) => outcome.deleted);
   let subjectError: string | null = null;
   if (subject && rowsDone) {

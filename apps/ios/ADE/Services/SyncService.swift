@@ -4895,6 +4895,80 @@ func performLiveChatCreationWithoutReplay<T>(
   }
 }
 
+/// Outcome of a pre-retry verification check before replaying `chat.delete`.
+enum ChatDeleteRetryPreflight: Equatable {
+  /// Verified the chat still exists with expected ownership; safe to replay.
+  case proceed
+  /// Confirmed the chat is already in Recently Deleted; treat as success.
+  case alreadyDeleted
+}
+
+/// Recognizes transient transport drops and explicit `connection_lost_outcome_unknown`
+/// responses on chat deletes while keeping authorization, validation, and cancellation errors terminal.
+func isRetryableChatDeleteTransportError(_ error: Error) -> Bool {
+  if error is CancellationError { return false }
+  let nsError = error as NSError
+  if nsError.domain == "ADE",
+     let adeCode = nsError.userInfo["ADEErrorCode"] as? String,
+     adeCode == "connection_lost_outcome_unknown"
+  {
+    return true
+  }
+  return isTransientSignInTransportError(error)
+}
+
+/// Runs an idempotent `chat.delete` request with bounded reconnect retries and
+/// optional pre-retry reconciliation/ownership verification.
+func performIdempotentChatDelete(
+  retryWaitsMs: [UInt64] = [800, 1_500, 3_000],
+  sleep: @escaping (UInt64) async throws -> Void = { ms in
+    try await Task.sleep(nanoseconds: ms * 1_000_000)
+  },
+  beforeRetry: (@MainActor () async throws -> ChatDeleteRetryPreflight)? = nil,
+  send: () async throws -> Void
+) async throws {
+  var firstError: Error?
+  for attempt in 0...retryWaitsMs.count {
+    if attempt > 0 {
+      try? await sleep(retryWaitsMs[attempt - 1])
+      try Task.checkCancellation()
+    }
+    do {
+      if attempt > 0, let beforeRetry {
+        switch try await beforeRetry() {
+        case .alreadyDeleted:
+          return
+        case .proceed:
+          break
+        }
+      }
+      try await send()
+      return
+    } catch {
+      if !isRetryableChatDeleteTransportError(error) {
+        throw error
+      }
+      firstError = firstError ?? error
+      if attempt == retryWaitsMs.count {
+        // If the final replay's reply was also lost, run one last preflight check
+        // so a chat that reached Recently Deleted still resolves as success.
+        if let beforeRetry, !retryWaitsMs.isEmpty {
+          try? await sleep(retryWaitsMs[0])
+          try Task.checkCancellation()
+          do {
+            if try await beforeRetry() == .alreadyDeleted {
+              return
+            }
+          } catch {
+            // Re-throw the original transport error below.
+          }
+        }
+        throw firstError ?? error
+      }
+    }
+  }
+}
+
 private func syncNormalizedCommandScopeValue(_ value: String?) -> String? {
   guard let normalized = value?.trimmingCharacters(in: .whitespacesAndNewlines),
         !normalized.isEmpty
@@ -22650,7 +22724,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     extraLocalBranches: [String] = [],
     extraRemoteBranches: [String] = [],
     expectedBranch: String? = nil,
-    expectedRemoteCommit: String? = nil
+    expectedRemoteCommit: String? = nil,
+    preflightCheck: (@MainActor () async -> String?)? = nil
   ) -> Bool {
     guard !pendingLaneDeletionIds.contains(laneId) else { return false }
     // A namespaced lane names its own machine and copy, and needs no open project.
@@ -22667,6 +22742,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         self.laneDeletionTasks[laneId] = nil
       }
 
+      if let preflightFailure = await preflightCheck?() {
+        self.laneDeletionFailure = LaneDeletionFailure(
+          projectId: shownIn.projectId,
+          projectRootPath: shownIn.rootPath,
+          message: preflightFailure
+        )
+        return
+      }
+
       do {
         try await self.deleteLane(
           laneId,
@@ -22679,7 +22763,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           extraLocalBranches: extraLocalBranches,
           extraRemoteBranches: extraRemoteBranches,
           expectedBranch: expectedBranch,
-          expectedRemoteCommit: expectedRemoteCommit
+          expectedRemoteCommit: expectedRemoteCommit,
+          queueWhenOffline: false
         )
       } catch {
         self.laneDeletionFailure = LaneDeletionFailure(
@@ -22698,6 +22783,66 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       )
     }
     return true
+  }
+
+  /// Runs a single lane deletion in the background while keeping its row marked
+  /// as pending (`pendingLaneDeletionIds`), returning a user-facing error message
+  /// on failure or nil on success so batch callers can aggregate every failure.
+  func runBackgroundLaneDeletion(
+    _ laneId: String,
+    at place: SyncPlace,
+    deleteBranch: Bool = true,
+    deleteRemoteBranch: Bool = false,
+    remoteName: String = "origin",
+    force: Bool = false,
+    allowBranchMismatch: Bool = false,
+    extraLocalBranches: [String] = [],
+    extraRemoteBranches: [String] = [],
+    expectedBranch: String? = nil,
+    expectedRemoteCommit: String? = nil,
+    preflightCheck: (@MainActor () async -> String?)? = nil
+  ) async -> String? {
+    guard !pendingLaneDeletionIds.contains(laneId) else {
+      return "Already deleting this lane."
+    }
+    let scope = try? captureHydrationProjectScope()
+    guard isWorkRemoteLaneId(laneId) || scope != nil else {
+      return "No open project for this lane."
+    }
+    pendingLaneDeletionIds.insert(laneId)
+    defer { pendingLaneDeletionIds.remove(laneId) }
+
+    if let preflightFailure = await preflightCheck?() {
+      return preflightFailure
+    }
+
+    var failure: String?
+    do {
+      try await self.deleteLane(
+        laneId,
+        at: place,
+        deleteBranch: deleteBranch,
+        deleteRemoteBranch: deleteRemoteBranch,
+        remoteName: remoteName,
+        force: force,
+        allowBranchMismatch: allowBranchMismatch,
+        extraLocalBranches: extraLocalBranches,
+        extraRemoteBranches: extraRemoteBranches,
+        expectedBranch: expectedBranch,
+        expectedRemoteCommit: expectedRemoteCommit,
+        queueWhenOffline: false
+      )
+    } catch {
+      failure = SyncUserFacingError.message(for: error)
+    }
+    if let scope {
+      try? await self.refreshLaneSnapshots(
+        includeStatus: true,
+        includeDecorations: true,
+        expectedScope: scope
+      )
+    }
+    return failure
   }
 
   func isLaneDeletionPending(_ laneId: String) -> Bool {
@@ -25731,14 +25876,26 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// `permanent`: as for `deleteWorkSession`.
   /// `keepSubagents`: a deleted Lead's threads stay; without it the host deletes them too.
+  /// `allowAtRest`: allows deleting a sleeping cloud computer's saved copy without waking it
+  /// when no child on that computer is being kept, while still sending `keepSubagents: true`
+  /// if the computer is already live.
   func deleteChatSession(
     sessionId: String,
     at place: SyncPlace,
     permanent: Bool = false,
-    keepSubagents: Bool = false
+    keepSubagents: Bool = false,
+    allowAtRest: Bool = false,
+    queueWhenOffline: Bool = true,
+    beforeRetry: (@MainActor () async throws -> ChatDeleteRetryPreflight)? = nil
   ) async throws {
     defer { refreshBorrowedAfterDelete() }
     _ = try commandTarget(ofSession: sessionId, at: place)
+    let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    if (!keepSubagents || (allowAtRest && cloudSessionRest(sessionId) != .deleted)),
+       try await deleteSavedCloudSession(sessionId, permanent: permanent) {
+      evictWorkExtraRetainedSession(id: trimmedId)
+      return
+    }
     if keepSubagents {
       // Saved-copy deletion on the account server cascades to every subagent,
       // so keeping threads requires the live host (`chat.delete` with `keepSubagents`).
@@ -25750,18 +25907,61 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       if cloudSessionRest(sessionId) == .asleep {
         try await wakeCloudComputerForChat(sessionId: sessionId)
       }
-    } else if try await deleteSavedCloudSession(sessionId, permanent: permanent) {
-      evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
-      return
     }
     let scope = try commandTarget(ofSession: sessionId, at: place)
-    _ = try await sendChatCommand(
-      action: chatActionName("chat.delete", sessionId: sessionId),
-      payload: AgentChatDeleteRequest(sessionId: sessionId, keepSubagents: keepSubagents ? true : nil),
+    try await sendIdempotentChatDelete(
+      sessionId: sessionId,
+      keepSubagents: keepSubagents,
       targetProjectId: scope.projectId,
-      targetProjectRootPath: scope.rootPath
+      targetProjectRootPath: scope.rootPath,
+      queueWhenOffline: queueWhenOffline,
+      beforeRetry: beforeRetry
     )
-    evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
+    evictWorkExtraRetainedSession(id: trimmedId)
+  }
+
+  /// Sends `chat.delete` with bounded reconnect retries after transient drops:
+  /// host `deleteSession` is idempotent, so a replay after a lost reply completes
+  /// cleanly instead of stranding the user on "Connection lost — outcome unknown".
+  /// Ordinary chat deletes default to `queueWhenOffline: true` to preserve offline
+  /// queueing; Lead/orchestration deletes pass `queueWhenOffline: false` with a
+  /// `beforeRetry` check that reconciles Recently Deleted and verifies ownership.
+  func sendIdempotentChatDelete(
+    sessionId: String,
+    keepSubagents: Bool,
+    targetProjectId: String?,
+    targetProjectRootPath: String?,
+    queueWhenOffline: Bool = true,
+    beforeRetry: (@MainActor () async throws -> ChatDeleteRetryPreflight)? = nil
+  ) async throws {
+    let action = chatActionName("chat.delete", sessionId: sessionId)
+    var args: [String: Any] = ["sessionId": sessionId]
+    if keepSubagents {
+      args["keepSubagents"] = true
+    }
+    try await performIdempotentChatDelete(beforeRetry: beforeRetry) {
+      let response = try await self.sendCommand(
+        action: action,
+        args: args,
+        disconnectOnTimeout: false,
+        targetProjectId: targetProjectId,
+        targetProjectRootPath: targetProjectRootPath,
+        queueWhenOffline: queueWhenOffline
+      )
+      if !queueWhenOffline,
+         let dict = response as? [String: Any],
+         (dict["queued"] as? Bool) == true
+      {
+        throw NSError(
+          domain: "ADE",
+          code: 24,
+          userInfo: [
+            NSLocalizedDescriptionKey: "Connection lost — outcome unknown.",
+            "ADEErrorCode": "connection_lost_outcome_unknown",
+          ]
+        )
+      }
+    }
   }
 
   /// The artifact a file read names, by id, stored uri or path.
