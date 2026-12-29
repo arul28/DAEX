@@ -5629,32 +5629,33 @@ describe("ADE Cloud account data and event wakes", () => {
   const vaultRows = [
     { scope: "all", kind: "provider_api_key", key: "anthropic", value: "sk-ant-secret-value", updatedAt: "2026-11-01T00:00:00.000Z" },
     { scope: "all", kind: "secret", key: "mcp/github/env/GITHUB_TOKEN", value: "ghp_secret_value", updatedAt: "2026-11-01T00:00:00.000Z" },
-    { scope: "all", kind: "provider_login", key: "antigravity/0123456789ab.default", value: "login-secret-blob", updatedAt: "2026-11-01T00:00:00.000Z" },
+    ...["antigravity/0123456789ab.default", "grok/0123456789ab.default", "antigravity/b.business", "codex/a.base", "claude/a.base", "claude-pass/0123456789ab"]
+      .map((key) => ({ scope: "all", kind: "provider_login", key, value: "login-secret", updatedAt: "2026-11-01T00:00:00.000Z" })),
   ];
 
-  function withRelay(data: Harness, narrowRoutes: boolean): void {
-    Object.assign(data.env, {
-      PUSH_RELAY_URL: RELAY,
-      ACTIVITY_RELAY: {
-        fetch: async (input: RequestInfo | URL) => {
-          const url = new URL(String(input));
-          const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-          if (url.pathname === "/attention/account/vault/keys") {
-            if (!narrowRoutes) return reply({ ok: false, error: "not found" }, 404);
-            return reply({ ok: true, items: vaultRows.map(({ value: _value, ...row }) => row) });
-          }
-          if (url.pathname === "/attention/account/vault") return reply({ ok: true, items: vaultRows, truncated: false, cursor: null });
-          return reply({ ok: false, error: "not found" }, 404);
-        },
-      },
-    });
+  function withRelay(narrowRoutes: boolean, setting?: Response | Row | null) {
+    const deleted: string[] = [];
+    const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { pathname } = new URL(String(input));
+      if (init?.method === "DELETE") {
+        deleted.push(decodeURIComponent(pathname));
+        return Response.json({ ok: true });
+      }
+      if (pathname === "/attention/account/vault/keys" && narrowRoutes) return Response.json({ ok: true, items: vaultRows.map(({ value: _value, ...row }) => row) });
+      if (pathname === "/attention/account/vault") return Response.json({ ok: true, items: vaultRows, truncated: false });
+      if (pathname === "/attention/account/settings") return setting instanceof Response ? setting
+        : Response.json({ settings: setting ? [{ key: "providerLogins.cloud", value: setting }] : [], truncated: false });
+      return Response.json({ ok: false, error: "not found" }, { status: 404 });
+    };
+    Object.assign(harness.env, { PUSH_RELAY_URL: RELAY, ACTIVITY_RELAY: { fetch } });
+    return deleted;
   }
 
   it.each([["a relay with the keys read", true], ["an older relay (full read)", false]])(
     "lists saved secrets by name only, never a value, from %s",
     async (_label, narrowRoutes) => {
       seedAccount(harness, OWNER);
-      withRelay(harness, narrowRoutes);
+      withRelay(narrowRoutes);
       const response = await harness.send(OWNER, "GET", "/cloud/account-secrets");
       expect(response.status).toBe(200);
       const text = await response.text();
@@ -5668,40 +5669,38 @@ describe("ADE Cloud account data and event wakes", () => {
     },
   );
 
-  // Which carried sign-ins DAEX Cloud may use: the vault's key names and the account's `providerLogins.cloud`
-  // setting; a setting that can't be read names none (never "all on").
+  // An unreadable providerLogins.cloud setting names no sign-ins.
   it.each<[string, Response | Row | null, Row | undefined]>([
-    ["never set: every carried sign-in on", null, { enabled: true, providers: { grok: true, antigravity: true } }],
-    ["one provider's key switched off", { off: ["grok/0123456789ab.default"] }, { enabled: true, providers: { antigravity: true } }],
-    ["all switched off", { enabled: false }, { enabled: false, providers: { grok: true, antigravity: true } }],
+    ["never set: every carried sign-in on", null, { enabled: true, providers: { grok: true } }],
+    ["one provider's key switched off", { off: ["grok/0123456789ab.default"] }, { enabled: true, providers: {} }],
+    ["all switched off", { enabled: false }, { enabled: false, providers: { grok: true } }],
     ["unreadable", new Response("{}", { status: 500 }), undefined],
     ["on a later page", new Response(JSON.stringify({ settings: [], truncated: true }), { status: 200 }), undefined],
   ])("a carried sign-in's switch for DAEX Cloud, setting %s", async (_label, setting, carriedOn) => {
     seedAccount(harness, OWNER);
-    const keys = ["grok/0123456789ab.default", "antigravity/0123456789ab.default", "codex/0123456789ab.default", "claude/0123456789ab.default", "claude-pass/0123456789ab"].map((key) => ({ scope: "all", kind: "provider_login", key, updatedAt: "2026-11-01T00:00:00.000Z" }));
-    Object.assign(harness.env, {
-      PUSH_RELAY_URL: RELAY,
-      ACTIVITY_RELAY: {
-        fetch: async (input: RequestInfo | URL) => {
-          const url = new URL(String(input));
-          if (url.pathname === "/attention/account/vault/keys") return new Response(JSON.stringify({ ok: true, items: keys }), { status: 200 });
-          if (url.pathname !== "/attention/account/settings") return new Response("{}", { status: 404 });
-          if (setting instanceof Response) return setting;
-          return new Response(JSON.stringify({ settings: setting ? [{ key: "providerLogins.cloud", value: setting }] : [], truncated: false }), { status: 200 });
-        },
-      },
-    });
+    withRelay(true, setting);
     const response = await harness.send(OWNER, "GET", "/cloud/sign-ins");
     expect(response.status).toBe(200);
     const body = (await response.json()) as { carried?: Row; carriedOn?: Row };
-    // The setting never makes a stale Claude or Codex login a carried sign-in.
-    expect(body.carried).toEqual({ grok: true, antigravity: true });
+    // The setting never makes a retired login a carried sign-in.
+    expect(body.carried).toEqual({ grok: true, antigravity: false });
     expect(body.carriedOn).toEqual(carriedOn);
   });
 
-  it("rejects retired Claude sign-ins before contacting the vault", async () => {
+  it.each([true, false])("purges only Antigravity copies with key listing available = %s", async (narrow) => {
+    seedAccount(harness, OWNER);
+    const deleted = withRelay(narrow);
+    expect((await harness.send(OWNER, "DELETE", "/cloud/sign-ins/antigravity")).status).toBe(200);
+    expect(deleted).toEqual([
+      "/attention/account/vault/all/provider_login/antigravity/0123456789ab.default",
+      "/attention/account/vault/all/provider_login/antigravity/b.business",
+    ]);
+  });
+
+  it("rejects retired login uploads before contacting the vault", async () => {
     seedAccount(harness, OWNER);
     expect((await harness.send(OWNER, "PUT", "/cloud/sign-ins/claude", {})).status).toBe(410);
+    expect((await harness.send(OWNER, "PUT", "/cloud/sign-ins/antigravity", {})).status).toBe(410);
   });
 
   it("PUT /cloud/limits stores, normalizes, preserves and removes alwaysAllow rules, and rejects malformed ones", async () => {

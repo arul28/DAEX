@@ -28,7 +28,7 @@ import { BRAND } from "../../../../../shared/brand";
 import "../../ProvidersSection.css";
 
 /** These logins stay on the computer they were made on, so one made here would not reach the next chat. */
-const STAYS_ON_ITS_COMPUTER: ReadonlySet<string> = new Set(["claude", "codex", "copilot", "muse"]);
+const STAYS_ON_ITS_COMPUTER: ReadonlySet<string> = new Set(["claude", "codex", "antigravity", "copilot", "muse"]);
 /** After a sign-in, when to read the account again: the computer saves the login there within a minute. */
 const SAVED_READS_MS = [3_000, 12_000, 30_000, 60_000];
 const SAVED_WINDOW_MS = SAVED_READS_MS[SAVED_READS_MS.length - 1]!;
@@ -385,6 +385,9 @@ function accountTile(
       key: true,
       signsIn: false,
     };
+  }
+  if (kind === "desktop" && STAYS_ON_ITS_COMPUTER.has(provider.provider)) {
+    return { state: "unknown", chipLabel: null, chipTone: undefined, fact: "Signs in on each cloud computer", key, signsIn: false };
   }
   if (facts.carried) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: "Sign-in saved to your account", key, signsIn: false };
   if (facts.signedInOn && !facts.sharingOff) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: `Signed in on ${facts.signedInOn}`, key, signsIn: false };

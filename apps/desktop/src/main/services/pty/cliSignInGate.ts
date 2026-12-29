@@ -162,7 +162,8 @@ export async function readCliLaunchSignIn(
       }
       case "antigravity": {
         const { inspectAntigravityCredentials } = await import("../ai/antigravityAuth");
-        return (await inspectAntigravityCredentials(env)).authenticated ? "signed-in" : "signed-out";
+        const auth = await inspectAntigravityCredentials(env);
+        return auth.authUnknown ? "unknown" : auth.authenticated ? "signed-in" : "signed-out";
       }
       case "cursor":
         return await readCursorCliSignIn(env);

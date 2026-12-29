@@ -24,6 +24,7 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
@@ -56,6 +57,11 @@ describe("clearRemovedAccountData", () => {
 
     // 2. Copied provider login (hash matches applied.json -> MUST be removed),
     //    overwritten provider login (hash differs -> MUST stay), and purely local logins (MUST stay).
+    vi.spyOn(os, "homedir").mockReturnValue(root);
+    const agyToken = path.join(root, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    fs.mkdirSync(path.dirname(agyToken), { recursive: true });
+    fs.writeFileSync(agyToken, "copied");
+    fs.writeFileSync(agyToken + "-unified", "native");
     const copiedLoginPath = path.join(root, ".codex-copied", "auth.json");
     const copiedLoginContent = JSON.stringify({ token: "copied-from-account" });
     fs.mkdirSync(path.dirname(copiedLoginPath), { recursive: true });
@@ -100,6 +106,12 @@ describe("clearRemovedAccountData", () => {
       files: [{ abs: copiedLoginPath, hash: shortHash(copiedLoginContent) }],
       loginHashes: [],
       appliedAt: Date.now(),
+    };
+    applied.applied.antigravity = {
+      ...applied.applied.codex,
+      provider: "antigravity",
+      source: "antigravity/0123456789ab.personal",
+      files: [{ abs: agyToken, hash: shortHash("copied") }],
     };
     applied.applied.claude = {
       provider: "claude",
@@ -222,6 +234,8 @@ describe("clearRemovedAccountData", () => {
 
     // Copied login & carried env var removed; overwritten & purely local logins untouched.
     expect(fs.existsSync(copiedLoginPath)).toBe(false);
+    expect(fs.existsSync(agyToken)).toBe(false);
+    expect(fs.readFileSync(agyToken + "-unified", "utf8")).toBe("native");
     expect(fs.existsSync(extra("copied"))).toBe(false);
     const marksPath = path.join(adeDir, "provider-logins", "state.json");
     expect(JSON.parse(fs.readFileSync(marksPath, "utf8"))).toEqual({

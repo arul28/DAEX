@@ -22,10 +22,10 @@
 import fs from "node:fs";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { isRetiredLoginCopy } from "../../../shared/cloudSignIns";
 import { cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
 import { loginUsability } from "../../../shared/savedLoginUsability";
 import { accountIdentityOf, type ProviderLoginLocalState, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
-import { hasAntigravityKeyringProbe } from "../ai/antigravityAuth";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { whereAllowsMachine } from "../../../shared/whereScope";
 import { isRecord } from "../shared/utils";
@@ -107,10 +107,10 @@ type ApplyPolicy = {
 
 const CLOUD_COMPUTER_POLICY: ApplyPolicy = { down: false, takes: () => true, savedKeysAndEnv: true, ownCopy: true, renewal: true, copilot: true };
 /**
- * Never down: Claude and Codex (they sign in on each computer), Copilot (a GitHub credential) and the proxy's logins (each
+ * Never down: Claude, Antigravity and Codex (they sign in on each computer), Copilot (a GitHub credential) and the proxy's logins (each
  * computer's proxy has its own; only ADE Cloud computers get copies).
  */
-const NEVER_DOWN: ReadonlySet<ProviderLoginProvider> = new Set(["claude", "codex", "copilot", "proxy"]);
+const NEVER_DOWN: ReadonlySet<ProviderLoginProvider> = new Set(["claude", "codex", "antigravity", "copilot", "proxy"]);
 const OWN_COMPUTER_POLICY: ApplyPolicy = {
   down: true,
   takes: (provider) => !NEVER_DOWN.has(provider),
@@ -207,6 +207,16 @@ export function createApplyPass(s: SyncShared) {
     s.appliedLoginHashes = new Set(Object.values(state.applied).flatMap((entry) => entry.loginHashes ?? []));
   };
 
+  async function removeCopy(entry: AppliedEntry, place: string, reason: string): Promise<void> {
+    const { kept } = await removeApplied(entry, ctx.homeDir);
+    const { provider } = entry;
+    if (kept > 0 && isRetiredLoginCopy(PROVIDER_LOGIN_VAULT_KIND, entry.source)) {
+      deps.logger.info("provider_login.retired_copy_kept", { provider, place, kept });
+    } else {
+      deps.logger.info("provider_login.removed", { provider, place, reason });
+    }
+  }
+
   /**
    * Undo every file and env key this computer applied (sign-out, account
    * switch). An entry whose removal failed (OpenCode's store busy) stays in
@@ -218,13 +228,11 @@ export function createApplyPass(s: SyncShared) {
     for (const [place, entry] of Object.entries(state.applied)) {
       providers.add(entry.provider);
       try {
-        await removeApplied(entry);
+        await removeCopy(entry, place, reason);
       } catch (error) {
         left[place] = entry;
         deps.logger.warn("provider_login.remove_failed", { place, code: (error as NodeJS.ErrnoException)?.code ?? null });
-        continue;
       }
-      deps.logger.info("provider_login.removed", { provider: entry.provider, place, reason });
     }
     for (const [name, valueHash] of Object.entries(state.env)) {
       const value = env[name];
@@ -255,8 +263,8 @@ export function createApplyPass(s: SyncShared) {
     }
     const files = entries.flatMap((entry) => entry.files.map((file) => ({ ...file, source: entry.source })));
     if (!files.length) return null;
-    // Files apply only adds a part to (Kimi's config, Antigravity's settings) are left out.
-    const kimiConfigs = new Set(entries.flatMap((entry) => [entry.kimiConfig?.path, entry.antigravity?.path].filter((abs): abs is string => Boolean(abs))));
+    // Apply adds only a section to Kimi's config.
+    const kimiConfigs = new Set(entries.map((entry) => entry.kimiConfig?.path));
     let present = 0;
     let matchedSource: string | null = null;
     for (const spec of bundle.files) {
@@ -499,13 +507,13 @@ export function createApplyPass(s: SyncShared) {
    */
   async function pruneSupersededApplied(
     state: AppliedStateFile,
-    marks: ProviderLoginStateFile,
     providers: Set<ProviderLoginProvider> | null,
     changed: Set<string>,
   ): Promise<void> {
     for (const [place, have] of Object.entries(state.applied)) {
       if (providers && !providers.has(have.provider)) continue;
-      if (!hasAppliedTargets(have)) continue;
+      // Retired Antigravity files are checked only by removeApplied, at the known CLI path.
+      if (have.provider === "antigravity" || !hasAppliedTargets(have)) continue;
       const slots = [...localSlotsAt(have.provider, place)];
       if (slots.some((local) => local.state === "settling" || local.state === "unreadable")) continue;
       const diskState = appliedEntryState(have);
@@ -518,7 +526,7 @@ export function createApplyPass(s: SyncShared) {
       const otherLocal = slots.some((local) =>
         (OWN_LOGIN_STATES.has(local.state) || local.state === "removed_from_account") && local.key !== have.source);
       const osStoreActive = Boolean(carryRow(have.provider).osStore?.(ctx));
-      const shadowedByOsStore = isAppliedShadowedByOsStore(have, marks, ctx)
+      const shadowedByOsStore = isAppliedShadowedByOsStore(have, ctx)
         || (diskState === "missing" && osStoreActive);
       if (!diskChanged && !otherLocal && !shadowedByOsStore) continue;
       // Remove DAEX's untouched shadowed file OR inactive OpenCode credential row
@@ -527,7 +535,7 @@ export function createApplyPass(s: SyncShared) {
         || (Boolean(have.openCode) && (diskChanged || otherLocal));
       if (needsCleanup) {
         try {
-          const result = await removeApplied(have);
+          const result = await removeApplied(have, ctx.homeDir);
           // For shadowed files, `kept > 0` means the file couldn't be removed cleanly.
           // For OpenCode, `removeApplied` removes only DAEX's unchanged row id and leaves
           // the user's new active row untouched; `kept` only increments if DAEX's row itself changed.
@@ -623,16 +631,16 @@ export function createApplyPass(s: SyncShared) {
    * reads back empty). A sign-in the person made here, in the account or
    * not, always stays.
    */
-  function mayWriteDown(provider: ProviderLoginProvider, place: string, have: AppliedEntry | null, chosenHere = false): boolean {
-    return have ? appliedEntryUnchanged(have) && !signedInHere(provider, place) : noLoginHere(provider, place, chosenHere);
+  function mayWriteDown(provider: ProviderLoginProvider, place: string, have: AppliedEntry | null): boolean {
+    return have ? appliedEntryUnchanged(have) && !signedInHere(provider, place) : noLoginHere(provider, place);
   }
 
   /**
    * No sign-in at the place here: capture read every slot as signed out (not
    * settling, not unreadable), and the files read back empty.
    */
-  function noLoginHere(provider: ProviderLoginProvider, place: string, allowUnprobedAntigravity = false): boolean {
-    // A provider capture did not look at here (Antigravity in a Mac's Keychain), or one
+  function noLoginHere(provider: ProviderLoginProvider, place: string): boolean {
+    // A provider capture did not look at here, or one
     // whose login may sit in the OS keychain or keyring, is never "signed out".
     if (carryRow(provider).osStore?.(ctx)) return false;
     let looked = false;
@@ -647,12 +655,6 @@ export function createApplyPass(s: SyncShared) {
       const all = [...(localStates.get("pi")?.values() ?? [])];
       looked = all.length > 0 && all.every((local) =>
         local.state !== "settling" && local.state !== "unreadable" && local.state !== "not_checked");
-    }
-    // Headless Linux with no D-Bus session bus keeps keyring presence unknown
-    // (`null`) so background capture never deletes an Allowed copy; an explicit
-    // user switch (`chosenHere`) still installs when no keyring probe or file exists.
-    if (!looked && allowUnprobedAntigravity && provider === "antigravity" && !hasAntigravityKeyringProbe(ctx.env, ctx.platform)) {
-      looked = true;
     }
     return looked && readBackLoginHashes(provider, piSlotOf(provider, place), ctx).length === 0;
   }
@@ -760,8 +762,9 @@ export function createApplyPass(s: SyncShared) {
     const marks = s.loadState(accountUserId);
     const marksBefore = JSON.stringify(marks);
     const changed = new Set<string>();
-    if (policy.down && captureRan) await pruneSupersededApplied(state, marks, providers, changed);
+    if (policy.down && captureRan) await pruneSupersededApplied(state, providers, changed);
     if (state.chosen?.codex) delete state.chosen.codex;
+    if (state.chosen?.antigravity) delete state.chosen.antigravity;
     const wants = desiredPlaces(vault, setting, origin12, deviceId, state, marks);
     // ADE Cloud's pick changed for a provider (not a renewal, not the first pick here): its open chats say so (step 3d).
     const switches = new Map<string, NonNullable<ProviderLoginRestartOptions["switched"]>>();
@@ -778,7 +781,8 @@ export function createApplyPass(s: SyncShared) {
       let want = wants.get(place) ?? null;
       let have: AppliedEntry | null = state.applied[place] ?? null;
       const source = have ? rows.get(have.source) : undefined;
-      if (have && provider !== "codex" && isOffHere(source)) {
+      const retired = provider === "codex" || provider === "antigravity";
+      if (have && !retired && isOffHere(source)) {
         // Turned off on this computer: the copy leaves, after the account has the newest of it.
         if (have.owned && pending.has(have.source)) continue;
         // A sign-out everywhere leaves nothing in the account to know this login by, so it is read here first.
@@ -786,10 +790,6 @@ export function createApplyPass(s: SyncShared) {
         const { owned, accountHash: whose, source: key } = have;
         const loginsHere = () => readBackLogins(provider, have?.pi?.slot ?? null, ctx);
         const leaving = loginsHere().find((login) => loginHashes.includes(loginContentHash(login)));
-        if (!(await s.clearMirroredKeyring(provider, place))) {
-          applyStates.set(place, { state: "failed", key: have.source });
-          continue;
-        }
         try {
           if ((await removeApplied(have)).kept) {
             // The same login, written again: it leaves too. One renewed here a moment ago goes to the account first.
@@ -859,9 +859,9 @@ export function createApplyPass(s: SyncShared) {
         // the person removed from DAEX ("Remove login": someone else's).
         // Retired copies no longer have a capture probe. Remove only the
         // unchanged file we installed, even on an own computer.
-        if (policy.down && provider !== "codex" && !(captureRan && noLoginHere(provider, place)) && !removedOwnCopy(provider, have)) continue;
+        if (policy.down && !retired && !(captureRan && noLoginHere(provider, place)) && !removedOwnCopy(provider, have)) continue;
         try {
-          await removeApplied(have);
+          await removeCopy(have, place, want ? "key_in_use" : "not_in_use");
         } catch (error) {
           // One place that can't be cleaned (a file held open) never stops the others; the entry stays, so the next pass tries again.
           applyStates.set(place, { state: "failed", key: want ? "key" : null });
@@ -872,7 +872,6 @@ export function createApplyPass(s: SyncShared) {
         localStates.get(provider)?.delete(`applied:${place}`);
         changed.add(provider);
         if (want) noteSwitch(provider, pickedBefore, "key");
-        deps.logger.info("provider_login.removed", { provider, place, reason: want ? "key_in_use" : "not_in_use" });
         continue;
       }
       const wantSource = want.kind === "key" ? savedKeySource(want.id) : want.key;
@@ -904,7 +903,7 @@ export function createApplyPass(s: SyncShared) {
         continue;
       }
       const mayWrite = policy.down
-        ? captureRan && mayWriteDown(provider, place, have, chosenHere)
+        ? captureRan && mayWriteDown(provider, place, have)
         : captureRan ? mayOverwrite(provider, place, have) : mayOverwriteUnobserved(provider, place, have);
       if (!mayWrite) {
         applyStates.set(place, { state: "kept_local", key: want.kind === "key" ? "key" : want.key });
@@ -925,12 +924,6 @@ export function createApplyPass(s: SyncShared) {
           deps.logger.info("provider_login.apply_skipped", { provider, place, reason: "expired" });
         }
         continue;
-      }
-      if (want.kind === "signin" && have) {
-        if (!(await s.clearMirroredKeyring(provider, place))) {
-          applyStates.set(place, { state: "failed", key: want.key });
-          continue;
-        }
       }
       let result: Awaited<ReturnType<typeof applySignIn>>;
       if (want.kind === "key") {
@@ -972,7 +965,6 @@ export function createApplyPass(s: SyncShared) {
       }
       notInstalledLogged.delete(place);
       state.applied[place] = result.entry;
-      if (provider === "antigravity" && marks.keychain?.antigravity) delete marks.keychain.antigravity;
       if (state.chosen?.[place]) delete state.chosen[place];
       if (state.declined?.[place] != null) delete state.declined[place];
       if (marks.offHere?.[wantSource]) delete marks.offHere[wantSource];

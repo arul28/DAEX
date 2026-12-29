@@ -1,0 +1,171 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ANTIGRAVITY_LOGIN_CARRY_RETIRED } from "../../../shared/cloudSignIns";
+import { emptyAppliedState, readAppliedState, writeAppliedState } from "../providerLogins/providerLoginApply";
+import { shortHash } from "../providerLogins/providerLoginPayload";
+import { createProviderLoginSync } from "../providerLogins/providerLoginSync";
+import { readCliLaunchSignIn } from "../pty/cliSignInGate";
+import {
+  antigravityCliDir, antigravityKeyringReadsQuietly, inspectAntigravityCredentials, invalidateAntigravityAuthCache,
+  peekAntigravityKeyringPresent, probeAntigravityKeyringStatus,
+} from "./antigravityAuth";
+import { signOutOfOwnLogin } from "./providerOwnSignOut";
+
+const { command, env } = vi.hoisted(() => ({ command: vi.fn(), env: {} as NodeJS.ProcessEnv }));
+vi.mock("../shared/offThreadSpawn", async (original) => ({
+  ...await original<typeof import("../shared/offThreadSpawn")>(),
+  execFileAuto: command,
+}));
+vi.mock("../shared/hostRuntimeEnv", () => ({ userProcessEnv: () => env }));
+
+describe("Antigravity local sign-out", () => {
+  const platform = process.platform;
+  let home: string;
+  let dir: string;
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sign-out-"));
+    vi.spyOn(os, "homedir").mockReturnValue(home);
+    dir = antigravityCliDir();
+    fs.mkdirSync(dir, { recursive: true });
+    invalidateAntigravityAuthCache();
+    command.mockReset();
+  });
+  afterEach(() => {
+    Object.defineProperty(process, "platform", { value: platform });
+    delete env.DBUS_SESSION_BUS_ADDRESS;
+    vi.restoreAllMocks();
+    invalidateAntigravityAuthCache();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it.each([
+    { cloudComputer: true, changed: false, enabled: true },
+    { cloudComputer: false, changed: false, enabled: true },
+    { cloudComputer: false, changed: true, enabled: true },
+    { cloudComputer: false, changed: false, enabled: false },
+    { cloudComputer: false, changed: true, enabled: false },
+  ])("retires only hash-matched legacy copies (Cloud $cloudComputer, replaced $changed, enabled $enabled)", async ({ cloudComputer, changed, enabled }) => {
+    const adeDir = path.join(home, "daex");
+    const key = "antigravity/0123456789ab.personal";
+    const token = path.join(dir, "antigravity-oauth-token");
+    const legacy = JSON.stringify({ token: { refresh_token: "copied" } });
+    const native = JSON.stringify({ token: { refresh_token: "native" } });
+    fs.writeFileSync(token, changed ? native : legacy);
+    fs.writeFileSync(token + "-unified", native);
+    const applied = emptyAppliedState("user");
+    applied.applied.antigravity = {
+      provider: "antigravity", source: key, contentHash: "legacy", appliedAt: Date.now(),
+      accessOnly: false, renewalSafe: true, loginHashes: [], files: [{ abs: token, hash: shortHash(legacy) }],
+    };
+    writeAppliedState(adeDir, applied);
+    const remove = vi.fn(() => true);
+    const set = vi.fn(() => true);
+    const info = vi.fn();
+    const sync = createProviderLoginSync({
+      adeDir, cloudComputer, homeDir: home, env: { HOME: home }, staticOff: null,
+      accountUserId: () => "user", cloudAccess: async () => "ready", signOutOfOwnLogin,
+      machine: () => ({ machineKey: "machine", deviceId: "device", label: "here", platform: "linux" }),
+      logger: { info, warn: vi.fn() },
+      settings: () => ({ get: () => ({ v: 1, enabled, inUse: { antigravity: key } }), set }),
+      vault: () => ({
+        list: () => [{ scope: "all", kind: "provider_login", key, readable: false, withheld: true, updatedAt: new Date().toISOString(), refreshOwner: null }],
+        get: () => null, set, remove, health: () => ({ state: "ok" }), startPeriodicSync: () => () => {},
+      }),
+    });
+    await expect(sync.allowKeychain({ provider: "antigravity" })).rejects.toThrow(ANTIGRAVITY_LOGIN_CARRY_RETIRED);
+    await expect(sync.setCloud({ key, on: true })).rejects.toThrow(ANTIGRAVITY_LOGIN_CARRY_RETIRED);
+    await sync.pass(["antigravity"]);
+    const status = await sync.setOnComputer({ provider: "antigravity", key, on: false });
+    expect(status.signIns).toEqual([]);
+    expect(status.cloud.inUse.antigravity).toBeUndefined();
+    expect(remove).toHaveBeenCalledWith("all", "provider_login", key);
+    expect(set).not.toHaveBeenCalled();
+    expect(readAppliedState(adeDir)?.applied.antigravity).toBeUndefined();
+    expect(fs.existsSync(token)).toBe(changed);
+    if (changed) {
+      expect(fs.readFileSync(token, "utf8")).toBe(native);
+      expect(info).toHaveBeenCalledWith("provider_login.retired_copy_kept", { provider: "antigravity", place: "antigravity", kept: 1 });
+    }
+    expect(fs.readFileSync(token + "-unified", "utf8")).toBe(native);
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it("removes both headless file stores, keeping settings and other files intact", async () => {
+    Object.defineProperty(process, "platform", { value: "linux" });
+    for (const file of ["settings.json", "antigravity-oauth-token", "antigravity-oauth-token-unified", "other"]) {
+      fs.writeFileSync(path.join(dir, file), "{}");
+    }
+    expect(await probeAntigravityKeyringStatus({})).toBe("unavailable");
+    expect(await signOutOfOwnLogin("antigravity")).toEqual({ next: null });
+    expect(fs.readdirSync(dir).sort()).toEqual(["other", "settings.json"]);
+    expect(await signOutOfOwnLogin("antigravity")).toBeNull();
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { reason: "ServiceUnknown", exitCode: 1, stderr: "GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: no service" },
+    { reason: "NameHasNoOwner", exitCode: 1, stderr: "GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: no owner" },
+  ])("signs out of the file store on Linux with a bus but no Secret Service ($reason)", async (reply) => {
+    Object.defineProperty(process, "platform", { value: "linux" });
+    env.DBUS_SESSION_BUS_ADDRESS = "fixture";
+    command.mockResolvedValue(reply);
+    expect(await probeAntigravityKeyringStatus(env)).toBe("unavailable");
+    fs.writeFileSync(path.join(dir, "antigravity-oauth-token"), "native");
+    fs.writeFileSync(path.join(dir, "antigravity-oauth-token-unified"), "native");
+    expect(await signOutOfOwnLogin("antigravity")).toEqual({ next: null });
+    expect(fs.readdirSync(dir)).toEqual([]);
+    expect(await readCliLaunchSignIn("antigravity", env)).toBe("signed-out");
+  });
+
+  it.each([false, true])("rechecks the macOS item before sign-out without reading its secret (cached present = %s)", async (cached) => {
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    const absent = { exitCode: 44, stdout: "" };
+    const present = { exitCode: 0, stdout: "" };
+    command.mockResolvedValueOnce(cached ? present : absent).mockResolvedValueOnce(present).mockResolvedValueOnce(present).mockResolvedValueOnce(absent);
+    expect(await antigravityKeyringReadsQuietly({ fresh: true })).toBe(cached);
+    fs.writeFileSync(path.join(dir, "antigravity-oauth-token-unified"), "mirror");
+    expect(await signOutOfOwnLogin("antigravity")).toEqual({ next: null });
+    expect(fs.readdirSync(dir)).toEqual([]);
+    const target = ["-s", "gemini", "-a", "antigravity"];
+    expect(command.mock.calls.map(([, args]) => args)).toEqual([
+      ["find-generic-password", ...target], ["find-generic-password", ...target],
+      ["delete-generic-password", ...target], ["find-generic-password", ...target],
+    ]);
+    expect(peekAntigravityKeyringPresent()).toBeNull();
+  });
+
+  it("keeps a locked keyring unknown and refuses to report a successful sign-out", async () => {
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    command.mockResolvedValue({ exitCode: 1, stdout: "" });
+    expect(await inspectAntigravityCredentials({})).toMatchObject({ authUnknown: true });
+    expect(await antigravityKeyringReadsQuietly({ fresh: true })).toBe(false);
+    expect(await readCliLaunchSignIn("antigravity", {})).toBe("unknown");
+    const sync = createProviderLoginSync({
+      adeDir: path.join(home, "daex"), cloudComputer: false, staticOff: "sync_off", signOutOfOwnLogin,
+      vault: () => null, settings: () => null, machine: () => null, accountUserId: () => null,
+      cloudAccess: async () => "signed_out", logger: { info: vi.fn(), warn: vi.fn() },
+    });
+    const status = await sync.setOnComputer({ provider: "antigravity", on: false });
+    expect(status.change).toMatchObject({ result: "failed", message: expect.stringMatching(/locked.*Unlock/) });
+  });
+
+  it.each([
+    { reason: "missing gdbus", exitCode: null, error: Object.assign(new Error("spawn gdbus ENOENT"), { code: "ENOENT" }) },
+    { reason: "locked", exitCode: 0, stdout: "(@ao [], [objectpath '/org/freedesktop/secrets/collection/login/1'])" },
+    { reason: "denied", exitCode: 1, stderr: "org.freedesktop.DBus.Error.AccessDenied" },
+    { reason: "timeout", exitCode: null, timedOut: true, stderr: "org.freedesktop.DBus.Error.ServiceUnknown" },
+  ])("preserves the file store when the Linux keyring is unreadable ($reason)", async (reply) => {
+    Object.defineProperty(process, "platform", { value: "linux" });
+    env.DBUS_SESSION_BUS_ADDRESS = "fixture";
+    command.mockResolvedValue(reply);
+    expect(await probeAntigravityKeyringStatus(env)).toBe("unreadable");
+    expect(peekAntigravityKeyringPresent()).toBeNull();
+    expect(await readCliLaunchSignIn("antigravity", env)).toBe("unknown");
+    const file = path.join(dir, "antigravity-oauth-token");
+    fs.writeFileSync(file, "native");
+    await expect(signOutOfOwnLogin("antigravity")).rejects.toThrow(/gdbus/);
+    expect(fs.readFileSync(file, "utf8")).toBe("native");
+  });
+});

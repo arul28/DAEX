@@ -223,7 +223,7 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
   };
 
   const rows = computers
-    .filter((computer) => computer.kind !== "cloud" || (provider !== "claude" && provider !== "codex" && provider !== "muse"))
+    .filter((computer) => computer.kind !== "cloud" || copied || provider === "copilot")
     .map((computer) => {
       const row = rowOf(computer);
       const move = moving.get(computer.id);
