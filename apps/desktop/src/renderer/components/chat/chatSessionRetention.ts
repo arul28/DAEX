@@ -92,6 +92,8 @@ type RetainedChatSession = {
   unsubscribe: () => void;
   /** The machine copy of the chat this feed follows (its pin's key); null when no machine is known. */
   feedKey: string | null;
+  /** The feed did not run from the start, so changes can have been missed. */
+  gapped: boolean;
   /** Told when nothing follows the chat on that machine any more, so its caller stops trusting short-lived copies the feed kept current. */
   onEvicted?: () => void;
   /** `window.setTimeout` handle for the TTL, or null once it has fired. */
@@ -216,7 +218,8 @@ export function retainChatSession(
   sessionId: string | null | undefined,
   options?: {
     ttlMs?: number;
-    subscribe?: ChatSessionRetentionHost["subscribe"];
+    /** `onGap`: called when the feed could not attach at once. */
+    subscribe?: (listener: (envelope: AgentChatEventEnvelope) => void, onGap: () => void) => () => void;
     feedKey?: string | null;
     onEvicted?: () => void;
   },
@@ -245,6 +248,7 @@ export function retainChatSession(
   const entry: RetainedChatSession = {
     unsubscribe: () => undefined,
     feedKey,
+    gapped: false,
     onEvicted: options?.onEvicted,
     ttlHandle: null,
     pending: [],
@@ -274,6 +278,9 @@ export function retainChatSession(
         }
         drainRetainedChatSession(sessionId, entry);
       }, CHAT_SESSION_RETENTION_FLUSH_MS);
+    }, () => {
+      entry.gapped = true;
+      options?.onEvicted?.();
     });
   } catch {
     options?.onEvicted?.();
@@ -290,6 +297,12 @@ export function retainChatSession(
     }, ttlMs);
   }
   return true;
+}
+
+/** Whether a feed has followed this machine copy of a hidden chat without a break since its pane hid. */
+export function isRetainedChatFollowed(sessionId: string, feedKey: string): boolean {
+  const entry = retainedChatSessions.get(sessionId);
+  return entry != null && !entry.gapped && entry.feedKey === feedKey;
 }
 
 /**

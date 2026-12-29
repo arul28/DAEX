@@ -25,6 +25,7 @@ import {
 import {
   adoptRetainedSession,
   configureChatSessionRetention,
+  isRetainedChatFollowed,
   MAX_RETAINED_CHAT_SESSIONS,
   releaseAllRetainedChatSessions,
   retainChatSession,
@@ -568,13 +569,16 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
       return retainChatSession("sess-hid", {
         feedKey: REMOTE_PIN.key,
         onEvicted: forget,
-        subscribe: () => subscribeWhenChatApiReady(() => api as never, (ready) => (ready as unknown as { onEvent: () => () => void }).onEvent(), forget),
+        subscribe: (_listener, onGap) => subscribeWhenChatApiReady(() => api as never, (ready) => (ready as unknown as { onEvent: () => () => void }).onEvent(), onGap),
       });
     };
     try {
       // Followed the whole time, and taken back for the same copy.
+      const followed = (pin = REMOTE_PIN) => isRetainedChatFollowed("sess-hid", pin.key);
+      expect(followed()).toBe(false);
       await read();
       hide();
+      expect([followed(), followed(otherPin)]).toEqual([true, false]);
       expect(await kept()).toEqual([true, true]);
       expect(adoptRetainedSession("sess-hid", REMOTE_PIN.key)).toBe(true);
       expect(await kept()).toEqual([true, true]);
@@ -606,6 +610,8 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
       vi.advanceTimersByTime(100);
       expect(onEvent).toHaveBeenCalledTimes(1);
       expect(await kept()).toEqual([false, false]);
+      // Attached, but not from the start: what was read before it can't be told apart.
+      expect(followed()).toBe(false);
       adoptRetainedSession("sess-hid", REMOTE_PIN.key);
       expect(detach).toHaveBeenCalledTimes(1);
 

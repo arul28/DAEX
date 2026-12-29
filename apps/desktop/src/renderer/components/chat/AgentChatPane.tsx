@@ -617,6 +617,7 @@ import {
 } from "./chatCompanionUiState";
 import {
   adoptRetainedSession,
+  isRetainedChatFollowed,
   configureChatSessionRetention,
   holdRetainedChatFlushes,
   releaseAllRetainedChatSessions,
@@ -14831,6 +14832,11 @@ function AgentChatPaneContent({
     // Capture the concrete outgoing machine, so retention stays on it after
     // the window switches elsewhere. No known machine: nothing to follow.
     const retainedBinding = chatRuntimePin;
+    // Nothing followed this copy until now: what a hidden pane read of it can be old.
+    if (retainedBinding && !isRetainedChatFollowed(selectedSessionId, retainedBinding.key)) {
+      clearCachedBundledSummary(selectedSessionId, retainedBinding);
+      clearCachedBundledThreadComments(selectedSessionId, retainedBinding);
+    }
     return () => {
       const forgetOpenReads = () => {
         if (retainedBinding) invalidateRecentChatHistoryEvents(retainedBinding.key, selectedSessionId);
@@ -14841,7 +14847,7 @@ function AgentChatPaneContent({
         feedKey: retainedBinding?.key,
         // Nothing follows the chat there: a quick return reads it again.
         onEvicted: forgetOpenReads,
-        subscribe: (listener) => {
+        subscribe: (listener, onGap) => {
           if (!retainedBinding) return () => undefined;
           const commentFeed = createThreadCommentFeed(retainedBinding, remoteConnectionMarkNow);
           const unsubscribe = subscribeWhenChatApiReady(
@@ -14866,7 +14872,7 @@ function AgentChatPaneContent({
               // The view kept meanwhile may miss rows: the return reads the chat, whatever its age.
               onResync: forgetOpenReads,
             }),
-            forgetOpenReads,
+            onGap,
           );
           return () => {
             commentFeed.stop();
