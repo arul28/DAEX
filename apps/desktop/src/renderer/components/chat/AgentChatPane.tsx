@@ -7944,6 +7944,15 @@ function AgentChatPaneContent({
   isBoundScopePaneRef.current = isBoundScopePane;
   const chatScopeRef = useRef(chatScope);
   chatScopeRef.current = chatScope;
+  // A render can finish clearing a sent attachment after sign-out. Only
+  // loading a draft or editing it gives its saves a new account stamp.
+  const personalDraftAccountRef = useRef<AccountReadStamp | null>(null);
+  const notePersonalDraftEdit = useCallback(() => {
+    const owner = personalDraftAccountRef.current;
+    if (chatScopeRef.current?.kind === "personal" && (!owner || !isAccountReadCurrent(owner))) {
+      personalDraftAccountRef.current = accountReadStamp();
+    }
+  }, []);
   const presentationTitleRef = useRef(presentation?.title ?? null);
   presentationTitleRef.current = presentation?.title ?? null;
   const isPersistentIdentitySurfaceRef = useRef(isPersistentIdentitySurface);
@@ -8458,6 +8467,7 @@ function AgentChatPaneContent({
     }
     // Typing the same prompt again makes a new draft, even if its final text matches.
     if (value !== draftStore.get()) {
+      notePersonalDraftEdit();
       personalFirstSends.delete(composerDraftStorageKeyRef.current);
       retiredPersonalDraftRef.current = null;
     }
@@ -8467,7 +8477,7 @@ function AgentChatPaneContent({
     rememberDraftText(draftsPerSessionRef.current, companionStateKey, value);
     // Typing only hides the suggestion (the composer offers it on an empty
     // draft), so backspacing to empty brings it back.
-  }, [companionStateKey, draftLaunchJobsScopeKey, draftStore, selectedSessionId, updateSubmittedDraftTextEdit]);
+  }, [companionStateKey, draftLaunchJobsScopeKey, draftStore, notePersonalDraftEdit, selectedSessionId, updateSubmittedDraftTextEdit]);
 
   // Draft content other than the text; `ComposerDraftPresencePublisher` adds
   // the text and publishes presence for the sidebar's row indicator.
@@ -16532,9 +16542,10 @@ function AgentChatPaneContent({
     if (attachmentsRef.current.some((entry) => entry.path === attachment.path)) return true;
     if (!isPortableDraftAttachment(attachment)
       && !claimDraftAttachmentOwner({ savedOn: attachmentMachine(attachment.path) })) return false;
+    notePersonalDraftEdit();
     setAttachments((prev) => [...prev, attachment]);
     return true;
-  }, [claimDraftAttachmentOwner, setAttachments]);
+  }, [claimDraftAttachmentOwner, notePersonalDraftEdit, setAttachments]);
 
   const saveContextScreenshot = useCallback(async (args: {
     dataUrl: string;
@@ -17308,6 +17319,7 @@ function AgentChatPaneContent({
     linkedAppControlAttachmentPathsRef.current.delete(attachmentPath);
     linkedBuiltInBrowserAttachmentPathsRef.current.delete(attachmentPath);
     const removedIndex = attachmentsRef.current.findIndex((entry) => entry.path === attachmentPath);
+    if (removedIndex >= 0) notePersonalDraftEdit();
     const removedId = removedIndex >= 0 ? attachmentDraftIdsRef.current[removedIndex] : undefined;
     setAttachmentsRenumbered((prev) => prev.filter((entry) => entry.path !== attachmentPath));
     // Its pre-annotation picture goes with it.
@@ -17316,15 +17328,17 @@ function AgentChatPaneContent({
     setIosElementContextItems((prev) => prev.filter((entry) => getIosContextAttachmentPath(entry) !== attachmentPath));
     setAppControlContextItems((prev) => prev.filter((entry) => getAppControlContextAttachmentPath(entry) !== attachmentPath));
     setBuiltInBrowserContextItems((prev) => prev.filter((entry) => getBuiltInBrowserContextAttachmentPath(entry) !== attachmentPath));
-  }, [setAttachmentsRenumbered]);
+  }, [notePersonalDraftEdit, setAttachmentsRenumbered]);
 
   const addContextAttachment = useCallback((attachment: AgentChatContextAttachment) => {
+    notePersonalDraftEdit();
     setContextAttachments((prev) => mergeChatContextAttachments(prev, [attachment]));
-  }, []);
+  }, [notePersonalDraftEdit]);
 
   const removeContextAttachment = useCallback((key: string) => {
+    notePersonalDraftEdit();
     setContextAttachments((prev) => removeChatContextAttachment(prev, key));
-  }, []);
+  }, [notePersonalDraftEdit]);
 
   const consumedInitialLinearIssueContextRef = useRef<string | null>(null);
   useEffect(() => {
@@ -17805,6 +17819,14 @@ function AgentChatPaneContent({
     const draftScope = `${companionStateKey}\u0000${composerDraftStorageKeyValue}`;
     const externalReload = composerDraftExternalReloadRef.current;
     composerDraftExternalReloadRef.current = null;
+    if (!keepsOwnLaunchMemory) {
+      personalDraftAccountRef.current = null;
+    } else if (!personalDraftAccountRef.current || hydratedDraftScopeRef.current !== draftScope || externalReload) {
+      personalDraftAccountRef.current = accountReadStamp();
+    } else if (!isAccountReadCurrent(personalDraftAccountRef.current)) {
+      // Re-running this effect for new model defaults is not a fresh draft.
+      return;
+    }
     // Another window saved this same draft: not a change of scope.
     const sameDraftReload = externalReload != null && hydratedDraftScopeRef.current === draftScope;
     // Personal machines have separate model defaults but share one live
@@ -18236,33 +18258,35 @@ function AgentChatPaneContent({
   draftSaveKeysRef.current = { companionStateKey, composerDraftStorageKeyValue };
   useEffect(() => {
     const save = () => {
-    const { companionStateKey, composerDraftStorageKeyValue } = draftSaveKeysRef.current;
-    const draft = draftStore.get();
-    if (composerDraftHydratingRef.current) {
-      composerDraftHydratingRef.current = false;
-      const hydratedText = composerDraftHydratingTextRef.current;
-      composerDraftHydratingTextRef.current = null;
-      if (draft === hydratedText) return;
-    }
-    // Keep in-memory draft text current without allocating a full storage
-    // snapshot or `new Date().toISOString()` on every keystroke; materialize
-    // inside the 350ms debounce timer (or synchronously on flush/unmount) using
-    // the exact edit-time text and timestamp so two-pane ordering stays sound.
-    rememberDraftText(draftsPerSessionRef.current, companionStateKey, draft);
-    pendingComposerDraftWriteRef.current = {
-      storageKey: composerDraftStorageKeyValue,
-      personalAccount: keepsOwnLaunchMemory ? accountReadStamp() : null,
-      companionStateKey,
-      text: draft,
-      editedAtMs: Date.now(),
-      keepsMachineDefaults: draftKeepsMachineDefaultsRef.current,
-      snapshot: null,
-      buildSnapshot: snapshotWithDraftText,
-    };
-    if (composerDraftWriteTimerRef.current != null) {
-      window.clearTimeout(composerDraftWriteTimerRef.current);
-    }
-    composerDraftWriteTimerRef.current = window.setTimeout(flushPendingComposerDraftWrite, COMPOSER_DRAFT_WRITE_DEBOUNCE_MS);
+      const personalAccount = keepsOwnLaunchMemory ? personalDraftAccountRef.current : null;
+      if (keepsOwnLaunchMemory && (!personalAccount || !isAccountReadCurrent(personalAccount))) return;
+      const { companionStateKey, composerDraftStorageKeyValue } = draftSaveKeysRef.current;
+      const draft = draftStore.get();
+      if (composerDraftHydratingRef.current) {
+        composerDraftHydratingRef.current = false;
+        const hydratedText = composerDraftHydratingTextRef.current;
+        composerDraftHydratingTextRef.current = null;
+        if (draft === hydratedText) return;
+      }
+      // Keep in-memory draft text current without allocating a full storage
+      // snapshot or `new Date().toISOString()` on every keystroke; materialize
+      // inside the 350ms debounce timer (or synchronously on flush/unmount) using
+      // the exact edit-time text and timestamp so two-pane ordering stays sound.
+      rememberDraftText(draftsPerSessionRef.current, companionStateKey, draft);
+      pendingComposerDraftWriteRef.current = {
+        storageKey: composerDraftStorageKeyValue,
+        personalAccount,
+        companionStateKey,
+        text: draft,
+        editedAtMs: Date.now(),
+        keepsMachineDefaults: draftKeepsMachineDefaultsRef.current,
+        snapshot: null,
+        buildSnapshot: snapshotWithDraftText,
+      };
+      if (composerDraftWriteTimerRef.current != null) {
+        window.clearTimeout(composerDraftWriteTimerRef.current);
+      }
+      composerDraftWriteTimerRef.current = window.setTimeout(flushPendingComposerDraftWrite, COMPOSER_DRAFT_WRITE_DEBOUNCE_MS);
     };
     save();
     return draftStore.subscribe(save);
@@ -24565,14 +24589,19 @@ function AgentChatPaneContent({
         // mirror behind would reopen the previous revision after a send.
         let retiredAt: number | null = null;
         for (const [key, raw] of send.saved) {
-          if (raw == null) continue;
           try {
-            if (window.localStorage.getItem(key) !== raw) continue;
-            const saved = normalizeStoredComposerDraft(JSON.parse(raw), initialNativeControls);
+            // Another window on this account can reopen and re-save the same
+            // draft while the send is pending. Across sign-ins, require the
+            // exact record tracked by the submitting window.
+            const current = window.localStorage.getItem(key);
+            if (current == null || (current !== raw && accountChanged())) continue;
+            const saved = normalizeStoredComposerDraft(JSON.parse(current), initialNativeControls);
             if (!saved) continue;
             const savedAt = Date.parse(saved.updatedAt);
-            const olderMirror = key !== send.storageKey && retiredAt != null && savedAt < retiredAt;
+            const olderMirror = current === raw && key !== send.storageKey
+              && retiredAt != null && savedAt > 0 && savedAt < retiredAt;
             if (!olderMirror && !storedDraftIsSent(saved, send.sent, send.files)) continue;
+            if (window.localStorage.getItem(key) !== current) continue;
             window.localStorage.removeItem(key);
             if (key === send.storageKey) retiredAt = savedAt;
           } catch { /* keep unreadable drafts */ }
@@ -28389,6 +28418,7 @@ function AgentChatPaneContent({
     attachmentDraftIdsRef,
     setAttachmentsWithIds,
     onAttachmentPathMoved: (oldPath, newPath) => {
+      notePersonalDraftEdit();
       // A selected element's picture is this attachment: the selection follows it.
       const retarget = <T extends { metadata?: Record<string, unknown> | null }>(items: T[]): T[] => {
         let changed = false;
