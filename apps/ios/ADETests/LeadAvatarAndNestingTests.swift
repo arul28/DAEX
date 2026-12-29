@@ -1079,13 +1079,16 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       runtimeState: "running",
       chatSessionId: "reg-parent"
     )
-    let shellDrawer = workAttachedShellGroupsByParentId(
+    let shellFiling = workAttachedShellGroupsByParentId(
       sessions: [regularParent, failedShell, needsShell, runShell],
       nestedChildToRootParentId: [:],
       chatSummaries: [:],
       now: now
-    ).groupsByParentId["reg-parent"]
-    XCTAssertEqual(shellDrawer?.status, .failed, "Shell drawer must keep failed > needsYou > running")
+    )
+    // Without a shell drawer, failed/asking/running attached shells stay rows of
+    // their own instead of hiding in a filed group.
+    XCTAssertTrue(shellFiling.filedShellIds.isEmpty)
+    XCTAssertNil(shellFiling.groupsByParentId["reg-parent"])
 
     // 5. `.byStatus` and `.byTime` preserve Lead crew marks while skipping non-Lead parents and flat-listing rows.
     for org in [WorkSessionOrganization.byStatus, .byTime] {

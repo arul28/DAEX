@@ -1088,7 +1088,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       foldBusyLanes: true, now: now
     )
     let workingShelf = fullPres.sessionGroups.first { $0.id == workWorkingSectionId }
-    XCTAssertEqual(workingShelf?.displayCount, 4, "Working count must exclude nested subagents & filed shells")
+    XCTAssertEqual(workingShelf?.displayCount, 5, "Working count excludes nested subagents; an active attached shell keeps its own row without a drawer")
     XCTAssertEqual(workingShelf?.shelfDetail, "1 done")
     XCTAssertTrue(fullPres.busySubagentParentIds.contains(crossCoord.id))
     XCTAssertTrue(fullPres.sessionGroups.first { $0.laneId == laneFold.id }?.inWorkingShelf == true)
