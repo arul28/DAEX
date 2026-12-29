@@ -854,6 +854,7 @@ import {
   type AiStatusCacheUpdatedEventDetail,
 } from "../../lib/aiDiscoveryCache";
 import { getProjectConfigCached, onProjectConfigChanged } from "../../lib/projectConfigCache";
+import { useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
 import {
   clearCachedBundledSummary,
   clearCachedBundledThreadComments,
@@ -11772,6 +11773,7 @@ function AgentChatPaneContent({
     modelCatalogScopeKey,
   ]);
 
+  const sendOnEnterConfigStaleRef = useRef(false);
   /** Reads "Send with Enter". With no project open, or while a cloud computer rests, the last answer (or the default) holds. */
   const sendOnEnterUnreadRef = useRef(false);
   /** The project the shown "Send with Enter" belongs to. */
@@ -11779,6 +11781,7 @@ function AgentChatPaneContent({
   const readSendOnEnter = useCallback((isCurrent: () => boolean) => {
     const pin = chatRuntimePinRef.current;
     if (!projectRoot || isAccountAnsweredPin(pin) || chatComputerAwayRef.current) return;
+    sendOnEnterConfigStaleRef.current = false;
     sendOnEnterUnreadRef.current = true;
     void getProjectConfigCached({ projectRoot, pin })
       .then((snapshot) => {
@@ -13900,16 +13903,50 @@ function AgentChatPaneContent({
     };
   }, [initialSessionSummary, lockSessionId, projectRoot, refreshSessions]);
 
-  // "Send with Enter" applies to a chat that is already open.
+  // "Send with Enter" applies to a chat that is already open. While parked,
+  // record invalidation without firing background config reads and catch up
+  // once when this tile becomes visible again.
+  const sendOnEnterAccountEpoch = useAccountOwnedReadEpoch(chatRuntimePin?.key ?? null);
+  const prevSendOnEnterAccountEpochRef = useRef(sendOnEnterAccountEpoch);
   useEffect(() => {
     if (!projectRoot) return undefined;
     let cancelled = false;
-    const off = onProjectConfigChanged(() => readSendOnEnter(() => !cancelled));
+    const off = onProjectConfigChanged(() => {
+      if (!isTileVisibleRef.current) {
+        sendOnEnterConfigStaleRef.current = true;
+        return;
+      }
+      readSendOnEnter(() => !cancelled);
+    });
     return () => {
       cancelled = true;
       off();
     };
   }, [projectRoot, readSendOnEnter]);
+
+  useEffect(() => {
+    if (prevSendOnEnterAccountEpochRef.current === sendOnEnterAccountEpoch) return undefined;
+    prevSendOnEnterAccountEpochRef.current = sendOnEnterAccountEpoch;
+    if (!projectRoot) return undefined;
+    if (!isTileVisibleRef.current) {
+      sendOnEnterConfigStaleRef.current = true;
+      return undefined;
+    }
+    let cancelled = false;
+    readSendOnEnter(() => !cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [projectRoot, readSendOnEnter, sendOnEnterAccountEpoch]);
+
+  useEffect(() => {
+    if (!projectRoot || !isTileVisible || !sendOnEnterConfigStaleRef.current) return undefined;
+    let cancelled = false;
+    readSendOnEnter(() => !cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [isTileVisible, projectRoot, readSendOnEnter]);
 
   useEffect(() => {
     const isFreshDraft = !selectedSessionId && selectedEvents.length === 0;

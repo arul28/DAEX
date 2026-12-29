@@ -17,7 +17,8 @@ import type { IssueRef } from "../../../shared/issueRefs";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { jiraErrorMessage } from "../../../shared/jiraErrors";
 import { setBounded } from "../../../shared/boundedMap";
-import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { registerAccountOwnedCache, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { makeJiraIssueContextAttachment } from "../../../shared/chatContextAttachments";
 import { jiraIssueToLaneIssue } from "../../../shared/laneJiraIssue";
 import { getProjectConfigCached } from "../../lib/projectConfigCache";
@@ -163,11 +164,16 @@ export function useJiraConnectionStatus(enabled: boolean, pin: OpenProjectBindin
   loading: boolean;
   refresh: () => Promise<JiraConnectionStatus | null>;
 } {
+  const pageShown = useProjectPageShown();
+  const pageShownRef = useRef(pageShown);
+  pageShownRef.current = pageShown;
   const projectRoot = useActiveProjectRoot();
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? null;
   const scopedKey = scopeKey(projectRoot, pin);
+  const accountReadEpoch = useAccountOwnedReadEpoch(pinKey);
+  const pendingForceRefreshRef = useRef(false);
   const entry = useSyncExternalStore(subscribe, () => connections.get(scopedKey) ?? EMPTY_CONNECTION, () => EMPTY_CONNECTION);
   const refresh = useCallback(() => (
     pinRef.current
@@ -175,17 +181,33 @@ export function useJiraConnectionStatus(enabled: boolean, pin: OpenProjectBindin
       : Promise.resolve(null)
   ), [projectRoot, pinKey]);
   useEffect(() => {
+    pendingForceRefreshRef.current = false;
     if (!enabled || !pinKey) return undefined;
-    void loadJiraConnectionStatus(projectRoot, { pin: pinRef.current });
-    const onFocus = () => { void loadJiraConnectionStatus(projectRoot, { pin: pinRef.current }); };
-    const onChanged = () => { void loadJiraConnectionStatus(projectRoot, { force: true, pin: pinRef.current }); };
-    window.addEventListener("focus", onFocus);
+    const onChanged = () => {
+      if (!pageShownRef.current) {
+        pendingForceRefreshRef.current = true;
+        return;
+      }
+      pendingForceRefreshRef.current = false;
+      void loadJiraConnectionStatus(projectRoot, { force: true, pin: pinRef.current });
+    };
     window.addEventListener(JIRA_CONNECTION_CHANGED_EVENT, onChanged);
     return () => {
-      window.removeEventListener("focus", onFocus);
       window.removeEventListener(JIRA_CONNECTION_CHANGED_EVENT, onChanged);
     };
   }, [enabled, pinKey, projectRoot]);
+
+  useEffect(() => {
+    if (!enabled || !pinKey || !pageShown) return undefined;
+    const force = pendingForceRefreshRef.current;
+    pendingForceRefreshRef.current = false;
+    void loadJiraConnectionStatus(projectRoot, { force, pin: pinRef.current });
+    const onFocus = () => { void loadJiraConnectionStatus(projectRoot, { pin: pinRef.current }); };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [accountReadEpoch, enabled, pageShown, pinKey, projectRoot]);
   return { status: entry.status, loading: entry.promise != null, refresh };
 }
 
@@ -216,6 +238,7 @@ function loadJiraThreadEntityBindings(
   const current = threadEntityBindings.get(key) ?? EMPTY_THREAD_ENTITY_BINDINGS;
   if (current.promise) return current.promise;
   if (!force && Date.now() - current.checkedAt < CONNECTION_STALE_MS) return Promise.resolve();
+  const revisionAtStart = jiraConnectionRevision;
 
   const configPromise = (async () => {
     try {
@@ -228,6 +251,7 @@ function loadJiraThreadEntityBindings(
     configPromise,
     loadJiraConnectionStatus(projectRoot, { pin, force }),
   ]).then(([config, status]) => {
+    if (revisionAtStart !== jiraConnectionRevision) return;
     threadEntityBindings.set(key, {
       projectKeys: config?.effective.issueTrackers?.jira?.projectKeys ?? current.projectKeys,
       siteUrl: status?.connected ? status.siteUrl ?? null : null,
@@ -235,6 +259,7 @@ function loadJiraThreadEntityBindings(
       promise: null,
     });
   }).catch(() => {
+    if (revisionAtStart !== jiraConnectionRevision) return;
     threadEntityBindings.set(key, { ...current, checkedAt: Date.now(), promise: null });
   }).finally(notifyThreadBindings);
 
@@ -248,10 +273,15 @@ export function useJiraThreadEntityBindings(
   projectRoot: string | null,
   pin: OpenProjectBinding | null,
 ): Pick<JiraThreadEntityBindings, "projectKeys" | "siteUrl"> {
+  const pageShown = useProjectPageShown();
+  const pageShownRef = useRef(pageShown);
+  pageShownRef.current = pageShown;
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? null;
   const key = scopeKey(projectRoot, pin);
+  const accountReadEpoch = useAccountOwnedReadEpoch(pinKey);
+  const pendingForceRefreshRef = useRef(false);
   const entry = useSyncExternalStore(
     subscribeThreadBindings,
     () => threadEntityBindings.get(key) ?? EMPTY_THREAD_ENTITY_BINDINGS,
@@ -259,19 +289,34 @@ export function useJiraThreadEntityBindings(
   );
 
   useEffect(() => {
-    const refresh = (force = false) => { void loadJiraThreadEntityBindings(projectRoot, pinRef.current, force); };
-    refresh();
-    const onFocus = () => refresh();
-    const onChanged = () => refresh(true);
-    window.addEventListener("focus", onFocus);
+    pendingForceRefreshRef.current = false;
+    const onChanged = () => {
+      if (!pageShownRef.current) {
+        pendingForceRefreshRef.current = true;
+        return;
+      }
+      pendingForceRefreshRef.current = false;
+      void loadJiraThreadEntityBindings(projectRoot, pinRef.current, true);
+    };
     window.addEventListener(JIRA_CONNECTION_CHANGED_EVENT, onChanged);
     window.addEventListener(JIRA_PROJECT_BINDINGS_CHANGED_EVENT, onChanged);
     return () => {
-      window.removeEventListener("focus", onFocus);
       window.removeEventListener(JIRA_CONNECTION_CHANGED_EVENT, onChanged);
       window.removeEventListener(JIRA_PROJECT_BINDINGS_CHANGED_EVENT, onChanged);
     };
   }, [projectRoot, pinKey]);
+
+  useEffect(() => {
+    if (!pageShown) return undefined;
+    const force = pendingForceRefreshRef.current;
+    pendingForceRefreshRef.current = false;
+    void loadJiraThreadEntityBindings(projectRoot, pinRef.current, force);
+    const onFocus = () => { void loadJiraThreadEntityBindings(projectRoot, pinRef.current, false); };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [accountReadEpoch, pageShown, pinKey, projectRoot]);
 
   return { projectKeys: entry.projectKeys, siteUrl: entry.siteUrl };
 }

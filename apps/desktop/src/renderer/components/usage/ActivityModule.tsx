@@ -18,7 +18,9 @@ import {
   type AdeUsageStats,
 } from "../../../shared/types";
 import { formatCompact, formatDayShort, formatTokens } from "../../lib/format";
-import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { useProjectPageShown } from "../../lib/projectPageShown";
+import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { setBounded } from "../../../shared/boundedMap";
 import { useAppStore } from "../../state/appStore";
 import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
@@ -1144,6 +1146,11 @@ registerAccountOwnedCache("usage: work activity stats cache", () => {
 });
 
 export function WorkActivityModule() {
+  const pageShown = useProjectPageShown();
+  const visible = pageShown;
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const accountDropEpoch = useAccountOwnedDropEpoch(true);
   const projectRoot = useAppStore(
     (state) => state.project?.rootPath ?? state.projectBinding?.rootPath ?? "project",
   );
@@ -1157,47 +1164,81 @@ export function WorkActivityModule() {
   });
   const [preset, setPreset] = useState<AdeUsageRangePreset>(() => readActivityPersisted().preset);
   const cacheKey = `${projectRoot}:${preset}`;
+  const loadTargetKey = `${accountDropEpoch}\0${cacheKey}`;
   const [stats, setStats] = useState<AdeUsageStats | null>(() => workStatsCache.get(cacheKey) ?? null);
   const [loading, setLoading] = useState(!stats);
   const requestRef = useRef(0);
+  const loadedKeyRef = useRef<string | null>(null);
+  const staleWhileHiddenRef = useRef(false);
 
-  const load = useCallback(async (key: string, nextPreset: AdeUsageRangePreset) => {
+  const load = useCallback(async (key: string, nextPreset: AdeUsageRangePreset, targetKey: string) => {
     const request = requestRef.current + 1;
     requestRef.current = request;
+    const stamp = accountReadStamp();
     try {
       // Account scope: a stat about the user covers every machine on the ADE
       // account, not just the one this tab is bound to. The preload default is
       // "machine", which made this card one computer's (and, for a remote
       // tab, the other computer's) numbers.
       const result = await window.ade?.usage?.getAdeStats?.({ preset: nextPreset, scope: "account" });
-      if (!result || requestRef.current !== request) return;
+      if (!result || requestRef.current !== request || !isAccountReadCurrent(stamp)) return;
       setBounded(workStatsCache, key, result, MAX_WORK_STATS_CACHE_ENTRIES);
       setStats(result);
     } catch {
       // The composer stays available when stats are temporarily unavailable;
-      // keep the last successful snapshot rather than surfacing an error here.
+      // keep the last successful snapshot rather than surfacing an error here,
+      // and retry once on the next visibility return or usage update.
+      if (requestRef.current === request && loadedKeyRef.current === targetKey) {
+        staleWhileHiddenRef.current = true;
+      }
     } finally {
       if (requestRef.current === request) setLoading(false);
     }
   }, []);
 
+  const prevAccountDropEpochRef = useRef(accountDropEpoch);
   useEffect(() => {
-    if (!hydrated) return;
+    if (prevAccountDropEpochRef.current === accountDropEpoch) return;
+    prevAccountDropEpochRef.current = accountDropEpoch;
+    requestRef.current += 1;
+    loadedKeyRef.current = null;
+    staleWhileHiddenRef.current = false;
+    setStats(null);
+    setLoading(true);
+  }, [accountDropEpoch]);
+
+  useEffect(() => {
+    if (!hydrated || !visible) return;
     const cached = workStatsCache.get(cacheKey) ?? null;
+    if (loadedKeyRef.current === loadTargetKey && !staleWhileHiddenRef.current) {
+      if (cached) {
+        setStats((prev) => (prev === cached ? prev : cached));
+        setLoading(false);
+      }
+      return;
+    }
+    loadedKeyRef.current = loadTargetKey;
+    staleWhileHiddenRef.current = false;
     setStats(cached);
     setLoading(!cached);
-    void load(cacheKey, preset);
-  }, [cacheKey, hydrated, load, preset]);
+    void load(cacheKey, preset, loadTargetKey);
+  }, [cacheKey, hydrated, load, loadTargetKey, preset, visible]);
 
   // Pick up background ledger-refresh completions whenever they land, instead of
-  // a capped retry loop.
+  // a capped retry loop. Defer reads while parked and catch up once on return.
   useEffect(() => {
     if (!hydrated) return undefined;
     const unsubscribe = window.ade?.usage?.onUpdate?.(() => {
-      void load(cacheKey, preset);
+      if (!visibleRef.current) {
+        staleWhileHiddenRef.current = true;
+        return;
+      }
+      staleWhileHiddenRef.current = false;
+      loadedKeyRef.current = loadTargetKey;
+      void load(cacheKey, preset, loadTargetKey);
     });
     return () => unsubscribe?.();
-  }, [cacheKey, hydrated, load, preset]);
+  }, [cacheKey, hydrated, load, loadTargetKey, preset]);
 
   const changePreset = useCallback((next: AdeUsageRangePreset) => {
     setPreset(next);
