@@ -73,7 +73,7 @@ export function CloudPhoneStatusCard({
   since?: string | null;
   /**
    * `since` is a countdown to act on: amber, and never cut. With no room for
-   * it between a long name and two buttons, it takes `aside`'s place.
+   * it between a long name and two buttons, it wraps with the facts.
    */
   urgent?: boolean;
   actions: CloudPhoneCardAction[];
@@ -133,13 +133,13 @@ export function CloudPhoneStatusCard({
       </div>
       {hasFacts || aside || urgent ? (
         <div className="flex min-h-[18px] min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 pl-3.5 pr-1 text-[11.5px] leading-[18px] text-[var(--kit-text-3)]">
-          {error ? <span role="alert" className="min-w-0 break-words text-[var(--kit-crit)]">{error}</span> : (
+          {error ? <span role="alert" className="min-w-0 break-words text-[color-mix(in_srgb,var(--kit-crit)_75%,var(--color-fg))]">{error}</span> : (
             <>
               {facts}
               {rate ? <span className="kit-tag">{rate}</span> : null}
             </>
           )}
-          {aside ? <span className={cn("ml-auto", urgent && "@max-[364px]:hidden")}>{aside}</span> : null}
+          {aside ? <span className="ml-auto">{aside}</span> : null}
           {urgent && since ? <span className={cn("ml-auto hidden whitespace-nowrap tabular-nums @max-[364px]:inline", URGENT_CLASS)}>{since}</span> : null}
         </div>
       ) : null}

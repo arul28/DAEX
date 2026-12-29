@@ -503,7 +503,7 @@ function CloudPhoneStateCard({ control, failure = control.failure }: { control: 
         title={cloudPhoneJobLabel(status.build.tool)}
         actions={[stopAction(control)]}
         facts={<CloudPhoneUsingFact {...control} />}
-        note={sentences(control.price?.reason)}
+        note={control.price?.other}
         announce={cloudPhoneJobLabel(status.build.tool)}
       />
     );
