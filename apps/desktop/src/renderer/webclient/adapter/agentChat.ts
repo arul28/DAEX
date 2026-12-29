@@ -155,6 +155,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       if (oldest === undefined) break;
       deliveredEventSet.delete(oldest);
     }
+    // A listener reads again on these. That read must not join one sent
+    // before the change: its answer is the old one.
+    const { event } = payload;
+    if (event.type === "session_meta_updated") {
+      if (event.eventWaitsChanged) infra.commands.invalidateCache(["chat.listEventWaits"]);
+      if (event.reasoningEffort !== undefined) infra.commands.invalidateCache(["chat.getSummary", "chat.listSessions"]);
+    }
     events.emit("agentChatEvent", payload);
   }
 
@@ -364,8 +371,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
   }
 
   /** A large one-off read: not kept as the reconnect fallback (see `retainLastRead`). */
-  function callLargeRead<T>(action: string, args: unknown, fallback: CommandCallOptions<T>["fallback"]): Promise<T> {
-    return commands.call<T>(action, asRecord(args), { fallback, retainLastRead: false });
+  function callLargeRead<T>(
+    action: string,
+    args: unknown,
+    fallback: CommandCallOptions<T>["fallback"],
+    joinInFlight?: false,
+  ): Promise<T> {
+    return commands.call<T>(action, asRecord(args), { fallback, retainLastRead: false, joinInFlight });
   }
 
   function callRequiredMutation<T>(action: string, args: unknown): Promise<T> {
@@ -428,7 +440,9 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     getSummary: async (args, pin) => {
       guardPin("getSummary", pin);
       const scope = openDomainScope(infra);
-      const result = await call<AgentChatSessionSummary | null>("chat.getSummary", args, null);
+      // No last good answer when the host is away: the pane holds its own, and
+      // takes this one for what the chat's computer says now.
+      const result = await commands.call<AgentChatSessionSummary | null>("chat.getSummary", asRecord(args), { fallback: null, retainLastRead: false, joinInFlight: false });
       ensureFromResult(result);
       saveChatSummary(scope, result);
       return result;
@@ -1139,7 +1153,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
             WEB_CHAT_INITIAL_HISTORY_MAX_BYTES,
           ),
         },
-        { fallback: null, retainLastRead: false },
+        // Its caller times the answer against its own send, so it takes no earlier one's.
+        { fallback: null, retainLastRead: false, joinInFlight: false },
       ), (result) => result?.history).finally(noteChatHistorySettled);
       saveChatSummary(scope, bundle?.summary);
       dropMissingChat(scope, record, bundle?.history);
@@ -1179,7 +1194,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
           truncated: false,
           sessionFound: false,
           unavailable: true,
-        }
+        },
+        false,
       ), (history) => history).finally(noteChatHistorySettled);
       dropMissingChat(scope, record, answer);
       return answer;

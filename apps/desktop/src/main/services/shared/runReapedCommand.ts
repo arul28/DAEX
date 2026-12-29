@@ -56,11 +56,11 @@ export function runReapedCommand(
   },
 ): Promise<ReapedCommandResult> {
   const maxBuffer = options.maxBuffer ?? 1024 * 1024;
-  // On Windows the spawn itself runs off the event loop. Not when
-  // `timeoutSignal === "SIGTERM"` (e.g. `gh auth token` v2.108+): the worker
-  // runs `taskkill /T /F` immediately on timeout, which can destroy an
-  // in-flight rotating refresh exchange.
-  const offThread = offThreadSpawnEnabled() && options.timeoutSignal !== "SIGTERM";
+  // On Windows the spawn itself runs off the event loop. Graceful SIGTERM
+  // timeouts (e.g. `gh auth token` v2.108+) are handled here on the main
+  // thread: no immediate kill, then the 130 s hard reap via killTree, so
+  // off-thread spawn preserves an in-flight rotating refresh exchange.
+  const offThread = offThreadSpawnEnabled();
   return new Promise((resolve) => {
     let child: ChildProcess;
     try {

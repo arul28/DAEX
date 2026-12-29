@@ -168,51 +168,105 @@ function transactionDone(transaction: IDBTransaction): Promise<void> {
   });
 }
 
+function invalidateStoredCopy(opening: Promise<IDBDatabase | null>, db: IDBDatabase): void {
+  if (dbPromise === opening) dbPromise = null;
+  try {
+    db.close();
+  } catch {
+    // Already closed.
+  }
+}
+
+function isClosingDatabase(error: unknown): boolean {
+  return (error as { name?: unknown } | null)?.name === "InvalidStateError";
+}
+
 function openStoredCopy(): Promise<IDBDatabase | null> {
   if (!storedCopyAvailable()) return Promise.resolve(null);
-  if (!dbPromise) {
-    dbPromise = new Promise<IDBDatabase | null>((resolve) => {
-      let request: IDBOpenDBRequest;
-      try {
-        request = indexedDB.open(DB_NAME, DB_VERSION);
-      } catch (error) {
-        warnStoredCopy("open", error);
+  if (dbPromise) return dbPromise;
+  let abandoned = false;
+  const opening = new Promise<IDBDatabase | null>((resolve) => {
+    let request: IDBOpenDBRequest;
+    try {
+      request = indexedDB.open(DB_NAME, DB_VERSION);
+    } catch (error) {
+      warnStoredCopy("open", error);
+      resolve(null);
+      return;
+    }
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(BYTES_STORE)) db.createObjectStore(BYTES_STORE, { keyPath: "path" });
+      if (!db.objectStoreNames.contains(META_STORE)) db.createObjectStore(META_STORE, { keyPath: "path" });
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      if (abandoned || dbPromise !== opening) {
+        try { db.close(); } catch { /* Already closed. */ }
         resolve(null);
         return;
       }
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains(BYTES_STORE)) db.createObjectStore(BYTES_STORE, { keyPath: "path" });
-        if (!db.objectStoreNames.contains(META_STORE)) db.createObjectStore(META_STORE, { keyPath: "path" });
-      };
-      request.onsuccess = () => {
-        const db = request.result;
-        // Another window upgrading the database closes this one; the next call opens it again.
-        db.onversionchange = () => {
-          db.close();
-          dbPromise = null;
-        };
-        resolve(db);
-        void pruneStoredCopy(db, null);
-      };
-      request.onerror = () => {
-        warnStoredCopy("open", request.error ?? new Error("IndexedDB open failed"));
-        resolve(null);
-      };
-      request.onblocked = () => {
-        warnStoredCopy("open", new Error("IndexedDB open blocked by another window"));
-        resolve(null);
-      };
-    });
+      // Another window upgrading the database, or the browser closing it, retires this connection.
+      const invalidate = () => invalidateStoredCopy(opening, db);
+      db.onclose = invalidate;
+      db.onversionchange = invalidate;
+      resolve(db);
+      void pruneStoredCopy(null);
+    };
+    request.onerror = () => {
+      abandoned = true;
+      warnStoredCopy("open", request.error ?? new Error("IndexedDB open failed"));
+      resolve(null);
+    };
+    request.onblocked = () => {
+      abandoned = true;
+      warnStoredCopy("open", new Error("IndexedDB open blocked by another window"));
+      resolve(null);
+    };
+  });
+  dbPromise = opening;
+  void opening.then((db) => {
+    if (!db && dbPromise === opening) dbPromise = null;
+  });
+  return opening;
+}
+
+/** A close may land while an async caller is between opening the store and starting its transaction. Retry once with a fresh connection; never replay requests already issued. */
+async function withStoredCopyTransaction<T>(
+  stores: string | string[],
+  mode: IDBTransactionMode,
+  run: (transaction: IDBTransaction) => Promise<T>,
+): Promise<T | null> {
+  let closedError: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const opening = openStoredCopy();
+    const db = await opening;
+    if (!db) {
+      if (closedError) throw closedError;
+      return null;
+    }
+    let transaction: IDBTransaction;
+    try {
+      transaction = db.transaction(stores, mode);
+    } catch (error) {
+      if (!isClosingDatabase(error)) throw error;
+      invalidateStoredCopy(opening, db);
+      closedError = error;
+      continue;
+    }
+    return await run(transaction);
   }
-  return dbPromise;
+  throw closedError;
 }
 
 /** Deletes old entries and (DAEX Web) other accounts', then the oldest ones until the stored files fit the budget. */
-async function pruneStoredCopy(db: IDBDatabase, keepPath: string | null): Promise<void> {
+async function pruneStoredCopy(keepPath: string | null): Promise<void> {
   try {
     const access = await storedCopyAccess();
-    const metas = await requestResult(db.transaction(META_STORE, "readonly").objectStore(META_STORE).getAll()) as StoredHeldMeta[];
+    const metas = await withStoredCopyTransaction(META_STORE, "readonly", (transaction) => (
+      requestResult(transaction.objectStore(META_STORE).getAll())
+    )) as StoredHeldMeta[] | null;
+    if (!metas) return;
     const now = Date.now();
     metas.sort((a, b) => a.savedAt - b.savedAt);
     let total = metas.reduce((sum, meta) => sum + meta.size, 0);
@@ -226,46 +280,54 @@ async function pruneStoredCopy(db: IDBDatabase, keepPath: string | null): Promis
       doomed.push(meta.path);
       total -= meta.size;
     }
-    if (doomed.length) await deleteStored(db, doomed);
+    if (doomed.length) await deleteStored(doomed);
   } catch (error) {
     warnStoredCopy("prune", error);
   }
 }
 
-async function deleteStored(db: IDBDatabase, paths: readonly string[]): Promise<void> {
-  const transaction = db.transaction([BYTES_STORE, META_STORE], "readwrite");
-  const bytes = transaction.objectStore(BYTES_STORE);
-  const meta = transaction.objectStore(META_STORE);
-  for (const path of paths) {
-    bytes.delete(path);
-    meta.delete(path);
-  }
-  await transactionDone(transaction);
+async function deleteStored(paths: readonly string[]): Promise<void> {
+  await withStoredCopyTransaction([BYTES_STORE, META_STORE], "readwrite", async (transaction) => {
+    const bytes = transaction.objectStore(BYTES_STORE);
+    const meta = transaction.objectStore(META_STORE);
+    for (const path of paths) {
+      bytes.delete(path);
+      meta.delete(path);
+    }
+    await transactionDone(transaction);
+  });
 }
 
 function storeHeldCopy(path: string, entry: HeldAttachment): void {
   // No account to name yet: stored when it is known (`onAccountScope` below).
   if (isWebClientMode() && accountScope() === undefined) return;
-  void openStoredCopy().then(async (db) => {
-    if (!db) return;
+  void (async () => {
     const access = await storedCopyAccess();
+    if (!access.known) {
+      // Open the store so its prune still drops a signed-out account's stored files.
+      void openStoredCopy();
+      return;
+    }
     // `entry`, not just its path: an account change drops it, and its owner with it.
-    if (!access.known || held.get(path) !== entry) return;
+    if (held.get(path) !== entry) return;
     const owner = access.owner === undefined ? {} : { owner: access.owner };
-    const transaction = db.transaction([BYTES_STORE, META_STORE], "readwrite");
-    transaction.objectStore(BYTES_STORE).put({
-      path,
-      data: entry.data,
-      filename: entry.filename,
-      mimeType: entry.mimeType,
-      ...owner,
-    } satisfies StoredHeldBytes);
-    transaction.objectStore(META_STORE).put({ path, size: entry.data.length, savedAt: Date.now(), ...owner } satisfies StoredHeldMeta);
-    await transactionDone(transaction);
+    const stored = await withStoredCopyTransaction([BYTES_STORE, META_STORE], "readwrite", async (transaction) => {
+      transaction.objectStore(BYTES_STORE).put({
+        path,
+        data: entry.data,
+        filename: entry.filename,
+        mimeType: entry.mimeType,
+        ...owner,
+      } satisfies StoredHeldBytes);
+      transaction.objectStore(META_STORE).put({ path, size: entry.data.length, savedAt: Date.now(), ...owner } satisfies StoredHeldMeta);
+      await transactionDone(transaction);
+      return true;
+    });
+    if (!stored) return;
     // Released (or the account changed) while the write ran: the copy goes too.
-    if (!held.has(path)) await deleteStored(db, [path]);
-    else await pruneStoredCopy(db, path);
-  }).catch((error) => {
+    if (!held.has(path)) await deleteStored([path]);
+    else await pruneStoredCopy(path);
+  })().catch((error) => {
     // Best effort: the memory copy stays the only one.
     warnStoredCopy("write", error);
   });
@@ -273,20 +335,20 @@ function storeHeldCopy(path: string, entry: HeldAttachment): void {
 
 function dropStoredCopies(paths: readonly string[]): void {
   if (!paths.length || !storedCopyAvailable()) return;
-  void openStoredCopy()
-    .then((db) => (db ? deleteStored(db, paths) : undefined))
-    .catch((error) => warnStoredCopy("delete", error));
+  void deleteStored(paths).catch((error) => warnStoredCopy("delete", error));
 }
 
 /** Deletes one account's stored files: it signed out, or another account took its place. */
 function dropStoredCopiesOf(owner: string): void {
   if (!storedCopyAvailable()) return;
-  void openStoredCopy().then(async (db) => {
-    if (!db) return;
-    const metas = await requestResult(db.transaction(META_STORE, "readonly").objectStore(META_STORE).getAll()) as StoredHeldMeta[];
+  void (async () => {
+    const metas = await withStoredCopyTransaction(META_STORE, "readonly", (transaction) => (
+      requestResult(transaction.objectStore(META_STORE).getAll())
+    )) as StoredHeldMeta[] | null;
+    if (!metas) return;
     const paths = metas.filter((meta) => meta.owner === owner).map((meta) => meta.path);
-    if (paths.length) await deleteStored(db, paths);
-  }).catch((error) => warnStoredCopy("clear on account change", error));
+    if (paths.length) await deleteStored(paths);
+  })().catch((error) => warnStoredCopy("clear on account change", error));
 }
 
 /**
@@ -306,11 +368,15 @@ export async function hydrateHeldAttachment(path: string): Promise<HeldAttachmen
   reads.add(read);
   let stored: StoredHeldBytes | undefined;
   try {
-    const db = await openStoredCopy();
-    if (!db) return null;
     const access = await storedCopyAccess();
-    if (!access.known) return null;
-    stored = await requestResult(db.transaction(BYTES_STORE, "readonly").objectStore(BYTES_STORE).get(path)) as StoredHeldBytes | undefined;
+    if (!access.known) {
+      // Opening the store runs its prune, which drops a signed-out account's stored files.
+      void openStoredCopy();
+      return null;
+    }
+    stored = await withStoredCopyTransaction(BYTES_STORE, "readonly", (transaction) => (
+      requestResult(transaction.objectStore(BYTES_STORE).get(path))
+    )) as StoredHeldBytes | undefined | null ?? undefined;
     if (access.owner !== undefined && stored?.owner !== access.owner) stored = undefined;
   } catch (error) {
     warnStoredCopy("read", error);
@@ -355,9 +421,7 @@ registerAccountOwnedCache("heldChatAttachments", () => {
   for (const path of hydrating.keys()) markReadsReleased(path);
   // DAEX Web: other tabs share the store, so only the last account's files go (`onAccountScope` below).
   if (!storedCopyAvailable() || isWebClientMode()) return;
-  void openStoredCopy().then(async (db) => {
-    if (!db) return;
-    const transaction = db.transaction([BYTES_STORE, META_STORE], "readwrite");
+  void withStoredCopyTransaction([BYTES_STORE, META_STORE], "readwrite", async (transaction) => {
     transaction.objectStore(BYTES_STORE).clear();
     transaction.objectStore(META_STORE).clear();
     await transactionDone(transaction);
