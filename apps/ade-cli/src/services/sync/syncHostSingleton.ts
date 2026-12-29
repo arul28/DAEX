@@ -844,7 +844,7 @@ export function detectSyncHostSingletonConflict(
   return listener ? { reason: "listener", owner: listener } : null;
 }
 
-/** Runs one short Windows probe and reports whether it finished cleanly. */
+/** Runs one native probe and reports whether it finished cleanly. */
 export type SyncHostProbeRunner = (
   command: string,
   args: string[],
@@ -1119,14 +1119,26 @@ function execFileText(
  * synchronously they froze the brain for 2-5 s around every start. Here they
  * run as child processes the event loop does not wait on, with the same
  * command lines and budgets, and their answers feed the same synchronous lock
- * logic, so the verdicts do not change. Elsewhere, and whenever a caller
- * injects its own probes, this is `acquireSyncHostSingleton`.
+ * logic, so the verdicts do not change. On macOS only the listener scan
+ * runs asynchronously. The lock and process identity checks stay synchronous.
  */
 export async function acquireSyncHostSingletonAsync(
   args: { port?: number | null; projectRoot?: string | null },
   deps: SyncHostSingletonDeps = {},
+  options: { runProbe?: SyncHostProbeRunner } = {},
 ): Promise<SyncHostSingletonLease> {
   const platform = deps.platform ?? process.platform;
+  const scanEnabled = !isTestProcess() || (
+    process.env.ADE_SYNC_HOST_SINGLETON_TEST_MODE === "1" && process.env.ADE_SYNC_HOST_LEGACY_SCAN === "1"
+  );
+  if (platform === "darwin" && scanEnabled && !deps.skipListenerScan
+    && !deps.scanListeners && !deps.scanListenersReadText && !isDevTestMachineProcess()) {
+    // Reject an existing owner before starting lsof. Acquisition checks the
+    // lock again in case another brain took it while lsof or ps was running.
+    assertNoSyncHostSingletonConflict({ ...deps, skipListenerScan: true });
+    const listeners = await scanDarwinSyncHostListenersAsync(options.runProbe ?? execFileText);
+    return acquireSyncHostSingleton(args, { ...deps, scanListeners: () => listeners });
+  }
   const injected = Boolean(
     deps.processMatchesOwner || deps.scanListeners || deps.scanListenersReadText || deps.readOwnProcessStartTimeMs,
   );

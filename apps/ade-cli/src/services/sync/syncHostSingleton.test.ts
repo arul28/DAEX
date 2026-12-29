@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   acquireSyncHostSingleton,
+  acquireSyncHostSingletonAsync,
   defaultProcessMatchesOwner,
   buildQuitCommand,
   detectSyncHostSingletonConflict,
@@ -602,20 +603,46 @@ describe("macOS sync-host listener scan", () => {
   });
 
   it.each(["DAEX Brain", "ADE Brain"])("finds the brain running as its own signed program (%s)", async (brainName) => {
-    const conflict = await detectSyncHostSingletonConflictAsync(
-      { platform: "darwin", lockPath: tempLockPath(), pidAlive: () => true },
-      {
-        runProbe: async (command) => ({
-          stdout: command === "lsof"
-            ? `${brainName} 4242 me   23u  IPv4 0x1      0t0  TCP *:8787 (LISTEN)`
-            : `4242 /Applications/ADE.app/Contents/MacOS/${brainName} /Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs serve`,
-          failed: false,
-        }),
-      },
-    );
-    expect(conflict?.reason).toBe("listener");
-    expect(conflict?.owner.pid).toBe(4242);
-    expect(conflict?.owner.port).toBe(8787);
+    const pid = process.pid + 1;
+    const deps = { platform: "darwin" as const, lockPath: tempLockPath(), pidAlive: () => true, readOwnProcessStartTimeMs };
+    const probe = (command: string, failed: boolean) => ({
+      stdout: command === "lsof"
+        ? `${brainName} ${pid} me   23u  IPv4 0x1      0t0  TCP *:8787 (LISTEN)`
+        : `${pid} /Applications/ADE.app/Contents/MacOS/${brainName} /Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs serve`,
+      failed,
+    });
+    const conflict = { reason: "listener", owner: { pid, port: 8787 } };
+    await expect(detectSyncHostSingletonConflictAsync(deps, {
+      runProbe: async (command) => probe(command, false),
+    })).resolves.toMatchObject(conflict);
+    // A timed-out probe can still identify a live host in its partial output.
+    await expect(acquireSyncHostSingletonAsync({}, deps, {
+      runProbe: async (command) => probe(command, true),
+    })).rejects.toMatchObject({ conflict });
+    expect(fs.existsSync(deps.lockPath)).toBe(false);
+  });
+
+  it("preserves a lock acquired by another brain during the macOS listener scan", async () => {
+    const lockPath = tempLockPath();
+    const other = owner({ pid: process.pid + 1 });
+    const deps = {
+      platform: "darwin" as const, lockPath, readOwnProcessStartTimeMs,
+      pidAlive: (pid: number) => pid === other.pid, processMatchesOwner: () => true,
+    };
+    let scans = 0;
+    const runProbe = async () => {
+      scans++;
+      return { stdout: "", failed: false };
+    };
+    const pending = acquireSyncHostSingletonAsync({}, deps, { runProbe });
+    // The probe has started, but its continuation cannot run until we yield.
+    writeLock(lockPath, other);
+    const conflict = { conflict: { reason: "lock", owner: { id: other.id } } };
+    await expect(pending).rejects.toMatchObject(conflict);
+    expect(scans).toBe(1);
+    await expect(acquireSyncHostSingletonAsync({}, deps, { runProbe })).rejects.toMatchObject(conflict);
+    expect(scans).toBe(1);
+    expect(JSON.parse(fs.readFileSync(lockPath, "utf8")).owner).toEqual(other);
   });
 
   // The installed brain stops the owner this scan names. A lane's folder is
