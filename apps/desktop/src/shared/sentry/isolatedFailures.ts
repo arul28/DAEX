@@ -226,7 +226,11 @@ export function isolatedFailureEvent(event: FailureEvent): (FailureEvent & Scrub
       keep("trigger", ["turn_end", "turn_error", "periodic_10m"]);
       keep("retry", ["initial", "after_wait"]);
     }
-    if (stage === "account_settings" || stage === "account_vault") keep("route", ["project", "machine"]);
+    if (stage === "account_settings" || stage === "account_vault") {
+      keep("route", ["project", "machine"]);
+      keep("runtime_mode", ["primary", "isolated", "app_fallback"]);
+      keep("cause", ["domain_unavailable", "project_registration", "connection", "brain_reply", "other"]);
+    }
     if (stage === "cloud_account") {
       keep("operation", ACCOUNT_CALL_OPERATIONS);
     }

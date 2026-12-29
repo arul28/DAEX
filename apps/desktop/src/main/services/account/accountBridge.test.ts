@@ -690,6 +690,38 @@ it("reports only delegated account failures once without exposing arguments or c
       ["desktop", "account_settings", "set"], ["desktop", "account_vault", "list"],
     ]);
     expect(JSON.stringify(capture.mock.calls)).not.toContain("private-");
+    // No mode read on this pool: no mode tag, and an unknown error is "other".
+    expect(capture.mock.calls.map(([, context]) => [context?.tags?.runtime_mode, context?.tags?.cause])).toEqual([
+      [undefined, "other"], [undefined, "other"],
+    ]);
+
+    // The two diagnostic tags are fixed words. One report per action per hour, so each case uses its own action.
+    capture.mockClear();
+    let mode: unknown = "isolated";
+    const runtimeMode = vi.fn(() => mode as string);
+    const diagnosed = createAccountSettingsSyncService({ ...routing, getPool: () => ({ callActionForRoot, runtimeMode }) });
+    const reply = (text: string) => Object.assign(new Error(text), { rpcCode: -32602 });
+    const failures: Array<[() => Promise<unknown>, unknown, unknown, string]> = [
+      [() => diagnosed.list("private-scope"), reply("Domain 'account_settings' is unavailable in this runtime."), "isolated", "domain_unavailable"],
+      [() => diagnosed.get("private-scope", "private-key"),
+        new Error("Remote DAEX service method ade/actions/call failed (code -32602): Unknown projectId: project_0a1b2c"), "app_fallback", "project_registration"],
+      [() => diagnosed.remove("private-scope", "private-key"),
+        new Error("Remote DAEX service connection lost: private-socket"), "primary", "connection"],
+      [() => diagnosed.deletedKeys("private-scope"),
+        reply("Domain 'private-domain' is unavailable in this runtime. connection lost"), "private-mode", "brain_reply"],
+    ];
+    for (const [run, error, nextMode] of failures) {
+      mode = nextMode;
+      callActionForRoot.mockRejectedValueOnce(error);
+      expect(await runInCapturedIpcCall(run)).toMatchObject({ ok: false, unavailable: true });
+    }
+    expect(capture.mock.calls.map(([, context]) => [context?.tags?.runtime_mode, context?.tags?.cause])).toEqual(
+      failures.map(([, , sentMode, cause]) => [sentMode === "private-mode" ? undefined : sentMode, cause]),
+    );
+    // Only the failure path reads the mode, one time for each report candidate.
+    expect(runtimeMode).toHaveBeenCalledTimes(failures.length);
+    expect(JSON.stringify(capture.mock.calls)).not.toContain("private-");
+    expect(JSON.stringify(capture.mock.calls)).not.toContain("project_0a1b2c");
   } finally {
     active.mockRestore();
     capture.mockRestore();

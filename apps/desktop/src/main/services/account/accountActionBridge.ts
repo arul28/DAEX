@@ -6,11 +6,45 @@ import {
 } from "../../../shared/types/accountStore";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { isRecord } from "../../../shared/guards";
+import {
+  REMOTE_SERVICE_PATTERN,
+  isRemoteRuntimeConnectionError,
+  isRemoteServiceMethodFailure,
+} from "../../../shared/runtimeErrors";
 import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import { isInCapturedIpcCall } from "../../sentry/ipcCallScope";
 
 /** An older brain's answer to a machine method it does not have. */
 const MACHINE_ROUTE_MISSING = /\bMethod not found\b|is unavailable in this runtime/i;
+
+/** The local brain's answer when it has no store for the domain (a brain with sync off). */
+const DOMAIN_UNAVAILABLE = /^Domain '(?:account_settings|account_vault)' is unavailable in this runtime\.$/;
+/** The call stopped before dispatch: the brain did not know or did not register the project. */
+const PROJECT_REGISTRATION = new RegExp(
+  String.raw`Unknown projectId: project_[0-9a-f]+|^${REMOTE_SERVICE_PATTERN} method projects\.add failed[\s(:]|did not return a project record`,
+  "i",
+);
+const RUNTIME_MODES = ["primary", "isolated", "app_fallback"] as const;
+
+/**
+ * Where a failed account call stopped, as one fixed word for the failure
+ * report. Only the word leaves: no text, code, method name or id.
+ */
+function failureCause(
+  error: unknown, message: string,
+): "domain_unavailable" | "project_registration" | "connection" | "brain_reply" | "other" {
+  const replied = typeof (error as { rpcCode?: unknown } | null)?.rpcCode === "number";
+  if (replied && DOMAIN_UNAVAILABLE.test(message)) return "domain_unavailable";
+  if (PROJECT_REGISTRATION.test(message)) return "project_registration";
+  // A reply of the brain can quote a transport sentence, so the reply wins.
+  if (replied || isRemoteServiceMethodFailure(message)) return "brain_reply";
+  if (
+    isRemoteRuntimeConnectionError(message)
+    || /service socket did not become available/i.test(message)
+    || (error instanceof Error && error.name === "LocalRuntimeCompatibilityError")
+  ) return "connection";
+  return "other";
+}
 
 type ActionRequest = {
   domain: string;
@@ -87,6 +121,8 @@ export type AccountActionPool = {
   ): Promise<{ result: unknown }>;
   /** A machine-level brain method, for a bridge with `machineMethod`. */
   callSync?(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  /** The brain in use, for the failure report. Must be a plain read with no probe. */
+  runtimeMode?(): string;
 };
 
 export type AccountActionBridgeOptions<TRow> = {
@@ -164,8 +200,9 @@ export function createAccountActionBridge<TRow>(options: AccountActionBridgeOpti
   ): Promise<AccountStoreResult<T>> => {
     let viaMachineMethod = false;
     const delegated = isInCapturedIpcCall();
+    let pool: AccountActionPool | null | undefined;
     try {
-      const pool = options.getPool();
+      pool = options.getPool();
       if (!pool) return unavailable<T>();
       const extra = writeOptionsArg(callOptions);
       const fullArgsList = extra ? [...argsList, extra] : argsList;
@@ -209,8 +246,18 @@ export function createAccountActionBridge<TRow>(options: AccountActionBridgeOpti
       // A project action outside captured IPC is already reported by the host.
       // The machine method has no action reporter, and neither route throws on to IPC.
       if ((delegated || viaMachineMethod) && (options.domain === "account_settings" || options.domain === "account_vault")) {
+        let mode: string | undefined;
+        let cause: ReturnType<typeof failureCause> = "other";
+        try {
+          cause = failureCause(error, message);
+          mode = pool?.runtimeMode?.();
+        } catch {
+          // Diagnostics only: no mode tag.
+        }
         reportDesktopFailure(options.domain, action, error, {
           route: viaMachineMethod ? "machine" : "project", outcome: "unavailable",
+          runtime_mode: RUNTIME_MODES.find((known) => known === mode),
+          cause,
         });
       }
       return {

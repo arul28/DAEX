@@ -417,6 +417,27 @@ describe("createSentryEventHooks", () => {
     expect(other?.tags).not.toHaveProperty("reason");
   });
 
+  it("keeps only the closed account failure diagnostics, and only on the account stages", () => {
+    const hooks = createSentryEventHooks();
+    const send = (stage: string, kind: string, tags: Record<string, string>) => hooks.beforeSend({
+      fingerprint: ["desktop", stage, kind],
+      exception: { values: [{ type: "AdeProblem", value: "DAEX operation failed", mechanism: { type: "ade", handled: true } }] },
+      tags: { daex_isolated: "desktop_failure", area: "desktop", stage, failure_kind: kind, ...tags },
+    });
+    const closed = { runtime_mode: "app_fallback", cause: "domain_unavailable" };
+    expect(send("account_settings", "list", closed)?.tags).toMatchObject(closed);
+    expect(send("account_vault", "get", { runtime_mode: "isolated", cause: "project_registration" })?.tags)
+      .toMatchObject({ runtime_mode: "isolated", cause: "project_registration" });
+    const other = send("account_settings", "get", { runtime_mode: "private mode", cause: "Unknown projectId: project_0a1b2c" });
+    expect(other?.fingerprint).toEqual(["desktop", "account_settings", "get"]);
+    expect(other?.tags).not.toHaveProperty("runtime_mode");
+    expect(other?.tags).not.toHaveProperty("cause");
+    const elsewhere = send("project_publish", "outcome_unknown", closed);
+    expect(elsewhere?.tags).toBeDefined();
+    expect(elsewhere?.tags).not.toHaveProperty("runtime_mode");
+    expect(elsewhere?.tags).not.toHaveProperty("cause");
+  });
+
   it("delivers each admitted fixed problem without ambient SDK scope or attachments, preserving ordinary diagnostics", async () => {
     enableSentryDiagnostics();
     recordLogTailLine("ambient-log");
