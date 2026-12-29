@@ -229,10 +229,14 @@ export function registerCloudIpc(args: {
   recheckCloudAccess = () => void readAccess();
   watchCloudAccessForSkills(credentials);
   watchCloudPhoneStatus((slot) => sendToAllWindows(IPC.cloudPhoneStatusChanged, { slot }));
-  const syncCloudPhoneFocus = () => setCloudPhoneUserFocused(BrowserWindow.getFocusedWindow() !== null);
+  const syncCloudPhoneFocus = () => setCloudPhoneUserFocused(
+    typeof BrowserWindow?.getFocusedWindow === "function" ? BrowserWindow.getFocusedWindow() !== null : false,
+  );
   syncCloudPhoneFocus();
-  app.on("browser-window-focus", syncCloudPhoneFocus);
-  app.on("browser-window-blur", syncCloudPhoneFocus);
+  if (typeof app?.on === "function") {
+    app.on("browser-window-focus", syncCloudPhoneFocus);
+    app.on("browser-window-blur", syncCloudPhoneFocus);
+  }
 
   const pendingCreates = createCloudPendingCreateStore(getMachineStore, logger);
   // Read now, before any create of this session can add to it.
