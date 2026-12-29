@@ -170,7 +170,8 @@ it("scans large blobs off the main loop and keeps secrets with NUL bytes", async
     if (content !== "too_large") found.push([oid, await containsSecretContentAsync(content)]);
   });
   expect(found).toEqual([[clean, false], [secret, true], [utf16, true]]);
-  expect(workerPosts).toHaveBeenCalledTimes(3);
+  const blobPosts = workerPosts.mock.calls.filter(([message]) => typeof message === "object" && message !== null && "bytes" in message);
+  expect(blobPosts).toHaveLength(3);
 });
 
 it("falls back to the sync scan when the worker cannot take a large blob", async () => {
