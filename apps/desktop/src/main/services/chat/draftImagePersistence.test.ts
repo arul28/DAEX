@@ -132,4 +132,104 @@ describe("draft image persistence across cleanup and scheduled delivery", () => 
       db.close();
     }
   });
+
+  it("skips sync realpath lookups for recent files and when no draft attachments are protected", () => {
+    const attachDir = path.join(tmpRoot, ".ade", "attachments");
+    fs.mkdirSync(attachDir, { recursive: true });
+    const recentFile = path.join(attachDir, "recent.png");
+    const oldFile = path.join(attachDir, "old.png");
+    fs.writeFileSync(recentFile, "recent");
+    fs.writeFileSync(oldFile, "old");
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(oldFile, eightDaysAgo, eightDaysAgo);
+
+    const { service } = createService({
+      db: {
+        getJson: vi.fn(),
+        setJson: vi.fn(),
+        run: vi.fn(),
+        get: vi.fn().mockReturnValue({ site_id: "site-a" }),
+        all: vi.fn().mockReturnValue([]),
+      },
+    });
+    const realpathSpy = vi.spyOn(fs.realpathSync, "native");
+    try {
+      service.cleanupStaleAttachments();
+      const attachmentRealpaths = realpathSpy.mock.calls.filter(([target]) => (
+        String(target).includes("recent.png") || String(target).includes("old.png")
+      ));
+      expect(attachmentRealpaths).toEqual([]);
+      expect(fs.existsSync(recentFile)).toBe(true);
+      expect(fs.existsSync(oldFile)).toBe(false);
+    } finally {
+      realpathSpy.mockRestore();
+    }
+  });
+
+  it("protects older draft images when site id is transiently unavailable without extending orphan retention", () => {
+    const attachDir = path.join(tmpRoot, ".ade", "attachments");
+    fs.mkdirSync(attachDir, { recursive: true });
+    const retainedImage = path.join(attachDir, "retained.png");
+    const orphanImage = path.join(attachDir, "orphan.png");
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    for (const file of [retainedImage, orphanImage]) {
+      fs.writeFileSync(file, "image data");
+      fs.utimesSync(file, eightDaysAgo, eightDaysAgo);
+    }
+
+    const { service } = createService({
+      db: {
+        getJson: vi.fn(),
+        setJson: vi.fn(),
+        run: vi.fn(),
+        // Transiently missing site ID (e.g. crsql_site_id() unavailable).
+        get: vi.fn().mockImplementation(() => { throw new Error("SQLITE_BUSY"); }),
+        all: vi.fn().mockReturnValue([
+          {
+            attachments_json: JSON.stringify([{ path: retainedImage, type: "image" }]),
+            attachment_origin_site_id: "site-a",
+          },
+        ]),
+      },
+    });
+
+    service.cleanupStaleAttachments();
+
+    expect(fs.existsSync(retainedImage)).toBe(true);
+    expect(fs.existsSync(orphanImage)).toBe(false);
+  });
+
+  it("does not recursively sweep an old subdirectory containing a retained draft image", () => {
+    const attachDir = path.join(tmpRoot, ".ade", "attachments");
+    const nestedDir = path.join(attachDir, "nested");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    const retainedInSubdir = path.join(nestedDir, "kept.png");
+    const staleSibling = path.join(nestedDir, "stale-sibling.png");
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    for (const file of [retainedInSubdir, staleSibling]) {
+      fs.writeFileSync(file, "image data");
+      fs.utimesSync(file, eightDaysAgo, eightDaysAgo);
+    }
+    fs.utimesSync(nestedDir, eightDaysAgo, eightDaysAgo);
+
+    const { service } = createService({
+      db: {
+        getJson: vi.fn(),
+        setJson: vi.fn(),
+        run: vi.fn(),
+        get: vi.fn().mockReturnValue({ site_id: "site-a" }),
+        all: vi.fn().mockReturnValue([
+          {
+            attachments_json: JSON.stringify([{ path: retainedInSubdir, type: "image" }]),
+            attachment_origin_site_id: "site-a",
+          },
+        ]),
+      },
+    });
+
+    service.cleanupStaleAttachments();
+
+    expect(fs.existsSync(retainedInSubdir)).toBe(true);
+    expect(fs.existsSync(staleSibling)).toBe(false);
+  });
 });

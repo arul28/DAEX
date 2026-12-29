@@ -128,6 +128,7 @@ function streamBodyToFile(
   partPath: string,
   maxBytes: number,
   declaredLength: number | null,
+  rejectEmpty: boolean,
 ): Promise<BodyResult> {
   return new Promise<BodyResult>((resolve) => {
     const out = fs.createWriteStream(partPath);
@@ -171,7 +172,7 @@ function streamBodyToFile(
         settle({ ok: false, reason: "io", message: "Attachment size does not match Content-Length." });
         return;
       }
-      if (total === 0) {
+      if (total === 0 && rejectEmpty) {
         settle({ ok: false, reason: "empty", message: "Attachment is empty." });
         return;
       }
@@ -387,7 +388,8 @@ export function createAttachmentUploadRegistry(options?: {
         return;
       }
 
-      const result = await streamBodyToFile(request, partPath, maxBytes, declaredLength);
+      const rejectEmpty = Boolean(IMAGE_ATTACHMENT_MEDIA_TYPES[entry.ext]);
+      const result = await streamBodyToFile(request, partPath, maxBytes, declaredLength, rejectEmpty);
       if (!result.ok) {
         await unlinkStagedAttachmentQuietly(partPath);
         if (result.reason === "too_large") {

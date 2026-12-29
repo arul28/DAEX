@@ -1286,9 +1286,6 @@ async function saveAgentChatTempAttachment(projectRoot: string, arg: { data?: st
     throw new Error(legacyAttachmentCapMessage("Temporary attachments"));
   }
   const content = Buffer.from(arg.data, "base64");
-  if (content.byteLength === 0) {
-    throw new Error("Temporary attachment data is empty.");
-  }
   if (content.byteLength > MAX_TEMP_ATTACHMENT_BYTES) {
     throw new Error(legacyAttachmentCapMessage("Temporary attachments"));
   }

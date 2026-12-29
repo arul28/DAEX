@@ -98,49 +98,68 @@ function objectRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
+function normalizeAttachmentItem(
+  candidate: unknown,
+  options: { rejectHeld: boolean },
+): AgentChatFileRef | null {
+  if (!candidate || typeof candidate !== "object") {
+    throw new Error("Draft attachments are invalid.");
+  }
+  const attachment = candidate as Partial<AgentChatFileRef>;
+  const path = typeof attachment.path === "string" ? attachment.path.trim() : "";
+  if (!path || path.length > MAX_DRAFT_ATTACHMENT_PATH_CHARS) {
+    throw new Error("Draft attachment path is invalid.");
+  }
+  if (attachment.type === "image-url") {
+    const url = typeof attachment.url === "string" ? attachment.url.trim() : "";
+    if (!url || url !== path || url.length > MAX_DRAFT_ATTACHMENT_PATH_CHARS) {
+      throw new Error("Draft image URL is invalid.");
+    }
+    let protocol: string;
+    try {
+      protocol = new URL(url).protocol;
+    } catch {
+      throw new Error("Draft image URL is invalid.");
+    }
+    if (protocol !== "https:" && protocol !== "http:") {
+      throw new Error("Draft image URL is invalid.");
+    }
+    return { path: url, type: "image-url", url };
+  }
+  if (attachment.type !== "image") {
+    throw new Error("Draft attachment type is invalid.");
+  }
+  if (path.startsWith(HELD_ATTACHMENT_PATH_PREFIX)) {
+    if (options.rejectHeld) {
+      throw new Error("Draft image must be uploaded before saving.");
+    }
+    return null;
+  }
+  return { path, type: "image" };
+}
+
 function normalizeAttachments(value: unknown): AgentChatFileRef[] {
   if (!Array.isArray(value)) return [];
   if (value.length > MAX_DRAFT_ATTACHMENTS) {
     throw new Error(`A draft can include at most ${MAX_DRAFT_ATTACHMENTS} attachments.`);
   }
-  return value.map((candidate) => {
-    if (!candidate || typeof candidate !== "object") {
-      throw new Error("Draft attachments are invalid.");
-    }
-    const attachment = candidate as Partial<AgentChatFileRef>;
-    const path = typeof attachment.path === "string" ? attachment.path.trim() : "";
-    if (!path || path.length > MAX_DRAFT_ATTACHMENT_PATH_CHARS) {
-      throw new Error("Draft attachment path is invalid.");
-    }
-    if (attachment.type === "image-url") {
-      const url = typeof attachment.url === "string" ? attachment.url.trim() : "";
-      if (!url || url !== path || url.length > MAX_DRAFT_ATTACHMENT_PATH_CHARS) {
-        throw new Error("Draft image URL is invalid.");
-      }
-      let protocol: string;
-      try {
-        protocol = new URL(url).protocol;
-      } catch {
-        throw new Error("Draft image URL is invalid.");
-      }
-      if (protocol !== "https:" && protocol !== "http:") {
-        throw new Error("Draft image URL is invalid.");
-      }
-      return { path: url, type: "image-url", url };
-    }
-    if (attachment.type !== "image") {
-      throw new Error("Draft attachment type is invalid.");
-    }
-    if (path.startsWith(HELD_ATTACHMENT_PATH_PREFIX)) {
-      throw new Error("Draft image must be uploaded before saving.");
-    }
-    return { path, type: "image" };
-  });
+  return value.map((candidate) => normalizeAttachmentItem(candidate, { rejectHeld: true })!);
 }
 
 function parseAttachments(json: string): AgentChatFileRef[] {
   try {
-    return normalizeAttachments(JSON.parse(json));
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed) || parsed.length > MAX_DRAFT_ATTACHMENTS) return [];
+    const items: AgentChatFileRef[] = [];
+    for (const candidate of parsed) {
+      try {
+        const normalized = normalizeAttachmentItem(candidate, { rejectHeld: false });
+        if (normalized) items.push(normalized);
+      } catch {
+        // Keep other valid attachments in older mixed rows instead of dropping all.
+      }
+    }
+    return items;
   } catch {
     return [];
   }
@@ -370,10 +389,11 @@ export function getDraft(db: DraftDb, id: string): DraftEntry | null {
  */
 export function listDraftAttachmentPaths(
   db: Pick<AdeDb, "get" | "all" | "run"> & Partial<Pick<AdeDb, "sync">>,
+  options: { failClosedOnMissingSiteId?: boolean } = {},
 ): Set<string> {
   pruneDraftRetention(db);
   const localSiteId = currentSiteId(db);
-  if (!localSiteId) return new Set();
+  if (!localSiteId && !options.failClosedOnMissingSiteId) return new Set();
   const rows = db.all<Pick<DraftRow, "attachments_json" | "attachment_origin_site_id">>(
     `
       select attachments_json, attachment_origin_site_id
@@ -381,7 +401,7 @@ export function listDraftAttachmentPaths(
     `,
   );
   return new Set(rows.flatMap((row) => (
-    normalizeSiteId(row.attachment_origin_site_id) === localSiteId
+    !localSiteId || normalizeSiteId(row.attachment_origin_site_id) === localSiteId
       ? parseAttachments(row.attachments_json)
       .filter((attachment) => attachment.type === "image")
       .map((attachment) => attachment.path)
