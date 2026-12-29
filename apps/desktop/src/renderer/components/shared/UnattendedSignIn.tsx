@@ -95,7 +95,7 @@ export function useUnattendedKey(provider: UnattendedProvider, target: SignInHom
   const keys = useAccountProviderKeys({
     provider,
     pin: remote,
-    place: home === "cloud" ? WHOLE_CLOUD_PLACE : { kind: "computer", whereKey: machineKey, answerKey: machineKey },
+    place: home === "cloud" ? WHOLE_CLOUD_PLACE : { kind: "computer", whereKey: machineKey },
     enabled: on,
   });
   const { reload } = keys;

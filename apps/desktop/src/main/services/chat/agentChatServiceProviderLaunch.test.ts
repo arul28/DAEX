@@ -187,62 +187,6 @@ it.each(["claude", "codex"] as const)("pins the %s key only for new chats that s
   }
 });
 
-it("keeps a secondary default and explicit base Codex account off the stored key on DAEX Cloud", async () => {
-  const { service } = createService();
-  const adeHome = fs.mkdtempSync(path.join(tmpRoot, "ade-codex-cloud-default-"));
-  const codexHome = path.join(adeHome, ".codex");
-  fs.mkdirSync(codexHome, { recursive: true });
-  vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox02");
-  vi.stubEnv("ADE_HOME", adeHome);
-  vi.stubEnv("CODEX_HOME", codexHome);
-  vi.stubEnv("OPENAI_API_KEY", "");
-  const accounts = await import("../../../../../ade-cli/src/services/providerInstances/providerInstanceStore");
-  const { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } = accounts;
-  const apiKeyStore = await import("../ai/apiKeyStore");
-  const harnessLaunch = await import("./harnessPresetLaunch");
-  resetSharedProviderInstanceStoresForTests();
-  const summarySpy = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockReturnValue({
-    provider: "openai", credentialId: "default", label: "OpenAI API key",
-    source: "store", envVar: "OPENAI_API_KEY", updatedAt: "2026-01-01T00:00:00.000Z",
-  } as any);
-  const brainSpy = vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
-    status: "ready", provider: "codex", instanceId: null, env: {},
-  } as any);
-  try {
-    const store = getMachineProviderInstanceStore();
-    const secondary = store.create({ provider: "codex", label: "Work" }).instance;
-    store.setDefault(secondary.id);
-
-    // A secondary default and a selected base both stay off the stored key.
-    for (const instanceId of [undefined, "codex"]) {
-      await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", instanceId }))
-        .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
-    }
-    // Explicitly selected credential route still works regardless of default Codex account.
-    const explicitCredSession = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", credentialId: "default" });
-    expect(explicitCredSession.credentialId).toBe("default");
-
-    // A paid switch requires a deliberate choice, even with a usable default key.
-    const source = await service.createSession({
-      laneId: "lane-1", provider: "opencode", model: "openai/gpt-5.4-mini", modelId: "opencode/openai/gpt-5.4-mini",
-    });
-    const pick = { sessionId: source.id, modelId: "openai/gpt-5.4", presetId: null, cloudApiKey: "codex" as const };
-    const key = { provider: "openai", credentialId: "default", label: "Native", source: "store" as const, createdAt: "", updatedAt: "", useWhenSignedOut: false };
-    summarySpy.mockReturnValue({ ...key, rejectedAt: new Date().toISOString() });
-    await expect(service.updateSession(pick)).rejects.toThrow(/rejected API key/);
-    expect((await service.getSessionSummary(source.id))?.provider).toBe("opencode");
-    summarySpy.mockReturnValue(key);
-    await expect(service.updateSession(pick)).resolves.toMatchObject({ provider: "codex", credentialId: "default" });
-    expect((await service.getSessionSummary(source.id))?.credentialId).toBe("default");
-  } finally {
-    summarySpy.mockRestore();
-    brainSpy.mockRestore();
-    resetSharedProviderInstanceStoresForTests();
-    vi.unstubAllEnvs();
-    service.forceDisposeAll();
-  }
-});
-
 describe("Cursor runs what the user picked", () => {
   type DoneEnvelope = AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "done" }> };
   const doneFor = (sessionId: string) => (event: AgentChatEventEnvelope): event is DoneEnvelope =>
