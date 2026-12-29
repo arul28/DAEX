@@ -26,6 +26,9 @@ type Details = {
   operation?: unknown;
   trigger?: "turn_end" | "turn_error" | "periodic_10m";
   retry?: "initial" | "after_wait";
+  /** Account settings and vault only: pool mode at failure reporting time and likely cause. */
+  runtime_mode?: "primary" | "isolated" | "app_fallback";
+  cause?: "domain_unavailable" | "project_registration" | "connection" | "brain_reply" | "other";
 };
 
 /**

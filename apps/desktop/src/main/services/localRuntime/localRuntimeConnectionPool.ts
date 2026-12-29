@@ -1642,7 +1642,8 @@ export class LocalRuntimeConnectionPool {
       && this.serviceHealthStatus.state !== "error";
   }
 
-  private runtimeMode(): LocalRuntimeStatus["runtimeMode"] {
+  /** Which brain this pool uses now. A plain read: no probe, no status event. */
+  runtimeMode(): LocalRuntimeStatus["runtimeMode"] {
     return this.isolatedModeActive ? "isolated" : this.appFallback ? "app_fallback" : "primary";
   }
 
