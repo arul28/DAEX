@@ -350,9 +350,29 @@ struct WorkSidebarSectionHeader: View {
     }
   }
 
+  // A pinned List header can send a long press to its collapse button when
+  // the context menu lives on the surrounding row. Give both gestures to
+  // the same control and leave the separate PR button independent.
+  @ViewBuilder
+  private func headerButton<Label: View>(@ViewBuilder label: () -> Label) -> some View {
+    if let lane, let laneMenu, group.laneId != nil, !group.isOrphaned {
+      ADEMenu {
+        WorkWakeComputerMenuItem(lane: lane, actions: laneMenu)
+        WorkLaneContextMenuContent(lane: lane, actions: laneMenu, isBlocked: computer.blockedLine != nil)
+      } label: {
+        label()
+      } primaryAction: {
+        onToggle()
+      }
+      .menuStyle(.button)
+    } else {
+      Button(action: onToggle, label: label)
+    }
+  }
+
   private var headerRow: some View {
     HStack(spacing: isQuietRow ? 6 : 8) {
-      Button(action: onToggle) {
+      headerButton {
         HStack(spacing: WorkRootListScreen.workSectionHeaderTitleSpacing) {
           Image(systemName: collapsed ? "chevron.right" : "chevron.down")
             .font(.system(size: isQuietRow ? 8 : 9, weight: .bold))
@@ -509,12 +529,6 @@ struct WorkSidebarSectionHeader: View {
     .padding(.trailing, WorkSessionRow.cardHorizontalPadding(wide: minimal))
     .padding(.vertical, isQuietRow ? 3 : 8)
     .opacity(isQuietRow ? 0.72 : 1)
-    .adeContextMenu {
-      if let lane, let laneMenu, group.laneId != nil, !group.isOrphaned {
-        WorkWakeComputerMenuItem(lane: lane, actions: laneMenu)
-        WorkLaneContextMenuContent(lane: lane, actions: laneMenu, isBlocked: computer.blockedLine != nil)
-      }
-    }
   }
 
   /// Nothing to say when the worktree is clean and level with its base — an
