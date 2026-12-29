@@ -8,7 +8,7 @@
  * machine, but other files have no reader, so without this the draft drops
  * them: a long paste (staged as a text file) vanished on every machine switch.
  *
- * Three sources, both known only to this window:
+ * Three sources, all known only to this window:
  * - `bytes`: the composer read the bytes itself (a paste, a clipboard file, a
  *   file with no path). Kept so they can be saved again on the new machine.
  * - `browser`: the original File, sliced on demand without retaining base64.
@@ -31,7 +31,10 @@ export type DraftAttachmentSource =
 const MAX_BYTES_CHARS = 64 * 1024 * 1024;
 const MAX_ENTRIES = 200;
 
-const sources = new Map<string, DraftAttachmentSource>();
+const sources = new Map<string, { source: DraftAttachmentSource; stagedAt: number }>();
+// Every staged path for one paste or File points at the same object. Count
+// its bytes once, while still bounding the number of paths independently.
+const pathCounts = new Map<DraftAttachmentSource, number>();
 let bytesChars = 0;
 
 function sizeOf(source: DraftAttachmentSource): number {
@@ -39,35 +42,50 @@ function sizeOf(source: DraftAttachmentSource): number {
   return source.kind === "bytes" ? source.data.length : 0;
 }
 
+function dropSource(path: string, source: DraftAttachmentSource): void {
+  sources.delete(path);
+  const remaining = (pathCounts.get(source) ?? 1) - 1;
+  if (remaining) pathCounts.set(source, remaining);
+  else {
+    pathCounts.delete(source);
+    bytesChars -= sizeOf(source);
+  }
+}
+
 export function rememberDraftAttachmentSource(path: string, source: DraftAttachmentSource): void {
   const previous = sources.get(path);
-  if (previous) {
-    bytesChars -= sizeOf(previous);
-    sources.delete(path);
-  }
-  sources.set(path, source);
-  bytesChars += sizeOf(source);
+  if (previous) dropSource(path, previous.source);
+  sources.set(path, { source, stagedAt: Date.now() });
+  const count = pathCounts.get(source) ?? 0;
+  pathCounts.set(source, count + 1);
+  if (!count) bytesChars += sizeOf(source);
   for (const [key, entry] of sources) {
     if ((bytesChars <= MAX_BYTES_CHARS && sources.size <= MAX_ENTRIES) || sources.size <= 1) break;
-    sources.delete(key);
-    bytesChars -= sizeOf(entry);
+    dropSource(key, entry.source);
   }
 }
 
 export function forgetBrowserAttachment(path: string): void {
-  const source = sources.get(path);
-  if (source?.kind !== "browser") return;
-  bytesChars -= sizeOf(source);
-  sources.delete(path);
+  const source = draftAttachmentSource(path);
+  if (source?.kind === "browser") dropSource(path, source);
 }
 
 export function draftAttachmentSource(path: string): DraftAttachmentSource | null {
-  return sources.get(path) ?? null;
+  return sources.get(path)?.source ?? null;
+}
+
+// tempCleanupService can remove staged files after seven days. Leave a day
+// of margin and keep the source for a fresh upload even when the path ages out.
+export function isRecentDraftAttachmentPath(path: string): boolean {
+  const entry = sources.get(path);
+  if (!entry) return false;
+  const age = Date.now() - entry.stagedAt;
+  return age >= 0 && age < 6 * 24 * 60 * 60 * 1000;
 }
 
 /** A pasted-text attachment's line count, for its "Pasted · N lines" chip. */
 export function draftAttachmentPastedLines(path: string): number | null {
-  const source = sources.get(path);
+  const source = draftAttachmentSource(path);
   return source && source.kind !== "local" ? source.pastedLines ?? null : null;
 }
 
@@ -89,10 +107,9 @@ export function rememberAttachmentMachine(path: string, machine: OpenProjectBind
     if (savedOn.size <= MAX_ENTRIES) break;
     savedOn.delete(key);
     // A picture's bytes that no longer name their machine could stand in for another machine's file.
-    const source = sources.get(key);
+    const source = draftAttachmentSource(key);
     if (!source || inferAttachmentType(source.filename) !== "image") continue;
-    sources.delete(key);
-    bytesChars -= sizeOf(source);
+    dropSource(key, source);
   }
 }
 
@@ -185,6 +202,7 @@ export function pruneDraftAttachmentOriginals(keep: ReadonlySet<string>): void {
 
 registerAccountOwnedCache("draftAttachments", () => {
   sources.clear();
+  pathCounts.clear();
   bytesChars = 0;
   savedOn.clear();
   originals.clear();

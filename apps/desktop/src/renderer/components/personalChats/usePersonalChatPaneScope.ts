@@ -15,7 +15,10 @@ import {
 import { getSharedRuntimeCatalog, runtimeCatalogScopeNeedsRefresh } from "../shared/ModelPicker/runtimeCatalogCache";
 import { useRuntimeCatalogVersion } from "../shared/ModelPicker/useRuntimeCatalogVersion";
 import { createPersonalAgentChatApi, personalCallResult, type PersonalChatsBridge } from "./personalAgentChatApi";
-import { callPersonalOn, personalAgentChatApiFor } from "./personalChatMachines";
+import { personalAttachmentBinding } from "./personalAttachmentMachine";
+import { boundMachineIdFor, callPersonalOn, personalAgentChatApiFor } from "./personalChatMachines";
+import { useAppStore } from "../../state/appStore";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { useCloudAccount } from "../../state/cloudAccountStore";
@@ -95,6 +98,11 @@ export function usePersonalChatPaneScope(
   const generationRef = useRef(0);
   const requestSeqRef = useRef(0);
 
+  // The window's machine when none is named (the Browser tab's dock shares the
+  // Chats page's saved draft); a browser with no machine yet has none.
+  const boundMachineId = useAppStore((state) => boundMachineIdFor(state.projectBinding));
+  const attachmentMachineId = machineId ?? (isWebClientMode() ? null : boundMachineId);
+
   const chatScope = useMemo<ChatPaneScope>(() => ({
     kind: "personal",
     agentChat: machineId
@@ -105,13 +113,14 @@ export function usePersonalChatPaneScope(
         }),
     modelCatalogScopeKey: personalCatalogScopeKey,
     machineName,
+    attachmentBinding: attachmentMachineId ? personalAttachmentBinding(attachmentMachineId) : null,
     cloudMachine: machineId ? { machineKey: machineId, targetId: machineId } : null,
     openChatTarget: (sessionId) => (
       machineId
         ? { kind: "route", route: `/bots/chat/${encodeURIComponent(machineId)}/${encodeURIComponent(sessionId)}` }
         : { kind: "route", route: `/bots?chat=${encodeURIComponent(sessionId)}` }
     ),
-  }), [machineId, machineName, personalCatalogScopeKey]);
+  }), [attachmentMachineId, machineId, machineName, personalCatalogScopeKey]);
 
   /** The request id of the pane's own load while it runs; null once it settled. */
   const ownLoadInFlightRef = useRef<number | null>(null);

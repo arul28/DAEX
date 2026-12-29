@@ -4,6 +4,7 @@ import { useAppStore } from "../state/appStore";
 import { effectiveRuntimeBinding } from "./chatMachineRouting";
 import { heldAttachmentImageDataUrl, heldAttachmentMayComeBack, isHeldAttachmentPath } from "../components/chat/heldChatAttachments";
 import { attachmentMachine, draftAttachmentSource } from "../components/chat/draftAttachmentSources";
+import { personalAttachmentReader } from "../components/personalChats/personalAttachmentMachine";
 import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../shared/types/chat";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
 import { captureError } from "../../shared/sentry/capture";
@@ -39,7 +40,7 @@ function imageDataUrlCacheKey(
   },
 ): string {
   const version = options?.version ? `\u0000${options.version}` : "";
-  if (options?.reader) return `chat-reader\u0000${pin?.key ?? "this-computer"}\u0000${path}${version}`;
+  if (options?.reader || personalAttachmentReader(pin)) return `chat-reader\u0000${pin?.key ?? "this-computer"}\u0000${path}${version}`;
   const owner = effectiveRuntimeBinding(pin, useAppStore.getState().projectBinding);
   return `${owner?.key ?? "this-computer"}\u0000${path}${version}`;
 }
@@ -86,7 +87,8 @@ export async function readAttachmentImageDataUrl(
   },
 ): Promise<{ dataUrl: string }> {
   if (isHeldAttachmentPath(path)) return heldAttachmentImageDataUrl(path);
-  const reader = options?.reader;
+  // A personal chat's file is read where it is, also while the chat that shows it runs on another machine.
+  const reader = personalAttachmentReader(pin) ?? options?.reader;
   const key = imageDataUrlCacheKey(path, pin, options);
   // A path with a version is rewritten in place, so bytes kept from before may
   // be old. Bytes saved on one machine never stand in for the same path on another.

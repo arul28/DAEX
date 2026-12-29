@@ -36,7 +36,7 @@ import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import { openProjectCopy } from "./AddProjectForm";
 import { refreshAccountProjectList } from "../../state/accountProjectListClient";
 import { useAddProjectRequest, type AddProjectIntent, type AddProjectRequest } from "../../state/addProjectRequest";
-import { useAppStore } from "../../state/appStore";
+import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { ChatSceneBackdrop } from "../personalChats/ChatSceneBackdrop";
@@ -53,6 +53,7 @@ import {
 } from "../app/projectTabGrouping";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
+import type { FederatedWebAdapter } from "../../webclient/adapter/federated";
 import { webRecentProjects } from "../../webclient/workspace/webWorkspaceModel";
 import { ProjectsCard } from "./ProjectWelcomeProjectsCard";
 import { SamplePrompts, samplePromptsShownFor } from "../home/SamplePrompts";
@@ -396,12 +397,19 @@ export function ProjectWelcomePage() {
       ?? null;
   }, [ownWebMachines, workspace?.snapshot.lastActiveMachineKey]);
 
+  const webAdapter = webMode ? workspace?.adapter ?? null : null;
+  const webProjectBound = webAdapter?.getActiveBinding() != null;
+  const enteredAdapterRef = useRef<FederatedWebAdapter | null>(null);
   useEffect(() => {
-    if (!webMode || !workspace) return;
+    const entering = enteredAdapterRef.current !== webAdapter;
+    enteredAdapterRef.current = webAdapter;
     // Point the federated adapter back at its machine-less fallback while the
     // welcome surface is up, unless a project tab is still bound behind it.
-    if (!workspace.adapter.getActiveBinding()) workspace.adapter.activateHub();
-  }, [webMode, workspace]);
+    // Not on every workspace snapshot: that would cancel the Chats machine
+    // this page itself is opening, which also ends the project's binding.
+    if (!webAdapter || webProjectBound) return;
+    if (entering || !webAdapter.getDisplayedTargetId()) webAdapter.activateHub({ passive: true });
+  }, [webAdapter, webProjectBound]);
 
   // One source: the account's projects decide the rows and the count, on
   // every client; a project with no computer online opens as its repository
@@ -433,39 +441,48 @@ export function ProjectWelcomePage() {
 
   // Selecting anything on the hosted client connects its machine first — a
   // machine the account can reach is never a dead end (bug-ledger C2d).
+  const webOpenRef = useRef(0);
   const openWebProject = useCallback(
-    (machineKey: string, projectId: string, rowKey: string, onUnreachable?: () => boolean) => {
+    (machineKey: string, projectId: string, rowKey: string, onUnreachable: () => boolean, existingTab = false) => {
       if (!workspace) return;
-      const machine = webMachineByKey.get(machineKey);
+      const machine = existingTab ? undefined : webMachineByKey.get(machineKey);
       setRowError(null);
       const accountMachineKey = machine?.accountMachine?.machineKey ?? machineKey;
       const restingCloud = Boolean(machine && isRestingAdeCloudMachine(accountMachineKey, machine.status === "offline"));
-      if (!machine || restingCloud) {
-        // The row of an open tab or a resting DAEX Cloud computer opens through
-        // `switchRemoteProject` -> resting account-answered tab, never waking it.
-        void (async () => {
-          try {
-            const opened = await switchRemoteProject(machineKey, projectId);
-            if (isOpenBinding(opened)) navigate(workspace.consumePendingProjectPath() ?? "/work");
-          } catch (error) {
-            if (onUnreachable?.()) return;
-            setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that project.`));
-          }
-        })();
-        return;
-      }
-      setOpeningRowKey(rowKey);
+      // A second row can win before either connection has reached the adapter.
+      const request = ++webOpenRef.current;
+      const address = window.location.href;
+      const { adapter } = workspace;
+      const direct = machine && !restingCloud;
+      // The new row wins at the click, even if its machine needs a long dial.
+      // Only the subsequent project open may make that machine active.
+      if (direct) adapter.ade.remoteRuntime.cancelOpen?.();
+      let stillSelected = adapter.captureNavigation();
+      const current = () => request === webOpenRef.current && window.location.href === address && stillSelected();
+      const choice = { isCurrent: () => Boolean(pageRef.current) && current() };
+      setOpeningRowKey(direct || existingTab ? rowKey : null);
       void (async () => {
         try {
-          const targetId = await workspace.connectMachineEntry(machine);
-          await workspace.adapter.openProject(targetId, projectId);
+          // Existing tabs and resting cloud computers open through the store
+          // so the repository can open without waking a computer.
+          const targetId = direct ? await workspace.connectMachineEntry(machine, choice) : machineKey;
+          // Leaving Home can keep the same URL. Check the page only before
+          // opening, since a successful open itself can unmount Home.
+          if (!pageRef.current || !current()) return;
+          const opening = direct ? adapter.openProject(targetId, projectId) : switchRemoteProject(targetId, projectId);
+          // Starting the open itself advances the adapter's selection.
+          stillSelected = adapter.captureNavigation();
+          const opened = await opening;
+          if (!current() || adapter.getActiveBinding()?.key !== opened.key || (!direct && !isOpenBinding(opened))) return;
           navigate(workspace.consumePendingProjectPath() ?? "/work");
         } catch (error) {
+          if (!pageRef.current || !current() || isSupersededRemoteOpenError(error)) return;
           // An account row whose computer did not answer opens with no machine.
-          if (onUnreachable?.()) return;
+          if (onUnreachable()) return;
           setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that project.`));
         } finally {
-          setOpeningRowKey((current) => (current === rowKey ? null : current));
+          if (direct) workspace.manager.endChoice(choice);
+          if (request === webOpenRef.current) setOpeningRowKey(null);
         }
       })();
     },
@@ -518,14 +535,14 @@ export function ProjectWelcomePage() {
 
   const openWebChats = useCallback(() => {
     if (!workspace || !activeWebMachine) return;
+    ++webOpenRef.current;
+    setOpeningRowKey(null);
     setRowError(null);
     // No row chrome to drive: this button is not a recents row, and marking its
     // machine busy is what used to spin every card that machine happened to own.
     void (async () => {
       try {
-        const targetId = await workspace.connectMachineEntry(activeWebMachine);
-        await workspace.adapter.activateChats(targetId);
-        navigate("/bots");
+        if (await workspace.adapter.activateChats((choice) => workspace.connectMachineEntry(activeWebMachine, choice))) navigate("/bots");
       } catch (error) {
         setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open the chats.`));
       }
@@ -546,20 +563,7 @@ export function ProjectWelcomePage() {
           && !webMachines.some((machine) => machine.session?.targetId === binding.targetId && machine.session.state === "live")
         ));
         if (unreachableTab) {
-          const rowKey = recentKey(rp);
-          setOpeningRowKey(rowKey);
-          void switchRemoteProject(unreachableTab.targetId, unreachableTab.projectId).then(
-            (opened) => {
-              // A later choice can supersede this open. The open can land on
-              // the repository's ADE Cloud tab, so it checks what it returned.
-              if (isOpenBinding(opened)) {
-                navigate(workspace?.consumePendingProjectPath() ?? "/work");
-              }
-            },
-            (error: unknown) => {
-              if (!openNoMachineTab(rp)) setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that project.`));
-            },
-          ).finally(() => setOpeningRowKey((current) => (current === rowKey ? null : current)));
+          openWebProject(unreachableTab.targetId, unreachableTab.projectId, recentKey(rp), () => openNoMachineTab(rp), true);
           return;
         }
         const targetId = rp.remote.targetId;
@@ -574,6 +578,8 @@ export function ProjectWelcomePage() {
             openWebProject(machine.key, rp.remote.projectId, recentKey(rp), () => openNoMachineTab(rp));
             return;
           }
+          ++webOpenRef.current;
+          setOpeningRowKey(null);
           if (!openNoMachineTab(rp)) setRowError("No computer with this project is online.");
           return;
         }
@@ -632,12 +638,10 @@ export function ProjectWelcomePage() {
       openWebProject,
       project?.rootPath,
       switchProjectToPath,
-      navigate,
       switchRemoteProject,
       webMachineByAccountKey,
       webMachines,
       webMode,
-      workspace,
     ],
   );
 

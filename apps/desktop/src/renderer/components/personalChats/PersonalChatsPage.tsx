@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatBrowserTabMentionToken } from "../../../shared/browserTabMention";
 import {
   AppWindow,
@@ -139,6 +139,7 @@ export function PersonalChatsPage({
     draftOptionId,
     draftMachineId,
     selectDraft,
+    draftSwitchingTo,
     boundMachineId,
   } = usePersonalChatMachines();
   // The Browser tab's docked chat names its machine this way.
@@ -214,14 +215,28 @@ export function PersonalChatsPage({
   const selectedTarget = selectedId ? parseMachineScopedId(selectedId) : null;
   const selectedSessionId = selectedTarget?.id ?? null;
   const paneMachineId = selectedTarget?.machineId ?? draftMachineId;
-  const paneMachineIdRef = useRef(paneMachineId);
-  paneMachineIdRef.current = paneMachineId;
   const paneTargetKey = paneMachineId ? personalChatsMachineTargetKey(paneMachineId) : "web:pending";
   const { chatScope, catalog, availableModelIds, providerUnavailable } = usePersonalChatPaneScope(paneTargetKey, {
     machineId: paneMachineId,
     machineName: machines.find((machine) => machine.id === paneMachineId)?.name ?? null,
     onError: setError,
   });
+  // The pane's key. An idle draft stays mounted when its machine changes, so an
+  // upload on its way ends in it and its files are copied to the new machine
+  // (`useDraftAttachmentTransfer`). A first message on its way stays with the
+  // machine it was sent to: the next machine gets a new pane.
+  const [paneIdentity, setPaneIdentity] = useState({ targetKey: paneTargetKey, generation: paneGeneration, hasContent, serial: 0 });
+  let paneSerial = paneIdentity.serial;
+  if (paneIdentity.targetKey !== paneTargetKey || paneIdentity.generation !== paneGeneration || paneIdentity.hasContent !== hasContent) {
+    // The shell replaces the entire pane when it shows other content. Its
+    // earlier first-send callback must not select a chat after returning.
+    const stays = !hasContent && !paneIdentity.hasContent && paneIdentity.generation === paneGeneration
+      && selectedId == null && !composerRef.current?.isSendingDraft();
+    if (!stays) paneSerial += 1;
+    setPaneIdentity({ targetKey: paneTargetKey, generation: paneGeneration, hasContent, serial: paneSerial });
+  }
+  const paneSerialRef = useRef(paneSerial);
+  useLayoutEffect(() => { paneSerialRef.current = paneSerial; }, [paneSerial]);
   // Take over and hand back of the browser this window shows for a chat run here.
   const holdChatId = paneMachineId === THIS_MACHINE_ID && !isWebClientMode() ? selectedSessionId : null;
   useToolHoldFeed(holdChatId, null, toolPanel === "browser");
@@ -354,15 +369,18 @@ export function PersonalChatsPage({
   }, [openChatKey]);
 
   const handleSessionCreated = useCallback((session: AgentChatSession) => {
-    // Same pane, now locked to the chat its first message created.
-    const machineId = paneMachineIdRef.current;
-    if (!machineId) return;
-    const rowId = machineScopedId(machineId, session.id);
+    // Same pane, now locked to the chat its first message created. The machine
+    // is the one this pane sends to: a create that ends after another machine
+    // was picked still names its own.
+    if (!paneMachineId) return;
+    void refreshMachine(paneMachineId);
+    // The person went on to another machine or chat: it is in the list, and what they see stays.
+    if (paneSerialRef.current !== paneSerial) return;
+    const rowId = machineScopedId(paneMachineId, session.id);
     restorePendingRef.current = false;
     rememberLastOpenChat(LAST_OPEN_SCOPE, rowId);
     setSelectedId(rowId);
-    void refreshMachine(machineId);
-  }, [refreshMachine]);
+  }, [paneMachineId, paneSerial, refreshMachine]);
 
   // Pins belong to the account (`bots.pins`), so a chat is named by its
   // machine's account key, the same on every machine and on the phone. A
@@ -650,13 +668,14 @@ export function PersonalChatsPage({
         ) : null}
         <div className="relative flex min-h-0 flex-1">
           <div className="min-w-0 flex-1">
-            {loading && selectedId == null && catalog == null ? (
+            {/* A pane already here holds the draft: it stays while another machine loads. */}
+            {loading && selectedId == null && catalog == null && !composerRef.current ? (
               <div className="flex h-full items-center justify-center"><SpinnerGap size={22} className="animate-spin text-muted-fg/35" /></div>
             ) : (
               <React.Suspense fallback={<div className="flex h-full items-center justify-center"><SpinnerGap size={22} className="animate-spin text-muted-fg/35" /></div>}>
               <ChatHostContext.Provider value={chatHost}>
               <AgentChatPane
-                key={`${paneTargetKey}:${paneGeneration}`}
+                key={paneSerial}
                 laneId={null}
                 chatScope={chatScope}
                 lockSessionId={selectedSessionId}
@@ -665,6 +684,10 @@ export function PersonalChatsPage({
                 latestPersonalSession={latestPersonalSession}
                 availableModelIdsOverride={availableModelIds}
                 onSessionCreated={handleSessionCreated}
+                // An open chat goes to its own machine, whatever is picked for a new one.
+                sendBlockedReason={selectedSessionId ? null : draftSwitchingTo
+                  ? `Connecting to ${draftSwitchingTo}…`
+                  : paneMachineId ? null : "Connect to a computer before sending."}
                 composerHandleRef={composerRef}
                 emptyStateAccessory={(
                   <div className="flex flex-col items-center gap-2">
@@ -676,13 +699,17 @@ export function PersonalChatsPage({
                       machines={draftOptions}
                       selectedMachineId={draftOptionId}
                       onChange={(optionId) => {
-                        if (optionId === draftOptionId) return;
                         setError(null);
-                        void selectDraft(optionId).then(setError);
+                        // Only a failure is written: a pick that a newer one
+                        // replaced must not clear the newer one's error.
+                        void selectDraft(optionId).then((message) => { if (message) setError(message); });
                       }}
                       tooltipLabel="Where it runs"
                       showWhenSingle
                     />
+                    {draftSwitchingTo ? (
+                      <p role="status" className="font-sans text-[11px] text-muted-fg/60">Connecting to {draftSwitchingTo}…</p>
+                    ) : null}
                     {providerUnavailable ? null : <SuggestionChips prompts={CHAT_SUGGESTIONS} onSelect={setComposerDraft} />}
                   </div>
                 )}

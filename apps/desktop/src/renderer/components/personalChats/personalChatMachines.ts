@@ -101,8 +101,13 @@ export type PersonalChatMachinesState = {
   draftOptionId: string;
   /** The machine a new chat is created on, or null while none is reachable. */
   draftMachineId: string | null;
-  /** Resolves to an error message, or null when the pick landed. */
+  /** Resolves to an error message, or null when the pick landed or a newer one replaced it. */
   selectDraft: (optionId: string) => Promise<string | null>;
+  /**
+   * The name of the picked machine while it connects (web only). `draftMachineId`
+   * is still the previous machine then, so a draft must not be sent.
+   */
+  draftSwitchingTo: string | null;
   /** The machine the window is bound to: the Browser tab's docked chat lives there. */
   boundMachineId: string | null;
 };
@@ -125,7 +130,7 @@ function storeDraftMachine(machineId: string): void {
   }
 }
 
-function boundMachineIdFor(binding: OpenProjectBinding | null | undefined): string {
+export function boundMachineIdFor(binding: OpenProjectBinding | null | undefined): string {
   return binding?.kind === "remote" ? binding.targetId : THIS_MACHINE_ID;
 }
 
@@ -170,9 +175,10 @@ export function usePersonalChatMachines(): PersonalChatMachinesState {
         machines,
         settled: true,
         draftOptions: webMachines.options,
-        draftOptionId: webMachines.machineId ?? "",
+        draftOptionId: webMachines.switchingTo?.id ?? webMachines.machineId ?? "",
         draftMachineId: webMachines.targetId,
         selectDraft: webMachines.select,
+        draftSwitchingTo: webMachines.switchingTo?.name ?? null,
         boundMachineId: webMachines.targetId,
       };
     }
@@ -186,6 +192,7 @@ export function usePersonalChatMachines(): PersonalChatMachinesState {
       draftOptionId: draftMachineId,
       draftMachineId,
       selectDraft: selectDesktopDraft,
+      draftSwitchingTo: null,
       boundMachineId: boundMachineIdFor(projectBinding),
     };
   }, [desktopMachines, loaded, projectBinding, selectDesktopDraft, snapshot, storedDraft, webMachines]);

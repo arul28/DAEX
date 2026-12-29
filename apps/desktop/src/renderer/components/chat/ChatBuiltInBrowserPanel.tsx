@@ -160,7 +160,9 @@ import { isInParkedSurface, observeSurfaceUnparked } from "../../lib/parkedSurfa
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useTicker } from "../../lib/ticker";
-import { chatApiPin, requireChatPin, withChatPin } from "./chatMachinePin";
+import { chatAttachmentPin, requireChatPin, withChatPin } from "./chatMachinePin";
+import { attachmentMachine, rememberAttachmentMachine } from "./draftAttachmentSources";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { BRAND } from "../../../shared/brand";
 import { isBotsScopePin } from "../../../shared/botScreen";
 
@@ -241,7 +243,7 @@ type ChatBuiltInBrowserPanelProps = {
   /** Override project tab routing. `null` selects the personal-chat tab collection. */
   projectRootOverride?: string | null;
   onAddContext?: (item: BuiltInBrowserContextItem) => void;
-  onAddAttachment?: (attachment: AgentChatFileRef) => void;
+  onAddAttachment?: (attachment: AgentChatFileRef) => boolean | void;
   onInsertDraft?: (text: string) => void;
   /** "Attach to chat" on a tab. Absent where there is no chat to attach to. */
   onAttachTab?: (tab: BrowserTabMentionTarget) => void;
@@ -389,7 +391,8 @@ export function ChatBuiltInBrowserPanel({
   // chat's own, not the active project's.
   const agentChatApi = useAgentChatApi();
   // A personal or shared chat's adapter is bound to its machine; see `chatApiPin`.
-  const boundPane = useChatPaneScope() != null;
+  const chatPaneScope = useChatPaneScope();
+  const boundPane = chatPaneScope != null;
   // Also rendered from the Work sidebar and the personal-chats page, so the
   // scope is derived from the pin this panel is handed.
   const chatScope = useChatRuntimeScopeForPin(runtimePin, null);
@@ -930,6 +933,19 @@ export function ChatBuiltInBrowserPanel({
     });
   }, [activeTab?.id, applyStatus, certificateProblem]);
 
+  // The panel can outlive the pane it was capturing for, including a
+  // switch away and back while the old machine is saving a screenshot.
+  const captureScope = useMemo(() => ({
+    sessionId,
+    attachmentOwner: chatPaneScope?.attachmentBinding?.key,
+    runtime: runtimePin?.key,
+  }), [sessionId, chatPaneScope?.attachmentBinding?.key, runtimePin?.key]);
+  const activeCaptureScope = useRef<typeof captureScope | null>(null);
+  useLayoutEffect(() => {
+    activeCaptureScope.current = captureScope;
+    return () => { activeCaptureScope.current = null; };
+  }, [captureScope]);
+
   const attachBrowserContextItem = useCallback(async (
     item: BuiltInBrowserContextItem,
     options: { force?: boolean; auto?: boolean; label?: string } = {},
@@ -937,17 +953,24 @@ export function ChatBuiltInBrowserPanel({
     if (!onAddContext) throw new Error("Context insertion is not available in this panel.");
     if (!options.force && autoAttachedContextIdsRef.current.has(item.id)) return null;
 
+    if (activeCaptureScope.current !== captureScope) return null;
+    const account = accountReadStamp();
     let attachmentPath = typeof item.metadata?.attachmentPath === "string" ? item.metadata.attachmentPath : null;
+    const savedOn = attachmentPath && attachmentMachine(attachmentPath);
+    if (savedOn && chatPaneScope?.attachmentBinding && savedOn.key !== chatPaneScope.attachmentBinding.key) return null;
     const screenshotDataUrl = item.screenshotDataUrl ?? null;
     if (screenshotDataUrl && !attachmentPath && onAddAttachment) {
       try {
         const saved = await agentChatApi.saveTempAttachment({
           data: stripDataUrlPrefix(screenshotDataUrl),
           filename: item.kind === "built_in_browser_capture" ? "built-in-browser-capture.png" : "built-in-browser-selection.png",
-        }, requireChatPin(chatApiPin(runtimePin, boundPane)));
+        }, requireChatPin(chatAttachmentPin(runtimePin, chatPaneScope)));
+        if (activeCaptureScope.current !== captureScope || !isAccountReadCurrent(account)) return null;
         attachmentPath = saved.path;
-        onAddAttachment({ path: saved.path, type: inferAttachmentType(saved.path, "image/png") });
+        rememberAttachmentMachine(saved.path, chatPaneScope?.attachmentBinding);
+        if (onAddAttachment({ path: saved.path, type: inferAttachmentType(saved.path, "image/png") }) === false) return null;
       } catch (error) {
+        if (activeCaptureScope.current !== captureScope || !isAccountReadCurrent(account)) return null;
         setMessage({ tone: "error", text: `Could not save browser context screenshot: ${errorMessage(error)}` });
       }
     }
@@ -980,7 +1003,7 @@ export function ChatBuiltInBrowserPanel({
     }
     setMessage({ tone: "info", text: messageText });
     return contextItem;
-  }, [agentChatApi, boundPane, onAddAttachment, onAddContext, runtimePin, sessionId]);
+  }, [agentChatApi, captureScope, chatPaneScope, onAddAttachment, onAddContext, runtimePin, sessionId]);
 
   /**
    * Capture the frame the underlay paints, without touching the UI.
@@ -1335,6 +1358,14 @@ export function ChatBuiltInBrowserPanel({
     setCaptureSelection(null);
     window.requestAnimationFrame(() => reportBounds());
   }, [reportBounds]);
+
+  // A crop already on screen belongs to the machine that captured its pixels.
+  const previousCaptureScope = useRef(captureScope);
+  useLayoutEffect(() => {
+    if (previousCaptureScope.current === captureScope) return;
+    previousCaptureScope.current = captureScope;
+    if (captureModeRef.current) restoreLiveBrowserView();
+  }, [captureScope, restoreLiveBrowserView]);
 
   /*
    * There is deliberately no "open Google when the pane is empty" effect.
@@ -1718,7 +1749,9 @@ export function ChatBuiltInBrowserPanel({
         return;
       }
       const api = requireBrowserApi();
+      const account = accountReadStamp();
       const result = await api.captureScreenshot(browserScope, runtimePinRef.current);
+      if (activeCaptureScope.current !== captureScope || !isAccountReadCurrent(account)) return;
       const screenshot = normalizeScreenshot(result, statusRef.current);
       if (!screenshot) throw new Error("Browser screenshot capture did not return an image.");
       if (!(screenshot.dataUrl ?? screenshot.screenshotDataUrl) || !screenshot.width || !screenshot.height) {
@@ -1729,14 +1762,18 @@ export function ChatBuiltInBrowserPanel({
       setCaptureBase(screenshot);
       setCaptureSelection(null);
       await hideNativeBrowserView();
+      if (activeCaptureScope.current !== captureScope || !isAccountReadCurrent(account)) return;
       setMessage({ tone: "info", text: "Drag a browser region to attach the screenshot crop and nearby page context." });
     });
-  }, [browserScope, hideNativeBrowserView, onAddContext, restoreLiveBrowserView, runBusy]);
+  }, [browserScope, captureScope, hideNativeBrowserView, onAddContext, restoreLiveBrowserView, runBusy]);
 
   const addBrowserCaptureContext = useCallback(async (frame: BrowserFrame) => {
     if (!captureBase) return;
     if (!onAddContext) throw new Error("Context insertion is not available in this panel.");
+    const account = accountReadStamp();
+    const current = () => activeCaptureScope.current === captureScope && isAccountReadCurrent(account);
     const crop = await cropBrowserScreenshot(captureBase, frame);
+    if (!current()) return;
     if (!crop) throw new Error("Could not crop browser screenshot.");
 
     let attachmentPath: string | null = null;
@@ -1744,9 +1781,9 @@ export function ChatBuiltInBrowserPanel({
       const saved = await agentChatApi.saveTempAttachment({
         data: stripDataUrlPrefix(crop.dataUrl),
         filename: "built-in-browser-capture.png",
-      }, requireChatPin(chatApiPin(runtimePin, boundPane)));
+      }, requireChatPin(chatAttachmentPin(runtimePin, chatPaneScope)));
+      if (!current()) return;
       attachmentPath = saved.path;
-      onAddAttachment({ path: saved.path, type: inferAttachmentType(saved.path, "image/png") });
     }
 
     const centerX = frame.x + frame.width / 2;
@@ -1827,12 +1864,19 @@ export function ChatBuiltInBrowserPanel({
       selectedAt: new Date().toISOString(),
     };
 
+    if (!current()) return;
+    // Publish both together. A machine switch during selectPoint must not
+    // leave an unlinked crop in the new draft.
+    if (attachmentPath && onAddAttachment) {
+      rememberAttachmentMachine(attachmentPath, chatPaneScope?.attachmentBinding);
+      if (onAddAttachment({ path: attachmentPath, type: inferAttachmentType(attachmentPath, "image/png") }) === false) return;
+    }
     await attachBrowserContextItem(contextItem, {
       force: true,
       label: domItem ? "Browser capture + DOM attached." : "Browser capture attached.",
     });
     restoreLiveBrowserView();
-  }, [agentChatApi, attachBrowserContextItem, boundPane, captureBase, onAddAttachment, onAddContext, restoreLiveBrowserView, runtimePin, sessionId, withBrowserScope]);
+  }, [agentChatApi, attachBrowserContextItem, chatPaneScope, captureBase, captureScope, onAddAttachment, onAddContext, restoreLiveBrowserView, runtimePin, sessionId, withBrowserScope]);
 
   const handleBrowserCapturePointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
     if (!captureImageDataUrl || !captureBase?.width || !captureBase.height) return;

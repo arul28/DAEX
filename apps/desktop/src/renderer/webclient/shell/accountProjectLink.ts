@@ -5,7 +5,7 @@ import {
   type DeeplinkTarget,
 } from "../../../shared/deeplinks";
 import { resolveAccountProjectLink, type AccountProjectListResult } from "../../../shared/accountProject";
-import type { OwnedLinkFailure } from "./ownedLinkResolution";
+import { projectDirectoryUnavailable, type OwnedLinkFailure } from "./ownedLinkResolution";
 import { BRAND } from "../../../shared/brand";
 
 // Loaded only for a link that names an account project, so a plain start of
@@ -30,8 +30,14 @@ export function accountProjectLinkStep(
   onlineMachineKeys: readonly string[],
 ): AccountProjectLinkStep {
   const id = accountProjectIdOfTarget(target);
-  if (!id || list.state !== "ready" || !deeplinkTargetTakesOwnership(target)) return { kind: "go", target };
+  if (!id || !deeplinkTargetTakesOwnership(target)) return { kind: "go", target };
   const owner = ownershipOfTarget(target);
+  // Only an explicit machine and checkout can route without the account.
+  // Keep an account-only link pending until the directory can answer.
+  if (list.state !== "ready") {
+    if (owner) return { kind: "go", target };
+    return { kind: "stop", noCopy: null, failure: projectDirectoryUnavailable };
+  }
   const online = new Set(onlineMachineKeys);
   const resolved = resolveAccountProjectLink(id, owner, list, onlineMachineKeys, (key) => online.has(key));
   switch (resolved.kind) {
