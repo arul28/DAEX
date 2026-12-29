@@ -2616,6 +2616,7 @@ import {
   foldLegacyCursorFastConfigValue,
   legacyPermissionModeToCursorModeId,
 } from "../../../shared/cursorModes";
+import { markProviderApiKeyRejected, type ProviderKeyGuard } from "../ai/accountProviderKeys";
 import { providerKeyEligible, providerKeyErrorName } from "../../../shared/types/apiCredentials";
 import { apiKeyGeneration, getApiCredentialSummary, getApiKey } from "../ai/apiKeyStore";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
@@ -17327,6 +17328,26 @@ export function createAgentChatService(args: {
     return reasoningSettingsFromTarget(target);
   };
 
+  // Associate a rejection with the exact runtime that received the key. A
+  // delayed failure must never invalidate its replacement or another login.
+  const runtimeKeys = new WeakMap<CodexRuntime | ClaudeRuntime, ProviderKeyGuard>();
+  const isInvalidCodexKey = (text: string) => /\binvalid_api_key\b|\bincorrect api key provided\b/i.test(text);
+  const captureRuntimeKey = (managed: ManagedChatSession): ProviderKeyGuard | null => {
+    const { provider, presetId, credentialId } = managed.session;
+    if (presetId || credentialId !== DEFAULT_API_CREDENTIAL_ID || !isProviderInstanceProvider(provider)) return null;
+    const vendor = provider === "claude" ? "anthropic" : "openai";
+    const key = getApiCredentialSummary(vendor, credentialId);
+    return key?.source === "store" && !key.baseUrl && key.keyVersion
+      ? { provider: vendor, credentialId, expectedKeyVersion: key.keyVersion } : null;
+  };
+  const rejectRuntimeKey = (runtime: CodexRuntime | ClaudeRuntime, reason: "authentication_error" | "invalid_api_key") => {
+    const guard = runtimeKeys.get(runtime);
+    if (!guard) return;
+    void markProviderApiKeyRejected({ ...guard, reason }).catch(() => {
+      logger.warn("agent_chat.api_key_rejection_not_saved", { provider: guard.provider });
+    });
+  };
+
   const resolveSessionLaunchPlan = (managed: ManagedChatSession): HarnessPresetLaunchPlan | null => {
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
@@ -17651,6 +17672,9 @@ export function createAgentChatService(args: {
   };
 
   const nativeKeyRefusal = (provider: "claude" | "codex"): string | null => {
+    const key = getApiCredentialSummary(provider === "claude" ? "anthropic" : "openai", DEFAULT_API_CREDENTIAL_ID);
+    if (key?.rejectedAt) return "Test or replace the rejected API key before using it.";
+    if (key?.source !== "store" || key.baseUrl) return "The selected API key is unavailable on this computer.";
     const plan = resolveLaunchBrain({ provider, credentialId: DEFAULT_API_CREDENTIAL_ID }, { writeConfig: false });
     return plan?.status === "ready" && plan.provider === provider && !plan.instanceId
       && (provider !== "claude" || !hasClaudeOAuthToken(plan.env))
@@ -47763,6 +47787,7 @@ export function createAgentChatService(args: {
               });
               continue;
             }
+            if (retryMsg.error_status === 401 || error === "authentication_failed") rejectRuntimeKey(runtime, "authentication_error");
             failClaudeTurnUnauthenticated();
           }
           emitClaudeApiRetry(managed, retryMsg, turnId);
@@ -48533,6 +48558,7 @@ export function createAgentChatService(args: {
           // error="authentication_failed" (its text otherwise renders as a plain
           // bubble with no recovery affordance). Fast-fail into the re-login card.
           if (assistantMsg.error === "authentication_failed") {
+            rejectRuntimeKey(runtime, "authentication_error");
             failClaudeTurnUnauthenticated();
           }
           if (isClaudeSyntheticImageErrorMessage(assistantMsg)) continue;
@@ -61595,6 +61621,9 @@ export function createAgentChatService(args: {
       if (runtime.emittedErrorKeys.has(semanticKey)) return;
       rememberBoundedId(runtime.emittedErrorKeys, semanticKey, 512);
     }
+    if (isInvalidCodexKey(message + " " + (detail ?? ""))) {
+      rejectRuntimeKey(runtime, "invalid_api_key");
+    }
     // OpenAI's exact per-model "needs a newer Codex" refusal (only errors, never
     // assistant text). Mid-turn: a notice, never a resend.
     const versionRejection = detectCodexVersionRejection({
@@ -62787,7 +62816,7 @@ export function createAgentChatService(args: {
           type: "activity",
           activity: "working",
           providerRetry: true,
-          detail: formatProviderRetryActivityDetail({
+          detail: isInvalidCodexKey(classificationText) ? "API key rejected · Codex is retrying" : formatProviderRetryActivityDetail({
             provider: "codex",
             attempt: numberOrNull(params.attempt ?? params.retryAttempt ?? params.retry_attempt),
             maxAttempts: numberOrNull(params.maxRetries ?? params.max_retries),
@@ -63490,6 +63519,7 @@ export function createAgentChatService(args: {
       path: getPathEnvValue(process.env) ?? "",
     });
     const spawnEnv = buildAgentRuntimeEnv(managed);
+    const runtimeKey = captureRuntimeKey(managed);
     let codexExecutable: string;
     let codexResolution: CodexExecutableResolution;
     try {
@@ -63789,6 +63819,7 @@ export function createAgentChatService(args: {
         );
       }
     };
+    if (runtimeKey) runtimeKeys.set(runtime, runtimeKey);
     codexLaunchByRuntime.set(runtime, { resolution: codexResolution, env: spawnEnv });
 
     function handleCodexResponse(payload: JsonRpcEnvelope): void {
@@ -65590,6 +65621,9 @@ export function createAgentChatService(args: {
     // The preset decides the model id and the built-in agent pins. Its env is
     // already inside `buildAgentRuntimeEnv`; what is read here is the rest.
     const claudePresetPlan = resolveSessionLaunchPlan(managed);
+    const runtimeKey = captureRuntimeKey(managed);
+    if (runtimeKey) runtimeKeys.set(runtime, runtimeKey);
+    else runtimeKeys.delete(runtime);
     const claudeEnv: NodeJS.ProcessEnv = {
       ...buildAgentRuntimeEnv(managed),
       // Claude Code has changed these defaults between public builds. ADE owns
@@ -111501,6 +111535,13 @@ export function createAgentChatService(args: {
       ? foldedCursorFast.configValues ?? null
       : requestedCursorConfigValuesArg;
     const managed = ensureManagedSession(sessionId);
+    if (update.cloudApiKey !== undefined) {
+      if (!isAdeCloudComputer() || !modelId || requestedPresetIdArg !== null || runtimeActor?.kind === "agent"
+        || isUnattendedSession(managed.session) || !isProviderInstanceProvider(update.cloudApiKey)) {
+        throw new AdeExpectedError("Select an API key for a regular Cloud chat and model.", "user");
+      }
+      policy = { ...policy, credentialId: DEFAULT_API_CREDENTIAL_ID };
+    }
     const updateNumber = policy.updateNumber ?? ++sessionUpdates;
     const newest = newestUpdateOf.get(managed) ?? { model: 0, access: { update: 0, to: "" }, fields: new Map() };
     newestUpdateOf.set(managed, newest);
@@ -111683,7 +111724,10 @@ export function createAgentChatService(args: {
       // Check the destination while the source is intact, inside the same
       // concurrency guards as model discovery.
       const target = requestedModel.nextProvider;
-      if (managed.session.identityKey === "cto" && policy.credentialId === DEFAULT_API_CREDENTIAL_ID && isProviderInstanceProvider(target)) {
+      if (update.cloudApiKey && target !== update.cloudApiKey) {
+        throw new AdeExpectedError("The model changed. Select its API key again.", "user");
+      }
+      if ((managed.session.identityKey === "cto" || update.cloudApiKey) && policy.credentialId === DEFAULT_API_CREDENTIAL_ID && isProviderInstanceProvider(target)) {
         const refusal = nativeKeyRefusal(target);
         if (refusal) throw new AdeExpectedError(refusal, "user");
       }
@@ -112045,6 +112089,7 @@ export function createAgentChatService(args: {
         };
       }
 
+      if (restoredCredentialId && !managed.session.presetId) delete managed.session.instanceId;
       const previousCodexRuntime = managed.runtime?.kind === "codex" ? managed.runtime : null;
       // A preset or stored API key brings its own endpoint and environment, so
       // moving onto or off one needs a new process, never an in-place model change.

@@ -2,7 +2,7 @@ import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { openExternalUrl } from "../../lib/openExternal";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { providerColor } from "../usage/providerColors";
-import { AppleLogo, ArrowsLeftRight, ArrowSquareOut, CaretDown, Info, Laptop, Question, SlidersHorizontal, TerminalWindow, Warning } from "@phosphor-icons/react";
+import { AppleLogo, ArrowsLeftRight, ArrowSquareOut, CaretDown, Info, Key, Laptop, Question, SlidersHorizontal, TerminalWindow, Warning } from "@phosphor-icons/react";
 import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
 import { useSponsoredCardOnScreen } from "./sponsored/sponsoredOnScreen";
 import * as Popover from "@radix-ui/react-popover";
@@ -559,7 +559,9 @@ export function CloudTurnCutShortStrip({ kind }: { kind: "slept" | "stopped" }) 
   );
 }
 
-export function ClaudeCloudCliNote({ provider = "claude", paused, onCli, onOffload, onSwitchModel }: {
+export function ClaudeCloudCliNote({ provider = "claude", paused, onCli, onOffload, onSwitchModel, onKey, keyStatus }: {
+  keyStatus?: import("../../lib/readCloudKeys").CloudKeyStatus;
+  onKey?: () => void;
   provider?: "claude" | "codex";
   paused: boolean;
   onCli: () => void;
@@ -568,16 +570,22 @@ export function ClaudeCloudCliNote({ provider = "claude", paused, onCli, onOfflo
 }) {
   const isCodex = provider === "codex";
   const label = isCodex ? "Codex" : "Claude";
-  const details = isCodex
-    ? `OpenAI doesn't allow ChatGPT subscriptions in hosted App Server services, so Codex runs in a CLI session on ${BRAND.CLOUD_NAME}. You can also use an OpenAI API key or run on your own computer.`
-    : "Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.";
+  const key = isCodex ? "OpenAI" : "Anthropic";
+  const plan = isCodex ? "ChatGPT" : "Claude";
+  const hasKey = keyStatus === "manual" || keyStatus === "saved";
+  const headline = keyStatus === "rejected" ? `${key} rejected the saved API key`
+    : keyStatus === "elsewhere" ? `Your ${key} key isn’t enabled for ${BRAND.CLOUD_NAME}`
+    : keyStatus === "unknown" ? `Couldn’t check the ${key} API key`
+    : hasKey ? `Use a separately billed ${key} API key for Chat`
+    : `${plan} subscriptions use CLI on ${BRAND.CLOUD_NAME}`;
+  const details = `Use your ${plan} subscription in the official CLI. For Chat, ${key} bills API usage separately.`;
   const [explaining, setExplaining] = useState(false);
   return (
     <ComposerStrip
       accent={providerColor(provider)}
       logo={<ProviderLogo family={provider} size={13} />}
-      long={`${label} can only run as CLI on ${BRAND.CLOUD_NAME}`}
-      short={`${label}: CLI only on Cloud`}
+      long={headline}
+      short={headline}
       dataAttributes={{ "data-cloud-cli": paused ? "paused" : "active" }}
       testId={isCodex ? "codex-cloud-cli" : "claude-cloud-cli"}
       announce
@@ -603,7 +611,10 @@ export function ClaudeCloudCliNote({ provider = "claude", paused, onCli, onOfflo
         </Popover.Portal>
       </Popover.Root>
       <div className="ade-psi-cloud-actions">
-        {paused && <button type="button" className="ade-psi-action" data-primary onClick={onCli}><TerminalWindow />Switch to CLI</button>}
+        {onKey && <button type="button" className="ade-psi-action" data-primary={keyStatus !== "absent" || undefined} aria-haspopup={hasKey ? undefined : "dialog"} onClick={onKey}>
+          <Key />{hasKey ? "Use API key" : keyStatus === "absent" ? "Add API key" : "Manage API key"}
+        </button>}
+        {paused && <button type="button" className="ade-psi-action" data-primary={!onKey || keyStatus === "absent" || undefined} onClick={onCli}><TerminalWindow />Switch to CLI</button>}
         <button type="button" className="ade-psi-action" onClick={onOffload}><Laptop />Run locally + Cloud</button>
         <button type="button" className="ade-psi-action" onClick={onSwitchModel}><ArrowsLeftRight />Switch model</button>
       </div>

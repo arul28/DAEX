@@ -654,10 +654,11 @@ import { providerSettingsEntryId, providerSignInKnownBeforeSend, providerSignInS
 import { AccountSwitchRecoveryCard, ChatSignInCard } from "./ProviderLoginRecoveryCards";
 import { isTransientSignInError } from "../settings/providers/signInTransport";
 import { BrowserHandBackBanner, browserHandBackPrompt, latestHandoffCards, useHandoffCardFeed } from "./ToolHandoffCard";
-import { useCloudChatRecovery } from "./useCloudChatRecovery";
+import { useCloudChatRecovery, useCloudKeyStatus } from "./useCloudChatRecovery";
 import { ChatAccountRecovery } from "./ChatAccountRecovery";
 import { CloudChatRecovery } from "./CloudChatRecovery";
-import { adeCloudSettingsSearch } from "../settings/SettingsMachineScope";
+import { ONLY_CLOUD } from "../settings/providers/keys/useAccountProviderKeys";
+const CloudProviderKeySheet = lazy(() => import("../settings/providers/keys/ProviderApiKeySheet").then(m => ({ default: m.ProviderApiKeySheet })));
 import { ComposerNoticeStack, ProviderSignInCardHolder, ProviderSignInStrip } from "./ProviderSignInSlot";
 import { CHAT_AUTH_RECOVERED_EVENT, CHAT_AUTH_RETRY_REJECTED_EVENT, CHAT_RETRY_AUTH_TURN_EVENT } from "./AgentCliAuthCard";
 import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, useAppStore, useRootAppStore, type WorkDraftCloudTarget } from "../../state/appStore";
@@ -3624,11 +3625,11 @@ function isDeferredComposerModelSelection(
  * see it.
  */
 function isPendingSessionRoutePick(
-  pick: { sessionId: string; presetId: string | null } | null,
+  pick: { sessionId: string; presetId: string | null; cloudApiKey?: string } | null,
   sessionId: string | null | undefined,
   sessionPresetId: string | null | undefined,
 ): boolean {
-  return Boolean(pick && sessionId && pick.sessionId === sessionId && pick.presetId !== (sessionPresetId ?? null));
+  return Boolean(pick && sessionId && pick.sessionId === sessionId && (pick.cloudApiKey || pick.presetId !== (sessionPresetId ?? null)));
 }
 
 function runtimeFacingModelId(desc: ModelDescriptor | null | undefined, registryModelId: string): string {
@@ -6471,7 +6472,10 @@ function AgentChatPaneContent({
      preset the pick came from, or none for a plain model. The trigger reads it
      so a pick shows at once instead of the chat's old preset, and Send reads
      it because leaving a preset is a change even when the model id is not. */
-  const [sessionRoutePick, setSessionRoutePick] = useState<{ sessionId: string; presetId: string | null } | null>(null);
+  const [sessionRoutePick, setSessionRoutePick] = useState<{ sessionId: string; presetId: string | null; cloudApiKey?: "codex" | "claude" } | null>(null);
+  const [cloudKeySheet, setCloudKeySheet] = useState<{ scope: string; provider: "codex" | "claude" } | null>(null);
+  const [chosenCloudKey, setChosenCloudKey] = useState<string | null>(null);
+  const draftCloudKeyRef = useRef<"codex" | "claude" | null>(null);
   const sessionRoutePickRef = useRef(sessionRoutePick);
   sessionRoutePickRef.current = sessionRoutePick;
   // Root store: the preset list is account-scoped (see `useHarnessPresets`).
@@ -10641,12 +10645,11 @@ function AgentChatPaneContent({
   }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors, draftLaunchTarget]);
   const cloudSubscriptionProvider: "claude" | "codex" | null =
     (sessionProvider === "claude" || sessionProvider === "codex")
-    && !draftCredentialId
+    && (selectedSessionId || !draftCredentialId)
     && (!activeHarnessPresetId || isProviderSubscriptionSource(sessionProvider, draftLaunchTarget?.source))
       ? (sessionProvider === "codex" ? "codex" : "claude")
       : null;
-  const claudeSubscriptionDraft = cloudSubscriptionProvider !== null;
-  const cloudCodexSavedKeyStatusRef = useRef<"loading" | "saved" | "absent" | "unknown">("absent");
+  const cloudDraftBlocked = useRef(false);
   // The provider the transcript reads. `selectedSession` trails a prop-driven
   // switch by one render, so for that render the list was handed the outgoing
   // chat's provider, and every row it had just mounted rendered again once the
@@ -18934,9 +18937,10 @@ function AgentChatPaneContent({
       // the runtime that owns the lane is the one that can read this
       // machine's preset list and key store, so nothing resolved travels.
       ...draftLaunchBrainRef.current,
+      ...(adeCloudModeRef.current && provider === draftCloudKeyRef.current ? { credentialId: "default" } : {}),
       // The account the composer's ⋯ menu named. A saved preset or stored key
       // carries its own sign-in, so those win.
-      ...(draftAccountId && !draftLaunchBrainRef.current.presetId && !draftLaunchBrainRef.current.credentialId
+      ...(draftAccountId && !draftCloudKeyRef.current && !draftLaunchBrainRef.current.presetId && !draftLaunchBrainRef.current.credentialId
         && !parallelChatMode
         ? { instanceId: draftAccountId }
         : {}),
@@ -20669,9 +20673,7 @@ function AgentChatPaneContent({
     // A chat or a CLI session: a draft ADE Cloud can't run never falls through
     // to another machine (`cloudSend.notice` below keeps Send off).
     const cloudSend = adeCloudModeRef.current ? adeCloudSendRef.current : null;
-    if (cloudSend && kind === "chat" && claudeSubscriptionDraft
-      && !(cloudSubscriptionProvider === "codex"
-        && (cloudCodexSavedKeyStatusRef.current === "saved" || cloudCodexSavedKeyStatusRef.current === "unknown"))) return;
+    if (cloudSend && kind === "chat" && cloudDraftBlocked.current) return;
     // A picked computer with no copy of the project yet: the tab's machine and its lanes do not apply.
     const copyTarget = cloudSend ? null : draftCopyTargetRef.current;
     if (!cloudSend && !copyTarget && draftMachineUnavailableRef.current) {
@@ -21151,7 +21153,6 @@ function AgentChatPaneContent({
     launchDraftIntoNewLane,
     modelId,
     onLaunchCliSession,
-    claudeSubscriptionDraft,
     openHarnessSettings,
     openLaunchedDraftSession,
     patchDraftLaunchJob,
@@ -22863,7 +22864,7 @@ function AgentChatPaneContent({
     // Whole, a preset pick names its preset again; a plain one leaves a
     // preset only as it would otherwise (an explicit leave also ends a route).
     const routeChanged = routePick !== null && (
-      routePick.presetId !== (selectedSession?.presetId ?? null) || (whole && Boolean(routePick.presetId))
+      Boolean(routePick.cloudApiKey) || routePick.presetId !== (selectedSession?.presetId ?? null) || (whole && Boolean(routePick.presetId))
     );
     // With no model known for the chat yet, only a model the person picked
     // in this chat counts as a change; an empty or stale composer does not.
@@ -22910,6 +22911,7 @@ function AgentChatPaneContent({
       reasoningChanged,
       update: {
         ...modelUpdate,
+        ...(routePick?.cloudApiKey ? { cloudApiKey: routePick.cloudApiKey } : {}),
         ...(fastModeChanged
           ? { fastMode, fastTier: fastMode && fastTier === "ultrafast" ? "ultrafast" as const : null }
           : {}),
@@ -22967,6 +22969,10 @@ function AgentChatPaneContent({
     // The box's whole state (`whole`): a deleted computer's chat takes no `updateSession`, so an access pick made
     // here lives only in the box.
     const picked = buildDeferredSessionUpdate(chat.chatId, nativeControlsRef.current, true).update;
+    if (picked.cloudApiKey) {
+      setError({ message: "Wait for this computer to reconnect before switching to an API key. Your draft is still here.", kind: "hint" });
+      return "refused";
+    }
     const pickedAtMs = Date.now();
     const { settings, carried } = queuedSendSettings(
       savedChatLocation(chatForeignPin, chat.chatId, () => false) ?? { chatId: chat.chatId, pinKey: modelCatalogScopeKey, row: { provider } },
@@ -23046,6 +23052,7 @@ function AgentChatPaneContent({
     && (ownCloudInstanceId || isCloudChatPin(chatEffectiveBinding)) ? selectedSession : null;
   const recovery = useCloudChatRecovery({
     session: cloudWorkChat,
+    explicit: Boolean(cloudWorkChat && sessionRoutePick?.sessionId === cloudWorkChat.sessionId && sessionRoutePick.cloudApiKey === sessionProvider),
     visible: isTileVisible,
     provider: sessionProvider,
     nativePick: cloudSubscriptionProvider !== null,
@@ -23093,7 +23100,7 @@ function AgentChatPaneContent({
         if (newest.get(sessionId) !== pick || !isAccountReadCurrent(switchAccount)
           || cloudAccountNow()?.freeModels?.consent !== "granted") return false;
       }
-      await withChatPin(switchPin, async (chatPin) => {
+      const applied = await withChatPin(switchPin, async (chatPin) => {
         clearCachedBundledSummary(sessionId, chatPin);
         try {
           return await agentChatApiRef.current.updateSession({
@@ -23105,6 +23112,9 @@ function AgentChatPaneContent({
           clearCachedBundledSummary(sessionId, chatPin);
         }
       });
+      if (update.cloudApiKey && applied?.credentialId !== "default") {
+        throw new Error("This computer couldn’t confirm the API key. Update it before sending.");
+      }
       // The switch counts as unfinished until the summary shows it.
       await refreshSessions().catch(() => {});
       return true;
@@ -24794,7 +24804,7 @@ function AgentChatPaneContent({
       )) {
         setOptimisticIfAllowed(sessionId);
         const updateSessionId = sessionId;
-        await withChatPin(sendPin(), async (chatPin) => {
+        const applied = await withChatPin(sendPin(), async (chatPin) => {
           clearCachedBundledSummary(updateSessionId, chatPin);
           try {
             return await agentChatApiRef.current.updateSession({
@@ -24806,6 +24816,9 @@ function AgentChatPaneContent({
           }
         });
         if (accountChanged()) return null;
+        if (deferredUpdate?.update?.cloudApiKey && applied?.credentialId !== "default") {
+          throw new Error("This computer couldn’t confirm the API key. Update it before sending.");
+        }
         // Only this chat's picks: the pane may show another chat by now.
         if (deferredComposerSessionIdRef.current === updateSessionId) deferredComposerSessionIdRef.current = null;
         setSessionRoutePick((current) => (current?.sessionId === updateSessionId ? null : current));
@@ -26128,7 +26141,7 @@ function AgentChatPaneContent({
       }
       if (deferred.modelChanged || deferred.fastModeChanged) {
         try {
-          await withChatPin(retryPin, async (chatPin) => {
+          const applied = await withChatPin(retryPin, async (chatPin) => {
             clearCachedBundledSummary(selectedSessionId, chatPin);
             try {
               return await agentChatApiRef.current.updateSession({
@@ -26140,6 +26153,9 @@ function AgentChatPaneContent({
               clearCachedBundledSummary(selectedSessionId, chatPin);
             }
           });
+          if (deferred.update.cloudApiKey && applied?.credentialId !== "default") {
+            throw new Error("This computer couldn’t confirm the API key. Update it before sending.");
+          }
         } catch (switchError) {
           return errorMessage(switchError);
         }
@@ -27016,7 +27032,6 @@ function AgentChatPaneContent({
     openSettings: openAdeCloudSettings,
     recheckSendBlock: recheckAdeCloudSendBlock,
     accountNothingSignedIn: adeCloudWebNothingSignedIn,
-    codexSavedKeyStatus: adeCloudWebCodexKeyStatus,
   } = useAdeCloudComposer({
     draft: adeCloud,
     mode: adeCloudMode,
@@ -27809,6 +27824,7 @@ function AgentChatPaneContent({
     if (parallelDraftActive) return signInProvider;
     if (selectedSessionId) {
       if (!selectedSession) return null;
+      if (sessionRoutePick?.sessionId === selectedSessionId && sessionRoutePick.cloudApiKey === signInProvider) return null;
       if (activeLaunchTarget) return routeLoginProvider(activeLaunchTarget);
       // The chat keeps its key and its account through a model change inside
       // the same provider (`launchRouteTransition` drops a key only on a
@@ -27825,7 +27841,7 @@ function AgentChatPaneContent({
     if (draftLaunchTarget) return routeLoginProvider(draftLaunchTarget);
     if (draftCredentialId) return null;
     return signInProvider;
-  }, [activeLaunchTarget, draftCredentialId, draftLaunchTarget, parallelDraftActive, selectedSession, selectedSessionId, signInProvider]);
+  }, [activeLaunchTarget, draftCredentialId, draftLaunchTarget, parallelDraftActive, selectedSession, selectedSessionId, sessionRoutePick, signInProvider]);
   /**
    * A draft bound for ADE Cloud, Cursor Cloud or Devin runs elsewhere, and a
    * CLI draft signs in inside the CLI itself, so this computer's login check
@@ -27882,43 +27898,32 @@ function AgentChatPaneContent({
     blockReason: adeCloudSignInBlockReason,
     openSignIn: openAdeCloudSignIn,
     accountNothingSignedIn: adeCloudNothingSignedIn,
-    codexSavedKeyStatus: adeCloudDesktopCodexKeyStatus,
   } = useAdeCloudSignInNeed({
     enabled: !isWebClientMode() && !selectedSessionId && adeCloudMode && !turnActive && !subagentView && !chatScope && !parallelDraftActive,
-    provider: signInLoginProvider,
+    provider: cloudSubscriptionProvider ? null : signInLoginProvider,
     modelId,
     navigate,
   });
-  const cloudCodexKeyStatus = isWebClientMode() ? adeCloudWebCodexKeyStatus : adeCloudDesktopCodexKeyStatus;
-  const cloudCodexHasSavedKey = cloudCodexKeyStatus === "saved";
-  cloudCodexSavedKeyStatusRef.current = cloudCodexKeyStatus;
-  const effectiveCloudSubscriptionProvider: "claude" | "codex" | null =
-    cloudSubscriptionProvider === "codex" && cloudCodexHasSavedKey
-      ? null
-      : cloudSubscriptionProvider;
-  const cloudClaudeCli = adeCloudMode && showDraftLaunchControls && !selectedSessionId
-    && !parallelChatMode && effectiveCloudSubscriptionProvider !== null;
-  // Switch once on a new pick. Explicitly returning to Chat keeps the draft paused.
-  // For Codex, wait while checking whether the account has a saved Cloud OpenAI API key
-  // (and never force CLI on a transient/unknown read) so users with a saved key keep Chat.
-  const wasCloudClaude = useRef<string | null>(null);
-  const cloudCodexKeyUnresolved = effectiveCloudSubscriptionProvider === "codex"
-    && (cloudCodexKeyStatus === "loading" || cloudCodexKeyStatus === "unknown");
-  const cloudClaudePaused = cloudClaudeCli && workDraftKind !== "cli" && !cloudCodexKeyUnresolved;
-  const cloudCliProviderLabel = effectiveCloudSubscriptionProvider === "codex" ? "Codex" : "Claude";
-  const cloudClaudeBlock = cloudClaudePaused
-    ? `${cloudCliProviderLabel} can only run as CLI on ${BRAND.CLOUD_NAME}. Switch to CLI or pick another model to use Chat.`
-    // The send guard holds this draft only while loading; unknown lets the server check decide.
-    : cloudClaudeCli && workDraftKind !== "cli" && cloudCodexKeyStatus === "loading"
-      ? "Checking your saved OpenAI key…"
-      : null;
+  const cloudChatDraft = adeCloudMode && showDraftLaunchControls && !selectedSessionId
+    && !parallelChatMode && workDraftKind !== "cli";
+  const nativeCloudDraft = cloudChatDraft ? cloudSubscriptionProvider : null;
+  // The picker can show both providers even when a different model is selected.
+  const draftKeys = useCloudKeyStatus(cloudChatDraft && isTileVisible ? "draft" : null);
+  const pickerKeys = cloudWorkChat ? recovery : draftKeys;
+  const keySheetScope = JSON.stringify([recoverAccount, selectedSessionId ?? composerDraftStorageKeyValue, sessionProvider, modelId, nativeCloudDraft]);
+  const draftKeyStatus = nativeCloudDraft ? draftKeys[nativeCloudDraft] : "unknown";
+  const pickedCloudKey = nativeCloudDraft && chosenCloudKey === keySheetScope
+    && (draftKeyStatus === "manual" || draftKeyStatus === "saved");
+  draftCloudKeyRef.current = pickedCloudKey ? nativeCloudDraft : null;
+  const cloudClaudeCli = Boolean(nativeCloudDraft && !pickedCloudKey && (draftKeyStatus !== "saved" || draftAccountId));
+  const cloudClaudePaused = cloudClaudeCli && draftKeyStatus !== "loading";
+  const cloudClaudeBlock = !cloudClaudeCli ? null : cloudClaudePaused
+    ? "Choose a sign-in for Cloud Chat or switch to CLI." : "Checking saved API keys…";
+  cloudDraftBlocked.current = Boolean(cloudClaudeBlock);
   useEffect(() => {
-    if (!isTileVisible) return;
-    if (cloudCodexKeyUnresolved) return;
-    const key = cloudClaudeCli ? effectiveCloudSubscriptionProvider : null;
-    if (key && wasCloudClaude.current !== key && cloudClaudePaused) onShowCliDraft?.({ automatic: true });
-    wasCloudClaude.current = key;
-  }, [cloudClaudeCli, cloudClaudePaused, cloudCodexKeyUnresolved, effectiveCloudSubscriptionProvider, isTileVisible, onShowCliDraft]);
+    setChosenCloudKey(current => current === keySheetScope ? current : null);
+    setCloudKeySheet(current => current?.scope === keySheetScope ? current : null);
+  }, [keySheetScope]);
   // A new chat bound for DAEX Cloud, in Chat mode: its free default comes from
   // the account (its DAEX Cloud sign-ins, the read above; its `freeModels`;
   // DAEX Cloud's model list), never from a computer. ADE Web reads the
@@ -28388,8 +28393,15 @@ function AgentChatPaneContent({
         <CloudChatRecovery
           provider={provider}
           reason={reason}
-          keyAction={reason === "rejected" ? "replace" : "add"}
-          onKey={() => navigate(`/settings${adeCloudSettingsSearch({ provider })}`)}
+          keyAction={recovery.availability === "elsewhere" ? "enable" : recovery.availability === "absent" ? "add"
+            : reason === "rejected" || recovery.onKey ? "review" : recovery.ready ? "use" : "manage"}
+          onKey={() => {
+            if (recovery.ready && reason !== "rejected" && !recovery.onKey) {
+              setSessionRoutePick({ sessionId: cloudWorkChat.sessionId, presetId: null, cloudApiKey: provider });
+            } else {
+              setCloudKeySheet({ provider, scope: keySheetScope });
+            }
+          }}
           onCli={ready && !cloudWorkChat.orchestrationParentSessionId && !cloudWorkChat.launchedBySessionId && !cloudWorkChat.automationId ? () => {
             setCliHandoff({ sessionId: cloudWorkChat.sessionId, provider, modelId });
           } : undefined}
@@ -28448,9 +28460,14 @@ function AgentChatPaneContent({
           ) : null}
           {modelUpgradeStrip}
           {cutShortStrip}
-          {cloudClaudeCli && effectiveCloudSubscriptionProvider && !(effectiveCloudSubscriptionProvider === "codex" && cloudCodexKeyStatus === "loading") && (
+          {cloudClaudePaused && nativeCloudDraft && (
             <ClaudeCloudCliNote
-              provider={effectiveCloudSubscriptionProvider}
+              provider={nativeCloudDraft}
+              keyStatus={draftKeyStatus}
+              onKey={() => {
+                if (draftKeyStatus === "manual" || draftKeyStatus === "saved") setChosenCloudKey(keySheetScope);
+                else setCloudKeySheet({ provider: nativeCloudDraft, scope: keySheetScope });
+              }}
               paused={cloudClaudePaused}
               onCli={() => onShowCliDraft?.()}
               onOffload={() => offloadDraft(
@@ -28544,8 +28561,9 @@ function AgentChatPaneContent({
     openHandoffDestination,
     cloudClaudeCli,
     cloudClaudePaused,
-    cloudCodexKeyStatus,
-    effectiveCloudSubscriptionProvider,
+    keySheetScope,
+    draftKeyStatus,
+    nativeCloudDraft,
     adeCloud.os,
     adeCloud.tierId,
     onShowCliDraft,
@@ -31215,6 +31233,7 @@ function AgentChatPaneContent({
     // A model change is the person's; ADE sets the flag again after its own.
     draftKeepsMachineDefaultsRef.current = false;
     const previousFastMode = fastModeRef.current;
+    setChosenCloudKey(null);
     draftLaunchBrainRef.current = options?.presetId
       ? { presetId: options.presetId }
       : options?.credentialId
@@ -31229,7 +31248,12 @@ function AgentChatPaneContent({
     // A new model starts on its default context tier unless the pick
     // came from its context chip.
     setCopilotContextTier(options?.copilotContextTier ?? "default");
-    setSessionRoutePick(selectedSessionId ? { sessionId: selectedSessionId, presetId: options?.presetId ?? null } : null);
+    const keyProvider = options?.credentialId === "default" && cloudWorkChat && !options.presetId
+      ? resolveChatRuntimeProvider(resolveScopedModelDescriptor(nextModelId, modelCatalogScopeKey, preferRestingAccountDescriptors)) : null;
+    setSessionRoutePick(selectedSessionId ? {
+      sessionId: selectedSessionId, presetId: options?.presetId ?? null,
+      ...(keyProvider === "codex" || keyProvider === "claude" ? { cloudApiKey: keyProvider } : {}),
+    } : null);
     const snapshot = buildModelSelectionSnapshot(nextModelId);
     // Ordinary model selection clears the previous cloud service
     // tier. A service-tier row selection carries the newly chosen
@@ -31449,9 +31473,9 @@ function AgentChatPaneContent({
             onJumpToThreadComment={requestThreadCommentFocus}
             surfaceMode={surfaceMode}
             fixedModelLabel={selectedSession?.devinCloud ? devinCloudVersionLabel(selectedSession.devinCloud.version) : null}
-            cloudChatMode={cloudWorkChat ? recovery.codex === "absent" || recovery.codex === "saved" : adeCloudMode && workDraftKind === "chat"}
-            cloudClaudeKeySaved={cloudWorkChat ? recovery.claude === "saved" : false}
-            cloudCodexKeySaved={cloudWorkChat ? recovery.codex === "saved" : cloudCodexHasSavedKey}
+            cloudChatMode={Boolean(cloudWorkChat || cloudChatDraft)}
+            cloudClaudeKeySaved={!["absent", "elsewhere", "rejected"].includes(pickerKeys.claude)}
+            cloudCodexKeySaved={!["absent", "elsewhere", "rejected"].includes(pickerKeys.codex)}
             modelAccessory={composerSessionId && composerSessionId === renderedSessionId ? fallbackChainMark : null}
             // The CTO identity surface is steer-only: the composer reads this
             // to drop "queue" from the active-turn send options.
@@ -33212,6 +33236,26 @@ function AgentChatPaneContent({
           />
         </Suspense>
       ) : null}
+      {cloudKeySheet?.scope === keySheetScope && (
+        <Suspense fallback={null}>
+          <CloudProviderKeySheet
+            open
+            provider={cloudKeySheet.provider === "claude" ? "anthropic" : "openai"}
+            defaultWhere={ONLY_CLOUD}
+            onSaved={saved => {
+              if (saved.availableOnCloud && !saved.rejectedAt && recovery.onKey) recovery.acknowledgeRepair();
+            }}
+            onClose={() => {
+              setCloudKeySheet(null);
+              if (cloudWorkChat) recovery.refresh();
+              else {
+                draftKeys.refresh();
+                recheckAdeCloudSignIn();
+              }
+            }}
+          />
+        </Suspense>
+      )}
       {cliHandoff && selectedSession && cliHandoff.sessionId === selectedSession.sessionId
         && renderedSessionId === cliHandoff.sessionId && !chatScope && !isPersistentIdentitySurface
         && !selectedSession.orchestrationParentSessionId && !turnActive && !selectedSessionAwaitingInput

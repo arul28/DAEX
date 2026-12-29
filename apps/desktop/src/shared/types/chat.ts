@@ -8746,6 +8746,8 @@ export type AgentChatRuntimeActor =
   | { kind: "cto" };
 
 export type AgentChatUpdateSessionArgs = {
+  /** Explicit human choice of this provider's shared default API key on DAEX Cloud. */
+  cloudApiKey?: "claude" | "codex";
   sessionId: string;
   /** Who made the call; see `AgentChatRuntimeActor`. Absent means a person. */
   runtimeActor?: AgentChatRuntimeActor;

@@ -9,13 +9,13 @@ import "./cloudChatRecovery.css";
 
 export type CloudChatRecoveryProvider = "codex" | "claude";
 export type CloudChatRecoveryReason = "cli-only" | "rejected" | "sign-in" | "limit";
-export type CloudChatRecoveryKeyAction = "add" | "use" | "enable" | "replace" | "test";
+export type CloudChatRecoveryKeyAction = "add" | "use" | "enable" | "replace" | "review" | "manage";
 export type CloudChatRecoveryAccount = { id: string; label: string; disabledReason?: string };
 
 export type CloudChatRecoveryProps = {
   provider: CloudChatRecoveryProvider;
   reason: CloudChatRecoveryReason;
-  /** What `onKey` does to the API key. `replace` and `test` mean the chat already runs on one. */
+  /** What `onKey` does to the API key. `replace` and `review` mean the chat already runs on one. */
   keyAction?: CloudChatRecoveryKeyAction;
   /** Other accounts of this provider. Shown only with `onAccount`. */
   accounts?: CloudChatRecoveryAccount[];
@@ -50,7 +50,7 @@ const WAY_ORDER: Record<CloudChatRecoveryReason, readonly WayId[]> = {
 
 /** Without a `keyAction` the card can't tell an account from an API key, so the words name both. */
 function headline(reason: CloudChatRecoveryReason, words: ProviderWords, keyAction: CloudChatRecoveryKeyAction | undefined): { title: string; body: string } {
-  const onKeyNow = keyAction === "replace" || keyAction === "test";
+  const onKeyNow = keyAction === "replace" || keyAction === "review";
   const credential = onKeyNow ? "API key" : keyAction ? "account" : "account or API key";
   switch (reason) {
     case "cli-only":
@@ -60,7 +60,7 @@ function headline(reason: CloudChatRecoveryReason, words: ProviderWords, keyActi
       };
     case "rejected":
       return onKeyNow
-        ? { title: `${words.maker} didn't accept the API key`, body: "Fix the key, or continue another way." }
+        ? { title: `${words.maker} rejected the API key`, body: "Fix the key, or continue another way." }
         : { title: `${words.maker} didn't accept this chat's ${credential}`, body: "Choose another way to continue." };
     case "sign-in":
       return onKeyNow
@@ -77,14 +77,16 @@ function headline(reason: CloudChatRecoveryReason, words: ProviderWords, keyActi
 function keyWords(action: CloudChatRecoveryKeyAction | undefined, words: ProviderWords): { label: string; hint: string } {
   const billing = `${words.maker} bills API keys for what you use, apart from your plan.`;
   switch (action) {
+    case "manage":
+      return { label: `Manage ${words.key}`, hint: billing };
     case "add":
       return { label: `Add ${words.key}`, hint: billing };
     case "enable":
-      return { label: `Turn on ${words.key}`, hint: billing };
+      return { label: `Manage ${words.key}`, hint: `This key isn't enabled for ${BRAND.CLOUD_NAME}. ${billing}` };
     case "replace":
       return { label: `Replace ${words.key}`, hint: "Swap in a key that works." };
-    case "test":
-      return { label: `Test ${words.key}`, hint: `Check the saved key with ${words.maker}.` };
+    case "review":
+      return { label: `Manage ${words.key}`, hint: "Test or replace the saved key." };
     default:
       return { label: `Use ${words.key}`, hint: billing };
   }
@@ -122,7 +124,7 @@ export function CloudChatRecovery({
   }, [busy]);
 
   const words = PROVIDERS[provider];
-  const onKeyNow = keyAction === "replace" || keyAction === "test";
+  const onKeyNow = keyAction === "replace" || keyAction === "review";
   const { title, body } = headline(reason, words, keyAction);
   const press = (key: string, run: () => void) => {
     if (busy) return;
@@ -148,12 +150,13 @@ export function CloudChatRecovery({
       hint: `Opens a new CLI in this lane with recent messages and a link back here.${sameLimit}`,
       note: `${words.cli} opens as a new CLI in this lane with recent messages and a link back here.${sameLimit}`,
       icon: <TerminalWindow weight="bold" />,
+      opensDialog: true,
       run: onCli,
     };
   }
   if (onKey) {
     const key = keyWords(keyAction, words);
-    ways.key = { id: "key", ...key, note: onKeyNow ? undefined : key.hint, icon: <Key weight="bold" />, run: onKey };
+    ways.key = { id: "key", ...key, opensDialog: keyAction !== "use", note: onKeyNow ? undefined : key.hint, icon: <Key weight="bold" />, run: onKey };
   }
   if (onLocal) {
     ways.local = {

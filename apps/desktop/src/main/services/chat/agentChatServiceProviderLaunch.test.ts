@@ -221,6 +221,19 @@ it("keeps a secondary default and explicit base Codex account off the stored key
     // Explicitly selected credential route still works regardless of default Codex account.
     const explicitCredSession = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", credentialId: "default" });
     expect(explicitCredSession.credentialId).toBe("default");
+
+    // A paid switch requires a deliberate choice, even with a usable default key.
+    const source = await service.createSession({
+      laneId: "lane-1", provider: "opencode", model: "openai/gpt-5.4-mini", modelId: "opencode/openai/gpt-5.4-mini",
+    });
+    const pick = { sessionId: source.id, modelId: "openai/gpt-5.4", presetId: null, cloudApiKey: "codex" as const };
+    const key = { provider: "openai", credentialId: "default", label: "Native", source: "store" as const, createdAt: "", updatedAt: "", useWhenSignedOut: false };
+    summarySpy.mockReturnValue({ ...key, rejectedAt: new Date().toISOString() });
+    await expect(service.updateSession(pick)).rejects.toThrow(/rejected API key/);
+    expect((await service.getSessionSummary(source.id))?.provider).toBe("opencode");
+    summarySpy.mockReturnValue(key);
+    await expect(service.updateSession(pick)).resolves.toMatchObject({ provider: "codex", credentialId: "default" });
+    expect((await service.getSessionSummary(source.id))?.credentialId).toBe("default");
   } finally {
     summarySpy.mockRestore();
     brainSpy.mockRestore();

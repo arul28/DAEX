@@ -3437,6 +3437,10 @@ function parseAgentChatUpdateSessionArgs(value: Record<string, unknown>) {
   if ("pinned" in value) parsed.pinned = asOptionalBoolean(value.pinned);
 
   if ("title" in value) parsed.title = value.title == null ? null : asTrimmedString(value.title) ?? null;
+  if (value.cloudApiKey !== undefined) {
+    if (value.cloudApiKey !== "claude" && value.cloudApiKey !== "codex") throw new Error("Invalid Cloud key provider.");
+    parsed.cloudApiKey = value.cloudApiKey;
+  }
   if ("modelId" in value) parsed.modelId = value.modelId == null ? undefined : asTrimmedString(value.modelId) as AgentChatUpdateSessionArgs["modelId"];
   if ("presetId" in value) parsed.presetId = value.presetId == null ? null : asTrimmedString(value.presetId) ?? null;
   if ("reasoningEffort" in value) parsed.reasoningEffort = value.reasoningEffort == null ? null : asTrimmedString(value.reasoningEffort) ?? null;

@@ -22,6 +22,38 @@ describe("createAgentChatService", () => {
       const codexTurnStarts = (): number => mockState.codexRequestPayloads
         .filter((payload) => payload.method === "turn/start").length;
 
+      it("records only a terminal Codex key refusal against the version that started the runtime", async () => {
+        const { service } = createService();
+        const keys = await import("../ai/apiKeyStore");
+        const settings = await import("../ai/accountProviderKeys");
+        const key = { provider: "openai", credentialId: "default", label: "Test", source: "store" as const,
+          createdAt: "", updatedAt: "", keyVersion: "before" };
+        const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(key);
+        const secret = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-only");
+        const mark = vi.spyOn(settings, "markProviderApiKeyRejected").mockResolvedValue(false);
+        try {
+          const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", credentialId: "default" });
+          const turn = service.runSessionTurn({ sessionId: session.id, text: "hello" });
+          await vi.waitFor(() => expect(codexTurnStarts() > 0).toBe(true));
+          const turnId = "key-test";
+          mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/started", params: { turn: { id: turnId, status: "inProgress" } } });
+          summary.mockReturnValue({ ...key, keyVersion: "after" });
+          const error = { message: "401 Unauthorized", additionalDetails: "invalid_api_key" };
+          mockState.emitCodexPayload({ jsonrpc: "2.0", method: "error", params: { turnId, error, willRetry: true } });
+          expect(mark).not.toHaveBeenCalled();
+          mockState.emitCodexPayload({ jsonrpc: "2.0", method: "error", params: { turnId, error, willRetry: false } });
+          mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "failed", error } } });
+          await turn;
+          expect(mark).toHaveBeenCalledTimes(1);
+          expect(mark).toHaveBeenCalledWith({ provider: "openai", credentialId: "default", expectedKeyVersion: "before", reason: "invalid_api_key" });
+        } finally {
+          summary.mockRestore();
+          secret.mockRestore();
+          mark.mockRestore();
+          service.forceDisposeAll();
+        }
+      });
+
       /** Start a headless Codex turn that is busy running one command; `outcome()` is null while it waits. */
       const startTurnRunningCommand = async (
         service: any,

@@ -1571,5 +1571,9 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
 /** A provider account, a saved preset and a key live on one machine: a new computer can't look them up. */
 function withoutMachineIds(create: NonNullable<ChatLaunchArgs["chat"]>["create"]): NonNullable<ChatLaunchArgs["chat"]>["create"] {
   const { instanceId: _instanceId, presetId: _presetId, presetSnapshot: _presetSnapshot, credentialId: _credentialId, ...rest } = create;
+  // Only the account-scoped native default can be selected across machines.
+  if (_credentialId === "default" && !_presetId && (create.provider === "claude" || create.provider === "codex")) {
+    return { ...rest, credentialId: "default" };
+  }
   return rest;
 }

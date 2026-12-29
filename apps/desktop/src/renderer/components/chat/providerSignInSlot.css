@@ -198,7 +198,8 @@
   padding-block: 4px;
   gap: 2px 6px;
 }
-[data-cloud-cli] .ade-psi-text { flex: 0 1 auto; }
+[data-cloud-cli] .ade-psi-text { flex: 0 1 auto; max-width: calc(100% - 44px); }
+[data-cloud-cli] .ade-psi-lead { white-space: normal; line-height: 1.3; }
 [data-cloud-cli] .ade-psi-why { width: 18px; margin-left: -4px; margin-right: auto; }
 .ade-psi-cloud-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; margin-left: -4px; }
 .ade-psi-action {
