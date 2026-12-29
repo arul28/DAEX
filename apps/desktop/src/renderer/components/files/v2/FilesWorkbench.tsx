@@ -62,6 +62,7 @@ import { resolveViewerKind } from "./viewerRegistry";
 import {
   applyRevalidatedFileContent,
   getCachedFileContent,
+  getFileContentEpoch,
   getSavedFileTextVersion,
   invalidateFileContent,
   primeFileContent,
@@ -1257,6 +1258,15 @@ function FilesWorkbenchOnCopy({
       }
     };
 
+    const supersedeTabRevalidation = (tabId: string, clearPending: boolean) => {
+      revalidateRequestSeqRef.current.set(tabId, (revalidateRequestSeqRef.current.get(tabId) ?? 0) + 1);
+      inFlightRevalidateTabIdsRef.current.delete(tabId);
+      if (clearPending) {
+        parkedRevalidateTabIdsRef.current?.delete(tabId);
+        displayedOnParkIdsRef.current.delete(tabId);
+      }
+    };
+
     const unsub = files.onChange((event) => {
       const ev = event as FileChangeEvent;
       // `*` is the web adapter's stand-in when it has not learned any workspace
@@ -1272,6 +1282,7 @@ function FilesWorkbenchOnCopy({
           if (matchingTabs.length > 0) {
             for (const tab of matchingTabs) {
               invalidateFileContent(files, tab.workspaceId, tab.path);
+              supersedeTabRevalidation(tab.id, true);
             }
             const cleanTabs = matchingTabs.filter((tab) => !isTabDirty(tab.id));
             if (cleanTabs.length > 0) {
@@ -1288,20 +1299,32 @@ function FilesWorkbenchOnCopy({
       }
       // Our own save echoes back as `modified`. The editor already holds those
       // bytes (and primed the content cache with them), so reloading the tab
-      // would re-read what we just wrote.
+      // would re-read what we just wrote. Still supersede any older in-flight
+      // revalidation for matching tabs so it cannot race the saved content.
       const isSelfSave = ev.origin === "self" && ev.type === "modified";
-      if (!isSelfSave) {
-        const openTab = allOpenTabsRef.current.find((tab) => tab.workspaceId === ev.workspaceId && tab.path === ev.path);
-        const openTabOld = ev.oldPath
-          ? allOpenTabsRef.current.find((tab) => tab.workspaceId === ev.workspaceId && tab.path === ev.oldPath)
-          : undefined;
-        invalidateFileContent(files, ev.workspaceId, ev.path);
-        if (ev.oldPath) invalidateFileContent(files, ev.workspaceId, ev.oldPath);
-        if (openTab && !isTabDirty(openTab.id)) {
-          setReloadTokensByTabId((prev) => ({ ...prev, [openTab.id]: (prev[openTab.id] ?? 0) + 1 }));
+      const matchingTabs = allOpenTabsRef.current.filter(
+        (tab) =>
+          (ev.workspaceId === "*" || tab.workspaceId === ev.workspaceId)
+          && (tab.path === ev.path || (ev.oldPath != null && tab.path === ev.oldPath)),
+      );
+      if (isSelfSave) {
+        for (const tab of matchingTabs) supersedeTabRevalidation(tab.id, true);
+      } else {
+        if (ev.workspaceId !== "*") {
+          if (ev.path) invalidateFileContent(files, ev.workspaceId, ev.path);
+          if (ev.oldPath) invalidateFileContent(files, ev.workspaceId, ev.oldPath);
         }
-        if (openTabOld && !isTabDirty(openTabOld.id)) {
-          setReloadTokensByTabId((prev) => ({ ...prev, [openTabOld.id]: (prev[openTabOld.id] ?? 0) + 1 }));
+        for (const tab of matchingTabs) {
+          invalidateFileContent(files, tab.workspaceId, tab.path);
+          supersedeTabRevalidation(tab.id, true);
+        }
+        const cleanTabs = matchingTabs.filter((tab) => !isTabDirty(tab.id));
+        if (cleanTabs.length > 0) {
+          setReloadTokensByTabId((prev) => {
+            const next = { ...prev };
+            for (const tab of cleanTabs) next[tab.id] = (next[tab.id] ?? 0) + 1;
+            return next;
+          });
         }
       }
       if (!isExplorerWorkspace) return;
@@ -1368,19 +1391,32 @@ function FilesWorkbenchOnCopy({
   }, []);
 
   // Re-trigger failed pending revalidations when this remote machine reconnects.
+  // Yield briefly so a co-emitted `filesInvalidated` (`files.onChange` wildcard)
+  // on reconnect reloads once and clears pending tabs without a duplicate read.
   const remoteTargetId = projectBinding.kind === "remote" ? projectBinding.targetId : null;
   useEffect(() => {
     const onSnapshot = window.ade?.remoteRuntime?.onConnectionSnapshotChanged;
     if (!active || !remoteTargetId || typeof onSnapshot !== "function") return undefined;
     let wasConnected: boolean | null = null;
-    return onSnapshot((snapshot) => {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = onSnapshot((snapshot) => {
       const conn = snapshot.connections.find((entry) => entry.target.id === remoteTargetId);
       const isConnected = conn?.state === "connected";
       if (isConnected && wasConnected !== true && (parkedRevalidateTabIdsRef.current?.size ?? 0) > 0) {
-        setReconnectRetrySeq((seq) => seq + 1);
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if ((parkedRevalidateTabIdsRef.current?.size ?? 0) > 0) {
+            setReconnectRetrySeq((seq) => seq + 1);
+          }
+        }, 50);
       }
       wasConnected = isConnected;
     });
+    return () => {
+      if (retryTimer) clearTimeout(retryTimer);
+      unsub();
+    };
   }, [active, remoteTargetId]);
 
   const revalidateOpenedFile = useCallback(
@@ -1395,11 +1431,13 @@ function FilesWorkbenchOnCopy({
       const tabId = editorTabId(revalidateWorkspaceId, path);
       if (isTabDirty(tabId)) {
         parkedRevalidateTabIdsRef.current?.delete(tabId);
+        displayedOnParkIdsRef.current.delete(tabId);
         return;
       }
       const readStamp = accountReadStamp();
       const copyKey = files.pin?.key ?? null;
       const savedVersionAtStart = getSavedFileTextVersion(files, revalidateWorkspaceId, path);
+      const contentEpochAtStart = getFileContentEpoch(files, revalidateWorkspaceId, path);
       const epochAtStart = workbenchEpochRef.current;
       const reqSeq = (revalidateRequestSeqRef.current.get(tabId) ?? 0) + 1;
       revalidateRequestSeqRef.current.set(tabId, reqSeq);
@@ -1408,8 +1446,9 @@ function FilesWorkbenchOnCopy({
       try {
         fresh = await files.readFile({ workspaceId: revalidateWorkspaceId, path });
       } catch {
-        // Keep the tab pending when offline/transiently disconnected so a
-        // subsequent reconnect or return retries cleanly.
+        // Keep the tab pending (and retain `displayedOnParkIdsRef` for uncached
+        // >16MB tabs!) so a subsequent reconnect or return retries cleanly
+        // without causing an immediate error-retry loop.
         if (
           opts.retryOnError
           && isMountedRef.current
@@ -1422,12 +1461,15 @@ function FilesWorkbenchOnCopy({
         }
         return;
       } finally {
-        if (revalidateRequestSeqRef.current.get(tabId) === reqSeq) {
+        if (
+          workbenchEpochRef.current === epochAtStart
+          && revalidateRequestSeqRef.current.get(tabId) === reqSeq
+        ) {
           inFlightRevalidateTabIdsRef.current.delete(tabId);
         }
       }
       // Guard BEFORE touching the cache on disposal, park/pin change, account
-      // ownership, close/reopen, dirty edits, and in-flight saves.
+      // ownership, watcher/open superseding, close, dirty edits, and saves.
       if (!isMountedRef.current) return;
       if (workbenchEpochRef.current !== epochAtStart) return;
       if (filesRef.current !== files) return;
@@ -1436,16 +1478,31 @@ function FilesWorkbenchOnCopy({
       if (!allOpenTabsRef.current.some((candidate) => candidate.id === tabId)) return;
       if (isTabDirty(tabId)) {
         parkedRevalidateTabIdsRef.current?.delete(tabId);
+        displayedOnParkIdsRef.current.delete(tabId);
         return;
       }
       if (getSavedFileTextVersion(files, revalidateWorkspaceId, path) !== savedVersionAtStart) {
         parkedRevalidateTabIdsRef.current?.delete(tabId);
+        displayedOnParkIdsRef.current.delete(tabId);
+        return;
+      }
+      if (getFileContentEpoch(files, revalidateWorkspaceId, path) !== contentEpochAtStart) {
+        parkedRevalidateTabIdsRef.current?.delete(tabId);
+        displayedOnParkIdsRef.current.delete(tabId);
         return;
       }
       parkedRevalidateTabIdsRef.current?.delete(tabId);
+      displayedOnParkIdsRef.current.delete(tabId);
       // Applies to cache + mounted `useFileContent` subscribers in place with
-      // atomic save-generation protection and zero duplicate `readFile` calls.
-      applyRevalidatedFileContent(files, revalidateWorkspaceId, path, fresh, savedVersionAtStart);
+      // atomic save-generation and content-epoch protection and zero duplicate reads.
+      applyRevalidatedFileContent(
+        files,
+        revalidateWorkspaceId,
+        path,
+        fresh,
+        savedVersionAtStart,
+        contentEpochAtStart,
+      );
     },
     [files, isTabDirty],
   );
@@ -1493,9 +1550,11 @@ function FilesWorkbenchOnCopy({
       }
       if (inFlightRevalidateTabIdsRef.current.has(visibleTab.id)) continue;
       const painted = getCachedFileContent(files, visibleTab.workspaceId, visibleTab.path);
-      const wasDisplayedBeforePark = displayedOnParkIdsRef.current.delete(visibleTab.id);
+      const wasDisplayedBeforePark = displayedOnParkIdsRef.current.has(visibleTab.id);
       // If not cached AND not already mounted in ViewerHost before parking,
       // `useFileContent` is already issuing a fresh readFile on mount.
+      // Keep `displayedOnParkIdsRef` until `revalidateOpenedFile` succeeds so an
+      // uncached (>16MB) displayed tab whose first recheck fails retries on reconnect.
       if (!painted && !wasDisplayedBeforePark) {
         pending.delete(visibleTab.id);
         continue;
@@ -1545,8 +1604,10 @@ function FilesWorkbenchOnCopy({
           pinned: false,
         };
         parkedRevalidateTabIdsRef.current?.delete(tab.id);
+        displayedOnParkIdsRef.current.delete(tab.id);
         // Supersede any stale in-flight revalidation for this tab before opening.
         revalidateRequestSeqRef.current.set(tab.id, (revalidateRequestSeqRef.current.get(tab.id) ?? 0) + 1);
+        inFlightRevalidateTabIdsRef.current.delete(tab.id);
         applyGroups((s) => openInGroup(s, s.activeGroupId, tab, { preview: opts.preview ?? true }));
         recordRecentFile(recentSessionKey, path);
         // Painting from the LRU costs zero round trips, but nothing invalidates

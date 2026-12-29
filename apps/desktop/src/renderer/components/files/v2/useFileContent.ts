@@ -23,6 +23,45 @@ const MAX_CACHE = 48;
 const MAX_CACHE_BYTES = 16 * 1024 * 1024;
 let totalCachedBytes = 0;
 
+/**
+ * Strictly monotonic viewer revision sequence shared across cache loads,
+ * watcher reloads (`useFileContent`), and background revalidation
+ * (`applyRevalidatedFileContent`) so revisions never collide even across cache
+ * invalidation or same-size metadata updates on self-reading viewers (PDF/CSV/image).
+ */
+let fileContentRevisionSeq = 0;
+function nextFileContentRevision(): number {
+  fileContentRevisionSeq += 1;
+  return fileContentRevisionSeq;
+}
+
+/**
+ * Per-key mutation epoch bumped on cache invalidation (watcher), save, and
+ * committed content reads so a delayed cross-view or pre-watcher revalidation
+ * can never overwrite newer content in the shared cache or any mounted viewer.
+ */
+let fileContentEpochSeq = 0;
+const contentEpochByKey = new Map<string, number>();
+function bumpFileContentEpoch(key: string): number {
+  fileContentEpochSeq += 1;
+  contentEpochByKey.delete(key);
+  contentEpochByKey.set(key, fileContentEpochSeq);
+  while (contentEpochByKey.size > MAX_CACHE * 4) {
+    const oldest = contentEpochByKey.keys().next().value;
+    if (!oldest) break;
+    contentEpochByKey.delete(oldest);
+  }
+  return fileContentEpochSeq;
+}
+
+export function getFileContentEpoch(
+  scope: PinnedFilesApi | string,
+  workspaceId: string,
+  path: string,
+): number {
+  return contentEpochByKey.get(cacheKey(scope, workspaceId, path)) ?? 0;
+}
+
 function estimateContentBytes(content: FileContent): number {
   const strBytes = typeof content.content === "string" ? content.content.length * 2 : 0;
   return Math.max(strBytes, typeof content.size === "number" && Number.isFinite(content.size) ? content.size : 0, 64);
@@ -60,7 +99,9 @@ export function invalidateFileContent(
   workspaceId: string,
   path: string,
 ): void {
-  deleteCacheEntry(cacheKey(scope, workspaceId, path));
+  const key = cacheKey(scope, workspaceId, path);
+  bumpFileContentEpoch(key);
+  deleteCacheEntry(key);
 }
 
 /**
@@ -126,8 +167,8 @@ export function primeFileContent(
   revision?: number,
 ): void {
   const key = cacheKey(scope, workspaceId, path);
-  const existingRevision = cache.get(key)?.revision ?? 0;
-  const nextRevision = revision ?? existingRevision;
+  const existing = cache.get(key);
+  const nextRevision = revision ?? (existing ? existing.revision : nextFileContentRevision());
   const bytes = estimateContentBytes(content);
   deleteCacheEntry(key);
   // Don't blow the entire LRU cache for a single payload larger than the budget.
@@ -159,7 +200,8 @@ export function getSavedFileTextVersion(
 /**
  * Apply a background revalidation payload to the cache and any mounted
  * `useFileContent` subscribers in place (no duplicate `readFile` round trip).
- * Rejects stale reads when a save completed after `savedVersionAtStart` BEFORE
+ * Rejects stale reads when a save, watcher invalidation, or newer cross-view
+ * read landed after `savedVersionAtStart` / `contentEpochAtStart` BEFORE
  * touching the cache.
  */
 export function applyRevalidatedFileContent(
@@ -168,17 +210,22 @@ export function applyRevalidatedFileContent(
   path: string,
   content: FileContent,
   savedVersionAtStart: number,
+  contentEpochAtStart?: number,
 ): { applied: boolean; changed: boolean } {
   const key = cacheKey(scope, workspaceId, path);
   const latestSaved = lastSavedByKey.get(key);
   if ((latestSaved?.version ?? 0) !== savedVersionAtStart) {
     return { applied: false, changed: false };
   }
+  if (contentEpochAtStart !== undefined && (contentEpochByKey.get(key) ?? 0) !== contentEpochAtStart) {
+    return { applied: false, changed: false };
+  }
   const existing = cache.get(key);
   if (existing && sameFileContent(existing.content, content) && provesUnchanged(content)) {
     return { applied: true, changed: false };
   }
-  const nextRevision = (existing?.revision ?? 0) + 1;
+  const nextRevision = nextFileContentRevision();
+  bumpFileContentEpoch(key);
   primeFileContent(scope, workspaceId, path, content, nextRevision);
   for (const listener of revalidatedContentListeners) listener(key, content, nextRevision);
   return { applied: true, changed: true };
@@ -192,6 +239,7 @@ registerAccountOwnedCache("files: file content cache", () => {
     }
   }
   deleteAccountOwnedKeys(lastSavedByKey, copyKeyOfFileContentKey);
+  deleteAccountOwnedKeys(contentEpochByKey, copyKeyOfFileContentKey);
 });
 
 function contentAcceptsTextUpdate(content: FileContent): boolean {
@@ -224,6 +272,7 @@ export function updateCachedFileContentText(
 ): void {
   const key = cacheKey(scope, workspaceId, path);
   savedTextVersionSeq += 1;
+  bumpFileContentEpoch(key);
   lastSavedByKey.delete(key);
   lastSavedByKey.set(key, { version: savedTextVersionSeq, text });
   while (lastSavedByKey.size > MAX_CACHE) {
@@ -298,14 +347,22 @@ export function useFileContent(
         const resolved = latestSaved && latestSaved.version !== savedVersionAtStart && contentAcceptsTextUpdate(content)
           ? withSavedText(content, latestSaved.text)
           : content;
-        primeFileContent(scopeKey, workspaceId, path, resolved);
+        const freshRevision = nextFileContentRevision();
+        bumpFileContentEpoch(key);
+        primeFileContent(scopeKey, workspaceId, path, resolved, freshRevision);
         setState((prev) => {
-          if (!isThisFile(prev) || prev.status !== "ready" || !sameFileContent(prev.content, resolved)) {
-            return { status: "ready", content: resolved, revision: reloadToken, ...tag };
+          if (!isThisFile(prev) || prev.status !== "ready") {
+            return { status: "ready", content: resolved, revision: freshRevision, ...tag };
+          }
+          if (!sameFileContent(prev.content, resolved)) {
+            const nextRevision = Math.max(freshRevision, prev.revision + 1);
+            return { status: "ready", content: resolved, revision: nextRevision, ...tag };
           }
           // Unchanged: nothing redraws. When the payload cannot show that, a
-          // new revision has viewers that read the file themselves read it again.
-          return provesUnchanged(resolved) ? prev : { ...prev, revision: reloadToken };
+          // strictly monotonic revision has self-reading viewers read it again.
+          if (provesUnchanged(resolved)) return prev;
+          const nextRevision = Math.max(freshRevision, prev.revision + 1);
+          return { ...prev, content: resolved, revision: nextRevision };
         });
       })
       .catch((err: unknown) => {
@@ -334,10 +391,14 @@ export function useFileContent(
     const onRevalidatedContent = (updatedKey: string, content: FileContent, revision: number) => {
       if (updatedKey !== key) return;
       setState((prev) => {
-        if (prev.key === key && prev.epoch === accountReadEpoch && prev.status === "ready" && sameFileContent(prev.content, content) && provesUnchanged(content)) {
+        const sameCurrentFile = prev.key === key && prev.epoch === accountReadEpoch;
+        if (sameCurrentFile && prev.status === "ready" && sameFileContent(prev.content, content) && provesUnchanged(content)) {
           return prev;
         }
-        return { status: "ready", content, revision: Math.max(revision, prev.status === "ready" ? prev.revision + 1 : revision), key, epoch: accountReadEpoch };
+        const nextRevision = sameCurrentFile && prev.status === "ready"
+          ? Math.max(revision, prev.revision + 1)
+          : revision;
+        return { status: "ready", content, revision: nextRevision, key, epoch: accountReadEpoch };
       });
     };
     savedTextListeners.add(onSavedText);

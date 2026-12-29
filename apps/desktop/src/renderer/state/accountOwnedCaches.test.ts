@@ -342,18 +342,64 @@ describe("persisted lane cache of another machine's copy", () => {
 
     // A fresh revalidation started AFTER the save applies cleanly.
     const savedAfter = fc.getSavedFileTextVersion(scope, "ws-1", "notes.txt");
+    const epochAfter = fc.getFileContentEpoch(scope, "ws-1", "notes.txt");
     const freshRes = fc.applyRevalidatedFileContent(
       scope,
       "ws-1",
       "notes.txt",
       { ...base, content: "v3-external-after-save", size: 22 },
       savedAfter,
+      epochAfter,
     );
     expect(freshRes).toEqual({ applied: true, changed: true });
     expect(fc.getCachedFileContent(scope, "ws-1", "notes.txt")?.content).toBe("v3-external-after-save");
 
+    // Delayed pre-watcher revalidation v2 vs watcher v3 (including cross-view shared cache):
+    // Watcher invalidates the cache (bumping content epoch) and publishes v3 before delayed v2 lands.
+    const savedBeforeWatcher = fc.getSavedFileTextVersion(scope, "ws-1", "notes.txt");
+    const epochBeforeWatcher = fc.getFileContentEpoch(scope, "ws-1", "notes.txt");
+    fc.invalidateFileContent(scope, "ws-1", "notes.txt");
+    fc.primeFileContent(scope, "ws-1", "notes.txt", { ...base, content: "v4-watcher-fresh", size: 16 });
+    const staleAfterWatcher = fc.applyRevalidatedFileContent(
+      scope,
+      "ws-1",
+      "notes.txt",
+      { ...base, content: "v2-delayed-revalidation", size: 23 },
+      savedBeforeWatcher,
+      epochBeforeWatcher,
+    );
+    expect(staleAfterWatcher).toEqual({ applied: false, changed: false });
+    expect(fc.getCachedFileContent(scope, "ws-1", "notes.txt")?.content).toBe("v4-watcher-fresh");
+
+    // Same-size metadata self-reading preview (e.g. PDF with contentOmitted & no modifiedAtMs):
+    // revalidation must still treat it as changed so viewers re-read instead of stalling.
+    const pdfBase = {
+      path: "spec.pdf",
+      content: "",
+      size: 4096,
+      totalSize: 4096,
+      truncated: false,
+      isBinary: true,
+      contentOmitted: true,
+      encoding: "utf-8" as const,
+      languageId: "plaintext",
+      nextOffset: null,
+    };
+    fc.primeFileContent(scope, "ws-1", "spec.pdf", pdfBase);
+    const pdfEpoch = fc.getFileContentEpoch(scope, "ws-1", "spec.pdf");
+    const pdfReval = fc.applyRevalidatedFileContent(
+      scope,
+      "ws-1",
+      "spec.pdf",
+      { ...pdfBase },
+      fc.getSavedFileTextVersion(scope, "ws-1", "spec.pdf"),
+      pdfEpoch,
+    );
+    expect(pdfReval).toEqual({ applied: true, changed: true });
+
     // Account switch drops the remote file cache entry.
     publishAccountStatus(status("user-b"));
     expect(fc.getCachedFileContent(scope, "ws-1", "notes.txt")).toBeNull();
+    expect(fc.getCachedFileContent(scope, "ws-1", "spec.pdf")).toBeNull();
   });
 });
