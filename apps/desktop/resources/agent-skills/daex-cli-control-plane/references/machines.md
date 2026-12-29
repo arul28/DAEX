@@ -3,13 +3,18 @@
 ## Running one command on another machine
 
 To run tests, a build, or a CLI signed in only there, keep this chat where it
-is and run the command there. It runs in **your code there**: a copy of this
-chat's code that DAEX keeps on that machine (not a lane), at your commit with
-your uncommitted changes applied. Nothing is installed for you; install deps
-there yourself when a command needs them, and they stay for the next run.
+is and run the command there. It runs in **your code there**: a shared workspace
+for this lane on that machine (a Lead, subagents, and CLI sessions in the same
+lane share one copy, while shell ownership stays with the requesting session).
+Unpushed commits, dirty edits, non-Git folders, and large files sync
+automatically, and edits generated on the runner (lockfiles, codegen, test
+outputs) sync back to your lane. On a borrowed DAEX Cloud runner, Git-backed
+code workspaces also reuse warm per-repo snapshots and run the lane setup
+template; on your own machines, install deps there when a command needs them
+and they stay for the next run.
 
 ```bash
-daex shell start --machine "Windows PC" --wait -- npm test   # unpushed commits + dirty diff sync automatically (<= 16 MiB)
+daex shell start --machine "Windows PC" --wait -- npm test   # two-way workspace sync (unpushed + dirty + runner edits)
 daex terminal list --machine "Windows PC" --text   # this chat's shells there
 daex shell clean --machine "Windows PC"            # delete your code there when done
 daex shell clean remote-work-<id> --machine "Windows PC"   # delete what a chat you started left there
@@ -18,7 +23,8 @@ daex shell clean remote-work-<id> --machine "Windows PC"   # delete what a chat 
 - A command that needs no code (`nvidia-smi`, a GPU job, a system check):
   `daex shell start --machine "Windows PC" --no-code --wait -- nvidia-smi`
   runs in an empty folder there, removed when the shell ends. No commit,
-  push or checkout needed. For one line with shell syntax, use
+  push or checkout needed. Pure screen and device-only commands also skip code
+  setup automatically. For one line with shell syntax, use
   `-c "df -h | tail -1"` in place of `--`: that machine's own shell runs it
   (PowerShell on Windows). For a GitHub or DAEX private project, `--clone`
   confirms setup on the target. DAEX reuses a checkout or clones under its
@@ -26,18 +32,27 @@ daex shell clean remote-work-<id> --machine "Windows PC"   # delete what a chat 
   Example: `daex lanes list --machine Studio --project web --clone --clone-dir /work --json`.
   The `projectFolders` field gives the actual folder on each computer.
 - Put all the steps in one call: `--wait -- sh -c "npm ci && npm test"`, or
-  write a script and run it once. Each call opens a new shell there and syncs
-  your code there again, so one call per command is slow. Do not do that.
+  write a script and run it once. Multiple commands can share one workspace
+  concurrently (for example a dev server alongside tests), though batching
+  related steps into one shell is still faster.
 - The shell runs in the background there: no list on that machine shows it
   (it is archived from the start). Read it with `daex terminal read --machine …`.
 - The command uses that machine's shell (PowerShell on Windows).
-- A file made there that git does not track (generated code, a pushed
-  fixture) stays through the next sync. Unpushed work there (edits to tracked
-  files, commits) stops a sync until you pass `--code as-is` (use it as it
-  is) or `--code fresh` (throw that work away). `--code as-is` runs on
-  whatever commit the copy there is on, not your files: it prints that commit
-  and your HEAD and warns on stderr when they differ. Never use it to test
-  your change.
+- **Bidirectional sync & conflicts:** Files created or modified on the runner
+  sync back to your local lane automatically. If both sides edit the same file,
+  DAEX preserves both versions outside the checkout and prints the conflicts
+  directory while other files keep syncing; find the JSON record in that
+  directory whose `"path"` matches the conflicted file, set `"resolve"` to
+  `"local"` or `"runner"`, and rerun. Sync pauses during local Git index
+  changes, merges, and rebases. `--code as-is` skips preparation on an existing
+  copy (live sync and other sessions can still touch it). Shared workspaces
+  refuse destructive `--code fresh` resets (older chat-owned copies on older
+  DAEX peers still support `--code fresh` and use the older 16 MiB one-way Git
+  bundle/patch path).
+- **Private files & artifacts:** Sync skips `node_modules`/build trees, `.git`,
+  ignored files, and private files like `.env`. To opt in for a specific lane
+  and target machine, add a grant in `<ADE_HOME>/remote-work/grants.json`
+  (`privateFiles` sync one-way source → runner; `artifacts` sync both ways).
 - Desktop capabilities before acting: run read-only `daex machines list --capabilities --text`
   (or `--json`) or `daex devices --kind screen --text` to check per-machine screen viewing,
   input/control and desktop streaming separately for agent lane vs personal screen (`unknown`
@@ -45,32 +60,20 @@ daex shell clean remote-work-<id> --machine "Windows PC"   # delete what a chat 
 - Devices work the same way: `daex devices --text`, then `daex devices use`, or
   `--machine <name>` on one command; see daex-computer-use
   `references/other-machines.md`.
-- To move one file (a fixture, a build log, a screenshot), use
-  `daex files push --machine "Windows PC" ./local.bin test/fixtures/` and
-  `daex files pull --machine "Windows PC" build/out.log ./logs/`. Paths there
-  are relative to your code there; up to 256 MiB, checked by sha256. Never send
-  a file as base64 or `echo` inside shell commands: that takes several shells
-  per file. A pushed file that git does not track stays through the next sync;
-  one that overwrites a tracked file counts as an edit made there.
-- Unpushed commits and uncommitted changes share a 16 MiB raw cap when syncing
-  to another of your own computers (push first if over 16 MiB, in a shallow clone,
-  with submodules/LFS, or when targeting `--machine cloud`). Over 16 MiB of
-  uncommitted changes do not sync: commit and push them, or carry them over by hand,
-  each command there with `--code as-is`: check that the copy
-  is on your commit (`git rev-parse HEAD`; `git checkout <sha>` if not, after
-  saving work done there), tar the changed files here, `daex files push` the
-  bundle, unpack it (`tar -xzf <bundle>`), and delete there what
-  `git diff --name-only --diff-filter=D HEAD` lists here.
+- To move a single ignored or build-artifact file (a fixture, a build log, a
+  screenshot), use `daex files push --machine "Windows PC" ./local.bin test/fixtures/`
+  and `daex files pull --machine "Windows PC" build/out.log ./logs/`. Paths
+  there are relative to your code there; up to 256 MiB, checked by sha256.
+  Never send a file as base64 or `echo` inside shell commands: that takes
+  several shells per file.
 - That computer runs other people's and other chats' work too. Stop only a
   process you started, by its PID (`kill <pid>`, `Stop-Process -Id <pid>`).
   Never stop by name (`pkill -f electron`, `taskkill /IM node.exe`): it ends
   DAEX and every other chat's processes there.
-- Git moves code between the machines. To keep work you did there, commit and
-  push from there (`daex shell start --machine … --code as-is -- git push origin HEAD:<branch>`),
-  then pull here.
-- Your code there goes by itself after a week unused, or when this chat is
-  deleted or archived; unpushed work there stays, except when the chat is
-  deleted. A whole task with its own lane there is `daex chat create --machine`.
+- Your code there goes by itself after a week unused, or when the owning lane
+  (or personal chat) is deleted; deleting a single chat does not drop a shared
+  lane workspace or runner. A whole task with its own lane there is
+  `daex chat create --machine`.
 
 ## Moving this chat to another machine
 

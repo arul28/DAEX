@@ -293,7 +293,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     "user",
   );
   const decline = deps.declineError ?? ((message: string) => new AdeExpectedError(message, "user"));
-  const stoppedError = () => new AdeExpectedError(`Stopped waiting for this chat's ${BRAND.CLOUD_NAME} runner.`, "user");
+  const stoppedError = () => new AdeExpectedError(`Stopped waiting for the borrowed ${BRAND.CLOUD_NAME} runner.`, "user");
 
   const resolveRunnerOwner = (chatSessionId: string): Promise<CloudRunnerOwner> =>
     resolveCloudRunnerOwner(chatSessionId, deps.resolveRunnerLaneId, (error) => {
