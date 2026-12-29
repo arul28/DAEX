@@ -268,6 +268,12 @@ struct CloudSignInStepDetail: View {
           resumeAfterConsent(token)
         } onClose: {
           if token == attempt { consentOpen = false }
+        } onDeclined: {
+          guard token == attempt else { return }
+          consentOpen = false
+          // A no moves nothing by itself: the server then offers a free model without ads.
+          freeModelError = "Ads are off, so \(label) can't start. Pick another model, or turn ads on in Settings › \(Brand.cloudName)."
+          Task { await onDone() }
         }
       }
     }

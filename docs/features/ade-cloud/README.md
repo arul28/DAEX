@@ -693,14 +693,14 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
   - *California, the UK, Australia, Canada, or a browser with Global Privacy
     Control:* Send opens the consent sheet once (desktop and web:
     `confirmFreeModelSend`, from `confirmCloudFreeModelSend` in
-    `useFreeModelsDraft` for a new chat; iPhone: `workCloudFreeModelsAsk`
-    from `submitOnCloud`). **Agree** saves the yes, then the message goes.
-    **Disable ads** saves the no and sends nothing on desktop and web: the
-    draft keeps its message and its model, and `FreeModelsAdsOffCard` shows
-    above the prompt box with **Turn ads on** (the sheet again, then the
+    `useFreeModelsDraft` for a new chat; iPhone:
+    `NewChatCloudPick.askFreeModelsIfNeeded`). **Agree** saves the yes, then
+    the message goes. **Disable ads** saves the no and sends nothing: the
+    draft keeps its message and its model, and `FreeModelsAdsOffCard`
+    (iPhone: `WorkFreeModelsAdsOffCard`) shows above the prompt box with **Turn ads on** (the sheet again, then the
     message goes), **Use OpenCode Zen** and the model picker. A later Send
-    after a no shows the card, not the sheet. The iPhone still says **Not
-    now**, and its no sends the message on Zen.
+    after a no shows the card, not the sheet. iPhone apps from before this
+    say **Not now**, and their no sends the message on Zen.
   - *Anywhere else:* the draft starts on Zen's free model, and nothing is asked.
   - Closing the sheet sends nothing and keeps the composer as it was; a save
     that fails keeps the sheet open with its error. A second press while the
@@ -1819,13 +1819,16 @@ the inference keys and handles consent and country checks
   never overridden. An unknown state or country is asked. Global Privacy
   Control over no answer, or over an `auto` yes, saves a `gpc` no: no device
   starts them on after it, and the person is asked (`consent: null`).
-- **Sending and recovery on desktop and web.** Before a Free Model send,
+- **Sending and recovery.** Before a Free Model send,
   the composer checks the account and asks for consent if needed. Closing
   the sheet cancels the send. If the server still returns
   `free_models_consent`, the turn shows `FreeModelFailureRecovery` with
   **Turn ads on** (the sheet, then that message again), **Use OpenCode Zen**
   and the model picker.
-  A tracking refusal on the watching iPhone has its own instructions.
+  The iPhone's failure card (`WorkTurnErrorBlockView`) does the same.
+  A tracking refusal on the watching iPhone has its own instructions. The app
+  asks Apple's tracking question itself before such a send
+  ([iOS companion](../sync-and-multi-device/ios-companion.md)).
   Only a viewer report that returns `ok: true` counts as a recent look.
   A rejected report makes the next send refresh the account.
 - **Cards in the composer.** A visible desktop or web pane can claim a

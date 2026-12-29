@@ -117,26 +117,14 @@ extension WorkSessionDestinationContent {
     // the message from the comments alone.
     guard !text.isEmpty || includeThreadComments else { return false }
     guard canSendChatMessages else { return false }
-    // Hard block: never send on an ad-supported DAEX Free Model while ATT tracking is off.
-    // Suspend inside `sendMessage` while the recovery sheet is open so switching to
-    // OpenCode Zen or turning on tracking completes the send in-place and clears the composer draft.
-    if sponsoredFreeModelsForOutgoingSend(useSteer: useSteer) != nil,
-       CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
-      finishTrackingOffRecovery(shouldSend: false)
-      let shouldSend = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-        trackingOffRecoveryContinuation = continuation
-        trackingOffRecoveryPresented = true
-      }
-      guard shouldSend else { return false }
-      // Refresh steer/send preconditions after suspending across the recovery sheet.
+    // Never send on a DAEX Free Model before its ads are agreed to and this iPhone
+    // allows tracking. Waits here for the answer, so a yes completes the send in
+    // place and clears the draft; a no keeps the message and shows the ads-off card.
+    if let heldModel = freeModelHoldingSend(useSteer: useSteer) {
+      guard await askFreeModels(heldModel) else { return false }
+      // Refresh steer/send preconditions after the wait, and the model it runs on now.
       useSteer = shouldSteerActiveTurn
-      guard !sending || useSteer, canSendChatMessages else { return false }
-      // Re-verify after recovery: if the outgoing send is still on an ad-supported
-      // model without tracking authorized, refuse to send.
-      if sponsoredFreeModelsForOutgoingSend(useSteer: useSteer) != nil,
-         CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
-        return false
-      }
+      guard !sending || useSteer, canSendChatMessages, freeModelHoldingSend(useSteer: useSteer) == nil else { return false }
     }
     if workChatBlocksManualCompactSend(
       text: text,

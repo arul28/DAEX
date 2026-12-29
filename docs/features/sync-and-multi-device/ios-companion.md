@@ -243,11 +243,22 @@ The phone sends `mobileChatSlimV1`; the host applies
   machine with nothing signed in starts new chats on the free default. With
   DAEX Cloud picked, the account answers instead of a machine
   (`workCloudFreeDefaultModelId`, from `GET /cloud/sign-ins` and the account
-  state's `freeModels`). Its first message on a DAEX Free Model with no yes
-  yet, while they run for the person, opens the gate sheet
-  (`workCloudFreeModelsAsk`) from `submitOnCloud`: Agree sends,
-  Not now saves the no (`onDecline`) and sends on Zen, closing keeps the
-  draft.
+  state's `freeModels`).
+- **A send on a DAEX Free Model** (New Chat, the Hub, an open chat; on DAEX
+  Cloud or a computer) goes through `NewChatCloudPick.askFreeModelsIfNeeded`,
+  which `workFreeModelsSendStep` decides:
+  - Agreed, or in a place where nobody is asked: it goes. Gravity needs the
+    hashed email, which Apple lets the app send only with tracking allowed, so
+    the first such send shows Apple's own prompt, with no DAEX sheet before it.
+    With tracking off, `WorkTrackingOffRecoverySheet` offers Settings, OpenCode
+    Zen for this message, or the person's own plan.
+  - A yes is needed: the gate sheet (`workCloudFreeModelsAsk`). **Agree** saves
+    the yes and sends. **Disable ads** saves the no and sends nothing.
+  - Ads are off: nothing is sent or switched, and the message stays in the box
+    under `WorkFreeModelsAdsOffCard`: **Turn ads on** (the sheet, then the
+    message goes), **Use OpenCode Zen** and **Other models**. A turn refused
+    with `free_models_consent` shows the same buttons in the thread
+    (`WorkTurnErrorBlockView`).
 - `WorkModelPickerSheet` merges providers per group (`workMergedProvidersByKey`,
   because SwiftUI traps on duplicate `ForEach` ids) and is a `LazyVStack`
   (one provider can list hundreds of models). `ModelPickerListRow` is

@@ -894,6 +894,10 @@ extension WorkChatSessionView {
             _ = await onSelectModel(id, "opencode")
           }
         },
+        onTurnAdsOn: !freeModelAdsNeedYes ? nil : {
+          turnFreeModelAdsOn(then: hasRetryableUserPrompt(forTurnId: card.turnId) ? { retryFailedTurn(turnId: card.turnId, allowFallback: false) } : nil)
+        },
+        onUseZen: openModelPicker == nil || !freeModelAdsNeedYes ? nil : { useOpenCodeZen() },
         onSignIn: isAccountSignedIn ? nil : { accountSignInSheetPresented = true }
       )
       .equatable()

@@ -787,10 +787,10 @@ it.
   - **Turning them off.** Settings > DAEX Cloud has a **DAEX Free Models**
     switch beside the add-ons (`CloudPlans.tsx`; iOS `CloudFreeModelsCard` on
     the cloud dashboard). Off saves the consent's no on the account, which
-    stops them on every device and deletes the viewer records; on (desktop and
-    web) opens the consent sheet. The phone turns them on from the picker only.
-    With the answer `declined`, the desktop and web picker lists no DAEX
-    Free Models rows; a chat already on one gets the server's sentence.
+    stops them on every device and deletes the viewer records; on opens the
+    consent sheet. With the answer `declined`, no picker lists the DAEX Free
+    Models rows; a send in a chat already on one stops with **Turn ads on** or
+    another model.
   - **Account level.** Consent, the viewer report and ad requests take no
     pin; only the chat's launch and turns go to its machine.
 - **DAEX Cloud drafts.** A new chat on DAEX Cloud lists

@@ -7119,7 +7119,8 @@ private struct WorkSponsoredDockRunningPreviewHost: View {
 }
 
 /// A free model that can't answer, as the transcript draws it: daily limit with
-/// Unlimited DeepSeek/GLM quick-switches + provider chips, Plus upgrade, and GitHub hold.
+/// Unlimited DeepSeek/GLM quick-switches + provider chips, Plus upgrade, GitHub hold and
+/// ads off, after the ads-off card a stopped send shows above the prompt box.
 struct WorkFreeModelErrorPreviewHarness: View {
   init() {
     _ = seedDaexFreeModelsPreviewAccount(leftPercent: 0)
@@ -7138,6 +7139,7 @@ struct WorkFreeModelErrorPreviewHarness: View {
 
   private var cards: [WorkEventCardModel] {
     [
+      card(WorkAdeFreeHeldRefusal.consent.rawValue, "Turn on \(Brand.name) Free Models first."),
       card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "You've used today's allowance for this model. It resets at midnight UTC. Keep coding right now with DeepSeek or GLM, or switch to your own provider."),
       card(WorkAdeFreeHeldRefusal.planRequired.rawValue, "This free model is included with \(Brand.name) Plus and above, along with 2× daily allowance.", modelId: "opencode/ade-free/gpt-6.2-sol"),
       card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used the smaller daily limit for this model. It resets at midnight UTC. Connect a GitHub account at least 30 days old in Settings to raise it, or switch to another free model or a provider you already have an account for."),
@@ -7147,6 +7149,7 @@ struct WorkFreeModelErrorPreviewHarness: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 16) {
+        WorkFreeModelsAdsOffCard(modelId: "opencode/ade-free/deepseek-v4.1-flash-1214", onTurnAdsOn: {}, onUseZen: {}, onOtherModels: {})
         ForEach(Array(cards.enumerated()), id: \.offset) { _, card in
           WorkTurnErrorBlockView(
             card: card,
@@ -7154,6 +7157,8 @@ struct WorkFreeModelErrorPreviewHarness: View {
             onSwitchModel: {},
             onPickProvider: { _ in },
             onSelectFreeModel: { _ in },
+            onTurnAdsOn: {},
+            onUseZen: {},
             onConnectGitHub: {}
           )
         }

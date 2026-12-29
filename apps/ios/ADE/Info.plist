@@ -112,7 +112,7 @@
   <key>NSMicrophoneUsageDescription</key>
   <string>DAEX uses the microphone for voice calls and dictation. A call sends your voice to the AI service that answers it. Dictation stays on your device.</string>
   <key>NSUserTrackingUsageDescription</key>
-  <string>DAEX shares a one-way hash of your account email with Gravity, its ad partner, to show more relevant ads in DAEX Cloud chats. Ads still show if you say no.</string>
+  <string>DAEX shares a one-way hash of your account email with Gravity, its ad partner, to show more relevant ads. DAEX Free Models need this on iPhone. Other DAEX Cloud ads still show if you say no.</string>
   <key>NSPhotoLibraryAddUsageDescription</key>
   <string>DAEX saves the proof videos you choose to your photo library. It only adds them and never reads your photos.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
