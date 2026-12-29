@@ -447,6 +447,16 @@ describe("Revyl runner budget", () => {
     expect(await errorCode(await buildCall("build.start", source, revylOnly))).toBe("phone_busy");
     expect(harness.rows("select * from cloud_phone_builds")).toEqual([]);
   });
+
+  it("returns 409 phone_builds_on_phone when the account routes to NoMac even with 0 Revyl budget", async () => {
+    harness.env.NOMAC_API_KEY = "nomac-key";
+    seedRevylSecondsLeft(0);
+    harness.insert("cloud_phone_revyl", { user_id: OWNER, external_id: `ade-${OWNER}`, app_id: BUILD_APP, created_at: clock, updated_at: clock });
+    const answer = await buildCall("build.start", source, { providers: ["nomac", "revyl"] });
+    expect(answer.status).toBe(409);
+    expect(await errorCode(answer)).toBe("phone_builds_on_phone");
+    expect(harness.rows("select * from cloud_phone_builds")).toEqual([]);
+  });
 });
 
 describe("Revyl build recipes and stream negotiation", () => {
@@ -462,19 +472,15 @@ describe("Revyl build recipes and stream negotiation", () => {
     expect(command).toContain("pod install --no-repo-update || pod install; cp Podfile Pods/.ade-Podfile");
   });
 
-  it("runs lifecycle scripts on lockfile hits and only skips plain standalone installs", () => {
+  it("keeps cached node_modules on lockfile hits while still running incremental install scripts", () => {
     const recipe = revylRecipe(BUILD_APP, {
       sub: ".", scheme: "App", configuration: "Debug", clean: false, prebuilt: false, expo: true,
       image: "ios-macos-26-xcode-27.2", cacheKey: "demo", lockfiles: ["package-lock.json"],
     }) as { setup_steps: Array<{ command: string }> };
     const setup = recipe.setup_steps[0]!.command;
-    const script = setup.match(/\[ ! -d patches \] && node -e '([^']+)'/)![1]!;
-    const canSkip = (manifest: Row) => runInNewContext(script, { require: () => manifest, process: { exit: (code: number) => code } }) === 0;
-    expect(canSkip({ scripts: { test: "vitest" } })).toBe(true);
-    expect(canSkip({ workspaces: ["packages/*"] })).toBe(false);
-    for (const hook of ["preinstall", "install", "postinstall", "prepare"]) {
-      expect(canSkip({ scripts: { [hook]: "node setup.js" } })).toBe(false);
-    }
+    expect(setup).toContain("cmp -s \"$LOCK\" node_modules/.ade-lockfile");
+    expect(setup).toContain("npm install --prefer-offline --no-audit --no-fund");
+    expect(setup).not.toContain("skipping install");
   });
 
   it("waits for non-host ICE candidates before starting grace and finishes immediately on completion", async () => {

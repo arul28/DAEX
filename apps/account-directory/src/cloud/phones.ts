@@ -2671,6 +2671,21 @@ async function buildAllowance(
   const hasLiveRevyl = hasLiveRevylPhone || context.live?.where.provider === "revyl";
   const free = routesAsFree(context.account);
   const plan = planIdOf(context.account);
+  if (!hasLiveRevyl) {
+    const drives = clientDrives(body.providers);
+    const builds = cloudPhoneBuildNeedsOf(body.builds);
+    const device = isCloudPhoneDevice(body.device) ? body.device : undefined;
+    // Check whether this request routes to Revyl before checking Revyl runner seconds, so accounts
+    // that build on the phone itself (NoMac) still receive 409 phone_builds_on_phone even with 0 Revyl budget.
+    const route = routeOf(env, { picked, free }, drives);
+    if (route instanceof Response) return { refusal: route };
+    const wanted = { needs: [], ...(device ? { device } : {}), free, revylOpen: true, drives };
+    const planned = routeForNeeds(env, route, wanted);
+    if (planned instanceof Response) return { refusal: planned };
+    const routed = routeForBuilds(env, planned, { ...wanted, builds, gapped: await buildGaps(env, builds, now, free ? userId : null) });
+    if (routed instanceof Response) return { refusal: routed };
+    if (routed.order[0] !== "revyl") return { refusal: fail("phone_builds_on_phone", "This account's cloud iPhone builds on the phone itself, so a build starts the phone.", 409) };
+  }
   let maxSeconds = REVYL_BUILD_MAX_SECONDS;
   let phoneStopAt: number | undefined;
   if (startRequest && !picked) {
@@ -2684,20 +2699,6 @@ async function buildAllowance(
     }
     maxSeconds = Math.min(REVYL_BUILD_MAX_SECONDS, budget.share);
     if (budget.phones) phoneStopAt = now + Math.floor((budget.seconds - maxSeconds) / budget.phones) * 1000;
-  }
-  if (!hasLiveRevyl) {
-    const drives = clientDrives(body.providers);
-    const builds = cloudPhoneBuildNeedsOf(body.builds);
-    const device = isCloudPhoneDevice(body.device) ? body.device : undefined;
-    // Uploads and lookups follow provider routing without reserving or requiring runner seconds.
-    const route = routeOf(env, { picked, free }, drives);
-    if (route instanceof Response) return { refusal: route };
-    const wanted = { needs: [], ...(device ? { device } : {}), free, revylOpen: true, drives };
-    const planned = routeForNeeds(env, route, wanted);
-    if (planned instanceof Response) return { refusal: planned };
-    const routed = routeForBuilds(env, planned, { ...wanted, builds, gapped: await buildGaps(env, builds, now, free ? userId : null) });
-    if (routed instanceof Response) return { refusal: routed };
-    if (routed.order[0] !== "revyl") return { refusal: fail("phone_builds_on_phone", "This account's cloud iPhone builds on the phone itself, so a build starts the phone.", 409) };
   }
   if (startRequest) {
     const network = await unverifiedLimit(env, startRequest, context.account, "cloud_create", now, waitUntil);

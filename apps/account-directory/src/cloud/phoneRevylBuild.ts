@@ -244,13 +244,11 @@ function expoInstallSteps(): string[] {
     'ade_install() { case "$PM" in bun) ade_run bun install --frozen-lockfile ;; pnpm) ade_run pnpm install --frozen-lockfile ;; yarn) if [ -f .yarnrc.yml ]; then ade_run corepack yarn install --immutable; else ade_run yarn install --frozen-lockfile; fi ;; npm) npm ci ;; *) npm install ;; esac; }',
     'case "$PM" in npm|npm-install) NPM_MAJOR=$(npm --version 2>/dev/null | cut -d. -f1) ;; *) NPM_MAJOR= ;; esac',
     'case "$NPM_MAJOR" in ""|[0-9]|1[01]) ;; *) if ! grep -qs \'"allowScripts"\' "$APP/package.json" "$LOCKDIR/package.json"; then echo "DAEX: npm $NPM_MAJOR runs no dependency install scripts unless package.json allows them. If a native package fails below, run npm approve-scripts <package> in the project and commit package.json."; fi ;; esac',
-    // Even a matching lockfile needs the install lifecycle for workspaces, patches and root scripts.
+    // On a matching cached lockfile, keep cached node_modules intact instead of nuking it with `npm ci`,
+    // while still running the package manager so dependency lifecycle scripts and patches always execute.
     'if [ -n "$LOCK" ] && [ -d "$APP/node_modules" ] && cmp -s "$LOCK" node_modules/.ade-lockfile; then',
-    `  if [ "$LOCKDIR" = "$APP" ] && [ ! -f pnpm-workspace.yaml ] && [ ! -d patches ] && node -e 'const p = require("./package.json"); process.exit(p.workspaces || ["preinstall","install","postinstall","prepare"].some(k => k in (p.scripts || {})) ? 1 : 0)'; then`,
-    '    echo "DAEX: packages from the cache match $LOCK; skipping install ($PM)."',
-    '  else',
-    '    case "$PM" in npm|npm-install) npm install --no-audit --no-fund ;; *) ade_install ;; esac',
-    '  fi',
+    '  echo "DAEX: packages from the cache match $LOCK; running incremental install ($PM)."',
+    '  case "$PM" in npm|npm-install) npm install --prefer-offline --no-audit --no-fund ;; *) ade_install ;; esac',
     'else',
     '  echo "DAEX: installing packages ($PM)."',
     '  ade_install',
