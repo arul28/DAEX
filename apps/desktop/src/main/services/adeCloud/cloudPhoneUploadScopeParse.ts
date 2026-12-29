@@ -135,6 +135,8 @@ export type ShellWord = {
   command: number;
   /** Where that command's output goes, when not to the log. */
   output?: "file" | "pipe";
+  /** The file `>` writes. */
+  written?: boolean;
 };
 
 /** Stands for `"` while a here-document is read as one quoted word. */
@@ -193,6 +195,7 @@ export function shellWords(text: string): ShellWord[] {
   let parts: ShellPart[] | null = null;
   const heredocs: Array<{ end: string; tabs: boolean; quoted: boolean }> = [];
   const outputs = new Map<number, "file" | "pipe">();
+  let written = false;
   const push = (chunk: string): void => {
     parts ??= [];
     const last = parts[parts.length - 1];
@@ -202,7 +205,8 @@ export function shellWords(text: string): ShellWord[] {
   const add = (part: ShellPart): void => { (parts ??= []).push(part); };
   const endWord = (): void => {
     if (!parts) return;
-    words.push({ parts, first, heredoc: null, command });
+    words.push({ parts, first, heredoc: null, command, ...(written ? { written } : {}) });
+    written = false;
     const only = parts.length === 1 && parts[0]!.kind === "text" ? parts[0]!.text : null;
     const lead = parts[0]!.kind === "text" ? parts[0]!.text : "";
     if (first) first = (only !== null && SHELL_LEADS.has(only)) || ASSIGNMENT.test(lead);
@@ -319,7 +323,10 @@ export function shellWords(text: string): ShellWord[] {
       at += 1;
     } else if (ch === "<" || ch === ">") {
       endWord();
-      if (ch === ">" && !/^>+\s*(?:&|["']?\/dev\/)/.test(src.slice(at, at + 40))) outputs.set(command, "file");
+      if (ch === ">" && !/^>+\s*(?:&|["']?\/dev\/)/.test(src.slice(at, at + 40))) {
+        outputs.set(command, "file");
+        written = true;
+      }
       at += 1;
     } else {
       push(ch);
@@ -389,7 +396,7 @@ export function rubyCode(source: string): { code: string; strings: RubyString[] 
       at = end + 1;
       continue;
     }
-    if (/^<<(?:[~-]["'`]?\w|["'`]?[A-Z_])/.test(text.slice(at, at + 5)) || /^%[qQxrs]?[[({|!<]/.test(text.slice(at, at + 3))) {
+    if (/^<<(?:[~-]["'`]?\w|["'`]\w|[A-Z_])/.test(text.slice(at, at + 5)) || /^%[qQxrs]?[[({|!<]/.test(text.slice(at, at + 3))) {
       throw new ScopeUnclear("dynamic_ruby", "a Podfile or podspec writes text in a way that isn't followed");
     }
     const regex = ch === "/" && /(?:[(,=~|&!{;]|\b(?:if|when|and|or|unless))\s*$/.test(code.slice(-24));
