@@ -210,7 +210,11 @@ a capture or crop.
 
 Once a first message is sending, its destination stays fixed. Switching
 computers opens a separate pane. The first chat joins the list when ready
-without replacing the new draft.
+without taking focus. Once the computer accepts the message, the new pane
+clears the original prompt only if it is still unchanged. A transfer can
+change a file's path without changing the draft. Editing a file or typing
+a new prompt keeps the draft. Switching accounts cancels pending delivery
+before dispatch. A request already sent can still finish.
 
 The Chats tab is machine-level: `personalChatsTabOpen` (session-only) holds its
 existence, the route its active state. The page reopens the last open chat per
