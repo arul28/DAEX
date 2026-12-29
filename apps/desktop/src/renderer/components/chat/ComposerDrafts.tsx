@@ -105,14 +105,46 @@ type DraftsFullOwner = {
 };
 
 /**
- * Whether state or work bound to `bindingKey` under `stamp` is still owned by
- * the current account. Remote and unpinned (`null`) keys require the account
- * stamp to remain current (`isAccountReadCurrent`); this computer's own
- * (`local:`) copies stay across sign-out and across `local <-> remote` switches.
+ * Whether local display/storage state bound to `bindingKey` under `stamp` is
+ * still owned. Remote and unpinned (`null`) keys require the account stamp to
+ * remain current (`isAccountReadCurrent`); this computer's own (`local:`)
+ * copies stay visible across sign-out and across `local <-> remote` switches.
  */
 function isDraftBindingStillOwned(bindingKey: string | null, stamp: AccountReadStamp): boolean {
   if (!bindingKey) return isAccountReadCurrent(stamp);
   return isReadStillOwned(bindingKey, stamp);
+}
+
+/**
+ * Whether initiating or continuing a NEW draft mutation (staging, create,
+ * claim, delete, update, sendNow) or acknowledging user input (clearing the
+ * composer, showing a save receipt, surfacing a mutation error) is still valid
+ * under the real account stamp — including for `local:` projects.
+ *
+ * Stays true across same-account chat/computer switches (including
+ * `local <-> remote`) and initial account resolution (`undefined -> userId`),
+ * and turns false after any sign-out or account change (including A -> B -> A).
+ */
+function isDraftMutationAccountCurrent(stamp: AccountReadStamp): boolean {
+  return isAccountReadCurrent(stamp);
+}
+
+/**
+ * Whether a narrowly scoped COMPENSATING write on an already-mutated row may
+ * run on `bindingKey`:
+ * - Restoring a draft that `drafts.claim` already destructively deleted from
+ *   this computer's exact original local project (preventing lost claimed drafts).
+ * - Deleting a newly-created local row whose attached images were not preserved
+ *   by the runtime (preventing broken text-only drafts or scheduled sends).
+ *
+ * Remote and unpinned bindings still require `isAccountReadCurrent(stamp)` so
+ * no cross-account remote write can ever occur.
+ */
+function canRunCompensatingDraftWrite(bindingKey: string | null, stamp: AccountReadStamp): boolean {
+  if (!bindingKey || isAccountOwnedCopyKey(bindingKey)) {
+    return isAccountReadCurrent(stamp);
+  }
+  return true;
 }
 
 function sameAttachmentRefs(a: readonly AgentChatFileRef[], b: readonly AgentChatFileRef[]): boolean {
@@ -133,8 +165,8 @@ function sameDraftsFullOwner(a: DraftsFullOwner, b: DraftsFullOwner): boolean {
     && a.draftScopeKey === b.draftScopeKey
     && a.laneId === b.laneId
     && a.bindingKey === b.bindingKey
-    && isDraftBindingStillOwned(a.bindingKey, a.accountStamp)
-    && isDraftBindingStillOwned(b.bindingKey, b.accountStamp);
+    && isDraftMutationAccountCurrent(a.accountStamp)
+    && isDraftMutationAccountCurrent(b.accountStamp);
 }
 
 function withBoundedErrorEntry<T>(
@@ -491,7 +523,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     ? listErrorEntry.message
     : null;
   const mutationErrorEntry = mutationErrorsByOwner[currentOwnerKey];
-  const currentMutationError = mutationErrorEntry && isDraftBindingStillOwned(mutationErrorEntry.bindingKey, mutationErrorEntry.accountStamp)
+  const currentMutationError = mutationErrorEntry && isDraftMutationAccountCurrent(mutationErrorEntry.accountStamp)
     ? mutationErrorEntry.message
     : null;
   const error = currentMutationError ?? currentListError;
@@ -549,7 +581,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   } | null>(null);
   const saveReceiptVisible = saveReceiptState != null
     && saveReceiptState.ownerKey === currentOwnerKey
-    && isDraftBindingStillOwned(saveReceiptState.ownerBindingKey, saveReceiptState.accountStamp);
+    && isDraftMutationAccountCurrent(saveReceiptState.accountStamp);
   const saveReceiptKey = saveReceiptState?.seq ?? 0;
   const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 });
   const draftableComposerAttachments = useMemo(
@@ -668,13 +700,13 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       let changed = false;
       const next: typeof prev = {};
       for (const [key, entry] of Object.entries(prev)) {
-        if (isDraftBindingStillOwned(entry.bindingKey, entry.accountStamp)) next[key] = entry;
+        if (isDraftMutationAccountCurrent(entry.accountStamp)) next[key] = entry;
         else changed = true;
       }
       return changed ? next : prev;
     });
     setSaveReceiptState((prev) => (
-      prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
+      prev && isDraftMutationAccountCurrent(prev.accountStamp) ? prev : null
     ));
     setOpenEntryState((prev) => (
       prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
@@ -850,8 +882,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         || (expectedOwner.sessionId !== undefined && expectedOwner.sessionId !== opOwner.sessionId)
         || (expectedOwner.laneId !== undefined && expectedOwner.laneId !== opOwner.laneId)
         || (expectedOwner.contentEditRev !== undefined && expectedOwner.contentEditRev !== savedContentRev)
-        || !isDraftBindingStillOwned(operationBindingKey, expectedOwner.accountStamp)
-        || !isDraftBindingStillOwned(operationBindingKey, opAccountStamp)
+        || !isDraftMutationAccountCurrent(expectedOwner.accountStamp)
+        || !isDraftMutationAccountCurrent(opAccountStamp)
       ) {
         if (schedule !== null) throw new DraftOperationSupersededError();
         return null;
@@ -893,7 +925,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const opSeq = ++operationSeqRef.current;
     const isOperationStillAccountOwned = (): boolean => (
       operationSeqRef.current === opSeq
-      && isDraftBindingStillOwned(operationBindingKey, opAccountStamp)
+      && isDraftMutationAccountCurrent(opAccountStamp)
     );
     const abortIfAccountDropped = () => {
       if (isOperationStillAccountOwned()) return false;
@@ -939,7 +971,10 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           confirmedAttachments.some((confirmed) => sameAttachment(confirmed, stored))
         ));
         if (!runtimeConfirmedImages) {
-          if (isDraftBindingStillOwned(operationBindingKey, opAccountStamp)) {
+          // Narrow compensating cleanup: remove a newly-created local row that
+          // failed to preserve its images so no broken draft or scheduled send
+          // is left behind; never issue a cross-account remote delete.
+          if (canRunCompensatingDraftWrite(operationBindingKey, opAccountStamp)) {
             try {
               await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.delete({ id: created.id }, chatPin));
             } catch {
@@ -1007,7 +1042,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       }
       if (
         operationSeqRef.current === opSeq
-        && isDraftBindingStillOwned(operationBindingKey, opAccountStamp)
+        && isDraftMutationAccountCurrent(opAccountStamp)
       ) {
         setMutationError(opOwner, draftErrorMessage(saveError, "Could not save this draft."), opAccountStamp);
         if (
@@ -1050,7 +1085,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     } catch (operationError) {
       if (
         operationSeqRef.current === opSeq
-        && isDraftBindingStillOwned(opOwner.bindingKey, opOwner.accountStamp)
+        && isDraftMutationAccountCurrent(opOwner.accountStamp)
       ) {
         setMutationError(opOwner, draftErrorMessage(operationError, fallback), opOwner.accountStamp);
       }
@@ -1096,6 +1131,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     await runDraftOperation("Could not attach this draft.", async ({ opOwner, opSeq }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
+        || !isDraftMutationAccountCurrent(opOwner.accountStamp)
         || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
         || !draftsVisibleRef.current
       ) {
@@ -1111,14 +1147,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       }
       refreshSequenceRef.current += 1;
       const claimed = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.claim({ id: entry.id }, chatPin));
-      if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
+      if (!canRunCompensatingDraftWrite(operationBindingKey, opOwner.accountStamp)) {
         return;
       }
       if (!claimed) {
         if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
           await refresh(operationBinding);
         }
-        if (operationSeqRef.current === opSeq) {
+        if (operationSeqRef.current === opSeq && isDraftMutationAccountCurrent(opOwner.accountStamp)) {
           setMutationError(opOwner, "That draft was taken on another machine.", opOwner.accountStamp);
         }
         return;
@@ -1130,10 +1166,13 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           : current
       ));
       const claimedAttachments = draftAttachments(claimed);
-      // Restore ONLY plain unscheduled content (never re-arm a schedule on a
-      // sent/cancelled row, and never issue a duplicate retry on ambiguous error).
+      // Narrow compensating restore: put ONLY plain unscheduled content back
+      // onto the exact original local project (or same-account remote project)
+      // when `drafts.claim` already destructively deleted the row; never re-arm
+      // a schedule, never retry on ambiguous error, and never write cross-account
+      // to a remote runtime.
       const restorePlainClaimedDraft = async (reasonForUser?: string): Promise<void> => {
-        if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
+        if (!canRunCompensatingDraftWrite(operationBindingKey, opOwner.accountStamp)) {
           return;
         }
         const restorePayload = {
@@ -1162,11 +1201,11 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
               accountStamp: opOwner.accountStamp,
             }));
           }
-          if (reasonForUser && isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
+          if (reasonForUser && isDraftMutationAccountCurrent(opOwner.accountStamp)) {
             setMutationError(opOwner, reasonForUser, opOwner.accountStamp);
           }
         } catch (restoreError) {
-          if (isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
+          if (isDraftMutationAccountCurrent(opOwner.accountStamp)) {
             const detail = draftErrorMessage(restoreError, "Could not put the draft back.");
             setMutationError(
               opOwner,
@@ -1247,7 +1286,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const operationBindingKey = operationBinding?.key ?? null;
     const opOwner = readCurrentOwner();
     const opAccountStamp = opOwner.accountStamp;
-    if (!isDraftBindingStillOwned(operationBindingKey, opAccountStamp)) {
+    if (!isDraftMutationAccountCurrent(opAccountStamp) || !isDraftBindingStillOwned(operationBindingKey, opAccountStamp)) {
       return false;
     }
     if (!allowDetachedConsume && !isBindingOwnerCurrent(operationBindingKey, opAccountStamp)) {
@@ -1290,7 +1329,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     } catch (deleteError) {
       if (
         operationSeqRef.current === opSeq
-        && isDraftBindingStillOwned(operationBindingKey, opAccountStamp)
+        && isDraftMutationAccountCurrent(opAccountStamp)
       ) {
         setMutationError(opOwner, draftErrorMessage(deleteError, "Could not delete this draft."), opAccountStamp);
       }
@@ -1307,6 +1346,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     await runDraftOperation("Could not save this draft.", async ({ opOwner, opSeq }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
+        || !isDraftMutationAccountCurrent(opOwner.accountStamp)
         || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
       ) {
         return;
@@ -1316,7 +1356,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         return;
       }
       if (!updated) {
-        if (operationSeqRef.current === opSeq) {
+        if (operationSeqRef.current === opSeq && isDraftMutationAccountCurrent(opOwner.accountStamp)) {
           setMutationError(opOwner, "That draft was taken on another machine.", opOwner.accountStamp);
         }
         if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
@@ -1344,6 +1384,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             }
           : current
       ));
+      if (!isDraftMutationAccountCurrent(opOwner.accountStamp)) return;
       setOpenEntryState((current) => (
         current
         && current.entry.id === entry.id
@@ -1374,6 +1415,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     await runDraftOperation("Could not send this draft.", async ({ opOwner }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
+        || !isDraftMutationAccountCurrent(opOwner.accountStamp)
         || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
       ) {
         return;
@@ -1387,14 +1429,16 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       }
       if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
         await refresh(operationBinding);
-        setOpenEntryState((current) => (
-          current
-          && current.entry.id === entry.id
-          && current.ownerBindingKey === operationBindingKey
-          && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
-            ? null
-            : current
-        ));
+        if (isDraftMutationAccountCurrent(opOwner.accountStamp)) {
+          setOpenEntryState((current) => (
+            current
+            && current.entry.id === entry.id
+            && current.ownerBindingKey === operationBindingKey
+            && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
+              ? null
+              : current
+          ));
+        }
       }
     });
   }, [entriesOwnerBinding, isBindingOwnerCurrent, refresh, runDraftOperation]);
@@ -1406,6 +1450,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     await runDraftOperation("Could not duplicate this draft.", async ({ opOwner, opSeq }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
+        || !isDraftMutationAccountCurrent(opOwner.accountStamp)
         || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
       ) {
         return;
