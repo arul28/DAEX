@@ -458,15 +458,10 @@ function CloudAntigravityLane({ lane, expanded, toggle, autoStartSignIn = false,
 }
 
 /** An awake cloud computer's GitHub Copilot view: shares the account OAuth grants plus any local login there. */
-function CloudCopilotLane({ lane, expanded, toggle, onAccount }: LaneProps) {
+function CloudCopilotLane({ lane, expanded, toggle }: LaneProps) {
   const { pin } = useSettingsMachineScope();
   const flow = useCopilotAccounts({ pin, enabled: true, onChanged: () => invalidateAiDiscoveryCache() });
   const keys = useMachineProviderKeys("copilot", expanded);
-  const hasOAuthOrLocal = flow.snapshot
-    ? flow.snapshot.accounts.some((account) => account.state === "active" && account.availableHere)
-      || Boolean(flow.snapshot.localCopilotLogin || flow.snapshot.localGhLogin)
-    : null;
-  useReportAccount(onAccount, lane.key, hasOAuthOrLocal);
   const summary = flow.error ? "Sign-in unavailable" : copilotLoginSummary(flow.snapshot);
   return (
     <section className="kit-card ade-pv-awake">

@@ -66,7 +66,7 @@ function createTestWorld() {
     GITHUB_WEB_BASE_URL: WEB,
     GITHUB_API_BASE_URL: API,
     GITHUB_APP_INSTALL_CALLBACK_ORIGIN: BASE,
-    TRUSTED_WEB_CLIENT_ORIGINS: "https://web.ade-app.dev",
+    WEB_CLIENT_ORIGIN: "https://web.ade-app.dev",
   };
 
   let issued = 0;
