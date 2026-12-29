@@ -953,8 +953,16 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     throw new CloudPhoneError(`Downloading the built ${options.noun} failed (too many redirects).`, "download_failed");
   };
 
-  const runUnzip = (args: string[], signal: AbortSignal, maxStdoutBytes: number): Promise<string> => {
-    if (signal.aborted) return Promise.reject(new CloudPhoneError("Unpacking was cancelled.", "phone_stopped"));
+  const runUnzip = (args: string[], options: { stopSignal: AbortSignal; timeoutMs: number; maxStdoutBytes: number }): Promise<string> => {
+    const { stopSignal, timeoutMs, maxStdoutBytes } = options;
+    if (stopSignal.aborted) return Promise.reject(new CloudPhoneError("Unpacking was cancelled.", "phone_stopped"));
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combined = AbortSignal.any([stopSignal, timeoutSignal]);
+    const abortReason = (): CloudPhoneError => (
+      stopSignal.aborted
+        ? new CloudPhoneError("Unpacking was cancelled.", "phone_stopped")
+        : new CloudPhoneError("Unpacking build archive timed out.", "tool_timeout")
+    );
     return new Promise((resolve, reject) => {
       const child = spawn("unzip", args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       const chunks: Buffer[] = [];
@@ -967,7 +975,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         if (settled) return;
         settled = true;
         if (killTimer) { clearTimeout(killTimer); killTimer = null; }
-        signal.removeEventListener("abort", onAbort);
+        combined.removeEventListener("abort", onAbort);
         fn();
       };
       const onAbort = () => {
@@ -975,11 +983,11 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         try { child.kill(); } catch { /* already exited */ }
         killTimer = setTimeout(() => {
           try { child.kill("SIGKILL"); } catch { /* already exited */ }
-          finish(() => reject(new CloudPhoneError("Unpacking was cancelled.", "phone_stopped")));
+          finish(() => reject(abortReason()));
         }, 500);
         killTimer.unref?.();
       };
-      signal.addEventListener("abort", onAbort, { once: true });
+      combined.addEventListener("abort", onAbort, { once: true });
       child.stdout.on("data", (chunk: Buffer) => {
         totalOut += chunk.length;
         if (totalOut > maxStdoutBytes) {
@@ -990,9 +998,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         chunks.push(chunk);
       });
       child.stderr.on("data", (chunk: Buffer) => { errText = `${errText}${chunk.toString("utf8")}`.slice(-1000); });
-      child.on("error", (error) => finish(() => reject(aborted ? new CloudPhoneError("Unpacking was cancelled.", "phone_stopped") : error)));
+      child.on("error", (error) => finish(() => reject(aborted ? abortReason() : error)));
       child.on("close", (code) => finish(() => {
-        if (aborted) reject(new CloudPhoneError("Unpacking was cancelled.", "phone_stopped"));
+        if (aborted) reject(abortReason());
         else if (code === 0) resolve(Buffer.concat(chunks).toString("utf8"));
         else reject(new CloudPhoneError(`Unpacking build archive failed (${code ?? 1}): ${errText.trim() || "unzip failed"}`, "app_install_failed"));
       }));
@@ -1060,9 +1068,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       });
       await pipeline(Readable.fromWeb(res.body as unknown as import("node:stream/web").ReadableStream), limit, fs.createWriteStream(zipPath, { flags: "wx" }), { signal: downloadSignal });
       check();
-      const unzipSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(FALLBACK_UNZIP_TIMEOUT_MS)]);
       // Guard against zip bombs (entry count + total uncompressed bytes) BEFORE extracting.
-      const totals = await runUnzip(["-Zt", zipPath], unzipSignal, 64 * 1024);
+      const totals = await runUnzip(["-Zt", zipPath], { stopSignal: controller.signal, timeoutMs: FALLBACK_UNZIP_TIMEOUT_MS, maxStdoutBytes: 64 * 1024 });
       const totalsMatch = /(\d+)\s+files?,\s+(\d+)\s+bytes\s+uncompressed/i.exec(totals);
       if (!totalsMatch) throw new CloudPhoneError("Could not read build archive totals.", "app_install_failed");
       const entryCount = Number(totalsMatch[1]);
@@ -1074,7 +1081,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         throw new CloudPhoneError("Build archive uncompressed size exceeds limit.", "app_install_failed");
       }
       // Validate every zip member path (no absolute paths, traversal, backslashes, NULs, or duplicates) BEFORE extracting.
-      const listing = await runUnzip(["-Z1", zipPath], unzipSignal, 32 * 1024 * 1024);
+      const listing = await runUnzip(["-Z1", zipPath], { stopSignal: controller.signal, timeoutMs: FALLBACK_UNZIP_TIMEOUT_MS, maxStdoutBytes: 32 * 1024 * 1024 });
       const seenEntries = new Set<string>();
       for (const entry of listing.split(/\r?\n/)) {
         if (!entry) continue;
@@ -1092,7 +1099,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // Canonicalize extractDir up front so macOS `/var` -> `/private/var` TMPDIR symlinks never mismatch.
       const extractDir = fs.realpathSync(rawExtractDir);
       // `-o` never prompts on overwrite, `-P ""` fails immediately on encrypted entries, stdin is ignored.
-      await runUnzip(["-q", "-o", "-P", "", zipPath, "-d", extractDir], unzipSignal, 1024 * 1024);
+      await runUnzip(["-q", "-o", "-P", "", zipPath, "-d", extractDir], { stopSignal: controller.signal, timeoutMs: FALLBACK_UNZIP_TIMEOUT_MS, maxStdoutBytes: 1024 * 1024 });
       check();
       const topBundles = fs.readdirSync(extractDir)
         .filter((name) => name !== "__MACOSX" && name.endsWith(".app") && fs.lstatSync(path.join(extractDir, name)).isDirectory());

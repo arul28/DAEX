@@ -46,9 +46,8 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
 
-      - name: Install account-directory dependencies
-        working-directory: apps/account-directory
-        run: npm ci --no-audit --no-fund
+      - name: Install workspace dependencies
+        run: npm ci --no-audit --no-fund --maxsockets=50
 
       - name: Publish missing Expo Go builds
         working-directory: apps/account-directory

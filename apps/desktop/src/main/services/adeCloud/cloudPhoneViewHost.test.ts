@@ -214,15 +214,22 @@ describe("a phone's page as GPU frames", () => {
     }));
   });
 
-  it("turns wheel scrolling on NoMac's page into a coalesced pointer drag and ignores zero deltas", async () => {
+  it("turns wheel scrolling on NoMac's page into a coalesced pointer drag without premature release or edge phantom taps", async () => {
     const { host, open } = setup();
     const { viewId, window } = await drawn(open);
     window.webContents.debugger.sendCommand.mockClear();
     host.scroll({ viewId, x: 201, y: 437, deltaX: 0, deltaY: 0 });
     expect(window.webContents.debugger.sendCommand).not.toHaveBeenCalled();
     host.scroll({ viewId, x: 201, y: 437, deltaX: 0, deltaY: 40 });
+    await vi.advanceTimersByTimeAsync(50);
     host.scroll({ viewId, x: 201, y: 437, deltaX: 0, deltaY: 30 });
-    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(50);
+    // Still inside the second event's 80ms window (100ms after the first): must not have released early.
+    const midEvents = window.webContents.debugger.sendCommand.mock.calls.map(
+      (call: unknown[]) => call[1] as { type?: string; x?: number; y?: number },
+    );
+    expect(midEvents.map((e: { type?: string }) => e.type)).toEqual(["mousePressed", "mouseMoved", "mouseMoved"]);
+    await vi.advanceTimersByTimeAsync(50);
     const events = window.webContents.debugger.sendCommand.mock.calls.map(
       (call: unknown[]) => call[1] as { type?: string; x?: number; y?: number },
     );
@@ -231,6 +238,14 @@ describe("a phone's page as GPU frames", () => {
     expect(events[1]).toMatchObject({ x: 300, y: 460 });
     expect(events[2]).toMatchObject({ x: 300, y: 430 });
     expect(events[3]).toMatchObject({ x: 300, y: 430 });
+    // Reaching an edge releases cleanly without starting a stationary press that becomes a tap.
+    window.webContents.debugger.sendCommand.mockClear();
+    host.scroll({ viewId, x: 201, y: 437, deltaX: 0, deltaY: 900 });
+    await vi.advanceTimersByTimeAsync(120);
+    const edgeEvents = window.webContents.debugger.sendCommand.mock.calls.map(
+      (call: unknown[]) => call[1] as { type?: string },
+    );
+    expect(edgeEvents.map((e: { type?: string }) => e.type)).toEqual(["mousePressed", "mouseMoved", "mouseReleased"]);
   });
 
   it("crops to what was painted, and to nothing when the canvas is off the page", () => {

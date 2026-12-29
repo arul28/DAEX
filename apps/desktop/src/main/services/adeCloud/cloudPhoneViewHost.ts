@@ -69,7 +69,7 @@ type View = {
   /** A press is down: moves carry the left button. */
   pressed: boolean;
   /** Active coalesced pointer-drag gesture synthesized from wheel events on NoMac's page. */
-  wheelDrag: { x: number; y: number; timer: NodeJS.Timeout } | null;
+  wheelDrag: { x: number; y: number; timer: NodeJS.Timeout | null } | null;
   /** Null until the page's canvas has been measured. */
   canvas: CanvasMeasure | null;
   /** When the canvas was first seen, and whether the page has drawn the phone in it. */
@@ -487,8 +487,10 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
   const endWheelDrag = (view: View): void => {
     const drag = view.wheelDrag;
     if (!drag) return;
-    clearTimeout(drag.timer);
-    view.timers.delete(drag.timer);
+    if (drag.timer) {
+      clearTimeout(drag.timer);
+      view.timers.delete(drag.timer);
+    }
     view.wheelDrag = null;
     if (alive(view)) mouse(view, "end", { x: Math.round(drag.x), y: Math.round(drag.y) });
   };
@@ -522,37 +524,29 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
       if (!drag) {
         const start = { x: clampX(point.x), y: clampY(point.y) };
         mouse(view, "begin", { x: Math.round(start.x), y: Math.round(start.y) });
-        const timer = schedule(view, () => endWheelDrag(view), 80);
-        drag = { x: start.x, y: start.y, timer };
+        drag = { x: start.x, y: start.y, timer: null };
         view.wheelDrag = drag;
-      } else {
+      } else if (drag.timer) {
         clearTimeout(drag.timer);
         view.timers.delete(drag.timer);
+        drag.timer = null;
       }
       const nx = clampX(drag.x - scrollArgs.deltaX);
       const ny = clampY(drag.y - scrollArgs.deltaY);
       const hitX = scrollArgs.deltaX !== 0 && (nx <= minX || nx >= maxX);
       const hitY = scrollArgs.deltaY !== 0 && (ny <= minY || ny >= maxY);
       if (hitX || hitY) {
+        // Release cleanly at the edge and defer starting any new drag until the next wheel event
+        // so an edge-reaching final event never leaves a stationary press that turns into a tap.
         mouse(view, "move", { x: Math.round(nx), y: Math.round(ny) });
         mouse(view, "end", { x: Math.round(nx), y: Math.round(ny) });
-        const midX = cx + cw * 0.5;
-        const midY = cy + ch * 0.5;
-        const ax = hitX
-          ? (nx <= minX ? clampX(Math.max(midX, point.x)) : clampX(Math.min(midX, point.x)))
-          : clampX(point.x);
-        const ay = hitY
-          ? (ny <= minY ? clampY(Math.max(midY, point.y)) : clampY(Math.min(midY, point.y)))
-          : clampY(point.y);
-        drag.x = ax;
-        drag.y = ay;
-        mouse(view, "begin", { x: Math.round(ax), y: Math.round(ay) });
+        view.wheelDrag = null;
       } else {
         drag.x = nx;
         drag.y = ny;
         mouse(view, "move", { x: Math.round(nx), y: Math.round(ny) });
+        drag.timer = schedule(view, () => endWheelDrag(view), 80);
       }
-      drag.timer = schedule(view, () => endWheelDrag(view), 80);
       return;
     }
     const deltaX = Math.round(scrollArgs.deltaX);

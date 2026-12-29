@@ -57,6 +57,7 @@ function run(command: string, args: string[], options: { cwd: string; input?: Bu
     let settled = false;
     let aborted = false;
     let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
@@ -64,21 +65,32 @@ function run(command: string, args: string[], options: { cwd: string; input?: Bu
         clearTimeout(killTimer);
         killTimer = null;
       }
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
       options.signal?.removeEventListener("abort", onAbort);
       fn();
     };
     const onAbort = () => {
       aborted = true;
       try { child.kill(); } catch { /* already exited */ }
-      // Wait briefly for the child to actually exit before settling so Windows
+      // Wait for the child to actually exit before settling so Windows
       // never sees a still-terminating `git` process holding `cwd` locked.
       if (child.exitCode !== null || child.signalCode !== null) {
         finish(() => reject(abortError(options.signal!)));
         return;
       }
       killTimer = setTimeout(() => {
+        killTimer = null;
         try { child.kill("SIGKILL"); } catch { /* already exited */ }
-        finish(() => reject(abortError(options.signal!)));
+        // Keep waiting for `close` after SIGKILL so the OS finishes reaping the
+        // process before callers delete `cwd`, with a bounded safety fallback.
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          finish(() => reject(abortError(options.signal!)));
+        }, 2_000);
+        settleTimer.unref?.();
       }, 500);
       killTimer.unref?.();
     };

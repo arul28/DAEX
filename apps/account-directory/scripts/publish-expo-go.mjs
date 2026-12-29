@@ -224,25 +224,30 @@ async function readManifest(bucket, sdkMajor) {
   }
 }
 
-/** Checks whether an object exists in R2 without downloading it (uses Cloudflare REST API HEAD when credentials are in env). */
-async function r2ObjectExists(bucket, key) {
+/**
+ * Checks whether `key` exists in R2 with `expectedSize` without downloading it,
+ * via Cloudflare's R2 objects list API (`GET /objects?prefix=...`).
+ * Throws on missing credentials, non-200 responses, or network failures so
+ * `--if-missing` neither skips a broken manifest nor republishes on transient errors.
+ */
+async function r2ObjectExists(bucket, key, expectedSize) {
   const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
-  if (!token || !accountId) return true;
-  const encodedKey = key.split("/").map(encodeURIComponent).join("/");
-  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/r2/buckets/${encodeURIComponent(bucket)}/objects/${encodedKey}`;
-  try {
-    const res = await fetch(url, {
-      method: "HEAD",
-      headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (res.ok) return true;
-    if (res.status === 404) return false;
-    return false;
-  } catch {
-    return false;
+  if (!token || !accountId) {
+    throw new Error("CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are required for --if-missing object verification (omit --if-missing to force publish with a signed-in wrangler session).");
   }
+  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/r2/buckets/${encodeURIComponent(bucket)}/objects?prefix=${encodeURIComponent(key)}&per_page=10`;
+  const res = await fetch(url, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`R2 object existence check failed (${res.status}).`);
+  const body = await res.json();
+  if (!body || body.success !== true || !Array.isArray(body.result)) {
+    throw new Error("R2 object existence check returned an unexpected response.");
+  }
+  return body.result.some((entry) => entry && entry.key === key && Number(entry.size) === expectedSize);
 }
 
 async function publishOne({ versionsBody, sdkMajor, bucket, dryRun, ifMissing }) {
@@ -250,8 +255,9 @@ async function publishOne({ versionsBody, sdkMajor, bucket, dryRun, ifMissing })
   if (!dryRun && ifMissing) {
     const current = await readManifest(bucket, sdkMajor);
     if (isAlreadyPublished(current, release)) {
-      const key = objectKey(sdkMajor, release.clientVersion, current.versions[release.clientVersion].sha256);
-      if (await r2ObjectExists(bucket, key)) {
+      const entry = current.versions[release.clientVersion];
+      const key = objectKey(sdkMajor, release.clientVersion, entry.sha256);
+      if (await r2ObjectExists(bucket, key, entry.size)) {
         console.log(`Expo Go ${release.clientVersion} for SDK ${sdkMajor} is already published in ${bucket}; skipping.`);
         return;
       }
