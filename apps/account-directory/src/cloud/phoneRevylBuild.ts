@@ -520,7 +520,7 @@ function devClientSchemeSteps(input: Pick<RevylBuildInput, "cacheKey" | "configu
     "PB=/usr/libexec/PlistBuddy",
     `find "$ROOT/build/Build/Products/${input.configuration}-iphonesimulator" -maxdepth 1 -name '*.app' | while IFS= read -r A; do`,
     '  I="$A/Info.plist"',
-    `  if "$PB" -c 'Print :CFBundleURLTypes' "$I" 2>/dev/null | grep -qF -- ${scheme}; then continue; fi`,
+    `  if "$PB" -c 'Print :CFBundleURLTypes' "$I" 2>/dev/null | sed 's/^ *//' | grep -xF -- ${scheme} >/dev/null; then continue; fi`,
     "  \"$PB\" -c 'Print :CFBundleURLTypes' \"$I\" >/dev/null 2>&1 || \"$PB\" -c 'Add :CFBundleURLTypes array' \"$I\"",
     `  "$PB" -c 'Add :CFBundleURLTypes:0 dict' -c 'Add :CFBundleURLTypes:0:CFBundleURLSchemes array' -c 'Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string '${scheme} "$I"`,
     '  codesign --force --sign - --timestamp=none --preserve-metadata=identifier,entitlements,flags "$A"',

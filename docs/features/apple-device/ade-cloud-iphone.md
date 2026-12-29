@@ -376,8 +376,9 @@ credits when that switch is on. Out of credits with extra off, a start answers
   other field (a link) is refused. No answer, log, report or row has a link.
   `POST /cloud/phone` takes `artifact` for the start; `app.install_artifact` and
   `app.install_status` on `/cloud/phone/call` put it on a running phone of either
-  provider. When the provider can't download, the Worker makes the link again
-  once. So an Expo app compiles on Revyl's runner and runs on a NoMac phone at the
+  provider. When the link ran out, the status answers `needs_new_link`, and the
+  brain asks for the install once more with that `install_id`: the Worker makes a
+  new link, and a status stays a read. So an Expo app compiles on Revyl's runner and runs on a NoMac phone at the
   usual price. A Revyl phone starts only for what only Revyl does (`perf`,
   `network`, `rotate`, `pinch`, `a11y`, device state) or a launch with `--env`.
   A running phone stays up during the compile and gets the app in place.

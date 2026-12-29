@@ -51,7 +51,6 @@ export const SAFE_TO_REPEAT = new Set([
   "build.app_version",
   "build.lookup",
   "expo_go.resolve",
-  "app.install_status",
 ]);
 /** The server's refusal of a new app past the account's daily uploads (`build.app_upload`). */
 const APP_UPLOAD_LIMIT = "app_upload_limit";

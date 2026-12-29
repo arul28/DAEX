@@ -203,7 +203,7 @@ and `daex apple status --text`).
    fails), and asks first. `launch` installs the unchanged build
    without rebuilding, at no build credits, also one that another computer of the
    account made (`--clean` always builds). An Expo app's Release build with only
-   JavaScript changes skips the native compile. Start a build once: the same `launch` or `test` again waits for
+   JavaScript changes usually skips the native compile (a full one runs if it can't). Start a build once: the same `launch` or `test` again waits for
    the one that runs. With changed source, a new one on the same phone cancels it. A failed build prints first errors; `daex apple build-log <id>
    --out <file>` (or `--grep <pattern>`) reads the full log with no phone.
 3. **One visit for every look.** Drive every state in one session via launch

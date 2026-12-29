@@ -123,7 +123,7 @@ describe("an Expo app with native code on the cloud iPhone", () => {
    * An account whose phones don't compile Expo apps, and whose builds run on a
    * runner. It finds a finished build again as the real server does.
    */
-  function account(options: { installsByArtifact?: boolean; buildStatus?: () => string } = {}) {
+  function account(options: { installsByArtifact?: boolean; buildStatus?: () => string; linkRunsOut?: boolean } = {}) {
     let live: CloudPhoneStart["phone"] | null = null;
     let finished: Record<string, unknown> | null = null;
     const calls: CloudPhoneCallRequest[] = [];
@@ -173,8 +173,12 @@ describe("an Expo app with native code on the cloud iPhone", () => {
           case "expo_go.resolve": return json({ available: false, sdk_major: 58 });
           case "app.install_artifact":
             installs += 1;
-            return json({ status: "pending", install_id: `1.${installs}`, bundle_id: null });
-          case "app.install_status": return json({ status: "installed", install_id: args.install_id, bundle_id: "com.example.demo" });
+            return json({ status: "pending", install_id: `${args.install_id ? 2 : 1}.${installs}`, bundle_id: options.linkRunsOut ? "com.example.demo" : null });
+          case "app.install_status":
+            if (options.linkRunsOut) return json(String(args.install_id).startsWith("1.")
+              ? { status: "failed", install_id: args.install_id, bundle_id: null, error: "The download failed.", needs_new_link: true }
+              : { status: "installed", install_id: args.install_id, bundle_id: null });
+            return json({ status: "installed", install_id: args.install_id, bundle_id: "com.example.demo" });
           default: return json({ error: { code: "bad_request", message: `unexpected ${input.action}` } }, 400);
         }
       },
@@ -266,6 +270,23 @@ describe("an Expo app with native code on the cloud iPhone", () => {
     expect([server.count("build.start"), server.count("build.lookup")]).toEqual([3, lookups]);
   }, 60_000);
 
+  it("starts no paid build for a launch with --env while a phone that can't take it runs", async () => {
+    const server = account();
+    const phone = server.service();
+    await phone.start({});
+    await phone.launch({ root, env: "MODE=demo" }).catch(() => undefined);
+    expect([server.count("build.start"), server.count("app.install_artifact")]).toEqual([0, 0]);
+  }, 30_000);
+
+  it("asks once for a new link when the first ran out, and launches the app it knows", async () => {
+    const server = account({ linkRunsOut: true });
+    const phone = server.service();
+    await phone.start({});
+    expect((await phone.launch({ root })).failed).toBe(false);
+    expect(server.calls.filter(({ action }) => action === "app.install_artifact").map(({ body }) => (body as { install_id?: string }).install_id)).toEqual([undefined, "1.1"]);
+    expect(server.tools).toContain("launch");
+  }, 30_000);
+
   it("runs none of the project's code here and sends nothing when the person declines the build", async () => {
     const server = account();
     const service = server.service();
@@ -297,10 +318,13 @@ describe("an Expo app with native code on the cloud iPhone", () => {
     expect(server.starts).toEqual([]);
   }, 30_000);
 
-  it("a stop while the app compiles cancels the build and starts no phone", async () => {
+  it("a stop while the app compiles cancels the build and starts no phone, and a preview after it runs on its own", async () => {
     const stopped: Array<Promise<unknown>> = [];
+    let next: ReturnType<typeof phone.expoPreview> | null = null;
     const server = account({ buildStatus: () => {
+      if (next) return "success";
       stopped.push(phone.expoStop({ root }));
+      next = phone.expoPreview({ root });
       return "running";
     } });
     const phone = server.service();
@@ -308,5 +332,6 @@ describe("an Expo app with native code on the cloud iPhone", () => {
     await Promise.all(stopped);
     expect(server.count("build.cancel")).toBe(1);
     expect(server.starts).toEqual([]);
+    expect(await next!).toMatchObject({ route: "dev-build" });
   }, 30_000);
 });

@@ -1034,7 +1034,7 @@ Without the binding, or for an SDK with no manifest, the server answers
 To turn it on, run these steps from `apps/account-directory`:
 
 1. Create the bucket: `npx wrangler r2 bucket create ade-expo-go-production`.
-2. Publish each SDK that people use (needs `tar` and `zip`):
+2. On a Mac or Linux with `tar` and `zip`, publish each SDK that people use, one at a time:
    `node scripts/publish-expo-go.mjs --sdk 58 --bucket ade-expo-go-production`.
    Add `--dry-run` in place of `--bucket` to make the archive and send nothing.
 3. Remove the comment marks from the `EXPO_GO` line of `env.production` in

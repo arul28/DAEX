@@ -186,11 +186,18 @@ describe("Apps go on a phone by their identity", () => {
     nomac.failWith = `The download of ${SECRET_LINK} answered 403`;
     const first = await json(await call("app.install_artifact", { artifact }));
     expect(first.body).toMatchObject({ status: "pending" });
-    const second = await json(await call("app.install_status", { install_id: first.body.install_id, artifact }));
+    // A status only reads: asked twice, it starts nothing.
+    for (let read = 0; read < 2; read += 1) {
+      expect((await json(await call("app.install_status", { install_id: first.body.install_id, artifact }))).body).toMatchObject({ status: "failed", needs_new_link: true });
+    }
+    expect(nomac.installs).toHaveLength(1);
+    const second = await json(await call("app.install_artifact", { artifact, install_id: first.body.install_id }));
     expect(second.body.status).toBe("pending");
     expect(second.body.install_id).not.toBe(first.body.install_id);
     const third = await json(await call("app.install_status", { install_id: second.body.install_id, artifact }));
     expect(third.body.status).toBe("failed");
+    expect(third.body).not.toHaveProperty("needs_new_link");
+    expect((await call("app.install_artifact", { artifact, install_id: second.body.install_id })).status).toBe(400);
     expect(nomac.installs).toHaveLength(2);
     expect(new Set(nomac.installs.map((install) => install.key)).size).toBe(2);
     expect(JSON.stringify([first.body, second.body, third.body, logged])).not.toContain("top-secret");

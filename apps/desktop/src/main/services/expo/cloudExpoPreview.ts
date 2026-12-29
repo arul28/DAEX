@@ -66,8 +66,9 @@ const previewStopped = () => new CloudPhoneError("The cloud Expo preview stopped
 
 /** Expo Go can't run this app. Only a preview that may compile (`auto`, `build`) goes on from here. */
 class NeedsOwnBuildError extends CloudPhoneError {
-  constructor(reason: string) {
-    super(`${reason} Run daex expo preview --machine cloud --build to compile it with a dev client (the build uses credits).`, "expo_needs_build");
+  constructor(reason: string, root: string, appDir: string) {
+    const sub = path.relative(path.resolve(root), appDir);
+    super(`${reason} Run daex expo preview --machine cloud --build${sub ? ` --path ${JSON.stringify(sub)}` : ""} to compile it with a dev client (the build uses credits).`, "expo_needs_build");
   }
 }
 
@@ -90,7 +91,7 @@ async function startPreview(metro: ExpoMetro, entry: Preview, appDir: string, sd
   if (preview.route === "expo-go") {
     server = await startMetro();
     check();
-    if (!server.open.supportsExpoGo) throw new NeedsOwnBuildError("Metro reports that this project needs its own iOS build.");
+    if (!server.open.supportsExpoGo) throw new NeedsOwnBuildError("Metro reports that this project needs its own iOS build.", entry.root, appDir);
     const expoUrl = server.open.url ? URL.parse(server.open.url) : null;
     const openedUrl = expoUrl?.protocol === "exp:" && expoUrl.host === `127.0.0.1:${phonePort}` ? expoUrl.href : `exp://127.0.0.1:${phonePort}`;
     const launched = await entry.tunnel.openExpoGo(preview.app, openedUrl, phonePort);
@@ -128,7 +129,7 @@ export function createCloudExpoPreview(logger: Logger) {
   const previews = new Map<string, Preview>();
   const closing = new Map<Preview, Promise<void>>();
   /** The same app's preview under way: a second call waits for it, so one build never runs twice. */
-  const underWay = new Map<string, { port?: number; mode: string; result: Promise<PreviewResult> }>();
+  const underWay = new Map<string, { port?: number; mode: string; stopped: () => boolean; result: Promise<PreviewResult> }>();
   // A stop may land while auto-detection, the build or local port selection is still pending.
   const pending = new Set<{ root: string; laneId: string | null }>();
   let disposed = false;
@@ -238,8 +239,13 @@ export function createCloudExpoPreview(logger: Logger) {
       }
       checkPending();
       const key = JSON.stringify([laneId, pathKey(appDir)]);
-      const running = underWay.get(key);
-      if (running) {
+      for (let running = underWay.get(key); running; running = underWay.get(key)) {
+        // A stopped one only cleans up: this call is newer than the stop, so it waits for that and starts its own.
+        if (running.stopped()) {
+          await running.result.catch(() => undefined);
+          checkPending();
+          continue;
+        }
         if ((args.port !== undefined && args.port !== (running.port ?? previews.get(key)?.port)) || mode !== running.mode) {
           throw new CloudPhoneError("This Expo preview is already starting with a different port or mode.", "bad_request");
         }
@@ -247,11 +253,11 @@ export function createCloudExpoPreview(logger: Logger) {
       }
       const request = { root, laneId, key, appDir, sdkMajor: detection.sdkMajor, ...(args.port !== undefined ? { port: args.port } : {}) };
       const inExpoGo = async (): Promise<PreviewResult> => {
-        if (mode === "expo-go" && detection.likelyNeedsDevBuild) throw new NeedsOwnBuildError("This Expo project needs its own iOS build.");
+        if (mode === "expo-go" && detection.likelyNeedsDevBuild) throw new NeedsOwnBuildError("This Expo project needs its own iOS build.", root, appDir);
         // On a cold cache the download can outlast a phone's idle timeout.
         const app = await phone.expoGo(detection.sdkMajor).catch((error: unknown) => {
           if (error instanceof ExpoGoCacheError && ["unknown_sdk", "no_ios_client"].includes(error.code)) {
-            throw new NeedsOwnBuildError("Expo Go has no iOS build for this project's SDK.");
+            throw new NeedsOwnBuildError("Expo Go has no iOS build for this project's SDK.", root, appDir);
           }
           throw error;
         });
@@ -273,7 +279,7 @@ export function createCloudExpoPreview(logger: Logger) {
           return inOwnBuild();
         }
       })();
-      const mine = { ...(args.port !== undefined ? { port: args.port } : {}), mode, result };
+      const mine = { ...(args.port !== undefined ? { port: args.port } : {}), mode, stopped: () => !pending.has(pendingRequest), result };
       underWay.set(key, mine);
       try {
         return await result;

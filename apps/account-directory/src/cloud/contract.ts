@@ -6331,9 +6331,8 @@ export type CloudPhoneArtifactAction = (typeof CLOUD_PHONE_ARTIFACT_ACTIONS)[num
 
 /**
  * An install the server asked a phone for: the answer of `app.install_artifact
- * { artifact }` and `app.install_status { install_id, artifact }`, and
- * `CloudPhoneStart.artifact`. A status may answer a new `install_id`: the
- * download link ran out and the server asked once more with a new one.
+ * { artifact, install_id? }` and `app.install_status { install_id, artifact }`,
+ * and `CloudPhoneStart.artifact`. A status only reads, so it may be asked again.
  */
 export type CloudPhoneAppInstall = {
   status: "pending" | "installed" | "failed";
@@ -6341,6 +6340,8 @@ export type CloudPhoneAppInstall = {
   bundle_id: string | null;
   /** Why it failed, in words for a person. Never a link. */
   error?: string;
+  /** The download link ran out: `app.install_artifact` with this `install_id` asks once more, with a new one. */
+  needs_new_link?: true;
 };
 
 /**

@@ -124,6 +124,7 @@ export function installAnswer(install: ProviderInstall, attempt: 1 | 2, artifact
     install_id: `${attempt}.${install.id}`,
     bundle_id: install.bundleId ?? artifact.bundleId,
     ...(install.status === "failed" ? { error: withoutLinks(install.error ?? "") || "The app could not be installed." } : {}),
+    ...(install.status === "failed" && install.linkFailed && attempt === 1 ? { needs_new_link: true as const } : {}),
   };
 }
 
@@ -160,19 +161,17 @@ export async function routeArtifactInstall(
   const artifact = parseArtifact(args.artifact);
   if (artifact instanceof Response) return artifact;
   if (Object.keys(args).some((name) => name !== "artifact" && name !== "install_id")) return fail("bad_request", "An install takes only artifact and install_id.", 400);
-  if (action === "app.install_artifact") {
-    const install = await installWithRetry(env, provider, { userId, phone, artifact, origin, now, attempt: 1 });
+  const starts = action === "app.install_artifact";
+  const named = INSTALL_ID.exec(stringArg(args.install_id) ?? "");
+  if (!named && !(starts && args.install_id === undefined)) return fail("bad_request", "install_id is the id app.install_artifact answered.", 400);
+  if (starts) {
+    // With an id, the link of that install ran out: this is its second try, and there is no third.
+    if (named?.[1] === "2") return fail("bad_request", "This install had its second try already.", 400);
+    const install = await installWithRetry(env, provider, { userId, phone, artifact, origin, now, attempt: named ? 2 : 1 });
     return install instanceof Response ? install : json(install);
   }
-  const named = INSTALL_ID.exec(stringArg(args.install_id) ?? "");
-  if (!named) return fail("bad_request", "install_id is the id app.install_artifact answered.", 400);
-  const attempt = named[1] === "2" ? 2 : 1;
-  const status = await provider.installStatus(env, { userId, phone, installId: named[2]! });
+  // Only a read: a client whose answer was lost asks again.
+  const status = await provider.installStatus(env, { userId, phone, installId: named![2]! });
   if (status instanceof Response) return status;
-  // The link ran out while the phone was coming up or downloading: once more, with a new one.
-  if (status.status === "failed" && status.linkFailed && attempt === 1) {
-    const again = await installWithRetry(env, provider, { userId, phone, artifact, origin, now, attempt: 2 });
-    return again instanceof Response ? again : json(again);
-  }
-  return json(installAnswer(status, attempt, { bundleId: artifact.kind === "expo_go" ? EXPO_GO_BUNDLE_ID : null }));
+  return json(installAnswer(status, named![1] === "2" ? 2 : 1, { bundleId: artifact.kind === "expo_go" ? EXPO_GO_BUNDLE_ID : null }));
 }

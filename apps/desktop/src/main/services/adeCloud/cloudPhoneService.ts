@@ -702,8 +702,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   type PhoneCommand = ReturnType<typeof phoneCommand>;
   const expoBySlot = new Map<string, ReturnType<typeof createCloudExpoPreview>>();
   const expoInstalledBySlot = new Map<string, { cacheKey: string; digest: string }>();
-  /** The dev client build a preview put on the slot's phone, until anything else may have replaced it. */
-  const devClientBySlot = new Map<string, { version: string; bundleId: string | null }>();
+  /** The dev client build a preview put on the slot's phone, until anything else may have replaced it. No version while it installs. */
+  const devClientBySlot = new Map<string, { version: string | null; bundleId: string | null }>();
   const expoLaunchQueueBySlot = new Map<string, Promise<unknown>>();
 
   const slotOf = (phone: Held): string => phone.slot ?? CLOUD_PHONE_DEFAULT_SLOT;
@@ -861,10 +861,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const slot = slotOf(phone);
       const there = devClientBySlot.get(slot);
       if (there?.version === build.version) return { installSkippedSameBuild: true, bundleId: there.bundleId };
-      devClientBySlot.delete(slot);
+      const installing = { version: null, bundleId: null };
+      devClientBySlot.set(slot, installing);
       const { bundleId } = await installBuild(current, build.version, check);
       check();
-      devClientBySlot.set(slot, { version: build.version, bundleId: bundleId ?? build.bundleId });
+      // Something else that changed the phone's apps meanwhile took the entry away: it stays away.
+      if (devClientBySlot.get(slot) === installing) devClientBySlot.set(slot, { version: build.version, bundleId: bundleId ?? build.bundleId });
       return { installSkippedSameBuild: false, bundleId: bundleId ?? build.bundleId };
     });
 
@@ -876,15 +878,21 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         devClientBySlot.delete(slotOf(phone));
         throw new CloudPhoneError(opened.text, "expo_launch_failed");
       }
+      let unanswered = false;
       for (let look = 0; look < OPEN_DIALOG_LOOKS; look += 1) {
         await sleep(OPEN_DIALOG_WAIT_MS);
         check();
         const seen = await driver.look(current, {}).catch(() => null);
-        const labels = seen && !seen.failed ? parseScreenText(seen.text).map((element) => element.label.trim()) : [];
-        if (!labels.includes("Open") || !labels.some((label) => /^Open in .+\?$/.test(label))) continue;
-        await driver.act(current, ['tap "Open"']).catch(() => null);
-        break;
+        if (!seen || seen.failed) continue;
+        const labels = parseScreenText(seen.text).map((element) => element.label.trim());
+        unanswered = labels.includes("Open") && labels.some((label) => /^Open in .+\?$/.test(label));
+        if (!unanswered) continue;
+        const tapped = await driver.act(current, ['tap "Open"']).catch(() => null);
+        unanswered = !tapped || tapped.failed;
+        if (!unanswered) break;
       }
+      check();
+      if (unanswered) throw new CloudPhoneError("iOS asks whether to open the app, and the tap on Open did not work. Run daex expo preview again.", "expo_launch_failed");
       await checkPort();
       check();
     });
@@ -2254,10 +2262,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     const driver = runnerDriver();
     if (!driver) return null;
     const account = await currentAccount();
-    const { route, byArtifact } = await buildFirstRoute(account, options.builds, slot);
+    // A launch with `--env` runs only on a phone of the builder's own, so a running phone that can't build stands in its way.
+    const ownPhone = start?.needs.includes("launchEnv") === true;
+    const { route, byArtifact } = await buildFirstRoute(account, options.builds, slot, ownPhone);
     if (route !== "runner") return null;
     command.check();
-    const anyPhone = byArtifact && !start?.needs.includes("launchEnv");
+    const anyPhone = byArtifact && !ownPhone;
     const { reuse } = options;
     const remember = (build: { version: string; job: string }, native: string | null): void => {
       if (!reuse) return;
@@ -2477,8 +2487,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * `byArtifact`: the server puts a finished build on any phone. Where an app
    * runs is then apart from where it builds, so a running phone that can't
    * build the project doesn't stand in the way: the build goes on it.
+   * `ownPhone`: this app runs only on a phone of the builder's own, so it does.
    */
-  async function buildFirstRoute(account: string | null, builds: readonly CloudPhoneBuildNeed[], slot = CLOUD_PHONE_DEFAULT_SLOT): Promise<{ route: "runner" | "phone" | "running_lacks"; byArtifact: boolean }> {
+  async function buildFirstRoute(account: string | null, builds: readonly CloudPhoneBuildNeed[], slot = CLOUD_PHONE_DEFAULT_SLOT, ownPhone = false): Promise<{ route: "runner" | "phone" | "running_lacks"; byArtifact: boolean }> {
     const providerLacks = (provider: CloudPhoneProvider): boolean => builds.some((need) => CLOUD_PHONE_PROVIDER_BUILD_LACKS[provider].includes(need));
     const heldNow = heldFor(slot);
     // Always refresh the requested slot's server state before routing or rejecting builds so a stale
@@ -2503,7 +2514,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     if (first.buildsBeforePhone === true) return to("runner");
     // A live phone's toolchain is its own (the only one listed): one that lacks what the build needs can't take it.
     const live = state.phone && state.phone.state !== "ended" ? state.phone : null;
-    if (live && (builds.some((need) => toolchains[0]!.lacks?.includes(need)) || providerLacks(live.provider ?? "nomac"))) return to(byArtifact ? "runner" : "running_lacks");
+    if (live && (builds.some((need) => toolchains[0]!.lacks?.includes(need)) || providerLacks(live.provider ?? "nomac"))) return to(byArtifact && !ownPhone ? "runner" : "running_lacks");
     return to("phone");
   }
 

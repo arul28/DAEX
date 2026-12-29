@@ -13,7 +13,9 @@
  *
  * An object is never overwritten: its name holds the SHA-256 of its content.
  * The manifest is written last, after the object is read back and compared, so
- * the server never offers a file that isn't there. Needs `tar`, `zip` and a
+ * the server never offers a file that isn't there. Run one publish of an SDK at
+ * a time: R2's command line can't refuse a manifest that changed meanwhile.
+ * Needs a Mac or Linux (Windows keeps no executable bits), `tar`, `zip` and a
  * signed-in wrangler (or `CLOUDFLARE_API_TOKEN`).
  */
 
@@ -190,6 +192,7 @@ async function readManifest(bucket, sdkMajor) {
 }
 
 async function main(argv) {
+  if (process.platform === "win32") throw new Error("Run this on a Mac or Linux: Windows does not keep the app's executable bits.");
   const value = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
   const sdkMajor = Number(value("--sdk"));
   const bucket = value("--bucket");
@@ -208,12 +211,13 @@ async function main(argv) {
     const file = await normalizeExpoGoArchive({ archive, workDir });
     console.log(`Packed ${file.app}: ${file.size} bytes, sha256 ${file.sha256}.`);
     if (dryRun) return;
-    const manifest = withVersion(await readManifest(bucket, sdkMajor), release, file, new Date().toISOString());
     const target = `${bucket}/${objectKey(sdkMajor, release.clientVersion, file.sha256)}`;
     await r2(["put", target, "--file", file.file, "--content-type", "application/zip"]);
     const back = path.join(workDir, "read-back.zip");
     await r2(["get", target, "--file", back]);
     if (await sha256Of(back) !== file.sha256) throw new Error("The stored file is not the one that was sent. The manifest was not changed.");
+    // Read last, so that a version published during the upload stays.
+    const manifest = withVersion(await readManifest(bucket, sdkMajor), release, file, new Date().toISOString());
     const manifestFile = path.join(workDir, "manifest.json");
     fs.writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
     await r2(["put", `${bucket}/${manifestKey(sdkMajor)}`, "--file", manifestFile, "--content-type", "application/json"]);
