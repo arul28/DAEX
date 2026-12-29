@@ -22,6 +22,7 @@ import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
 import type { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
 import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
 import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
+import { useHomeComposerDraftStore } from "../home/homeLayout";
 import type { NoticeAction } from "../ui/notice";
 import { openHomeWorkDraft } from "./openHomeWorkDraft";
 import { createHostedProjectTracked } from "./hostedProjectCreate";
@@ -151,6 +152,7 @@ export function useHomeComposerSend(args: {
       attachments,
       launch,
       laneId,
+      homeDestination: useHomeComposerDraftStore.getState().destination,
       ...(payload.action ? { action: payload.action } : {}),
       ...(onLaunchAccepted ? { onLaunchAccepted } : {}),
       ...(onLaunchRejected ? { onLaunchRejected } : {}),

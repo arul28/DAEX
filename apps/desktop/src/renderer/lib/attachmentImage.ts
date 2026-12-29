@@ -205,7 +205,7 @@ async function readUncached(
 const FINAL_FILE_ANSWER = /Path does not exist|not an image|not a file|or smaller\./i;
 
 /** A refusal that stands however often it is asked: the path, or this client, may not read the file. */
-const FINAL_REFUSAL = /outside the folders|escapes|not (?:allowed|permitted|supported)|permission denied|is required|No image reader|Unable to read image/i;
+const FINAL_REFUSAL = /outside the folders|escapes|not (?:allowed|permitted|supported)|permission denied|is required|No image reader|Unable to read image|Couldn't convert/i;
 
 /**
  * Whether a failed image read would only fail again. Named answers, not named

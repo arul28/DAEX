@@ -88,6 +88,11 @@ export function rememberAttachmentMachine(path: string, machine: OpenProjectBind
   for (const key of savedOn.keys()) {
     if (savedOn.size <= MAX_ENTRIES) break;
     savedOn.delete(key);
+    // Bytes that no longer name their machine could stand in for another machine's file.
+    const source = sources.get(key);
+    if (!source) continue;
+    sources.delete(key);
+    bytesChars -= sizeOf(source);
   }
 }
 

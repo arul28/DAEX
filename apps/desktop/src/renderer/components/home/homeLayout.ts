@@ -3,7 +3,7 @@ import { renumberAttachmentTokens } from "../../../shared/attachmentLabels";
 import { mergeAttachments, type AgentChatFileRef } from "../../../shared/types";
 import { captureHomeWidgetAdded } from "./homeAnalytics";
 import { markFoundHere } from "../../onboarding/foundFeatures";
-import { HOME_PROMPT_HANDOFF_EVENT, homePromptOnItsWay, subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
+import { HOME_PROMPT_HANDOFF_EVENT, homePromptKeptByHandoff, subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
 import { showToast } from "../app/toast/toastStore";
 import { onAccountScope } from "../../state/accountScopedStorage";
 import { isWebClientMode } from "../../lib/webClientMode";
@@ -848,6 +848,8 @@ subscribeHomePromptHandoffExpired((handoff) => {
   const typed = store.draft.trim().length > 0 || store.attachments.length > 0;
   const merged = mergeAttachments(store.attachments, [...handoff.attachments]);
   const restoredText = renumberAttachmentTokens(handoff.text, handoff.attachments, merged);
+  const destination = handoff.homeDestination;
+  if (!typed && destination) useHomeComposerDraftStore.setState({ destination, restoredDestination: destination });
   store.setAttachments(merged);
   store.setDraft(store.draft.trim() ? `${store.draft}\n\n${restoredText}` : restoredText);
   showToast({
@@ -932,7 +934,7 @@ let reloadCopyFailureReported = false;
 /** Held files keep their own stored copy, so only their paths go here. */
 function keepHomeComposerDraftForReload(): void {
   // A prompt on its way to its chat is kept by the handoff. A second copy here would come back after it was sent.
-  if (homePromptOnItsWay()) {
+  if (homePromptKeptByHandoff()) {
     dropHomeComposerDraftForReload();
     return;
   }
@@ -957,7 +959,7 @@ if (isWebClientMode()) {
   });
   // A send that waited for its project while the page was hidden: the handoff keeps the prompt from here.
   window.addEventListener(HOME_PROMPT_HANDOFF_EVENT, () => {
-    if (homePromptOnItsWay()) dropHomeComposerDraftForReload();
+    if (homePromptKeptByHandoff()) dropHomeComposerDraftForReload();
   });
   useHomeComposerDraftStore.subscribe((state, previous) => {
     // A sent or cleared draft never comes back.

@@ -7,7 +7,10 @@ import type { NativeControlState } from "./draftLaunchJobs";
 import { askBeforeLeaving } from "./askBeforeLeaving";
 import { arePathsEqual } from "./pathUtils";
 import { isWebClientMode } from "./webClientMode";
+import { captureError } from "../../shared/sentry/capture";
+import type { HomeDraftDestination } from "../components/home/homeLayout";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
+import { accountScope } from "../state/accountScopedStorage";
 import { accountProjectListUserId } from "../state/accountProjectListClient";
 
 /**
@@ -69,6 +72,8 @@ export type HomePromptHandoff = {
   /** Files the Home composer already saved, the same refs a Work draft holds. */
   attachments: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
+  /** What Home's pickers named, so a prompt that comes back goes to the same place. */
+  homeDestination?: HomeDraftDestination | null;
   createdAt: number;
   /** Fired once the destination pane holds the prompt and has submitted it: Home can clear its box. */
   onLaunchAccepted?: () => void;
@@ -88,7 +93,11 @@ function pendingHandoffKey(): string {
   return `${PENDING_HANDOFF_STORAGE_PREFIX}${accountProjectListUserId() || "anon"}`;
 }
 
+/** Whether the stored copy holds the handoff that waits now. */
+let pendingHandoffStored = false;
+
 function persistPendingHandoff(entry: HomePromptHandoff | null): void {
+  pendingHandoffStored = false;
   if (typeof window === "undefined") return;
   try {
     const key = pendingHandoffKey();
@@ -97,9 +106,12 @@ function persistPendingHandoff(entry: HomePromptHandoff | null): void {
       return;
     }
     const { onLaunchAccepted: _a, onLaunchRejected: _r, ...serializable } = entry;
-    window.sessionStorage.setItem(key, JSON.stringify(serializable));
-  } catch {
+    // Whose prompt it is: the key can say "anon" before the project list names the account.
+    window.sessionStorage.setItem(key, JSON.stringify({ ...serializable, owner: accountScope() }));
+    pendingHandoffStored = true;
+  } catch (error) {
     // Storage may be unavailable in restricted contexts.
+    if (entry) captureError(error, { level: "warning", handled: true, fingerprint: ["home-prompt", "keep-handoff"] });
   }
 }
 
@@ -107,19 +119,30 @@ function handoffExpired(handoff: HomePromptHandoff): boolean {
   return Date.now() - handoff.createdAt > HANDOFF_TTL_MS;
 }
 
-/** The handoff a reload left, expired or not: only `pruneExpired` may end one, so its words go back on Home. */
+/**
+ * The handoff a reload left, for its own account only. An expired one stays
+ * until `pruneExpired` can put its words back on Home, so it also waits for
+ * the account to be known.
+ */
 function restorePendingHandoffFromStorage(): HomePromptHandoff | null {
   if (typeof window === "undefined") return null;
   try {
     const key = pendingHandoffKey();
     const raw = window.sessionStorage.getItem(key);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as HomePromptHandoff | null;
+    const parsed = JSON.parse(raw) as (HomePromptHandoff & { owner?: string | null }) | null;
     if (!parsed || typeof parsed.id !== "string" || typeof parsed.createdAt !== "number" || !parsed.target) {
       window.sessionStorage.removeItem(key);
       return null;
     }
-    return parsed;
+    const { owner, ...handoff } = parsed;
+    const account = accountScope();
+    if (owner !== account && (handoffExpired(handoff) || (owner !== undefined && account !== undefined))) {
+      // Another account's, or nobody's to give back. Before the account is known it waits.
+      if (account !== undefined) window.sessionStorage.removeItem(key);
+      return null;
+    }
+    return handoff;
   } catch {
     return null;
   }
@@ -265,6 +288,7 @@ function pruneExpired(): void {
     // Expired with nobody to hand it to yet: it stays stored until Home is here to take it back.
     if (!restored || (handoffExpired(restored) && expiredListeners.size === 0)) return;
     pendingHandoff = restored;
+    pendingHandoffStored = true;
     armExpiry(restored);
   }
   if (handoffExpired(pendingHandoff)) expirePending();
@@ -283,6 +307,7 @@ export function queueHomePromptHandoff(input: {
   action?: HomePromptHandoffAction;
   attachments?: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
+  homeDestination?: HomeDraftDestination | null;
   onLaunchAccepted?: () => void;
   onLaunchRejected?: (reason: string | null) => void;
 }): HomePromptHandoff {
@@ -296,6 +321,7 @@ export function queueHomePromptHandoff(input: {
     ...(input.action ? { action: input.action } : {}),
     attachments: input.attachments ? [...input.attachments] : [],
     target: input.target,
+    ...(input.homeDestination ? { homeDestination: input.homeDestination } : {}),
     createdAt: Date.now(),
     ...(input.onLaunchAccepted ? { onLaunchAccepted: input.onLaunchAccepted } : {}),
     ...(input.onLaunchRejected ? { onLaunchRejected: input.onLaunchRejected } : {}),
@@ -363,11 +389,14 @@ export function clearHomeSendCover(id: string): void {
   if (sendCover?.handoff.id === id) setHomeSendCover(null);
 }
 
-/** Whether a sent prompt has not reached its chat yet, in this window or in the copy a reload left. */
-export function homePromptOnItsWay(): boolean {
-  if (sendCover && sendCover.phase !== "submitted") return true;
+/**
+ * Whether a sent prompt has not reached its chat yet and outlives this page
+ * without Home's copy: stored here, or already in its chat's own draft.
+ */
+export function homePromptKeptByHandoff(): boolean {
   const waiting = peekHomePromptHandoff();
-  return waiting !== null && !waiting.action;
+  if (waiting) return !waiting.action && pendingHandoffStored;
+  return sendCover?.phase === "claimed";
 }
 
 export function peekHomePromptHandoff(): HomePromptHandoff | null {

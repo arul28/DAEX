@@ -63,6 +63,11 @@ const DB_NAME = "daex-held-chat-attachments";
 const DB_VERSION = 1;
 const BYTES_STORE = "bytes";
 const META_STORE = "meta";
+/**
+ * When this window loaded. A file stored after it came from a tab that may know
+ * a newer account, so this window never drops it as another account's.
+ */
+const LOADED_AT = Date.now();
 /** A stored file nobody sent or removed in this long is dropped at the next open. */
 const STORED_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
@@ -108,7 +113,8 @@ const BROWSER_ACCOUNT_KEY = "ade.heldChatAttachments.account.v1";
 function readBrowserAccount(): string | null {
   try {
     return window.localStorage.getItem(BROWSER_ACCOUNT_KEY);
-  } catch {
+  } catch (error) {
+    warnStoredCopy("read of the browser's account", error);
     return null;
   }
 }
@@ -119,8 +125,9 @@ function noteBrowserAccount(next: AccountScope, previous: AccountScope): void {
   if (next === null && previous && readBrowserAccount() !== previous) return;
   try {
     window.localStorage.setItem(BROWSER_ACCOUNT_KEY, next ?? "");
-  } catch {
+  } catch (error) {
     // Storage blocked: the stored copy is left alone, and memory holds the only one.
+    warnStoredCopy("write of the browser's account", error);
   }
 }
 
@@ -206,7 +213,8 @@ async function pruneStoredCopy(db: IDBDatabase, keepPath: string | null): Promis
     for (const meta of metas) {
       if (meta.path === keepPath) continue;
       const tooOld = now - meta.savedAt > STORED_MAX_AGE_MS;
-      const foreign = access.signedOut || (access.owner !== undefined && meta.owner !== access.owner);
+      const foreign = meta.savedAt <= LOADED_AT
+        && (access.signedOut || (access.owner !== undefined && meta.owner !== access.owner));
       if (!tooOld && !foreign && total <= MAX_HELD_CHARS) continue;
       doomed.push(meta.path);
       total -= meta.size;

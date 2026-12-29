@@ -944,7 +944,8 @@ export function ProjectWelcomePage() {
       const updated = pickerItems.find((item) => item.id === picked.id)
         ?? pickerItems.find((item) => sameProjectRow(item, picked));
       // A pick that left the list (removed, renamed key) falls back to the usual default, not to nothing.
-      if (updated) return updated;
+      // Never for a draft that came back: the person picks where it goes.
+      if (updated || restoredTarget) return updated ?? null;
     }
     const existingDefault = defaultHomePickerSelection({
       items: pickerItems,
