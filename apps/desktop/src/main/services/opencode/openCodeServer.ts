@@ -111,6 +111,8 @@ export type OpenCodeServerLease = {
   readonly startedAt: number;
   /** False once the process exited or was shut down. */
   isAlive(): boolean;
+  /** Hold this lease through an operation, or return null without calling it if already released or closed. */
+  withClient<T>(fn: (client: OpenCodeClient) => Promise<T>): Promise<T> | null;
   listen(listener: OpenCodeEventListener): () => void;
   /** Rewrite the server's config file; OpenCode hot-reloads it. */
   updateConfig(config: OpenCodeServerConfig): void;
@@ -1144,8 +1146,38 @@ function buildLease(
   logger?: Logger | null,
   owner?: { kind: OpenCodeServerOwnerKind; id: string | null },
 ): OpenCodeServerLease {
-  let released = false;
   const ownListeners = new Set<OpenCodeEventListener>();
+  let activeUses = 0;
+  let released = false;
+  let stopIfUnused = false;
+
+  // Detach listeners immediately on release, but keep this server's profile
+  // alive until the last operation finishes, even for a stop-on-close chat.
+  const finishRelease = () => {
+    if (!released || activeUses > 0) return;
+    entry.refCount = Math.max(0, entry.refCount - 1);
+    entry.lastUsedAt = Date.now();
+    // Paired with `opencode.server_acquired`: without it, the start of the
+    // idle-shutdown countdown is invisible in the logs.
+    logServerEvent(logger, "opencode.server_released", entry, {
+      ownerKind: owner?.kind ?? null,
+      ownerId: owner?.id ?? null,
+    });
+    if (stopIfUnused && entry.refCount === 0) {
+      closeEntry(entry, "released_unused", logger);
+      return;
+    }
+    scheduleIdleShutdown(entry, logger);
+  };
+  const runWithClient = async <T>(fn: (client: OpenCodeClient) => Promise<T>): Promise<T> => {
+    activeUses++;
+    try {
+      return await fn(entry.client);
+    } finally {
+      activeUses--;
+      finishRelease();
+    }
+  };
   return {
     key: entry.key,
     url: entry.server.url,
@@ -1153,6 +1185,7 @@ function buildLease(
     client: entry.client,
     startedAt: entry.startedAt,
     isAlive: () => !entry.closed,
+    withClient: (fn) => released || entry.closed ? null : runWithClient(fn),
     listen(listener) {
       entry.listeners.add(listener);
       ownListeners.add(listener);
@@ -1178,19 +1211,8 @@ function buildLease(
       for (const listener of ownListeners) entry.listeners.delete(listener);
       ownListeners.clear();
       if (entry.listeners.size === 0) entry.streamAbort?.abort();
-      entry.refCount = Math.max(0, entry.refCount - 1);
-      entry.lastUsedAt = Date.now();
-      // Paired with `opencode.server_acquired`: without it, the start of the
-      // idle-shutdown countdown is invisible in the logs.
-      logServerEvent(logger, "opencode.server_released", entry, {
-        ownerKind: owner?.kind ?? null,
-        ownerId: owner?.id ?? null,
-      });
-      if (options?.stopIfUnused && entry.refCount === 0) {
-        closeEntry(entry, "released_unused", logger);
-        return;
-      }
-      scheduleIdleShutdown(entry, logger);
+      stopIfUnused = options?.stopIfUnused === true;
+      finishRelease();
     },
   };
 }

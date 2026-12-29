@@ -27617,7 +27617,10 @@ export function createAgentChatService(args: {
     fn: (client: OpenCodeSessionHandle["client"]) => Promise<T>,
     options: { stopIfUnused?: boolean } = {},
   ): Promise<T> => {
-    if (managed.runtime?.kind === "opencode") return await fn(managed.runtime.handle.client);
+    if (managed.runtime?.kind === "opencode") {
+      const operation = managed.runtime.handle.lease.withClient(fn);
+      if (operation) return await operation;
+    }
     await ensureOpenCodeApiConnectionsLoaded(logger);
     const personal = isPersonalSession(managed.session);
     const lease = await acquireOpenCodeServer({
@@ -114552,20 +114555,21 @@ export function createAgentChatService(args: {
       // answers that with an error, not an empty list.
       const childSessionId = [normalizedAgentId, normalizedTaskId]
         .find((id): id is string => Boolean(id && OPENCODE_SESSION_ID_PATTERN.test(id)));
-      if (!childSessionId) return [];
+      if (!childSessionId || signal?.aborted) return [];
       try {
         return await withOpenCodeClient(managed, async (client) => {
           const wanted = (normalizedOffset ?? 0) + (normalizedLimit ?? 500);
           const messages: Awaited<ReturnType<typeof client.message.list>>["data"] = [];
           let cursor: string | undefined;
           do {
-            if (signal?.aborted) break;
+            if (signal?.aborted) return [];
             // A cursor carries its own order; OpenCode refuses the pair.
             const page = await client.message.list({
               sessionID: childSessionId,
               limit: 100,
               ...(cursor ? { cursor } : { order: "asc" as const }),
-            });
+            }, signal ? { signal } : undefined);
+            if (signal?.aborted) return [];
             messages.push(...page.data);
             cursor = page.cursor.next ?? undefined;
           } while (cursor && messages.length < wanted);
@@ -114574,6 +114578,12 @@ export function createAgentChatService(args: {
           return normalizedLimit !== undefined ? sliced.slice(0, normalizedLimit) : sliced;
         });
       } catch (error) {
+        // The SDK wraps fetch cancellation in a transport error. Keep unrelated
+        // failures visible even if the caller cancelled at the same time.
+        if (signal?.aborted) {
+          const cause = error instanceof Error ? error.cause : undefined;
+          if (error === signal.reason || cause === signal.reason || isAbortRelatedError(error) || isAbortRelatedError(cause)) return [];
+        }
         const message = error instanceof Error ? error.message : String(error);
         throw new Error(`OpenCode messages failed for ${childSessionId}: ${message}`);
       }

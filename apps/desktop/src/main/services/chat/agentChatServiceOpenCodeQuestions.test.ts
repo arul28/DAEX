@@ -2,7 +2,7 @@ import { createService, mockState, type AgentChatEventEnvelope } from "./agentCh
 import { expect, it, vi } from "vitest";
 import { buildAnswers, loneTypedReplyAnswers } from "../../../shared/pendingInputAnswers";
 import { resolvePendingInputResponse, type PendingInputResponseFlags } from "../../../shared/pendingInputCommand";
-import { shutdownOpenCodeServers } from "../opencode/openCodeServer";
+import { getOpenCodeRuntimeDiagnostics, releaseUnusedOpenCodeServers, shutdownOpenCodeServers } from "../opencode/openCodeServer";
 import type { OpenCodeFormField } from "../opencode/openCodeForms";
 
 async function startOpenCode() {
@@ -283,6 +283,53 @@ it("keeps a resumed OpenCode helper alive across a stale snapshot and ignores an
     expect(events.filter(({ event }) => event.type === "done").at(-1)?.event).toMatchObject({ costUsd: 0.05 });
     expect(client.session.prompt.mock.calls).toHaveLength(prompts);
     expect(service.releaseUnattendedRuntimes(0).kept).toBe(0);
+  } finally {
+    service.forceDisposeAll();
+    shutdownOpenCodeServers();
+  }
+});
+
+it("keeps the server through the last helper transcript page when a chat restarts", async () => {
+  shutdownOpenCodeServers();
+  const { service, sessionId, client } = await startOpenCode();
+  try {
+    const page = (id: string, next?: string) => ({
+      data: [{ id, type: "user", text: id, time: { created: 1 } }], cursor: { next },
+    });
+    client.message.list.mockImplementationOnce(async () => {
+      await service.restartSession({ sessionId });
+      releaseUnusedOpenCodeServers();
+      return page("first", "next");
+    }).mockImplementationOnce(async () => {
+      expect(getOpenCodeRuntimeDiagnostics().servers).toHaveLength(1);
+      return page("second");
+    });
+    const rows = await service.getSubagentTranscript({ sessionId, agentId: "ses_child" });
+    expect(rows?.map((row) => row.text)).toEqual(["first", "second"]);
+    releaseUnusedOpenCodeServers();
+    expect(getOpenCodeRuntimeDiagnostics().servers).toHaveLength(0);
+  } finally {
+    service.forceDisposeAll();
+    shutdownOpenCodeServers();
+  }
+});
+
+it("cancels in-flight OpenCode transcript reads without hiding a transport failure", async () => {
+  shutdownOpenCodeServers();
+  const { service, sessionId, client } = await startOpenCode();
+  try {
+    const args = { sessionId, agentId: "ses_child" };
+    const read = (cancelled: boolean) => {
+      const controller = new AbortController();
+      client.message.list.mockImplementationOnce(async (_input: unknown, options: { signal: AbortSignal }) => {
+        controller.abort();
+        if (cancelled) options.signal.throwIfAborted();
+        throw new Error("fetch failed");
+      });
+      return service.getSubagentTranscript(args, controller.signal);
+    };
+    await expect(read(true)).resolves.toEqual([]);
+    await expect(read(false)).rejects.toThrow(/fetch failed/);
   } finally {
     service.forceDisposeAll();
     shutdownOpenCodeServers();
