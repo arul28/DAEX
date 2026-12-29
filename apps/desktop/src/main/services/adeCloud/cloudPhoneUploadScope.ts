@@ -1370,41 +1370,43 @@ class ScopePlanner {
     }
   }
 
-  /** A Gemfile's local gems. The rest of it (versions, groups, sources) names no file. */
+  /**
+   * A Gemfile's local gems. Only the plain ways to write one are read, each taken out of the code as it is followed:
+   * whatever is left must not touch a file or load code.
+   */
   private async gemfile(file: string, dir: string): Promise<void> {
-    const unclear = (): never => { throw new ScopeUnclear("dynamic_ruby", `${file} uses a gem from a path it works out`); };
-    const load = (place: string): void => {
-      for (const one of this.include(place)) {
+    const { code: parsed, strings } = rubyCode(await this.text(file));
+    const S = RUBY_STRING;
+    const alone = "(?=\\s*(?:[,)}\\n;]|$|\\b(?:if|unless|do)\\b))";
+    const text = (index: string): string => {
+      const { value, interpolated, command } = strings[Number(index)]!;
+      if (interpolated || command) throw new ScopeUnclear("dynamic_ruby", `${file} works out ${value}`);
+      return value;
+    };
+    const keep = (value: string): string[] => (/^[/~]/.test(value) ? [] : this.include(join(dir, value)));
+    const load = (value: string): void => {
+      for (const one of keep(value)) {
         if (this.gemfiles.has(one)) continue;
         this.gemfiles.add(one);
         this.queue.push(one);
       }
     };
-    const { code: parsed, strings } = rubyCode(await this.text(file));
-    // What fastlane writes: `plugins_path = File.join(File.dirname(__FILE__), 'fastlane', 'Pluginfile')`.
-    const joined = new RegExp(`(\\w+)\\s*=\\s*File\\.join\\(\\s*(?:File\\.dirname\\(\\s*__FILE__\\s*\\)|__dir__)((?:\\s*,\\s*${RUBY_STRING})+)\\s*\\)`, "g");
-    const code = parsed.replace(joined, (whole, name: string, list: string) => {
-      const steps = [...list.matchAll(new RegExp(RUBY_STRING, "g"))].map((match) => strings[Number(match[1])]!);
-      if (steps.some((step) => step.interpolated) || !new RegExp(`\\beval_gemfile\\s*\\(?\\s*${name}\\b`).test(parsed)) return whole;
-      load(join(dir, steps.map((step) => step.value).join("/")));
-      return `${name} = nil`;
-    });
-    const known = new Set([...parsed.matchAll(joined)].map((match) => match[1]!));
-    // `path: "../x"`, `:path => "../x"`, `path "../x" do`, `eval_gemfile "../x"`.
-    for (const [, word, index, other = ""] of code.matchAll(new RegExp(`(?<![\\w.])(path|glob|eval_gemfile|instance_eval|eval)\\b(?!\\s*=[^>])\\s*(?::|=>)?\\s*\\(?\\s*(?:${RUBY_STRING}|(\\w*))`, "g"))) {
-      if (index === undefined) {
-        if (word !== "eval_gemfile" || !known.has(other)) unclear();
-        continue;
-      }
-      const { value, interpolated } = strings[Number(index)]!;
-      const rest = code.slice(code.indexOf(rubyString(Number(index))) + rubyString(Number(index)).length);
-      if (interpolated || /^\s*[+%.]/.test(rest)) unclear();
-      if (word === "eval_gemfile") load(join(dir, value));
-      else if (word === "path" && !/^[/~]/.test(value)) this.include(join(dir, value));
-      else if (word !== "path" && word !== "glob") unclear();
+    const left = parsed
+      // What fastlane writes: `plugins_path = File.join(File.dirname(__FILE__), 'fastlane', 'Pluginfile')`, then loads it.
+      .replace(new RegExp(`\\b(\\w+)\\s*=\\s*File\\.join\\(\\s*(?:File\\.dirname\\(\\s*__FILE__\\s*\\)|__dir__)((?:\\s*,\\s*${S})+)\\s*\\)\\s*\\n\\s*eval_gemfile\\s*\\(?\\s*\\1\\s*\\)?(?:\\s*if\\s+File\\.exists?\\?\\s*\\(?\\s*\\1\\s*\\)?)?[ \\t]*(?=\\n|$)`, "g"), (_, _name, list: string) => {
+        load([...list.matchAll(new RegExp(S, "g"))].map((match) => text(match[1]!)).join("/"));
+        return "";
+      })
+      .replace(new RegExp(`(?<![\\w.])eval_gemfile\\s*\\(?\\s*${S}${alone}`, "g"), (_, index: string) => { load(text(index)); return ""; })
+      .replace(new RegExp(`(?<![\\w.])(?:path:|:path\\s*=>|path\\b)\\s*\\(?\\s*${S}${alone}`, "g"), (_, index: string) => { keep(text(index)); return ""; })
+      .replace(new RegExp(`(?<![\\w.])(?:file:|:file\\s*=>)\\s*${S}${alone}|\\bFile\\.read\\(\\s*${S}\\s*\\)`, "g"), (_, one: string | undefined, other: string | undefined) => { keep(text((one ?? other)!)); return ""; })
+      // `require: false`: which part of the gem to load.
+      .replace(/(?<![\w.])(?:require:|:require\s*=>)/g, "");
+    if (/\b(?:File|Dir|IO|Pathname|Kernel|FileUtils|Open3|__FILE__|__dir__|path|glob|eval_gemfile|require|require_relative|load|autoload|eval|instance_eval|class_eval|send|public_send|system|exec|spawn|popen)\b/.test(left) || strings.some((string) => string.command)) {
+      throw new ScopeUnclear("dynamic_ruby", `${file} finds files or loads code in a way that isn't followed`);
     }
     // `gemspec`: the one beside it, which lists files of its own.
-    if (/(?<![\w.])gemspec\b/.test(code) && !this.isWhole(dir)) this.selectFolder(dir);
+    if (/(?<![\w.])gemspec\b/.test(left) && !this.isWhole(dir)) this.selectFolder(dir);
   }
 
   // --- XcodeGen, tools ---------------------------------------------------------
