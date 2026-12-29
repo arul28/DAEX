@@ -3576,10 +3576,18 @@ struct WorkSessionDestinationContent: View {
       sessionId: sessionId,
       connection: chatConnectionToken,
       read: { try await syncService.listEventWaits(sessionId: sessionId) },
-      cancel: !isReadOnlyQuickLook && syncService.canInvokeChatRemoteAction("chat.cancelEventWait", sessionId: sessionId)
-        ? { wait in try await syncService.cancelEventWait(sessionId: sessionId, id: wait.id) }
-        : nil
+      cancel: eventWaitCancelAction
     )
+  }
+
+  private var eventWaitCancelAction: (@MainActor (AgentChatEventWait) async throws -> Void)? {
+    guard !isReadOnlyQuickLook,
+          syncService.canInvokeChatRemoteAction("chat.cancelEventWait", sessionId: sessionId) else {
+      return nil
+    }
+    return { wait in
+      try await syncService.cancelEventWait(sessionId: sessionId, id: wait.id)
+    }
   }
 
   private var scheduledWorkPauseAction: (@MainActor (Bool) async -> Void)? {

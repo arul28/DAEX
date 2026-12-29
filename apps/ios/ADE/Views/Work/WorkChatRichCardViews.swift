@@ -4517,6 +4517,33 @@ struct WorkChatInfoDetailsSheet: View {
     return hint
   }
 
+  private var eventWaitReadKey: [String]? {
+    eventWaitSource.map { [$0.sessionId, $0.connection] }
+  }
+
+  private func eventWaitCancel(_ wait: AgentChatEventWait) -> (@MainActor () async -> Void)? {
+    guard let source = eventWaitSource, source.cancel != nil else { return nil }
+    return { await eventWaits.cancel(wait, source: source) }
+  }
+
+  /// Schedule's event waits, above its timed work. Kept out of `body`, which
+  /// the compiler can no longer type-check with them in it.
+  @ViewBuilder
+  private func eventWaitRows(_ waits: [AgentChatEventWait]) -> some View {
+    if eventWaits.failed {
+      WorkEventWaitsReadNotice(hasRows: !eventWaits.rows.isEmpty) {
+        Task { await eventWaits.refresh(eventWaitSource) }
+      }
+    }
+    ForEach(waits) { wait in
+      WorkEventWaitRow(
+        wait: wait,
+        cancelFailed: eventWaits.cancelFailedId == wait.id,
+        onCancel: eventWaitCancel(wait)
+      )
+    }
+  }
+
   var body: some View {
     let subagentPartition = partitionSubagents(subagents)
     let managedPartition = partitionSubagents(managed, section: "managing")
@@ -4717,20 +4744,7 @@ struct WorkChatInfoDetailsSheet: View {
                         .font(.caption2)
                         .foregroundStyle(ADEColor.textMuted)
                     }
-                    if eventWaits.failed {
-                      WorkEventWaitsReadNotice(hasRows: !eventWaits.rows.isEmpty) {
-                        Task { await eventWaits.refresh(eventWaitSource) }
-                      }
-                    }
-                    ForEach(visibleWaits.visible) { wait in
-                      WorkEventWaitRow(
-                        wait: wait,
-                        cancelFailed: eventWaits.cancelFailedId == wait.id,
-                        onCancel: eventWaitSource?.cancel == nil ? nil : {
-                          await eventWaits.cancel(wait, source: eventWaitSource)
-                        }
-                      )
-                    }
+                    eventWaitRows(visibleWaits.visible)
                     scalableSectionBody(
                       title: "Schedule", sectionKey: "schedule", spacing: 2, partition: schedulePartition,
                       visible: (visibleSchedule.visible, visibleSchedule.hiddenCount + visibleWaits.hiddenCount),
@@ -4803,7 +4817,7 @@ struct WorkChatInfoDetailsSheet: View {
     }
     // Read on open, when the computer comes back, on a change it reports, and
     // on a return to the app, which can have missed one.
-    .task(id: eventWaitSource.map { [$0.sessionId, $0.connection] }) { await eventWaits.refresh(eventWaitSource) }
+    .task(id: eventWaitReadKey) { await eventWaits.refresh(eventWaitSource) }
     .task(id: eventWaits.nextHide) {
       guard let hides = eventWaits.nextHide else { return }
       try? await Task.sleep(for: .seconds(max(0, hides.timeIntervalSinceNow) + 1))
