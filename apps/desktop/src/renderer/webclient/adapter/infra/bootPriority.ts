@@ -100,7 +100,7 @@ type GateWaiter = {
 type Gate = {
   open: boolean;
   draftReadsOpen: boolean;
-  /** Draft reads stay open permanently, but a new active chat takes priority. */
+  /** Only an explicit draft selection takes priority over unfocused tiles. */
   draftHasPriority: boolean;
   waiters: GateWaiter[];
   historyStarted: boolean;
@@ -336,8 +336,10 @@ export function noteWorkDraftVisible(options?: { deliberate?: boolean }): void {
   const current = getGate();
   if (current.open || current.draftHasPriority) return;
   if (current.historyStarted && !options?.deliberate) return;
-  current.draftHasPriority = true;
-  if (current.openingKind === "grid_settled") current.openingKind = "none";
+  if (options?.deliberate) {
+    current.draftHasPriority = true;
+    if (current.openingKind === "grid_settled") current.openingKind = "none";
+  }
   if (current.draftReadsOpen) return;
   current.draftReadsOpen = true;
   const remaining: GateWaiter[] = [];

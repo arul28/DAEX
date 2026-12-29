@@ -404,8 +404,20 @@ describe("webclient bootPriority gate", () => {
       await flushFrames();
       expect(hit.size).toBe(0);
 
-      // New can also win between grid settlement and its queued idle callback.
+      // Showing a blank composer releases model reads, but a terminal-focused
+      // grid can still complete startup without waiting for the hard cap.
       hit = armGate();
+      noteWorkDraftVisible();
+      const finishGridAfterBlank = noteChatHistoryStarted({ active: false });
+      expect(waitForBootPriority("ai.getStatus")).toBeNull();
+      expect(hit.size).toBe(0);
+      finishGridAfterBlank();
+      await flushFrames();
+      expect(hit).toEqual(new Set(["prs", "bg"]));
+
+      // Explicit New can take priority even if draft reads already opened.
+      hit = armGate();
+      noteWorkDraftVisible();
       noteChatHistoryStarted({ active: false })();
       rafQueue.shift()!();
       rafQueue.shift()!();
