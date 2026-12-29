@@ -7,7 +7,7 @@ import * as auth from "./antigravityAuth";
 import { initApiKeyStore, listApiCredentials } from "./apiKeyStore";
 import {
   cancelAntigravitySignIn, completeAntigravitySignIn, disposeAntigravitySignIn,
-  getAntigravitySignInState, startAntigravitySignIn,
+  getAntigravitySignInState, isAntigravitySignInActive, startAntigravitySignIn,
 } from "./antigravitySignIn";
 
 // No CLI, browser, account vault or keyring access.
@@ -100,7 +100,7 @@ describe("Antigravity sign-in", () => {
     expect(env).toMatchObject({ BROWSER: "custom-browser", DISPLAY: ":1", WAYLAND_DISPLAY: "wayland-0", TEMP: env.TMPDIR, TMP: env.TMPDIR });
     expect(env.GEMINI_API_KEY).toBeUndefined();
     expect(env.ANTIGRAVITY_HARNESS_PATH).toBeUndefined();
-    expect(await getAntigravitySignInState()).toMatchObject({ phase: "waiting", acceptsCallbackUrl: false, authorizationUrl: null, authUnknown: true });
+    expect(await getAntigravitySignInState()).toMatchObject({ phase: "waiting", transport: "browser-loopback", acceptsCallbackUrl: false, authorizationUrl: null, authUnknown: true });
     child.emit("exit", 0, null);
     await vi.waitFor(() => expect(fake.changed).toHaveBeenCalledWith("antigravity"));
     expect((await getAntigravitySignInState()).phase).toBe("succeeded");
@@ -113,14 +113,39 @@ describe("Antigravity sign-in", () => {
     const token = path.join(auth.antigravityCliDir(), auth.ANTIGRAVITY_TOKEN_FILE);
     fs.writeFileSync(token, "previous-login");
     const { flowId, env } = await start("browser-loopback");
+    expect(isAntigravitySignInActive()).toBe(true);
     expect(fs.existsSync(env.TMPDIR!)).toBe(true);
     expect((await cancelAntigravitySignIn({ flowId })).phase).toBe("cancelled");
+    expect(isAntigravitySignInActive()).toBe(false);
     child.emit("exit", 0, null);
     await vi.waitFor(() => expect(fs.existsSync(env.TMPDIR!)).toBe(false));
     expect(fake.kill).toHaveBeenCalledWith(child, null, 1_500);
     expect(fake.spawn).toHaveBeenCalledOnce();
     expect(fs.readFileSync(token, "utf8")).toBe("previous-login");
     expect(fake.probe).not.toHaveBeenCalled();
+  });
+
+  it.each(["cancel", "fail", "external edit"])("rolls back only an unchanged Google selector on %s", async outcome => {
+    const raw = JSON.stringify({ auth: { type: outcome === "fail" ? "agent-platform" : "gemini-api-key" }, theme: "dark" }, null, 2);
+    fs.writeFileSync(settings, raw);
+    const probe = Promise.withResolvers<void>();
+    fake.probe.mockReturnValueOnce(probe.promise);
+    const { flowId } = await start("browser-loopback");
+    child.emit("exit", 0, null);
+    await vi.waitFor(() => expect(fake.probe).toHaveBeenCalledOnce());
+    expect(isAntigravitySignInActive()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(settings, "utf8")).auth.type).toBe("oauth-personal");
+    const edited = JSON.stringify({ auth: { type: "oauth-personal" }, theme: "light" });
+    if (outcome === "external edit") fs.writeFileSync(settings, edited);
+    if (outcome === "fail") {
+      probe.reject(new Error("Access denied"));
+      await vi.waitFor(async () => expect((await getAntigravitySignInState()).phase).toBe("failed"));
+    } else {
+      await cancelAntigravitySignIn({ flowId });
+      probe.resolve();
+    }
+    expect(isAntigravitySignInActive()).toBe(false);
+    expect(fs.readFileSync(settings, "utf8")).toBe(outcome === "external edit" ? edited : raw);
   });
 
   it("reports an overriding model provider without editing it", async () => {
@@ -154,14 +179,21 @@ describe("Antigravity sign-in", () => {
     expect(env.BROWSER).not.toBe("custom-browser");
     child.stdout.emit("data", Buffer.from(link.slice(0, 20)));
     child.stdout.emit("data", Buffer.from(link.slice(20) + "\n"));
-    expect(await getAntigravitySignInState()).toMatchObject({ phase: "waiting", authorizationUrl: link, acceptsCallbackUrl: true });
+    expect(await getAntigravitySignInState()).toMatchObject({ phase: "waiting", transport: "paste", authorizationUrl: link, acceptsCallbackUrl: true });
     await expect(completeAntigravitySignIn({ flowId, callbackUrl: "https://antigravity.google/oauth-callback?state=wrong&code=GoogleCode123" })).rejects.toThrow();
     expect(await completeAntigravitySignIn({ flowId, callbackUrl: "GoogleCode123" })).toMatchObject({ acceptsCallbackUrl: false });
-    await expect(completeAntigravitySignIn({ flowId, callbackUrl: "GoogleCode123" })).rejects.toThrow();
-    expect(child.stdin.write).toHaveBeenCalledOnce();
+    const retry = () => completeAntigravitySignIn({ flowId, callbackUrl: "GoogleCode123" });
+    expect(await retry()).toMatchObject({ phase: "waiting", acceptsCallbackUrl: false });
     expect(child.stdin.write).toHaveBeenCalledWith("GoogleCode123\n");
+    const probe = Promise.withResolvers<void>();
+    fake.probe.mockReturnValueOnce(probe.promise);
     child.emit("exit", 0, null);
+    await vi.waitFor(() => expect(fake.probe).toHaveBeenCalledOnce());
+    expect(await retry()).toMatchObject({ phase: "verifying" });
+    probe.resolve();
     await vi.waitFor(() => expect(fake.changed).toHaveBeenCalledWith("antigravity"));
+    expect(await retry()).toMatchObject({ phase: "succeeded" });
+    expect(child.stdin.write).toHaveBeenCalledOnce();
   });
 
   it("never accepts a zero exit before a paste", async () => {

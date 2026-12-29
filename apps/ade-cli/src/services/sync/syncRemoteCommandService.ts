@@ -451,7 +451,7 @@ import {
   updateDraft,
 } from "../../../../desktop/src/main/services/chat/draftService";
 import { launchAgentChatCli } from "../../../../desktop/src/main/services/chat/agentChatCliLaunch";
-import { DEFAULT_API_CREDENTIAL_ID } from "../../../../desktop/src/shared/types/apiCredentials";
+import { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, DEFAULT_API_CREDENTIAL_ID, isAntigravityKeyProvider } from "../../../../desktop/src/shared/types/apiCredentials";
 import { deleteApiKey, listApiCredentials, storeApiCredential } from "../../../../desktop/src/main/services/ai/apiKeyStore";
 import type { AgentCliLoginStartArgs } from "../../../../desktop/src/shared/types/agentCliLogin";
 import type { AntigravitySignInStartArgs } from "../../../../desktop/src/shared/types/config";
@@ -9452,12 +9452,14 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     const label = requireString(payload.label, "Name this key.");
     const envVar = asTrimmedString(payload.envVar);
     const protocol = payload.protocol;
-    if (envVar && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CURSOR_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
+    if (envVar && !(provider === ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL && envVar === "GOOGLE_API_KEY")
+      && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CURSOR_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
       throw new Error("Unsupported provider key.");
     }
-    const hasDefault = listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
+    const singleKey = isAntigravityKeyProvider(provider);
+    const hasDefault = !singleKey && listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
     if (hasDefault && provider === "cursor") throw new Error("Replace the saved Cursor key in Settings on that computer.");
-    storeApiCredential({
+    const credentialId = storeApiCredential({
       provider, label, key,
       ...(!hasDefault ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
       ...(envVar ? { envVar } : {}),
@@ -9466,7 +9468,7 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(Array.isArray(payload.models) ? { models: payload.models.filter((model): model is string => typeof model === "string") } : {}),
     });
     invalidateReadinessAfterSignIn();
-    return { saved: true };
+    return { saved: true, credentialId };
   }, "runtime");
   register("ai.cliLoginStart", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     (await cliLoginRunner()).start(payload as unknown as AgentCliLoginStartArgs), "runtime");

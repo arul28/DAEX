@@ -33,9 +33,14 @@ import type { KimiLoginRegion, OpenProjectBinding } from "../../../shared/types"
 import { isAntigravitySignInRunning } from "../../../shared/types/config";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { settingsEntryById } from "../../../shared/settingsManifest";
+import { sameMachineKey } from "../../../shared/machineAddress";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { checkProviderSignIn } from "../../lib/providerSignInCheck";
 import { openExternalUrl } from "../../lib/openExternal";
+import { adeCloudLaneMachineKey } from "../../state/adeCloudLaneWake";
+import { watchedCloudMachines } from "../remoteTargets/useCloudMachines";
+import { confirmDialog } from "../ui/dialog/confirm";
+import { wakeUsesCredits } from "../settings/providers/cloud/CloudProviderSignInSheet";
 import { ProviderTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { ProviderLogo } from "../shared/ProviderLogos";
@@ -336,7 +341,10 @@ function useProviderSignInFlow(args: {
   const applyAntigravity = useCallback((seq: number, next: Awaited<ReturnType<NonNullable<typeof window.ade.ai.antigravitySignInStatus>>> | null) => {
     if (!next || seq !== seqRef.current || !aliveRef.current) return;
     const live = isAntigravitySignInRunning(next);
-    const loopback = antigravityTransportRef.current === "browser-loopback";
+    const resolvedTransport = next.transport
+      ?? (next.authorizationUrl || next.acceptsCallbackUrl ? "paste" : antigravityTransportRef.current);
+    antigravityTransportRef.current = resolvedTransport;
+    const loopback = resolvedTransport === "browser-loopback";
     if (next.flowId) loginRef.current = { id: next.flowId, live };
     if (!loopback && next.phase === "waiting" && next.flowId && next.authorizationUrl) {
       openOnce(next.flowId, next.authorizationUrl, false);
@@ -450,9 +458,34 @@ function useProviderSignInFlow(args: {
           : { ...IDLE, phase: "done", email: result.email ?? null });
       }
     };
+    const confirmCloudWake = async (p: OpenProjectBinding | null): Promise<boolean> => {
+      const machineKey = adeCloudLaneMachineKey(p);
+      if (!machineKey) return true;
+      const snapshot = watchedCloudMachines();
+      const cloudMachine = snapshot?.state === "ok"
+        ? snapshot.machines.find((candidate) => sameMachineKey(machineKey, candidate.machineKey)) ?? null
+        : null;
+      const needsConsent = cloudMachine == null || snapshot?.state !== "ok" || wakeUsesCredits(cloudMachine, snapshot.account);
+      if (!needsConsent) return true;
+      const computerName = cloudMachine?.name ?? machineName;
+      return confirmDialog({
+        title: `Wake ${computerName}?`,
+        message: cloudMachine
+          ? `${computerName} is asleep and uses credits while it's awake. It goes back to sleep by itself.`
+          : `${computerName} is asleep and may use credits while it's awake. It goes back to sleep by itself.`,
+        confirmLabel: "Wake it and sign in",
+      });
+    };
     void (async () => {
       let woke = false;
       if (isCloudPinSleeping(activePin)) {
+        const confirmed = await confirmCloudWake(activePin);
+        if (seq !== seqRef.current || !aliveRef.current) return;
+        if (!confirmed) {
+          endAttempt("cancelled");
+          setFlow(IDLE);
+          return;
+        }
         woke = true;
         setWaking(true);
         activePin = await ensureCloudSignInComputerAwake(activePin, { forceWake: true });
@@ -464,6 +497,13 @@ function useProviderSignInFlow(args: {
         await runStart(activePin);
       } catch (err) {
         if (!woke && isCloudComputerAsleepOrBackoffError(err)) {
+          const confirmed = await confirmCloudWake(activePin);
+          if (seq !== seqRef.current || !aliveRef.current) return;
+          if (!confirmed) {
+            endAttempt("cancelled");
+            setFlow(IDLE);
+            return;
+          }
           setWaking(true);
           activePin = await ensureCloudSignInComputerAwake(activePin, { forceWake: true });
           if (seq !== seqRef.current || !aliveRef.current) return;
@@ -475,7 +515,7 @@ function useProviderSignInFlow(args: {
         throw err;
       }
     })().catch(fail);
-  }, [applyAntigravity, applyHost, instanceId, kind, machineName, provider, runsHere, stopOnHost]);
+  }, [applyAntigravity, applyHost, endAttempt, instanceId, kind, machineName, provider, runsHere, stopOnHost]);
 
 
   // Cursor reports its sign-in page through its status: show it, and open it

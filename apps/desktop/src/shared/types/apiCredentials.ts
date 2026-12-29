@@ -1,6 +1,15 @@
 /** The id used by the legacy one-key-per-provider store. */
 export const DEFAULT_API_CREDENTIAL_ID = "default";
 
+// agy reads exactly one credential per key method, always from the default slot.
+export const ANTIGRAVITY_GEMINI_KEY_CREDENTIAL = "antigravity-gemini";
+export const ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL = "antigravity-agent-platform";
+
+export function isAntigravityKeyProvider(provider: string): boolean {
+  const id = provider.trim().toLowerCase();
+  return id === ANTIGRAVITY_GEMINI_KEY_CREDENTIAL || id === ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL;
+}
+
 /** A non-secret description of one provider credential. */
 export type ApiCredentialSummary = {
   provider: string;

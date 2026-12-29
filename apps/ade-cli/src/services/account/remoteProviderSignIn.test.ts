@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { CLOUD_SIGN_IN_CODE_REFUSED } from "../../../../account-directory/src/cloud/contract";
+import { CLOUD_SIGN_IN_CODE_REFUSED, CLOUD_SIGN_IN_CODE_RETRY } from "../../../../account-directory/src/cloud/contract";
 import type { AntigravitySignInState } from "../../../../desktop/src/shared/types/config";
 import { createRemoteProviderSignIn } from "./remoteProviderSignIn";
 
@@ -8,7 +8,7 @@ const flowId = "google-flow";
 const jobId = "a_" + flowId;
 function fixture() {
   const flow: AntigravitySignInState = {
-    flowId, method: "oauth-personal", phase: "waiting", authorizationUrl: url,
+    flowId, method: "oauth-personal", transport: "paste", phase: "waiting", authorizationUrl: url,
     acceptsCallbackUrl: true, licensePickerUrl: null, recordedMethod: null,
     signedIn: false, message: null, expiresAt: null, agentPlatform: { project: null, location: null },
   };
@@ -29,6 +29,7 @@ function fixture() {
 describe("Antigravity remote sign-in", () => {
   it("waits for the paste link, isolates jobs across replacements and cancels by flow id", async () => {
     const { remote, runner, flow } = fixture();
+    runner.getAntigravitySignInState.mockResolvedValueOnce({ ...flow, phase: "idle", flowId: null });
     expect(await remote.start("antigravity", { timeoutMs: 120_000 })).toMatchObject({
       jobId, state: "running", url, userCode: null, needsPastedCode: true,
     });
@@ -46,6 +47,29 @@ describe("Antigravity remote sign-in", () => {
     expect(runner.cancelAntigravitySignIn).toHaveBeenCalledWith({ flowId });
   });
 
+  it("shares one paste link across simultaneous starts and stops only after the final waiter", async () => {
+    const { runner, remote, flow } = fixture();
+    runner.getAntigravitySignInState.mockResolvedValueOnce({ ...flow, phase: "idle", flowId: null });
+    const jobs = await Promise.all([remote.start("antigravity"), remote.start("antigravity")]);
+    expect(jobs[0]).toMatchObject({ jobId, url, state: "running" });
+    expect(jobs[1]).toEqual(jobs[0]);
+    expect(await remote.start("antigravity")).toEqual(jobs[0]);
+    expect(runner.startAntigravitySignIn).toHaveBeenCalledOnce();
+    await remote.cancel(jobId);
+    await remote.cancel(jobId);
+    expect(runner.cancelAntigravitySignIn).not.toHaveBeenCalled();
+    await remote.cancel(jobId);
+    expect(runner.cancelAntigravitySignIn).toHaveBeenCalledOnce();
+  });
+
+  it("joins a paste flow owned by Settings without replacing or cancelling it", async () => {
+    const { runner, remote } = fixture();
+    expect(await remote.start("antigravity")).toMatchObject({ jobId, url, state: "running" });
+    await remote.cancel(jobId);
+    expect(runner.startAntigravitySignIn).not.toHaveBeenCalled();
+    expect(runner.cancelAntigravitySignIn).not.toHaveBeenCalled();
+  });
+
   it("waits after stdin delivery until verification before acknowledging a code", async () => {
     const { remote, runner, flow, sleep } = fixture();
     sleep.mockImplementationOnce(async () => { flow.acceptsCallbackUrl = false; })
@@ -61,15 +85,17 @@ describe("Antigravity remote sign-in", () => {
   it("returns a refusal for validation, expiry or Google rejection without echoing the code", async () => {
     const { remote, runner, flow, sleep } = fixture();
     const refused = { state: "failed", verdict: "refused", reason: CLOUD_SIGN_IN_CODE_REFUSED };
-    runner.completeAntigravitySignIn.mockRejectedValueOnce(new Error("Paste the code."))
-      .mockRejectedValueOnce(new Error("Google sign-in expired."));
-    expect(await remote.submitCode(jobId, "bad")).toMatchObject(refused);
-    expect(await remote.submitCode(jobId, "old")).toMatchObject(refused);
+    runner.completeAntigravitySignIn.mockRejectedValueOnce(new Error("Paste the code."));
+    expect(await remote.submitCode(jobId, "bad")).toMatchObject({
+      state: "running", verdict: "refused", reason: CLOUD_SIGN_IN_CODE_RETRY, needsPastedCode: true, url,
+    });
     sleep.mockImplementationOnce(async () => {
       flow.phase = "failed";
       flow.message = "Google did not accept that code.";
     });
     expect(await remote.submitCode(jobId, "GoogleCode1234")).toMatchObject(refused);
+    flow.message = "Google sign-in expired.";
+    expect(await remote.submitCode(jobId, "old")).toMatchObject(refused);
   });
 
   it("leaves a slow code pending at the verdict deadline", async () => {

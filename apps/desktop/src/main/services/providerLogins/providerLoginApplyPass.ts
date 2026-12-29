@@ -935,7 +935,8 @@ export function createApplyPass(s: SyncShared) {
         if (want.provider === "antigravity") {
           const applied = await applyAntigravityKey(wantSource, want.token, ctx, have, now());
           if (!applied) {
-            // A Google login appeared, or its keyring could not be checked.
+            // A native login takes precedence. An unreadable keyring alone
+            // never displaces an existing key selection.
             // Withdraw only our selector, never the CLI's own sign-in.
             applyStates.set(place, { state: "kept_local", key: "key" });
             if (have) {

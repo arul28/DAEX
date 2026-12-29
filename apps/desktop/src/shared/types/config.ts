@@ -1604,6 +1604,8 @@ export function isAntigravitySignInRunning(state: { phase: AntigravitySignInPhas
  * one-time code or the Antigravity callback address as `callbackUrl`.
  */
 export type AntigravitySignInState = {
+  /** Effective transport of the current or last Google account flow. Absent on older runtimes. */
+  transport?: "browser-loopback" | "paste";
   /** The owning machine's pin. Older runtimes offered all four methods. */
   supportedMethods?: readonly AntigravityAuthMethod[];
   /** Present while a flow runs or just finished; actions name it. */

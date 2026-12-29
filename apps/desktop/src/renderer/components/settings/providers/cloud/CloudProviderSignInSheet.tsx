@@ -213,18 +213,19 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, a
         }
       }
       const answer = await send({ instanceId, jobId, code: value });
-      if (!mountedRef.current || mine === attempt.current) {
-        if (!mountedRef.current) return;
-        if (answer.state === "failed" || answer.state === "done") {
-          setCode("");
-          apply(answer);
-        } else if (answer.verdict === "refused") {
-          setCodeError(answer.reason ?? CLOUD_SIGN_IN_CODE_REFUSED);
-        } else {
-          setCode("");
-          setCodeSentAt(Date.now());
+      if (!mountedRef.current || mine !== attempt.current) return;
+      if (answer.verdict === "refused") {
+        setCodeError(answer.reason ?? CLOUD_SIGN_IN_CODE_REFUSED);
+        if (isCloudJobActive(answer.state)) {
           apply(answer);
         }
+      } else if (answer.state === "failed" || answer.state === "done") {
+        setCode("");
+        apply(answer);
+      } else {
+        setCode("");
+        setCodeSentAt(Date.now());
+        apply(answer);
       }
     } catch (error) {
       if (mountedRef.current && mine === attempt.current) setCodeError(extractError(error));

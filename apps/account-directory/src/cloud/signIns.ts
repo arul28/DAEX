@@ -1,5 +1,6 @@
 import {
   CLOUD_SIGN_IN_CODE_REFUSED,
+  CLOUD_SIGN_IN_CODE_RETRY,
   CLOUD_SIGN_IN_MAX_CODES,
   CLOUD_SIGN_IN_TOO_MANY_CODES,
   cloudRemoteSignInRefusal,
@@ -67,7 +68,8 @@ function statusOf(result: Record<string, unknown>, jobId: string): CloudRemoteSi
     userCode: readString(result.userCode),
     needsPastedCode: result.needsPastedCode === true,
     // A refused code always says what to do next, whatever the provider printed.
-    reason: verdict === "refused" ? CLOUD_SIGN_IN_CODE_REFUSED : readString(result.reason),
+    reason: verdict !== "refused" ? readString(result.reason)
+      : state === "running" && result.needsPastedCode === true ? CLOUD_SIGN_IN_CODE_RETRY : CLOUD_SIGN_IN_CODE_REFUSED,
     ...(verdict ? { verdict } : {}),
   };
 }

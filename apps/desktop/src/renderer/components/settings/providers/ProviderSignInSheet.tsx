@@ -72,10 +72,13 @@ export function AntigravitySignInSheetView({
 }) {
   const [address, setAddress] = useState("");
   const phase = state?.phase ?? "idle";
-  const isLoopbackWaiting = loopback && phase === "waiting" && !state?.authorizationUrl && !state?.acceptsCallbackUrl;
+  const effectiveTransport = state?.transport
+    ?? (state?.authorizationUrl || state?.acceptsCallbackUrl ? "paste" : loopback ? "browser-loopback" : "paste");
+  const effectiveLoopback = effectiveTransport === "browser-loopback";
+  const isLoopbackWaiting = effectiveLoopback && phase === "waiting" && !state?.authorizationUrl && !state?.acceptsCallbackUrl;
   // Paste mode after code submission: `phase === "waiting"` with `acceptsCallbackUrl === false`
   // and `authorizationUrl` still present means the code was delivered and the CLI is finishing up.
-  const pasteCodeDelivered = !loopback
+  const pasteCodeDelivered = !effectiveLoopback
     && phase === "waiting"
     && state?.method === "oauth-personal"
     && !state?.acceptsCallbackUrl
@@ -90,7 +93,7 @@ export function AntigravitySignInSheetView({
           ? "done"
           : "failed";
   useSuccessHold(stage, onClose);
-  const showPaste = Boolean(!loopback && state?.acceptsCallbackUrl && isAntigravitySignInRunning(state));
+  const showPaste = Boolean(!effectiveLoopback && state?.acceptsCallbackUrl && isAntigravitySignInRunning(state));
   const view: SignInSheetView = {
     stage,
     verifyingHint: "Checking sign-in…",
@@ -158,7 +161,7 @@ export function AntigravitySignInSheetView({
       view={view}
       onClose={onClose}
       onTryAgain={onTryAgain}
-      secondaryFailureAction={loopback && onUseCodeInstead
+      secondaryFailureAction={effectiveLoopback && onUseCodeInstead
         ? { label: "Use a sign-in code instead", onClick: onUseCodeInstead }
         : null}
     />

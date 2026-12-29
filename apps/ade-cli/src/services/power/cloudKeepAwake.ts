@@ -393,6 +393,8 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
   // cloud computer: keep the computer awake so it finishes and uploads the new
   // avatar before idle sleep, without waking a sleeping computer.
   if ((domain === "session" || domain === "work") && action === "generateLeadAvatar") return "work";
+  // A sign-in can keep an awake computer busy without waking a sleeping one.
+  if (domain === "ai" && (action === "antigravitySignInStart" || action === "antigravitySignInComplete")) return "work";
   if (domain === "chat" && action === "warmupModel") {
     return args && typeof args === "object" && (args as { sdkOnly?: unknown }).sdkOnly === true ? "typing" : null;
   }

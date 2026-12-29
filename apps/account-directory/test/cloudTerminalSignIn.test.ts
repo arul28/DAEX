@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hasSavedCloudSignInKey } from "../src/cloud/accountSignIns";
-import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS } from "../src/cloud/contract";
+import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_RETRY, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS } from "../src/cloud/contract";
 import { SIGN_IN_ENDED_FREE_NOTE } from "../src/cloud/signInWait";
 import { buildCloudHarness, MINUTE, NOW, OWNER, seedAccount, type Harness } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
@@ -89,6 +89,12 @@ describe("Claude CLI launch sign-in", () => {
     const status = await harness.send(OWNER, "GET", `/cloud/instances/${instanceId}/sign-ins/a_12345678`);
     expect(status.status).toBe(200);
     expect(await status.json()).toMatchObject({ jobId: "a_12345678", state });
+    if (state === "running") {
+      harness.net.hooks.exec = (_id, command) => command.includes("sign-in-code")
+        ? { exit_code: 0, stdout: JSON.stringify({ state, verdict: "refused", needsPastedCode: true }) } : null;
+      const refused = await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/sign-ins/a_12345678/code`, { code: "mistyped" });
+      expect(await refused.json()).toMatchObject({ state, verdict: "refused", needsPastedCode: true, reason: CLOUD_SIGN_IN_CODE_RETRY });
+    }
   });
 
   it("exposes the Antigravity link only to opted-in launch and queued-message clients", async () => {

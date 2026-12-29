@@ -54,7 +54,7 @@ func cloudDesktopSignInSentence(label: String) -> String {
 func cloudSignInLead(_ signIn: CloudLaunchSignIn) -> String? {
   switch signIn.kind {
   case "url_paste":
-    return "Open sign-in, then paste the code it shows here."
+    return signIn.needsPastedCode ? "Open sign-in, then paste the code it shows here." : nil
   case "device":
     return signIn.userCode == nil ? nil : "Open the page and type this code:"
   default:
@@ -152,8 +152,11 @@ struct CloudSignInStepDetail: View {
   private static let accessUnread = "Couldn't check Free Models access. Check your account and try again."
 
   private var isKey: Bool { signIn.kind == "api_key" }
-  private var needsInput: Bool { isKey || signIn.kind == "url_paste" || signIn.needsPastedCode }
   private var busy: Bool { codeState == .checking }
+  /// The code field goes while a code is checked and once it is taken. A refused
+  /// code, or a call that failed, brings it back with the text still in it.
+  private var takesCode: Bool { signIn.needsPastedCode && !busy && codeState != .accepted }
+  private var needsInput: Bool { isKey || takesCode }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -170,7 +173,7 @@ struct CloudSignInStepDetail: View {
       } else if signIn.kind == "desktop" {
         line(cloudDesktopSignInSentence(label: signIn.label))
       } else {
-        if let lead = cloudSignInLead(signIn) {
+        if let lead = cloudSignInLead(signIn), signIn.kind != "url_paste" || takesCode {
           line(lead)
           if signIn.kind == "device", let code = signIn.userCode {
             HStack(spacing: 8) {
@@ -226,7 +229,11 @@ struct CloudSignInStepDetail: View {
           }
           // A code or a key is short: the open pose keeps the field near it.
           .frame(maxWidth: 480, alignment: .leading)
-          codeLine
+        }
+        codeLine
+        // Opened again after a code went in: this view has no answer of its own.
+        if signIn.kind == "url_paste", !signIn.needsPastedCode, signIn.jobId != nil, signIn.reason == nil, codeState == .idle {
+          line("Waiting for the sign-in to finish…")
         }
         if signIn.signInId == "antigravity", !isKey {
           // Its own state: a new link or code must not clear a key being typed.
@@ -260,6 +267,10 @@ struct CloudSignInStepDetail: View {
       showTerminal = false
       terminalHost = nil
       connecting = false
+    }
+    // The same sign-in asks for a code again: the last one's answer is over.
+    .onChange(of: signIn.needsPastedCode) { _, needsCode in
+      if needsCode, codeState == .accepted || codeState == .sent { codeState = .idle }
     }
     .sheet(isPresented: $consentOpen) {
       let token = attempt
@@ -409,7 +420,7 @@ struct CloudSignInStepDetail: View {
     }
   }
 
-  /// What came of the code (or key) sent; the field stays for another try.
+  /// What came of the code (or key) sent. It stays when the code field goes.
   @ViewBuilder private var codeLine: some View {
     switch codeState {
     case .idle:

@@ -560,6 +560,7 @@ export async function waitForSignIn(
       return { kind: "cancelled" };
     }
     let checkingGoogle = false;
+    let verifiedGoogle = false;
     if (signIn.jobId && remoteSignIn) {
       const status = await remoteSignIn.status(signIn.jobId).catch((error: unknown) => {
         logger.warn("cloud_boot_launch.sign_in_status_failed", { ...meta, provider, error: errorText(error) });
@@ -567,6 +568,7 @@ export async function waitForSignIn(
       });
       // agy writes the token before its verification session finishes. Do not
       // cancel that session just because the disk check can already see it.
+      verifiedGoogle = provider === "antigravity" && status?.state === "done";
       checkingGoogle = provider === "antigravity" && (status?.state === "verifying" || (status?.state === "running" && status.codeSent === true));
       if (status?.state === "failed" && restarts < SIGN_IN_RESTARTS) {
         restarts += 1;
@@ -610,7 +612,8 @@ export async function waitForSignIn(
       }
     }
     if (checkingGoogle) continue;
-    state = await readiness(false);
+    // The agy session probe succeeded even if the keyring cannot be read.
+    state = verifiedGoogle ? "ready" : await readiness(false);
     if (typeof state !== "string") {
       await stopSignIn();
       return state;

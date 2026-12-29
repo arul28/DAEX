@@ -144,7 +144,7 @@ describe("Cloud boot sign-in wait contracts", () => {
     let polls = 0;
     const show = vi.fn(async () => true);
     const result = await waitForSignIn({
-      logger, providerReady: async () => polls ? "ready" : "missing",
+      logger, providerReady: async () => polls === 1 ? "ready" : "unknown",
       remoteSignIn: {
         start: async () => ({ ...job, state: "running" }),
         status: async () => ({ ...job, needsPastedCode: false, state: ++polls === 1 ? "verifying" : "done" }),

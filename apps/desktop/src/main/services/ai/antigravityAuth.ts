@@ -37,8 +37,10 @@ import {
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { getApiCredentialKey } from "./apiKeyStore";
+import { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, ANTIGRAVITY_GEMINI_KEY_CREDENTIAL } from "../../../shared/types/apiCredentials";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { windowsPowerShellCommand } from "../shared/processExecution";
+import { writeFileAtomic } from "../state/durableFile";
 
 /**
  * Credential and routing variables the agent reads. ADE removes all of them
@@ -75,8 +77,7 @@ const AGENT_PLATFORM_AMBIENT_KEYS = [
 ] as const;
 
 /** ADE key-store slots. The Gemini key is the one the provider page's key sheet saves. */
-export const ANTIGRAVITY_GEMINI_KEY_CREDENTIAL = "antigravity-gemini";
-export const ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL = "antigravity-agent-platform";
+export { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, ANTIGRAVITY_GEMINI_KEY_CREDENTIAL };
 
 /**
  * The CLI's OS keyring item (go-keyring service and user). One item holds the
@@ -574,7 +575,9 @@ const KEY_METHOD_SETTING = /("auth"\s*:\s*\{[^{}]*?"type"\s*:\s*")(gemini-api-ke
  *   sign-in. That is the person's choice of backend, not a leftover, so ADE
  *   leaves it and says so.
  */
-export function pointAntigravitySettingsAtGoogle(): "unchanged" | "switched" | "failed" | "model-provider" {
+export function pointAntigravitySettingsAtGoogle(
+  onSwitch?: (restore: () => void) => void,
+): "unchanged" | "switched" | "failed" | "model-provider" {
   const file = path.join(antigravityCliDir(), "settings.json");
   let raw: string;
   try {
@@ -596,7 +599,16 @@ export function pointAntigravitySettingsAtGoogle(): "unchanged" | "switched" | "
   try {
     const mode = fs.statSync(file).mode & 0o777;
     fs.writeFileSync(temp, next, { mode });
+    const written = fs.statSync(temp, { bigint: true });
     fs.renameSync(temp, file);
+    // Undo our exact edit only. A new file or a later save belongs to the user.
+    onSwitch?.(() => {
+      const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!current?.isFile() || current.ino !== written.ino || current.mtimeNs !== written.mtimeNs
+        || fs.readFileSync(file, "utf8") !== next) return;
+      writeFileAtomic(file, raw, { mode, renameOnly: true });
+      settingsCache = null;
+    });
   } catch {
     fs.rmSync(temp, { force: true });
     return "failed";

@@ -230,10 +230,15 @@ function CloudSignInStepBody({
     if (wakingComputer) return;
     setWakeError(null);
     const computerName = cloudMachine?.name ?? `your ${BRAND.CLOUD_NAME} computer`;
-    if (cloudMachine && wakeUsesCredits(cloudMachine, cloudSnapshot?.state === "ok" ? cloudSnapshot.account : null)) {
+    const needsCreditConsent = cloudMachine == null
+      || cloudSnapshot?.state !== "ok"
+      || wakeUsesCredits(cloudMachine, cloudSnapshot.account);
+    if (needsCreditConsent) {
       const ok = await confirmDialog({
         title: `Wake ${computerName}?`,
-        message: `${computerName} is asleep and uses credits while it's awake. It goes back to sleep by itself.`,
+        message: cloudMachine
+          ? `${computerName} is asleep and uses credits while it's awake. It goes back to sleep by itself.`
+          : `${computerName} is asleep and may use credits while it's awake. It goes back to sleep by itself.`,
         confirmLabel: "Wake computer",
       });
       if (!ok) return;
@@ -242,8 +247,9 @@ function CloudSignInStepBody({
     try {
       if (resolvedMachineKey) {
         await connectMachine(resolvedMachineKey);
-      } else if (instanceId && signIn.provider && window.ade?.cloudLaunches?.startSignIn) {
-        await window.ade.cloudLaunches.startSignIn(instanceId, signIn.provider);
+      } else if (instanceId && window.ade?.cloud?.machineAction) {
+        const result = await window.ade.cloud.machineAction({ instanceId, action: "wake" });
+        if (result && !result.ok) throw new Error(result.message || `Couldn't wake ${computerName}.`);
       } else {
         throw new Error(`Couldn't reach ${computerName} right now.`);
       }

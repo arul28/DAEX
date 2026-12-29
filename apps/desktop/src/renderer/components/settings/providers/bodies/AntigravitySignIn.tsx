@@ -115,12 +115,24 @@ function AgentPlatformFields({
   );
 }
 
-export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
+export function AntigravitySignIn({
+  ctx,
+  onStateChange,
+}: {
+  ctx: ProvidersViewContext;
+  onStateChange?: (state: AntigravitySignInState | null) => void;
+}) {
   const { pin } = useSettingsMachineScope();
-  return <MachineSignIn key={pin?.key ?? "local"} ctx={ctx} />;
+  return <MachineSignIn key={pin?.key ?? "local"} ctx={ctx} onStateChange={onStateChange} />;
 }
 
-function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
+function MachineSignIn({
+  ctx,
+  onStateChange,
+}: {
+  ctx: ProvidersViewContext;
+  onStateChange?: (state: AntigravitySignInState | null) => void;
+}) {
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
   const defaultGoogleTransport: GoogleTransport = isThisMachine && !isWebClientMode() ? "browser-loopback" : "paste";
   /** The machine inside a sentence: "this computer" here, else its name. */
@@ -162,16 +174,23 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   }, []);
   const supported = Boolean(window.ade?.ai?.antigravitySignInStatus);
 
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+
   const apply = useCallback((next: AntigravitySignInState | null) => {
     if (!next) return;
     setState(next);
+    onStateChangeRef.current?.(next);
+    if (next.transport === "paste" || next.transport === "browser-loopback") {
+      setPickedTransport(next.transport);
+    }
     const { project, location } = next.agentPlatform;
     if (project || location) {
       setPlatform((current) => ({ ...current, project: current.project || project || "", location: current.location || location || "" }));
     }
     // Open Google's page once per flow in paste mode on this desktop;
     // browser-loopback leaves opening the browser to the CLI (`authorizationUrl === null`).
-    if (next.phase === "waiting" && next.authorizationUrl && next.flowId && openedFlowRef.current !== next.flowId) {
+    if (next.phase === "waiting" && next.transport !== "browser-loopback" && next.authorizationUrl && next.flowId && openedFlowRef.current !== next.flowId) {
       openedFlowRef.current = next.flowId;
       if (isThisMachine && !isWebClientMode()) void window.ade?.app?.openExternal?.(next.authorizationUrl);
     }
@@ -361,8 +380,13 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
       ? state && state !== sheet.since ? state : null
       : state;
   const activeMethod = picked ?? sheetState?.method ?? state?.method ?? "oauth-personal";
-  const isLoopbackFlow = activeMethod === "oauth-personal"
-    && (sheet?.fresh ? pickedTransport === "browser-loopback" : defaultGoogleTransport === "browser-loopback" && !sheetState?.authorizationUrl && !sheetState?.acceptsCallbackUrl);
+  const effectiveTransport: GoogleTransport = sheetState?.transport
+    ?? (sheetState?.authorizationUrl || sheetState?.acceptsCallbackUrl
+      ? "paste"
+      : sheet?.fresh
+        ? pickedTransport
+        : defaultGoogleTransport);
+  const isLoopbackFlow = activeMethod === "oauth-personal" && effectiveTransport === "browser-loopback";
 
   return (
     <div className="ade-sis" style={{ gap: 10 }}>

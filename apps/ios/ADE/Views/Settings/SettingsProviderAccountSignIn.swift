@@ -61,7 +61,7 @@ struct ProviderSignInKeySheet: View {
   @State private var key = ""
   @State private var busy = false
   @State private var saved = false
-  @State private var failed = false
+  @State private var problem: String?
   /// Antigravity runs on the saved key now.
   @State private var connected = false
   @FocusState private var keyFocused: Bool
@@ -109,7 +109,7 @@ struct ProviderSignInKeySheet: View {
               Button("Use the key already saved there") { saved = true }.disabled(busy)
             }
           }
-          if failed { Text("Couldn’t save this key. Check the connection and try again.").foregroundStyle(ADEColor.danger) }
+          if let problem { Text(problem).foregroundStyle(ADEColor.danger) }
         }
       }
       .navigationTitle("Add API key")
@@ -138,7 +138,7 @@ struct ProviderSignInKeySheet: View {
   private func save() async {
     guard !busy, let spec = Self.specs[provider], let value = nonEmptyTrimmed(key) else { return }
     busy = true
-    failed = false
+    problem = nil
     defer { busy = false }
     var args: [String: Any] = [
       "provider": provider == "opencode" ? providerId : spec.vendor,
@@ -147,25 +147,28 @@ struct ProviderSignInKeySheet: View {
     ]
     if let variable = spec.variable { args["envVar"] = variable }
     do {
-      if isAntigravity { try await clearAntigravityKey(spec.vendor, on: host) }
-      let reply = try await host.runProviderAccountsCommand("ai.addProviderApiKey", args: args) as? [String: Any]
-      guard reply?["saved"] as? Bool == true else { throw URLError(.badServerResponse) }
-      key = ""
+      if isAntigravity {
+        let replaced = try await host.replaceAntigravityKey(args)
+        key = ""
+        guard replaced else {
+          problem = antigravityKeyNotReplaced(on: (host as? MachineConnection)?.hostName ?? (host as? SyncService)?.hostName)
+          return
+        }
+      } else {
+        let reply = try await host.runProviderAccountsCommand("ai.addProviderApiKey", args: args) as? [String: Any]
+        guard reply?["saved"] as? Bool == true else { throw URLError(.badServerResponse) }
+        key = ""
+      }
       saved = true
-    } catch { failed = true }
+    } catch { problem = "Couldn’t save this key. Check the connection and try again." }
   }
 }
 
 // MARK: - Antigravity on one computer
 
-/// Antigravity reads only the first key saved for a method, and a new key never
-/// takes that place by itself: the person's new key needs the old one gone.
-@MainActor
-private func clearAntigravityKey(_ vendor: String, on host: ProviderAccountsHost) async throws {
-  // Never from the offline queue: a removal that runs later would take the new key.
-  guard host.providerAccountsConnected else { throw URLError(.notConnectedToInternet) }
-  guard host.supportsProviderAccountsAction("ai.deleteApiKey") else { return }
-  _ = try await host.runProviderAccountsCommand("ai.deleteApiKey", args: ["provider": vendor])
+/// The computer took the key but didn't say that it replaced the one Antigravity uses.
+private func antigravityKeyNotReplaced(on machine: String?) -> String {
+  "\(machine ?? "This computer") runs an older \(Brand.name), so Antigravity may still use the key saved there before. Update \(Brand.name) on that computer, then enter this key again."
 }
 
 /// Makes a key method Antigravity's sign-in on a computer, and shows how it went.
@@ -274,14 +277,15 @@ private struct AntigravityAgentPlatformSheet: View {
     problem = nil
     defer { busy = false }
     if let value = nonEmptyTrimmed(key) {
-      let vendor = "antigravity-agent-platform"
       do {
-        try await clearAntigravityKey(vendor, on: host)
-        let reply = try await host.runProviderAccountsCommand("ai.addProviderApiKey", args: [
-          "provider": vendor, "label": "Antigravity Agent Platform", "key": value,
-        ]) as? [String: Any]
-        guard reply?["saved"] as? Bool == true else { throw URLError(.badServerResponse) }
+        let replaced = try await host.replaceAntigravityKey([
+          "provider": "antigravity-agent-platform", "label": "Antigravity Agent Platform", "key": value,
+        ])
         key = ""
+        guard replaced else {
+          problem = antigravityKeyNotReplaced(on: machineName)
+          return
+        }
       } catch {
         problem = "Couldn’t save this key. Check the connection and try again."
         return

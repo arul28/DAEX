@@ -1145,6 +1145,7 @@ function routeLoginProvider(target: Pick<HarnessLaunchTarget, "harness" | "sourc
 function providerLoginMissing(provider: string, connection: AiProviderConnectionStatus | null | undefined): boolean {
   return providerSignInKnownBeforeSend(provider)
     && connection?.runtimeDetected === true
+    && connection.signInState !== "unknown"
     && (connection.authAvailable === false || connection.signInState === "signed-out")
     && connection.runtimeAvailable === false;
 }

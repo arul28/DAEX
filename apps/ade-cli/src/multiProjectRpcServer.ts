@@ -2836,8 +2836,10 @@ export function createMultiProjectRpcRequestHandler(
     const pending = (async () => {
       const scope = await scopeFor(projectId, requestedBy);
       const { createAdeRpcRequestHandler } = await import("./adeRpcServer");
+      const localDesktopSocket = options.localProjectSocket && !options.peerDeviceId;
       const handler = createAdeRpcRequestHandler({
-        localProjectSocket: options.localProjectSocket && !options.peerDeviceId && !scope.machineScope,
+        localDesktopSocket,
+        localProjectSocket: localDesktopSocket && !scope.machineScope,
         runtime: scope.runtime,
         serverVersion: options.serverVersion,
       });

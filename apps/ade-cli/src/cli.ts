@@ -37675,7 +37675,7 @@ async function runServe(
           },
         };
         const sources = { projectRegistry, scopeRegistry: readyScopes };
-        const [facts, nextWakeAt, phoneAwake] = await Promise.all([
+        const [facts, nextWakeAt, phoneAwake, antigravity] = await Promise.all([
           readMachineBusyFacts({ ...sources, personalChatScope, botsScope: botsScopeForTimers, logger: headlessProjectLogger }),
           readMachineNextScheduledWakeAt({
             ...sources,
@@ -37690,6 +37690,7 @@ async function runServe(
               headlessProjectLogger.warn("cloud.keep_awake_phone_read_failed", { error: error instanceof Error ? error.message : String(error) });
               return false;
             }),
+          import("../../desktop/src/main/services/ai/antigravitySignIn"),
         ]);
         const { busy, reasons, waitingOnPerson } = cloudKeepAwakeModule.decideCloudBusy({
           ...facts,
@@ -37697,6 +37698,7 @@ async function runServe(
           holds: [
             ...cloudKeepAwakeModule.cloudBusyHolds(layout.adeDir),
             ...(phoneAwake ? [cloudKeepAwakeModule.CLOUD_PHONE_BUSY_REASON] : []),
+            ...(antigravity.isAntigravitySignInActive() ? ["provider_sign_in"] : []),
             ...(crossScopeChatsForPower?.hasActiveDeliveries() ? [cloudKeepAwakeModule.CLOUD_OUTBOX_DELIVERY_BUSY_REASON] : []),
           ],
         }, Date.now());

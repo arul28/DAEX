@@ -37,9 +37,13 @@ export function applyBrowserMockAntigravitySignIn(ade: any): void {
     agentPlatform: { project: null, location: null },
   };
   const waiting = (method: AntigravityAuthMethod, transport?: "browser-loopback" | "paste") => {
-    const isLoopback = method === "oauth-personal" && transport === "browser-loopback";
+    const resolvedTransport = method === "oauth-personal"
+      ? (transport === "browser-loopback" ? "browser-loopback" : "paste")
+      : undefined;
+    const isLoopback = resolvedTransport === "browser-loopback";
     state = {
       ...state,
+      ...(resolvedTransport ? { transport: resolvedTransport } : { transport: undefined }),
       flowId: `mock-antigravity-${Date.now()}`,
       method,
       phase: "waiting",

@@ -22,6 +22,7 @@ import { useAdeCloudEnabled } from "../../../../state/cloudAccess";
 import { cloudLaneLifeAvailable } from "../../../cloudLane/cloudLaneActions";
 import { useCloudLanesWithoutComputer } from "../../../cloudLane/cloudLaneStores";
 import { useCloudMachines } from "../../../remoteTargets/useCloudMachines";
+import { showToast } from "../../../app/toast/toastStore";
 import { confirmDialog } from "../../../ui/dialog/confirm";
 import { NoticeBadge } from "../../../ui/notice/NoticeParts";
 import { SettingsTextField } from "../../primitives";
@@ -59,12 +60,19 @@ export function useProviderCloudLanes(selected: boolean) {
 }
 
 type Provider = { provider: MachineFirstSettingsProvider; label: string };
-type LaneProps = Provider & { lane: DashLane; expanded: boolean; toggle: () => void };
+type LaneProps = Provider & {
+  lane: DashLane;
+  expanded: boolean;
+  toggle: () => void;
+  autoStartSignIn?: boolean;
+  onAutoStartConsumed?: () => void;
+};
 
 export function CloudComputerList({ provider, label, lanes }: Provider & { lanes: ReturnType<typeof useProviderCloudLanes> }) {
   const name = provider === "claude" ? "Claude" : provider === "codex" ? "Codex" : label;
   const isAntigravity = provider === "antigravity";
   const [selected, setSelected] = useState<string | null>(null);
+  const [autoStartKey, setAutoStartKey] = useState<string | null>(null);
   const [wakingKey, setWakingKey] = useState<string | null>(null);
   const [cloudSignInMachine, setCloudSignInMachine] = useState<CloudMachine | null>(null);
   if (!lanes.enabled) return <div className="kit-card ade-pv-machine-note">{ADE_CLOUD_SIGNED_OUT_SENTENCE}</div>;
@@ -90,8 +98,15 @@ export function CloudComputerList({ provider, label, lanes }: Provider & { lanes
     setWakingKey(lane.key);
     try {
       await connectMachine(machine.machineKey);
+      setAutoStartKey(lane.key);
       lanes.refresh();
       setSelected(lane.key);
+    } catch (error) {
+      showToast({
+        tone: "error",
+        title: `Couldn't wake ${computerName}`,
+        message: plainErrorText(error, "Try again."),
+      });
     } finally {
       setWakingKey((current) => (current === lane.key ? null : current));
     }
@@ -127,6 +142,8 @@ export function CloudComputerList({ provider, label, lanes }: Provider & { lanes
               label={label}
               expanded={expanded}
               toggle={() => setSelected(expanded ? null : lane.key)}
+              autoStartSignIn={autoStartKey === lane.key}
+              onAutoStartConsumed={() => setAutoStartKey((current) => (current === lane.key ? null : current))}
             />
           );
         }
@@ -271,7 +288,7 @@ function CloudAccounts({ lane, provider, label, expanded, toggle }: Omit<LanePro
 }
 
 /** Awake Cloud VM row for Antigravity: passive status check + paste-code Google sign-in on tap. */
-function CloudAntigravityLane({ lane, label, expanded, toggle }: LaneProps) {
+function CloudAntigravityLane({ lane, label, expanded, toggle, autoStartSignIn = false, onAutoStartConsumed }: LaneProps) {
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
   const pinRef = useRef(pin);
   pinRef.current = pin;
@@ -282,12 +299,14 @@ function CloudAntigravityLane({ lane, label, expanded, toggle }: LaneProps) {
   const [busy, setBusy] = useState<"start" | "complete" | null>(null);
   const [sheet, setSheet] = useState<{ fresh: true; since: AntigravitySignInState | null } | { fresh: false } | null>(null);
   const aliveRef = useRef(true);
+  const startAttemptRef = useRef(0);
   const activeFlowIdRef = useRef<string | null>(null);
   activeFlowIdRef.current = state?.flowId ?? null;
   useEffect(() => {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      startAttemptRef.current += 1;
     };
   }, []);
 
@@ -336,24 +355,41 @@ function CloudAntigravityLane({ lane, label, expanded, toggle }: LaneProps) {
     },
   });
 
-  const startPasteSignIn = async () => {
+  const startPasteSignIn = useCallback(async (sinceState?: AntigravitySignInState | null) => {
     const begin = window.ade?.ai?.antigravitySignInStart;
     if (!begin) {
       setError(`${BRAND.NAME} on ${machineName} cannot sign in to Antigravity yet.`);
       return;
     }
+    const attempt = ++startAttemptRef.current;
     setBusy("start");
     setError(null);
-    setSheet({ fresh: true, since: state });
+    setSheet({ fresh: true, since: sinceState ?? null });
     try {
       const next = await begin({ method: "oauth-personal", transport: "paste", timeoutMs: ANTIGRAVITY_SIGN_IN_TIMEOUT_MS }, pinRef.current);
-      if (aliveRef.current && next) setState(next);
+      if (!aliveRef.current || startAttemptRef.current !== attempt) {
+        if (next?.flowId && isAntigravitySignInRunning(next)) {
+          void window.ade?.ai?.antigravitySignInCancel?.({ flowId: next.flowId }, pinRef.current).catch(() => undefined);
+        }
+        return;
+      }
+      if (next) setState(next);
     } catch (err) {
-      if (aliveRef.current) setError(providerActionMessage(err, "Couldn't start Antigravity sign-in."));
+      if (aliveRef.current && startAttemptRef.current === attempt) {
+        setError(providerActionMessage(err, "Couldn't start Antigravity sign-in."));
+      }
     } finally {
-      if (aliveRef.current) setBusy(null);
+      if (aliveRef.current && startAttemptRef.current === attempt) setBusy(null);
     }
-  };
+  }, [machineName]);
+
+  const autoStartedRef = useRef(false);
+  useEffect(() => {
+    if (!autoStartSignIn || autoStartedRef.current) return;
+    autoStartedRef.current = true;
+    onAutoStartConsumed?.();
+    void startPasteSignIn(state);
+  }, [autoStartSignIn, onAutoStartConsumed, startPasteSignIn, state]);
 
   const completePaste = async (address: string) => {
     const flowId = state?.flowId;
@@ -375,6 +411,8 @@ function CloudAntigravityLane({ lane, label, expanded, toggle }: LaneProps) {
   };
 
   const closeSheet = () => {
+    startAttemptRef.current += 1;
+    setBusy((current) => (current === "start" ? null : current));
     const flowId = state?.flowId;
     if (flowId && isAntigravitySignInRunning(state)) {
       void window.ade?.ai?.antigravitySignInCancel?.({ flowId }, pinRef.current).catch(() => undefined);
@@ -392,6 +430,10 @@ function CloudAntigravityLane({ lane, label, expanded, toggle }: LaneProps) {
           ? "Unknown"
           : "Not signed in";
 
+  const canSignOut = Boolean(
+    state?.signedIn
+    && (!state.recordedMethod || state.recordedMethod === "oauth-personal" || state.recordedMethod === "oauth-business"),
+  );
   const sheetState = !sheet ? null : sheet.fresh ? (state && state !== sheet.since ? state : null) : state;
 
   return (
@@ -407,7 +449,7 @@ function CloudAntigravityLane({ lane, label, expanded, toggle }: LaneProps) {
                 : `Sign in to ${label} with Google on ${machineName} using a pasted code.`}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {state?.signedIn ? (
+            {canSignOut ? (
               <SignOutHere provider="antigravity" label={label} onDone={() => void readStatus()} />
             ) : null}
             <button
@@ -415,7 +457,7 @@ function CloudAntigravityLane({ lane, label, expanded, toggle }: LaneProps) {
               className="kit-btn kit-btn-primary"
               data-size="sm"
               disabled={busy === "start"}
-              onClick={() => void startPasteSignIn()}
+              onClick={() => void startPasteSignIn(state)}
             >
               {state?.signedIn ? "Sign in again" : "Sign in with Google"}
             </button>
@@ -431,7 +473,7 @@ function CloudAntigravityLane({ lane, label, expanded, toggle }: LaneProps) {
           submitting={busy === "complete"}
           onSubmitAddress={(address) => void completePaste(address)}
           onClose={closeSheet}
-          onTryAgain={() => void startPasteSignIn()}
+          onTryAgain={() => void startPasteSignIn(state)}
           error={error}
         />
       ) : null}
@@ -442,7 +484,7 @@ function CloudAntigravityLane({ lane, label, expanded, toggle }: LaneProps) {
 /** Optional Cloud Gemini API key row (`PUT /cloud/sign-ins/antigravity`) for both Desktop and Hosted Web. */
 function CloudGeminiApiKeyCard() {
   const spec = CLOUD_SIGN_INS.find((entry) => entry.id === "antigravity");
-  const [saved, setSaved] = useState<boolean | null>(null);
+  const [keyState, setKeyState] = useState<"loading" | "saved" | "absent" | "unknown">("loading");
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
@@ -454,28 +496,28 @@ function CloudGeminiApiKeyCard() {
   const load = useCallback(() => {
     const gen = ++readGenRef.current;
     const stamp = accountReadStamp();
-    const read = async (): Promise<boolean | null> => {
+    const read = async (): Promise<"saved" | "absent" | "unknown"> => {
       if (window.ade?.cloudLaunches?.signIns) {
         const res = await window.ade.cloudLaunches.signIns();
-        if (res.unknown) return null;
-        return res.signIns.some((entry) => entry.id === "antigravity" && entry.saved);
+        if (res.unknown) return "unknown";
+        return res.signIns.some((entry) => entry.id === "antigravity" && entry.saved) ? "saved" : "absent";
       }
       if (window.ade?.cloud?.cloudSignInStatus) {
         const res = await window.ade.cloud.cloudSignInStatus();
-        if (!res || res.unknown) return null;
-        return res.saved.some((entry) => entry.id === "antigravity" && entry.saved);
+        if (!res || res.unknown) return "unknown";
+        return res.saved.some((entry) => entry.id === "antigravity" && entry.saved) ? "saved" : "absent";
       }
-      return null;
+      return "unknown";
     };
     void read().then(
       (next) => {
         if (mountedRef.current && gen === readGenRef.current && isAccountReadCurrent(stamp)) {
-          setSaved(next);
+          setKeyState(next);
         }
       },
       () => {
         if (mountedRef.current && gen === readGenRef.current && isAccountReadCurrent(stamp)) {
-          setSaved(null);
+          setKeyState("unknown");
         }
       },
     );
@@ -487,7 +529,7 @@ function CloudGeminiApiKeyCard() {
     const offCloud = window.ade?.cloud?.onCloudSignInChanged?.(load);
     const offAccount = onAccountScopeChange(() => {
       readGenRef.current += 1;
-      setSaved(null);
+      setKeyState("loading");
       setEditing(false);
       setDraft("");
       setError(null);
@@ -503,22 +545,27 @@ function CloudGeminiApiKeyCard() {
 
   if (!spec) return null;
 
+  const saved = keyState === "saved";
+
   const save = async () => {
     const trimmed = draft.trim();
     if (!trimmed || saving) return;
     const stamp = accountReadStamp();
+    readGenRef.current += 1;
     setSaving(true);
     setError(null);
     try {
       if (window.ade?.cloudLaunches?.saveSignIn) {
         const next = await window.ade.cloudLaunches.saveSignIn("antigravity", trimmed);
+        readGenRef.current += 1;
         if (mountedRef.current && isAccountReadCurrent(stamp)) {
-          setSaved(next.signIns.some((entry) => entry.id === "antigravity" && entry.saved));
+          setKeyState(next.signIns.some((entry) => entry.id === "antigravity" && entry.saved) ? "saved" : "absent");
         }
       } else if (window.ade?.cloud?.cloudSignInSaveKey) {
         const next = await window.ade.cloud.cloudSignInSaveKey("antigravity", trimmed);
+        readGenRef.current += 1;
         if (next && mountedRef.current && isAccountReadCurrent(stamp)) {
-          setSaved(next.saved.some((entry) => entry.id === "antigravity" && entry.saved));
+          setKeyState(next.saved.some((entry) => entry.id === "antigravity" && entry.saved) ? "saved" : "absent");
         }
       } else {
         throw new Error(`Couldn't save a ${spec.keyName} from this window.`);
@@ -546,18 +593,21 @@ function CloudGeminiApiKeyCard() {
     });
     if (!ok) return;
     const stamp = accountReadStamp();
+    readGenRef.current += 1;
     setRemoving(true);
     setError(null);
     try {
       if (window.ade?.cloudLaunches?.removeSignIn) {
         const next = await window.ade.cloudLaunches.removeSignIn("antigravity");
+        readGenRef.current += 1;
         if (mountedRef.current && isAccountReadCurrent(stamp)) {
-          setSaved(next.signIns.some((entry) => entry.id === "antigravity" && entry.saved));
+          setKeyState(next.signIns.some((entry) => entry.id === "antigravity" && entry.saved) ? "saved" : "absent");
         }
       } else if (window.ade?.cloud?.cloudSignInRemove) {
         const next = await window.ade.cloud.cloudSignInRemove("antigravity");
+        readGenRef.current += 1;
         if (next && mountedRef.current && isAccountReadCurrent(stamp)) {
-          setSaved(next.saved.some((entry) => entry.id === "antigravity" && entry.saved));
+          setKeyState(next.saved.some((entry) => entry.id === "antigravity" && entry.saved) ? "saved" : "absent");
         }
       }
     } catch (err) {
@@ -569,6 +619,14 @@ function CloudGeminiApiKeyCard() {
     }
   };
 
+  const statusText = keyState === "loading"
+    ? "· Checking…"
+    : keyState === "saved"
+      ? "· Saved"
+      : keyState === "absent"
+        ? "· Not saved"
+        : "· Status unavailable";
+
   return (
     <section className="kit-card" data-testid="ade-cloud-key-antigravity">
       <header className="kit-card-head">
@@ -578,9 +636,7 @@ function CloudGeminiApiKeyCard() {
       <div className="kit-card-body flex flex-col gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[13px] font-medium text-fg">{spec.keyName}</span>
-          <span className="text-[12px] text-muted-fg">
-            {saved === null ? "· Checking…" : saved ? "· Saved" : "· Not saved"}
-          </span>
+          <span className="text-[12px] text-muted-fg">{statusText}</span>
           {saved ? <NoticeBadge tone="accent">Optional fallback</NoticeBadge> : null}
           <span className="flex-1" />
           <button

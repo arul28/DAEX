@@ -4951,6 +4951,7 @@ export type CloudLaunchSignIn = {
 };
 
 /** The sentences a waiting launch's `reason` carries when something changed (the apps show them as they are). */
+export const CLOUD_SIGN_IN_CODE_RETRY = "That code didn’t work. Check the code on the sign-in page and paste it again.";
 export const CLOUD_SIGN_IN_CODE_REFUSED = "That code didn't work. Open sign-in again and paste the new code.";
 export const CLOUD_SIGN_IN_LINK_CHANGED = "The sign-in page changed. Open it again.";
 export const CLOUD_SIGN_IN_CODE_EXPIRED = "The code expired. Open the page again and type the new code.";
@@ -5250,7 +5251,7 @@ export type CloudRemoteSignInStatus = {
   reason: string | null;
   /**
    * The answer to a pasted code, read for a few seconds after it: `refused`
-   * (with `state: "failed"` and `CLOUD_SIGN_IN_CODE_REFUSED`), `accepted` (the
+   * (retry inline while running and still accepting a code), `accepted` (the
    * provider took it; DAEX is finishing). Null or absent: no verdict yet (and
    * from a computer whose DAEX predates it).
    */

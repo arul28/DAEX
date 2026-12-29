@@ -121,6 +121,28 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertEqual(store.settings?.smartBalance, false)
   }
 
+  /// A new Antigravity key never deletes the old one first (the delete reaches
+  /// every computer on the account), and counts only when the computer names
+  /// the credential Antigravity reads. An older computer replies with no id.
+  func testAntigravityKeyIsReplacedInPlaceAndOnlyTheDefaultCredentialCounts() async throws {
+    let cases: [(reply: [String: Any], replaced: Bool)] = [
+      (["saved": true, "credentialId": "default"], true),
+      (["saved": true, "credentialId": "k-2"], false),
+      (["saved": true], false),
+    ]
+    for c in cases {
+      let host = FakeHost(responses: ["ai.addProviderApiKey": c.reply])
+      let replaced = try await host.replaceAntigravityKey(["provider": "antigravity-gemini", "label": "Key", "key": "fake"])
+      XCTAssertEqual(replaced, c.replaced, "\(c.reply)")
+      XCTAssertEqual(host.actions, ["ai.addProviderApiKey"])
+    }
+    let refusing = FakeHost(responses: ["ai.addProviderApiKey": ["saved": false]])
+    do {
+      _ = try await refusing.replaceAntigravityKey([:])
+      XCTFail("A key that wasn't saved must throw.")
+    } catch {}
+  }
+
   /// Programmable host for sign-in lifecycle tests (backgrounding into Safari,
   /// transient socket teardown/reconnect, and permanent host refusals).
   private final class SignInTestHost: ProviderAccountsHost {

@@ -467,9 +467,12 @@ function ProviderKeyDialog({
     if (key) void change(`Couldn't save the key for ${label}`, (api) => api.saveSignIn(signIn.id, key));
   };
   const remove = async () => {
+    const message = signIn.id === "antigravity"
+      ? `${BRAND.CLOUD_NAME} computers signed in with Google keep working; computers without a Google sign-in will ask you to sign in.`
+      : `${BRAND.CLOUD_NAME} chats can't use this provider until you add a key again.`;
     const ok = await confirmDialog({
       title: `Remove your ${label} key?`,
-      message: `${BRAND.CLOUD_NAME} chats can't use this provider until you add a key again.`,
+      message,
       confirmLabel: "Remove",
       destructive: true,
     });

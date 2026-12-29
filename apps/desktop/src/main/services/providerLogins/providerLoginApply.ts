@@ -857,7 +857,7 @@ export async function applyAntigravityKey(
   if (!ctx.cloudComputer || source !== "key:antigravity") return { ok: false, reason: "refused_path" };
   const dir = antigravityCliDir(ctx.homeDir);
   const status = await probeAntigravityKeyringStatus(ctx.env, ctx.platform, { freshAbsence: true });
-  if (status === "present" || status === "unreadable") return null;
+  if (status === "present") return null;
   try {
     const file = safeAntigravitySettings(dir);
     if (!file) return { ok: false, reason: "refused_path" };
@@ -868,6 +868,9 @@ export async function applyAntigravityKey(
     if (settings.auth !== undefined && !isRecord(settings.auth)) return { ok: false, reason: "unreadable_target" };
     const auth = settings.auth ?? {};
     const type = auth.type;
+    // A timed-out probe proves neither presence nor absence. Keep an existing
+    // selection, but never install a new one over an unknown Google sign-in.
+    if (status === "unreadable" && (previous?.source !== source || type !== "gemini-api-key")) return null;
     const contentHash = shortHash(token);
     let mark = previous?.source === source && previous.antigravity?.path === file ? previous.antigravity : undefined;
     if (type === "gemini-api-key") {

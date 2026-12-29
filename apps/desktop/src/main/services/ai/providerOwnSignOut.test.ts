@@ -82,12 +82,33 @@ describe("Antigravity local sign-out", () => {
     expect(readAppliedState(adeDir)?.applied.antigravity).toBeUndefined();
   });
 
-  it.each(["file", "unified", "keyring", "locked"])("keeps the native %s sign-in ahead of a synced key", async store => {
+  it("keeps an applied Gemini key during a keyring timeout but does not install a new one", async () => {
+    const { adeDir, brain, file, read, pass, remove } = cloudKeyFixture();
+    command.mockResolvedValueOnce({ timedOut: true });
+    await pass();
+    expect(fs.existsSync(file)).toBe(false);
+    expect(brain.GEMINI_API_KEY).toBeUndefined();
+    invalidateAntigravityAuthCache();
+    await pass();
+    const entry = readAppliedState(adeDir)?.applied.antigravity;
+    expect(entry?.antigravity).toBeDefined();
+    command.mockResolvedValue({ timedOut: true });
+    await pass();
+    expect(read().auth.type).toBe("gemini-api-key");
+    expect(readAppliedState(adeDir)?.applied.antigravity).toEqual(entry);
+    expect(brain.GEMINI_API_KEY).toBe("test-cloud-gemini");
+    remove();
+    await pass();
+    expect(read()).toEqual({});
+    expect(brain.GEMINI_API_KEY).toBeUndefined();
+  });
+
+  it.each(["file", "unified", "keyring"])("keeps the native %s sign-in ahead of a synced key", async store => {
     const { brain, file, read, pass, remove } = cloudKeyFixture();
     await pass();
     expect(read().auth.type).toBe("gemini-api-key");
-    if (store === "keyring" || store === "locked") {
-      command.mockResolvedValue({ exitCode: store === "keyring" ? 0 : 1, stdout: "" });
+    if (store === "keyring") {
+      command.mockResolvedValue({ exitCode: 0, stdout: "" });
     } else {
       fs.writeFileSync(path.join(dir, "antigravity-oauth-token" + (store === "unified" ? "-unified" : "")), "native");
     }

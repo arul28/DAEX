@@ -153,8 +153,6 @@ export type AdeCloudTileAction =
   | { kind: "sign-in-here" }
   /** Copilot signs in with the GitHub login of Settings › Integrations. */
   | { kind: "connect-github" }
-  /** Copy Antigravity's sign-in from this computer's OS keyring. */
-  | { kind: "allow-keychain" }
   /** Sign in on the reporting cloud computer (fallback providers). */
   | { kind: "sign-in-cloud" };
 

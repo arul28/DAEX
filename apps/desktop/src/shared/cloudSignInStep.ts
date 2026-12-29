@@ -93,7 +93,7 @@ export function cloudSignInStepWords(signIn: CloudSignInStepFacts, now: number, 
     freeModelNote: signIn.freeModel
       ? isAdeFreeModelId(signIn.freeModel.modelId) ? CLOUD_SIGN_IN_FREE_MODEL_NOTE : CLOUD_SIGN_IN_ZEN_MODEL_NOTE
       : null,
-    ownComputer: !terminal && signIn.ownComputer
+    ownComputer: !terminal && signIn.ownComputer && signIn.provider !== "antigravity"
       ? `Signed in on your own computer? Turn on Share my sign-ins in Settings › ${BRAND.CLOUD_NAME}, and this step goes away.`
       : null,
   };

@@ -1,8 +1,9 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { CaretDown, Desktop, SignIn } from "@phosphor-icons/react";
 import { useSearchParams } from "react-router-dom";
 import { BRAND } from "../../../../shared/brand";
 import type { UsageSnapshot } from "../../../../shared/types";
+import type { AntigravityAuthMethod, AntigravitySignInState } from "../../../../shared/types/config";
 import { isProviderInstanceProvider, providerInstanceHasAccount, type ProviderInstance, type ProviderInstanceProvider } from "../../../../shared/types/providerInstances";
 import { isClaudePassAccountId } from "../../../../shared/types/providerLogins";
 import { useAccountOwnedDropEpoch } from "../../../state/accountOwnedCaches";
@@ -35,6 +36,10 @@ import "./machineFirst.css";
 // Status in sync when the poller detects a broken login before the registry.
 const ReportSummary = createContext<((summary: { id: string; text: string } | null) => void) | null>(null);
 
+function canSignOutAntigravity(recordedMethod: AntigravityAuthMethod | null | undefined): boolean {
+  return !recordedMethod || recordedMethod === "oauth-personal" || recordedMethod === "oauth-business";
+}
+
 function machineLogins(provider: ProviderInstanceProvider, instances: readonly ProviderInstance[], snapshot: UsageSnapshot | null) {
   const accounts = instances.filter((entry) => entry.provider === provider && !entry.sameLoginAs
     && !(provider === "claude" && isClaudePassAccountId(entry.id)) && providerInstanceHasAccount(entry));
@@ -47,29 +52,17 @@ function machineLogins(provider: ProviderInstanceProvider, instances: readonly P
 
 function computerSummary(provider: MachineFirstSettingsProvider, computer: SignInComputer, signIns: ComputerSignIns) {
   if (!computer.online) return "Offline";
+  if (!isProviderInstanceProvider(provider)) {
+    // Antigravity sign-ins are never carried (`carry === "never"`), so the
+    // account-wide login pass leaves `local.state` as `not_checked`. Avoid
+    // falsely reporting "Online" for signed-out or uninstalled computers;
+    // selecting a computer probes it directly and caches the live summary.
+    return "Select to check";
+  }
   const read = signIns.reads.get(computer.id);
   if (!read || read.state === "loading") return "Checking…";
-  if (read.state !== "ok") return "Online";
-  if (isProviderInstanceProvider(provider)) {
-    if (!read.instances) return "Online";
-    return machineLogins(provider, read.instances, null).text;
-  }
-  const row = read.status.providers.find((entry) => entry.provider === provider);
-  if (!row) return "Online";
-  switch (row.local.state) {
-    case "os_store":
-    case "captured":
-    case "from_account":
-    case "written_back":
-    case "other_owner_newer":
-      return row.keychain?.account?.trim() || "Signed in";
-    case "unreadable":
-      return "Unknown";
-    case "not_signed_in":
-      return "Not signed in";
-    default:
-      return "Online";
-  }
+  if (read.state !== "ok" || !read.instances) return "Online";
+  return machineLogins(provider, read.instances, null).text;
 }
 
 function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }: {
@@ -149,6 +142,16 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
   const cloud = view === "cloud";
   const selectedId = view === "machine" ? picked.id : undefined;
   const [summary, setSummary] = useState<{ id: string; text: string } | null>(null);
+  const [cachedSummaries, setCachedSummaries] = useState<ReadonlyMap<string, string>>(() => new Map());
+  useEffect(() => {
+    setCachedSummaries(new Map());
+  }, [epoch, provider]);
+  const reportSummary = useCallback((next: { id: string; text: string } | null) => {
+    setSummary(next);
+    if (next && !isProviderInstanceProvider(provider)) {
+      setCachedSummaries((prev) => (prev.get(next.id) === next.text ? prev : new Map(prev).set(next.id, next.text)));
+    }
+  }, [provider]);
   const machine = machines.find((entry) => entry.machineId === selectedId);
   const signingIn = useHasActiveSignIn(picked?.id);
   const lanes = useProviderCloudLanes(cloud);
@@ -194,8 +197,15 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
         {brand.bannerArt ? <img src={brand.bannerArt.src} alt="" draggable={false} /> : null}
       </div>
       <ComputerBar computers={computers} picked={picked} cloud={cloud} onPick={pick}
-        summary={(computer) => computer.online && computer.id === picked?.id && summary?.id === computer.id
-          ? summary.text : computerSummary(provider, computer, signIns)}
+        summary={(computer) => {
+          if (!computer.online) return "Offline";
+          if (computer.id === picked?.id && summary?.id === computer.id) return summary.text;
+          if (!multiAccount) {
+            const cached = cachedSummaries.get(computer.id);
+            if (cached) return cached;
+          }
+          return computerSummary(provider, computer, signIns);
+        }}
         awake={lanes.awake} total={lanes.rows.length} />
       {cloud ? <CloudComputerList provider={provider} label={descriptor.label} lanes={lanes} />
         : view === "checking" ? <div className="kit-card ade-pv-machine-note">Checking computer…</div>
@@ -206,7 +216,7 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: M
             Accounts and settings will be available when this computer is back online.
           </div>
         ) : machine ? (
-          <ReportSummary.Provider value={setSummary}>
+          <ReportSummary.Provider value={reportSummary}>
             <OnComputer key={machine.machineId} providerId={provider} machine={machine} part="machine" />
           </ReportSummary.Provider>
         ) : <div className="kit-card ade-pv-machine-note">This computer isn’t available. Choose another computer above.</div>}
@@ -273,6 +283,7 @@ function AntigravityMachineProviderBody({ descriptor, ctx }: { descriptor: Provi
   const status = providerStatusFor(descriptor, ctx);
   const report = useContext(ReportSummary);
   const { machineId } = useSettingsMachineScope();
+  const [signInState, setSignInState] = useState<AntigravitySignInState | null>(null);
   const summary = status.state === "checking"
     ? null
     : status.state === "connected"
@@ -288,6 +299,9 @@ function AntigravityMachineProviderBody({ descriptor, ctx }: { descriptor: Provi
     return () => report(null);
   }, [machineId, report, summary]);
   const signedIn = status.state === "connected";
+  const canSignOut = signedIn
+    && (signInState != null || !window.ade?.ai?.antigravitySignInStatus)
+    && canSignOutAntigravity(signInState?.recordedMethod);
   const signInTitle = signedIn ? `${descriptor.label} account` : `Sign in to ${descriptor.label}`;
   return (
     <>
@@ -295,7 +309,7 @@ function AntigravityMachineProviderBody({ descriptor, ctx }: { descriptor: Provi
         <header className="kit-card-head">
           <SignIn size={14} />
           {signInTitle}
-          {signedIn ? (
+          {canSignOut ? (
             <span className="ade-pv-accounts-actions">
               <SignOutHere
                 provider="antigravity"
@@ -306,7 +320,7 @@ function AntigravityMachineProviderBody({ descriptor, ctx }: { descriptor: Provi
           ) : null}
         </header>
         <div className="kit-card-body ade-pv-signin-body">
-          <AntigravitySignIn ctx={ctx} />
+          <AntigravitySignIn ctx={ctx} onStateChange={setSignInState} />
         </div>
       </section>
       <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineFirst />

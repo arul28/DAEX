@@ -84,6 +84,7 @@ type Flow = {
   /** The `state` of the printed link; a pasted address must carry the same one. */
   state: string | null;
   loopback: boolean;
+  restoreSettings?: () => void;
   codeSent: boolean;
   message: string | null;
   expiresAtMs: number;
@@ -96,6 +97,11 @@ type Flow = {
 
 let current: Flow | null = null;
 let logger: Logger | null = null;
+
+/** Synchronous busy check. No keyring or credential reads on power ticks. */
+export function isAntigravitySignInActive(): boolean {
+  return current !== null && !current.done;
+}
 
 export function setAntigravitySignInLogger(next: Logger | null): void {
   logger = next;
@@ -209,6 +215,7 @@ async function snapshot(flow: Flow | null): Promise<AntigravitySignInState> {
     : IDLE;
   return {
     ...base,
+    ...(flow?.method === "oauth-personal" ? { transport: flow.loopback ? "browser-loopback" : "paste" } : {}),
     supportedMethods: SIGN_IN_METHODS,
     recordedMethod: disk.method,
     signedIn: disk.authenticated,
@@ -239,6 +246,14 @@ function finish(flow: Flow, phase: "succeeded" | "failed" | "cancelled", message
   stopChild(flow);
   flow.connection?.dispose(`antigravity sign-in ${phase}`);
   flow.connection = null;
+  if (phase !== "succeeded" && flow.restoreSettings) {
+    try {
+      flow.restoreSettings();
+    } catch {
+      logger?.warn("antigravity.sign_in_restore_settings_failed", { phase });
+    }
+  }
+  flow.restoreSettings = undefined;
   invalidateAntigravityAuthCache();
   logger?.info("antigravity.sign_in_finished", { method: flow.method, phase });
 }
@@ -456,7 +471,7 @@ async function runFlow(flow: Flow): Promise<void> {
       flow.phase = "verifying";
       flow.message = "Checking Antigravity access.";
       // A key method left in agy's settings would hide the new login.
-      const settings = pointAntigravitySettingsAtGoogle();
+      const settings = pointAntigravitySettingsAtGoogle(restore => { flow.restoreSettings = restore; });
       if (settings === "failed") throw new Error(GOOGLE_SETTING_BLOCKED);
       if (settings === "model-provider") throw new Error(GOOGLE_PROVIDER_BLOCKED);
       if (settings === "switched") logger?.info("antigravity.sign_in_settings_switched", { to: "oauth-personal" });
@@ -592,6 +607,8 @@ export async function startAntigravitySignIn(args: AntigravitySignInStartArgs): 
 
 export async function completeAntigravitySignIn(args: AntigravitySignInCompleteArgs): Promise<AntigravitySignInState> {
   const flow = current;
+  // A lost response can be retried even after the session probe finishes.
+  if (flow && flow.id === args?.flowId && flow.codeSent && (!flow.done || flow.phase === "succeeded")) return snapshot(flow);
   if (!flow || flow.id !== args?.flowId || flow.done) {
     throw new Error("This Antigravity sign-in is no longer running. Start sign-in again.");
   }
@@ -600,7 +617,6 @@ export async function completeAntigravitySignIn(args: AntigravitySignInCompleteA
     throw new Error("Google sign-in expired. Start sign-in again.");
   }
   if (!flow.state || !flow.child?.stdin) throw new Error("Wait for the Google sign-in link before you paste a code.");
-  if (flow.codeSent) throw new Error("The code was already sent. Wait for Antigravity to finish.");
   const checked = readAntigravityLoginPaste(flow.state, String(args.callbackUrl ?? ""));
   if (!checked.ok) throw new Error(checked.error);
   flow.codeSent = true;

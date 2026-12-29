@@ -66,6 +66,8 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   let jobId: String?
   let url: String?
   let userCode: String?
+  /// The sign-in takes a pasted code now. False while the page is not ready, and
+  /// once a code is in. A server that doesn't say: true for `url_paste`.
   let needsPastedCode: Bool
   let signInId: String?
   /// One sentence from the computer: also why the link or the code changed.
@@ -80,7 +82,8 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   /// The server's line about what the wait costs. Nil, or a nil sentence, shows nothing.
   let charge: Charge?
 
-  // Charge and explanatory copy can change during the same sign-in.
+  // Charge and explanatory copy can change during the same sign-in, and so can
+  // `needsPastedCode`: a code that goes in must not clear its own answer.
   var attemptIdentity: [String?] {
     [provider, providerInstanceId, kind, signInId, jobId, url, userCode, expiresAt.map { String($0) }]
   }
@@ -116,7 +119,7 @@ struct CloudLaunchSignIn: Decodable, Equatable {
     jobId = c.lenient(String.self, forKey: .jobId)
     url = c.lenient(String.self, forKey: .url)
     userCode = c.lenient(String.self, forKey: .userCode)
-    needsPastedCode = c.lenient(Bool.self, forKey: .needsPastedCode) ?? false
+    needsPastedCode = c.lenient(Bool.self, forKey: .needsPastedCode) ?? (kind == "url_paste")
     signInId = c.lenient(String.self, forKey: .signInId)
     reason = c.lenient(String.self, forKey: .reason).flatMap { nonEmptyTrimmed($0) }
     expiresAt = c.lenient(Double.self, forKey: .expiresAt)
