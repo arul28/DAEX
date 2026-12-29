@@ -2922,9 +2922,14 @@ func workSavedProofImage(_ cacheKey: String) async -> UIImage? {
 
 /// Saves a proof's bytes and decodes them, off the main thread. Nil, and
 /// nothing saved, when they are not a picture.
-func workStoredProofImage(_ data: Data, cacheKey: String) async -> UIImage? {
-  let wipesAtStart = ADEImageCache.shared.wipes
-  return await Task.detached(priority: .userInitiated) { () -> UIImage? in
+/// `wipesAtStart` is `ADEImageCache.shared.wipes` from before the download: an
+/// account that left since then gets nothing saved.
+func workStoredProofImage(
+  _ data: Data,
+  cacheKey: String,
+  wipesAtStart: Int = ADEImageCache.shared.wipes
+) async -> UIImage? {
+  await Task.detached(priority: .userInitiated) { () -> UIImage? in
     guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
           CGImageSourceGetCount(source) > 0,
           // The account left meanwhile: its picture is not saved again.

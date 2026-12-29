@@ -1535,6 +1535,9 @@ extension WorkSessionDestinationContent {
 
     let cacheKey = workProofImageCacheKey(artifact, ownerKey: expectedOwnerKey)
     let isVideo = workArtifactIsVideo(artifact)
+    // From before the download: an account that leaves during it gets nothing saved.
+    let imageWipes = ADEImageCache.shared.wipes
+    let videoWipes = WorkProofMediaCache.wipes
 
     // Cache hits bypass the remote download concurrency gate completely.
     if !isVideo, let cachedImage = await workSavedProofImage(cacheKey) {
@@ -1584,7 +1587,9 @@ extension WorkSessionDestinationContent {
     /// of this chat (and Save and Share) does not fetch it again.
     let videoRevision = WorkProofMediaCache.revision(of: artifact, ownerKey: expectedOwnerKey)
     func cachedVideo(_ downloaded: URL) -> URL {
-      WorkProofMediaCache.store(downloaded, artifactId: artifact.id, revision: videoRevision, fileExtension: videoExtension)
+      WorkProofMediaCache.store(
+        downloaded, artifactId: artifact.id, revision: videoRevision, fileExtension: videoExtension, wipesAtStart: videoWipes
+      )
     }
 
     // Already downloaded once: shown at once, even a video over the eager
@@ -1656,9 +1661,9 @@ extension WorkSessionDestinationContent {
           if isVideo {
             try data.write(to: videoURL, options: .atomic)
             publish(.video(cachedVideo(videoURL)))
-          } else if let image = await workStoredProofImage(data, cacheKey: cacheKey) {
+          } else if let image = await workStoredProofImage(data, cacheKey: cacheKey, wipesAtStart: imageWipes) {
             publish(.image(image))
-          } else {
+          } else if ADEImageCache.shared.wipes == imageWipes {
             publish(.text(blob.content))
           }
         } catch is CancellationError {
@@ -1666,7 +1671,7 @@ extension WorkSessionDestinationContent {
         } catch where workArtifactIsImage(artifact) && workArtifactHostRefusedWholeFileRead(error) {
           guard scope.isActive, !Task.isCancelled else { return }
           do {
-            publish(.image(try await loadLargeProofImage(artifact, cacheKey: cacheKey, scope: scope)))
+            publish(.image(try await loadLargeProofImage(artifact, cacheKey: cacheKey, wipesAtStart: imageWipes, scope: scope)))
           } catch is CancellationError {
             return
           } catch {
@@ -1693,6 +1698,7 @@ extension WorkSessionDestinationContent {
   private func loadLargeProofImage(
     _ artifact: ComputerUseArtifactSummary,
     cacheKey: String,
+    wipesAtStart: Int,
     scope: WorkArtifactLoadScope
   ) async throws -> UIImage {
     let file = FileManager.default.temporaryDirectory
@@ -1705,7 +1711,7 @@ extension WorkSessionDestinationContent {
       shouldContinue: { scope.isActive && !Task.isCancelled }
     )
     let data = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: file) }.value
-    guard let image = await workStoredProofImage(data, cacheKey: cacheKey) else {
+    guard let image = await workStoredProofImage(data, cacheKey: cacheKey, wipesAtStart: wipesAtStart) else {
       throw NSError(domain: "ADE", code: 8, userInfo: [NSLocalizedDescriptionKey: "The machine returned an unreadable image preview."])
     }
     return image

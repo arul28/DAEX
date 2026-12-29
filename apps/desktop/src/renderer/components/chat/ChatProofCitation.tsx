@@ -49,8 +49,10 @@ import {
 type ProofCitationContextValue = {
   artifactsById: ReadonlyMap<string, ComputerUseArtifactView>;
   allowLocalArtifactProtocol: boolean;
-  /** The copy that holds the proof, when it is not the chat's own. */
+  /** The copy that the search found the proof in. */
   owner?: ProofOwner;
+  /** The chat runs in that same copy, so a path there is a path for its agent. */
+  ownCopy?: boolean;
 };
 
 const EMPTY_CONTEXT: ProofCitationContextValue = {
@@ -125,7 +127,8 @@ function useCitedProofArtifact(artifactId: string, enabled = true): CitedArtifac
   // A failed lookup is not kept, so the pinned machine coming back asks again
   // instead of leaving the card on "couldn't load" until a remount.
   const online = scope.online;
-  // Retry asks again through this same effect, with no remount.
+  // Retry asks again through this same effect, with no remount. One press permits one read of an offline computer.
+  const usedAttempt = useRef(attempt);
   const retry = () => {
     setFetched(null);
     setAttempt((count) => count + 1);
@@ -134,7 +137,9 @@ function useCitedProofArtifact(artifactId: string, enabled = true): CitedArtifac
   useEffect(() => {
     if (known || !enabled) return;
     // A read of a computer that is not connected would dial it. Only the person's Retry does that.
-    if (!online && attempt === 0 && ownProof === undefined) {
+    const pressed = attempt !== usedAttempt.current;
+    usedAttempt.current = attempt;
+    if (!online && !pressed && ownProof === undefined) {
       setFetched({ key, lookup: { ok: false } });
       return;
     }
@@ -231,7 +236,7 @@ function CitedProofMedia({
   /** Shown in place of the failure notice when this machine cannot load the file. */
   fallback?: React.ReactNode;
 }) {
-  const { allowLocalArtifactProtocol, owner } = useContext(ProofCitationContext);
+  const { allowLocalArtifactProtocol, owner, ownCopy } = useContext(ProofCitationContext);
   const scope = useChatRuntimeScope();
   const { containerRef, preview, fullPreview, loading, failed, explanation, onMediaError, retry, retryLabel, held, showHeld } = useArtifactPreview<HTMLSpanElement>(
     artifact,
@@ -266,7 +271,7 @@ function CitedProofMedia({
       kind: image ? "image" : "video",
       source: `ade-proof://${artifact.id}`,
       label: text,
-      attachPath: preview && !failed ? proofAttachPath(artifact, owner ? null : scope.rootPath, image) : null,
+      attachPath: preview && !failed ? proofAttachPath(artifact, owner && !ownCopy ? null : scope.rootPath, image) : null,
     })
     : null;
   // By the caption: the media's top corner holds the thread's own actions.
@@ -372,7 +377,8 @@ function CitedProofMedia({
   );
 }
 
-type RenderNonMedia = (artifact: ComputerUseArtifactView, pin: OpenProjectBinding | null) => React.ReactNode;
+/** `owner` is null when the scope's own copy holds the proof. */
+type RenderNonMedia = (artifact: ComputerUseArtifactView, owner: ProofOwner | null) => React.ReactNode;
 
 /**
  * A proof that another of the person's computers holds. Everything below reads
@@ -399,9 +405,10 @@ function ProofOnOtherComputer({ owner, caption, compact, renderNonMedia }: {
   const context = useMemo<ProofCitationContextValue>(() => ({
     artifactsById: new Map([[artifact.id, artifact]]),
     allowLocalArtifactProtocol: pin.kind === "local",
-    owner: ownCopy ? undefined : owner,
+    owner,
+    ownCopy,
   }), [artifact, owner, ownCopy, pin.kind]);
-  if (renderNonMedia && !isImageArtifact(artifact) && !isVideoArtifact(artifact)) return <>{renderNonMedia(artifact, pin)}</>;
+  if (renderNonMedia && !isImageArtifact(artifact) && !isVideoArtifact(artifact)) return <>{renderNonMedia(artifact, owner)}</>;
   // The chat that made it: a cloud computer's saved copy is under that chat.
   const madeBy = artifact.links?.find((link) => link.ownerKind === "chat_session")?.ownerId ?? null;
   return (
@@ -566,7 +573,7 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
     return searchable ? <ProofOwnerSearching artifactId={artifactId}>{unreadable}</ProofOwnerSearching> : unreadable(null);
   }
   if (renderNonMedia && !isImageArtifact(state.artifact) && !isVideoArtifact(state.artifact)) {
-    return <>{renderNonMedia(state.artifact, scope.pin)}</>;
+    return <>{renderNonMedia(state.artifact, null)}</>;
   }
   return <CitedProofMedia artifact={state.artifact} caption={caption} compact={compact} fallback={fallback} />;
 }

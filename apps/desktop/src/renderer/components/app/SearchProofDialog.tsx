@@ -9,13 +9,14 @@ export function SearchProofDialog({ id, pin, close }: { id: string; pin: OpenPro
     <Dialog open title="Proof" size="lg" onOpenChange={(open) => { if (!open) close(); }}>
       <ChatRuntimeScopeProvider pin={pin} binding={pin} laneId={null} sessionId={null}>
         <ProofCitationProvider artifacts={[]} allowLocalArtifactProtocol={pin.kind === "local"}>
-          <CitedProofSlot artifactId={id} caption={null} renderNonMedia={(artifact, holder) => (
+          <CitedProofSlot artifactId={id} caption={null} renderNonMedia={(artifact, owner) => (
             <div className="flex flex-col items-start gap-3 break-words text-sm">
               <strong>{artifact.title}</strong>
               {artifact.description && <p>{artifact.description}</p>}
+              {owner && <p>{`It is on ${owner.machineName}.`}</p>}
               <ProofFilePlace
                 artifact={artifact}
-                rootPath={(holder ?? pin).rootPath}
+                rootPath={(owner?.pin ?? pin).rootPath}
                 unavailable={<span className="text-muted-fg">The proof file is unavailable in this project.</span>}
               />
             </div>

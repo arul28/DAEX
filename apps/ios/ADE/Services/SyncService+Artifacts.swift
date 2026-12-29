@@ -541,8 +541,11 @@ final class WorkProofOwners {
     let holders = Set(owners.values.map(\.place))
     let tiers = Dictionary(grouping: peers) { $0.tier * 2 - ($0.tier == 1 && holders.contains($0.place) ? 1 : 0) }
     var unanswered: [String] = []
+    let startEpoch = epoch
     for tier in tiers.keys.sorted() {
       try Task.checkCancellation()
+      // Another account signed in: the other computers are no longer this search's to ask.
+      guard epoch == startEpoch else { throw CancellationError() }
       if let owner = owners[artifactId] { return .found(owner) }
       // The first copy that has it answers for all: no wait for a slower one.
       let found = await withTaskGroup(of: (name: String, answer: Result<WorkProofOwner?, Error>).self) { group -> WorkProofOwner? in
@@ -569,6 +572,7 @@ final class WorkProofOwners {
       if let found { return .found(found) }
     }
     try Task.checkCancellation()
+    guard epoch == startEpoch else { throw CancellationError() }
     return unanswered.isEmpty ? .absent : .unanswered(machineNames: unanswered)
   }
 
@@ -964,11 +968,16 @@ extension SyncService {
     }
   }
 
+  /// Names one link to a computer. A computer paired again counts its links from the start, so its connection is named too.
+  private func proofLinkName(_ machineKey: String) -> String {
+    guard let link = machineFleet?.connection(for: machineKey) else { return "" }
+    return "\(link.incarnation).\(link.linkRevision)"
+  }
+
   /// The links that a proof search can use now. A new one is a reason to ask again.
   var proofPeerLinks: Set<String> {
     var links = Set((machineFleet?.machines ?? []).filter(\.hasLink).map { machine in
-      let revision = machineFleet?.connection(for: machine.machineKey)?.linkRevision ?? 0
-      return "\(machine.machineKey)#\(revision)#\(machine.rosterAnswered)"
+      return "\(machine.machineKey)#\(proofLinkName(machine.machineKey))#\(machine.rosterAnswered)"
     })
     if let workspaceMachineKey, connectionState == .connected {
       links.insert("\(workspaceMachineKey)#\(connectionGeneration)")
@@ -986,8 +995,7 @@ extension SyncService {
     var hosts: [Host] = ((machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? []))
       .filter { $0.machineKey != workspaceMachineKey }
       .map { machine in
-        let link = machineFleet?.connection(for: machine.machineKey)?.linkRevision ?? 0
-        return (machine.machineKey, machine.name, machine.hasLink, "\(link)", machine.isCloud, machine.projects)
+        (machine.machineKey, machine.name, machine.hasLink, proofLinkName(machine.machineKey), machine.isCloud, machine.projects)
       }
     if let workspaceMachineKey {
       hosts.append((
@@ -1099,6 +1107,11 @@ extension SyncService {
       fallbackToActiveProjectScope: false,
       queueWhenOffline: false
     )
+    // A copy can hold the record of a file that is gone: another copy may still have the file.
+    let fileGone = try decodeArtifactRows(response).contains {
+      $0["id"] as? String == artifactId && ($0["availability"] as? String ?? "available") != "available"
+    }
+    guard !fileGone else { return nil }
     return try decodeArtifactSummaries(from: response, ownerId: sessionId, preserveSourceOwner: true)
       .first { $0.id == artifactId && !workProofIsExcludedFromLists($0) }
   }

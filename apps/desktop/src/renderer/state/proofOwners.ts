@@ -79,11 +79,16 @@ export function forgetProofOwner(owner: ProofOwner): void {
   notify();
 }
 
+/** The row for `artifactId`, when its file is there too. A copy can hold the record of a file that is gone. */
+function readableRow(rows: readonly ComputerUseArtifactView[], artifactId: string): ComputerUseArtifactView | undefined {
+  return rows.find((row) => row.id === artifactId && (row.availability ?? "available") === "available");
+}
+
 /** Its file did not load: asks that computer if it still has the proof, and forgets it when it says no. */
 export async function recheckProofOwner(owner: ProofOwner): Promise<void> {
   const artifactId = owner.artifact.id;
   const rows = await window.ade.computerUse.listArtifacts({ artifactId, limit: 1 }, owner.pin).catch(() => null);
-  if (rows && !rows.some((row) => row.id === artifactId)) forgetProofOwner(owner);
+  if (rows && !readableRow(rows, artifactId)) forgetProofOwner(owner);
 }
 
 function askPeer(artifactId: string, peer: ProofPeer): Promise<PeerAnswer> {
@@ -97,7 +102,7 @@ function askPeer(artifactId: string, peer: ProofPeer): Promise<PeerAnswer> {
     const rows = await window.ade.computerUse.listArtifacts({ artifactId, limit: 1 }, peer.pin);
     // Another account signed in meanwhile: this answer is not theirs.
     if (!isAccountReadCurrent(stamp)) return "unanswered";
-    const artifact = rows.find((row) => row.id === artifactId);
+    const artifact = readableRow(rows, artifactId);
     if (!artifact) {
       keep(absentAt, key, Date.now());
       return "absent";
@@ -149,10 +154,12 @@ export async function findProofOwner(
     tiers.set(tier, [...(tiers.get(tier) ?? []), peer]);
   }
   const machineNames: string[] = [];
+  const stamp = accountReadStamp();
   for (const tier of [...tiers.keys()].sort((a, b) => a - b)) {
     const known = proofOwnerNow(artifactId);
     if (known) return { status: "found", owner: known };
-    if (stopped()) break;
+    // After an account change the other computers are no longer this search's to ask.
+    if (stopped() || !isAccountReadCurrent(stamp)) break;
     const asked = tiers.get(tier)!;
     const result = await firstOwner(asked.map((peer) => askPeer(artifactId, peer)));
     if (!Array.isArray(result)) return { status: "found", owner: result as ProofOwner };

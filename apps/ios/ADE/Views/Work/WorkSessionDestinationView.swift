@@ -5995,7 +5995,7 @@ struct WorkSessionDestinationContent: View {
     }
     switch ownAnswer {
     case .absent:
-      missingProofErrors[artifactId] = answer.message ?? "\(Brand.name) found no proof with this id on your computers."
+      missingProofErrors[artifactId] = answer.message ?? "None of your connected computers has this proof."
     case .failed(let message):
       let sentences = [message, answer.message].compactMap { $0 }
       missingProofErrors[artifactId] = sentences.isEmpty ? nil : sentences.joined(separator: " ")

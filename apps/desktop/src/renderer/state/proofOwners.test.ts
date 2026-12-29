@@ -88,6 +88,14 @@ describe("findProofOwner", () => {
     expect(proofOwnerNow("p1")).toBeNull();
   });
 
+  it("passes over a copy that has the record but not its file", async () => {
+    listArtifacts.mockImplementation(async (_args, pin) => [
+      { ...proof("p1"), availability: (pin as { targetId: string }).targetId === "macbook" ? "missing_file" : "available" },
+    ]);
+    const peers = [peer("macbook", 0), peer("windows")];
+    expect(await findProofOwner("p1", peers)).toMatchObject({ status: "found", owner: { machineName: "windows" } });
+  });
+
   it("keeps an answer that comes after the timeout", async () => {
     vi.useFakeTimers();
     let answer: (rows: Rows) => void = () => undefined;
@@ -105,7 +113,7 @@ describe("findProofOwner", () => {
     await findProofOwner("p1", [peer("windows")]);
     let answer: (rows: Rows) => void = () => undefined;
     listArtifacts.mockImplementation(() => new Promise<Rows>((resolve) => { answer = resolve; }));
-    const search = findProofOwner("p2", [peer("windows")]);
+    const search = findProofOwner("p2", [peer("windows"), peer("cloud", 2)]);
     signIn("someone-else");
     expect(proofOwnerNow("p1")).toBeNull();
     answer([proof("p2")]);

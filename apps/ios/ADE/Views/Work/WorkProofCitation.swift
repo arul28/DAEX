@@ -188,7 +188,8 @@ struct WorkProofCitationView: View {
       let failed = Self.isError(content)
       // A cloud chat's saved picture is the picture: shown first, awake or
       // not, so it never wakes the computer. A video plays only from it.
-      let savedFirst = saved.map { $0.source == .image || !citations.linkLive } ?? false
+      // A helper's video plays from the helper, whatever the chat's own computer does.
+      let savedFirst = saved.map { $0.source == .image || (!citations.linkLive && !savedByHelper) } ?? false
       VStack(alignment: .leading, spacing: 6) {
         Group {
           // The computer can't send it (asleep, deleted), or the account copy answers first.
@@ -335,8 +336,9 @@ struct WorkProofCitationView: View {
       .task(id: "\(artifactId)|\(ownerNamespace)|\(citations?.linkLive ?? false)|\(citations?.retryGeneration ?? 0)") {
         resolvedMissingAttempt = false
         await askSaved(fresh: citations?.linkLive == false)
-        // A saved picture needs nothing more; a video plays only from an awake computer.
-        if saved == nil || (saved?.source == .video && citations?.linkLive == true) {
+        // A saved picture needs nothing more; a video plays only from an awake
+        // computer: the chat's own, or a helper's that is connected.
+        if saved == nil || (saved?.source == .video && (savedByHelper || citations?.linkLive == true)) {
           await citations?.resolveMissing?(artifactId)
         }
         // Found by the host, this view is gone and its task cancelled.
