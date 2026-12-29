@@ -28,6 +28,7 @@ import { isTransportFailure } from "./infra/commandCaller";
 import { openDomainScope, sameJson } from "./infra/domainReads";
 import { chatTerminalFromSummary } from "./infra/registries";
 import { stableCacheKey } from "./infra/cacheKey";
+import { readSessionListAnswer, type SignedSessionList } from "./infra/sessionListAnswer";
 import {
   CLEAR_WOKE_LIFECYCLE_PATCH,
   SessionLifecycleOverlay,
@@ -58,8 +59,10 @@ const PREVIEW_MAX_ROWS = 400;
  */
 const SESSION_MIRROR_MAX_KEYS = 8;
 
-/** `answered` false: the host could not serve the read, so `rows` is only an empty stand-in. */
-type SessionListRead = { rows: TerminalSessionSummary[]; answered: boolean };
+/** `answered` false: `rows` is the held list for a lost connection, or null when the host refused the read. */
+type SessionListRead =
+  | { answered: true; rows: TerminalSessionSummary[] }
+  | { answered: false; rows: TerminalSessionSummary[] | null };
 
 export type SessionsPtyNamespaces = {
   sessions: AdeNamespace<"sessions">;
@@ -82,14 +85,18 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
   let disposed = false;
 
   /**
-   * Last authoritative rows per `work.listSessions` argument shape. ADE Web has
-   * no local database, so this is the only thing an optimistic lifecycle patch
-   * can be painted onto without first paying a full sync round-trip.
+   * Last list the host answered per `work.listSessions` argument shape. ADE Web
+   * has no local database, so this is what an optimistic lifecycle patch is
+   * painted onto, the base a "not modified" or delta answer builds on, and the
+   * answer while the link is down. `generation` says whether it is still
+   * current. `verified` false: rows from the saved copy, which the host has not
+   * confirmed, so they never pass for its answer.
    */
-  const sessionMirror = new Map<string, TerminalSessionSummary[]>();
-  /** Mirrored lists with no change announced since the host sent them. */
-  const currentMirrors = new Set<string>();
-  const sessionRefreshInFlight = new Map<string, Promise<SessionListRead>>();
+  type HeldSessionList = SignedSessionList & { generation: number; verified: boolean };
+  let sessionMirror = new Map<string, HeldSessionList>();
+  /** A list read in flight, and the generation it started in. */
+  type SessionListFlight = { request: Promise<SessionListRead>; generation: number };
+  const sessionRefreshInFlight = new Map<string, SessionListFlight>();
   // Bumped on invalidation: a listing that started before it does not
   // overwrite the mirror with rows from before the change.
   let sessionListGeneration = 0;
@@ -151,6 +158,8 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
           const exitPayload = payload as { sessionId?: string; ptyId?: string; exitCode?: number | null };
           if (!exitPayload.sessionId || !exitPayload.ptyId) return;
           terminalRegistry.register(exitPayload.sessionId, exitPayload.ptyId);
+          // A shell list on its way still shows this one as running.
+          commands.invalidateCache(["terminal.list"]);
           events.emit("ptyExit", {
             ptyId: exitPayload.ptyId,
             sessionId: exitPayload.sessionId,
@@ -187,9 +196,9 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
   infra.addDispose(events.on("projectBoundary", () => {
     for (const unsubscribe of terminalSubscriptions.values()) unsubscribe();
     terminalSubscriptions.clear();
-    // Rows and pending patches belong to the project that was left behind.
-    sessionMirror.clear();
-    currentMirrors.clear();
+    // Rows and pending patches belong to the project that was left behind. A new
+    // map, so an answer of that project still in flight fills the old one.
+    sessionMirror = new Map();
     sessionRefreshInFlight.clear();
     savedListsTried.clear();
     lifecycle.clear();
@@ -198,11 +207,12 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
   function invalidateSessionLists(): void {
     // Drop any retained or in-flight listing so the refresh this triggers
     // reads the host, not a request that started before the change.
-    commands.invalidateCache(["work.listSessions", "session.listWorkGroups"]);
+    commands.invalidateCache(["work.listSessions", "session.listWorkGroups", "terminal.list"]);
     sessionRefreshInFlight.clear();
-    currentMirrors.clear();
     sessionListGeneration += 1;
   }
+
+  infra.addDispose(events.on("chatRowWritten", invalidateSessionLists));
 
   infra.addDispose(
     events.on("sessionsInvalidated", () => {
@@ -214,70 +224,103 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     })
   );
 
-  function rememberSessionRows(key: string, rows: TerminalSessionSummary[]): void {
-    sessionMirror.delete(key);
-    sessionMirror.set(key, rows);
-    while (sessionMirror.size > SESSION_MIRROR_MAX_KEYS) {
-      const oldest = sessionMirror.keys().next().value as string | undefined;
-      if (!oldest) break;
-      sessionMirror.delete(oldest);
-      currentMirrors.delete(oldest);
-    }
+  /** The last list under `key`, unless something changed since: a row in it may be gone. */
+  function currentList(mirror: typeof sessionMirror, key: string) {
+    const last = mirror.get(key);
+    return last?.generation === sessionListGeneration ? last : undefined;
+  }
+
+  function holdList(mirror: typeof sessionMirror, key: string, list: SignedSessionList, verified: boolean): HeldSessionList {
+    const entry = { ...list, generation: sessionListGeneration, verified };
+    mirror.delete(key);
+    mirror.set(key, entry);
+    while (mirror.size > SESSION_MIRROR_MAX_KEYS) mirror.delete(mirror.keys().next().value!);
+    return entry;
   }
 
   async function fetchSessions(
     key: string,
     args: Record<string, unknown>,
     authoritative: boolean,
-    retried = false,
   ): Promise<SessionListRead> {
+    const mirror = sessionMirror;
+    const first = requestSessions(key, args, authoritative);
+    const read = await first.request;
+    // After a project switch, a second read would ask the next project.
+    if (first.generation === sessionListGeneration || mirror !== sessionMirror || disposed) return read;
+    // Something changed during the read. Each caller, also one that joined,
+    // reads once more and once only, so steady changes cannot hold it forever.
+    return await requestSessions(key, args, authoritative).request;
+  }
+
+  /** The read of this list in flight, or a new one. */
+  function requestSessions(key: string, args: Record<string, unknown>, authoritative: boolean): SessionListFlight {
     // A plain read can settle to an empty fallback, so an authoritative read must not join it.
     const flightKey = authoritative ? `${key}\u0000authoritative` : key;
     const existing = sessionRefreshInFlight.get(flightKey);
-    if (existing) return await existing;
+    if (existing) return existing;
     const generation = sessionListGeneration;
+    const mirror = sessionMirror;
+    // Taken before the host is asked: a late answer is saved for its own project and account.
     const scope = openDomainScope(infra);
-    const request = (async (): Promise<SessionListRead> => {
-      let answered = true;
-      const rows = await commands.call<TerminalSessionSummary[]>("work.listSessions", args, {
-        fallback: () => {
-          answered = false;
-          return [];
-        },
+    // A one-off history page asks for no signature and is not held here, so
+    // paging back cannot push out the lists on screen. The caller keeps it.
+    const held = !args.workPage && !args.settledBefore;
+    /** The host's answer, or null when the call resolved its offline fallback. */
+    const ask = async (base?: SignedSessionList): Promise<unknown> => (
+      await commands.call<unknown>("work.listSessions", {
+        ...args,
+        ...(held ? { conditional: true } : {}),
+        ...(base?.signature ? { ifNoneMatch: base.signature, acceptDelta: true } : {}),
+      }, {
+        fallback: null,
         idempotent: true,
         authoritative,
-        // The mirror is this list's answer for a lost connection. The caller's
-        // own copy would come back here as if the host had answered.
-        retainLastRead: false,
-      }).catch((error: unknown): TerminalSessionSummary[] => {
-        const mirrored = sessionMirror.get(key);
-        if (authoritative || !mirrored || !currentMirrors.has(key) || !isTransportFailure(error)) throw error;
-        answered = false;
-        return mirrored;
-      });
-      if (answered && !disposed && generation === sessionListGeneration) {
-        terminalRegistry.registerSummaries(rows);
-        rememberSessionRows(key, rows);
-        currentMirrors.add(key);
-        // A copy from an earlier visit is a roster's too: keep it current.
-        const savedKey = stableCacheKey(args);
-        if (rosterLists.has(key) || scope?.peek("sessions", savedKey)) scope?.put("sessions", savedKey, rows);
+        // Held here instead, under the list's own arguments: the signature
+        // makes each request a different read to the caller.
+        ...(held ? { retainLastRead: false } : {}),
+      })
+    );
+    const request = (async (): Promise<SessionListRead> => {
+      const base = mirror.get(key);
+      try {
+        let raw = await ask(base);
+        let list = readSessionListAnswer(raw, base);
+        if (!list && raw != null) {
+          raw = await ask();
+          list = readSessionListAnswer(raw, undefined);
+        }
+        if (!list) {
+          if (raw != null) throw new Error("The computer sent an incomplete session list.");
+          return { answered: false, rows: null };
+        }
+        if (!disposed && generation === sessionListGeneration) {
+          terminalRegistry.registerSummaries(list.rows);
+          if (held) {
+            holdList(mirror, key, list, true);
+            // A copy from an earlier visit is a roster's too: keep it current.
+            const savedKey = stableCacheKey(args);
+            if (rosterLists.has(key) || scope?.peek("sessions", savedKey)) {
+              scope?.put("sessions", savedKey, list.rows, list.signature);
+            }
+          }
+        }
+        return { answered: true, rows: list.rows };
+      } catch (error) {
+        // The link is down: the last list stands in. With none that is still
+        // current, the caller keeps what it shows.
+        const last = authoritative || !isTransportFailure(error) ? undefined : currentList(mirror, key);
+        if (last?.verified) return { answered: false, rows: last.rows };
+        throw error;
       }
-      return { rows, answered };
     })();
-    // Rows from before an invalidation are stale: read once more rather than
-    // hand them to the caller (once only, so a burst cannot loop).
-    const settle = async (): Promise<SessionListRead> => {
-      const read = await request;
-      if (generation !== sessionListGeneration && !retried) return fetchSessions(key, args, authoritative, true);
-      return read;
+    const flight = { request, generation };
+    sessionRefreshInFlight.set(flightKey, flight);
+    const drop = () => {
+      if (sessionRefreshInFlight.get(flightKey) === flight) sessionRefreshInFlight.delete(flightKey);
     };
-    sessionRefreshInFlight.set(flightKey, request);
-    try {
-      return await settle();
-    } finally {
-      if (sessionRefreshInFlight.get(flightKey) === request) sessionRefreshInFlight.delete(flightKey);
-    }
+    request.then(drop, drop);
+    return flight;
   }
 
   /**
@@ -294,15 +337,17 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     if (savedListsTried.has(key)) return null;
     savedListsTried.add(key);
     if (hasNewerRows) return null;
-    const saved = openDomainScope(infra)?.peek<TerminalSessionSummary[]>("sessions", stableCacheKey(args))?.value;
+    const copy = openDomainScope(infra)?.peek<TerminalSessionSummary[]>("sessions", stableCacheKey(args));
+    const saved = copy?.value;
     if (!Array.isArray(saved) || saved.length === 0) return null;
-    rememberSessionRows(key, saved);
+    // The saved signature lets the host answer "not modified" or a delta.
+    const shown = holdList(sessionMirror, key, { rows: saved, signature: copy?.signature ?? null }, false);
     terminalRegistry.registerSummaries(saved);
     void fetchSessions(key, args, false)
-      .then(({ rows, answered }) => {
-        if (disposed || !answered) return;
-        const report = lifecycle.reconcile(rows);
-        if (report.rolledBack.length > 0 || !sameJson(saved, rows)) {
+      .then((read) => {
+        if (disposed || !read.answered) return;
+        const report = lifecycle.reconcile(read.rows);
+        if (report.rolledBack.length > 0 || (read.rows !== saved && !sameJson(saved, read.rows))) {
           events.emit("sessionsChanged", {
             sessionId: SESSIONS_INVALIDATED_SESSION_ID,
             reason: "meta-updated",
@@ -311,8 +356,9 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       })
       .catch(() => {
         // The saved rows stay on screen, but no lifecycle patch is painted
-        // onto them; the connection status already shows the failure.
-        if (sessionMirror.get(key) === saved) sessionMirror.delete(key);
+        // onto them; the connection status already shows the failure. The entry
+        // stays, as out of date: a refusal after it must not read as "none".
+        shown.generation = -1;
       });
     return saved;
   }
@@ -326,10 +372,10 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     const record = asRecord(args);
     const key = `${state.getProjectId() ?? ""}\u0000${stableCacheKey(record)}`;
     const authoritative = options?.authoritative === true;
-    const mirrored = sessionMirror.get(key);
+    const mirrored = currentList(sessionMirror, key)?.rows;
     if (!authoritative && options?.allowSaved) {
       rosterLists.add(key);
-      const saved = readSavedSessions(key, record, mirrored !== undefined);
+      const saved = readSavedSessions(key, record, sessionMirror.has(key));
       if (saved) return lifecycle.decorateAll(saved);
     }
     // The mirror holds the last rows this client saw, not the host's answer, so an authoritative read skips it.
@@ -338,9 +384,9 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       // on screen at once, and reconcile against the authoritative read in the
       // background — the row only moves again if the machine disagrees.
       void fetchSessions(key, record, false)
-        .then(({ rows, answered }) => {
-          if (!answered) return;
-          const report = lifecycle.reconcile(rows);
+        .then((read) => {
+          if (!read.answered) return;
+          const report = lifecycle.reconcile(read.rows);
           // Agreement needs no repaint — the row already shows what the machine
           // says. A patch dropped WITHOUT agreement is a rollback the user has
           // to see, so nudge the UI to re-read the authoritative row.
@@ -356,12 +402,20 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
         });
       return lifecycle.decorateAll(mirrored);
     }
-    const { rows, answered } = await fetchSessions(key, record, authoritative);
-    // The host has not said which sessions it serves yet: the rows on screen
-    // are better than an empty list that only means "no answer".
-    if (!answered && mirrored) return lifecycle.decorateAll(mirrored);
-    lifecycle.reconcile(rows);
-    return lifecycle.decorateAll(rows);
+    const mirror = sessionMirror;
+    const read = await fetchSessions(key, record, authoritative);
+    if (!read.answered) {
+      // The host has not said which commands it serves yet: the rows on screen
+      // are better than an empty list that only means "no answer".
+      const rows = read.rows ?? (commands.knowsActions() ? undefined : mirror.get(key)?.rows);
+      if (rows) return lifecycle.decorateAll(rows);
+      // The computer refused. This project listed sessions before, so "none"
+      // would be wrong, and the caller keeps what it shows.
+      if (mirror.size > 0) throw new Error("The computer could not list its sessions.");
+      return [];
+    }
+    lifecycle.reconcile(read.rows);
+    return lifecycle.decorateAll(read.rows);
   }
 
   async function captureSnapshot(sessionId: string, maxBytes?: number | null): Promise<SyncTerminalSnapshotPayload | null> {
@@ -521,6 +575,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     delete: async (args: unknown, pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("sessions.delete", pin, infra);
       await commands.call("work.deleteSession", asRecord(args), mutation);
+      invalidateSessionLists();
       events.emit("sessionsChanged", {
         sessionId: stringField(asRecord(args), "sessionId"),
         reason: "deleted",
@@ -530,6 +585,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       assertWebRuntimePinRoutable("sessions.updateMeta", pin, infra);
       const result = await commands.call<TerminalSessionSummary | null>("work.updateSessionMeta", asRecord(args), mutation);
       if (result) terminalRegistry.registerSummary(result);
+      invalidateSessionLists();
       events.emit("sessionsChanged", {
         sessionId: stringField(asRecord(args), "sessionId") || result?.id || "",
         reason: "meta-updated",
