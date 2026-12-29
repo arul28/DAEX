@@ -216,6 +216,47 @@ describe("files held on this device for a resting DAEX Cloud chat", () => {
     }
   });
 
+  it("a signed-out web attach opens the store so the previous account's files are pruned", async () => {
+    const fake = fakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    let userId: string | null = "user_a";
+    const web = window as unknown as { __adeWebClient?: boolean; ade?: unknown };
+    const previousAde = web.ade;
+    web.__adeWebClient = true;
+    web.ade = { account: { status: async () => ({ signedIn: userId !== null, userId }) } };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const before = await freshHeldModule();
+      const scopedBefore = await import("../../state/accountScopedStorage");
+      await vi.waitFor(() => expect(scopedBefore.accountScope()).toBe("user_a"));
+      const oldPath = before.holdAttachmentBytes({ data: "UElDVFVSRQ==", filename: "old.png", mimeType: "image/png" })!;
+      await vi.waitFor(() => expect(fake.stores.meta.has(oldPath)).toBe(true));
+
+      userId = null;
+      lastPageLoad = Math.max(lastPageLoad + 1, Date.now());
+      Object.defineProperty(performance, "timeOrigin", { configurable: true, value: lastPageLoad });
+      vi.resetModules();
+      const scoped = await import("../../state/accountScopedStorage");
+      await vi.waitFor(() => expect(scoped.accountScope()).toBeNull());
+      const opens = fake.openCount();
+      const signedOut = await import("./heldChatAttachments");
+      expect(fake.openCount()).toBe(opens);
+
+      const newPath = signedOut.holdAttachmentBytes({ data: "TkVX", filename: "new.png", mimeType: "image/png" })!;
+      expect(signedOut.hasHeldAttachmentBytesInMemory(newPath)).toBe(true);
+      await vi.waitFor(() => expect(fake.stores.bytes.has(oldPath)).toBe(false));
+      expect(fake.stores.meta.has(oldPath)).toBe(false);
+      expect(fake.stores.bytes.has(newPath)).toBe(false);
+      expect(fake.openCount()).toBe(opens + 1);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+      window.localStorage.clear();
+      web.ade = previousAde;
+      delete web.__adeWebClient;
+    }
+  });
+
   it("previews the held bytes, copies each to the chat's machine once per machine, and sends the machine path in its place", async () => {
     const held = await freshHeldModule();
     const path = held.holdAttachmentBytes({ data: "UElDVFVSRQ==", filename: "C:\\shots\\screen.png", mimeType: "image/png" });

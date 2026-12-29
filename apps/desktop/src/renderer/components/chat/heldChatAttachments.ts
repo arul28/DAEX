@@ -303,8 +303,13 @@ function storeHeldCopy(path: string, entry: HeldAttachment): void {
   if (isWebClientMode() && accountScope() === undefined) return;
   void (async () => {
     const access = await storedCopyAccess();
+    if (!access.known) {
+      // Open the store so its prune still drops a signed-out account's stored files.
+      void openStoredCopy();
+      return;
+    }
     // `entry`, not just its path: an account change drops it, and its owner with it.
-    if (!access.known || held.get(path) !== entry) return;
+    if (held.get(path) !== entry) return;
     const owner = access.owner === undefined ? {} : { owner: access.owner };
     const stored = await withStoredCopyTransaction([BYTES_STORE, META_STORE], "readwrite", async (transaction) => {
       transaction.objectStore(BYTES_STORE).put({
