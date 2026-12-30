@@ -459,6 +459,7 @@ final class WorkDraftController: ObservableObject {
     if recovery(for: target) != nil {
       recoveries.removeAll { target.ownsRecovery(from: $0.target) }
       clearCopyError()
+      listError = nil
       errorMessage = nil
     }
     return text
@@ -723,10 +724,26 @@ final class WorkDraftController: ObservableObject {
       }
       claimed = row
     } catch {
+      // A version conflict and a lost reply both throw. Only a fresh list
+      // from this target can confirm that the original is still saved.
+      if stillHere(), canInvoke("chat.listDrafts") {
+        let check = UUID()
+        refreshToken = check
+        if let rows = try? await listEntries(syncService: syncService, scope: scope),
+           refreshToken == check, stillHere() {
+          entries = rows
+          if rows.contains(where: { $0.id == latest.id }) {
+            clearCopyError()
+            listError = error.localizedDescription
+            return
+          }
+        }
+      }
       guard target.phone.accountGeneration == syncService.accountDataGeneration else { return }
       remember(latest, for: target)
       guard stillHere() else { return }
-      errorMessage = "\(error.localizedDescription) Your composer was not changed. Reopen Drafts to check the saved copy."
+      clearCopyError()
+      listError = "\(error.localizedDescription) Your composer was not changed. Reopen Drafts to check the saved copy."
       return
     }
     guard target.phone.accountGeneration == syncService.accountDataGeneration else { return }

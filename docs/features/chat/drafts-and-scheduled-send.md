@@ -244,7 +244,10 @@ phone cannot read leaves the draft, the composer and the list as they were, with
 the reason shown in the list and **Copy text** for a draft with text. Local
 images and linked images both use the composer's regular image reader.
 The host's `chat.claimDraftGuarded` action refuses to remove a draft edited
-during the read. On older hosts, text-only drafts still open. Drafts with
+during the read. After a failed claim, the phone checks the list again when
+connected. If the draft is still there, the phone shows the host's error
+and lets you retry without copying the older text.
+On older hosts, text-only drafts still open. Drafts with
 images stay saved and offer **Copy text** until the host is updated.
 If the claim reply is lost, the original composer keeps the preflighted text
 in memory until the person copies it, the list confirms that the draft is
