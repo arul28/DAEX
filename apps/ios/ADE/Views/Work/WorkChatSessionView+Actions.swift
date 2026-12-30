@@ -1,6 +1,9 @@
 import SwiftUI
 import UIKit
 import AVKit
+import OSLog
+
+private let workChatHistoryLog = Logger(subsystem: "com.ade.ios", category: "WorkChatHistory")
 
 extension WorkChatSessionView {
   @MainActor
@@ -152,6 +155,7 @@ extension WorkChatSessionView {
         ])
         if !result.succeeded {
           if prefilling {
+            workChatHistoryLog.warning("Background older-history prefill failed for session \(requestedSessionId, privacy: .public)")
             olderHistoryTriggerArmed = true
             return
           }

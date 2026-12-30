@@ -604,6 +604,7 @@ func buildWorkRootSessionPresentation(
     sessions: displaySessions,
     nestedChildToRootParentId: spawnIndex.nestedChildToRootParentId,
     chatSummaries: chatSummaries,
+    parentage: parentage,
     now: now
   )
   var subagentMarkByParentId: [String: WorkNestedSubagentMark]
@@ -658,6 +659,7 @@ func buildWorkRootSessionPresentation(
       sessions: mergedSessions,
       nestedChildToRootParentId: unfilteredNesting.nestedChildToRootParentId,
       chatSummaries: chatSummaries,
+      parentage: parentage,
       now: now
     )
     : nil

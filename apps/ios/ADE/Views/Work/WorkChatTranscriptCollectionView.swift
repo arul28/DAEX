@@ -153,6 +153,7 @@ struct WorkChatTranscriptGeometry: Equatable {
   /// Nil until the collection has real bounds and measured content.
   let scrollbackScreens: CGFloat?
   let pullingPastTop: Bool
+  let dragGeneration: Int
 }
 
 // MARK: - Cell environment

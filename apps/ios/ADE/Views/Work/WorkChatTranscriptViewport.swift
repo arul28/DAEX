@@ -406,7 +406,8 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
       scrollbackScreens: measured ? max(0, maxOffset + collectionView.contentInset.top) / viewport : nil,
       // An actual pull is meaningful even if there isn't enough content to
       // leave the bottom. Ignore automatic pins and inset adjustments.
-      pullingPastTop: collectionView.isDragging && collectionView.contentOffset.y < minContentOffsetY - 8
+      pullingPastTop: collectionView.isDragging && collectionView.contentOffset.y < minContentOffsetY - 8,
+      dragGeneration: dragGeneration
     )
   }
 
@@ -586,7 +587,10 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
 
   // MARK: UIScrollViewDelegate
 
+  private var dragGeneration = 0
+
   func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+    dragGeneration += 1
     ScrollDiagnostics.shared.scrollBegan(diagnosticsScrollKey)
     WorkChatScrollTrace.phase(userDriven: true, raw: "willBeginDragging")
     settleWorkItem?.cancel()

@@ -1011,7 +1011,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
             tracked: true,
             cols: 120,
             rows: 36,
-          }, { watchedCommand: args.armedBy === "agent" });
+          }, { watchedCommand: armedBy === "agent" });
           try {
             const armed = arm({
               chatSessionId,

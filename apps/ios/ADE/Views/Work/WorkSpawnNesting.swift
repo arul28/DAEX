@@ -599,6 +599,7 @@ private func workAttachedShellPlacement(
   rosterById: [String: TerminalSessionSummary],
   nestedChildToRootParentId: [String: String],
   chatSummaries: [String: AgentChatSessionSummary],
+  parentage: WorkSessionParents? = nil,
   now: Date
 ) -> WorkAttachedShellPlacement {
   if session.chatSessionId?.hasPrefix("remote:") == true { return .listedElsewhere }
@@ -607,7 +608,16 @@ private func workAttachedShellPlacement(
     nestedChildToRootParentId: nestedChildToRootParentId,
     rosterById: rosterById
   ) else { return .topLevel }
-  let parent = rosterById[parentId]
+  // When project-copy-aware parentage is available, resolve the direct owner on
+  // the shell's own project copy (matching Chat Info's `WorkSessionParents.chat`)
+  // so a running shell on one computer isn't hidden under another copy's row.
+  let directParent: TerminalSessionSummary?
+  if let parentage {
+    directParent = parentage.chat(session.chatSessionId, namedBy: session)
+  } else {
+    directParent = nonEmptyTrimmed(session.chatSessionId).flatMap { rosterById[$0] }
+  }
+  let parent: TerminalSessionSummary? = (parentage == nil || directParent != nil) ? rosterById[parentId] : nil
   if session.toolType != "shell" {
     // Attached agent CLIs keep their existing Work rows.
     guard parent != nil else { return .topLevel }
@@ -616,7 +626,12 @@ private func workAttachedShellPlacement(
     }
     return .filed(parentId: parentId)
   }
-  if workIsArchivedAttachedShell(session) { return .listedElsewhere }
+  if workIsArchivedAttachedShell(session) {
+    // Active Work filters out archived rows before placement runs; in the
+    // Archived view keep archived shells top-level so they remain reopenable
+    // even when Chat Info hides archived shells or their owner is still active.
+    return .topLevel
+  }
   // Chat Info lists the command history, including for a shelf Lead.
   // Never promote a failed run just because its chat paged out.
   let phase = workCanonicalSessionState(session: session, summary: chatSummaries[session.id], now: now).phase
@@ -627,7 +642,7 @@ private func workAttachedShellPlacement(
   // A CLI owner has no Chat Info. Keep live shells (and shells of a top-level
   // CLI) on their own rows instead of hiding them under a root chat's roster.
   if let directParentId = nonEmptyTrimmed(session.chatSessionId),
-     let directParent = rosterById[directParentId],
+     let directParent,
      !isWorkChatToolType(directParent.toolType),
      parentId == directParentId || phase == .running || phase == .starting {
     return .topLevel
@@ -759,6 +774,7 @@ func workAttachedShellGroupsByParentId(
   sessions: [TerminalSessionSummary],
   nestedChildToRootParentId: [String: String],
   chatSummaries: [String: AgentChatSessionSummary],
+  parentage: WorkSessionParents? = nil,
   now: Date
 ) -> WorkAttachedShellFiling {
   let rosterById = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -770,6 +786,7 @@ func workAttachedShellGroupsByParentId(
       rosterById: rosterById,
       nestedChildToRootParentId: nestedChildToRootParentId,
       chatSummaries: chatSummaries,
+      parentage: parentage,
       now: now
     ) {
     case .topLevel:

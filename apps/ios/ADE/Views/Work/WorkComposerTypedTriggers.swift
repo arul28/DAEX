@@ -1043,10 +1043,15 @@ enum WorkModelMentionDetector {
 
   /// `scoreChatMentionCandidate`: a subtitle hit is weaker than any title hit.
   /// Also ranks the `@` rows this app builds itself (`WorkChatMentionMenuRanker`).
-  static func score(title: String, subtitle: String?, query: String) -> (score: Int, prefix: Int)? {
+  static func score(
+    title: String,
+    subtitle: String?,
+    query: String,
+    allowTrailingProse: Bool = true
+  ) -> (score: Int, prefix: Int)? {
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if trimmed.isEmpty { return (0, 0) }
-    if let hit = score(title, trimmed, allowTrailingProse: true) { return hit }
+    if let hit = score(title, trimmed, allowTrailingProse: allowTrailingProse) { return hit }
     guard let subtitle, let hit = score(subtitle, trimmed, allowTrailingProse: false) else { return nil }
     return (hit.score + 4, 0)
   }
@@ -1065,7 +1070,8 @@ enum WorkModelMentionDetector {
     _ models: [WorkModelMentionDirectory.Entry],
     query rawQuery: String,
     recentModelIds: [String] = [],
-    limit: Int = maxResults
+    limit: Int = maxResults,
+    allowTrailingProse: Bool = true
   ) -> (rows: [WorkModelMentionDirectory.Entry], bestScore: Int?) {
     let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     let ns = query as NSString
@@ -1085,8 +1091,8 @@ enum WorkModelMentionDetector {
       if wordPrefix {
         match = (score: 1, prefix: 0)
       } else {
-        match = score(title: model.title, subtitle: model.subtitle, query: effective)
-          ?? score(title: model.rawModelId ?? model.modelId, subtitle: nil, query: effective)
+        match = score(title: model.title, subtitle: model.subtitle, query: effective, allowTrailingProse: allowTrailingProse)
+          ?? score(title: model.rawModelId ?? model.modelId, subtitle: nil, query: effective, allowTrailingProse: allowTrailingProse)
       }
       guard let match else { continue }
       if keyword == nil && match.score > maxMatchScore { continue }
@@ -2097,9 +2103,12 @@ enum WorkComposerTriggerDetector {
     // an entity's title is matched there, as on desktop.
     let filterPrefix = isFileRow ? "" : mentionFilterPrefix(match.query)
     let typed = (match.query as NSString).substring(from: (filterPrefix as NSString).length)
-    if let effort = suggestion.modelEffort,
-       typed.lowercased().hasSuffix(" " + effort.lowercased()) {
-      // The picker already encoded the requested tier in the chip.
+    let trimmedTyped = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+    if suggestion.consumesEffortSuffix,
+       let effort = suggestion.modelEffort,
+       trimmedTyped.lowercased().hasSuffix(" " + effort.lowercased()) {
+      // The picker already encoded the requested tier in the chip; consume
+      // trailing whitespace consistently with tier parsing.
       return match
     }
     let searchableQuery = fileSearchQuery(for: typed)
@@ -2166,6 +2175,10 @@ struct WorkComposerSuggestion: Identifiable, Equatable {
   /// Visible for discovery only. A blocked row has no insertion token.
   var modelBlocked = false
   var modelEffort: String? = nil
+  /// True only when the user explicitly typed a trailing effort tier directly
+  /// completing the model query (e.g. `@neon high`), so selection consumes it
+  /// without swallowing trailing prose that merely ends in a tier word.
+  var consumesEffortSuffix = false
 
   /// Which group of the `@` menu this row belongs to.
   var section: WorkComposerSuggestionSection {
@@ -2681,6 +2694,8 @@ final class WorkComposerSuggestionController: ObservableObject {
     mentionCache.removeAll()
     atGeneration += 1
     mentionTask?.cancel()
+    mentionTask = nil
+    atMentionsPending = false
     atMentions = []
   }
 
@@ -3009,13 +3024,19 @@ final class WorkComposerSuggestionController: ObservableObject {
     let tier = words.last?.lowercased() ?? ""
     let acceptedTiers = Set(directory.menuEntries.flatMap(\.reasoningTiers))
     let hasTier = words.count > 1 && acceptedTiers.contains(tier)
+    let baseQuery = hasTier ? words.dropLast().joined(separator: " ") : query
     let ranked = WorkModelMentionDetector.rank(
       hasTier ? directory.menuEntries.filter { $0.reasoningTiers.contains(tier) } : directory.menuEntries,
-      query: hasTier ? words.dropLast().joined(separator: " ") : query,
+      query: baseQuery,
       recentModelIds: directory.recentModelIds,
-      limit: .max
+      limit: .max,
+      allowTrailingProse: !hasTier
     )
-    func makeRow(_ entry: WorkModelMentionDirectory.Entry, effort: String?) -> WorkComposerSuggestion {
+    func makeRow(
+      _ entry: WorkModelMentionDirectory.Entry,
+      effort: String?,
+      consumesEffortSuffix: Bool = false
+    ) -> WorkComposerSuggestion {
       WorkComposerSuggestion(
         id: "model:\(entry.modelId)",
         kind: .at,
@@ -3028,24 +3049,52 @@ final class WorkComposerSuggestionController: ObservableObject {
         ) : "",
         modelId: entry.modelId,
         modelBlocked: !entry.isAvailable,
-        modelEffort: effort
+        modelEffort: effort,
+        consumesEffortSuffix: consumesEffortSuffix
       )
     }
-    var rows = ranked.rows.map { makeRow($0, effort: hasTier ? tier : $0.defaultEffort) }
+    var rows = ranked.rows.map {
+      makeRow($0, effort: hasTier ? tier : $0.defaultEffort, consumesEffortSuffix: hasTier)
+    }
     var bestScore = ranked.bestScore
     if hasTier {
-      let fullRanked = WorkModelMentionDetector.rank(
+      // Literal model names ending in a tier word (e.g. "Qwen Max") stay visible
+      // without pulling back unsupported-tier queries like "@Claude Haiku 5.5 xhigh".
+      let literalFullRanked = WorkModelMentionDetector.rank(
         directory.menuEntries,
         query: query,
         recentModelIds: directory.recentModelIds,
-        limit: .max
+        limit: .max,
+        allowTrailingProse: false
+      )
+      // Models whose base query directly matched without trailing prose were
+      // explicit tier requests (like "@Claude Haiku 5.5 xhigh") and must not be
+      // reintroduced via trailing-prose fallback if they lack `tier`.
+      let directBaseMatches = Set(
+        WorkModelMentionDetector.rank(
+          directory.menuEntries,
+          query: baseQuery,
+          recentModelIds: directory.recentModelIds,
+          limit: .max,
+          allowTrailingProse: false
+        ).rows.map(\.modelId)
+      )
+      let proseBaseRanked = WorkModelMentionDetector.rank(
+        directory.menuEntries.filter { !directBaseMatches.contains($0.modelId) },
+        query: baseQuery,
+        recentModelIds: directory.recentModelIds,
+        limit: .max,
+        allowTrailingProse: true
       )
       var seen = Set(rows.compactMap(\.modelId))
-      for entry in fullRanked.rows where seen.insert(entry.modelId).inserted {
+      for entry in literalFullRanked.rows where seen.insert(entry.modelId).inserted {
         rows.append(makeRow(entry, effort: entry.defaultEffort))
       }
-      if let fullBest = fullRanked.bestScore {
-        bestScore = bestScore.map { min($0, fullBest) } ?? fullBest
+      for entry in proseBaseRanked.rows where seen.insert(entry.modelId).inserted {
+        rows.append(makeRow(entry, effort: entry.defaultEffort))
+      }
+      for candidateBest in [literalFullRanked.bestScore, proseBaseRanked.bestScore].compactMap({ $0 }) {
+        bestScore = bestScore.map { min($0, candidateBest) } ?? candidateBest
       }
     }
     return (rows, bestScore)
@@ -3093,7 +3142,11 @@ final class WorkComposerSuggestionController: ObservableObject {
     applyModelEntries([])
     if activeMatch?.kind == .at || hasModelChips?() == true {
       fetchModelCatalogIfNeeded()
-      recombineAt()
+      if let match = activeMatch, match.kind == .at, !plainComposer, next != nil {
+        scheduleAtFetch(query: match.query)
+      } else {
+        recombineAt()
+      }
     }
   }
 

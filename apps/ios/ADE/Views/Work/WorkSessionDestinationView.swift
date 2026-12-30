@@ -1179,14 +1179,16 @@ struct WorkSessionDestinationContent: View {
     }
     var combined = [parent]
     var seen: Set<String> = [parent.id]
+    // Prefer fresh lane rows fetched for Chat Info over the Work list's opening snapshot
+    // so newly created shells and updated shell statuses appear immediately.
+    for row in hydratedLaneSubagentSessions where seen.insert(row.id).inserted {
+      combined.append(row)
+    }
     for child in chatChildRoster.childrenById.values where seen.insert(child.id).inserted {
       combined.append(child)
     }
     for shell in chatChildRoster.shells where seen.insert(shell.id).inserted {
       combined.append(shell)
-    }
-    for row in hydratedLaneSubagentSessions where seen.insert(row.id).inserted {
-      combined.append(row)
     }
     var scopedSummaries = chatChildRoster.summaries
     for row in combined {
@@ -4132,6 +4134,9 @@ struct WorkSessionDestinationContent: View {
       onWorkProjectionTick: {
         guard !column.wrappedValue.isRemoteOnlyChat else { return }
         column.wrappedValue.refreshLiveLeadChildren()
+        if column.wrappedValue.chatInfoPresented || column.wrappedValue.duoPaneOpen {
+          Task { await column.wrappedValue.hydrateSettledSubagents() }
+        }
         guard column.wrappedValue.shouldRefreshSessionRowFromLocalStore() else {
           column.wrappedValue.refreshLeadFieldsFromLocalStore()
           return
@@ -4308,9 +4313,8 @@ struct WorkSessionDestinationContent: View {
 
   private func hydrateSettledSubagents() async {
     let activeRow = session ?? initialSession
-    let settledCount = activeRow?.settledSubagentCount ?? 0
     guard !isRemoteOnlyChat,
-          settledCount > 0,
+          chatInfoPresented || duoPaneOpen,
           let laneId = activeRow?.laneId,
           !laneId.isEmpty,
           !isWorkRemoteLaneId(laneId)
@@ -4320,7 +4324,6 @@ struct WorkSessionDestinationContent: View {
       }
       return
     }
-    guard chatInfoPresented || duoPaneOpen else { return }
     let fetched = await syncService.fetchLaneSessionsForSubagents(laneId: laneId)
     guard !Task.isCancelled else { return }
     hydratedLaneSubagentSessions = fetched

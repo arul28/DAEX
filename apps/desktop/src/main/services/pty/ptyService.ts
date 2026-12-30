@@ -11312,17 +11312,6 @@ export function createPtyService({
       let directArgs = Array.isArray(effectiveArgs.args)
         ? effectiveArgs.args.filter((value): value is string => typeof value === "string")
         : [];
-      let watchedCommandEnv: Record<string, string> | undefined;
-      if (internal.watchedCommand && toolTypeHint === "shell" && !directCommand && startupCommand) {
-        // Run one-shot watched commands non-interactively so the shell exits
-        // with the command's real status and enters the post-exit archive sweep.
-        const preferred = await resolvePreferredShellSpec("clean", { ptyId, sessionId }).catch(() => null);
-        const runOnce = remoteRunOnceShellLaunch({ line: startupCommand }, preferred?.file ?? null);
-        directCommand = runOnce.command;
-        directArgs = runOnce.args;
-        watchedCommandEnv = runOnce.env;
-        startupCommand = "";
-      }
 
       const laneRuntimeEnv = workCopyShell ? {} : preflightLaneEnv ?? (await getLaneRuntimeEnv?.(laneId)) ?? {};
       try {
@@ -11349,7 +11338,6 @@ export function createPtyService({
         ...process.env,
         ...laneRuntimeEnv,
         ...sessionLinearEnv,
-        ...(watchedCommandEnv ?? {}),
         ...(effectiveArgs.env ?? {})
       };
       // A caller's `DAEX_X` is folded into `ADE_X` first, so the host's own
@@ -11594,6 +11582,21 @@ export function createPtyService({
         signInHold: TerminalResumeProvider | null;
       } | null = null;
       try {
+        if (internal.watchedCommand && toolTypeHint === "shell" && !directCommand && startupCommand) {
+          // Run one-shot watched commands non-interactively inside spawn cleanup
+          // so script-staging errors close the transcript and mark the row failed,
+          // and canonical commands keep Windows shell argument rendering.
+          const preferred = await resolvePreferredShellSpec("clean", { ptyId, sessionId }).catch(() => null);
+          const canonical = resolveCanonicalCommandLineLaunch(startupCommand);
+          const runOnce = canonical
+            ? remoteRunOnceShellLaunch({ argv: [canonical.command, ...canonical.args] }, preferred?.file ?? null)
+            : remoteRunOnceShellLaunch({ line: startupCommand }, preferred?.file ?? null);
+          directCommand = runOnce.command;
+          directArgs = runOnce.args;
+          if (canonical?.env) Object.assign(launchEnv, canonical.env);
+          Object.assign(launchEnv, runOnce.env);
+          startupCommand = "";
+        }
         // Resolve inside spawn cleanup so a refused key can't leave a running row.
         if (toolTypeHint === "antigravity") {
           const geminiSelected = native?.provider === "antigravity";
