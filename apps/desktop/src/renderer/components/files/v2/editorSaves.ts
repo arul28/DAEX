@@ -7,6 +7,7 @@ import { accountReadStamp } from "../../../state/accountScopedStorage";
 import { isWebRuntimePinUnroutableError } from "../../../webclient/adapter/runtimePinGuard";
 import type { MonacoModelRegistry } from "../monacoModelRegistry";
 import type { PinnedFilesApi } from "./pinnedFilesApi";
+import { EXTERNAL_FILES_WORKSPACE_ID_PREFIX } from "../../../../shared/types/files";
 import { streamFileBytes } from "./streamBytes";
 import { updateCachedFileContentText } from "./useFileContent";
 
@@ -162,7 +163,8 @@ export function createEditorSaves(
           if (!current()) return cancel();
           expected = text;
           const next = nextRequest();
-          registry.markSaved(tabId, next?.text === text ? next.version : version, text);
+          const owner = workspaceId.startsWith(EXTERNAL_FILES_WORKSPACE_ID_PREFIX) ? "local" : files.pin.kind;
+          registry.markSaved(tabId, next?.text === text ? next.version : version, text, owner);
           updateCachedFileContentText(files, workspaceId, path, text);
           if (!next || next.text === text) break;
           request = next;

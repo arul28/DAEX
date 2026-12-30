@@ -22,6 +22,7 @@ import { BRAND } from "../../../../../shared/brand";
  */
 export function CodeViewer({
   workspaceId,
+  pathPin,
   tab,
   content,
   readOnly,
@@ -44,8 +45,8 @@ export function CodeViewer({
   const projectScopeKey = useFilesOpenProjectScopeKey();
   const saveEditor = useEditorSave();
   // Latest props for use inside long-lived Monaco callbacks.
-  const ctxRef = useRef({ saveEditor, workspaceId, projectScopeKey, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly });
-  ctxRef.current = { saveEditor, workspaceId, projectScopeKey, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly };
+  const ctxRef = useRef({ saveEditor, workspaceId, pathPin, content, projectScopeKey, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly });
+  ctxRef.current = { saveEditor, workspaceId, pathPin, content, projectScopeKey, tab, registry, onDirtyChange, onEdit, onRegisterEditorApi, onError, readOnly };
 
   // The editor paints with the active theme's own code colours. The stock
   // themes keep ADE's editor colours, so `adeMonacoTheme` still names those.
@@ -173,7 +174,7 @@ export function CodeViewer({
     attachModel(monaco, editor);
     registerApiForActiveTab();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.id, content.content, content.languageId]);
+  }, [tab.id, content.content, content.languageId, pathPin.kind]);
 
   // The same file clicked again: its model is already bound, so no bind will
   // pick the reveal up.
@@ -222,19 +223,21 @@ export function CodeViewer({
   }, [theme, resolvedTheme]);
 
   function attachModel(monaco: typeof Monaco, editor: Monaco.editor.IStandaloneCodeEditor) {
+    const { registry, tab, content, pathPin, workspaceId } = ctxRef.current;
     changeSubRef.current?.dispose();
     if (dirtyTimerRef.current) clearTimeout(dirtyTimerRef.current);
     const language = resolveLanguageId(tab.path, content.languageId);
-    registry.refreshClean(monaco, tab.id, content.content, language);
-    const model = registry.getOrCreate(monaco, tab.id, content.content, language);
+    registry.refreshClean(monaco, tab.id, content.content, language, pathPin.kind);
+    const model = registry.getOrCreate(monaco, tab.id, content.content, language, pathPin.kind);
     if (editor.getModel() !== model) {
       editor.setModel(model);
     }
     let lastDirty = registry.isDirty(tab.id);
     let baseline = registry.current(tab.id)?.baseVersionId;
-    changeSubRef.current = model.onDidChangeContent(() => {
+    changeSubRef.current = model.onDidChangeContent((event) => {
       const entry = registry.current(tab.id);
       if (!entry || entry.refreshing || entry.model !== model) return;
+      registry.noteEdit(tab.id, ctxRef.current.pathPin.kind, event.isUndoing || event.isRedoing);
       const { onDirtyChange: onDirty, onEdit: onEditCb } = ctxRef.current;
       onEditCb?.(tab.id); // first edit promotes a preview tab to permanent
       if (dirtyTimerRef.current) clearTimeout(dirtyTimerRef.current);

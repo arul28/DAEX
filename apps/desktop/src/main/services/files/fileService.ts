@@ -35,6 +35,7 @@ import type {
   FilesWriteTextArgs
 } from "../../../shared/types";
 import type { createLaneService } from "../lanes/laneService";
+import { EXTERNAL_FILES_WORKSPACE_ID_PREFIX } from "../../../shared/types/files";
 import type { ExternalFilesWorkspaceRegistry } from "./externalFilesWorkspaceRegistry";
 import { readAllowedHarnessArtifact } from "./harnessArtifactAccess";
 import type { FilesReadHarnessArtifactArgs, HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
@@ -820,6 +821,7 @@ export function createFileService({
   projectRoot?: string;
 }) {
   const watcherService = createFileWatcherService();
+  let disposed = false;
   const indexService = createFileSearchIndexService();
   // Record the order on the recovery read, even if a conflict or a lost
   // acknowledgement means there won't be another write on this connection.
@@ -899,7 +901,14 @@ export function createFileService({
   const resolveWorkspace = (workspaceId: string) => {
     // A caller (often an agent) that left out its workspace: it fixes the call.
     if (typeof workspaceId !== "string" || !workspaceId.trim()) throw new AdeExpectedError("workspaceId is required.", "user");
-    return externalWorkspaces?.resolve(workspaceId) ?? laneService.resolveWorkspaceById(workspaceId);
+    // External folders belong only to the context that opened them. A stale
+    // tab must never resolve as a lane, including for a pending editor save.
+    if (workspaceId.startsWith(EXTERNAL_FILES_WORKSPACE_ID_PREFIX)) {
+      const workspace = externalWorkspaces?.resolve(workspaceId);
+      if (!workspace) throw new Error("Reopen this folder from your computer to access its files.");
+      return workspace;
+    }
+    return laneService.resolveWorkspaceById(workspaceId);
   };
 
   const primeIgnoreCache = async (rootPath: string, relPaths: string[], includeIgnored: boolean): Promise<void> => {
@@ -1902,6 +1911,8 @@ export function createFileService({
           shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
         });
       }
+      // A project may close while the initial index is being built.
+      if (disposed) return;
       watcherService.watch(
         {
           workspaceId: args.workspaceId,
@@ -2010,6 +2021,7 @@ export function createFileService({
     releaseIdleCaches,
 
     dispose(): void {
+      disposed = true;
       watcherService.disposeAll();
       recoveredSaves.clear();
       releaseIdleCaches();
