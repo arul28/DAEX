@@ -3237,6 +3237,9 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   if (state === "failed" && error === SIGN_IN_NEVER_FINISHED) {
     await failQueuedMessagesStatement(env, row.launch_id, SIGN_IN_NEVER_FINISHED, now).run();
     noteSignInStep(env, deps, row, "timed_out", "computer", now);
+  } else if (resumedAt != null && state === "failed") {
+    // The claim requeued the opening prompt. A refused start cannot deliver it.
+    await failQueuedMessagesStatement(env, row.launch_id, error || "The CLI didn’t start.", now).run();
   }
   // The sign-in step (`signInWait.ts`): its wait is free time on the computer from the first report;
   // once it ends signed in (the chat starts, on its provider or a free model) the wait is charged.

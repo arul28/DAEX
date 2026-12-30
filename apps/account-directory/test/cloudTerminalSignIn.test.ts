@@ -364,7 +364,7 @@ describe("Claude CLI launch sign-in", () => {
     }
   });
 
-  it.each(["host", "sweep", "legacy"] as const)("only the retained computer can claim an unstarted subscription CLI once after timeout (%s)", async how => {
+  it.each(["host", "sweep", "legacy", "start-failed"] as const)("only the retained computer can claim an unstarted subscription CLI once after timeout (%s)", async how => {
     const instanceId = "madenew12345";
     const machineKey = "machine-1";
     const headers = { "x-ade-instance": instanceId, "x-ade-machine-key": machineKey };
@@ -409,6 +409,14 @@ describe("Claude CLI launch sign-in", () => {
     expect((await harness.send(OWNER, "PUT", path + "/stages", timeout, headers)).status).toBe(409);
     const running = { state: "running", stages: [{ id: "agent", status: "running" }], cliSignInResumedAt: clock };
     expect((await harness.send(OWNER, "PUT", path + "/stages", running, headers)).status).toBe(200);
+    if (how === "start-failed") {
+      const failure = { ...running, state: "failed", stages: [{ id: "agent", status: "failed" }], error: "Account unavailable" };
+      expect((await harness.send(OWNER, "PUT", path + "/stages", failure, headers)).status).toBe(200);
+      expect(harness.row("select session_id, state, error from cloud_launch_messages where launch_id = ? and seq = 1", id))
+        .toEqual({ state: "failed", session_id: null, error: failure.error });
+      expect((await claim()).status).toBe(409);
+      return;
+    }
     const done = { state: "done", stages: [{ id: "agent", status: "done" }], sessionId: id, cliSignInResumedAt: clock };
     expect((await harness.send(OWNER, "PUT", path + "/stages", { ...done, sessionId: "wrong" }, headers)).status).toBe(409);
     expect((await harness.send(OWNER, "PUT", path + "/stages", done, headers)).status).toBe(200);

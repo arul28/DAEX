@@ -1680,7 +1680,16 @@ function stageReporter(deps: CloudBootLaunchDeps, onRefused?: () => Promise<void
       return false;
     }
     try {
-      const result = await api.reportLaunchStages(launchId, { ...update, ...(update.stages ? { stages: update.stages.map(serverStage) } : {}) });
+      const payload = { ...update, ...(update.stages ? { stages: update.stages.map(serverStage) } : {}) };
+      // The one-shot claim is already consumed. Only retry this idempotent
+      // pre-start report, never the claim or the terminal launch itself.
+      const confirmingStart = update.cliSignInResumedAt != null && update.state === "running" && !update.sessionId;
+      const result = await api.reportLaunchStages(launchId, payload).catch(async error => {
+        if (!confirmingStart || isFinalRefusal(error)) throw error;
+        const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+        await sleep(TERMINAL_REPORT_FIRST_DELAY_MS);
+        return api.reportLaunchStages(launchId, payload);
+      });
       if (update.cliSignInResumedAt) {
         return result.launchId === launchId && result.instanceId === deps.instanceId && result.laneId === update.laneId
           && result.cliSignInResumedAt === update.cliSignInResumedAt && result.state === update.state
