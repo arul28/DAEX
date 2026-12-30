@@ -404,11 +404,20 @@ function PRsPageInner({ active }: { active: boolean }) {
 
   // No computer that has this project is online, so nothing can read its pull
   // requests. Nothing is called in this state (PrsProvider reads nothing).
+  const directInitialPrNumber = React.useMemo(() => {
+    if (!direct || !selectedPrTarget || selectedPrTarget.prNumber == null) return null;
+    const hasCoords = Boolean(selectedPrTarget.repoOwner && selectedPrTarget.repoName);
+    if (!hasCoords) return selectedPrTarget.prNumber;
+    const matchesRepo =
+      selectedPrTarget.repoOwner?.toLowerCase() === reader.repo.owner.toLowerCase()
+      && selectedPrTarget.repoName?.toLowerCase() === reader.repo.name.toLowerCase();
+    return matchesRepo ? selectedPrTarget.prNumber : null;
+  }, [direct, reader, selectedPrTarget]);
   const noMachineContent = direct ? (
     // A hidden page passes no repository, so the read has no subscriber and does not poll.
     <DirectPrsList
       repo={active ? reader.repo : null}
-      initialPrNumber={selectedPrTarget?.prNumber ?? null}
+      initialPrNumber={directInitialPrNumber}
     />
   ) : noMachine ? (
     <EmptyState

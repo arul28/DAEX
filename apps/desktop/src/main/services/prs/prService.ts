@@ -10582,7 +10582,15 @@ export function createPrService({
     let cwd = projectRoot;
     if (args.target.row) {
       try {
-        cwd = laneService.getLaneBaseAndBranch(args.target.row.lane_id).worktreePath || projectRoot;
+        const candidate = laneService.getLaneBaseAndBranch(args.target.row.lane_id).worktreePath;
+        if (candidate && fs.existsSync(candidate)) {
+          cwd = candidate;
+        } else if (candidate) {
+          logger.warn("prs.admin_merge_worktree_fallback", {
+            prNumber: args.target.prNumber,
+            reason: "missing_directory",
+          });
+        }
       } catch (error) {
         logger.warn("prs.admin_merge_worktree_fallback", {
           prNumber: args.target.prNumber,

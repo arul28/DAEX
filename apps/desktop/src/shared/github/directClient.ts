@@ -1391,7 +1391,7 @@ export function createGithubDirectClient(options: GithubDirectClientOptions) {
           return { ok: true, data: result };
         }
         const isHeadOrConflict = rest.status === 409 || /head branch was modified|merge conflict/i.test(rest.error.message);
-        if (plan.bypassRules && !isHeadOrConflict && (rest.status === 405 || rest.status === 422 || rest.status === 403)) {
+        if (plan.bypassRules && !isHeadOrConflict && rest.error.kind !== "rate_limited" && (rest.status === 405 || rest.status === 422 || rest.status === 403)) {
           let nodeId = plan.pullRequestNodeId ?? null;
           if (!nodeId) {
             const pullStep = await runStep({ path: `${repoPath(plan.repo)}/pulls/${plan.number}`, query: {}, maxPages: 1 }, token, scope, plan.repo);
@@ -1627,7 +1627,7 @@ export function createGithubDirectClient(options: GithubDirectClientOptions) {
             !isFallback
             && options.credential.getFallbackToken
             && error.kind !== "rate_limited"
-            && (error.kind === "app_not_installed" || error.kind === "repo_not_reachable" || error.kind === "forbidden")
+            && (error.kind === "app_not_installed" || error.kind === "repo_not_reachable" || error.kind === "rights_not_accepted" || error.kind === "forbidden")
           ) {
             const fallback = await options.credential.getFallbackToken({ capability }).catch(() => null);
             if (accountChanged()) return changedAnswer;

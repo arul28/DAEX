@@ -699,6 +699,11 @@ private struct PrDetailPage: View, Equatable {
         ? "GitHub merges the \(stackMergeCount) open PRs up to #\(currentPr.githubPrNumber) together, or none of them. It checks the branch rules during the merge."
         : "This is the bottom open PR of the stack. GitHub checks the branch rules during the merge.")
     }
+    .onChange(of: availableMergeMethods, initial: true) { _, allowed in
+      if !allowed.contains(mergeMethod), let first = allowed.first {
+        mergeMethod = first
+      }
+    }
     .alert("Merge anyway?", isPresented: $mergeAnywayConfirmationPresented) {
       ForEach(availableMergeMethods) { method in
         Button(nextStep.mergeAnyway.bypass ? "\(method.title), bypassing rules" : method.title, role: .destructive) {
@@ -2041,7 +2046,8 @@ private struct PrDetailPage: View, Equatable {
       canOpenGitHub: canOpenCurrentPrInGitHub,
       conversation: conversationControls,
       phase: detailPhase,
-      mergeBlockedReason: nil
+      mergeBlockedReason: nil,
+      allowedMergeMethods: availableMergeMethods
     )
   }
 
@@ -2354,6 +2360,8 @@ struct PrDuoDetailModel {
   var phase: PrDuoPhase = .ready
   /// Why no merge can start, whatever GitHub says of the PR.
   var mergeBlockedReason: String? = nil
+  /// Repository-allowed merge methods so the merge card never offers a disallowed option.
+  var allowedMergeMethods: [PrMergeMethodOption] = PrMergeMethodOption.allCases
 
   /// "#1367 · arul28": beside the state pill under the title.
   var metaLine: String {
@@ -3451,7 +3459,8 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
           }
         },
         cleanupLabel: actions.cleanupLabel,
-        mergeBlockedReason: model.mergeBlockedReason
+        mergeBlockedReason: model.mergeBlockedReason,
+        allowedMethods: model.allowedMergeMethods
       )
     case .comment:
       PrDuoCommentCard(
