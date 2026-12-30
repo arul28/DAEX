@@ -5368,7 +5368,12 @@ struct WorkChatSessionView: View, Equatable {
       }
     }
     // Pulling a short conversation down leaves it at the bottom as well as
-    // the top. The reader can still page back without sending a message.
+    // the top. The reader can still page back without sending a message, and
+    // a deliberate pull retires a prior load error even when the thread is too
+    // short to scroll past the re-arm distance.
+    if geometry.pullingPastTop, olderHistoryLoadError != nil {
+      olderHistoryLoadError = nil
+    }
     guard !isNearBottom || geometry.pullingPastTop, !transcriptScroller.awaitsRows,
           canPageOlderHistoryNow, !olderHistoryAwaitingHostSnapshot else { return }
     guard workChatShouldRequestOlderHistory(

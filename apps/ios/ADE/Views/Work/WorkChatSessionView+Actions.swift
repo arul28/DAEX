@@ -151,6 +151,10 @@ extension WorkChatSessionView {
           "fromTop": Int(geometry?.distanceFromTop ?? -1),
         ])
         if !result.succeeded {
+          if prefilling {
+            olderHistoryTriggerArmed = true
+            return
+          }
           olderHistoryAutomaticContinuationPending = automatically
           olderHistoryLoadError = "The connected machine did not return this history page. Your cursor was preserved."
           return
@@ -193,7 +197,7 @@ extension WorkChatSessionView {
         // read, even when a page yielded nothing but hidden tool activity.
         // A reader asking for earlier messages can continue past that budget.
         if prefilling {
-          if !addedVisibleEntries, !revealedBufferedEntries, result.hasMoreHistory {
+          if !addedVisibleEntries, result.hasMoreHistory {
             if olderHistoryPrefillCount >= workChatHistoryPrefillLimit {
               olderHistoryEmptyPageChainLimitReached = true
             } else {

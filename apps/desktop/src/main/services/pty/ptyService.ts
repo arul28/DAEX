@@ -11312,6 +11312,17 @@ export function createPtyService({
       let directArgs = Array.isArray(effectiveArgs.args)
         ? effectiveArgs.args.filter((value): value is string => typeof value === "string")
         : [];
+      let watchedCommandEnv: Record<string, string> | undefined;
+      if (internal.watchedCommand && toolTypeHint === "shell" && !directCommand && startupCommand) {
+        // Run one-shot watched commands non-interactively so the shell exits
+        // with the command's real status and enters the post-exit archive sweep.
+        const preferred = await resolvePreferredShellSpec("clean", { ptyId, sessionId }).catch(() => null);
+        const runOnce = remoteRunOnceShellLaunch({ line: startupCommand }, preferred?.file ?? null);
+        directCommand = runOnce.command;
+        directArgs = runOnce.args;
+        watchedCommandEnv = runOnce.env;
+        startupCommand = "";
+      }
 
       const laneRuntimeEnv = workCopyShell ? {} : preflightLaneEnv ?? (await getLaneRuntimeEnv?.(laneId)) ?? {};
       try {
@@ -11338,6 +11349,7 @@ export function createPtyService({
         ...process.env,
         ...laneRuntimeEnv,
         ...sessionLinearEnv,
+        ...(watchedCommandEnv ?? {}),
         ...(effectiveArgs.env ?? {})
       };
       // A caller's `DAEX_X` is folded into `ADE_X` first, so the host's own

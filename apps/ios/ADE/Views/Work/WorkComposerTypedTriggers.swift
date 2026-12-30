@@ -1952,7 +1952,7 @@ enum WorkComposerTriggerDetector {
     pattern: "^(.+?\\.[A-Za-z0-9_-]+)(?:[ \\t]+.*)?$"
   )
 
-  static func detect(in text: NSString, cursor: Int) -> WorkComposerTriggerMatch? {
+  static func detect(in text: NSString, cursor: Int, extendSuffix: Bool = false) -> WorkComposerTriggerMatch? {
     guard cursor >= 0, cursor <= text.length else { return nil }
     let prefix = text.substring(to: cursor) as NSString
     let searchRange = NSRange(location: 0, length: prefix.length)
@@ -1964,10 +1964,12 @@ enum WorkComposerTriggerDetector {
       // The trigger char (`/` or `@`) sits immediately before the capture group.
       let triggerCharLocation = group.location - 1
       guard triggerCharLocation >= 0 else { return nil }
-      // Tapping inside an existing @word should search and replace the whole
-      // word. Leave punctuation, adjacent chips and the next word alone.
+      // Tapping inside an existing @word (without editing) searches and
+      // replaces the whole word. While typing (including `@` right before
+      // existing text), keep the span ending at the caret so the following
+      // word is never absorbed or deleted.
       let query = prefix.substring(with: group)
-      if kind == .at, cursor < text.length, query.last?.isWhitespace != true {
+      if kind == .at, extendSuffix, cursor < text.length, !query.isEmpty, query.last?.isWhitespace != true {
         let suffix = text.rangeOfCharacter(
           from: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-")).inverted,
           options: [], range: NSRange(location: cursor, length: text.length - cursor)
@@ -3003,7 +3005,8 @@ final class WorkComposerSuggestionController: ObservableObject {
     // A trailing tier in "@neon high" selects only models that offer it.
     let words = query.split(whereSeparator: \.isWhitespace)
     let tier = words.last?.lowercased() ?? ""
-    let hasTier = words.count > 1 && ["low", "medium", "high", "xhigh"].contains(tier)
+    let acceptedTiers = Set(directory.menuEntries.flatMap(\.reasoningTiers))
+    let hasTier = words.count > 1 && acceptedTiers.contains(tier)
     let ranked = WorkModelMentionDetector.rank(
       hasTier ? directory.menuEntries.filter { $0.reasoningTiers.contains(tier) } : directory.menuEntries,
       query: hasTier ? words.dropLast().joined(separator: " ") : query,
@@ -3263,7 +3266,10 @@ final class WorkComposerSuggestionController: ObservableObject {
   private var mentionsAvailable: Bool {
     guard let syncService else { return false }
     if let sessionId {
-      return syncService.canInvokeChatRemoteAction(Self.mentionSuggestionAction, sessionId: sessionId)
+      return syncService.canInvokeRemoteAction(
+        Self.mentionSuggestionAction,
+        targetProjectId: syncService.chatCommandScope(for: sessionId).projectId
+      )
     }
     return syncService.supportsViewerRemoteAction(Self.mentionSuggestionAction)
   }
@@ -5384,6 +5390,8 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
     let engine = WorkComposerPillEngine()
     private var interactions: WorkComposerPillInteractionController?
     private var placeholderLabel: UILabel?
+    private var lastScannedText: String = ""
+    private var lastTriggerExtendedSuffix = false
     private let focusScheduler = WorkComposerFocusScheduler()
     fileprivate let measure = WorkComposerFieldMeasure()
 
@@ -5396,7 +5404,7 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
       engine.acceptsPastedFiles = { [weak self] in self?.parent.acceptsPastedFiles ?? false }
       parent.cloudSuggestions?.onCommit = { [weak self] suggestion, range in
         guard let self, let textView = self.textView, suggestion.mentionKind == .cloud || suggestion.modelId != nil,
-              self.currentTrigger(in: textView) == self.parent.cloudSuggestions?.activeMatch else { return }
+              self.currentTrigger(in: textView, extendSuffix: self.lastTriggerExtendedSuffix) == self.parent.cloudSuggestions?.activeMatch else { return }
         self.engine.insertSuggestion(suggestion, replacing: range)
         self.engine.updateModelChipEditing()
         if suggestion.modelId != nil { self.parent.cloudSuggestions?.openFirstSegment() }
@@ -5442,14 +5450,20 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
       parent.cloudSuggestions?.setEditingModelChip(nil)
     }
 
-    private func currentTrigger(in textView: UITextView) -> WorkComposerTriggerMatch? {
+    private func currentTrigger(in textView: UITextView, extendSuffix: Bool = false) -> WorkComposerTriggerMatch? {
       guard textView.isFirstResponder, textView.markedTextRange == nil, textView.selectedRange.length == 0 else { return nil }
-      return WorkComposerTriggerDetector.detect(in: engine.scanningString(), cursor: textView.selectedRange.location)
+      return WorkComposerTriggerDetector.detect(
+        in: engine.scanningString(),
+        cursor: textView.selectedRange.location,
+        extendSuffix: extendSuffix
+      )
     }
 
     func textViewDidChange(_ textView: UITextView) {
       if textView.markedTextRange == nil { engine.userDidEdit() }
-      parent.cloudSuggestions?.updateCloudTargets(currentTrigger(in: textView))
+      lastScannedText = engine.scanningString() as String
+      lastTriggerExtendedSuffix = false
+      parent.cloudSuggestions?.updateCloudTargets(currentTrigger(in: textView, extendSuffix: false))
       engine.updateModelChipEditing()
       engine.publishNow()
       updatePlaceholderVisibility()
@@ -5463,7 +5477,11 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
       // A selection change can come from SwiftUI restoring the draft.
       Task { @MainActor [weak self] in
         guard let self, let textView = self.textView else { return }
-        self.parent.cloudSuggestions?.updateCloudTargets(self.currentTrigger(in: textView))
+        let scanned = self.engine.scanningString() as String
+        let extendSuffix = scanned == self.lastScannedText
+        self.lastScannedText = scanned
+        self.lastTriggerExtendedSuffix = extendSuffix
+        self.parent.cloudSuggestions?.updateCloudTargets(self.currentTrigger(in: textView, extendSuffix: extendSuffix))
         self.engine.updateModelChipEditing()
       }
     }
@@ -5665,6 +5683,8 @@ struct WorkComposerTextView: UIViewRepresentable {
     /// not run inside the update.
     private var isInSwiftUIUpdate = false
     private var detectionScheduled = false
+    private var lastScannedText: String = ""
+    private var lastTriggerExtendedSuffix = false
     /// Whether the pan that is running started with the draft scrolled to its
     /// top. Dragging down inside a draft the reader has scrolled into is that
     /// draft scrolling, not a fold.
@@ -5843,14 +5863,14 @@ struct WorkComposerTextView: UIViewRepresentable {
       textView.invalidateIntrinsicContentSize()
       updateHeight()
       if textView.markedTextRange == nil, !isInSwiftUIUpdate {
-        detectTrigger()
+        detectTrigger(fromEdit: true)
       }
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
       textView.typingAttributes = engine.baseAttributes
       if textView.markedTextRange == nil, !isInSwiftUIUpdate {
-        detectTrigger()
+        detectTrigger(fromEdit: false)
       }
     }
 
@@ -5867,10 +5887,15 @@ struct WorkComposerTextView: UIViewRepresentable {
 
     // MARK: Detection + commit
 
-    func detectTrigger() {
+    func detectTrigger(fromEdit: Bool = false) {
       guard let textView else { return }
       defer { engine.updateModelChipEditing() }
+      let scanned = engine.scanningString()
+      let scannedString = scanned as String
+      let textChanged = scannedString != lastScannedText
+      lastScannedText = scannedString
       guard textView.isFirstResponder else {
+        lastTriggerExtendedSuffix = false
         applyPromptInputTraits(protectingTrigger: false)
         parent.controller.clear()
         return
@@ -5878,15 +5903,21 @@ struct WorkComposerTextView: UIViewRepresentable {
       let selection = textView.selectedRange
       // Only detect against a collapsed caret; a ranged selection isn't a trigger.
       guard selection.length == 0 else {
+        lastTriggerExtendedSuffix = false
         applyPromptInputTraits(protectingTrigger: false)
         parent.controller.clear()
         return
       }
+      // Extend past the caret only when the reader moved into an existing
+      // token without editing, never while typing before an existing word.
+      let extendSuffix = !fromEdit && !textChanged
+      lastTriggerExtendedSuffix = extendSuffix
       // Pills read as spaces, so a committed pill closes any trigger before it
       // and a trigger typed right after a pill still opens.
       let match = WorkComposerTriggerDetector.detect(
-        in: engine.scanningString(),
-        cursor: selection.location
+        in: scanned,
+        cursor: selection.location,
+        extendSuffix: extendSuffix
       )
       // Pills read as spaces, so a committed chip already closes the trigger;
       // there is no text-chip span left to confirm.
@@ -5899,8 +5930,11 @@ struct WorkComposerTextView: UIViewRepresentable {
       if suggestion.modelId != nil {
         guard let textView, textView.isFirstResponder, textView.markedTextRange == nil,
               textView.selectedRange.length == 0,
-              WorkComposerTriggerDetector.detect(in: engine.scanningString(), cursor: textView.selectedRange.location)
-                == parent.controller.activeMatch else { return }
+              WorkComposerTriggerDetector.detect(
+                in: engine.scanningString(),
+                cursor: textView.selectedRange.location,
+                extendSuffix: lastTriggerExtendedSuffix
+              ) == parent.controller.activeMatch else { return }
       }
       engine.insertSuggestion(suggestion, replacing: range)
       updatePlaceholderVisibility()

@@ -624,7 +624,14 @@ private func workAttachedShellPlacement(
   guard let parent else {
     return phase == .running || phase == .starting ? .topLevel : .listedElsewhere
   }
-  // A CLI owner has no Chat Info. Its live terminals need their own rows.
+  // A CLI owner has no Chat Info. Keep live shells (and shells of a top-level
+  // CLI) on their own rows instead of hiding them under a root chat's roster.
+  if let directParentId = nonEmptyTrimmed(session.chatSessionId),
+     let directParent = rosterById[directParentId],
+     !isWorkChatToolType(directParent.toolType),
+     parentId == directParentId || phase == .running || phase == .starting {
+    return .topLevel
+  }
   if !isWorkChatToolType(parent.toolType) { return .topLevel }
   return .filed(parentId: parentId)
 }
@@ -1236,8 +1243,11 @@ func workChatChildRoster(
   var shells: [TerminalSessionSummary] = []
   for session in sessions where session.id != parentId && childrenById[session.id] == nil {
     if session.toolType == "shell", session.chatSessionId != nil {
-      if !isArchived(session), parentage.chat(session.chatSessionId, namedBy: session)?.id == parentId {
-        shells.append(session)
+      if !isArchived(session), let directOwner = parentage.chat(session.chatSessionId, namedBy: session) {
+        if directOwner.id == parentId
+          || (childrenById[directOwner.id] != nil && !isWorkChatToolType(directOwner.toolType)) {
+          shells.append(session)
+        }
       }
       continue
     }
