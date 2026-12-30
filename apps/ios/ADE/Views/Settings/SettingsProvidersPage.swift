@@ -2134,6 +2134,13 @@ struct SettingsProviderDetailPage: View {
           host: accountApiKeyHost,
           machineOptions: scopeMachines,
           cloudTokenSection: { cloudKeySection(scopeMachines, keys: $0) },
+          cloudTokenFallback: {
+            SettingsCloudProviderAccess(
+              syncService: syncService,
+              provider: provider.catalog ?? fallbackCloudCatalogProvider(for: provider.id),
+              startEditing: true
+            )
+          },
           onChanged: keysChanged
         )
       } else {
@@ -2212,9 +2219,11 @@ struct SettingsProviderDetailPage: View {
         .disabled(live == nil)
       }
       if !selected.isLive, !(account == nil && known != nil) {
-        ADESettingsNotice(message: account == nil
-          ? "\(selected.name) is offline. You can sign in when it reconnects."
-          : "\(selected.name) is offline. Accounts will be available when it reconnects.", tone: .neutral)
+        ADESettingsNotice(message: provider.id == "copilot"
+          ? "\(selected.name) is offline."
+          : account == nil
+            ? "\(selected.name) is offline. You can sign in when it reconnects."
+            : "\(selected.name) is offline. Accounts will be available when it reconnects.", tone: .neutral)
       } else if host != nil, live == nil {
         ADESettingsNotice(message: SettingsPageCopy.updateADE(on: selected.name), tone: .neutral)
       } else if selected.isLive, live == nil {

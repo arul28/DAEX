@@ -2011,11 +2011,37 @@ final class CopilotAccountsStore: ObservableObject {
   private var machineDefaultGeneration = 0
   private var webSession: ASWebAuthenticationSession?
   private let anchor = CopilotWebAuthAnchor()
+  #if DEBUG
+  private var previewing = false
+
+  func seedPreview(
+    accounts: [CopilotGithubAccountSummary],
+    reusableGithubApp: CopilotReusableGithubApp? = nil,
+    defaultCloudGithubUserId: Int? = nil,
+    machineDefaultGithubUserId: Int? = nil,
+    machineDefaultKnown: Bool = true,
+    copilotAppConfigured: Bool = true
+  ) {
+    previewing = true
+    self.accounts = accounts
+    self.reusableGithubApp = reusableGithubApp
+    self.defaultCloudGithubUserId = defaultCloudGithubUserId
+    self.machineDefaultGithubUserId = machineDefaultGithubUserId
+    self.machineDefaultKnown = machineDefaultKnown
+    self.copilotAppConfigured = copilotAppConfigured
+    self.loading = false
+    self.loaded = true
+    self.errorMessage = nil
+  }
+  #endif
 
   /// RFC 3986 unreserved characters so `+`, `&`, and `=` in machine keys never corrupt query parameters.
   private static let queryValueAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
 
   func load(machineKey: String?, isCloud: Bool) async {
+    #if DEBUG
+    if previewing { return }
+    #endif
     loadGeneration += 1
     let gen = loadGeneration
     let ownerId = AccountService.shared.identity?.userId
@@ -2187,6 +2213,9 @@ final class CopilotAccountsStore: ObservableObject {
 
   /// Asks a connected computer for its default. `host` nil: no computer to ask.
   func loadMachineDefault(using host: ProviderAccountsHost?) async {
+    #if DEBUG
+    if previewing { return }
+    #endif
     machineDefaultGeneration += 1
     let gen = machineDefaultGeneration
     let ownerId = AccountService.shared.identity?.userId

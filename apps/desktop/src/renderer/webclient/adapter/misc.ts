@@ -908,7 +908,7 @@ export function createMiscNamespaces(
         path: `/github/copilot/accounts${query}`,
       });
       if (response.status < 200 || response.status >= 300 || !response.body || typeof response.body !== "object") {
-        const msg = (response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not load Copilot accounts.";
+        const msg = (response.body as { error?: { message?: string } } | null)?.error?.message ?? "Couldn't load Copilot accounts.";
         return {
           accounts: [],
           reusableGithubApp: null,

@@ -1972,18 +1972,48 @@ struct CopilotAccountsSection: View {
   /// The saved token's section on the `DAEX Cloud` tab. It shares this section's
   /// keys, so "Add account" and the saved token never disagree.
   var cloudTokenSection: ((AccountProviderKeysStore) -> SettingsCloudNativeApiKeySection)? = nil
+  /// Fallback Cloud token flow when no computer is online or the connected host is older,
+  /// so "Add account" and the page's "Add token" button open the same flow.
+  var cloudTokenFallback: (() -> SettingsCloudProviderAccess)? = nil
   var onSummaryChange: ((String) -> Void)? = nil
   var onChanged: () -> Void = {}
 
   @SavedSetting(StreamerMode.key) private var streamerMode = false
-  @StateObject private var copilotStore = CopilotAccountsStore()
+  @StateObject private var copilotStore: CopilotAccountsStore
   @StateObject private var apiKeys = AccountProviderKeysStore()
   @State private var addOpen = false
   /// What was picked in the "Add account" sheet. It starts when that sheet is gone.
   @State private var pickedWay: CopilotAddWay?
   @State private var disconnectCandidate: CopilotGithubAccountSummary?
   @State private var keySheetMode: KeySheetMode?
+  @State private var cloudFallbackTokenOpen = false
   @State private var toast: ADEToastMessage?
+
+  init(
+    machineName: String,
+    machineKey: String?,
+    isCloudOverview: Bool,
+    isCloudComputer: Bool,
+    host: ProviderAccountsHost?,
+    machineOptions: [IntegrationMachineOption],
+    cloudTokenSection: ((AccountProviderKeysStore) -> SettingsCloudNativeApiKeySection)? = nil,
+    cloudTokenFallback: (() -> SettingsCloudProviderAccess)? = nil,
+    previewStore: CopilotAccountsStore? = nil,
+    onSummaryChange: ((String) -> Void)? = nil,
+    onChanged: @escaping () -> Void = {}
+  ) {
+    self.machineName = machineName
+    self.machineKey = machineKey
+    self.isCloudOverview = isCloudOverview
+    self.isCloudComputer = isCloudComputer
+    self.host = host
+    self.machineOptions = machineOptions
+    self.cloudTokenSection = cloudTokenSection
+    self.cloudTokenFallback = cloudTokenFallback
+    self.onSummaryChange = onSummaryChange
+    self.onChanged = onChanged
+    _copilotStore = StateObject(wrappedValue: previewStore ?? CopilotAccountsStore())
+  }
 
   private enum KeySheetMode: Identifiable {
     case add
@@ -2045,7 +2075,8 @@ struct CopilotAccountsSection: View {
   private var tokenBlocked: String? {
     if tokenSummary != nil { return nil }
     if isCloudComputer { return "Add a token on the \(Brand.cloudName) page. Every cloud computer shares it." }
-    guard let host else {
+    guard let host, !apiKeys.unsupported else {
+      if isCloudOverview, cloudTokenFallback != nil { return nil }
       return isCloudOverview
         ? "Connect one of your computers to add a token here."
         : "\(machineName) has to be online to add a token."
@@ -2063,7 +2094,11 @@ struct CopilotAccountsSection: View {
       // A second account needs a browser that isn't signed in to the first one.
       connect(ephemeral: !copilotStore.accounts.isEmpty)
     case .token:
-      keySheetMode = tokenSummary.map { .manage($0) } ?? .add
+      if host != nil, !apiKeys.unsupported {
+        keySheetMode = tokenSummary.map { .manage($0) } ?? .add
+      } else if cloudTokenFallback != nil {
+        cloudFallbackTokenOpen = true
+      }
     }
   }
 
@@ -2202,6 +2237,27 @@ struct CopilotAccountsSection: View {
             onChanged()
           }
         )
+      }
+    }
+    .sheet(isPresented: $cloudFallbackTokenOpen) {
+      if let cloudTokenFallback {
+        NavigationStack {
+          ScrollView {
+            cloudTokenFallback()
+              .padding(.horizontal, 16)
+              .padding(.top, 12)
+              .padding(.bottom, 32)
+          }
+          .background(ADEColor.pageBackground.ignoresSafeArea())
+          .navigationTitle("Copilot token")
+          .navigationBarTitleDisplayMode(.inline)
+          .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+              Button("Done") { cloudFallbackTokenOpen = false }
+            }
+          }
+        }
+        .presentationDetents([.medium, .large])
       }
     }
     .alert(
@@ -2422,7 +2478,7 @@ private struct CopilotAddAccountSheet: View {
           row(
             .github,
             title: "Sign in with GitHub",
-            tag: reusableLogin == nil ? "Recommended" : nil,
+            tag: reusableLogin == nil && signInBlocked == nil ? "Recommended" : nil,
             hint: "Uses your Copilot plan on all computers and \(Brand.cloudName).",
             symbol: "person.crop.circle.badge.plus",
             tint: .accent,

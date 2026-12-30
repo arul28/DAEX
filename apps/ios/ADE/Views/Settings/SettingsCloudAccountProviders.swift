@@ -463,7 +463,7 @@ struct SettingsProviderCloudComputers: View {
     let picked = groups.awake.first { $0.id == selected?.instance && $0.machineKey == selected?.machine }
     ADESettingsSection(
       "Cloud computers",
-      hint: isCopilot ? "Uses your GitHub accounts above automatically." : "Each has its own \(provider?.title ?? "Antigravity") sign-in.",
+      hint: isCopilot ? nil : "Each has its own \(provider?.title ?? "Antigravity") sign-in.",
       symbol: "cloud",
       tint: .violet,
       trailing: {
@@ -702,6 +702,7 @@ struct SettingsProviderCloudComputers: View {
 struct SettingsCloudProviderAccess: View {
   let syncService: SyncService
   let provider: CloudCatalogProvider
+  var startEditing: Bool = false
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
   @ObservedObject private var apiConnections = ApiConnectionsStore.shared
   @State private var signIns: CloudAccountSignIns?
@@ -750,6 +751,7 @@ struct SettingsCloudProviderAccess: View {
           signIn: keys?.signIns.first { $0.providers.contains(provider.provider) },
           vaultUnknown: signInsError != nil || keys == nil || keys?.unknown == true,
           carried: keys?.carried[provider.provider],
+          startEditing: startEditing,
           beginSave: beginSave,
           finishSave: finishSave
         )
@@ -830,15 +832,39 @@ private struct SettingsCloudProviderRow: View {
   let vaultUnknown: Bool
   /// Whether ADE desktop's sign-in reached ADE Cloud (a `desktop` provider); nil when unknown.
   let carried: Bool?
+  let startEditing: Bool
   let beginSave: () -> SettingsCloudKeySave
   let finishSave: (CloudAccountSignIns?, _ save: SettingsCloudKeySave) -> Void
   @Environment(\.openURL) private var openURL
-  @State private var editing = false
+  @State private var editing: Bool
   @State private var value = ""
   @State private var busy = false
   @State private var error: String?
   /// Dropped on save: the keyboard would hide the answer under the field.
   @FocusState private var fieldFocused: Bool
+
+  init(
+    syncService: SyncService,
+    provider: CloudCatalogProvider,
+    hasSharedConnection: Bool?,
+    signIn: CloudAccountSignIn?,
+    vaultUnknown: Bool,
+    carried: Bool?,
+    startEditing: Bool = false,
+    beginSave: @escaping () -> SettingsCloudKeySave,
+    finishSave: @escaping (CloudAccountSignIns?, _ save: SettingsCloudKeySave) -> Void
+  ) {
+    self.syncService = syncService
+    self.provider = provider
+    self.hasSharedConnection = hasSharedConnection
+    self.signIn = signIn
+    self.vaultUnknown = vaultUnknown
+    self.carried = carried
+    self.startEditing = startEditing
+    self.beginSave = beginSave
+    self.finishSave = finishSave
+    _editing = State(initialValue: startEditing)
+  }
 
   // Older catalogs still describe Claude as a pasted pass. Subscription
   // sign-in belongs to the computer even if the account reports a saved item.
@@ -853,6 +879,7 @@ private struct SettingsCloudProviderRow: View {
   private var saved: Bool { signIn?.saved == true }
   private var title: String {
     if provider.provider == "opencode" { return "OpenRouter" }
+    if isCopilot { return "Copilot token" }
     guard takesOptionalKey, let native = NativeApiKeyProvider(settingsProviderId: provider.provider) else { return provider.label }
     return signIn?.keyName ?? native.keyName
   }

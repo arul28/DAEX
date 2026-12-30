@@ -49,7 +49,7 @@ export function AddCopilotAccountDialog({ snapshot, keys, tokenBlocked, deviceWh
       icon: <GithubLogo size={18} weight="fill" />,
       name: "Sign in with GitHub",
       // A connected account is one click away, so it leads and this is the other way.
-      tag: reusable ? null : "Recommended",
+      tag: reusable || signInBlocked ? null : "Recommended",
       line: `Uses your Copilot plan on all computers and ${BRAND.CLOUD_NAME}.`,
       action: "Sign in",
       blocked: signInBlocked,
