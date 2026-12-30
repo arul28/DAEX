@@ -416,6 +416,26 @@ show first, but the machine is always asked behind it.
   `terminal_subscribe`, `project_catalog` / `project_switch_request`, and
   personal chats with `chatScope: "personal"`.
 
+## API keys on Home and in projects
+
+For account-wide Cloud key reads, `accountKeyHosts.ts` uses an existing
+connection. It keeps the computer that answered when possible, trying
+personal computers before awake Cloud computers on a fresh read. With
+no connected computer it asks the person to connect one. Reading settings
+never wakes a sleeping computer.
+
+The key editor binds changes to the account and computer that opened it.
+An account change hides the old key details. A change of computer can
+require reopening the sheet. A save already sent may finish on its original
+computer, but its completion cannot start sign-in for another account.
+Project-specific commands keep their project even when an account read
+can use another available project on the same computer.
+
+A failed sign-in refresh can leave computer names on screen. The picker
+waits for a confirmed directory read before offering keys that depend on
+a computer's sharing settings. A late reply from an earlier session or
+an older request cannot replace a newer result.
+
 <a id="ade-cloud-reads"></a>
 
 ## DAEX Cloud reads

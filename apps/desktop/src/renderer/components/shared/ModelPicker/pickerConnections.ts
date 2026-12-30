@@ -19,6 +19,7 @@ import {
 } from "../../../../shared/connectionPreferences";
 import { connectionSourceId, connectionSourceLabel, directConnectionReason } from "../../../../shared/connectionCompatibility";
 import { encodeConnectionRoute } from "../../../../shared/connectionRoute";
+import { sameNativeKey, type NativeKeySource } from "../../../../shared/nativeKeyLink";
 import type { NativeKeyProvider } from "../../../../shared/types/apiCredentials";
 import { DEFAULT_API_CREDENTIAL_ID, nativeKeyProvider } from "../../../../shared/types/apiCredentials";
 import { DAEX_CLOUD_WHERE_KEY, whereAllowsMachine } from "../../../../shared/whereScope";
@@ -40,6 +41,7 @@ export type PickerBlock = {
   reason: string;
   /** The label of the button that fixes it. No button without one. */
   actionLabel?: string;
+  retryMachineMetadata?: boolean;
 };
 
 export type PickerConnection = {
@@ -99,6 +101,8 @@ export type ModelPickerConnections = {
   harnesses: Partial<Record<ConnectionHarness, PickerHarness>>;
   /** Paid plan inventory for fresh picks only. Never replaces a key's saved model list. */
   consoleModels?: readonly ModelDescriptor[];
+  /** Account `/cloud/models` listing status for OpenCode Console (Zen/Go) plans. */
+  consoleCatalog?: { status: "loading" } | { status: "error"; reason: string; retry: () => void };
   /** What this draft or chat pays with now. Null: nothing explicit. */
   active: PickerActiveConnection | null;
   /** The chat already runs, so it keeps what pays for it now. */
@@ -110,6 +114,8 @@ export type ModelPickerConnections = {
   /** Machine lists can fail independently of saved connections. Only retry those lists. */
   openCodeAccountBlock?: PickerBlock;
   machineRead?: { status: "pending" } | { status: "partial"; retry: () => void };
+  /** Re-reads account machine metadata when `keptSeparate` could not be confirmed. */
+  retryKeptSeparate?: () => void;
   /** Work supplies this only when it can open a draft or a handoff confirmation. */
   onOpenCloudCli?: (model: ModelDescriptor, target: CloudCliTarget) => void;
   /**
@@ -171,13 +177,22 @@ export type PickerNativeKey = {
   keyVersion?: string;
 };
 
+/** Whether the target personal computer is marked "Keep this computer separate". */
+export type PickerKeptSeparateState = boolean | "loading" | "unknown";
+
 export type PickerConnectionInputs = {
   machineKey: string;
+  /** Personal computers only. DAEX Cloud is never kept separate. */
+  keptSeparate?: PickerKeptSeparateState;
+  /** Retries reading account machine metadata when `keptSeparate` is unknown. */
+  retryKeptSeparate?: () => void;
   /** A live remote reports null until its current handshake finishes. */
   supportsConnectionRoutes?: boolean | null;
   mode: "chat" | "cli";
   preferences: ConnectionPreferences;
   connections: readonly ApiConnection[];
+  /** Backing scopes for `nativeKeyRef` links from the account list. */
+  nativeKeySources?: readonly NativeKeySource[];
   /** An absent harness means its accounts are not read yet, not that it has none. */
   accounts: Partial<Record<ConnectionHarness, readonly PickerAccount[]>>;
   /** The one saved key of each provider as this target sees it. Absent: not read yet. */
@@ -281,6 +296,52 @@ function keyBlock(key: PickerNativeKey | undefined, label: string, cloud: boolea
   }
 }
 
+function machineScopeBlock(
+  row: ApiConnection,
+  machineKey: string,
+  cloud: boolean,
+  keptSeparate: PickerKeptSeparateState | undefined,
+  canRetryKeptSeparate: boolean,
+  nativeKeySources: readonly NativeKeySource[] | undefined,
+): PickerBlock | null {
+  const sourceWhere = row.nativeKeyRef && nativeKeySources !== undefined
+    ? nativeKeySources.find((entry) => sameNativeKey(entry.nativeKeyRef, row.nativeKeyRef))?.where ?? null
+    : undefined;
+  const allowed = (separate: boolean): boolean => {
+    if (!whereAllowsMachine(row.where, machineKey, cloud, separate)) return false;
+    if (sourceWhere === undefined) return true;
+    return sourceWhere !== null && whereAllowsMachine(sourceWhere, machineKey, cloud, separate);
+  };
+  if (!allowed(false)) {
+    return {
+      kind: "machine",
+      reason: `${row.name} isn’t available ${cloud ? `on ${BRAND.CLOUD_NAME}` : "on this computer"}.`,
+      actionLabel: "Open settings",
+    };
+  }
+  if (cloud) return null;
+  if (allowed(true)) return null;
+  if (keptSeparate === true) {
+    return {
+      kind: "machine",
+      reason: `${row.name} isn’t available on this computer.`,
+      actionLabel: "Open settings",
+    };
+  }
+  if (keptSeparate === "loading") {
+    return { kind: "checking", reason: "Checking whether this computer is kept separate…" };
+  }
+  if (keptSeparate === "unknown") {
+    return {
+      kind: "checking",
+      reason: "Couldn’t confirm whether this computer is kept separate.",
+      actionLabel: canRetryKeptSeparate ? "Try again" : "Open settings",
+      retryMachineMetadata: canRetryKeptSeparate,
+    };
+  }
+  return null;
+}
+
 export function buildPickerConnections(input: PickerConnectionInputs): ModelPickerConnections {
   const { machineKey, mode, preferences, connections, accounts, nativeKeys, active = null, existingChat = false } = input;
   const cloud = machineKey === DAEX_CLOUD_WHERE_KEY;
@@ -351,7 +412,12 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
             ...(account.isDefault ? { isDefaultAccount: true } : {}),
             ...(account.signedIn === false ? { needsSignIn: true } : {}),
             blocked: targetBlock ?? (existingChat && (active?.harness !== harness || active.id !== id) ? routeBlock : null)
-              ?? offBlock(id, account.label),
+              ?? offBlock(id, account.label)
+              ?? (account.signedIn === false ? {
+                kind: "missing",
+                reason: `${account.label} is signed out here. Sign in again or choose another account.`,
+                actionLabel: "Sign in",
+              } : null),
           };
         }),
       });
@@ -398,13 +464,16 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
         const consoleCheck: PickerBlock | null = row.openCodeConsole && (input.loading || input.error)
           ? { kind: "checking", reason: input.error ? "Couldn’t check your saved keys." : "Checking your saved keys…" }
           : null;
+        const whereBlock = machineScopeBlock(
+          row, machineKey, cloud, input.keptSeparate, Boolean(input.retryKeptSeparate), input.nativeKeySources,
+        );
         const blocked: PickerBlock | null = waiting ?? routeBlock ?? consoleCheck ?? (staleLink
           ? { kind: "rejected", reason: `The saved key behind ${row.name} changed or was removed. Remove this link in Settings, then add it again.`, actionLabel: "Open settings" }
-          : !whereAllowsMachine(row.where, machineKey, cloud)
-          ? { kind: "machine", reason: `${row.name} isn’t available ${cloud ? `on ${BRAND.CLOUD_NAME}` : "on this computer"}.`, actionLabel: "Open settings" }
+          : whereBlock?.kind === "machine"
+          ? whereBlock
           : unsupported
             ? { kind: "unsupported", reason: unsupported }
-            : offBlock(id, row.name, row.revision, row.openCodeConsole ? source : undefined));
+            : whereBlock ?? offBlock(id, row.name, row.revision, row.openCodeConsole ? source : undefined));
         const connection: PickerConnection = {
           ...newChatState(id), id, harness, source, sourceLabel, kind: "api",
           label: row.name,
@@ -421,31 +490,81 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
       }
     }
 
+    const defaultSelection = preferredConnection(preferences, target);
+    const activeForHarness = active?.harness === harness ? active : null;
+    const removedEntry = (
+      id: ConnectionId,
+      sourceId: string,
+      sourceLabel: string,
+      kind: PickerConnection["kind"],
+      sourceBlock: PickerBlock | null,
+    ): PickerConnection => {
+      const noun = id.startsWith("account:") ? "account" : "key";
+      return {
+        id, harness, source: sourceId, sourceLabel, kind,
+        label: `Removed ${noun}`,
+        blocked: sourceBlock ?? {
+          kind: "missing",
+          reason: `The ${noun} you chose for ${sourceLabel} is no longer here. Choose another one.`,
+          actionLabel: "Open settings",
+        },
+      };
+    };
     const preferred: Record<string, ConnectionSelection> = {};
     const listed = sources.map((source): PickerSource => {
-      const preference = preferredConnection(preferences, target, source.id);
-      const saved = preference && (source.kind === "account") === preference.id.startsWith("account:") ? preference : undefined;
-      // Keep a missing native key visible if it was the saved or active
+      const matchSource = (choice: ConnectionSelection | null | undefined) =>
+        choice && choice.source === source.id && (source.kind === "account") === choice.id.startsWith("account:") ? choice : undefined;
+      const saved = matchSource(preferredConnection(preferences, target, source.id));
+      const pinnedDefault = matchSource(defaultSelection);
+      const pinnedActive = matchSource(activeForHarness);
+      const pinnedIds = new Set<ConnectionId>();
+      if (pinnedActive) pinnedIds.add(pinnedActive.id);
+      if (saved) pinnedIds.add(saved.id);
+      if (pinnedDefault) pinnedIds.add(pinnedDefault.id);
+      // Keep a missing native key visible if it was the saved, default, or active
       // choice. Otherwise another key on its tab could appear selected.
-      const others = source.connections.filter((entry) => entry.blocked?.kind !== "missing"
-        || entry.id === saved?.id || (active?.harness === harness && entry.id === active.id));
+      // A signed-out account still exists and must keep its sign-in action.
+      const others = source.connections.filter((entry) =>
+        entry.kind !== "key" || entry.blocked?.kind !== "missing" || pinnedIds.has(entry.id));
       const kept = others.length > 0 ? others : source.connections;
-      if (!saved) return { ...source, connections: kept };
-      preferred[source.id] = saved;
+      if (saved ?? pinnedDefault) preferred[source.id] = (saved ?? pinnedDefault)!;
       const unread = waiting || input.loading || input.error || (source.kind === "account" && !accounts[harness]);
-      if (unread || source.connections.some((entry) => entry.id === saved.id)) return { ...source, connections: kept };
-      // The saved choice is gone. Show that, so the tab does not open on another payer without a word.
-      const noun = saved.id.startsWith("account:") ? "account" : "key";
-      return {
-        ...source,
-        connections: [...kept, {
-          id: saved.id, harness, source: source.id, sourceLabel: source.label, kind: source.kind,
-          label: `Removed ${noun}`,
-          blocked: source.blocked ?? { kind: "missing", reason: `The ${noun} you chose for ${source.label} is no longer here. Choose another one.` },
-        }],
-      };
+      if (unread || pinnedIds.size === 0) return { ...source, connections: kept };
+      // A saved, default, or active choice is gone. Show that, so the tab does not open on another payer without a word.
+      const missing: PickerConnection[] = [];
+      for (const id of pinnedIds) {
+        if (!kept.some((entry) => entry.id === id)) {
+          missing.push(removedEntry(id, source.id, source.label, source.kind, source.blocked));
+        }
+      }
+      return missing.length > 0 ? { ...source, connections: [...kept, ...missing] } : { ...source, connections: kept };
     });
-    const defaultSelection = preferredConnection(preferences, target);
+    const consolePlanIds = new Set<string>(CONSOLE_PLANS);
+    for (const pinned of [activeForHarness, defaultSelection]) {
+      if (!pinned) continue;
+      const isAccount = pinned.id.startsWith("account:");
+      const unread = waiting || input.loading || input.error || (isAccount && !accounts[harness]);
+      if (unread) continue;
+      // Console plans without any key already get their own `missingPlans` tab.
+      if (harness === "opencode" && !isAccount && consolePlanIds.has(pinned.source)) continue;
+      // Cloud does not run local OpenCode accounts.
+      if (harness === "opencode" && isAccount && cloud) continue;
+      const alreadyListed = listed.some((source) =>
+        (source.kind === "account") === isAccount
+        && (source.id === pinned.source
+          || (pinned.source.startsWith("custom:") && source.connections.some((entry) => entry.id === pinned.id))),
+      );
+      if (alreadyListed) continue;
+      const kind: PickerConnection["kind"] = isAccount ? "account" : pinned.id.startsWith("key:") ? "key" : "api";
+      const label = pinned.source.startsWith("custom:") ? (isAccount ? "Removed account" : "Removed key") : pinned.source;
+      listed.push({
+        id: pinned.source,
+        label,
+        kind,
+        blocked: null,
+        connections: [removedEntry(pinned.id, pinned.source, label, kind, waiting)],
+      });
+    }
     const missingPlans = harness === "opencode"
       ? CONSOLE_PLANS.filter((plan) => !listed.some((source) => source.id === plan)).map((plan): PickerSource => {
         const label = CONSOLE_PLAN_LABELS[plan];
@@ -471,8 +590,22 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
     ...(existingChat ? { existingChat } : {}),
     ...(input.loading ? { loading: true } : {}),
     ...(input.error ? { error: input.error } : {}),
+    ...(input.retryKeptSeparate ? { retryKeptSeparate: input.retryKeptSeparate } : {}),
     ...(input.onFix ? { onFix: input.onFix } : {}),
   };
+}
+
+/** Returns `picker.retryKeptSeparate` only when `choice` is blocked by an unconfirmed `keptSeparate` check matching `reason`. */
+export function pickerConnectionRetryKeptSeparate(
+  picker: ModelPickerConnections | undefined,
+  choice: Pick<PickerActiveConnection, "harness" | "source" | "id"> | null | undefined,
+  reason: string | null | undefined,
+): (() => void) | undefined {
+  if (!picker?.retryKeptSeparate || !choice || !reason) return undefined;
+  const sources = picker.harnesses[choice.harness]?.sources;
+  const source = sources?.find((item) => item.id === choice.source);
+  const block = source?.connections.find((row) => row.id === choice.id)?.blocked;
+  return block?.retryMachineMetadata && block.reason === reason ? picker.retryKeptSeparate : undefined;
 }
 
 /** Nothing in the source can start a chat, so its tab is dimmed. */
@@ -737,6 +870,7 @@ const ROW_BLOCK_LINES: Record<PickerBlockKind, string> = {
 };
 
 /** The short form of a block for a row. The full reason is in the notice above the list. */
-export function pickerRowBlockLine(block: PickerBlock, routeLabel: string | null): string {
-  return [routeLabel, ROW_BLOCK_LINES[block.kind]].filter(Boolean).join(" · ");
+export function pickerRowBlockLine(block: PickerBlock, routeLabel: string | null, needsSignIn = false): string {
+  const reason = block.kind === "missing" && needsSignIn ? "Signed out" : ROW_BLOCK_LINES[block.kind];
+  return [routeLabel, reason].filter(Boolean).join(" · ");
 }

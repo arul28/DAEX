@@ -17,6 +17,25 @@ func workPendingChatCreationCommandId(_ session: TerminalSessionSummary) -> Stri
   String(session.id.dropFirst(workPendingChatCreationIdPrefix.count))
 }
 
+/// The `status` of a pending row whose create may have run: it is never sent
+/// again by itself. `runtimeState` stays idle, so the row files as before.
+private let workUnconfirmedChatCreationStatus = "unconfirmed"
+
+func workIsUnconfirmedChatCreationSession(_ session: TerminalSessionSummary) -> Bool {
+  workIsPendingChatCreationSession(session) && session.status == workUnconfirmedChatCreationStatus
+}
+
+func workPendingChatCreationLabel(_ session: TerminalSessionSummary) -> String {
+  workIsUnconfirmedChatCreationSession(session) ? "Delivery unconfirmed" : "Pending sync"
+}
+
+/// The header of the section that holds both kinds of pending row.
+func workPendingChatCreationSectionLabel(_ sessions: [TerminalSessionSummary]) -> String {
+  let unconfirmed = sessions.filter(workIsUnconfirmedChatCreationSession).count
+  if unconfirmed == 0 { return "Pending sync" }
+  return unconfirmed == sessions.count ? "Delivery unconfirmed" : "Pending sync · Unconfirmed"
+}
+
 /// Strips composite fleet prefixes (`fleet|<machine>|<lane>` or fleet-marked
 /// project ids) so raw internal ids never appear in orphan headers or lane chips.
 func workSanitizedOrphanLaneLabel(_ name: String?, fallback laneId: String) -> String {
@@ -50,7 +69,8 @@ func workSanitizedOrphanLaneLabel(_ name: String?, fallback laneId: String) -> S
 /// spinner/timer) along with the user's saved prompt text/model/lane.
 func workPendingChatCreationOptimisticSession(
   _ creation: PendingChatCreation,
-  lane: LaneSummary?
+  lane: LaneSummary?,
+  unconfirmed: Bool = false
 ) -> TerminalSessionSummary {
   TerminalSessionSummary(
     id: workPendingChatCreationIdPrefix + creation.id,
@@ -63,7 +83,7 @@ func workPendingChatCreationOptimisticSession(
     goal: nil,
     toolType: toolTypeForProvider(creation.provider),
     title: creation.name,
-    status: "idle",
+    status: unconfirmed ? workUnconfirmedChatCreationStatus : "idle",
     startedAt: creation.queuedAt,
     endedAt: nil,
     exitCode: nil,

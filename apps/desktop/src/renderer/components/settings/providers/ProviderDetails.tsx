@@ -23,6 +23,8 @@ import { providerStatusFor } from "./descriptors";
 import { ComputerAccountSettings } from "./accounts/ComputerAccountSettings";
 import { HarnessKeysCard, isKeyCardHarness } from "./accounts/ConnectionRows";
 import { CLOUD_COMPUTER_PLACE, useKeyPlace } from "./keys/useAccountProviderKeys";
+import { useDesktopHomeWithoutProject } from "../../../lib/desktopHome";
+import { nativeModelsForProvider } from "../harnesses/harnessReach";
 import { useThisMachineKeyRead } from "../../../state/accountProjectListStore";
 import { CompactionSettings } from "./CompactionSettings";
 import { providerSupportsManualCompact } from "../../../../shared/contextCompaction";
@@ -71,18 +73,21 @@ function ModelsListBody({
   descriptor,
   ctx,
   models,
+  note = null,
   errorShown = false,
 }: {
   descriptor: ProviderDescriptor;
   ctx: ProvidersViewContext;
   /** `descriptor.models(ctx)`, computed once by the page. */
   models: ReturnType<ProviderDescriptor["models"]>;
+  /** What the page says about this list; the provider's own note otherwise. */
+  note?: string | null;
   /** The page's banner already has the provider's error. */
   errorShown?: boolean;
 }) {
   const [query, setQuery] = useState("");
   const status = providerStatusFor(descriptor, ctx);
-  const modelsNote = descriptor.modelsNote?.(ctx) ?? null;
+  const modelsNote = note ?? descriptor.modelsNote?.(ctx) ?? null;
   // The star's column, only in a list that has one: else the names line up with the search field.
   const hasDefault = models.some((model) => model.isDefault);
   const filtered = useMemo(() => {
@@ -147,6 +152,9 @@ function ModelsListBody({
     </div>
   );
 }
+
+/** Over the built-in list a saved key gets: the provider did not report it. */
+const KEY_MODELS_NOTE = `${BRAND.NAME}'s built-in list for your API key. Your key may not include every model.`;
 
 const CHECK_WORDS: Record<AiProviderSignInCheck["state"], { label: string; tone: "connected" | "sign-in" | "unknown" }> = {
   "signed-in": { label: SIGNED_IN_LABEL, tone: "connected" },
@@ -488,7 +496,15 @@ export function ProviderDetailsBody({
     void loadAcpDiagnostics(acpProvider);
   }, [acpLoaded, acpProvider, loadAcpDiagnostics]);
 
-  const models = useMemo(() => descriptor.models(ctx), [descriptor, ctx]);
+  const reportedModels = useMemo(() => descriptor.models(ctx), [descriptor, ctx]);
+  // The status lists Claude's and Codex's models only for a login. On Home a
+  // saved key alone gets the built-in list, which asks no agent.
+  const onHome = useDesktopHomeWithoutProject();
+  const listsKeyModels = onHome && isThisMachine && multiAccountProvider != null && machineAccounts?.savedKeyUsable === true
+    && ctx.status != null && status.state !== "disabled" && reportedModels.length === 0;
+  const models = useMemo(() => (listsKeyModels && multiAccountProvider
+    ? nativeModelsForProvider(multiAccountProvider, null).map((model) => ({ id: model.registryId, label: model.label }))
+    : reportedModels), [listsKeyModels, multiAccountProvider, reportedModels]);
 
   // This computer in the page's list of computers.
   const scopeComputer = page ? scopeComputerIn(page.signIns.computers, machineId, isThisMachine) : null;
@@ -504,7 +520,7 @@ export function ProviderDetailsBody({
   const where = page?.where ? { ...page.where, computerId: here } : null;
   // Not set up on this computer, but on another one: its models are there.
   const notHere = status.state === "sign-in" || status.state === "unknown" || status.state === "not-installed";
-  const modelComputers = notHere && where
+  const modelComputers = notHere && !listsKeyModels && where
     ? ownComputersOf(providerWhere(where, where.computers).computers).filter((computer) => computer.id !== here)
     : [];
 
@@ -652,7 +668,7 @@ export function ProviderDetailsBody({
             <div className="kit-card-body">
               {modelComputers.length
                 ? <ModelsElsewhere label={descriptor.label} machineWords={machineWords} computers={modelComputers} />
-                : <ModelsListBody descriptor={descriptor} ctx={ctx} models={models} errorShown={problem !== null} />}
+                : <ModelsListBody descriptor={descriptor} ctx={ctx} models={models} note={listsKeyModels ? KEY_MODELS_NOTE : null} errorShown={problem !== null} />}
             </div>
           </section>
 

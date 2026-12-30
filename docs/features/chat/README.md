@@ -2199,6 +2199,12 @@ whose copy is gone leaves the list).
   transcript back. They go when the chat leaves the list or after 30 days
   (`DELETED_CHAT_FILES_KEEP_DAYS`, the same window as a deleted lane;
   `pruneKeptChatFiles` runs from the lane lifecycle scan).
+- Copilot and OpenCode keep connection IDs and key revisions in the deleted
+  row's `cli_json`. Reopen checks the retained chat record first and falls
+  back to the row if needed. When neither identifies the original connection,
+  Copilot leaves the chat in Recently deleted. OpenCode can show the history
+  but requires a new choice before a paid send. Free and local models remain
+  available. An older row can lose its only record after the 30-day window.
 - **Reopen** goes through the external-session import (same lane continues;
   another lane is a copy). **Remove from list** is user-only
   (`chat.removeDeletedChats`).

@@ -42,10 +42,12 @@ export type AccountVaultBridgeOptions = {
   getRootPath: () => string | null;
   /**
    * With no booted project, ask the brain's `accountVault.call` instead of
-   * answering unavailable. It opens the ADE Cloud and MCP registry items
-   * through a local desktop connection.
+   * answering unavailable. It opens only the items Settings uses, through a
+   * local desktop connection (`desktopMachineVaultService`).
    */
   machineFallback?: boolean;
+  /** What `list` asks `accountVault.call` for, when not the caller's scope. */
+  machineListScope?: string;
   logger?: { debug?(message: string, meta?: Record<string, unknown>): void };
 };
 
@@ -105,6 +107,7 @@ export function createAccountVaultBridge(options: AccountVaultBridgeOptions) {
     getPool: options.getPool,
     getRootPath: options.getRootPath,
     ...(options.machineFallback ? { machineMethod: "accountVault.call" } : {}),
+    ...(options.machineListScope ? { machineListScope: options.machineListScope } : {}),
     logger: options.logger,
     decodeRow: toItem,
     rejectedMessage: ACCOUNT_VAULT_REJECTED_MESSAGE,
@@ -175,11 +178,13 @@ export function createAccountVaultBridge(options: AccountVaultBridgeOptions) {
     async setWhere(
       items: ReadonlyArray<AccountVaultWhereItemRef>,
       change: AccountVaultWhereChange,
+      options?: Pick<AccountVaultWriteOptions, "expectedAccountUserId">,
     ): Promise<AccountVaultResult<AccountVaultWhereAnswer>> {
       return await bridge.call(
         "setWhere",
         [items, change],
         (raw) => (raw === "ok" || raw === "unsupported" || raw === "stale" || raw === "unavailable" ? raw : "unavailable"),
+        options,
       );
     },
   };

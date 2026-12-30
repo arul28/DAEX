@@ -4,6 +4,7 @@ import {
   apiConnectionPrefix, connectionPreferencesVaultKey, OPENCODE_API_CONNECTION_PROVIDER_PREFIX,
   isOpenCodeApiConnectionProviderId, openCodeConsoleModelSource,
 } from "../../../shared/apiConnections";
+import { needsCloudConsoleKey } from "../../../shared/cloudConnectionRoute";
 import { isFreeModelId } from "../../../shared/freeModels";
 import {
   emptyConnectionPreferences, isConnectionEnabled, isConnectionHarness, isConnectionId, parseConnectionPreferences,
@@ -315,7 +316,7 @@ export async function assertNewSessionConnection(
     return () => {};
   }
   if (harness === "opencode" && !choice && !input.presetId && !input.credentialId
-    && model && openCodeConsoleModelSource(model)) {
+    && needsCloudConsoleKey(harness, model)) {
     throw new AdeExpectedError("Choose the OpenCode Console plan and key for this model.", "user");
   }
   // A bare Claude chat must see this computer's preferences before Smart
@@ -340,9 +341,13 @@ export async function assertNewSessionConnection(
   const selection = implicit && snapshot ? preferredConnection(snapshot.preferences, snapshot.target) : undefined;
   // A Cloud Settings pick was made against this exact target default. If
   // the person cleared or replaced it, the launch is no longer current.
+  // With no default, the key's own "use for Cloud chats" setting can apply.
+  // The recheck below reads that setting, the revision and the endpoint.
+  // A cleared default stays in the preferred list, so it can't pass as unset.
   if (implicit && input.mode === "chat" && input.cloudKeyVersion !== undefined
-    && (!isAdeCloudComputer() || !vendor || !selection || selection.id !== id
-      || selection.keyVersion !== input.cloudKeyVersion || input.keyVersion !== input.cloudKeyVersion)) {
+    && (!isAdeCloudComputer() || !vendor || !snapshot || input.keyVersion !== input.cloudKeyVersion
+      || (selection ? selection.id !== id || selection.keyVersion !== input.cloudKeyVersion
+        : preferredConnection(snapshot.preferences, snapshot.target, vendor)))) {
     throw new AdeExpectedError("The default Cloud key changed. Choose a connection again.", "user");
   }
   if (pick) {
@@ -409,6 +414,7 @@ export async function assertNewSessionConnection(
     if (id?.startsWith("account:") && isProviderInstanceProvider(harness) && !input.presetId) {
       const { instance, fellBack } = resolveHarnessAccount(harness, input.instanceId);
       if (fellBack || instance.ownLoginRemoved || `account:${instance.id}` !== id
+        || (input.mode === "chat" && instance.loginBroken)
         || (selection && !providerAccountCanTakeChats(instance))) {
         throw new AdeExpectedError("The selected account is no longer available here. Choose an account before starting this session.", "user");
       }

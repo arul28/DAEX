@@ -4,7 +4,7 @@ import { encodeMentionConnection } from "../../desktop/src/shared/mentionConnect
 import { connectionPreferencesVaultKey, OPEN_CODE_CONSOLE_BASE_URL } from "../../desktop/src/shared/apiConnections";
 import { encodeOpenCodeRegistryId } from "../../desktop/src/shared/opencodeProviders";
 import { hasSavedCloudSignInKey } from "../src/cloud/accountSignIns";
-import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_RETRY, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, type CloudLaunchRecord } from "../src/cloud/contract";
+import { CLOUD_CLI_CLAIM_HEADER, CLOUD_LAUNCH_SIGN_IN_INTERRUPTED, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_RETRY, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, type CloudLaunchRecord } from "../src/cloud/contract";
 import { SIGN_IN_ENDED_FREE_NOTE } from "../src/cloud/signInWait";
 import { failUnjoinedLaunches } from "../src/cloud/launches";
 import { createCloudProvider } from "../src/cloud/provider";
@@ -366,7 +366,7 @@ describe("Claude CLI launch sign-in", () => {
     }
   });
 
-  it.each(["host", "sweep", "legacy", "start-failed"] as const)("only the retained computer can claim an unstarted subscription CLI once after timeout (%s)", async how => {
+  it.each(["host", "sweep", "legacy", "start-failed", "lost-reply"] as const)("only the retained computer can claim an unstarted subscription CLI once after sign-in stops (%s)", async how => {
     const instanceId = "madenew12345";
     const machineKey = "machine-1";
     const headers = { "x-ade-instance": instanceId, "x-ade-machine-key": machineKey };
@@ -379,10 +379,10 @@ describe("Claude CLI launch sign-in", () => {
       state: "waiting_for_sign_in", stages: [...stages, { id: "sign_in", status: "running", detail: "Claude" }],
       signIn: { provider: "claude", kind: "terminal", providerInstanceId: "claude-2", expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
     })).status).toBe(200);
-    clock += CLOUD_SIGN_IN_WAIT_MS + CLOUD_SIGN_IN_END_GRACE_MS + MINUTE;
-    const timeout = { state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, stages };
+    clock += how === "lost-reply" ? 2 * MINUTE : CLOUD_SIGN_IN_WAIT_MS + CLOUD_SIGN_IN_END_GRACE_MS + MINUTE;
+    const stoppedSignIn = { state: "failed", error: how === "lost-reply" ? CLOUD_LAUNCH_SIGN_IN_INTERRUPTED : CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, stages };
     if (how === "sweep") await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
-    else expect((await harness.send(OWNER, "PUT", path + "/stages", timeout)).status).toBe(200);
+    else expect((await harness.send(OWNER, "PUT", path + "/stages", stoppedSignIn)).status).toBe(200);
     if (how === "legacy") {
       harness.exec("update cloud_launches set error = ?, request_json = json_remove(request_json, '$._cliSignInAccount') where launch_id = ?", LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, id);
     }
@@ -401,7 +401,7 @@ describe("Claude CLI launch sign-in", () => {
       .toMatchObject({ launches: [{ launchId: id, retainedCliSignIn, machineKey }] });
     expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...request, retry: true })).status).toBe(409);
     const args = { instanceId, laneId: request.lane.id, expectedUpdatedAt: stopped.updatedAt, expectedProjectOrigin: stopped.projectOrigin };
-    const claim = (override = {}, who = headers) => harness.send(OWNER, "POST", path + "/resume-cli-sign-in?direct_connections=1", { ...args, ...override }, who);
+    const claim = (override = {}, who: Record<string, string> = headers) => harness.send(OWNER, "POST", path + "/resume-cli-sign-in?direct_connections=1", { ...args, ...override }, who);
     expect((await claim({}, { ...headers, "x-ade-machine-key": "other" })).status).toBe(409);
     expect((await claim({ expectedProjectOrigin: "github.com/acme/stale" })).status).toBe(409);
     expect((await claim({ laneId: id })).status).toBe(409);
@@ -412,12 +412,28 @@ describe("Claude CLI launch sign-in", () => {
     expect((await claim()).status).toBe(409);
     harness.exec("update cloud_computers set status = 'running' where instance_id = ?", instanceId);
     clock += MINUTE;
-    const replies = await Promise.all([claim(), claim()]);
+    const ids = [crypto.randomUUID(), crypto.randomUUID()];
+    const replies = await Promise.all(ids.map(claimId => claim({}, how === "lost-reply" ? { ...headers, [CLOUD_CLI_CLAIM_HEADER]: claimId } : headers)));
     expect(replies.map(reply => reply.status).sort()).toEqual([200, 409]);
     const resumed = await replies.find(reply => reply.ok)!.json() as CloudLaunchRecord;
     expect(resumed).toMatchObject({ state: "running", launchId: id, instanceId, projectOrigin: stopped.projectOrigin, request: stopped.request, cliSignInResumedAt: clock });
     expect(resumed.retainedCliSignIn).toBeUndefined();
-    expect((await harness.send(OWNER, "PUT", path + "/stages", timeout, headers)).status).toBe(409);
+    if (how === "lost-reply") {
+      const winner = replies.findIndex(reply => reply.ok);
+      const report = (cliSignInClaimId: string) => harness.send(OWNER, "PUT", path + "/stages", {
+        state: "failed", laneId: args.laneId, error: "No reply", stages: [{ id: "agent", status: "failed" }],
+        cliSignInResumedAt: 0, cliSignInClaimId,
+      }, headers);
+      expect(JSON.stringify(resumed)).not.toContain(ids[winner]);
+      expect((await report(ids[1 - winner]!)).status).toBe(409);
+      expect((await read()).state).toBe("running");
+      expect((await report(ids[winner]!)).status).toBe(200);
+      expect(await read()).toMatchObject({ state: "failed", sessionId: null });
+      expect(harness.row("select state from cloud_launch_messages where launch_id = ? and seq = 1", id)).toEqual({ state: "failed" });
+      expect((await claim()).status).toBe(409);
+      return;
+    }
+    expect((await harness.send(OWNER, "PUT", path + "/stages", stoppedSignIn, headers)).status).toBe(409);
     const running = { state: "running", stages: [{ id: "agent", status: "running" }], cliSignInResumedAt: clock };
     expect((await harness.send(OWNER, "PUT", path + "/stages", running, headers)).status).toBe(200);
     if (how === "start-failed") {

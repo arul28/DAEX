@@ -106,6 +106,8 @@ function subscribe(listener: () => void): () => void {
 
 const read = () => state;
 
+const retryCatalog = () => void load();
+
 export function useCloudModelCatalog(enabled: boolean): CatalogState & { retry: () => void } {
   const snapshot = useSyncExternalStore(subscribe, read, read);
   const dropEpoch = useAccountOwnedDropEpoch();
@@ -114,7 +116,7 @@ export function useCloudModelCatalog(enabled: boolean): CatalogState & { retry: 
     // re-fetch so mounted panels (e.g. AccountCloudProvidersPanel) recover.
     if (enabled && !state.catalog && !state.loading) void load();
   }, [dropEpoch, enabled]);
-  return { ...snapshot, retry: () => void load() };
+  return { ...snapshot, retry: retryCatalog };
 }
 
 const LAST_MODEL_KEY_BASE = "ade.cloudChat.lastModel.v1";

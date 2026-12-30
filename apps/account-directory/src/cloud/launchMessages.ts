@@ -115,9 +115,14 @@ export function firstMessageDeliveredStatement(env: CloudEnv, launchId: string, 
 }
 
 /** A launch that ended before its chat existed: what is still queued is failed with its reason. */
-export function failQueuedMessagesStatement(env: CloudEnv, launchId: string, error: string, now: number): D1PreparedStatement {
-  return env.DB.prepare("update cloud_launch_messages set state = 'failed', error = ?, updated_at = ? where launch_id = ? and state = 'queued'")
-    .bind(error, now, launchId);
+export function failQueuedMessagesStatement(
+  env: CloudEnv, launchId: string, error: string, now: number, guard?: "afterLaunchUpdate",
+): D1PreparedStatement {
+  // In a batch, a stale failure report must not consume the winning attempt's prompt.
+  return env.DB.prepare(`
+    update cloud_launch_messages set state = 'failed', error = ?, updated_at = ?
+    where launch_id = ? and state = 'queued'${guard ? " and changes() = 1" : ""}
+  `).bind(error, now, launchId);
 }
 
 /**

@@ -21,6 +21,7 @@ import { crossMachineDestinationSessionId } from "../../../shared/deterministicC
 import {
   crossMachineMoveRelation,
   crossMachinePreflightRoute,
+  assertNoOpenCodeSignInMove,
   decodeCrossMachineLaneImportResult,
   isCrossMachineHandoffActive,
 } from "../../../shared/crossMachineHandoff";
@@ -60,6 +61,9 @@ import { errorMessage } from "../../../shared/runtimeErrors";
 export type CrossMachineBatchChat = {
   presetId?: string | null;
   credentialId?: string | null;
+  connectionKeyVersion?: string;
+  githubUserId?: number;
+  openCodeSelection?: CrossMachineHandoffSource["openCodeSelection"];
   instanceId?: string | null;
   inheritedUnattended?: true;
   sessionId: string;
@@ -500,6 +504,8 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
     // moves as a new chat (prepare omits the return), so it is no return here.
     const returnRefusedThere = (sessionId: string): boolean =>
       moves.readPersisted(sessionId)?.record.returnRefused?.machineKey === machine.machineKey;
+    // Before any chat's check can set up the repository there.
+    for (const chat of orderedChats) if (!chat.cliToolType) assertNoOpenCodeSignInMove(chat);
     for (const chat of orderedChats) {
       const origin = chat.crossMachineOrigin?.machineKey === machine.machineKey && !returnRefusedThere(chat.sessionId)
         ? chat.crossMachineOrigin

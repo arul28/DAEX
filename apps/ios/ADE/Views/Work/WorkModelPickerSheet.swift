@@ -966,6 +966,9 @@ struct WorkModelPickerSheet: View {
         picker.load(syncService: syncService)
       }
     }
+    .task {
+      await payers.refreshMachineMetadata(using: syncService, force: false)
+    }
     .task(id: consoleScope) {
       loadedConsoleScope = nil
       guard let scope = consoleScope else { return }
@@ -1011,7 +1014,13 @@ struct WorkModelPickerSheet: View {
     .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
     // The account's ADE Free Models answer (a consent, a country) and the computer's version move their rows.
     .onChange(of: offeredAdeFree) { _, _ in rescopeCatalog() }
-    .onChange(of: payers.place) { _, _ in
+    .onChange(of: AccountService.shared.identity?.userId) { _, _ in
+      shownPayers = [:]
+      needsLivePayer = false
+      pendingCloudKey = nil
+    }
+    .onChange(of: payers.place) { before, after in
+      if let before, let after, before.sameDestination(as: after) { return }
       shownPayers = [:]
       needsLivePayer = false
     }
@@ -1368,10 +1377,24 @@ struct WorkModelPickerSheet: View {
       let saved = page.defaultSelection?.source == source.id ? page.defaultSelection : nil
       if let choice = looked ?? current ?? page.preferred[source.id] ?? saved {
         return source.options.first { choice.matches($0.selection) }
+          ?? source.options.first { $0.block?.kind == .missing && $0.selection.id == choice.id }
       }
       return source.options.count == 1 ? source.options.first : nil
     }
-    return source.options.first { $0.selection.id == looked?.id } ?? page.opening(source, active: active)
+    if let looked {
+      if let match = source.options.first(where: { $0.selection.id == looked.id }) { return page.checked(looked, match) }
+      let optionKind: WorkPayerOption.Kind = looked.id.hasPrefix("account:") ? .account : looked.id.hasPrefix("api:") ? .api : .key
+      let noun = optionKind == .account ? "account" : "key"
+      return WorkPayerOption(
+        harness: page.harness, kind: optionKind, selection: looked, sourceLabel: source.label,
+        label: "Removed \(noun)",
+        block: WorkPayerBlock(
+          kind: .missing,
+          reason: "The \(noun) you chose for \(source.label) is no longer here. Choose another one."
+        )
+      )
+    }
+    return page.opening(source, active: active)
   }
 
   private func allowedConsoleModel(_ model: WorkModelOption) -> Bool {
@@ -1571,8 +1594,11 @@ struct WorkModelPickerSheet: View {
   }
 
   /// An open chat's computer can leave its key's version out: the key still marks its row.
+  /// When a version is present, a rotated key must not read as the active one.
   private func runs(_ active: ConnectionSelection, _ shown: ConnectionSelection) -> Bool {
-    payers.openChat == nil ? active.matches(shown) : active.id == shown.id && active.source == shown.source
+    if active.matches(shown) { return true }
+    return payers.openChat != nil && active.keyVersion == nil
+      && active.id == shown.id && active.source == shown.source
   }
 
   /// A missing listing is not a sign-in failure. Never suggest logging in
@@ -1580,14 +1606,15 @@ struct WorkModelPickerSheet: View {
   private var consoleEmpty: AnyView? {
     guard let source = shownPayerSource, source.options.contains(where: { $0.api?.openCodeConsole == true }) else { return nil }
     let checking = payers.reading || (consoleScope != nil && loadedConsoleScope != consoleScope)
+    let missing = shownPayer == nil || shownPayer?.block?.kind == .missing
     let message: String
-    if shownPayer == nil { message = "Choose a key to see its models." }
+    if missing { message = "Choose a key to see its models." }
     else if checking { message = "Checking OpenCode models…" }
     else if !consoleInventory.hasListing { message = "Couldn’t check OpenCode models." }
     else { message = "No saved models listed for this plan." }
     return AnyView(VStack(spacing: 8) {
       Text(message).font(.callout).multilineTextAlignment(.center)
-      if !checking, shownPayer != nil {
+      if !checking, !missing {
         Button("Retry") { consoleRetryNonce &+= 1 }
       }
     }.padding().frame(maxWidth: .infinity, maxHeight: .infinity))
@@ -1602,6 +1629,9 @@ struct WorkModelPickerSheet: View {
         onShow: { shownPayers["\(page.harness.rawValue)|\(source.id)"] = $0.selection },
         onShowKey: page.sources.first { $0.kind == .key }.map { key in
           (label: "Show \(key.label)", action: { selectedProviderTabKey = Self.payerTab(key.id) })
+        },
+        onRetryMachineMetadata: {
+          Task { await payers.refreshMachineMetadata(using: syncService, force: true) }
         },
         onSettings: {
           let sync = syncService
@@ -2431,6 +2461,7 @@ private struct WorkPayerBar: View {
   let onShow: (WorkPayerOption) -> Void
   /// For a plan that needs a key in Cloud chat: opens the key's tab, and picks nothing.
   let onShowKey: (label: String, action: () -> Void)?
+  var onRetryMachineMetadata: (() -> Void)? = nil
   let onSettings: () -> Void
 
   private var block: WorkPayerBlock? { shown?.block ?? (shown == nil ? source.block : nil) }
@@ -2439,7 +2470,9 @@ private struct WorkPayerBar: View {
     VStack(alignment: .leading, spacing: 6) {
       if let shown, source.options.count > 1 || shown.kind != .account || shown.label != source.label {
         HStack(spacing: 8) {
-          if source.options.count > 1 { menu(shown) } else { name(shown) }
+          let canSwitch = source.options.count > 1
+            || (!source.options.isEmpty && !source.options.contains { $0.selection == shown.selection })
+          if canSwitch { menu(shown) } else { name(shown) }
           Spacer(minLength: 4)
           if shown.kind != .account, shown.block == nil {
             Text(shown.api?.openCodeConsole == true ? "Access unverified" : "Billed to this key")
@@ -2458,6 +2491,8 @@ private struct WorkPayerBar: View {
             .fixedSize(horizontal: false, vertical: true)
           if block.kind == .mode || block.kind == .cliOnly, let onShowKey {
             action(onShowKey.label, onShowKey.action)
+          } else if block.retriesMachineMetadata, let onRetryMachineMetadata {
+            action(block.actionLabel ?? "Try again", onRetryMachineMetadata)
           } else if let label = block.actionLabel {
             action(label, onSettings)
           }
@@ -2478,7 +2513,7 @@ private struct WorkPayerBar: View {
             Text(option.label)
             if let line = option.block?.note ?? option.detail { Text(line) }
           } icon: {
-            if option.id == shown?.id { Image(systemName: "checkmark") }
+            if option.selection == shown?.selection { Image(systemName: "checkmark") }
           }
         }
       }
@@ -2801,7 +2836,8 @@ struct ModelPickerContentPane: View {
 
   private var terminalLoginBannerProvider: String? {
     // A key or another payer's page needs no sign-in.
-    guard onClaudeLogin != nil, models.first?.payer.map({ $0.kind == .account && $0.stop == nil }) ?? true else { return nil }
+    guard onClaudeLogin != nil,
+          models.first?.payer.map({ $0.kind == .account && ($0.stop == nil || $0.block?.kind == .missing) }) ?? true else { return nil }
     if case .providerGroup(let key, _) = selection {
       let family = providerFamilyKey(key)
       guard family == "claude" || family == "codex" else { return nil }
@@ -3416,7 +3452,7 @@ struct ModelPickerListRow: View {
 
   private var rowTerminalLoginProvider: String? {
     let family = providerFamilyKey(rowRuntimeProvider ?? model.provider)
-    guard model.payer.map({ $0.kind == .account && $0.stop == nil }) ?? true else { return nil }
+    guard model.payer.map({ $0.kind == .account && ($0.stop == nil || $0.block?.kind == .missing) }) ?? true else { return nil }
     return !model.isAvailable && (family == "claude" || family == "codex") && onClaudeLogin != nil ? family : nil
   }
 

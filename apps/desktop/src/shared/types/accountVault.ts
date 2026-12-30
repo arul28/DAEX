@@ -53,6 +53,13 @@ export function isAccountVaultItemUploaded(item: Pick<AccountVaultItem, "revisio
  */
 export const ACCOUNT_VAULT_NO_REVISION = "absent";
 
+/**
+ * The scope that `accountVault.call` accepts to list only the native provider
+ * keys and their settings, without values. It is not a stored scope. An older
+ * brain refuses it, so its shorter list never reads as "no keys".
+ */
+export const ACCOUNT_VAULT_PROVIDER_KEYS_LIST = "native-provider-keys";
+
 /** Every account-vault call answers with a value or an ordinary failure result. */
 export type AccountVaultResult<T> = AccountStoreResult<T>;
 

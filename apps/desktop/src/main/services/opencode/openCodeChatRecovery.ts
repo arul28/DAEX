@@ -1,6 +1,6 @@
 import type { OpenCodeRecovery, OpenCodeReconnect } from "../../../shared/types/chat";
 import { modelOnlyRunsInOpenCode } from "../../../shared/harnessRoutes";
-import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId, getModelById, resolveOpenCodeFastEffortSelection } from "../../../shared/modelRegistry";
+import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId, FREE_MODEL_FALLBACK_DEFAULT_ID, getDefaultModelDescriptor, getModelById, resolveOpenCodeFastEffortSelection } from "../../../shared/modelRegistry";
 import { isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
 import { openCodeLaunchPin, persistedOpenCodePin, type OpenCodeLaunchPin } from "./openCodeLaunchBinding";
 
@@ -34,6 +34,22 @@ export function openCodeChatRecovery(
     ...(connected ? { selectionId: choice.id, keyVersion: choice.keyVersion } : {}),
     ...(connected && pin.openCodeReconnectedAt ? { reconnectedAt: pin.openCodeReconnectedAt } : {}),
   };
+}
+
+/** The model of a saved chat that the current model list does not resolve. The
+ * list can still be empty after a restart, so a saved name stays the same
+ * model. Only a chat with no saved model gets a default, and it has no payer. */
+export function restoredOpenCodeModelId(
+  saved: { model?: string | null; presetId?: string | null; credentialId?: string | null } | null | undefined,
+): string | undefined {
+  // A preset or key supplies its own model at launch. This row is a placeholder.
+  if (saved?.presetId || saved?.credentialId) return getDefaultModelDescriptor("opencode")?.id;
+  const model = saved?.model?.trim();
+  if (!model) return FREE_MODEL_FALLBACK_DEFAULT_ID;
+  if (decodeOpenCodeRegistryId(model)) return model;
+  const slash = model.indexOf("/");
+  return slash > 0 && slash < model.length - 1
+    ? encodeOpenCodeRegistryId(model.slice(0, slash), model.slice(slash + 1)) : undefined;
 }
 
 /** Local IPC and remote clients must both confirm the same chat, model and

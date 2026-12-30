@@ -40,6 +40,7 @@ import {
   CLOUD_COMPUTER_FEATURES,
   CLOUD_CONNECTION_FEATURE,
   CLOUD_COMPUTER_FEATURES_HEADER,
+  CLOUD_CLI_CLAIM_HEADER,
   CLOUD_INSTANCE_HEADER,
   CLOUD_KNOWN_FREE_MODELS_QUERY,
   CLOUD_MODELS_FREE_QUERY,
@@ -342,9 +343,12 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     const startedAt = Date.now();
     // The connection or the server's time, not a defect: marked so Sentry keeps it as a log, not an issue.
     const outOfTime = () => markExpected(new CloudApiError(`${BRAND.CLOUD_NAME} did not answer in time. Try again.`, "timeout", 0), "network");
-    // Every call says this build knows Pricing v3 (`cloudClientHeaders`): the server
-    // treats a call without it as an older build (no `pricing`, the old ad rules).
-    const headers: Record<string, string> = { accept: "application/json", ...cloudClientHeaders(), ...init.headers };
+    // Only Cloud routes negotiate pricing. Account routes have separate CORS policies.
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      ...(path.startsWith("/cloud/") ? cloudClientHeaders() : {}),
+      ...init.headers,
+    };
     const requestUrl = `${base}${path}`;
     const conditionalRead = Boolean(init.conditional && method === "GET" && !init.rawResponse);
     let conditionalSubject: string | null = null;
@@ -1052,9 +1056,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     reportLaunchStages: (launchId: string, update: CloudLaunchStagesUpdate) =>
       request<CloudLaunchRecord>("PUT", `${launchPath(launchId)}/stages`, { body: update }),
     /** The original computer claims the unstarted CLI once, after checking its own sign-in. */
-    resumeCloudCliSignIn: (launchId: string, args: { instanceId: string; laneId: string; expectedUpdatedAt: number; expectedProjectOrigin: CloudLaunchRecord["projectOrigin"] }) =>
+    resumeCloudCliSignIn: (launchId: string, { claimId, ...args }: { claimId: string; instanceId: string; laneId: string; expectedUpdatedAt: number; expectedProjectOrigin: CloudLaunchRecord["projectOrigin"] }) =>
       request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/resume-cli-sign-in`), {
-        body: args, headers: { [CLOUD_INSTANCE_HEADER]: args.instanceId },
+        body: args, headers: { [CLOUD_INSTANCE_HEADER]: args.instanceId, [CLOUD_CLI_CLAIM_HEADER]: claimId },
       }),
     /** From the computer: takes one queued message to send it (409 `message_taken` once another claim has it). */
     claimLaunchMessage: (launchId: string, messageId: string, claimId: string) =>

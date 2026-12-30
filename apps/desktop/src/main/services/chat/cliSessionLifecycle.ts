@@ -397,7 +397,8 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     // and revision in the PTY immediately before spawning.
     const restoringCli = args.localReopen && metadata?.provider === provider && Boolean(
       isConnectionRoute(presetId) || openCodeSelection || connectionKeyVersion
-      || (instanceId && !presetId && !credentialId),
+      || (instanceId && !presetId && !credentialId)
+      || launch.githubUserId,
     );
     const toolType = (isTrackedAgentCliToolType(args.snapshot.toolType as TerminalToolType)
       ? args.snapshot.toolType
@@ -426,6 +427,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
         ...(typeof launch.fastMode === "boolean" ? { fastMode: launch.fastMode } : {}),
         ...(instanceId ? { instanceId } : {}),
         ...(launch.disableAutomaticApiKey ? { disableAutomaticApiKey: true } : {}),
+        ...(provider === "copilot" && launch.githubUserId !== undefined ? { githubUserId: launch.githubUserId } : {}),
         ...(openCodeSelection ? { openCodeSelection } : {}),
         ...(connectionKeyVersion ? { connectionKeyVersion } : {}),
         ...(presetId ? { presetId } : credentialId ? { credentialId } : {}),

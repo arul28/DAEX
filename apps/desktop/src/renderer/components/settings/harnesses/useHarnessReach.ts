@@ -24,6 +24,7 @@ import { DEFAULT_RUNTIME_CATALOG_SCOPE } from "../../shared/ModelPicker/runtimeC
 import { loadHarnessAccounts, type HarnessAccountSource } from "./harnessSources";
 import { nativeModelsForProvider, type HarnessReachInputs } from "./harnessReach";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
+import { useDesktopHomeWithoutProject } from "../../../lib/desktopHome";
 
 export type HarnessRouteTestState =
   | { status: "testing" }
@@ -98,8 +99,12 @@ export function useHarnessReach({
     void refresh();
   }, [enabled, pinKey, refresh]);
 
-  const { catalog: claudeCatalog } = useRuntimeCatalogForFamily(enabled, "anthropic", catalogScopeKey, "sdk");
-  const { catalog: codexCatalog } = useRuntimeCatalogForFamily(enabled, "openai", catalogScopeKey, "sdk");
+  // This read is the bound project's. Home has none, so the built-in list
+  // stands in (`nativeModelsForProvider`). The machine's personal-chat catalog
+  // is no substitute: a cold read of it starts Codex and Pi.
+  const catalogEnabled = !useDesktopHomeWithoutProject() && enabled;
+  const { catalog: claudeCatalog } = useRuntimeCatalogForFamily(catalogEnabled, "anthropic", catalogScopeKey, "sdk");
+  const { catalog: codexCatalog } = useRuntimeCatalogForFamily(catalogEnabled, "openai", catalogScopeKey, "sdk");
   const nativeModels = useMemo(
     () => ({
       claude: nativeModelsForProvider("claude", claudeCatalog, catalogScopeKey),

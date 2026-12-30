@@ -274,7 +274,7 @@ import type { createSessionService } from "../../../../desktop/src/main/services
 import type { createComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
 import type { AdeDb } from "../../../../desktop/src/main/services/state/kvDb";
 import { nowIso, safeJsonParse, toOptionalString, uniqueStrings, writeTextAtomic } from "../../../../desktop/src/main/services/shared/utils";
-import { persistedMobileCommandResult } from "./mobileCommandLedger";
+import { mobileCommandMayRunAgain, persistedMobileCommandResult } from "./mobileCommandLedger";
 import {
   assertFileRequestWorkspaceVisibleToPeer,
   createSyncArtifactReads,
@@ -8424,6 +8424,11 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       const waiters = record.waiters.splice(0);
       for (const waiter of waiters) {
         sendRequired(waiter.peer, "command_result", result, waiter.requestId, { action: payload.action });
+      }
+      // Repeats that came while it ran got this answer above; a later one runs.
+      if (commandCacheKey && mobileCommandMayRunAgain(record.action, result)
+        && mobileCommandResultCache.get(commandCacheKey) === record) {
+        mobileCommandResultCache.delete(commandCacheKey);
       }
       pruneMobileCommandResultCache();
       if (persistedMobileCommandResult(record.action, result)) {

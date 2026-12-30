@@ -6302,6 +6302,8 @@ export type AgentChatCrossMachineCliMove = {
     /** Cloud rest saves carry the account slot and revision, never the key. */
     credentialId?: "default";
     nativeKeyVersion?: string;
+    /** The GitHub account of a Copilot CLI. The destination uses it or stops. */
+    githubUserId?: number;
     requiresLocalKey?: true;
   };
   /** The signed-in workspace id, independent of the local instance id. */
@@ -6333,6 +6335,10 @@ export type AgentChatCrossMachineRoute = {
   /** The source machine's copy of a saved preset, for a list not synced there yet. */
   presetSnapshot?: HarnessPreset;
   credentialId?: string;
+  /** Exact key revision: with `credentialId` for a native key, alone for the OpenCode key its model names. */
+  connectionKeyVersion?: string;
+  /** A Copilot chat's GitHub account. GitHub's own ID, the same on every computer. */
+  githubUserId?: number;
   /**
    * A Claude or Codex account. Account ids are per machine ("claude-2" can be
    * another login elsewhere), so it travels as its signed-in email plus
@@ -6618,6 +6624,10 @@ export type AgentChatCrossMachineDestinationPreflightArgs = {
   /** Route ids only. The destination checks its own stores, including on accept. */
   targetPresetId?: string;
   targetCredentialId?: string;
+  /** Exact revision of a native or OpenCode key. The destination must confirm it. */
+  targetConnectionKeyVersion?: string;
+  /** GitHub account of a Copilot chat or CLI. The destination must confirm it. */
+  targetGithubUserId?: number;
   targetAccount?: boolean;
   inheritedUnattended?: true;
   targetModelId: ModelId;
@@ -6647,6 +6657,10 @@ export type AgentChatCrossMachineDestinationPreflightArgs = {
 export type AgentChatCrossMachineDestinationPreflightResult = {
   /** Exact direct API choice verified here, including its key revision and raw model. */
   connectionPresetId?: string;
+  /** Exact native or OpenCode key revision verified here. Absent on hosts that cannot verify it. */
+  connectionKeyVersion?: string;
+  /** Exact GitHub account verified here for Copilot. Absent on hosts that would use their default account. */
+  githubUserId?: number;
   providerAuthorized: boolean;
   modelAvailable: boolean;
   remoteBranchHeadSha: string | null;

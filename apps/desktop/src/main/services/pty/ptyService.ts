@@ -359,6 +359,7 @@ import { reportProviderRuntimeAuthFailure } from "../ai/providerRuntimeHealth";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
 import { holdToolInstalls } from "../../../../../ade-cli/src/services/tools/inUse";
 import type { CopilotResolvedSessionAuth } from "../ai/copilotAccountAuth";
+import { isCopilotGithubUserId } from "../../../shared/types/copilotAccounts";
 import { museCredentialEnv } from "../ai/museAuth";
 import { claudeCodeRefusesBypassHere, claudeRootRuleApplies, rootFullAccessAllowed } from "../chat/claudeRootFullAccess";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
@@ -3285,6 +3286,19 @@ function directCliSessionPreset(
   }
   return resumeSelection(provider, metadata, requested?.model ?? undefined, requested?.instanceId ?? undefined).presetId;
 }
+
+/** The GitHub account a Copilot CLI must use. A damaged ID stops the CLI:
+ * it must never start on the account or token that is current now. */
+function savedCopilotAccount(launch: { githubUserId?: number; credentialId?: string | null } | null | undefined): number | undefined {
+  const id = launch?.githubUserId;
+  if (id === undefined) return undefined;
+  if (!isCopilotGithubUserId(id) || launch?.credentialId) {
+    throw new AdeExpectedError("The saved Copilot account is inconsistent. Start a new CLI and choose the account again.", "user");
+  }
+  return id;
+}
+
+const COPILOT_ACCOUNT_UNAVAILABLE = "The GitHub account of this Copilot CLI is unavailable. Reconnect it in Settings, or start a new CLI.";
 
 function savedNativeCliKey(session: TerminalSessionSummary | null) {
   if (!session) return;
@@ -9639,6 +9653,7 @@ export function createPtyService({
       throw ptySendPreDeliveryError(`Terminal session '${sessionId}' is not an agent CLI session.`);
     }
     const metadata = session?.resumeMetadata;
+    if (requested && metadata?.provider === "copilot") savedCopilotAccount(metadata.launch);
     if (!requested || !session || directCliSessionPreset(session, requested)) return;
     if (savedNativeCliKey(session) && requested.instanceId != null) {
       throw new AdeExpectedError("This CLI uses a saved API key. Start a separate CLI to use an account.", "user");
@@ -10603,6 +10618,10 @@ export function createPtyService({
         runtimeCliLaunch = { ...runtimeCliLaunch, permissionMode: "edit" };
       }
       const selection = runtimeCliLaunch ? trackedCliSelection(runtimeCliLaunch) : null;
+      const requestedGithubUserId = savedCopilotAccount(runtimeCliLaunch);
+      if (requestedGithubUserId !== undefined && runtimeCliLaunch?.provider !== "copilot") {
+        throw new AdeExpectedError("Choose a GitHub account only for Copilot.", "user");
+      }
       // Prebuilt launches carry the verified revision in host admission.
       // An import can recover it only from a matching local conversation,
       // never from the current contents of the default credential slot.
@@ -10619,6 +10638,23 @@ export function createPtyService({
             throw new AdeExpectedError("The saved CLI keys disagree. Choose the key again.", "user");
           }
           nativeKey = key;
+        }
+      }
+      // To continue a conversation from another record, use the account that
+      // record names. A copy is a new session and chooses its own account.
+      const continuesCopilot = startsAgentCli && origin?.provider === "copilot" && origin.mode === "resume";
+      if (continuesCopilot && args.resumeMetadata && !args.resumeMetadata.launch.credentialId) {
+        const accounts = new Set(sessionService.list({ toolTypes: ["copilot"], limit: null })
+          .filter(row => row.resumeMetadata?.targetId === origin.targetId)
+          .map(row => savedCopilotAccount(row.resumeMetadata?.launch))
+          .concat(savedCopilotAccount(args.resumeMetadata.launch))
+          .filter(id => id !== undefined));
+        if (accounts.size > 1) {
+          throw new AdeExpectedError("The saved Copilot accounts disagree. Start a new CLI and choose the account again.", "user");
+        }
+        const [githubUserId] = accounts;
+        if (githubUserId !== undefined) {
+          args = { ...args, resumeMetadata: { ...args.resumeMetadata, launch: { ...args.resumeMetadata.launch, githubUserId } } };
         }
       }
       if (nativeKey) {
@@ -10650,7 +10686,9 @@ export function createPtyService({
         await prepareHarnessLaunch(selection);
         if (args.runtimeCliLaunch && !internal.restoringCli && !signInRelaunch
           && !(args.sessionId && sessionService.get(args.sessionId))) {
-          connectionAdmission = await admitNewCliConnection(args.runtimeCliLaunch, selection.instanceId);
+          // A named GitHub account is an explicit choice, not today's default.
+          connectionAdmission = await admitNewCliConnection(requestedGithubUserId === undefined
+            ? args.runtimeCliLaunch : { ...args.runtimeCliLaunch, disableAutomaticApiKey: true }, selection.instanceId);
         }
       }
       const runtimeUserMcp = selection
@@ -11016,6 +11054,17 @@ export function createPtyService({
         initialResumeMetadata = {
           ...initialResumeMetadata,
           launch: { ...initialResumeMetadata.launch, disableAutomaticApiKey: true },
+        };
+      }
+      if (requestedGithubUserId !== undefined && initialResumeMetadata) {
+        const savedAccount = savedCopilotAccount(initialResumeMetadata.launch);
+        if (savedAccount !== undefined && savedAccount !== requestedGithubUserId) {
+          throw new AdeExpectedError("The saved Copilot account changed. Start a new CLI and choose the account again.", "user");
+        }
+        // Save it before the sign-in check, so a failed start keeps the account.
+        initialResumeMetadata = {
+          ...initialResumeMetadata,
+          launch: { ...initialResumeMetadata.launch, githubUserId: requestedGithubUserId },
         };
       }
       if (automated && !existingSession && initialResumeMetadata) {
@@ -12123,7 +12172,24 @@ export function createPtyService({
           const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
           const githubOnly = selection?.disableAutomaticApiKey === true || initialResumeMetadata?.launch?.disableAutomaticApiKey === true;
           if (githubOnly && credentialId) throw new AdeExpectedError("Choose one Copilot sign-in.", "user");
-          copilotAuth = await resolveCopilotSessionAuth({ env: launchEnv, credentialId, forExistingChat: false, allowAutomaticPat: !githubOnly });
+          const githubUserId = requestedGithubUserId ?? savedCopilotAccount(initialResumeMetadata?.launch);
+          if (githubUserId !== undefined && credentialId) throw new AdeExpectedError("Choose one Copilot sign-in.", "user");
+          copilotAuth = await resolveCopilotSessionAuth({
+            env: launchEnv, credentialId, githubUserId,
+            // The switch for new sessions does not stop a CLI that already has this account.
+            forExistingChat: githubUserId !== undefined && Boolean(existingSession || internal.restoringCli || continuesCopilot),
+            allowAutomaticPat: !githubOnly && githubUserId === undefined,
+          });
+          if (githubUserId !== undefined && (copilotAuth.kind !== "oauth" || copilotAuth.githubUserId !== githubUserId)) {
+            throw new AdeExpectedError(COPILOT_ACCOUNT_UNAVAILABLE, "user");
+          }
+          if (tracked && copilotAuth.kind === "oauth" && initialResumeMetadata?.launch?.githubUserId !== copilotAuth.githubUserId) {
+            // Bind before the process starts, so a failed start retries the same account.
+            const metadata = sessionService.get(sessionId)?.resumeMetadata ?? initialResumeMetadata
+              ?? { provider: "copilot" as const, targetKind: "session" as const, targetId: launchAssignedSessionId, launch: {} };
+            initialResumeMetadata = { ...metadata, launch: { ...metadata.launch, githubUserId: copilotAuth.githubUserId } };
+            sessionService.updateMeta({ sessionId, resumeMetadata: initialResumeMetadata });
+          }
           if (githubOnly && copilotAuth.kind !== "oauth" && copilotAuth.kind !== "local") {
             throw new AdeExpectedError("Sign in to GitHub on this computer to start Copilot.", "user");
           }
@@ -14207,7 +14273,14 @@ export function createPtyService({
       if (session?.archivedAt) {
         throw markExpected(new Error(`Terminal session '${sessionId}' is archived. Unarchive it before restarting it.`), "user");
       }
-      const { session: resolved, provider } = await resolveEndedResumeSession(sessionId, session);
+      const githubUserId = session?.resumeMetadata?.provider === "copilot" ? savedCopilotAccount(session.resumeMetadata.launch) : undefined;
+      if (githubUserId !== undefined && liveEntryBySessionId(sessionId)) {
+        // The relaunch cannot use another account. Check before anything is stopped or saved.
+        const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
+        const auth = await resolveCopilotSessionAuth({ githubUserId, forExistingChat: true, allowAutomaticPat: false });
+        if (auth.kind !== "oauth") throw new AdeExpectedError(COPILOT_ACCOUNT_UNAVAILABLE, "user");
+      }
+      const { session: resolved, provider } = await resolveEndedResumeSession(sessionId, sessionService.get(sessionId));
       const metadata = resolved.resumeMetadata ?? null;
       const selection = resumeSelection(provider, metadata, args.model ?? undefined, args.instanceId ?? undefined);
       assertNativeCliKeyCurrent(selection);

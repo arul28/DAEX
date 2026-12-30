@@ -556,7 +556,7 @@ func workSessionRowPresentation(
       badge: nil,
       tone: .neutral,
       status: WorkSessionStatusPresentation(
-        label: "Pending sync",
+        label: workPendingChatCreationLabel(session),
         tone: .neutral,
         glyph: .parked,
         showsElapsed: false,

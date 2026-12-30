@@ -42,6 +42,12 @@ extension LanesTabView {
     ListPlaceKeeper(place: model.place, rows: { listedLaneIds }) { _, onScreen in
       lanesList(onScreen: onScreen)
     }
+    // Discovery must run before the first row exists, even if Work hasn't opened.
+    .background {
+      if let origin = inputs.cloudProjectOrigin {
+        Color.clear.followsKeptCloudLanes().id(origin)
+      }
+    }
     // Another project's list starts over, at its own place.
     .id(model.scope)
   }
@@ -68,12 +74,9 @@ extension LanesTabView {
               separator: .hidden
             )
         }
-        // A New computer for one of this project's kept ADE Cloud lanes while
-        // it comes up (the kept lanes are rows below), and the reads that
-        // follow them. Not mounted when there are none: a List gives even an
-        // empty row its height.
-        if let origin = inputs.cloudProjectOrigin, inputs.keptCloudLanes.count + inputs.keptCloudLaneLaunchCount > 0 {
-          CloudKeptLaneLaunchCards(origin: origin, refreshToken: refreshFeedbackToken)
+        // List reserves space even for an empty row.
+        if let origin = inputs.cloudProjectOrigin, inputs.keptCloudLaneLaunchCount > 0 {
+          CloudKeptLaneLaunchCards(origin: origin)
             .adeFlatRow(insets: EdgeInsets(), separator: .hidden)
         }
       }

@@ -159,6 +159,9 @@ export type TrackedAgentCliToolType =
   | "codex-orchestrated"
   | "opencode-orchestrated";
 
+/** No input reached the terminal or its durable queue. The same command can be retried. */
+export const CLI_QUEUE_UNAVAILABLE = "cli_queue_unavailable" as const;
+
 export const PTY_SEND_PRE_DELIVERY_ERROR_CODE = "pty_send_pre_delivery" as const;
 
 export function isPtySendPreDeliveryError(
@@ -318,6 +321,12 @@ export type TerminalResumeLaunchConfig = {
   credentialId?: string | null;
   /** Keep an explicit Google or GitHub sign-in through restart. */
   disableAutomaticApiKey?: boolean;
+  /**
+   * Copilot only: the GitHub account that DAEX used for this CLI. A resume uses
+   * this account or stops. Zero means a damaged ID, which must never read as
+   * "no account". Absent on a local login, a token, or an older session.
+   */
+  githubUserId?: number;
   /** The OpenCode integration and local credential or Console plan. Null means a damaged selection. */
   openCodeSelection?: import("../connectionPreferences").ConnectionSelection | null;
   /** OpenCode opening revision. Never a key value or Cloud billing grant. */
@@ -947,6 +956,8 @@ export type PtyCreateArgs = PtyAutomationOrigin & {
     inheritedUnattended?: true;
     /** Google or GitHub sign-in was explicitly selected for this terminal. */
     disableAutomaticApiKey?: boolean;
+    /** Copilot only: start on exactly this GitHub account. */
+    githubUserId?: number;
     /** The key revision shown in the local picker, only for new sessions. */
     connectionKeyVersion?: string;
     /** Native OpenCode account or paid Console plan chosen for this launch. */

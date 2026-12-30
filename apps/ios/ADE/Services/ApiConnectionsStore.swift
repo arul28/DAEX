@@ -1782,7 +1782,7 @@ final class ApiConnectionsStore: ObservableObject {
         candidates = row.models
       }
       if forNewChats {
-        let separate = AccountService.shared.machines.first { $0.machineKey == target.machineKey }?.keptSeparate == true
+        let separate = !target.isCloud && (AccountService.shared.verifiedMachine(forAccountMachineKey: target.machineKey)?.keptSeparate ?? true)
         guard preferences.isEnabled(target, id: selection.id),
               candidates.contains(where: {
                 row.route(for: target, model: $0, keptSeparate: separate, nativeKeys: nativeKeys) != nil

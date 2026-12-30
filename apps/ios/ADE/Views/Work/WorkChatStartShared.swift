@@ -267,6 +267,8 @@ struct WorkPayerBlock: Hashable {
   let reason: String
   /// The button that opens the place to fix it. Nil: nothing to fix there.
   var actionLabel: String? = nil
+  /// True when the action retries reading account machine metadata (`keptSeparate`) in place.
+  var retriesMachineMetadata = false
 
   /// The short form, for a row. The reason stands above the list.
   var note: String {
@@ -385,9 +387,9 @@ struct WorkPayerHarness {
   func opening(_ source: WorkPayerSource, active: ConnectionSelection?) -> WorkPayerOption? {
     func find(_ selection: ConnectionSelection?) -> WorkPayerOption? {
       guard let selection, selection.source == source.id else { return nil }
-      return source.options.first { $0.selection.id == selection.id }
+      return source.options.first { $0.selection.id == selection.id }.map { checked(selection, $0) }
     }
-    return find(active) ?? find(preferred[source.id])
+    return find(active) ?? find(preferred[source.id]) ?? find(defaultSelection)
       ?? source.options.first { $0.isDefaultAccount }
       ?? source.options.first { $0.block == nil }
       ?? source.options.first
@@ -396,15 +398,51 @@ struct WorkPayerHarness {
   /// The payer of one of the harness's own models on a page that mixes
   /// providers. Never a saved API connection: those list their own models.
   func mixed(active: ConnectionSelection?) -> WorkPayerOption? {
-    if let own = option(active), own.kind != .api { return own }
-    if let saved = option(defaultSelection), saved.kind != .api { return saved }
+    if let own = option(active), own.kind != .api { return checked(active, own) }
+    if let saved = option(defaultSelection), saved.kind != .api { return checked(defaultSelection, saved) }
     return sources.first { $0.kind == .account }.flatMap { opening($0, active: nil) }
+  }
+
+  /// A changed key needs a fresh choice, even when it is the only key on the tab.
+  func checked(_ choice: ConnectionSelection?, _ option: WorkPayerOption) -> WorkPayerOption {
+    guard let choice, choice.keyVersion != nil, option.block == nil, !choice.matches(option.selection) else { return option }
+    return WorkPayerOption(
+      harness: harness, kind: option.kind, selection: choice, sourceLabel: option.sourceLabel, label: option.label,
+      block: WorkPayerBlock(
+        kind: .missing,
+        reason: "\(option.label) changed after you chose it. Choose it again to use it."
+      )
+    )
   }
 
   /// "OpenAI API", or "OpenRouter · Work" when the tab has more than one.
   func routeLabel(_ option: WorkPayerOption) -> String {
+    if option.block?.kind == .missing, option.kind == .api, option.api == nil {
+      return "\(option.sourceLabel) · \(option.label)"
+    }
     let several = (source(option.selection.source)?.options.count ?? 0) > 1
     return several && option.label != option.sourceLabel ? "\(option.sourceLabel) · \(option.label)" : option.sourceLabel
+  }
+}
+
+/// Whether a personal computer is kept separate from `"everywhere"` / `"except"`
+/// API key scopes, matching desktop `PickerKeptSeparateState`.
+enum WorkPayerKeptSeparate: Equatable {
+  case known(Bool)
+  case loading
+  case unknown
+
+  /// Explicit `"only"` scopes work regardless; `"everywhere"` and `"except"`
+  /// require confirmed `false` on a personal computer.
+  var blocksSharedScopes: Bool { self != .known(false) }
+
+  var cacheKey: String {
+    switch self {
+    case .known(true): return "true"
+    case .known(false): return "false"
+    case .loading: return "loading"
+    case .unknown: return "unknown"
+    }
   }
 }
 
@@ -415,10 +453,16 @@ struct WorkPayerPlace: Equatable {
   /// The connection its accounts are read on. Nil for a new DAEX Cloud computer.
   let fleetKey: String?
   let name: String
-  let keptSeparate: Bool
+  let keptSeparate: WorkPayerKeptSeparate
   let signedIn: Bool
   /// The account's list of computers still loads, so which one this is isn't known.
   let waiting: Bool
+
+  /// A directory refresh changes availability, not the selected destination.
+  func sameDestination(as other: Self) -> Bool {
+    fleetKey == other.fleetKey && machineKey == other.machineKey
+      && signedIn == other.signedIn && isCloud == other.isCloud
+  }
 
   var isCloud: Bool { machineKey == IntegrationWhereScope.cloudKey }
   /// "on DAEX Cloud", "on MacBook".
@@ -430,13 +474,21 @@ struct WorkPayerPlace: Equatable {
     let signedIn = account.identity != nil
     if newCloudComputer || sync.isCloudFleetKey(fleetKey) {
       return Self(machineKey: IntegrationWhereScope.cloudKey, fleetKey: newCloudComputer ? nil : fleetKey,
-                  name: Brand.cloudName, keptSeparate: false, signedIn: signedIn, waiting: false)
+                  name: Brand.cloudName, keptSeparate: .known(false), signedIn: signedIn, waiting: false)
     }
     let known = account.accountMachineKey(forFleetKey: fleetKey)
-    let loading = account.machinesState == .idle || account.machinesState == .loading
+    let loading = account.machinesState == .idle || account.machinesState == .loading || account.machinesRefreshing
+    let keptSeparate: WorkPayerKeptSeparate
+    if !signedIn || fleetKey == nil {
+      keptSeparate = .known(false)
+    } else if let machine = account.verifiedMachine(forFleetKey: fleetKey) {
+      keptSeparate = account.hasFreshMachinesList() ? .known(machine.keptSeparate == true) : .loading
+    } else {
+      keptSeparate = loading ? .loading : .unknown
+    }
     return Self(
       machineKey: known ?? fleetKey, fleetKey: fleetKey, name: name,
-      keptSeparate: account.machine(forFleetKey: fleetKey)?.keptSeparate == true,
+      keptSeparate: keptSeparate,
       signedIn: signedIn, waiting: signedIn && fleetKey != nil && known == nil && loading
     )
   }
@@ -559,6 +611,43 @@ final class WorkPayerModel: ObservableObject {
 
   // MARK: Reads
 
+  /// Keeps the current destination's metadata (such as `keptSeparate`) in step
+  /// with `AccountService` without discarding account reads for the same computer.
+  func updatePlace(_ next: WorkPayerPlace) {
+    guard let current = place,
+          current.fleetKey == next.fleetKey,
+          current.signedIn == next.signedIn,
+          current.isCloud == next.isCloud,
+          current != next else { return }
+    place = next
+
+    // A draft can outlive the directory cache. Recheck a previously listed
+    // computer once on expiry, without restarting the provider or mention reads.
+    // Failed and missing entries stay unknown until the person retries.
+    let account = AccountService.shared
+    guard next.keptSeparate == .loading, let fleetKey = next.fleetKey,
+          account.verifiedMachine(forFleetKey: fleetKey) != nil,
+          let owner = account.identity?.userId else { return }
+    Task { [weak self] in
+      guard self?.place == next, account.identity?.userId == owner,
+            account.verifiedMachine(forFleetKey: fleetKey) != nil else { return }
+      await account.refreshMachineMetadata(forFleetKey: fleetKey, force: false)
+    }
+  }
+
+  /// Refreshes account machine metadata (`keptSeparate`) for a personal computer
+  /// without discarding host account reads or ever waking DAEX Cloud.
+  func refreshMachineMetadata(using sync: SyncService, force: Bool = true) async {
+    guard let current = place, current.signedIn, !current.isCloud, let fleetKey = current.fleetKey else { return }
+    let account = AccountService.shared
+    let owner = account.identity?.userId
+    let read = generation
+    await account.refreshMachineMetadata(forFleetKey: fleetKey, force: force)
+    guard read == generation, !Task.isCancelled, owner == account.identity?.userId,
+          place?.fleetKey == fleetKey else { return }
+    place = .current(fleetKey: fleetKey, newCloudComputer: false, name: current.name, sync: sync)
+  }
+
   /// Reads what `next` can use. A read for an earlier computer never answers for this one.
   func refresh(_ next: WorkPayerPlace, host: ProviderAccountsHost?, using sync: SyncService, force: Bool = false) async {
     if place?.fleetKey != next.fleetKey || place?.machineKey != next.machineKey {
@@ -574,14 +663,15 @@ final class WorkPayerModel: ObservableObject {
     reading = true
     defer { if read == generation { reading = false } }
     if next.signedIn {
-      if next.waiting, AccountService.shared.machinesState == .idle { await AccountService.shared.loadMachines() }
+      await refreshMachineMetadata(using: sync, force: force)
+      guard read == generation, !Task.isCancelled, owner == AccountService.shared.identity?.userId else { return }
       if force || !saved.loaded { await saved.load(using: sync, force: force) }
       if next.isCloud {
         if force { cloud.signInsMayHaveChanged() }
         await cloud.loadCatalogIfNeeded(using: sync)
       }
     }
-    guard read == generation, !Task.isCancelled else { return }
+    guard read == generation, !Task.isCancelled, owner == AccountService.shared.identity?.userId else { return }
     guard let host, host.providerAccountsConnected else { return }
     if !next.isCloud { await localKeys.load(using: host) }
     // OpenCode's provider logins belong to this computer alone. Never let
@@ -612,7 +702,7 @@ final class WorkPayerModel: ObservableObject {
     guard read == generation, !Task.isCancelled, host.supportsProviderAccounts else { return }
     let client = ProviderAccountsClient(host: host)
     guard let claude = try? await client.list(.claude), let codex = try? await client.list(.codex),
-          read == generation, !Task.isCancelled else { return }
+          read == generation, !Task.isCancelled, owner == AccountService.shared.identity?.userId else { return }
     accounts = [.claude: claude, .codex: codex]
     accountsGeneration = read
     accountsRead = true
@@ -674,13 +764,17 @@ final class WorkPayerModel: ObservableObject {
     guard let place, place.signedIn else { return nil }
     let target = ConnectionTarget(machineKey: place.machineKey ?? "", harness: harness)
     let preferences = saved.preferences
+    let active: ConnectionSelection? = openChat != nil
+      ? (openChat?.provider == harness.rawValue ? openChat?.selection : nil)
+      : (payer?.harness == harness ? payer?.selection : nil)
+    let defaultChoice = openChat == nil ? preferences.preferred(target) : nil
     let waiting = place.waiting || savedLoading
       ? WorkPayerBlock(kind: .checking, reason: "Checking which accounts and keys this chat can use…")
       : savedFailure.map { WorkPayerBlock(kind: .checking, reason: $0) }
-    func off(_ id: String, _ name: String) -> WorkPayerBlock? {
-      // An open chat keeps the connection it has, also one that is off for new chats.
-      guard !preferences.isEnabled(target, id: id),
-            openChat?.provider != harness.rawValue || openChat?.selection?.id != id else { return nil }
+    func off(_ selection: ConnectionSelection, _ name: String) -> WorkPayerBlock? {
+      guard !preferences.isEnabled(target, id: selection.id) else { return nil }
+      // A disabled key can continue only on the same plan and revision.
+      if openChat?.provider == harness.rawValue, openChat?.selection?.matches(selection) == true { return nil }
       return WorkPayerBlock(
         kind: .off,
         reason: "\(name) is off for new \(harness.label) chats \(place.here). Chats that use it keep running.",
@@ -708,7 +802,7 @@ final class WorkPayerModel: ObservableObject {
         } else if login.cloud?.readiness.state == "needs_login" || (login.kind == "cloud" && login.cloud == nil) {
           block = WorkPayerBlock(kind: .signedOut, reason: "Sign in to \(name) again in OpenCode Settings \(place.here).", actionLabel: "Open settings")
         } else {
-          block = waiting ?? off(selection.id, label)
+          block = waiting ?? off(selection, label)
         }
         let option = WorkPayerOption(harness: .opencode, kind: .account, selection: selection,
           sourceLabel: name, label: label, detail: masked ? nil : login.detail, isDefaultAccount: login.active, block: block)
@@ -737,7 +831,7 @@ final class WorkPayerModel: ObservableObject {
         return WorkPayerOption(
           harness: harness, kind: .account, selection: selection, sourceLabel: signIn.label, label: label,
           detail: detail, isDefaultAccount: isDefault,
-          block: waiting ?? off(selection.id, label) ?? (signedOut ? WorkPayerBlock(
+          block: waiting ?? off(selection, label) ?? (signedOut ? WorkPayerBlock(
             kind: .signedOut, reason: "\(label) is signed out \(place.here). Sign in again or choose another account.",
             actionLabel: "Open settings"
           ) : planBlock)
@@ -759,8 +853,12 @@ final class WorkPayerModel: ObservableObject {
         options = [account(harness.rawValue, signIn.label, isDefault: true)]
       }
       // Without its accounts, a pick names none and the computer uses its default
-      // one. With a default saved for new chats, that pick would not be the person's.
-      let unread = options.isEmpty && !accountsRead && preferences.preferred(target) != nil
+      // one. With a saved, disabled or active account choice, that pick would not be the person's.
+      let needsAccounts = preferences.preferred(target) != nil
+        || preferences.preferred(target, source: harness.accountSource) != nil
+        || active?.id.hasPrefix("account:") == true
+        || preferences.targets.contains { $0.target == target && $0.disabled.contains { $0.hasPrefix("account:") } }
+      let unread = options.isEmpty && !accountsRead && needsAccounts
         ? WorkPayerBlock(kind: .checking, reason: reading ? "Checking the accounts \(place.here)…" : "Couldn’t check the accounts \(place.here).")
         : nil
       sources.append(WorkPayerSource(
@@ -796,7 +894,7 @@ final class WorkPayerModel: ObservableObject {
       case .saved(let selection, let name, let tail, let manual):
         option = WorkPayerOption(
           harness: harness, kind: .key, selection: selection, sourceLabel: label, label: name ?? "\(label) key",
-          detail: tail.map(shortTail), manualOnly: manual, block: off(selection.id, "Your \(label) key")
+          detail: tail.map(shortTail), manualOnly: manual, block: off(selection, "Your \(label) key")
         )
       }
       if let waiting { option.block = waiting }
@@ -819,8 +917,8 @@ final class WorkPayerModel: ObservableObject {
           reason: "The saved key behind \(item.name) changed or was removed. Remove this link in Settings, then add it again.",
           actionLabel: "Open settings"
         )
-      } else if !item.whereScope.allowsMachine(target.machineKey, keptSeparate: place.keptSeparate) {
-        block = WorkPayerBlock(kind: .machine, reason: "\(item.name) isn’t available \(place.here).", actionLabel: "Open settings")
+      } else if let scopeBlock = machineScopeBlock(for: item, target: target, place: place) {
+        block = scopeBlock
       } else if place.isCloud, ApiConnectionValidation.parseBaseURL(item.baseUrl)?.canCheckOnServer != true {
         block = WorkPayerBlock(kind: .machine, reason: "\(Brand.cloudName) can’t reach the address of \(item.name).", actionLabel: "Open settings")
       } else if let reason = item.directConnectionReason(harness, mode: cli ? "cli" : "chat") {
@@ -828,14 +926,14 @@ final class WorkPayerModel: ObservableObject {
       } else if item.revision == nil {
         block = WorkPayerBlock(kind: .checking, reason: "Refresh \(item.name) before you use it.", actionLabel: "Open settings")
       } else {
-        block = off(item.connectionId, item.name)
+        block = nil
       }
       for plan in plans {
+        let selection = ConnectionSelection(source: plan.id, id: item.connectionId, keyVersion: item.revision)
         let option = WorkPayerOption(
-          harness: harness, kind: .api,
-          selection: ConnectionSelection(source: plan.id, id: item.connectionId, keyVersion: item.revision),
+          harness: harness, kind: .api, selection: selection,
           sourceLabel: plan.label, label: item.name,
-          detail: item.nativeKeyRef == nil ? item.keyTail.map(shortTail) : nil, api: item, block: block
+          detail: item.nativeKeyRef == nil ? item.keyTail.map(shortTail) : nil, api: item, block: block ?? off(selection, item.name)
         )
         if let at = sources.firstIndex(where: { $0.id == plan.id }) {
           sources[at].options.append(option)
@@ -845,26 +943,113 @@ final class WorkPayerModel: ObservableObject {
       }
     }
 
+    let accountsUnread: Bool = switch harness {
+    case .opencode: openCodeReadFailed
+    case .claude, .codex: !accountsRead && !(place.isCloud && place.fleetKey == nil)
+    case .antigravity, .copilot: false
+    }
     var preferred: [String: ConnectionSelection] = [:]
     for at in sources.indices {
       let source = sources[at]
-      // Beside another key of the same provider, the empty native row says nothing.
-      let others = source.options.filter { $0.block?.kind != .missing }
+      let savedChoice = preferences.preferred(target, source: source.id)
+        .flatMap { (source.kind == .account) == $0.id.hasPrefix("account:") ? $0 : nil }
+      if let savedChoice { preferred[source.id] = savedChoice }
+      let activeChoice = active.flatMap {
+        $0.source == source.id && (source.kind == .account) == $0.id.hasPrefix("account:") ? $0 : nil
+      }
+      let defaultForSource = defaultChoice.flatMap {
+        $0.source == source.id && (source.kind == .account) == $0.id.hasPrefix("account:") ? $0 : nil
+      }
+      let keepIds = Set([savedChoice?.id, activeChoice?.id, defaultForSource?.id].compactMap { $0 })
+      // Keep a missing native key visible if it was the saved or active choice.
+      // Otherwise another key on its tab could appear selected.
+      let others = source.options.filter { $0.block?.kind != .missing || keepIds.contains($0.selection.id) }
       if !others.isEmpty { sources[at].options = others }
-      guard let choice = preferences.preferred(target, source: source.id) else { continue }
-      preferred[source.id] = choice
-      let unread = waiting != nil || reading || (source.kind == .account && source.options.isEmpty)
-      guard !unread, !source.options.contains(where: { $0.selection.id == choice.id }) else { continue }
-      let noun = choice.id.hasPrefix("account:") ? "account" : "key"
-      sources[at].options.append(WorkPayerOption(
-        harness: harness, kind: source.kind, selection: choice, sourceLabel: source.label, label: "Removed \(noun)",
-        block: WorkPayerBlock(kind: .missing, reason: "The \(noun) you chose for \(source.label) is no longer here. Choose another one.")
-      ))
+      let unread = waiting != nil || reading || (source.kind == .account && accountsUnread)
+      guard !unread else { continue }
+      for choice in [activeChoice, savedChoice, defaultForSource].compactMap({ $0 })
+      where !sources[at].options.contains(where: { $0.selection.id == choice.id }) {
+        let optionKind: WorkPayerOption.Kind = choice.id.hasPrefix("account:") ? .account : choice.id.hasPrefix("api:") ? .api : .key
+        let noun = optionKind == .account ? "account" : "key"
+        let missingBlock = WorkPayerBlock(
+          kind: .missing,
+          reason: "The \(noun) you chose for \(source.label) is no longer here. Choose another one."
+        )
+        sources[at].options.append(WorkPayerOption(
+          harness: harness, kind: optionKind, selection: choice, sourceLabel: source.label, label: "Removed \(noun)",
+          block: (source.block?.kind == .checking ? source.block : nil) ?? missingBlock
+        ))
+      }
+    }
+    if waiting == nil, !reading {
+      let existingSourceIds = Set(sources.map(\.id))
+      for choice in [active, defaultChoice].compactMap({ $0 })
+      where !existingSourceIds.contains(choice.source) && !choice.id.hasPrefix("key:") {
+        let isAccount = choice.id.hasPrefix("account:")
+        if isAccount, accountsUnread { continue }
+        let sourceLabel: String = switch choice.source {
+        case "opencode": "Zen pay-as-you-go"
+        case "opencode-go": "Go"
+        case let value where value.hasPrefix("custom:"): "Custom API"
+        default: providerLabel(choice.source)
+        }
+        let noun = isAccount ? "account" : "key"
+        let option = WorkPayerOption(
+          harness: harness, kind: isAccount ? .account : .api, selection: choice,
+          sourceLabel: sourceLabel, label: "Removed \(noun)",
+          block: WorkPayerBlock(
+            kind: .missing,
+            reason: "The \(noun) you chose for \(sourceLabel) is no longer here. Choose another one."
+          )
+        )
+        if let at = sources.firstIndex(where: { $0.id == choice.source && ($0.kind == .account) == isAccount }) {
+          if !sources[at].options.contains(where: { $0.selection.id == choice.id }) {
+            sources[at].options.append(option)
+          }
+        } else {
+          sources.append(WorkPayerSource(id: choice.source, label: sourceLabel, kind: option.kind, options: [option]))
+        }
+      }
     }
     return WorkPayerHarness(
-      harness: harness, sources: sources, defaultSelection: openChat == nil ? preferences.preferred(target) : nil,
+      harness: harness, sources: sources, defaultSelection: defaultChoice,
       preferred: preferred
     )
+  }
+
+  /// Mirrors desktop `machineScopeBlock` (`pickerConnections.ts`): explicit `.only`
+  /// scopes and DAEX Cloud stay unaffected, while `"everywhere"` / `"except"`
+  /// scopes on a personal computer wait for confirmed `keptSeparate == false`.
+  private func machineScopeBlock(
+    for item: ApiConnectionItem, target: ConnectionTarget, place: WorkPayerPlace
+  ) -> WorkPayerBlock? {
+    func allowed(keptSeparate: Bool) -> Bool {
+      guard item.whereScope.allowsMachine(target.machineKey, keptSeparate: keptSeparate) else { return false }
+      guard let ref = item.nativeKeyRef else { return true }
+      return saved.nativeKeys.contains {
+        $0.nativeKeyRef == ref && $0.whereScope.allowsMachine(target.machineKey, keptSeparate: keptSeparate)
+      }
+    }
+    if !allowed(keptSeparate: false) {
+      return WorkPayerBlock(kind: .machine, reason: "\(item.name) isn’t available \(place.here).", actionLabel: "Open settings")
+    }
+    if place.isCloud { return nil }
+    if allowed(keptSeparate: true) { return nil }
+    switch place.keptSeparate {
+    case .known(false):
+      return nil
+    case .known(true):
+      return WorkPayerBlock(kind: .machine, reason: "\(item.name) isn’t available \(place.here).", actionLabel: "Open settings")
+    case .loading:
+      return WorkPayerBlock(kind: .checking, reason: "Checking whether this computer is kept separate…")
+    case .unknown:
+      return WorkPayerBlock(
+        kind: .checking,
+        reason: "Couldn’t confirm whether this computer is kept separate.",
+        actionLabel: "Try again",
+        retriesMachineMetadata: true
+      )
+    }
   }
 
   // MARK: An open chat
@@ -1011,7 +1196,7 @@ final class WorkPayerModel: ObservableObject {
   func pickNativeKey(provider: String, modelId: String, cli: Bool) {
     guard let harness = ConnectionHarness(rawValue: provider), let native = harness.nativeKeyProvider,
           let option = self.harness(harness, cli: cli)?.source(native.rawValue)?.options.first(where: { $0.kind == .key }),
-          option.selection.keyVersion != nil else { return }
+          option.stop == nil, option.selection.keyVersion != nil else { return }
     pick(option, modelId: modelId, from: (provider, modelId))
   }
 
@@ -1216,7 +1401,7 @@ final class WorkPayerModel: ObservableObject {
     }
     let route = item.route(
       for: ConnectionTarget(machineKey: place.machineKey ?? "", harness: harness), model: model.raw,
-      mode: cli ? "cli" : "chat", keptSeparate: place.keptSeparate, nativeKeys: saved.nativeKeys
+      mode: cli ? "cli" : "chat", keptSeparate: place.keptSeparate.blocksSharedScopes, nativeKeys: saved.nativeKeys
     )
     guard let route, route.presetId == payer.presetId, route.modelId == modelId else {
       return WorkPayerProblem(message: again, fix: .pick)
@@ -1225,7 +1410,10 @@ final class WorkPayerModel: ObservableObject {
   }
 
   private func stopped(_ block: WorkPayerBlock) -> WorkPayerProblem {
-    WorkPayerProblem(message: block.reason, fix: block.actionLabel.map { .settings($0) } ?? (block.kind == .checking ? .wait : .pick))
+    if block.retriesMachineMetadata {
+      return WorkPayerProblem(message: block.reason, fix: .retry)
+    }
+    return WorkPayerProblem(message: block.reason, fix: block.actionLabel.map { .settings($0) } ?? (block.kind == .checking ? .wait : .pick))
   }
 
   /// The key the composer displays. Only a deliberate pick becomes a Cloud
@@ -1328,16 +1516,23 @@ struct WorkOpenChatPayers<Content: View>: View {
   }
 
   var body: some View {
+    let place = currentPlace
     content(openChat == nil ? .inactive : payers)
       .onChange(of: openChat, initial: true) { _, chat in
         if let chat { payers.follow(chat) }
       }
-      .task(id: "\(machineKey ?? "")|\(account.identity?.userId ?? "")|\(host?.providerAccountsConnected == true)|\(openChat != nil)") {
-        guard let sync, openChat != nil else { return }
-        await payers.refresh(
-          .current(fleetKey: machineKey, newCloudComputer: false, name: machineName, sync: sync), host: host, using: sync
-        )
+      .onChange(of: place) { _, next in
+        if let next { payers.updatePlace(next) }
       }
+      .task(id: "\(machineKey ?? "")|\(account.identity?.userId ?? "")|\(host?.providerAccountsConnected == true)|\(openChat != nil)") {
+        guard let sync, let place else { return }
+        await payers.refresh(place, host: host, using: sync)
+      }
+  }
+
+  private var currentPlace: WorkPayerPlace? {
+    guard let sync, openChat != nil else { return nil }
+    return .current(fleetKey: machineKey, newCloudComputer: false, name: machineName, sync: sync)
   }
 
   private var openChat: WorkOpenChatPayer? {
@@ -1387,13 +1582,15 @@ struct WorkPayerSync: ViewModifier {
   }
 
   func body(content: Content) -> some View {
+    let current = livePlace
     content
-      .task(id: readKey) { await payers.refresh(place, host: host, using: sync) }
+      .task(id: readKey(for: current)) { await payers.refresh(current, host: host, using: sync) }
+      .onChange(of: current) { _, next in payers.updatePlace(next) }
       .onChange(of: "\(holds)|\(payers.seedKey(provider: provider, modelId: modelId))", initial: true) { _, _ in
         guard !holds, let next = payers.seed(provider: provider, modelId: modelId, cli: cli) else { return }
         onModel(provider, next)
       }
-      .onChange(of: payers.defaultsKnown(at: place)) { _, known in
+      .onChange(of: payers.defaultsKnown(at: current)) { _, known in
         if known { onDefaultsKnown() }
       }
       // Another person's account never keeps this one's choice.
@@ -1411,8 +1608,17 @@ struct WorkPayerSync: ViewModifier {
     if let base = payers.clear() { onModel(base.provider, base.modelId) }
   }
 
-  private var readKey: String {
-    [place.machineKey ?? "", place.fleetKey ?? "", String(place.keptSeparate), String(place.waiting),
+  private var livePlace: WorkPayerPlace {
+    .current(
+      fleetKey: place.fleetKey,
+      newCloudComputer: place.isCloud && place.fleetKey == nil,
+      name: place.name,
+      sync: sync
+    )
+  }
+
+  private func readKey(for current: WorkPayerPlace) -> String {
+    [current.machineKey ?? "", current.fleetKey ?? "", String(current.isCloud),
      account.identity?.userId ?? "", String(host?.providerAccountsConnected == true)].joined(separator: "|")
   }
 }

@@ -164,6 +164,9 @@ private struct SettingsCloudKeyChoice: Equatable {
   var active: Bool { automatic && enabled && saved?.matches(selection) != false }
   var pinned: Bool { saved?.id.hasPrefix("key:") == true }
   var canConfirm: Bool { automatic && enabled && saved != nil && !active }
+  /// The key is off for new chats, but its automatic billing is still on
+  /// beside another saved default.
+  var offBesideDefault: Bool { automatic && !enabled && saved != nil && !pinned }
   var needsRelease: Bool { pinned && (state == .absent || state == .explicit || state == .rejected) }
 }
 
@@ -359,6 +362,16 @@ struct SettingsCloudNativeApiKeySection: View {
               : "Automatic billing is on for your \(provider.keyName). The other default stays in place until you change it.",
           tone: .warn, actionTitle: choice.pinned ? "Confirm key" : "Use this key",
           action: { confirming = choice }
+        )
+      } else if choice.offBesideDefault {
+        // Only Manage, on a connected computer, can turn automatic billing off.
+        let summary = unified ? apiKeys.summary(for: provider) : nil
+        ADESettingsNotice(
+          message: "The saved default and Cloud billing choice don’t match. Your \(provider.keyName) is off for new chats, but its automatic billing is on. "
+            + (summary != nil ? "Turn it off under Manage before you clear or change the default."
+              : "Connect a computer to turn it off before you clear or change the default."),
+          tone: .warn, actionTitle: summary != nil ? "Manage" : "Retry",
+          action: { if let summary { keySheetMode = .manage(summary) } else { reload() } }
         )
       }
     }

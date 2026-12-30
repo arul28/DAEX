@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { isFreeModel } from "../../../../shared/freeModels";
 import type { ModelDescriptor } from "../../../../shared/modelRegistry";
 import { openCodeConsoleModelSource, OPENCODE_API_CONNECTION_PROVIDER_PREFIX } from "../../../../shared/apiConnections";
+import type { ConnectionId } from "../../../../shared/connectionPreferences";
 import {
   apiConnectionModelRows,
   consoleModelRows,
@@ -18,7 +19,7 @@ import {
 } from "./pickerConnections";
 
 /** A replaced key keeps its id, so a choice also holds the version the person saw. */
-type Choice = { id: string; keyVersion?: string };
+type Choice = { id: ConnectionId; keyVersion?: string };
 
 function choiceKey(harness: string, source: string, kind: PickerConnection["kind"]): string {
   return `${harness}|${source}|${kind === "account" ? "account" : "key"}`;
@@ -70,11 +71,57 @@ export function useConnectionSources(connections: ModelPickerConnections | null,
     (): readonly PickerSource[] => connections?.harnesses.opencode?.missingPlans?.filter(source => source.id !== nativePlan) ?? [],
     [connections, nativePlan],
   );
-  const chosen = useCallback((view: PickerHarness, source: PickerSource): PickerConnection | null => {
+  const resolvedChoice = useCallback((view: PickerHarness, source: PickerSource): {
+    connection: PickerConnection | null;
+    replaced: boolean;
+  } => {
     const choice = choices.scope === scope ? choices.bySource[choiceKey(view.harness, source.id, source.kind)] : undefined;
-    const picked = choice && source.connections.find((entry) => entry.id === choice.id && entry.keyVersion === choice.keyVersion);
-    return picked ?? initialSourceConnection(source, { active, harness: view.harness, preferred: view.preferred?.[source.id] });
-  }, [active, choices, scope]);
+    if (choice) {
+      const exact = source.connections.find((entry) => entry.id === choice.id && entry.keyVersion === choice.keyVersion);
+      if (exact) return { connection: exact, replaced: false };
+      const sameId = source.connections.find((entry) => entry.id === choice.id);
+      if (sameId) {
+        return {
+          connection: sameId,
+          replaced: sameId.kind !== "account" && choice.keyVersion !== sameId.keyVersion,
+        };
+      }
+      // The account or key chosen in this open picker disappeared. Hold it
+      // rather than silently snapping to another payer on the same tab.
+      if (!connections?.loading && !connections?.error && connections?.machineRead?.status !== "pending") {
+        const noun = choice.id.startsWith("account:") ? "account" : "key";
+        return {
+          connection: {
+            id: choice.id,
+            harness: view.harness,
+            source: source.id,
+            sourceLabel: source.label,
+            kind: source.kind,
+            label: `Removed ${noun}`,
+            blocked: source.blocked ?? {
+              kind: "missing",
+              reason: `The ${noun} you chose for ${source.label} is no longer here. Choose another one.`,
+              actionLabel: "Open settings",
+            },
+          },
+          replaced: false,
+        };
+      }
+    }
+    return {
+      connection: initialSourceConnection(source, { active, harness: view.harness, preferred: view.preferred?.[source.id] }),
+      replaced: false,
+    };
+  }, [active, choices, connections?.error, connections?.loading, connections?.machineRead?.status, scope]);
+
+  const chosen = useCallback(
+    (view: PickerHarness, source: PickerSource): PickerConnection | null => resolvedChoice(view, source).connection,
+    [resolvedChoice],
+  );
+  const choiceReplaced = useCallback(
+    (view: PickerHarness, source: PickerSource): boolean => resolvedChoice(view, source).replaced,
+    [resolvedChoice],
+  );
 
   /** The rows of one connection: a sign-in or native key runs the catalog's models, an API connection its own. */
   const rowsFor = useCallback((
@@ -136,7 +183,7 @@ export function useConnectionSources(connections: ModelPickerConnections | null,
   }, [chosen, connections, nativePlan, openCodeByProvider, value]);
 
   return useMemo(
-    () => ({ active, chosen, choose, rowsFor, extraRows, attachOpenCode, missingPlans }),
-    [active, attachOpenCode, choose, chosen, extraRows, missingPlans, rowsFor],
+    () => ({ active, chosen, choiceReplaced, choose, rowsFor, extraRows, attachOpenCode, missingPlans }),
+    [active, attachOpenCode, choiceReplaced, choose, chosen, extraRows, missingPlans, rowsFor],
   );
 }

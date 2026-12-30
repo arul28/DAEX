@@ -894,6 +894,8 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
   @Published private(set) var identity: AccountIdentity?
   @Published private(set) var machines: [AccountMachine] = []
   @Published private(set) var machinesState: MachinesState = .idle
+  /// True while a machine-directory read is in flight, even when `machines` already holds an earlier list.
+  @Published private(set) var machinesRefreshing = false
   /// Computers this account signed out and wiped lately, from the same read as `machines`.
   @Published private(set) var machineWipes: [AccountMachineWipe] = []
   /// Machines someone chose Forget for, from the same list read, newest
@@ -911,7 +913,10 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
   /// computer keys resolve only then).
   func seedPreviewMachines(_ previewMachines: [AccountMachine], loaded: Bool = false) {
     machines = previewMachines
-    if loaded { machinesState = .loaded }
+    if loaded {
+      machinesState = .loaded
+      lastMachinesReadCompletedAt = Date()
+    }
   }
 
   /// A fixture screen's signed-in account. Clerk is never configured there,
@@ -932,6 +937,35 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     guard let fleetKey,
           let identity = HiddenMachineStore.identity(fromFleetKey: fleetKey) else { return nil }
     return machines.first { $0.deviceId?.caseInsensitiveCompare(identity) == .orderedSame }
+  }
+
+  /// Confirmed directory metadata for `fleetKey` only when the current account's
+  /// machine list is loaded (never from a failed, idle or stale-account list).
+  func verifiedMachine(forFleetKey fleetKey: String?) -> AccountMachine? {
+    guard isSignedIn, machinesState == .loaded, !machinesRefreshing, lastMachinesReadCompletedAt != nil else { return nil }
+    return machine(forFleetKey: fleetKey)
+  }
+
+  /// Confirmed directory metadata for an account `machineKey` only when loaded.
+  func verifiedMachine(forAccountMachineKey machineKey: String?) -> AccountMachine? {
+    guard isSignedIn, machinesState == .loaded, !machinesRefreshing, lastMachinesReadCompletedAt != nil,
+          let machineKey = machineKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !machineKey.isEmpty else { return nil }
+    return machines.first { $0.machineKey == machineKey }
+  }
+
+  /// True when the directory machine list loaded within `machineMetadataTTL` (15 s, matching desktop).
+  func hasFreshMachinesList(now: Date = Date()) -> Bool {
+#if DEBUG
+    if isPreviewSeeded { return machinesState == .loaded }
+#endif
+    guard isSignedIn, machinesState == .loaded, !machinesRefreshing, let completedAt = lastMachinesReadCompletedAt else { return false }
+    return (0..<Self.machineMetadataTTL).contains(now.timeIntervalSince(completedAt))
+  }
+
+  /// True when `fleetKey` is present in a fresh loaded directory list.
+  func hasFreshMachineMetadata(forFleetKey fleetKey: String?, now: Date = Date()) -> Bool {
+    hasFreshMachinesList(now: now) && machine(forFleetKey: fleetKey) != nil
   }
 
   /// The account machine key of a fleet key: from the loaded list, else from
@@ -1262,6 +1296,11 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
         machineWipes = []
         forgottenMachines = []
         removedMachines = []
+        machinesReadsStarted += 1
+        machinesReadApplied = machinesReadsStarted
+        machinesRefreshGeneration &+= 1
+        machinesRefreshCount = 0
+        publishIfChanged(\.machinesRefreshing, false)
         machinesState = .idle
         purgeOwnerSessionData(previousOwnerId)
         LiveActivityService.shared.prepareForAccountSignOut()
@@ -1375,6 +1414,11 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     machineWipes = []
     forgottenMachines = []
     removedMachines = []
+    machinesReadsStarted += 1
+    machinesReadApplied = machinesReadsStarted
+    machinesRefreshGeneration &+= 1
+    machinesRefreshCount = 0
+    publishIfChanged(\.machinesRefreshing, false)
     machinesState = .idle
     machinesLoadTask?.cancel()
     machinesLoadTask = nil
@@ -3025,9 +3069,13 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
   /// answer must not hide a computer a newer one listed.
   private var machinesReadsStarted = 0
   private var machinesReadApplied = 0
+  private var machinesRefreshCount = 0
+  private var machinesRefreshGeneration = 0
   private var machinesLoadTask: Task<Void, Never>?
   private var lastMachinesReadCompletedAt: Date?
   private static let foregroundMachinesDebounceInterval: TimeInterval = 2.0
+  /// Matches desktop `MACHINES_TTL_MS` (15 s) for security-sensitive `keptSeparate` checks.
+  static let machineMetadataTTL: TimeInterval = 15.0
 
   func loadMachines(debounced: Bool = false) async {
 #if DEBUG
@@ -3056,26 +3104,51 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     }
   }
 
+  /// Each picker opening can recover a failed read or discover a newly paired
+  /// computer, even when the previous list is still warm. Join concurrent reads.
+  func refreshMachineMetadata(forFleetKey fleetKey: String, force: Bool) async {
+    guard isSignedIn, machinesState != .unconfigured,
+          force || !hasFreshMachineMetadata(forFleetKey: fleetKey) else { return }
+    if let task = machinesLoadTask {
+      await task.value
+    } else {
+      await loadMachines()
+    }
+  }
+
   private func performLoadMachines() async {
     guard isSignedIn, let requestedOwnerId = identity?.userId else { return }
     guard let baseURL = AccountConfig.directoryBaseURL else {
       publishIfChanged(\.machinesState, .unconfigured)
       return
     }
+    let refreshGeneration = machinesRefreshGeneration
+    machinesReadsStarted += 1
+    let readOrder = machinesReadsStarted
+    lastMachinesReadCompletedAt = nil
+    machinesRefreshCount += 1
+    publishIfChanged(\.machinesRefreshing, true)
+    defer {
+      if machinesRefreshGeneration == refreshGeneration {
+        machinesRefreshCount = max(0, machinesRefreshCount - 1)
+        if machinesRefreshCount == 0 { publishIfChanged(\.machinesRefreshing, false) }
+      }
+    }
     guard let initialSession = await pairingSession() else {
-      guard identity?.userId == requestedOwnerId, phase == .signedIn else { return }
+      guard identity?.userId == requestedOwnerId, phase == .signedIn,
+            readOrder > machinesReadApplied else { return }
+      machinesReadApplied = readOrder
+      lastMachinesReadCompletedAt = nil
       publishIfChanged(\.machinesState, .unreachable("Sign in again to load your computers."))
       return
     }
     guard initialSession.authorization.ownerId == requestedOwnerId,
-          isPairingCommitAuthorized(initialSession.authorization) else { return }
+          isPairingCommitAuthorized(initialSession.authorization), readOrder > machinesReadApplied else { return }
 
     // An account known to have no computers is read again behind that answer.
     if machines.isEmpty, machinesState != .loaded {
       publishIfChanged(\.machinesState, .loading)
     }
-    machinesReadsStarted += 1
-    let readOrder = machinesReadsStarted
     let refreshToken: () async -> String? = { [weak self] in
       guard let self,
             self.isPairingCommitAuthorized(initialSession.authorization) else { return nil }
@@ -3161,9 +3234,13 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
       machinesRead.send(fetched)
     } catch let error as AccountDirectoryClient.DirectoryError {
       guard isPairingCommitAuthorized(initialSession.authorization), readOrder > machinesReadApplied else { return }
+      machinesReadApplied = readOrder
+      lastMachinesReadCompletedAt = nil
       publishIfChanged(\.machinesState, .unreachable(error.localizedDescription))
     } catch {
       guard isPairingCommitAuthorized(initialSession.authorization), readOrder > machinesReadApplied else { return }
+      machinesReadApplied = readOrder
+      lastMachinesReadCompletedAt = nil
       publishIfChanged(\.machinesState, .unreachable("Couldn't load your computers."))
     }
   }

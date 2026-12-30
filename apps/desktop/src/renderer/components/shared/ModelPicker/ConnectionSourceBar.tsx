@@ -36,7 +36,7 @@ export const ConnectionSelector = memo(function ConnectionSelector({
   if (!chosen) return null;
   const { connections } = source;
   const noun = chosen.kind === "account" ? "account" : "key";
-  const multiple = connections.length > 1;
+  const multiple = connections.length > 1 || (connections.length === 1 && connections[0]?.id !== chosen.id);
   // One sign-in needs no line: the tab already names it.
   if (!multiple && (chosen.kind === "account" || (chosen.kind === "key" && chosen.blocked))) return null;
   return (

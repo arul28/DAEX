@@ -11,7 +11,13 @@ export const NOT_SIGNED_IN_LABEL = "Not signed in";
 export const UNKNOWN_LABEL = "Unknown";
 export const SETTING_UP_LABEL = "Setting up";
 
-export type MachineAccounts = { signedIn: number; broken: number; hasApiKey: boolean };
+export type MachineAccounts = {
+  signedIn: number;
+  broken: number;
+  hasApiKey: boolean;
+  /** The provider's own key saved in DAEX is here, not refused, and goes to the provider's own endpoint. */
+  savedKeyUsable?: boolean;
+};
 
 /** The registry describes saved logins. Only the runtime can confirm they work. */
 export function computerStatus(reported: ProviderStatusView, accounts: MachineAccounts | null, auth?: AiClaudeAvailability["auth"]): ProviderStatusView {
