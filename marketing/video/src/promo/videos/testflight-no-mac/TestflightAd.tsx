@@ -124,22 +124,22 @@ export const TestflightAd: React.FC = () => {
   const replyStack = bubbleBox.h + 28 + replyBox.h;
   const replyTop = Math.max(wide ? 176 : 210, (H - replyStack) / 2 + (wide ? 28 : 36));
 
-  const planTwo = fitW(wide ? PX.plan2 : PX.plan2q, wide ? 1680 : 1048);
-  const sendBox = fitW(PX.send, wide ? 560 : 520);
+  const planTwo = fitW(wide ? PX.plan2 : PX.plan2q, wide ? 1780 : 1048);
+  const sendBox = fitW(PX.send, wide ? 680 : 520);
   const planX = (W - planTwo.w) / 2;
-  const planY = wide ? 168 : 158;
+  const planY = wide ? 156 : 158;
   const sendX = (W - sendBox.w) / 2;
   const sendY = planY + planTwo.h + (wide ? 22 : 16);
 
-  const buildRow = fitW(wide ? PX.row : PX.rowq, wide ? 1680 : 1040);
+  const buildRow = fitW(wide ? PX.row : PX.rowq, wide ? 1760 : 1040);
   const buildingBox = fitW(wide ? PX.building : PX.buildingq, wide ? 1680 : 1040);
-  const sentBox = fitW(wide ? PX.sent : PX.sentq, wide ? 1760 : 1040);
+  const sentBox = fitW(PX.sentq, wide ? 1320 : 1040);
   const buildStack = buildRow.h + (wide ? 28 : 24) + buildingBox.h + (t >= T.sent ? 28 + sentBox.h : 0);
   const buildTop = Math.max(wide ? 168 : 200, (H - buildStack) / 2 + (wide ? 28 : 40));
   const buildingY = buildTop + buildRow.h + (wide ? 28 : 24);
   const sentY = buildingY + buildingBox.h + 28;
 
-  const ascBox = fitW(wide ? PX.asc : PX.ascq, wide ? 1640 : 1048);
+  const ascBox = fitW(wide ? PX.asc : PX.ascq, wide ? 1720 : 1048);
   const ascX = (W - ascBox.w) / 2;
   const ascY = wide ? 196 : Math.max(188, (H - ascBox.h) / 2 + 36);
 
@@ -294,7 +294,7 @@ export const TestflightAd: React.FC = () => {
                 ) : null}
                 {t >= T.sent ? (
                   <Shot
-                    file={wide ? "sent.png" : "sentq.png"}
+                    file="sentq.png"
                     x={(W - sentBox.w) / 2}
                     y={sentY + (1 - sentIn) * 20}
                     w={sentBox.w}
