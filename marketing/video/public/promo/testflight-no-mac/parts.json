@@ -1,4 +1,9 @@
 {
+  "context": {
+    "w": 805,
+    "h": 51,
+    "file": "context.png"
+  },
   "composer": {
     "w": 797,
     "h": 89,
@@ -10,23 +15,33 @@
     "file": "bubble.png"
   },
   "reply": {
-    "w": 526,
-    "h": 51,
+    "w": 802,
+    "h": 26,
     "file": "reply.png"
   },
-  "row": {
+  "checklist": {
     "w": 609,
-    "h": 73,
-    "file": "row.png"
+    "h": 172,
+    "file": "checklist.png"
+  },
+  "plan": {
+    "w": 609,
+    "h": 324,
+    "file": "plan.png"
   },
   "send": {
     "w": 155,
     "h": 37,
     "file": "send.png"
   },
+  "row": {
+    "w": 609,
+    "h": 73,
+    "file": "row.png"
+  },
   "receipt": {
-    "w": 805,
-    "h": 37,
+    "w": 231,
+    "h": 31,
     "file": "receipt-chip.png"
   },
   "building": {
@@ -35,9 +50,49 @@
     "file": "building.png"
   },
   "sent": {
+    "w": 703,
+    "h": 26,
+    "file": "sent.png"
+  },
+  "contextSquare": {
+    "w": 526,
+    "h": 77,
+    "file": "contextq.png"
+  },
+  "bubbleSquare": {
+    "w": 431,
+    "h": 72,
+    "file": "bubbleq.png"
+  },
+  "replySquare": {
     "w": 526,
     "h": 51,
-    "file": "sent.png"
+    "file": "replyq.png"
+  },
+  "buildingSquare": {
+    "w": 478,
+    "h": 26,
+    "file": "buildingq.png"
+  },
+  "sentSquare": {
+    "w": 526,
+    "h": 51,
+    "file": "sentq.png"
+  },
+  "checklistSquare": {
+    "w": 369,
+    "h": 172,
+    "file": "checklistq.png"
+  },
+  "planSquare": {
+    "w": 369,
+    "h": 438,
+    "file": "planq.png"
+  },
+  "rowSquare": {
+    "w": 369,
+    "h": 102,
+    "file": "rowq.png"
   },
   "composerSquare": {
     "w": 477,

@@ -4,6 +4,7 @@
  * the receipt, and the App Store Connect card.
  *   node capture/promo/testflight-no-mac.mjs
  */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,7 @@ const HIDE = [
   { text: "^Ada Lovelace$", up: "row" },
   { text: "^Draft #", up: "self" },
   { text: "^This computer$", up: "self" },
+  { text: "^Free$", up: "self", remove: true },
 ];
 
 const SESSION = "demo-chat-receipt";
@@ -72,6 +74,38 @@ async function hideCredits(app) {
   })()`);
 }
 
+async function hideTips(app) {
+  await app.evaluate(`(() => {
+    for (const el of document.querySelectorAll('[role="tooltip"], [data-radix-popper-content-wrapper]')) {
+      el.style.setProperty("display", "none", "important");
+    }
+  })()`);
+}
+
+function cropAlpha(file, pad = 16) {
+  const result = spawnSync(
+    "python3",
+    [
+      "-c",
+      `from PIL import Image
+im = Image.open(${JSON.stringify(file)}).convert("RGBA")
+bbox = im.split()[-1].getbbox()
+if not bbox:
+    raise SystemExit("empty alpha")
+x0, y0, x1, y1 = bbox
+pad = ${pad}
+x0 = max(0, x0 - pad); y0 = max(0, y0 - pad)
+x1 = min(im.width, x1 + pad); y1 = min(im.height, y1 + pad)
+im.crop((x0, y0, x1, y1)).save(${JSON.stringify(file)})
+print(x1 - x0, y1 - y0)`,
+    ],
+    { encoding: "utf8" },
+  );
+  if (result.status !== 0) throw new Error(result.stderr || `crop failed for ${file}`);
+  const [w, h] = result.stdout.trim().split(/\s+/).map(Number);
+  return { w, h };
+}
+
 async function cropShot(app, finder, file, pad = 10) {
   const r = await app.rect(finder);
   if (!r) throw new Error(`crop missing for ${file}`);
@@ -88,7 +122,10 @@ const userFinder = `() => {
 }`;
 const agentFinder = (needle) => `() => [...document.querySelectorAll("p")].find((el) => (el.textContent || "").includes(${JSON.stringify(needle)}))`;
 const rowFinder = `() => document.querySelector(".ade-apple-plan-list")`;
+const planFinder = `() => [...document.querySelectorAll(".ade-apple-plan-section")].find((el) => (el.querySelector(".ade-apple-plan-section-title")?.textContent || "").includes("Where should I build it"))`;
+const checklistFinder = `() => [...document.querySelectorAll(".ade-apple-plan-section")].find((el) => (el.querySelector(".ade-apple-plan-section-title")?.textContent || "").includes("Before you can send it"))`;
 const sendFinder = `() => [...document.querySelectorAll("button")].find((b) => (b.textContent || "").includes("Send to TestFlight"))`;
+const contextFinder = `() => [...document.querySelectorAll("p")].find((el) => (el.textContent || "").includes("ReceiptView refetches"))`;
 const receiptFinder = `() => document.querySelector('[data-testid="apple-plan-receipt"]')`;
 const ascFinder = `() => [...document.querySelectorAll("article.ade-asch-app")].find((el) => el.querySelector("h3")?.textContent === "Harbor")`;
 
@@ -106,6 +143,8 @@ try {
   });
   await ready(chat, "Cache the receipt fetch");
   await nameStory(chat);
+  const context = await chat.isoStill(contextFinder, path.join(out, "context.png"), 6);
+  parts.context = { w: context[2], h: context[3], file: "context.png" };
 
   const box = await chat.rect(composerFinder);
   if (!box) throw new Error("composer missing");
@@ -168,24 +207,33 @@ try {
   await ready(ship, "No Mac needed");
   await nameStory(ship);
   await hideCredits(ship);
+  await hideTips(ship);
+  await ship.evaluate(`(() => { document.body.dispatchEvent(new MouseEvent("mouseleave")); })()`);
+  await wait(300);
+  const checklist = await ship.isoStill(checklistFinder, path.join(out, "checklist.png"), 12);
+  const plan = await ship.isoStill(planFinder, path.join(out, "plan.png"), 12);
+  const send = await ship.isoStill(sendFinder, path.join(out, "send.png"), 10);
+  parts.checklist = { w: checklist[2], h: checklist[3], file: "checklist.png" };
+  parts.plan = { w: plan[2], h: plan[3], file: "plan.png" };
+  parts.send = { w: send[2], h: send[3], file: "send.png" };
   await ship.evaluate(`(() => {
-    for (const row of document.querySelectorAll(".ade-apple-plan-row")) {
-      if (row.getAttribute("data-testid") !== "apple-plan-option-release-cloud") row.style.setProperty("display", "none", "important");
+    for (const row of [...document.querySelectorAll(".ade-apple-plan-row")]) {
+      if (row.getAttribute("data-testid") !== "apple-plan-option-release-cloud") row.remove();
     }
   })()`);
-  await wait(300);
+  await wait(200);
+  await hideTips(ship);
   const row = await ship.isoStill(rowFinder, path.join(out, "row.png"), 14);
-  const send = await ship.isoStill(sendFinder, path.join(out, "send.png"), 10);
   parts.row = { w: row[2], h: row[3], file: "row.png" };
-  parts.send = { w: send[2], h: send[3], file: "send.png" };
-  console.log("ship", parts.row, parts.send);
+  console.log("ship", parts.plan, parts.row, parts.send);
 
   await ship.evaluate(`window.__adeMockEmitChatEvent(${JSON.stringify(SESSION)}, { type: "pending_input_resolved", itemId: "mock-question-blocking", resolution: "accepted", answers: { apple_plan_option: ["release-cloud"] }, turnId: "mock-question-turn" }, true)`);
   await ready(ship, "DAEX builds it for you");
   await nameStory(ship);
   await wait(400);
-  const receipt = await ship.isoStill(receiptFinder, path.join(out, "receipt-chip.png"), 8);
-  parts.receipt = { w: receipt[2], h: receipt[3], file: "receipt-chip.png" };
+  await ship.isoStill(receiptFinder, path.join(out, "receipt-chip.png"), 8);
+  const receipt = cropAlpha(path.join(out, "receipt-chip.png"), 18);
+  parts.receipt = { w: Math.round(receipt.w / 2), h: Math.round(receipt.h / 2), file: "receipt-chip.png" };
 
   await emit(ship, {
     type: "text",
@@ -236,8 +284,12 @@ try {
   });
   await wait(400);
   await nameStory(narrow);
-  const reply = await narrow.isoStill(agentFinder("No Mac needed"), path.join(out, "reply.png"), 4);
-  parts.reply = { w: reply[2], h: reply[3], file: "reply.png" };
+  const context = await narrow.isoStill(contextFinder, path.join(out, "contextq.png"), 6);
+  const bubble = await narrow.isoStill(userFinder, path.join(out, "bubbleq.png"), 6);
+  const reply = await narrow.isoStill(agentFinder("No Mac needed"), path.join(out, "replyq.png"), 4);
+  parts.contextSquare = { w: context[2], h: context[3], file: "contextq.png" };
+  parts.bubbleSquare = { w: bubble[2], h: bubble[3], file: "bubbleq.png" };
+  parts.replySquare = { w: reply[2], h: reply[3], file: "replyq.png" };
 
   await narrow.open({
     route: "/work",
@@ -257,7 +309,7 @@ try {
   });
   await wait(400);
   await nameStory(narrow);
-  const building = await narrow.isoStill(agentFinder("The signed release is building"), path.join(out, "building.png"), 4);
+  const building = await narrow.isoStill(agentFinder("The signed release is building"), path.join(out, "buildingq.png"), 4);
   await emit(narrow, {
     type: "text",
     text: "Sent the build to App Store Connect. TestFlight shows it once Apple has processed it, often 5 to 30 minutes.",
@@ -266,49 +318,44 @@ try {
   });
   await wait(400);
   await nameStory(narrow);
-  const sent = await narrow.isoStill(agentFinder("Sent the build to App Store Connect"), path.join(out, "sent.png"), 4);
-  parts.building = { w: building[2], h: building[3], file: "building.png" };
-  parts.sent = { w: sent[2], h: sent[3], file: "sent.png" };
-  console.log("narrow", parts.reply, parts.building, parts.sent);
+  const sent = await narrow.isoStill(agentFinder("Sent the build to App Store Connect"), path.join(out, "sentq.png"), 4);
+  parts.buildingSquare = { w: building[2], h: building[3], file: "buildingq.png" };
+  parts.sentSquare = { w: sent[2], h: sent[3], file: "sentq.png" };
+  console.log("narrow", parts.replySquare, parts.buildingSquare, parts.sentSquare);
 } finally {
   await narrow.close();
 }
 
-const lines = await startSession({ width: 900, height: 780, scale: 2 });
+const squareShip = await startSession({ width: 780, height: 980, scale: 2 });
 try {
-  await lines.open({
+  await squareShip.open({
     route: "/work",
     params: { laneId: LANE, sessionId: SESSION, adePendingInputMode: "slow", adeApplePlanCard: "ship-ready" },
     hide: HIDE,
     film: false,
-    settleMs: 800,
+    settleMs: 900,
   });
-  await ready(lines, "DAEX builds it for you");
-  await lines.evaluate(`window.__adeMockEmitChatEvent(${JSON.stringify(SESSION)}, { type: "pending_input_resolved", itemId: "mock-question-blocking", resolution: "accepted", answers: { apple_plan_option: ["release-cloud"] }, turnId: "mock-question-turn" }, true)`);
-  await ready(lines, "DAEX builds it for you");
-  await emit(lines, {
-    type: "text",
-    text: "The signed release is building. Usually under 30 minutes. No Mac needed.",
-    messageId: "ship-build",
-    turnId: "turn-ship-2",
-  });
-  await wait(400);
-  await nameStory(lines);
-  const building = await lines.isoStill(agentFinder("The signed release is building"), path.join(out, "building.png"), 6);
-  await emit(lines, {
-    type: "text",
-    text: "Sent the build to App Store Connect. TestFlight shows it once Apple has processed it, often 5 to 30 minutes.",
-    messageId: "ship-sent",
-    turnId: "turn-ship-2",
-  });
-  await wait(400);
-  await nameStory(lines);
-  const sent = await lines.isoStill(agentFinder("Sent the build to App Store Connect"), path.join(out, "sent.png"), 6);
-  parts.building = { w: building[2], h: building[3], file: "building.png" };
-  parts.sent = { w: sent[2], h: sent[3], file: "sent.png" };
-  console.log("lines", parts.building, parts.sent);
+  await ready(squareShip, "DAEX builds it for you");
+  await nameStory(squareShip);
+  await hideCredits(squareShip);
+  await hideTips(squareShip);
+  await wait(200);
+  const checklist = await squareShip.isoStill(checklistFinder, path.join(out, "checklistq.png"), 12);
+  const plan = await squareShip.isoStill(planFinder, path.join(out, "planq.png"), 12);
+  parts.checklistSquare = { w: checklist[2], h: checklist[3], file: "checklistq.png" };
+  parts.planSquare = { w: plan[2], h: plan[3], file: "planq.png" };
+  await squareShip.evaluate(`(() => {
+    for (const row of [...document.querySelectorAll(".ade-apple-plan-row")]) {
+      if (row.getAttribute("data-testid") !== "apple-plan-option-release-cloud") row.remove();
+    }
+  })()`);
+  await wait(250);
+  await hideTips(squareShip);
+  const row = await squareShip.isoStill(rowFinder, path.join(out, "rowq.png"), 12);
+  parts.rowSquare = { w: row[2], h: row[3], file: "rowq.png" };
+  console.log("square ship", parts.checklistSquare, parts.planSquare, parts.rowSquare);
 } finally {
-  await lines.close();
+  await squareShip.close();
 }
 
 const square = await startSession({ width: 860, height: 760, scale: 2 });
