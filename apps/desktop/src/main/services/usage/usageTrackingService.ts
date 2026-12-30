@@ -6444,14 +6444,14 @@ export function createUsageTrackingService({
   async function getAdeUsageStats(
     args: GetAdeUsageStatsArgs = {},
     forScope: AttachedScope = defaultScope,
-    readDatabase?: (range: ResolvedAdeUsageRange) => Promise<AdeDatabaseUsageStats | null>,
+    readDatabase?: (range: ResolvedAdeUsageRange, key: string) => Promise<AdeDatabaseUsageStats | null>,
   ): Promise<AdeUsageStats> {
     const nowMs = Date.now();
     const scope = normalizeScope(args.scope);
     captureScopeAnalytics(scope, forScope);
     const range = resolveAdeUsageRange(args, nowMs);
     const exactRange = Boolean(args.since || args.until);
-    const cacheKey = githubStatsCacheKey(range, exactRange, forScope);
+    const cacheKey = statsRangeKey(range, exactRange, forScope);
     const githubCached = githubStatsCache.get(cacheKey)?.stats ?? null;
     const machineSnapshot = lastSnapshot;
     const scopeProjectCosts = cachedProjectCostsByRoot.get(scopeRootKey(forScope.projectRoot)) ?? [];
@@ -6476,7 +6476,7 @@ export function createUsageTrackingService({
       refreshStatsInBackground(range, { provider: providerNeedsRefresh, github: githubNeedsRefresh }, exactRange, forScope);
     }
     const databaseStats = readDatabase
-      ? await readDatabase(range)
+      ? await readDatabase(range, cacheKey)
       : collectDatabaseStatsForRange(range, forScope.db);
     if (readDatabase) {
       serviceAbortController.signal.throwIfAborted();
@@ -6684,7 +6684,7 @@ export function createUsageTrackingService({
     exactRange = false,
     forScope: AttachedScope = defaultScope,
   ): void {
-    const key = `${githubStatsCacheKey(range, exactRange, forScope)}:${requested.provider ? "provider" : ""}:${requested.github ? "github" : ""}`;
+    const key = `${statsRangeKey(range, exactRange, forScope)}:${requested.provider ? "provider" : ""}:${requested.github ? "github" : ""}`;
     if (statsRefreshInFlight.has(key)) return;
     const task = (async () => {
       const work: Promise<unknown>[] = [];
@@ -6700,7 +6700,7 @@ export function createUsageTrackingService({
     statsRefreshInFlight.set(key, task);
   }
 
-  function githubStatsCacheKey(
+  function statsRangeKey(
     range: ResolvedAdeUsageRange,
     exactRange = false,
     forScope: AttachedScope = defaultScope,
@@ -6727,7 +6727,7 @@ export function createUsageTrackingService({
     waitForComplete = false,
     forScope: AttachedScope = defaultScope,
   ): Promise<GitHubActivityStats> {
-    const cacheKey = githubStatsCacheKey(range, exactRange, forScope);
+    const cacheKey = statsRangeKey(range, exactRange, forScope);
     const cached = githubStatsCache.get(cacheKey);
     if (cached && Date.now() - cached.fetchedAtMs < GITHUB_STATS_CACHE_TTL_MS) {
       return cached.stats;
@@ -6777,7 +6777,7 @@ export function createUsageTrackingService({
     const { dailyDatabase } = input;
     const { db } = scope;
     const readStats = db && dailyDatabase
-      ? (range: ResolvedAdeUsageRange, interactive = false) => collectAdeDatabaseUsageStatsAsync(db, range, {
+      ? (range: ResolvedAdeUsageRange, interactive: boolean) => collectAdeDatabaseUsageStatsAsync(db, range, {
         ...dailyDatabase, signal: readSignal, logger: scope.logger, interactive,
       })
       : undefined;
@@ -6786,8 +6786,9 @@ export function createUsageTrackingService({
     // still belong to each request. Daily reporting always gets a cold read.
     const pending = new Map<string, Promise<AdeDatabaseUsageStats | null>>();
     const readInteractive = readStats && !dependencies?.collectDatabaseStats
-      ? (range: ResolvedAdeUsageRange) => {
-        const key = JSON.stringify([range.since, range.until]);
+      ? (range: ResolvedAdeUsageRange, key: string) => {
+        // Same-day preset refreshes share the first in-flight snapshot. The
+        // range key keeps explicit bounds distinct, even on the same day.
         const existing = pending.get(key);
         if (existing) return existing;
         const read = readStats(range, true).finally(() => pending.delete(key));
@@ -6819,7 +6820,7 @@ export function createUsageTrackingService({
         const stats = await getAdeUsageStats(
           { preset: "today", until, scope: "project" },
           scope,
-          readStats,
+          readStats ? (range) => readStats(range, false) : undefined,
         );
         readSignal.throwIfAborted();
         return stats;

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { encodeActiveDayBits } from "../lanes/laneUsageTombstone";
 import type { AdeDb } from "../state/kvDb";
@@ -226,6 +226,23 @@ describe("project usage on disk", () => {
       expect(hasActiveUsageStatsWorker(dbPath)).toBe(false);
       expect((await concurrent).summary).toEqual(stats.summary);
       expect(stats.summary).toMatchObject({ trackedAdeTokens: 42, totalInteractions: 1 });
+
+      // Live updates ask for the preset again without supplying a timestamp.
+      const now = Date.parse(at(8, 13));
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      try {
+        const first = scope.getAdeUsageStats({ preset: "7d", scope: "project" });
+        clock.mockReturnValue(now + 100);
+        const second = scope.getAdeUsageStats({ preset: "7d", scope: "project" });
+        const firstStats = await first;
+        const queuedAnotherScan = hasActiveUsageStatsWorker(dbPath);
+        const secondStats = await second;
+        expect(queuedAnotherScan).toBe(false);
+        expect(secondStats.summary).toEqual(firstStats.summary);
+        expect(secondStats.range.until).toBe(new Date(now + 100).toISOString());
+      } finally {
+        clock.mockRestore();
+      }
 
       expect(db.all<{ journal_mode: string }>("PRAGMA journal_mode = DELETE")[0]?.journal_mode).toBe("delete");
       db.run(`insert into usage_events(id, project_id, client_surface, action, feature, occurred_at)

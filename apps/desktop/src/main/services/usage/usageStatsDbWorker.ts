@@ -57,28 +57,27 @@ try {
 
 // One WAL snapshot per path, even across a close/reopen. Only a real worker
 // exit hands off the slot, never a timeout while SQLite may still be running.
-const readers = new Map<string, Set<() => void>>();
+type ReaderQueue = Set<(error?: Error) => void>;
+// A null slot is a worker that outlived its shutdown limit. It still owns
+// the path, but new reads must fail until SQLite has actually released it.
+const readers = new Map<string, ReaderQueue | null>();
 const READ_TIMEOUT_MS = 15_000;
 
 export function hasActiveUsageStatsWorker(dbPath: string): boolean {
   return readers.has(dbPath);
 }
 
-function waitForReader(queue: Set<() => void>, signal: AbortSignal): Promise<void> {
+function waitForReader(queue: ReaderQueue, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     function finish(error?: Error) {
-      clearTimeout(timeout);
       signal.removeEventListener("abort", cancel);
-      queue.delete(start);
+      queue.delete(finish);
       if (error) reject(error);
       else resolve();
     }
-    const start = () => finish();
     const cancel = () => finish(new DOMException("Usage statistics read cancelled.", "AbortError"));
-    const timeout = setTimeout(() => finish(new Error("Usage statistics read timed out.")), READ_TIMEOUT_MS);
-    timeout.unref();
     signal.addEventListener("abort", cancel, { once: true });
-    queue.add(start);
+    queue.add(finish);
   });
 }
 
@@ -88,6 +87,7 @@ export async function runUsageStatsReads<T>(
 ): Promise<T> {
   signal.throwIfAborted();
   const queue = readers.get(dbPath);
+  if (queue === null) throw new Error("Usage statistics reader is still shutting down.");
   if (queue) await waitForReader(queue, signal);
   else readers.set(dbPath, new Set());
 
@@ -136,7 +136,14 @@ export async function runUsageStatsReads<T>(
         void worker.terminate().catch(() => undefined);
         worker.unref();
       }, 2_000);
-      shutdownLimit = setTimeout(() => settle(1), 2_500);
+      shutdownLimit = setTimeout(() => {
+        // Only active scans spend their read budget. If the active reader
+        // cannot stop, reject the queue rather than leaving it waiting forever.
+        const waiting = readers.get(dbPath);
+        readers.set(dbPath, null);
+        for (const finish of waiting ?? []) finish(readFailed);
+        settle(1);
+      }, 2_500);
       forceStop.unref();
       shutdownLimit.unref();
       if (!closing) {
