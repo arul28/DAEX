@@ -197,20 +197,18 @@ accepted and changes nothing: a plan always runs on this computer. A
 before a launch, install, test or target listing; a tracked `.xcodeproj` is
 never rewritten.
 
-**Plan cards.** `apple plan <intent> --ask` (`apple/applePlanResolver.ts`,
-card `ApplePlanCard.tsx`) lists every route that could work; one that isn't
-ready stays on the card with a plain reason (`unavailable`) and its `setup`
-steps, and only routes that can't apply (Expo Go for a SwiftUI app) are left
-out. The app is the agent's choice, never a card: in a repository with several
-apps and no `--path`, the plan returns `several_apps` with one command per app,
-and a card for an app the agent chose names it (`appName`). The agent never
-picks the route: when `--ask` runs out of time it returns
-`answerWait.state: "waiting"`, and the person's later pick reaches it by itself.
-For `preview` and `test` the card is "Where should iPhone work run?", the one
-every iPhone build, run and test shares: see
-[Devices and machines](../sync-and-multi-device/devices-and-machines.md#where-iphone-android-and-mac-app-work-runs-the-persons-pick).
-Naming a Mac with `--target` or `--machine` alone inspects the plan. Only
-`--ask` can open the picker. The person's saved choice takes precedence.
+**Planning.** `apple plan <intent> --text` inspects routes without opening a
+card (`apple/applePlanResolver.ts`). For several apps, `several_apps` lists
+commands. The agent chooses the app with `--path`. For preview and test,
+`--target` inspects a preference. Use `--machine "Mac Studio"` to route
+actions to the requested Mac. Follow the [machine choice and approval rules](../sync-and-multi-device/devices-and-machines.md#where-iphone-android-and-mac-app-work-runs-the-persons-pick)
+and keep the active simulator for retries and proof.
+
+**Plan cards.** Explain any missing decision or permission before adding
+`--ask`. The card (`ApplePlanCard.tsx`) shows applicable routes, setup steps
+and reasons for unavailability. While `answerWait.state` is `waiting`,
+leave it open. The answer reaches the chat automatically.
+
 The rest of this section is about the other intents' cards. The card outlives the turn (also on Codex, whose turn end
 otherwise cancels ADE cards) and one chat holds one open plan card: a newer
 ask closes the older one as replaced. "Use this next time" works on any

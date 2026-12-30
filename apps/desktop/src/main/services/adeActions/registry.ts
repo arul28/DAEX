@@ -7602,7 +7602,7 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
       const userId = runtime.accountAuthService?.getStatus().userId;
       if (onCloudComputer || !userId) return { allow: false, reason: "not_eligible" };
       const setting = await readHydratedMachineChecksSetting(runtime.accountSettingsStore, machineKey);
-      if (!setting.loaded || !setting.allowed) return { allow: false, reason: setting.loaded ? "setting_off" : "setting_unloaded" };
+      if (!setting.loaded || (setting.explicit && !setting.allowed)) return { allow: false, reason: setting.loaded ? "setting_off" : "setting_unloaded" };
       const health = await peerHealthForWait(runtime, userId, machineKey);
       if (!health || runtime.accountAuthService?.getStatus().userId !== userId) return { allow: false, reason: "not_eligible" };
       return evaluatePeerAutoChecks({

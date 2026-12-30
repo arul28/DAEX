@@ -1126,6 +1126,10 @@ export type GlobalOptions = {
    * for the commands that support it.
    */
   machine?: string | null;
+  /** A device source names an account key. Never resolve it as a display name. */
+  deviceMachineKey?: string;
+  /** Explicit Mac work via --mac-app or the mac-desktop command family. */
+  macApp?: boolean;
   /** `--all-machines`: run a list command on every machine and merge the rows. */
   allMachines?: boolean;
   /** One machine's part of an `--all-machines` list: it reads no folder but the ones named here. */
@@ -4735,6 +4739,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   \`daex windows-desktop\` both work. NOTE: \`daex desktop\` is the separate ${BRAND.NAME}
   desktop-app launcher, not this.
 
+  Use --mac-app on each screen command that needs the chat's Mac, including
+  follow-ups. mac-desktop and mac-desk imply it. --here or --machine <name>
+  overrides the destination for one command.
+
   Every subcommand is lane-scoped. --lane defaults to ADE_LANE_ID, and a
   chat-bound caller is pinned to its chat's lane. Output flags (--text, --json)
   may come last, even after \`--\`.
@@ -5171,6 +5179,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   it, and file proof from it. Playwright, agent-browser and Computer Use can
   attach to the same app; ${BRAND.NAME} keeps the session and turns captures into chat
   context. Aliases: \`daex app\` and \`daex electron\`.
+
+  For a Mac app, pass --mac-app on launch and each follow-up before any --.
+  Use --here or --machine <name> to override the chat's Mac for one command.
 
   Each lane has its own session. --lane defaults to ADE_LANE_ID and --chat-session
   to ADE_CHAT_SESSION_ID. With neither, a call made from inside a lane worktree
@@ -32881,14 +32892,19 @@ function buildMachinesPlan(args: string[]): CliPlan {
                   ...(extra.cloud === true ? { cloud: true } : {}),
                   ...(asString(extra.loadStatus) && !asString(entry.loadStatus) ? { loadStatus: extra.loadStatus, loadSummary: extra.loadSummary ?? null } : {}),
                   ...(asString(extra.healthStatus) && !asString(entry.healthStatus) ? { healthStatus: extra.healthStatus } : {}),
-                  ...(entry.checksAllowed === undefined && extra.checksAllowed !== undefined ? { checksAllowed: extra.checksAllowed } : {}),
-                  ...(extra.checksAllowedExplicit === true ? { checksAllowedExplicit: true } : {}),
+                  ...(entry.checksAllowed === undefined && extra.checksAllowed !== undefined
+                    ? { checksAllowed: extra.checksAllowed, checksAllowedExplicit: extra.checksAllowedExplicit === true }
+                    : {}),
                 }
               : entry;
             const isCloudEntry = merged.cloud === true || isRecord(merged.cloud);
             if (isCloudEntry) return { ...merged, cloud: true, checksAllowed: false };
             // Fail closed when Cloud computer list could not be read: never report `checksAllowed: true`.
             if (!cloudKnown && merged.checksAllowed === true) return { ...merged, checksAllowed: null };
+            // A legacy roster can report an implicit true. Keep JSON and text in sync.
+            if (merged.isThisMachine !== true && merged.checksAllowed === true && merged.checksAllowedExplicit !== true) {
+              return { ...merged, checksAllowed: false };
+            }
             return merged;
           })
         : markedRaw;
@@ -53319,6 +53335,11 @@ async function runCli(
   }
   // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its machine as `<chat> --machine <pinned machine>`.
   const parsed = await routedFromForeignChatId(extractMachineTargeting(chosen));
+  if (parsed.options.macApp && !hasHelpFlag(parsed.command) && parsed.command[1] !== "help") {
+    if (parsed.options.allMachines || (!parsed.options.machine && process.platform !== "darwin")) {
+      throw new CliUsageError("Mac app work needs one Mac. Use daex devices ask mac to choose one in this chat, or pass --machine <Mac>.");
+    }
+  }
   await applyAccountProjectSelector(parsed.options);
   return await withShellScopeFor(parsed.options, async () => {
     if (isChatLocateCommand(parsed.command)) return await runChatLocate(parsed);
@@ -53631,6 +53652,17 @@ async function runParsedCli(
   }
   await resolveCliCloudEnabled(parsed);
   const plan = await buildCliPlanReadingSessionLinearIssues(parsed);
+  if (plan.kind === "execute" && plan.formatter === "apple-plan") {
+    // Resolve only after validating the command. Use the same action argument
+    // and older-brain response check as an explicit --machine on a local plan.
+    const params = plan.steps[0]?.params;
+    const call = isRecord(params) && isRecord(params.arguments) ? params.arguments : null;
+    const args = call && isRecord(call.args) ? call.args : null;
+    if (args && (args.intent === "preview" || args.intent === "test") && !args.targetPreference && !args.change) {
+      const targetPreference = await (await loadCliDevices()).chatApplePlanTarget(parsed.options);
+      if (targetPreference) plan.steps[0] = withActionStepArgs(plan.steps[0]!, "ios_simulator", { targetPreference });
+    }
+  }
   if (plan.kind === "help") {
     let output: string;
     if (parsed.options.json && plan.catalogTopic !== undefined) {

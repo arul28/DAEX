@@ -1057,7 +1057,7 @@ private struct SettingsMachineChecksSection: View {
   @ObservedObject private var account = AccountService.shared
   @State private var loaded = false
   @State private var loadError: String? = nil
-  @State private var allowed = true
+  @State private var allowed = false
   @State private var saving = false
   @State private var saveError: String? = nil
 
@@ -1153,7 +1153,7 @@ private struct SettingsMachineChecksSection: View {
     guard !isCloud, signedIn, let key = validKey else {
       loaded = true
       loadError = nil
-      allowed = !isCloud
+      allowed = false
       return
     }
     loaded = false
@@ -1294,6 +1294,6 @@ private struct SettingsMachineChecksSection: View {
   private static func parseAllowed(_ raw: Any?) -> Bool {
     if let flag = raw as? Bool { return flag }
     if let dict = raw as? [String: Any], let flag = dict["allowed"] as? Bool { return flag }
-    return true
+    return false
   }
 }

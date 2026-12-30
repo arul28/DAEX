@@ -5,6 +5,7 @@ import { createApplePlanResolver } from "../../desktop/src/main/services/apple/a
 import { createApplePlanPrefsStore } from "../../desktop/src/main/services/apple/applePlanPrefs";
 import { cloudAppleCall, cloudMachineAppleCommand } from "./cliCloudIphone";
 import { extractMachineTargeting } from "./cliMachineTargeting";
+import { withChatDeviceChoice } from "./cliDevices";
 import { describe, expect, it, vi } from "vitest";
 import {
   applePlanExitCode,
@@ -130,7 +131,7 @@ describe("Apple plan execution contracts", () => {
                   if (intent === "ship") expect(call).toMatchObject({ action: "release", args: build });
                   if (intent === "test") expect(call.action).toBe("runTests");
                 } else {
-                  const target = extractMachineTargeting(parsed);
+                  const target = extractMachineTargeting(parsed.command.includes("--here") ? (await withChatDeviceChoice(parsed)).parsed : parsed);
                   const execution = buildCliPlan(target.command, target.options);
                   expect(execution.kind, step.argv.join(" ")).toBe("execute");
                   if (option.id.startsWith("release-") && execution.kind === "execute") {

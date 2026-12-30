@@ -5885,7 +5885,6 @@ export function createMultiProjectRpcRequestHandler(
           throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
         }
       }
-      const loadDeviceWorkFor = async () => (await import("../../desktop/src/main/services/adeActions/registry")).deviceWorkFor;
       // Where iPhone, Android and Mac app work runs is the person's pick: an
       // agent's work on another computer waits for it (`services/devicePicks`).
       // Fail closed when the chat's project/picks cannot be loaded.
@@ -7106,18 +7105,9 @@ export function createMultiProjectRpcRequestHandler(
             }
           }
         }
-        let error: unknown = caught;
-        // The computer the person picked is gone or off: they are asked for another one.
-        const lost = isRecord(caught) && (caught.code === "machine_not_found" || caught.code === "machine_offline");
-        if (work && callerChat && located && lost) {
-          const kind = devicePickKindOfAction(work.domain, work.action, true);
-          if (kind) {
-            const deviceWorkFor = await loadDeviceWorkFor();
-            error = await deviceWorkFor(located.runtime).picks.askInstead({
-              kind, chatSessionId: callerChat, laneId: null, target: machinePlace(machine), named: machine, why: devicePickReasonOfAction(work.action),
-            }).catch((failed: unknown) => failed) ?? caught;
-          }
-        }
+        // Return the actual failure. Only the caller knows whether the
+        // person permitted alternatives or required this exact machine.
+        const error = caught;
         const code = isRecord(error) && typeof error.code === "string" ? error.code : null;
         throw new JsonRpcError(
           JsonRpcErrorCode.invalidRequest,

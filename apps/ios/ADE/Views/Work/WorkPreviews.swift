@@ -2569,6 +2569,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// "Where should iPhone work run?": asked by the chat and by a helper, for
   /// Android and a Mac app; the small line, its Change sheet, and a closed card.
   case applePlanWhere = "apple-plan-where"
+  /// Five places with the paid cloud iPhone picked; and the same where only this chat can keep the pick.
+  case applePlanWhereCrowded = "apple-plan-where-crowded"
+  case applePlanWhereChatOnly = "apple-plan-where-chat-only"
   case applePlanWhereHelper = "apple-plan-where-helper"
   case applePlanWhereAndroid = "apple-plan-where-android"
   case applePlanWhereMac = "apple-plan-where-mac"
@@ -3375,6 +3378,8 @@ struct ADEPreviewScreenHost: View {
     case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
     case .applePlanLink: WorkApplePhoneLinkPreview()
     case .applePlanWhere: WorkApplePlanCardPreview(variant: "where")
+    case .applePlanWhereCrowded: WorkApplePlanCardPreview(variant: "where-crowded", picked: "cloud-iphone")
+    case .applePlanWhereChatOnly: WorkApplePlanCardPreview(variant: "where-chat-only", picked: "cloud-iphone")
     case .applePlanWhereHelper: WorkApplePlanCardPreview(variant: "where-helper")
     case .applePlanWhereAndroid: WorkApplePlanCardPreview(variant: "where-android")
     case .applePlanWhereMac: WorkApplePlanCardPreview(variant: "where-mac")
@@ -6362,7 +6367,16 @@ struct HubComposerPreviewHost: View {
 /// (`WorkApplePlanCardFixtures`), through the real parser and strip.
 struct WorkApplePlanCardPreview: View {
   let variant: String
-  var expired = false
+  let expired: Bool
+
+  /// `picked`: the place the person has already tapped.
+  init(variant: String, expired: Bool = false, picked: String? = nil) {
+    self.variant = variant
+    self.expired = expired
+    guard let picked, let planId = WorkApplePlanCardFixtures.card(variant)["planId"] as? String else { return }
+    let key = WorkApplePlanPicks.key(requestId: "apple-plan-1", planId: planId)
+    if WorkApplePlanPicks.kept[key] == nil { WorkApplePlanPicks.kept[key] = .init(optionId: picked, remember: nil) }
+  }
 
   var body: some View {
     let (question, detail) = WorkApplePlanCardFixtures.detailText(variant)

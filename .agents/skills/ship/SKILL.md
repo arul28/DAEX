@@ -210,20 +210,13 @@ blockers until captured; never mark them proven from simulated tests. A stack
 entry cannot reach `ready-stacked` while any of them is required at its position
 and still uncaptured — record it as `blocked` with the scenario id, or defer it
 to a named higher layer in `deferredProofScenarios`.
-Before you record any platform proof as external or uncaptured, list the
-account's machines and devices (`daex machines list --projects --capabilities
---text`, `daex devices --text`). On a `healthy` own machine that has this
-project and `checks: auto`, run a normal `--machine` shell check directly and
-say what ran where; ask first (`daex chat ask`, naming it and why) only when
-shell approval is needed (`busy`/low-resource, `checks: ask`, `--clone`, heavy
-work, or opens windows there — skills **daex-cli-control-plane**,
-**daex-computer-use**), and while an asked question is unanswered the scenario
-stays `blocked` with that question as its next step. For iPhone/Android device
-proofs, use DAEX's device commands (`daex apple`, `daex android`) and keep the
-person's saved computer: when load alone blocks a saved device
-(`device_pick_cooling` / `answerWait.state = cooling`), do **not** re-ask,
-reopen a picker, or switch targets — note once that you are waiting and continue
-other work while DAEX wakes the chat. Leave for the person only what needs their
+Before marking platform proof unavailable, check permitted machines with
+`daex machines list --projects --capabilities --text` and `daex devices --text`.
+Follow **daex-computer-use** `references/other-machines.md` for machine choice
+and approvals. Use `--machine` to route proof, keep the active session through
+cleanup and say what ran where. Explain the concrete need before requesting
+missing permission. While waiting for a decision, keep the scenario `blocked`
+with that decision as its next step. Leave for the person only what needs their
 hands (a keypress no DAEX surface can make, such as a global shortcut on a Mac;
 a permission or password prompt; a clean-host install), as a short concrete list
 in the blocked summary.
@@ -232,8 +225,8 @@ in the blocked summary.
 compile, build, or run `ADETests` for `apps/ios/` (only `ios-testflight.yml`
 archives asynchronously after desktop betas). Never treat green GitHub PR CI as
 iOS verification. Whenever the branch diff touches `apps/ios/`, require a
-passing Xcode build on a Mac (locally, via `daex apple` keeping the saved Mac,
-or via `--machine` on an online Mac), passing `ADETests` suites covering any
+passing Xcode build on the selected Mac (locally, via `daex apple` or
+`--machine`), passing `ADETests` suites covering any
 changed non-UI logic (`Models/`, `Services/`, sync, auth, decoding — falling
 back to full `ADETests` when no narrower suite can be identified), and fresh
 simulator screenshots for changed screens (unless the user explicitly accepts a
