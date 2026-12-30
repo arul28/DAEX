@@ -7,13 +7,16 @@ import {
   hasTestedApiKey,
   isLoopback,
   isOpenCodeApiConnectionProviderId,
+  openCodeConsoleModelSource,
   OPENCODE_API_CONNECTION_PROVIDER_PREFIX,
   parseStoredApiConnection,
   type ApiFormat,
   type StoredApiConnection,
 } from "../../../shared/apiConnections";
+import { parseOpenCodeSelection, type ConnectionSelection } from "../../../shared/connectionPreferences";
 import { decodeOpenCodeRegistryId, type ModelDescriptor } from "../../../shared/modelRegistry";
-import type { AccountVaultItem } from "../../../shared/types/accountVault";
+import type { ConnectionRoute } from "../../../shared/connectionRoute";
+import { isAccountVaultItemUploaded, type AccountVaultItem } from "../../../shared/types/accountVault";
 import {
   DEFAULT_WHERE_SCOPE,
   normalizeWhereScope,
@@ -26,14 +29,17 @@ import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import type { Logger } from "../logging/logger";
 import { stableStringify } from "../shared/utils";
 import type { OpenCodeProviderBlock, OpenCodeProviderMap } from "./openCodeConfig";
+import { resolveNativeKeyLinks, type NativeKeyTarget, type ResolvedNativeKey } from "./nativeKeyLinks";
 
 /**
- * Syncs scoped account API connections from the encrypted account vault into
- * OpenCode 2.6.7's in-memory provider map.
+ * Syncs scoped account API connections from the encrypted account vault.
+ * Only OpenCode-enabled rows enter OpenCode 2.6.7's in-memory provider map.
+ * Other harnesses resolve one explicitly selected route at launch.
  *
  * Security & storage contract:
  * - Reads ONLY from the existing encrypted account vault (`scope: "all"`,
  *   `kind: "integration"`, `key: "api-connection/<uuid>"`) via `AccountVaultBridge`.
+ *   A linked row additionally checks its pinned provider_api_key and metadata.
  * - Never duplicates connections or secrets into `apiKeyStore`, project config
  *   files (`ade.yaml`/`local.yaml`), or inventory cache files.
  * - Like other OpenCode provider keys, active provider blocks are written only
@@ -94,15 +100,18 @@ type RuntimeConfig = {
 
 type CachedVaultCandidate = {
   revision: string | null;
+  itemWhere: WhereScope | undefined;
   raw: string;
   parsed: StoredApiConnection;
 };
 
 type RuntimeState = {
   accountUserId: string | null;
+  /** Only the OpenCode subset enters inventory, fingerprints and server configuration. */
   connections: Map<string, StoredApiConnection>;
   /** Per-account parsed candidate cache keyed by connection UUID; cleared on purge/account switch. */
   parsedByUuid: Map<string, CachedVaultCandidate>;
+  resolvedNativeKeys: Map<string, ResolvedNativeKey>;
   fullFingerprint: string;
   catalogFingerprint: string;
   loaded: boolean;
@@ -120,14 +129,7 @@ let runtimeConfig: RuntimeConfig = {
   logger: null,
 };
 
-let state: RuntimeState = {
-  accountUserId: null,
-  connections: new Map(),
-  parsedByUuid: new Map(),
-  fullFingerprint: NO_API_CONNECTIONS_FINGERPRINT,
-  catalogFingerprint: NO_API_CONNECTIONS_FINGERPRINT,
-  loaded: false,
-};
+let state: RuntimeState = emptyState();
 
 let syncEpoch = 0;
 let inFlightSync: { pullVault: boolean; promise: Promise<SyncOpenCodeApiConnectionsResult> } | null = null;
@@ -301,10 +303,22 @@ function emptyState(): RuntimeState {
     accountUserId: null,
     connections: new Map(),
     parsedByUuid: new Map(),
+    resolvedNativeKeys: new Map(),
     fullFingerprint: NO_API_CONNECTIONS_FINGERPRINT,
     catalogFingerprint: NO_API_CONNECTIONS_FINGERPRINT,
     loaded: false,
   };
+}
+
+function currentNativeKeyTarget(target: NativeKeyTarget): boolean {
+  try {
+    const cloud = runtimeConfig.isCloud ? runtimeConfig.isCloud() : isAdeCloudComputer();
+    return target.isCloud === cloud && (cloud || !!target.machineKey)
+      && target.machineKey === currentMachineKey(cloud)
+      && target.keptSeparate === (runtimeConfig.isKeptSeparate?.() === true);
+  } catch {
+    return false;
+  }
 }
 
 /** Drop in-memory state if the signed-in account changed or signed out. */
@@ -315,6 +329,10 @@ function enforceAccountOwnershipSync(): void {
     if (state.connections.size > 0 || state.parsedByUuid.size > 0 || state.accountUserId !== null || state.loaded) {
       purgeOpenCodeApiConnections();
     }
+  } else if (state.resolvedNativeKeys.size) {
+    // Do not carry a warm provider block across a target or isolation change.
+    const target = state.resolvedNativeKeys.values().next().value!.target;
+    if (!currentNativeKeyTarget(target)) dropResolvedNativeKeys();
   }
 }
 
@@ -398,6 +416,17 @@ function dropLoadedConnections(logger: ApiConnectionsLogger | null | undefined, 
   }
 }
 
+/** A failed refresh must also revoke any materialized OpenCode credentials. */
+function dropResolvedNativeKeys(logger?: ApiConnectionsLogger | null): void {
+  if (!state.resolvedNativeKeys.size) return;
+  state.resolvedNativeKeys.clear();
+  const connections = new Map([...state.connections].filter(([, row]) => !row.nativeKeyRef));
+  if (connections.size === state.connections.size) return;
+  state = { ...state, connections, ...computeFingerprints(connections) };
+  notifyServers(logger);
+  notifyInventory({ modelsMayHaveChanged: true, outdated: true }, logger);
+}
+
 /**
  * Drop all in-memory synced account API connections and strip them from every
  * running OpenCode server (without starting any server) and from the saved
@@ -439,6 +468,21 @@ function connectionAllowedHere(
     }
   }
   return true;
+}
+
+function materializeConnection(
+  parsed: StoredApiConnection,
+  itemWhere: WhereScope | undefined,
+  resolved: ResolvedNativeKey | undefined,
+  machineKey: string | null,
+  cloud: boolean,
+  separate: boolean,
+): StoredApiConnection | null {
+  if (!connectionAllowedHere(parsed, itemWhere, machineKey, cloud, separate)) return null;
+  if (!parsed.nativeKeyRef) return parsed;
+  if (!resolved || !itemWhere || !whereAllowsMachine(parsed.where, machineKey, cloud, separate)
+    || !whereAllowsMachine(resolved.where, machineKey, cloud, separate)) return null;
+  return { ...parsed, key: resolved.key };
 }
 
 async function runBounded<T>(
@@ -537,7 +581,6 @@ async function runSync(options: SyncOpenCodeApiConnectionsOptions): Promise<Sync
   const machineKey = currentMachineKey(isCloud);
   const keptSeparate = isKeptSeparateHere();
   const prevParsedByUuid = state.accountUserId === startUserId ? state.parsedByUuid : new Map<string, CachedVaultCandidate>();
-  const nextConnections = new Map<string, StoredApiConnection>();
   const nextParsedByUuid = new Map<string, CachedVaultCandidate>();
 
   const candidateItems = listed.value.filter((item) =>
@@ -570,10 +613,7 @@ async function runSync(options: SyncOpenCodeApiConnectionsOptions): Promise<Sync
     const itemWhere = readVaultItemWhere(item);
     const cached = prevParsedByUuid.get(id);
     if (item.readable === true && revision !== null && cached && cached.revision === revision) {
-      nextParsedByUuid.set(id, cached);
-      if (connectionAllowedHere(cached.parsed, itemWhere, machineKey, isCloud, keptSeparate)) {
-        nextConnections.set(id, cached.parsed);
-      }
+      nextParsedByUuid.set(id, { ...cached, itemWhere });
       continue;
     }
     toFetch.push({ id, key: item.key, revision, itemWhere, cached });
@@ -625,19 +665,59 @@ async function runSync(options: SyncOpenCodeApiConnectionsOptions): Promise<Sync
       if (!parsed || parsed.id !== candidate.id) return;
       nextParsedByUuid.set(candidate.id, {
         revision: candidate.revision,
+        itemWhere: candidate.itemWhere,
         raw: got.value,
         parsed,
       });
-      if (!connectionAllowedHere(parsed, candidate.itemWhere, machineKey, isCloud, keptSeparate)) return;
-      nextConnections.set(candidate.id, parsed);
     },
     shouldStop,
   );
 
-  if (failed || aborted || syncEpoch !== startEpoch || currentAccountUserId() !== startUserId) {
+  // A replacement can land between list() and get(). Never bind the new
+  // secret to the revision the person approved before that read.
+  if (!shouldStop() && toFetch.some(({ id }) => nextParsedByUuid.get(id)?.parsed.harnesses !== undefined)) {
+    try {
+      const confirmed = await vault.list(ACCOUNT_VAULT_SCOPE);
+      if (!confirmed.ok) return { ok: false, changed: false, count: state.connections.size };
+      const items = new Map(confirmed.value.filter(item =>
+        item.scope === ACCOUNT_VAULT_SCOPE && item.kind === ACCOUNT_VAULT_KIND,
+      ).map(item => [item.key, item]));
+      for (const [id, candidate] of nextParsedByUuid) {
+        const item = items.get(apiConnectionPrefix + id);
+        if (!item || item.deleted || item.withheld || item.readable === false || (item.revision ?? null) !== candidate.revision) {
+          nextParsedByUuid.delete(id);
+        } else {
+          candidate.itemWhere = readVaultItemWhere(item);
+        }
+      }
+    } catch (error) {
+      log?.warn("opencode.api_connections_vault_list_failed", { error: safeErrorKind(error) });
+      return { ok: false, changed: false, count: state.connections.size };
+    }
+  }
+  if (shouldStop()) {
     return { ok: false, changed: false, count: state.connections.size };
   }
 
+  let resolvedNativeKeys = new Map<string, ResolvedNativeKey>();
+  const target = { machineKey, isCloud, keptSeparate };
+  if ((!options.pullVault || pulled) && [...nextParsedByUuid.values()].some(row => row.parsed.nativeKeyRef)
+    && currentNativeKeyTarget(target)) {
+    const stopped = () => shouldStop() || !currentNativeKeyTarget(target);
+    const links = await resolveNativeKeyLinks(vault, startUserId, listed.value, nextParsedByUuid, target, stopped);
+    if (shouldStop()) return { ok: false, changed: false, count: state.connections.size };
+    if (currentNativeKeyTarget(target)) resolvedNativeKeys = links;
+  }
+  const nextConnections = new Map<string, StoredApiConnection>();
+  for (const [id, { parsed, itemWhere }] of nextParsedByUuid) {
+    // Console models carry their native registry channel. A daex-<uuid>
+    // adapter would bypass that selection and advertise a second paid route.
+    if (parsed.openCodeConsole === true) continue;
+    // Before harness selection existed, these connections belonged to OpenCode alone.
+    if (parsed.harnesses !== undefined && !parsed.harnesses.includes("opencode")) continue;
+    const connection = materializeConnection(parsed, itemWhere, resolvedNativeKeys.get(id), machineKey, isCloud, keptSeparate);
+    if (connection) nextConnections.set(id, connection);
+  }
   const { fullFingerprint, catalogFingerprint } = computeFingerprints(nextConnections);
   const firstRead = !state.loaded;
   const changed = fullFingerprint !== state.fullFingerprint;
@@ -648,6 +728,7 @@ async function runSync(options: SyncOpenCodeApiConnectionsOptions): Promise<Sync
     accountUserId: startUserId,
     connections: nextConnections,
     parsedByUuid: nextParsedByUuid,
+    resolvedNativeKeys,
     fullFingerprint,
     catalogFingerprint,
     loaded: true,
@@ -682,11 +763,75 @@ export async function syncOpenCodeApiConnections(
     await inFlightSync.promise.catch(() => {});
     if (inFlightSync) return syncOpenCodeApiConnections(options);
   }
-  const promise = runSync(options).finally(() => {
-    if (inFlightSync?.promise === promise) inFlightSync = null;
+  let verified = false;
+  const promise = runSync(options).then(result => {
+    verified = result.ok && (!wantsPull || result.pulled === true);
+    return result;
+  }).finally(() => {
+    // A failed lookup cannot leave a usable direct plan from a previous
+    // snapshot. A superseded pull must not invalidate the new owner's keys.
+    if (inFlightSync?.promise !== promise) return;
+    inFlightSync = null;
+    if (!verified) {
+      dropResolvedNativeKeys(options.logger);
+      state.parsedByUuid.clear();
+    }
   });
   inFlightSync = { pullVault: wantsPull, promise };
   return await promise;
+}
+
+export type OpenCodeConsoleLaunch = {
+  harness: "opencode";
+  openCodeSelection: ConnectionSelection;
+  connectionKeyVersion: string;
+  /** The complete registry ID pins the paid service as well as the model. */
+  model: string;
+};
+
+/**
+ * Main-process only. Recheck ownership and scope at the synchronous launch
+ * boundary, including on resume. The route never supplies an endpoint or key.
+ * For Console, refresh the vault before launch. A miss cannot select a
+ * different plan, a local sign-in or a generic OpenCode provider.
+ */
+export function scopedApiConnectionForLaunch(route: ConnectionRoute | OpenCodeConsoleLaunch): StoredApiConnection | null {
+  enforceAccountOwnershipSync();
+  if (!state.accountUserId) return null;
+  const { harness, model } = route;
+  let id: string;
+  let revision: string;
+  if ("openCodeSelection" in route) {
+    if (harness !== "opencode" || "id" in route || "revision" in route
+      || "presetId" in route || "credentialId" in route || "instanceId" in route) return null;
+    const choice = parseOpenCodeSelection(route.openCodeSelection);
+    if (!choice?.id.startsWith("api:") || !choice.keyVersion || choice.keyVersion !== route.connectionKeyVersion
+      || openCodeConsoleModelSource(model) !== choice.source) return null;
+    id = choice.id.slice("api:".length);
+    revision = choice.keyVersion;
+  } else {
+    if (harness !== "claude" && harness !== "codex" && harness !== "copilot") return null;
+    id = route.id;
+    revision = route.revision;
+  }
+  const candidate = state.parsedByUuid.get(id);
+  if (!candidate || (candidate.parsed.openCodeConsole === true) !== (harness === "opencode")
+    || candidate.revision !== revision || !isAccountVaultItemUploaded({ revision })
+    || !candidate.parsed.harnesses?.includes(harness)
+    || !candidate.parsed.models.includes(model)) return null;
+  // Warm sessions also check this boundary before reusing an existing plan.
+  const listed = harness === "codex" || harness === "claude" ? candidate.parsed.modelsByHarness?.[harness] : undefined;
+  if (listed !== undefined && !listed.includes(model)) return null;
+  try {
+    const cloud = runtimeConfig.isCloud ? runtimeConfig.isCloud() : isAdeCloudComputer();
+    const machineKey = currentMachineKey(cloud);
+    if (!cloud && !machineKey) return null;
+    const separate = runtimeConfig.isKeptSeparate?.() === true;
+    return materializeConnection(candidate.parsed, candidate.itemWhere, state.resolvedNativeKeys.get(id),
+      machineKey, cloud, separate);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -716,6 +861,7 @@ export type OpenCodeApiConnectionReadiness = "ready" | "missing" | "unknown";
  *   (zero network).
  * - `daex-<uuid>` launches re-read the vault cache and pull if the requested
  *   model hasn't arrived yet (fresh computer, or saved moments ago elsewhere).
+ *   A linked credential needs a fresh pull even with a warm connection row.
  */
 async function prepareConnection(
   model: { providerID: string; id: string } | null | undefined,
@@ -732,7 +878,7 @@ async function prepareConnection(
   const available = () => currentAccountUserId() === userId && state.accountUserId === userId
     && state.connections.get(uuid)?.models.includes(model.id) === true;
   const local = await syncOpenCodeApiConnections({ pullVault: false, logger });
-  if (local.ok && available()) return "ready";
+  if (local.ok && available() && (local.pulled || !state.connections.get(uuid)?.nativeKeyRef)) return "ready";
   // Always a real pull, however recent the last one was. Pulls are shared, so
   // the first may have started before the model was saved; the second cannot have.
   for (let pull = 0; pull < 2; pull += 1) {
@@ -753,7 +899,7 @@ export async function ensureOpenCodeApiConnectionsForLaunch(
     throw new Error("DAEX couldn’t check this model with your account. Check your connection and DAEX sign-in, then try again.");
   }
   if (readiness === "missing") {
-    throw new Error("This model isn’t available on this computer. Check the model and computer access in Settings → Providers → API connections.");
+    throw new Error("This model isn’t available on this computer. Check the model and computer access in Settings → Providers → API keys.");
   }
 }
 

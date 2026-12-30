@@ -518,9 +518,9 @@ import {
 } from "./services/account/sharedAccountAuthService";
 import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { noteGuestTurnForGitTokens } from "../../desktop/src/main/services/github/githubShellShim";
+import { openCodeProjectSessions, registerOpenCodeAccountSessions } from "../../desktop/src/main/services/opencode/openCodeAccountGuard";
 import { attachSharedModelRouter, createModelRouterService } from "../../desktop/src/main/services/router/modelRouterService";
 import { attachOpenCodePlanRegistry } from "../../desktop/src/main/services/opencode/openCodeLaunchBinding";
-import { openCodeProjectSessions, registerOpenCodeAccountSessions } from "../../desktop/src/main/services/opencode/openCodeAccountGuard";
 import { createModelRegistryStore, createWorkerRegistryFetcher } from "../../desktop/src/main/services/router/modelRegistryStore";
 import { createTeardownStack, type RuntimeDisposeReason } from "./services/runtime/startupTeardown";
 import {
@@ -5334,6 +5334,7 @@ export async function createAdeRuntime(args: {
       ? createChatLaunchService({
         launchesDir: path.join(paths.cacheDir, "chat-launches"),
         ptyService,
+        hasSession: sessionId => sessionService.get(sessionId) != null,
         logger,
         laneService,
         projectRoot,

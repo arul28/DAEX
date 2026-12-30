@@ -43,8 +43,8 @@ function lobeMarkClass(className?: string) {
 }
 
 /**
- * The Codex avatar. The icon set draws it as a pale lilac mark on a white
- * disc, which vanishes on a light page. The disc takes its color from
+ * Compact composer and sign-in marks use the flat, current-color OpenAI logo.
+ * At larger sizes the Codex avatar's disc takes its color from
  * `--ade-codex-avatar-bg` (set dark under `[data-theme="light"]` in
  * foundation.css) and stays white everywhere else, so the dark theme is
  * unchanged.
@@ -58,6 +58,7 @@ export function CodexAvatarMark({
   className?: string;
   shape?: "circle" | "square";
 }) {
+  if (size <= 16) return <OpenAI size={size} className={lobeMarkClass(className)} />;
   return (
     <Codex.Avatar
       size={size}

@@ -256,6 +256,7 @@ export function parkedThreadCacheTtlMs(args: {
 export type ParkedThreadTarget = {
   provider: AgentChatProvider;
   instanceId: string | null;
+  githubUserId?: number;
   presetId: string | null;
   credentialId: string | null;
   routeKey: string | null;
@@ -312,7 +313,10 @@ export function decideParkedThreadReuse(
   nowMs: number,
 ): ParkedThreadReuse {
   if (parked.provider !== target.provider) return { reuse: false, reason: "provider" };
-  if (!sameNullable(parked.instanceId, target.instanceId)) return { reuse: false, reason: "account" };
+  if (!sameNullable(parked.instanceId, target.instanceId)
+    || (parked.provider === "copilot" && parked.githubUserId !== target.githubUserId)) {
+    return { reuse: false, reason: "account" };
+  }
   if (
     !sameNullable(parked.presetId, target.presetId)
     || !sameNullable(parked.credentialId, target.credentialId)

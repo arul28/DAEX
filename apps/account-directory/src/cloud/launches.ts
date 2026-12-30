@@ -1,6 +1,10 @@
 import { cliOnlySubscriptionSentence, cloudLaunchIsUnattended, unattendedCloudCliRefusal } from "../../../desktop/src/shared/cloudSignIns";
+import { allowsAutomaticCloudKey, cloudLaunchConnection, cloudConnectionPreset, hasCloudConnection, needsCloudConsoleKey, CLOUD_CONNECTION_MISMATCH, type CloudConnectionRoute } from "../../../desktop/src/shared/cloudConnectionRoute";
+import { isConnectionRoute } from "../../../desktop/src/shared/connectionRoute";
+import { validConnectionModel } from "../../../desktop/src/shared/apiConnections";
 import { GIT_ORIGIN } from "../artifacts/contract";
 import { mintDeviceApprovalLink } from "../deviceAppApproval";
+import { requestMachineKey } from "../machineGrants";
 import { reportOperationalFailure } from "../operationalFailures";
 import { expectCloudComputerSignIn } from "../newDeviceEmail";
 import { unsettledPhoneMilli } from "./credits";
@@ -17,6 +21,7 @@ import { chargeSignInWait, openSignInFreeWait, signInChargeOf, signInChargedEndN
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import {
   CLOUD_AUTO_SIZE,
+  CLOUD_CONNECTION_FEATURE,
   isCloudKeyVersion,
   CLOUD_AUTO_SIZE_MEMORY_MS,
   CLOUD_AUTO_SIZE_STEPS,
@@ -141,7 +146,7 @@ import type { ServerGitCheck } from "./accountVault";
 import { carryLaunchMessagesToChat } from "./chatMessages";
 import { computersSigningIn, finishComputerSignIn, readComputerSignIn } from "./computerSignIn";
 import { liveBotComputer } from "./botComputers";
-import { notInMoveSql } from "./jobs";
+import { deleteClaimCutoff, notDeletingSql, notInJobSql, notInMoveSql } from "./jobs";
 import { chatHasOwnCloudComputer, isBorrowedBy, liveRunnerComputerForOwner, runnerSizeName, type CloudRunnerFacts } from "./runnerComputers";
 import { runnerMembershipMatchesLane } from "./runnerMembership";
 import { RUNNER_MOVE_BUSY_MESSAGE, runnerNotFencedSql, runnerOwnerFenced } from "./runnerMoveFence";
@@ -158,6 +163,7 @@ import {
   firstMessageDeliveredStatement,
   chatMessagesDeliveredStatement,
   firstMessageStatement,
+  hasBoundLaunchPrompt,
   refusedStartMessagesStatement,
   routeLaunchMessages,
 } from "./launchMessages";
@@ -295,6 +301,8 @@ export type LaunchRouteDeps = {
   antigravityRemote?: boolean;
   /** Account routes can check key eligibility without starting a computer. */
   cloudKeyVersion?: (provider: "claude" | "codex" | "antigravity", explicit: boolean) => Promise<string | undefined>;
+  cloudNativeKeyAllowed?: (provider: "claude" | "codex" | "antigravity", version: string, explicit: boolean) => Promise<boolean>;
+  cloudConnectionAvailable?: (route: CloudConnectionRoute, mode: "chat" | "cli", continuing: boolean) => Promise<boolean>;
   /** The request's own `waitUntil`, for the step's events. */
   waitUntil?: CloudWaitUntil;
   /**
@@ -491,11 +499,32 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
   if (from && existingBranch) return "A lane starts from a branch or works on one, not both.";
   // The app's pick for the lane's color; not a `#rrggbb` hex is left out (the computer picks one), never refused.
   const laneColor = cloudLaneColorOf(lane?.color);
+  const selection = { launch: body.launch as Record<string, unknown> | undefined };
+  const directPreset = cloudConnectionPreset(selection);
+  const pinned = hasCloudConnection(selection);
+  // Payer fields belong only to the validated launch controls. Never strip
+  // a second choice from the compact request and then bill the first.
+  for (const raw of [body, body.chat, body.cli, body.continueChat, body.launch, selection.launch?.chat] as Array<Record<string, unknown> | undefined>) {
+    if (raw?.openCodeSelection !== undefined || raw?.connectionKeyVersion !== undefined || raw?.connectionPresetId !== undefined
+      || (typeof raw?.presetId === "string" && isConnectionRoute(raw.presetId.trim()) && raw.presetId !== directPreset)
+      || (pinned && (raw?.instanceId || raw?.credentialId || raw?.cloudKeyVersion !== undefined || raw?.preferApiKey
+        || raw?.expectedCloudKeyVersion !== undefined || raw?.presetSnapshot || (raw?.presetId != null && raw.presetId !== directPreset)))) {
+      return CLOUD_CONNECTION_MISMATCH;
+    }
+  }
+  const validModel = (model: unknown): model is string =>
+    typeof model === "string" && (directPreset ? validConnectionModel(model) : MODEL_ID.test(model));
+  const create = (selection.launch?.chat as { create?: Record<string, unknown> } | undefined)?.create;
+  const compact = body.chat as Record<string, unknown> | undefined;
+  if (create?.expectedCloudKeyVersion !== undefined || compact?.automaticCloudKey !== undefined
+    || (kind !== "chat" && (create?.cloudKeyVersion !== undefined || compact?.expectedCloudKeyVersion !== undefined))) {
+    return "Choose the Cloud API key again.";
+  }
   let chat: ParsedLaunchRequest["chat"];
   if (kind === "chat") {
     const raw = body.chat && typeof body.chat === "object" ? body.chat as Record<string, unknown> : null;
     const provider = typeof raw?.provider === "string" && /^[a-z][a-z0-9_-]{0,39}$/.test(raw.provider) ? raw.provider : null;
-    const modelId = typeof raw?.modelId === "string" && MODEL_ID.test(raw.modelId) ? raw.modelId : null;
+    const modelId = validModel(raw?.modelId) ? raw.modelId : null;
     const permissions = typeof raw?.permissions === "string" && CHAT_PERMISSION_MODES.has(raw.permissions) ? raw.permissions : null;
     const effort = raw?.effort == null ? null : typeof raw.effort === "string" && /^[a-z][a-z0-9_-]{0,39}$/.test(raw.effort) ? raw.effort : undefined;
     const prompt = typeof raw?.prompt === "string" ? raw.prompt : null;
@@ -507,11 +536,22 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     if (typeof attachments === "string") return attachments;
     if (!prompt.trim() && attachments.length === 0) return "The first message is empty.";
     if (raw?.credentialId != null && raw.credentialId !== "default") return "Choose a valid Cloud credential.";
-    const expected = raw?.expectedCloudKeyVersion;
-    if (expected !== undefined && (!isCloudKeyVersion(expected) || raw?.credentialId !== "default"
-      || !["claude", "codex", "antigravity"].includes(provider))) return "Choose the Cloud API key again.";
+    const expected = raw?.expectedCloudKeyVersion !== undefined ? raw.expectedCloudKeyVersion : create?.cloudKeyVersion;
+    const explicit = raw?.credentialId === "default" || create?.credentialId === "default";
+    if (expected !== undefined && (!isCloudKeyVersion(expected) || !["claude", "codex", "antigravity"].includes(provider)
+      || (create?.cloudKeyVersion !== undefined && (create.cloudKeyVersion !== expected || (create.credentialId === "default") !== explicit))
+      || (raw?.expectedCloudKeyVersion !== undefined && (raw.credentialId === "default") !== explicit)
+      || (create?.credentialId != null && create.credentialId !== "default")
+      || (create?.provider != null && create.provider !== provider)
+      || [create?.model, create?.modelId].some(id => id != null && id !== modelId)
+      || create?.instanceId || create?.presetId || create?.presetSnapshot || raw?.instanceId || raw?.presetId || raw?.presetSnapshot
+      || raw?.cloudKeyVersion !== undefined || (!explicit && (raw?.preferApiKey || raw?.disableAutomaticApiKey
+        || body.disableAutomaticApiKey || body.credentialId || body.instanceId || body.presetId || body.cli)))) {
+      return "Choose the Cloud API key again.";
+    }
     chat = {
       ...(isCloudKeyVersion(expected) ? { expectedCloudKeyVersion: expected } : {}),
+      ...(expected !== undefined && !explicit ? { automaticCloudKey: true as const } : {}),
       ...((raw?.credentialId === "default" || raw?.preferApiKey === true) ? { credentialId: "default" as const } : {}),
       provider,
       modelId,
@@ -565,7 +605,9 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     const modelId = raw?.modelId ?? controls?.model;
     const prompt = raw?.prompt ?? "";
     const messageId = raw?.messageId ?? launchId;
-    if (!provider || provider === "shell" || !/^[a-z][a-z0-9_-]{0,39}$/.test(provider) || typeof modelId !== "string" || !MODEL_ID.test(modelId)) return "Choose a valid CLI provider and model.";
+    if (!provider || provider === "shell" || !/^[a-z][a-z0-9_-]{0,39}$/.test(provider) || !validModel(modelId)) return "Choose a valid CLI provider and model.";
+    if (pinned && (raw?.provider !== provider || (launch?.provider != null && launch.provider !== provider)
+      || (launch?.modelId != null && launch.modelId !== modelId))) return CLOUD_CONNECTION_MISMATCH;
     if (isAdeFreeModelId(modelId) || (typeof controls?.model === "string" && isAdeFreeModelId(controls.model))
       || (typeof launch?.modelId === "string" && isAdeFreeModelId(launch.modelId))) return ADE_FREE_MODELS_CHAT_ONLY_MESSAGE;
     if (typeof prompt !== "string" || prompt.length > CLOUD_LAUNCH_MAX_PROMPT_CHARS) return "The first message is invalid or too long.";
@@ -576,7 +618,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     launch = { ...launch, kind: "cli", provider, modelId, prompt };
   }
   if (continueChat?.kind === "cli" && isAdeFreeModelId(chat?.modelId)) return ADE_FREE_MODELS_CHAT_ONLY_MESSAGE;
-  return {
+  const parsed: ParsedLaunchRequest = {
     launchId,
     kind,
     ...(cli ? { cli } : {}),
@@ -601,6 +643,13 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     ...(launch ? { launch } : {}),
     ...(continueChat ? { continueChat } : {}),
   };
+  if (chat?.automaticCloudKey && !allowsAutomaticCloudKey(parsed)) return "Choose an available Cloud key for a new chat.";
+  if (pinned) {
+    try {
+      if (!cloudLaunchConnection(parsed) || isAdeFreeModelId(chat?.modelId)) return CLOUD_CONNECTION_MISMATCH;
+    } catch { return CLOUD_CONNECTION_MISMATCH; }
+  }
+  return parsed;
 }
 
 /**
@@ -628,6 +677,44 @@ function keptComputerError(error: string | null, kind: string | null): string | 
   return `${error?.trim() || (kind === "lane" ? "The lane didn't start." : "The chat didn't start.")} ${CLOUD_LAUNCH_COMPUTER_KEPT}`;
 }
 
+// Private fields on the stored request only. parseLaunchRequest builds the top-level object
+// itself and never accepts these from the caller. Neither field goes to the CLI as a control.
+type StoredRequest = CloudServerLaunchRequest & {
+  _cliSignInAccount?: string;
+  _cliSignInResumedAt?: number;
+};
+
+// A computer may have resolved a named account during the wait. Keep only that slot when
+// clearing the expired sign-in, never its link, code or terminal. Older rows use launch.cli.
+const keepSignInAccountSql = `case when kind = 'lane' and json_valid(sign_in_json) and json_valid(request_json)
+  then case when json_extract(sign_in_json, '$.provider') = json_extract(request_json, '$.cli.provider')
+    and json_extract(sign_in_json, '$.providerInstanceId') is not null
+    then json_set(request_json, '$._cliSignInAccount', json_extract(sign_in_json, '$.providerInstanceId'))
+    else request_json end else request_json end`;
+
+function retainedCliSignInOf(request: StoredRequest | null, stages: CloudLaunchStage[]): CloudLaunchRecord["retainedCliSignIn"] {
+  const cli = request?.cli;
+  const launch = request?.launch;
+  const agents = stages.filter(stage => stage.id === AGENT_STAGE);
+  if (!request || !cli || (cli.provider !== "claude" && cli.provider !== "codex") || request.os === "mac"
+    || request.kind !== "lane" || request.chat || request.continueChat || cli.switchedFrom || cli.cloudKeyVersion != null
+    || (request.madeBy && request.madeBy.kind !== "person") || launch?.parentGrant || launch?.chat
+    || cloudLaunchIsUnattended(request) || hasCloudConnection(request) || request._cliSignInResumedAt != null
+    || (launch?.kind != null && launch.kind !== "cli") || (launch?.provider != null && launch.provider !== cli.provider)
+    || agents.length !== 1 || agents[0]?.status !== "pending") return;
+  if (launch?.cli != null && (typeof launch.cli !== "object" || Array.isArray(launch.cli))) return;
+  const controls = launch?.cli as Record<string, unknown> | undefined;
+  const sources: Array<Record<string, unknown> | undefined> = [cli, controls, launch];
+  const account = controls?.instanceId ?? request._cliSignInAccount;
+  if (sources.some(c => c && ((c.instanceId != null && c.instanceId !== account)
+    || ["credentialId", "presetId", "presetSnapshot", "cloudKeyVersion", "connectionKeyVersion", "keyVersion",
+      "connection", "openCodeSelection", "preferApiKey", "orchestrationParentSessionId", "launchedBySessionId",
+      "automationId", "inheritedUnattended"].some(key => c[key] != null)))) return;
+  if (account != null && (typeof account !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(account)
+    || (request._cliSignInAccount != null && request._cliSignInAccount !== account))) return;
+  return { provider: cli.provider, ...(account ? { providerInstanceId: account } : {}) };
+}
+
 export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
   const neverJoined = joinNeverFinished(row, now);
   const retrying = row.state === "retrying";
@@ -652,6 +739,16 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
   const terminalSignInStage = isSignInNeverFinished(error)
     ? stages.find(stage => stage.id === SIGN_IN_STAGE_ID && (stage.detail?.toLowerCase() === "claude" || stage.detail?.toLowerCase() === "codex"))
     : undefined;
+  const request = row.kind === "machine" || row.kind === "bot" || row.kind === "runner" ? null
+    : parseJsonColumn<StoredRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+  const retainedCliSignIn = computerInUse && row.state === "failed" && row.kind === "lane"
+    && row.lane_id && !row.session_id && !row.continue_chat_id && row.expires_at > now && isSignInNeverFinished(error)
+    ? retainedCliSignInOf(request, stages) : undefined;
+  const cliSignInResumedAt = request?._cliSignInResumedAt;
+  if (request) {
+    delete request._cliSignInAccount;
+    delete request._cliSignInResumedAt;
+  }
   return {
     launchId: row.launch_id,
     state: neverJoined || retryStopped ? "failed" : retrying ? "making" : cancelled ? "cancelled" : row.state as CloudLaunchState,
@@ -663,7 +760,9 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     laneName: row.lane_name,
     instanceId: retrying ? null : row.instance_id,
     // A computer with nothing on it (or a bot's / runner's) has no lane's facts: an app that reads `request` sees none.
-    request: row.kind === "machine" || row.kind === "bot" || row.kind === "runner" ? null : parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" }),
+    request,
+    ...(retainedCliSignIn ? { retainedCliSignIn } : {}),
+    ...(cliSignInResumedAt ? { cliSignInResumedAt } : {}),
     approval: !neverJoined && row.state === "needs_approval" && row.approval_url && row.join_user_code
       ? { url: row.approval_url, userCode: row.join_user_code }
       : null,
@@ -671,7 +770,9 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     // (`pending`, drawn as a step not done) on one the person cancelled, which failed nowhere.
     stages: ended ? stages.map((stage) => (stage.status === "running" ? { ...stage, status: cancelled ? "pending" as const : "failed" as const } : stage)) : stages,
     sessionId: row.session_id,
-    error: terminalSignInStage
+    error: retainedCliSignIn
+      ? `${retainedCliSignIn.provider === "codex" ? "Codex" : "Claude"} sign-in timed out after 15 minutes. Open the launch in Work to sign in on the same computer.`
+      : terminalSignInStage
       ? `${terminalSignInStage.detail?.toLowerCase() === "codex" ? "Codex" : "Claude"} sign-in timed out after ${isMacLaunch(row) ? 10 : 15} minutes. Start again to sign in.${computerInUse ? " " + CLOUD_LAUNCH_COMPUTER_KEPT : ""}`
       : ended && computerInUse ? keptComputerError(error, row.kind) : error,
     ...(computerDeleted ? { computerDeleted } : {}),
@@ -840,13 +941,19 @@ export function adaptSignInForClient(signIn: CloudLaunchSignIn, client: Pick<Lau
  * its computer), the free-model way out and the own-computer line (from the
  * account, read once for all launches of a request). Never fails the read.
  */
-async function withSignInFacts<T extends { machineKey?: string | null; signIn?: CloudLaunchSignIn | null; state?: string; endNote?: string | null }>(
+async function withSignInFacts<T extends Pick<CloudLaunchRecord, "machineKey" | "signIn" | "endNote" | "retainedCliSignIn"> & { state?: string }>(
   env: CloudEnv,
   rows: Array<{ row: LaunchRow; answer: T }>,
   deps: Pick<LaunchRouteDeps, "signInExtras" | "zenFreeModel" | "codexTerminal" | "antigravityRemote">,
 ): Promise<void> {
   // An ended wait that had no free window: its note reads the computer's rate (a deleted computer's row stays).
   for (const { row, answer } of rows) {
+    if (answer.retainedCliSignIn && row.instance_id) {
+      const computer = await ownedComputer(env, row.user_id, row.instance_id);
+      if (computer?.machine_key && computer.request_id === row.launch_id && computer.lane_id === row.lane_id) {
+        answer.machineKey = computer.machine_key;
+      } else delete answer.retainedCliSignIn;
+    }
     if (answer.endNote || !row.instance_id || row.sign_in_free_at != null || row.sign_in_charged_at != null) continue;
     // Ended IN its sign-in step: the step was still running (or failed) when the launch ended, not finished.
     const reachedSignIn = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" })
@@ -948,6 +1055,7 @@ function summaryOf(row: LaunchRow, now: number): CloudLaunchSummary {
     ...(record.bot ? { bot: record.bot } : {}),
     provider: record.request?.chat?.provider ?? record.request?.cli?.provider ?? null,
     modelId: record.request?.chat?.modelId ?? record.request?.cli?.modelId ?? null,
+    ...(record.retainedCliSignIn ? { retainedCliSignIn: record.retainedCliSignIn } : {}),
   };
 }
 
@@ -1189,6 +1297,13 @@ async function accountProjectOrigin(env: CloudEnv, userId: string, raw: unknown)
   return null;
 }
 
+async function currentLaunchOrigin(env: CloudEnv, userId: string, record: CloudLaunchRecord) {
+  if (!record.request || !record.projectOrigin) return record.projectOrigin;
+  const id = record.request.project.accountProjectId;
+  const origin = id ? await accountProjectOrigin(env, userId, id) : await cloneOriginOf(env.DB, userId, record.projectOrigin);
+  return origin ?? record.projectOrigin;
+}
+
 /** The made computer's name: the lane's, as the desktop names a lane's computer. */
 const computerNameOf = (laneName: string): string => laneName.replace(/\s+/g, " ").trim().slice(0, 60) || "DAEX computer";
 
@@ -1328,11 +1443,15 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, parsed: Parsed
   const failed = row.state === "failed" || joinNeverFinished(row, deps.now)
     || (row.state === "retrying" && retryHoldStopped(row, deps.now));
   if (!failed || agentStartedIn(row)) return null;
+  if (recordOf(row, deps.now).retainedCliSignIn) {
+    return fail("sign_in_required", "Wake the original computer and sign in to continue this CLI.", 409);
+  }
   // A Retry makes a new computer: refused before the failed one is deleted.
   const refusal = await deps.refuseNewLaunch?.();
   if (refusal) return refusal;
   // Check the original selection before the retry claims or releases the old
   // computer. A later boot rechecks the same revision before the opening turn.
+  if (changedLaunchConnection(row, parsed)) return fail("key_unavailable", CLOUD_CONNECTION_MISMATCH, 409);
   const routeRefusal = await cloudChatStartRefusal(keepSelectedLaunchRoute(row, parsed), deps, true);
   if (routeRefusal) return routeRefusal;
   // A computer the person used stays theirs: the Retry makes a new one beside it, so the plan's limits count both.
@@ -1408,6 +1527,20 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, parsed: Parsed
   return "restarted";
 }
 
+function changedLaunchConnection(existing: LaunchRow, parsed: ParsedLaunchRequest): boolean {
+  const prior = parseJsonColumn<CloudServerLaunchRequest | null>(existing.request_json, null, { launchId: existing.launch_id, column: "request_json" });
+  if (prior?.chat?.automaticCloudKey || parsed.chat?.automaticCloudKey) {
+    return !prior?.chat?.automaticCloudKey || !parsed.chat?.automaticCloudKey
+      || prior.chat.provider !== parsed.chat.provider || prior.chat.modelId !== parsed.chat.modelId
+      || prior.chat.cloudKeyVersion !== parsed.chat.expectedCloudKeyVersion;
+  }
+  if (!hasCloudConnection(parsed) && (!prior || !hasCloudConnection(prior))) return false;
+  try {
+    return !prior || JSON.stringify(cloudLaunchConnection(prior)) !== JSON.stringify(cloudLaunchConnection(parsed))
+      || prior.continueChat?.chatId !== parsed.continueChat?.chatId || prior.continueChat?.machineKey !== parsed.continueChat?.machineKey;
+  } catch { return true; }
+}
+
 /**
  * Starts one launch, as `POST /cloud/launches` does: for the route, and for
  * an automation's run (C9) with no request. The same checks, the same one
@@ -1417,8 +1550,37 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, parsed: Parsed
 // A fresh computer has no machine-specific setup to fall back to. Check the
 // account before provisioning. A restore or a custom setup needs the destination
 // host to resolve its own route. No key material goes into the launch record.
+// Check the account switch before provisioning. A disabled automatic Gemini
+// key must stop the launch instead of falling back to a Google login.
+async function nativeCloudKeyRefusal(
+  deps: LaunchRouteDeps, provider: "claude" | "codex" | "antigravity", version: string, explicit: boolean,
+) {
+  const allowed = await deps.cloudNativeKeyAllowed?.(provider, version, explicit).catch(() => null) ?? null;
+  return allowed ? null : fail("key_unavailable", allowed === null
+    ? "Couldn’t check Cloud key access. Try again."
+    : "This key is off or the default changed. Check Cloud access in Providers.", 400);
+}
+
 async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRouteDeps, retry: boolean) {
   const chat = parsed.chat;
+  if (chat?.automaticCloudKey && (!allowsAutomaticCloudKey(parsed) || !isCloudKeyVersion(chat.expectedCloudKeyVersion)
+    || (retry && chat.cloudKeyVersion !== chat.expectedCloudKeyVersion))) {
+    return fail("key_unavailable", "Start a new chat to confirm the Cloud API key.", 400);
+  }
+  if (hasCloudConnection(parsed)) {
+    let direct;
+    try { direct = cloudLaunchConnection(parsed); }
+    catch { return fail("key_unavailable", CLOUD_CONNECTION_MISMATCH, 400); }
+    if (!direct || !await deps.cloudConnectionAvailable?.(direct.route, direct.mode, !!parsed.continueChat).catch(() => false)) {
+      return fail("key_unavailable", "This API connection changed or is unavailable on DAEX Cloud. Check the key and model in Providers.", 400);
+    }
+    parsed.disableAutomaticApiKey = true;
+    return null;
+  }
+  const target = chat ?? parsed.cli;
+  if (target && needsCloudConsoleKey(target.provider, target.modelId)) {
+    return fail("key_unavailable", "Choose a Console key and plan in OpenCode before continuing.", 400);
+  }
   if (parsed.continueChat) return null;
   const unattended = cloudLaunchIsUnattended(parsed);
   if (parsed.cli) {
@@ -1437,6 +1599,8 @@ async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRo
         || (controls.cloudKeyVersion !== undefined && controls.cloudKeyVersion !== version)) {
         return fail("key_unavailable", "The chosen API key changed or is unavailable. Check it in Providers before starting this CLI session.", 400);
       }
+      const blocked = await nativeCloudKeyRefusal(deps, provider, version, true);
+      if (blocked) return blocked;
       parsed.cli.cloudKeyVersion = version;
     } else if (parsed.cli.cloudKeyVersion !== undefined) {
       return fail("key_unavailable", "Start a new CLI session to change its sign-in.", 400);
@@ -1452,7 +1616,9 @@ async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRo
     return chat.expectedCloudKeyVersion === undefined ? null
       : fail("key_unavailable", "Choose one sign-in for the new Cloud chat.", 400);
   }
-  const explicit = chat.credentialId === "default" || create?.credentialId === "default";
+  // Confirmation records the slot for retry. It never grants a Settings
+  // default the billing permission of an explicit per-chat override.
+  const explicit = !chat.automaticCloudKey && (chat.credentialId === "default" || create?.credentialId === "default");
   const automation = parsed.madeBy?.kind === "automation";
   if (unattended && !explicit && provider !== "antigravity") {
     return fail("key_required", "Cloud automations need an API key for Claude or Codex. Select Use key in the automation or choose another model.", 400);
@@ -1463,20 +1629,23 @@ async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRo
   const allowDefault = !retry && !unattended && !parsed.disableAutomaticApiKey && !chat.switchedFrom
     && (!parsed.madeBy || parsed.madeBy.kind === "person") && !launch?.parentGrant
     && !create?.instanceId && !create?.disableAutomaticApiKey;
-  if ((allowDefault || explicit) && !create?.instanceId) {
+  if ((allowDefault || explicit || chat.automaticCloudKey) && !create?.instanceId) {
     const version = await deps.cloudKeyVersion?.(provider, explicit).catch(() => undefined);
     // A Retry cannot turn an unversioned legacy selection or a replacement
     // into consent. Only the record, never the caller, supplies the old pin.
     if (isCloudKeyVersion(version) && (!retry || chat.cloudKeyVersion === version)) {
-      if (!retry && chat.expectedCloudKeyVersion !== undefined && chat.expectedCloudKeyVersion !== version) {
+      if (chat.expectedCloudKeyVersion !== undefined && chat.expectedCloudKeyVersion !== version) {
         return fail("key_unavailable", "The Cloud API key changed. Review the new key before sending.", 400);
       }
+      const blocked = await nativeCloudKeyRefusal(deps, provider, version, explicit);
+      if (blocked) return blocked;
       delete chat.expectedCloudKeyVersion;
       chat.cloudKeyVersion = version;
       if (explicit) chat.credentialId = "default";
       return null;
     }
   }
+  if (chat.automaticCloudKey) return fail("key_unavailable", "The Cloud default key is unavailable or turned off. Review it in Providers.", 400);
   if (!explicit && provider === "antigravity") return null;
   return explicit
     ? fail("key_unavailable", "The chosen API key is unavailable on DAEX Cloud. Check its computers, test it or replace it in Providers.", 400)
@@ -1504,6 +1673,9 @@ export async function startServerLaunch(
   }
 
   const existing = await readLaunch(env, launchId);
+  if (existing && existing.user_id === userId && existing.state !== "draft" && changedLaunchConnection(existing, parsed)) {
+    return fail("key_unavailable", CLOUD_CONNECTION_MISMATCH, 409);
+  }
   // A Retry of a chat the person moved to a free model: the request the record holds is what runs.
   if ((options.restarted || options.retry) && existing) {
     const kept = keepSelectedLaunchRoute(existing, parsed);
@@ -1549,7 +1721,8 @@ export async function startServerLaunch(
     if (refusal) return refusal;
   }
   // restartFailedLaunch has already put a Retry back in "making".
-  if (!existing || existing.state === "draft" || (options.restarted && (parsed.chat?.credentialId || parsed.cli?.cloudKeyVersion))) {
+  if (!existing || existing.state === "draft" || hasCloudConnection(parsed) || parsed.chat?.automaticCloudKey
+    || (options.restarted && (parsed.chat?.credentialId || parsed.cli?.cloudKeyVersion))) {
     const routeRefusal = await cloudChatStartRefusal(parsed, deps, !!options.retry || !!options.restarted);
     if (routeRefusal) return routeRefusal;
   }
@@ -1603,7 +1776,7 @@ export async function startServerLaunch(
         and json_valid(request_json) and json_extract(request_json, '$.checkoutMode') = 'primary' limit 1
     `).bind(userId, JSON.stringify(addresses), launchId).first()) return primaryBusy();
   }
-  if (options.retry || options.restarted) parsed = { ...parsed, disableAutomaticApiKey: true };
+  if ((options.retry || options.restarted) && !parsed.chat?.automaticCloudKey) parsed = { ...parsed, disableAutomaticApiKey: true };
   const requestJson = JSON.stringify(parsed);
   const expiresAt = now + CLOUD_LAUNCH_RECORD_TTL_MS;
   // A default-size launch of a repository whose setup needed a bigger size starts there (the request keeps what was asked).
@@ -2889,12 +3062,74 @@ function logStageTimings(row: LaunchRow, stages: CloudLaunchStage[] | null, stat
   }
 }
 
+/**
+ * The host has checked the person's new sign-in and the local checkout. Reserve the original
+ * agent step before returning permission to start the PTY. A lost reply is not a second grant.
+ * No new join, free wait, first-prompt discount or allocation. Follow-ups stay failed.
+ */
+async function resumeCliSignIn(request: Request, env: CloudEnv, row: LaunchRow, now: number): Promise<Response> {
+  const body = await readJson(request);
+  const machine = requestMachineKey(request);
+  const record = recordOf(row, now);
+  const cli = record.request?.cli;
+  const closed = () => fail("launch_closed", "This CLI can't resume here. Check the original computer before starting it again.", 409);
+  if (!body || Object.keys(body).some(key => !["instanceId", "laneId", "expectedUpdatedAt", "expectedProjectOrigin"].includes(key))) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  if (!record.retainedCliSignIn || !cli || !machine || !row.instance_id || !row.lane_id
+    || request.headers.get(CLOUD_INSTANCE_HEADER) !== row.instance_id || body.instanceId !== row.instance_id
+    || body.laneId !== row.lane_id || body.expectedUpdatedAt !== row.updated_at
+    || new URL(request.url).searchParams.get(CLOUD_CONNECTION_FEATURE) !== "1") return closed();
+  // Resolve renames before the one-shot claim. The stored request stays intact for the compare-and-set.
+  const origin = await currentLaunchOrigin(env, row.user_id, record);
+  if (body.expectedProjectOrigin !== undefined && body.expectedProjectOrigin !== origin) return closed();
+  const stages = record.stages.map(stage => {
+    if (stage.id === SIGN_IN_STAGE_ID) return { id: stage.id, status: "done", detail: cli.provider };
+    if (stage.id === AGENT_STAGE) return { id: stage.id, status: "running" };
+    return stage;
+  });
+  const [claim] = await env.DB.batch([
+    env.DB.prepare(`
+      update cloud_launches set state = 'running', error = null, sign_in_json = null, stages_json = ?,
+        request_json = json_set(request_json, '$._cliSignInResumedAt', ?), updated_at = ?, expires_at = ?
+      where launch_id = ? and user_id = ? and instance_id = ? and lane_id = ? and updated_at = ?
+        and state = 'failed' and error = ? and session_id is null and request_json = ? and stages_json = ?
+        and (computer_used_at is not null or sign_in_used_at is not null)
+        and exists (select 1 from cloud_computers c where c.user_id = cloud_launches.user_id
+          and c.instance_id = cloud_launches.instance_id and c.lane_id = cloud_launches.lane_id
+          and c.request_id = cloud_launches.launch_id and c.machine_key = ? and c.status = 'running'
+          and c.deleted_at is null and ${notDeletingSql("c")} and ${notInJobSql("c")})
+        and not exists (select 1 from cloud_launches newer where newer.user_id = cloud_launches.user_id
+          and newer.lane_id = cloud_launches.lane_id and newer.created_at > cloud_launches.created_at and newer.state <> 'draft')
+        and exists (select 1 from cloud_launch_messages m where m.launch_id = cloud_launches.launch_id
+          and m.user_id = cloud_launches.user_id and m.seq = 1 and m.message_id = ? and m.session_id is null
+          and m.provider = ? and m.model_id = ? and m.text = ? and m.state = 'failed' and m.error in (?, ?))
+    `).bind(JSON.stringify(stages), now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS,
+      row.launch_id, row.user_id, row.instance_id, row.lane_id, row.updated_at, row.error, row.request_json,
+      row.stages_json, machine, deleteClaimCutoff(now), cli.messageId ?? row.launch_id,
+      cli.provider, cli.modelId, cli.prompt, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT),
+    env.DB.prepare(`
+      update cloud_launch_messages set state = 'queued', error = null, updated_at = ?
+      where launch_id = ? and seq = 1 and changes() = 1
+    `).bind(now, row.launch_id),
+  ]);
+  if (claim.meta?.changes !== 1) return closed();
+  const claimed = await ownLaunch(env, row.user_id, row.launch_id);
+  if (!claimed || claimed.state !== "running" || claimed.instance_id !== row.instance_id) return closed();
+  const answer = recordOf(claimed, now);
+  if (answer.request && origin) answer.projectOrigin = answer.request.project.origin = origin;
+  return json(answer);
+}
+
 async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now: number, deps: Pick<LaunchRouteDeps, "waitUntil" | "onSnapshotReadyToBuild"> = {}): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   if (row.state === "cancelled" || row.state === "draft" || row.state === "retrying" || !row.instance_id) return fail("launch_closed", "This launch isn't running.", 409);
   let state = body.state === undefined ? null : typeof body.state === "string" && COMPUTER_STATES.has(body.state) ? body.state : undefined;
-  const primary = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" })?.checkoutMode === "primary";
+  const storedRequest = parseJsonColumn<StoredRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+  const resumedAt = storedRequest?._cliSignInResumedAt;
+  if (body.cliSignInResumedAt !== resumedAt || (row.state === "failed" && recordOf(row, now).retainedCliSignIn)) {
+    return fail("launch_closed", "This report is from a different launch attempt.", 409);
+  }
+  const primary = storedRequest?.checkoutMode === "primary";
   const primaryId = primary && typeof body.laneId === "string" && UUID.test(body.laneId) ? body.laneId : null;
   if (primary && primaryId && row.lane_id !== row.launch_id && row.lane_id !== primaryId) return badRequest("The main checkout changed.");
   if (primary && (state === "done" || state === "running") && !primaryId && row.lane_id === row.launch_id) {
@@ -2926,6 +3161,19 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   const reported = body.error === undefined ? undefined : clippedText(body.error, 400);
   // A released computer reports the sign-in timeout in its earlier words: stored in the current ones.
   const error = isSignInNeverFinished(reported) ? SIGN_IN_NEVER_FINISHED : reported;
+  if (resumedAt != null) {
+    const accountMachine = requestMachineKey(request);
+    const agents = stages?.filter(stage => stage.id === AGENT_STAGE);
+    const agent = agents?.length === 1 ? agents[0] : undefined;
+    if (!accountMachine || (await ownedComputer(env, row.user_id, row.instance_id))?.machine_key !== accountMachine
+      || (body.laneId != null && body.laneId !== row.lane_id) || (sessionId != null && sessionId !== row.launch_id)
+      || (row.session_id && sessionId !== row.session_id) || body.signIn != null || !agent
+      || !(state === "running" && (agent.status === "running" && !sessionId || agent.status === "done" && sessionId === row.launch_id)
+        || state === "done" && agent.status === "done" && sessionId === row.launch_id
+        || state === "failed" && agent.status === "failed" && !sessionId)) {
+      return fail("launch_closed", "This report doesn't match the resumed CLI.", 409);
+    }
+  }
   // A Mac that reports is signed in, and the person's from here: its screen and apps go past its brain, so nothing
   // could say later that nobody used it. No sweep and no Retry deletes it, and a cancel asks first (`launchComputerInUse`).
   const macUsedAt = isMacLaunch(row) ? now : null;
@@ -2943,7 +3191,8 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   }
   const report = env.DB.prepare(`
     update cloud_launches set
-      ${selection ? "request_json = json_set(request_json, '$.chat.credentialId', 'default')," : ""}
+      ${selection ? "request_json = json_set(request_json, '$.chat.credentialId', 'default'),"
+        : error === SIGN_IN_NEVER_FINISHED ? `request_json = ${keepSignInAccountSql},` : ""}
       state = coalesce(?, state), lane_id = coalesce(?, lane_id), computer_used_at = coalesce(computer_used_at, ?),
       stages_json = coalesce(?, stages_json),
       session_id = case when ? then ? else session_id end,
@@ -2952,6 +3201,8 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
       sign_in_json = case when ? is not null then ? else sign_in_json end,
       updated_at = ?
     where launch_id = ? and instance_id = ? and state not in ('cancelled', 'retrying') and (state <> 'done' or ? = 'done')
+      and (case when json_valid(request_json) then json_extract(request_json, '$._cliSignInResumedAt') end) is ?
+      ${resumedAt != null ? "and (state = 'running' or state = ?) and (session_id is null or session_id = ?)" : ""}
       ${selection ? "and request_json = ? and state not in ('failed', 'done')" : ""}
       and (? is null or lane_id = launch_id or lane_id = ?)
       and (state <> 'failed' or (coalesce(error, '') not in (?, ?, ?, ?, ?) and coalesce(error, '') not in (select value from json_each(?))
@@ -2962,7 +3213,8 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
     error !== undefined ? 1 : 0, error ?? null,
     state,
     state, signInJson,
-    now, row.launch_id, row.instance_id, state, ...(selection ? [row.request_json] : []), primaryId, primaryId,
+    now, row.launch_id, row.instance_id, state, resumedAt ?? null, ...(resumedAt != null ? [state, sessionId ?? null] : []),
+    ...(selection ? [row.request_json] : []), primaryId, primaryId,
     JOIN_NEVER_FINISHED, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, LAUNCH_COMPUTER_DELETED, LEGACY_LAUNCH_COMPUTER_DELETED,
     JSON.stringify(STOPPED_ENDINGS), CLOUD_LAUNCH_OUT_OF_CREDITS, state,
   );
@@ -2997,6 +3249,9 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   if (state === "failed" && error === SIGN_IN_NEVER_FINISHED) {
     await failQueuedMessagesStatement(env, row.launch_id, SIGN_IN_NEVER_FINISHED, now).run();
     noteSignInStep(env, deps, row, "timed_out", "computer", now);
+  } else if (resumedAt != null && state === "failed") {
+    // The claim requeued the opening prompt. A refused start cannot deliver it.
+    await failQueuedMessagesStatement(env, row.launch_id, error || "The CLI didn’t start.", now).run();
   }
   // The sign-in step (`signInWait.ts`): its wait is free time on the computer from the first report;
   // once it ends signed in (the chat starts, on its provider or a free model) the wait is charged.
@@ -3008,7 +3263,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   }
   // The sign-in finished: the wait is charged. Any later report of a chat on its way tries a charge
   // that failed again (`sign_in_charged_at` still empty); a charged one is never charged twice.
-  if ((state === "joined" || state === "running" || state === "done") && row.sign_in_free_at != null && row.sign_in_charged_at == null) {
+  if (resumedAt == null && (state === "joined" || state === "running" || state === "done") && row.sign_in_free_at != null && row.sign_in_charged_at == null) {
     await chargeSignInWait(env, row, now);
   }
   if (row.state === "waiting_for_sign_in" && (state === "joined" || state === "running" || state === "done")) {
@@ -3397,10 +3652,13 @@ function keepSelectedLaunchRoute(existing: LaunchRow, parsed: ParsedLaunchReques
     && prior.provider === parsed.cli.provider && prior.modelId === parsed.cli.modelId) {
     return { ...parsed, cli: { ...parsed.cli, cloudKeyVersion: prior.cloudKeyVersion } };
   }
-  if (stored?.chat?.credentialId === "default" && parsed.chat
+  // Setup can fail before the computer confirms the key slot. In that
+  // case retry the saved revision under the same automatic billing rules.
+  if (stored?.chat && parsed.chat
+    && (stored.chat.credentialId === "default" || (stored.chat.automaticCloudKey && parsed.chat.automaticCloudKey))
     && (stored.chat.messageId ?? existing.launch_id) === parsed.chat.messageId
     && stored.chat.provider === parsed.chat.provider && stored.chat.modelId === parsed.chat.modelId) {
-    return { ...parsed, chat: { ...parsed.chat, credentialId: "default", cloudKeyVersion: stored.chat.cloudKeyVersion } };
+    return { ...parsed, chat: { ...parsed.chat, credentialId: stored.chat.credentialId, cloudKeyVersion: stored.chat.cloudKeyVersion } };
   }
   const moved = stored?.chat?.switchedFrom;
   if (!moved || !stored?.chat || !parsed.chat) return parsed;
@@ -3494,7 +3752,14 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   const body = (await readJson(request)) ?? {};
   if (body.origin === "mcp") return fail("outside_agent", "Only you can choose this for your chat.", 403);
   const nextProvider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
+  if (body.openCodeSelection !== undefined || body.connectionKeyVersion !== undefined
+    || (typeof body.presetId === "string" && isConnectionRoute(body.presetId.trim()))) {
+    return fail("invalid_model", "Start a new launch to use this API connection.", 400);
+  }
   const nextModelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
+  if (needsCloudConsoleKey(nextProvider, nextModelId)) {
+    return fail("invalid_model", "Start a new launch to choose an OpenCode Console key and plan.", 400);
+  }
   const validProvider = nextProvider === "opencode" || cloudRemoteSignInOf(nextProvider) != null;
   if (!validProvider || !MODEL_ID.test(nextModelId)) {
     return fail("invalid_model", "Choose a valid provider and model.", 400);
@@ -3524,6 +3789,10 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   if (!stored.cli && (nextProvider === "claude" || nextProvider === "codex" || (explicit && nextProvider === "antigravity"))) {
     if (!explicit) return fail("cli_only", cliOnlySubscriptionSentence(nextProvider), 400);
     cloudKeyVersion = await deps.cloudKeyVersion?.(nextProvider, true).catch(() => undefined);
+    if (cloudKeyVersion) {
+      const blocked = await nativeCloudKeyRefusal(deps, nextProvider, cloudKeyVersion, true);
+      if (blocked) return blocked;
+    }
     if (body.expectedCloudKeyVersion !== undefined && body.expectedCloudKeyVersion !== cloudKeyVersion) {
       return fail("key_unavailable", "The Cloud API key changed. Review the new key before sending.", 400);
     }
@@ -3640,9 +3909,12 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
         current = (await ownLaunch(env, userId, launchId)) ?? current;
       }
       const record = recordOf(current, deps.now);
+      if (record.request && url.searchParams.get(CLOUD_CONNECTION_FEATURE) !== "1"
+        && (hasCloudConnection(record.request) || hasBoundLaunchPrompt(record.request))) {
+        return fail("update_needed", "Update DAEX before opening this launch. This version can't verify the selected API connection.", 409);
+      }
       if (record.request && record.projectOrigin) {
-        const id = record.request.project.accountProjectId;
-        const currentOrigin = id ? await accountProjectOrigin(env, userId, id) : await cloneOriginOf(env.DB, userId, record.projectOrigin);
+        const currentOrigin = await currentLaunchOrigin(env, userId, record);
         if (currentOrigin) record.projectOrigin = record.request.project.origin = currentOrigin;
       }
       if (record.request?.checkoutMode === "primary" && record.laneId) record.request.lane.id = record.laneId;
@@ -3658,6 +3930,7 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
     return notFound();
   }
   if (action === "stages" && request.method === "PUT") return await followedBy(await handleStages(request, env, row, deps.now, deps), env, launchId, deps);
+  if (action === "resume-cli-sign-in" && request.method === "POST") return resumeCliSignIn(request, env, row, deps.now);
   if (action === "free-model" && request.method === "POST") return await followedBy(await handleFreeModel(request, env, row, deps), env, launchId, deps);
   if (action === "model" && request.method === "POST") return await followedBy(await handleSwitchModel(request, env, row, deps), env, launchId, deps);
   return notFound();
@@ -3667,7 +3940,7 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
 
 /** Most launches the active list answers. */
 const ACTIVE_LIST_LIMIT = 50;
-/** A failed launch stays on the active list this long, so a person who closed the tab still sees why. */
+/** Ordinary failures stay for a day. Recoverable subscription CLIs stay until the stored request expires. */
 const ACTIVE_FAILED_MS = 24 * 60 * 60_000;
 /** A scout's failed launch stays discoverable via `?active=1&botId=` for one hour. */
 const BOT_ACTIVE_FAILED_MS = 60 * 60_000;
@@ -3702,7 +3975,9 @@ async function handleActiveList(
   }
   const rows = (await env.DB.prepare(`
     select * from cloud_launches
-    where user_id = ? and state not in ('draft', 'done', 'cancelled') and (state <> 'failed' or updated_at > ?)
+    where user_id = ? and state not in ('draft', 'done', 'cancelled') and (state <> 'failed' or updated_at > ?
+      or (kind = 'lane' and expires_at > ? and error in (?, ?) and session_id is null
+        and (computer_used_at is not null or sign_in_used_at is not null)))
       -- A computer with nothing on it is followed by its own caller (a move, the phone's new computer), never listed:
       -- an older app reads every row here as a chat or a lane.
       and coalesce(kind, '') not in ('machine', 'bot', 'runner')
@@ -3715,12 +3990,16 @@ async function handleActiveList(
         select 1 from cloud_launches later
         where later.user_id = cloud_launches.user_id and later.lane_id = cloud_launches.lane_id
           and later.created_at > cloud_launches.created_at and later.state <> 'draft'))
-    order by created_at desc limit ?
-  `).bind(userId, now - ACTIVE_FAILED_MS, ACTIVE_LIST_LIMIT).all<LaunchRow>()).results ?? [];
+    order by (state = 'failed' and updated_at <= ?), created_at desc limit ?
+  `).bind(userId, now - ACTIVE_FAILED_MS, now, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
+    now - ACTIVE_FAILED_MS, ACTIVE_LIST_LIMIT).all<LaunchRow>()).results ?? [];
   // A stored failure can read as cancelled (`recordOf`): an ended launch, not listed.
   const entries = rows.map((row) => ({ row, answer: summaryOf(row, now) })).filter((entry) => entry.answer.state !== "cancelled");
   await withSignInFacts(env, entries, deps);
-  const answer: CloudLaunchList = { launches: entries.map((entry) => entry.answer) };
+  // Only actual recoveries get the longer window. A missing computer, key route or started agent never does.
+  const answer: CloudLaunchList = { launches: entries
+    .filter(({ row, answer }) => row.state !== "failed" || row.updated_at > now - ACTIVE_FAILED_MS || answer.retainedCliSignIn)
+    .map(entry => entry.answer) };
   return json(answer);
 }
 
@@ -4130,7 +4409,7 @@ export async function failUnjoinedLaunches(
   `).bind(now - SIGN_IN_WAIT_MS, now - CLOUD_SIGN_IN_END_GRACE_MS, UNJOINED_PER_TICK).all<LaunchRow>()).results ?? [];
   for (const row of stalled) {
     const failed = await env.DB.prepare(`
-      update cloud_launches set state = 'failed', error = ?, sign_in_json = null, updated_at = ?
+      update cloud_launches set state = 'failed', error = ?, request_json = ${keepSignInAccountSql}, sign_in_json = null, updated_at = ?
       where launch_id = ? and state = 'waiting_for_sign_in' and ${signInEndedSql}
     `).bind(SIGN_IN_NEVER_FINISHED, now, row.launch_id, now - SIGN_IN_WAIT_MS, now - CLOUD_SIGN_IN_END_GRACE_MS).run();
     if ((failed.meta?.changes ?? 0) !== 1) continue;

@@ -1155,6 +1155,7 @@ struct WorkSessionDestinationContent: View {
   /// This chat's child chats as the Work list holds them. Chat Info lists a
   /// nested subagent only from here, and opens a child through its lane id.
   @Environment(\.workChatChildRoster) var chatChildRoster
+  @Environment(\.workOpenCloudCliDraft) private var openCloudCliDraft
   /// On-demand lane sessions hydrated when this parent chat has settled
   /// subagents omitted from the compact Work list (`settledSubagentCount > 0`).
   @State private var hydratedLaneSubagentSessions: [TerminalSessionSummary] = []
@@ -5055,7 +5056,8 @@ struct WorkSessionDestinationContent: View {
     actions.onDispatchSteerInline = dispatchSteerInlineAction
     actions.onDispatchSteerInterrupt = dispatchSteerInterruptAction
     actions.onMoveSteer = moveSteerAction
-    actions.onSelectModel = selectModel
+    actions.onSelectModel = { modelId, provider in await selectModel(modelId, provider: provider) }
+    actions.onSelectPayer = { modelId, provider, change in await selectModel(modelId, provider: provider, payer: change) }
     actions.onSelectRuntimeMode = selectRuntimeMode
     actions.onSelectEffort = selectReasoningEffort
     actions.onSelectCodexFastMode = selectCodexFastMode
@@ -5138,6 +5140,36 @@ struct WorkSessionDestinationContent: View {
     actions.onMakeLead = makeLead
 
     let billingHold = cloudBillingHold
+    // A model held for the next Cloud send carries no payer. Even after wake,
+    // the person must be able to go back without changing the running chat.
+    actions.onUndoHeldModel = nil
+    actions.onOpenCloudCliDraft = nil
+    if billingHold?.failureId == "held-model", let held = heldModelPick(for: sessionId) {
+      actions.onUndoHeldModel = {
+        guard heldModelPick(for: sessionId) == held, cloudBillingHold == billingHold else { return }
+        heldModelPick = nil
+      }
+    } else if let openCloudCliDraft, let billingHold, billingHold.reason == .subscription, !billingHold.onKey,
+              !personalChat, !isCrossProject || isOtherCheckoutChatOfOpenProject, !summaryContext.isSideChat,
+              let chat = composerChatSummary, chat.provider == billingHold.provider,
+              heldModelPick(for: sessionId)?.modelId == nil,
+              let key = sessionCloudMachineKey, providerSignInHost?.providerAccountsConnected == true,
+              let draft = WorkCloudCliDraft(
+                provider: chat.provider, modelId: summaryContext.currentModelId, instanceId: chat.instanceId,
+                sessionId: sessionId, machineKey: key, laneId: chat.laneId, sync: syncService
+              ), draft.currentLane(sync: syncService, lanes: lanes) != nil {
+      actions.onOpenCloudCliDraft = {
+        guard cloudBillingHold == billingHold, sessionCloudMachineKey == key,
+              composerChatSummary?.instanceId == draft.instanceId, composerChatSummary?.laneId == chat.laneId,
+              composerChatSummary?.modelId == chat.modelId, composerChatSummary?.model == chat.model,
+              providerSignInHost?.providerAccountsConnected == true, heldModelPick(for: sessionId)?.modelId == nil,
+              draft.currentLane(sync: syncService, lanes: lanes) != nil else {
+          errorMessage = "Chat changed. Check its computer and account."
+          return
+        }
+        openCloudCliDraft(draft)
+      }
+    }
     actions.onReviewCloudKey = {
       guard let billingHold, billingHold.reason != .subscription else { return }
       let store = AccountCloudLaunchStore.shared
@@ -5277,11 +5309,24 @@ struct WorkSessionDestinationContent: View {
     chatView.sponsoredHoldsPhone = sponsoredHeldPhoneId != nil || CloudSponsoredStore.shared.recentPhoneId(chatId: sessionId) != nil
     chatView.sponsoredChatTitle = composerChatSummary?.title ?? session.title
     chatView.modelPickerCloudCatalog = restingCloudModelCatalog
+    chatView.modelPickerTargetKey = sessionCloudMachineKey
     chatView.modelPickerCatalogProject = syncInputs.modelPickerCatalogProject
     chatView.modelPickerUsesPersonalScope = syncInputs.modelPickerUsesPersonalScope
     chatView.sendBlockedReason = cloudNewComputerBlockedReason ?? importedCopyBlockedReason ?? unreadCloudChatNotice
     if chatView.sendBlockedReason == nil, let billingHold {
-      chatView.sendBlockedReason = billingHold.message
+      if billingHold.failureId == "held-model" {
+        chatView.sendBlockedReason = restingCloudModelCatalog == nil
+          ? "Choose a key for this model or undo the pick."
+          : "Wake to choose a key or undo the pick."
+      } else if actions.onOpenCloudCliDraft != nil {
+        chatView.sendBlockedReason = "This plan needs CLI. History and draft stay here."
+      } else if billingHold.reason == .subscription {
+        chatView.sendBlockedReason = restingCloudModelCatalog == nil
+          ? "This plan needs CLI. Switch models to keep chatting."
+          : "Wake to check CLI access or switch models."
+      } else {
+        chatView.sendBlockedReason = billingHold.message
+      }
       chatView.cloudBillingFailure = billingHold.reason
     }
     chatView.cloudLaneState = sessionCloudLaneState

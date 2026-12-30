@@ -8,7 +8,6 @@ import {
   buildTrackedCliResumeLaunchCommand,
   harnessPresetLaunchEnv,
   isRouteHomeId,
-  trackedCliResumePresetId,
   type TrackedCliPresetLaunch,
   withCodexNoAltScreen,
   type TrackedCliUserMcp,
@@ -70,8 +69,13 @@ import { resolveCodexComputerUseMcpConfig } from "../../utils/codexComputerUse";
 import { resolveTrackedCliUserMcp } from "../mcp/trackedCliUserMcp";
 import { CLAUDE_SESSION_POINTER_MAX_LIMIT } from "../sessions/sessionService";
 import { moveProviderThread } from "../chat/providerThreadMove";
-import { cloudCliNeedsOriginalRoute, resolveTrackedCliPreset, routeConfigHomeId } from "../chat/harnessPresetLaunch";
-import { prepareHarnessLaunch } from "../chat/harnessLaunchPrepare";
+import { cloudCliNeedsOriginalRoute, routeConfigHomeId } from "../chat/harnessPresetLaunch";
+import {
+  admitNewCliConnection, assertLegacyRouteHome, prepareTrackedCliPreset, requiresCliKey,
+  trackedCliResumeSelection, trackedCliSelection, type CliConnectionAdmission,
+} from "../chat/trackedCliSelection";
+import { openCodeConsoleModelSource } from "../../../shared/apiConnections";
+import { decodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
 import { listApiCredentials } from "../ai/apiKeyStore";
 import { credentialStoreProviderForHarness } from "../../../shared/harnessCredentialProviders";
 import { isRoutePresetId } from "../../../shared/harnessRoutes";
@@ -181,7 +185,7 @@ type SessionServiceLike = {
 };
 
 type PtyServiceLike = {
-  create: (args: PtyCreateArgs) => Promise<PtyCreateResult>;
+  create: (args: PtyCreateArgs, internal?: { connectionAdmission?: CliConnectionAdmission; restoringCli?: boolean }) => Promise<PtyCreateResult>;
   listLiveTrackedCliPids?: () => number[];
   readTranscriptTail?: (args: { sessionId: string; maxBytes: number; raw?: boolean }) => Promise<string>;
 };
@@ -554,11 +558,10 @@ async function forkCommandFor(args: {
   }
 
   if (args.provider === "codex") {
-    const resume = buildTrackedCliResumeCommand(forkMetadata, {
+    return withCodexNoAltScreen(buildTrackedCliResumeLaunchCommand(forkMetadata, {
       ...args.overrides,
       codexComputerUse: await resolveCodexComputerUseMcpConfig(),
-    });
-    return withCodexNoAltScreen(resume.replace(/\bresume\b/u, "fork"));
+    }, { platform: "linux", fork: true }).startupCommand);
   }
 
   // Droid and Pi copy with `--fork` in place of their resume flag, so the copy
@@ -1440,7 +1443,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
   };
 
   /**
-   * The route preset id (`route.<…>`) whose private home is `routeHomeId`.
+   * The route or direct connection whose private home is `routeHomeId`.
    * A route home is named by a hash of that id and holds no record of it, so
    * the only source is ADE's own launch records: the resume metadata of the
    * tracked terminal that ran there, archived ones included.
@@ -1449,8 +1452,29 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     const wanted = routeHomeId?.trim().toLowerCase();
     if (!wanted) return null;
     for (const session of args.sessionService.list({ limit: null })) {
-      const presetId = trackedCliResumePresetId(session.resumeMetadata ?? null);
-      if (presetId && isRoutePresetId(presetId) && routeConfigHomeId(presetId) === wanted) return presetId;
+      const metadata = session.resumeMetadata;
+      const candidates = [metadata?.launch?.presetId, metadata?.presetId, session.presetId];
+      for (const raw of candidates) {
+        if (!raw) continue;
+        if (isConnectionRoute(raw)) {
+          // Never repair a damaged direct ID by trimming it, or pick one
+          // mirror of the launch record when the other names another payer.
+          if (routeConfigHomeId(raw) !== wanted && (raw === raw.trim() || routeConfigHomeId(raw.trim()) !== wanted)) continue;
+          const route = decodeConnectionRoute(raw);
+          if (!route || candidates.some(id => id != null && id !== raw) || session.instanceId != null || session.credentialId != null) {
+            throw new AdeExpectedError("The original CLI connection is inconsistent. Choose the API key again.", "user");
+          }
+          if (metadata) trackedCliResumeSelection(route.harness, { ...metadata, presetId: raw });
+          return raw;
+        }
+        const presetId = raw.trim();
+        if (isRoutePresetId(presetId) && routeConfigHomeId(presetId) === wanted) {
+          if (candidates.some(isConnectionRoute)) {
+            throw new AdeExpectedError("The original CLI connection is inconsistent. Choose the API key again.", "user");
+          }
+          return presetId;
+        }
+      }
     }
     return null;
   };
@@ -1477,8 +1501,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
   /**
    * The launch identity of the home a transcript lives in: an account, a saved
    * preset, a stored key, or a route named again from ADE's records. A route
-   * nobody recorded keeps only its folder; the import still runs there, on the
-   * CLI's own sign-in, and says so in the log.
+   * nobody recorded can use the CLI's sign-in only for a legacy home.
    */
   const launchIdentityOf = (
     provider: ExternalSessionProvider,
@@ -1492,6 +1515,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     if (!home.routeHomeId) return home;
     const presetId = routePresetIdForHome(home.routeHomeId);
     if (!presetId) {
+      if (provider === "claude" || provider === "codex") assertLegacyRouteHome(home.dir);
       args.logger.warn("external_sessions.import_route_unresolved", { provider, routeHomeId: home.routeHomeId });
       return home;
     }
@@ -1500,29 +1524,25 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
 
   /**
    * The environment a preset or API-key home needs besides its folder: the
-   * stored key, the proxy endpoint, the model table. Personal imports can
-   * use native sign-in in the same home. Cloud Claude and Codex imports
-   * require their original route. A route through ADE's proxy resolves only
-   * once the proxy runs, so it is prepared first, as every launch does.
+   * stored key, endpoint and model table. Only a legacy personal preset can
+   * fall back to native sign-in in the same home.
    */
   const presetEnvFor = async (
     provider: ExternalSessionProvider,
     identity: ExternalSessionConfigHome | null,
+    model: string | null,
   ): Promise<TrackedCliPresetLaunch | null> => {
     if (!identity?.presetId && !identity?.credentialId) return null;
-    const launchIdentity = {
-      provider,
-      presetId: identity.presetId ?? null,
-      credentialId: identity.credentialId ?? null,
+    const selection = {
+      provider, model, presetId: identity.presetId, credentialId: identity.credentialId, instanceId: identity.instanceId,
     };
-    await prepareHarnessLaunch(launchIdentity).catch((error: unknown) => {
-      args.logger.warn("external_sessions.import_preset_prepare_failed", {
-        provider,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
+    // Validation, vault preparation and materialization must all propagate
+    // failures for direct connections, including malformed connection.* IDs.
+    if (requiresCliKey(selection) || cloudCliNeedsOriginalRoute(provider)) {
+      return (await prepareTrackedCliPreset(selection))?.preset ?? null;
+    }
     try {
-      const preset = resolveTrackedCliPreset(provider, launchIdentity)?.preset ?? null;
+      const preset = (await prepareTrackedCliPreset(selection))?.preset ?? null;
       if (!preset) {
         args.logger.warn("external_sessions.import_preset_unresolved", {
           provider,
@@ -1535,7 +1555,6 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         provider,
         error: error instanceof Error ? error.message : String(error),
       });
-      if (cloudCliNeedsOriginalRoute(provider)) throw error;
       return null;
     }
   };
@@ -1745,6 +1764,9 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     }
 
     const accountPlan = resolveImportAccountPlan(provider, importArgs.accountId, { ...summary, configHome: record.configHome ?? null });
+    if (!accountPlan.requestedAccount && record.configHome && isConnectionRoute(launchIdentityOf(provider, record.configHome).presetId)) {
+      throw recoveryRefusal("Continue this API key session in the CLI or choose an account to recover it as a chat.");
+    }
     const replay = mode === "fork" && recovery.fork === "history";
     // A copy into another account's folder; the original stays where it is.
     if (accountPlan.accountProvider && !replay) {
@@ -1893,6 +1915,53 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     ) {
       throw new Error("Claude sessions from another folder must be copied into the target lane; continuing the original across folders is not supported.");
     }
+    // Refresh the original route before copying any transcript. An explicit
+    // account change uses the destination account instead of the source key.
+    const launchIdentity = accountProvider
+      ? (sourceIdentity && accountPlan.targetConfigHome && pathsEqual(accountPlan.targetConfigHome, sourceIdentity.dir)
+        ? sourceIdentity : null)
+      : harnessHome;
+    if (chatImport && isConnectionRoute(launchIdentity?.presetId)) {
+      throw new AdeExpectedError("Continue this API key session in the CLI or choose an account to import it as a chat.", "user");
+    }
+    // The OpenCode transcript can name only a model. Recover a pinned
+    // integration or API revision from the host's own launch record.
+    const prior = provider === "opencode" ? args.sessionService.list({ limit: null })
+      .map(row => row.resumeMetadata)
+      .find(row => row?.provider === provider && row.targetId === sessionId
+        && (row.launch.openCodeSelection !== undefined || row.launch.connectionKeyVersion !== undefined))?.launch : null;
+    const saved = provider === "opencode" ? prior ?? summary.launch : null;
+    const pinned = saved?.openCodeSelection !== undefined || saved?.connectionKeyVersion !== undefined;
+    const direct = isConnectionRoute(launchIdentity?.presetId);
+    if (direct && launchIdentity?.presetId) {
+      const launch = summary.launch;
+      if ((launch?.presetId != null && launch.presetId !== launchIdentity.presetId)
+        || (launchIdentity.routeHomeId && routeConfigHomeId(launchIdentity.presetId) !== launchIdentity.routeHomeId)) {
+        throw new AdeExpectedError("The original CLI connection is inconsistent. Choose the API key again.", "user");
+      }
+      // An override cannot repair a contradictory model in the transcript.
+      trackedCliSelection({
+        provider, presetId: launchIdentity.presetId, model: launch?.model, modelId: importArgs.model,
+        credentialId: launch?.credentialId, instanceId: launch?.instanceId,
+      });
+    }
+    const model = direct
+      ? importArgs.model ?? summary.launch?.model ?? decodeConnectionRoute(launchIdentity?.presetId)?.model ?? null
+      : pinned ? importArgs.model ?? saved?.model ?? null : importArgs.model?.trim() || summary.launch?.model?.trim() || null;
+    if (pinned && (chatImport || model !== saved?.model)) {
+      throw new AdeExpectedError("Continue this OpenCode session in the CLI with its original connection and model.", "user");
+    }
+    const openCode = pinned ? trackedCliSelection({
+      provider, model, openCodeSelection: saved?.openCodeSelection, connectionKeyVersion: saved?.connectionKeyVersion,
+    }) : null;
+    if (provider === "opencode" && !openCode && model && openCodeConsoleModelSource(model)) {
+      throw new AdeExpectedError("Choose a Console plan and key before opening this OpenCode model.", "user");
+    }
+    const sourcePreset = chatImport ? null : await presetEnvFor(provider, launchIdentity, model);
+    const directFork = importArgs.mode === "fork" && direct;
+    const connectionAdmission = directFork || (!chatImport && importArgs.mode === "fork" && provider === "opencode")
+      ? await admitNewCliConnection(openCode ?? { provider, model, presetId: launchIdentity?.presetId })
+      : undefined;
     // Everything that can refuse the import has run; only now touch another
     // account's home.
     if (accountProvider) {
@@ -2058,7 +2127,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     }
     const preserveDiscoveredCodexPermissions = provider === "codex" && requestedPermissionMode == null;
     const overrides: LaunchOverrides = {
-      model: importArgs.model?.trim() || summary.launch?.model?.trim() || null,
+      model,
       reasoningEffort: importArgs.reasoningEffort?.trim()
         || summary.launch?.reasoningEffort?.trim()
         || null,
@@ -2087,31 +2156,51 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       originalTargetId: sessionId,
       mode: importArgs.mode,
       overrides,
-      ...(accountPlan.launchConfigHome
-        ? {
-            launchIdentity: requestedAccount
-              ? { dir: accountPlan.launchConfigHome, instanceId: requestedAccount.id }
-              : sourceIdentity,
-          }
-        : harnessHome
-          ? { launchIdentity: harnessHome }
-          : {}),
+      // A direct connection still owns the session when its directory
+      // happens to match the process's default config home.
+      launchIdentity: requestedAccount && accountPlan.launchConfigHome
+        ? { dir: accountPlan.launchConfigHome, instanceId: requestedAccount.id }
+        : direct || accountPlan.launchConfigHome ? sourceIdentity : harnessHome,
     });
-    // Kept as a named const rather than inlined into buildTrackedCliResumeCommand:
-    // the Windows launch path below needs to know whether this was a resume, so it
-    // can recover argv instead of typing a POSIX line into PowerShell.
-    // `npx` MCP servers without npm's launcher, for the Claude or Codex this
-    // import starts (it runs on the machine's own login).
-    const userMcp = await resolveTrackedCliUserMcp({ provider, cwd: runCwd, projectRoot: args.projectRoot });
-    const resumeOverrides = importArgs.mode === "resume"
+    if (openCode) {
+      const identity = {
+        ...(openCode.openCodeSelection ? { openCodeSelection: openCode.openCodeSelection } : {}),
+        ...(openCode.connectionKeyVersion ? { connectionKeyVersion: openCode.connectionKeyVersion } : {}),
+      };
+      Object.assign(metadata, identity);
+      Object.assign(metadata.launch, identity);
+    }
+    const userMcp = await resolveTrackedCliUserMcp({
+      provider, cwd: runCwd, projectRoot: args.projectRoot, presetEnv: sourcePreset?.env ?? null,
+    });
+    const resumeOverrides = importArgs.mode === "resume" || directFork
       ? {
           ...overrides,
           ...(provider === "codex" ? { codexComputerUse: await resolveCodexComputerUseMcpConfig() } : {}),
           ...(userMcp ? { userMcp } : {}),
         }
       : null;
-    const startupCommand = resumeOverrides
-      ? buildTrackedCliResumeCommand(metadata, resumeOverrides)
+    // Keep direct forks as argv too. A model id can itself contain "resume".
+    const structuredLaunch = resumeOverrides
+      ? buildTrackedCliResumeLaunchCommand(
+          directFork ? { ...metadata, targetId: launchTargetId } : metadata,
+          resumeOverrides,
+          { platform: process.platform, fork: directFork },
+        )
+      : provider === "droid"
+        ? buildTrackedCliResumeLaunchCommand(
+            { ...metadata, targetId: launchTargetId },
+            overrides,
+            { platform: process.platform, fork: true },
+          )
+        : null;
+    if (directFork && provider === "claude" && !transplantedClaude && structuredLaunch) {
+      structuredLaunch.args.push("--fork-session");
+      structuredLaunch.startupCommand += " --fork-session";
+    }
+    const startupCommand = directFork && structuredLaunch
+      ? structuredLaunch.startupCommand
+      : resumeOverrides ? buildTrackedCliResumeCommand(metadata, resumeOverrides)
       : await forkCommandFor({
           provider,
           metadata,
@@ -2126,15 +2215,6 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // shape that is genuinely a shell script rather than a command, so take the
     // platform-aware structured launch when one exists and recover argv from the
     // canonical line otherwise.
-    const structuredLaunch = resumeOverrides
-      ? buildTrackedCliResumeLaunchCommand(metadata, resumeOverrides, { platform: process.platform })
-      : provider === "droid"
-        ? buildTrackedCliResumeLaunchCommand(
-            { ...metadata, targetId: launchTargetId },
-            overrides,
-            { platform: process.platform, fork: true },
-          )
-        : null;
     const launchFields = structuredLaunch?.command
       ? {
           command: structuredLaunch.command,
@@ -2142,17 +2222,6 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           ...(structuredLaunch.env ? { env: structuredLaunch.env } : {}),
         }
       : directShellLaunchForCommandLine(startupCommand);
-    // A preset or API-key home is only usable with the environment that goes
-    // with it (a stored key or proxy is passed in env, never written to the
-    // home). When the launch stays in that source home, re-resolve it here;
-    // an account home needs no preset env of its own.
-    const sourcePreset = accountProvider
-      ? (sourceIdentity
-          && accountPlan.targetConfigHome
-          && pathsEqual(accountPlan.targetConfigHome, sourceIdentity.dir)
-          ? await presetEnvFor(accountProvider, sourceIdentity)
-          : null)
-      : await presetEnvFor(provider, harnessHome);
     // The account's home outranks any inherited env: this terminal exists to
     // resume a transcript that lives there. The preset's own env names the
     // same home and comes last, as on every other launch path.
@@ -2187,7 +2256,11 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       ...(structuredLaunch?.droidSettings ? { droidSettings: structuredLaunch.droidSettings } : {}),
     };
 
-    const created = await args.ptyService.create(ptyArgs);
+    const created = connectionAdmission
+      ? await args.ptyService.create(ptyArgs, { connectionAdmission })
+      : importArgs.mode === "resume"
+        ? await args.ptyService.create(ptyArgs, { restoringCli: true })
+        : await args.ptyService.create(ptyArgs);
     importedStore.record({
       provider,
       externalId: sessionId,

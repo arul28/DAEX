@@ -76,6 +76,7 @@ import { ExtraChipCardBody, type ExtraChipCardData } from "./chipCardBodies";
 import { getAgentChatSlashCommandsCached } from "../../lib/agentChatSlashCommandsCache";
 import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { modelMentionPermissionLabel } from "../../../shared/modelMentions";
+import { connectionMentionDisplay } from "../../lib/connectionMentionDisplay";
 import { permissionModePresentation } from "../shared/permissionModePickerOptions";
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import type { ChatMentionSuggestion } from "../../../shared/types/chatMentions";
@@ -384,6 +385,8 @@ export async function loadChipCardData(
     };
   }
   if (target.kind === "model") {
+    const picked = connectionMentionDisplay(target.modelId);
+    if (picked) return { kind: "model", ...picked, effort: target.effort, permission: target.permission };
     const model = getModelById(target.modelId);
     return model ? {
       kind: "model",

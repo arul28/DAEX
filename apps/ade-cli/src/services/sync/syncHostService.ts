@@ -2274,6 +2274,9 @@ export function buildSyncHostHelloOkPayload(args: {
       chatHistoryPageBySequence: {
         enabled: true,
       },
+      connectionRoutes: {
+        enabled: true,
+      },
       chatLogV2: {
         enabled: true,
         resumeMaxBytes: CHAT_SEQUENCE_RESUME_MAX_BYTES,

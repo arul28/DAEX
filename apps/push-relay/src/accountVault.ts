@@ -57,7 +57,9 @@ import {
   type AccountItemVerdict,
   type AttentionRelayEnv,
 } from "./attentionShared";
-import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../account-directory/src/whereScope";
+import { DAEX_CLOUD_WHERE_KEY, WHERE_AS_BEFORE_KEY, intersectWhereScopes, whereAllowsMachine, type WhereScope } from "../../account-directory/src/whereScope";
+import { encryptedKeyRevision, linkedKeyScope, readNativeKeySources, withinKeyScope } from "./nativeKeySources";
+import { sameNativeKey, type NativeKeySource } from "../../desktop/src/shared/nativeKeyLink";
 import {
   ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED,
   COPILOT_LOGIN_CARRY_RETIRED, OPENCODE_LOGIN_CARRY_RETIRED, PROXY_LOGIN_CARRY_RETIRED,
@@ -68,8 +70,11 @@ import {
 import { reportRelayFailure } from "./sentry";
 import {
   apiConnectionId, apiConnectionPrefix, apiConnectionSummary, hasTestedApiKey, isLoopback, parseStoredApiConnection,
-  type ApiConnection,
+  connectionPreferencesVaultKey, matchesConsoleSource, serializeStoredApiConnection, type ApiConnection,
 } from "../../desktop/src/shared/apiConnections";
+import {
+  emptyConnectionPreferences, parseConnectionPreferences, preferredConnection,
+} from "../../desktop/src/shared/connectionPreferences";
 
 /**
  * The key this Worker seals vault values with. Required: a vault that silently
@@ -369,9 +374,10 @@ function checkWriteItem(value: unknown): ItemVerdict {
   if (isRetiredCopilotSignIn(kind, key)) return { ok: false, reason: COPILOT_LOGIN_CARRY_RETIRED };
   if (isRetiredOpenCodeSignIn(kind, key)) return { ok: false, reason: OPENCODE_LOGIN_CARRY_RETIRED };
   if (isRetiredProxySignIn(kind, key)) return { ok: false, reason: PROXY_LOGIN_CARRY_RETIRED };
-  const plaintext = typeof value.value === "string" ? value.value : "";
+  let plaintext = typeof value.value === "string" ? value.value : "";
   if (!plaintext) return { ok: false, reason: "empty value" };
-  if (plaintext.length > (MAX_VALUE_CHARS_BY_KIND.get(kind) ?? MAX_VALUE_CHARS)) {
+  const maxLength = MAX_VALUE_CHARS_BY_KIND.get(kind) ?? MAX_VALUE_CHARS;
+  if (plaintext.length > maxLength) {
     return { ok: false, reason: "value too large" };
   }
   const refreshOwner = requiredString(value.refreshOwner, 128);
@@ -382,10 +388,34 @@ function checkWriteItem(value: unknown): ItemVerdict {
     where = value.where === null ? null : parseWhere(value.where);
     if (value.where !== null && !where) return { ok: false, reason: "invalid where" };
   }
+  if (kind === "integration" && key === connectionPreferencesVaultKey) {
+    // Hiding the preferences on one machine would also hide its disabled rows.
+    if (scope !== "all" || where !== undefined || refreshOwner || !ifRevision) return { ok: false, reason: "invalid item" };
+    try {
+      const preferences = parseConnectionPreferences(JSON.parse(plaintext));
+      if (!preferences) return { ok: false, reason: "invalid item" };
+      // Store only the validated fields, including for writes outside the directory.
+      plaintext = JSON.stringify(preferences);
+      if (plaintext.length > maxLength) return { ok: false, reason: "value too large" };
+      where = null;
+    } catch {
+      return { ok: false, reason: "invalid item" };
+    }
+  }
   if (kind === "integration" && key.startsWith(apiConnectionPrefix)) {
     const stored = parseStoredApiConnection(plaintext);
-    if (scope !== "all" || !stored || key !== apiConnectionPrefix + stored.id || !where
+    // Even an ordinary row must use CAS. A blind upsert could otherwise
+    // overwrite a concurrently created Console key or link under the same ID.
+    if (scope !== "all" || !ifRevision || !stored || key !== apiConnectionPrefix + stored.id || !where
       || JSON.stringify(where) !== JSON.stringify(stored.where)) return { ok: false, reason: "invalid item" };
+    if ((stored.nativeKeyRef || stored.openCodeConsole) && refreshOwner) return { ok: false, reason: "invalid item" };
+    if (stored.harnesses !== undefined) {
+      // Also wrap flat writes from earlier directories or direct sync clients.
+      // Leave the original bytes of unscoped OpenCode records alone.
+      const wrapped = serializeStoredApiConnection(stored);
+      if (!wrapped || wrapped.length > maxLength) return { ok: false, reason: "value too large" };
+      plaintext = wrapped;
+    }
   }
   return {
     ok: true,
@@ -481,8 +511,7 @@ async function rowToVaultItem(key: CryptoKey, userId: string, row: VaultRowRecor
     // Scope edits advance updated_at without replacing the encrypted key.
     // Fingerprint ciphertext only, never the plaintext or its last digits.
     ...(!row.deleted && row.item_kind === "provider_api_key" ? {
-      keyRevision: Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(row.ciphertext))),
-        byte => byte.toString(16).padStart(2, "0")).join(""),
+      keyRevision: await encryptedKeyRevision(row.ciphertext),
     } : {}),
     updatedAt: row.updated_at,
     writerDeviceId: row.writer_device_id,
@@ -500,7 +529,15 @@ async function rowToVaultItem(key: CryptoKey, userId: string, row: VaultRowRecor
     const account = row.item_kind === "provider_login" ? accountNamed(await openValue(key, row.ciphertext, aad)) : undefined;
     return { ...item, value: null, withheld: true, ...(account ? { account } : {}) };
   }
-  return { ...item, value: await openValue(key, row.ciphertext, aad) };
+  const value = await openValue(key, row.ciphertext, aad);
+  if (value && item.kind === "integration" && item.key.startsWith(apiConnectionPrefix)) {
+    const stored = parseStoredApiConnection(value);
+    if (!stored || item.key !== apiConnectionPrefix + stored.id) return { ...item, value: null };
+    // A pre-envelope scoped row can still be present. Shield a fresh sync
+    // without rewriting the encrypted row, its scope or its revision.
+    if (stored.harnesses !== undefined) return { ...item, value: serializeStoredApiConnection(stored) };
+  }
+  return { ...item, value };
 }
 
 async function readVaultRow(
@@ -612,8 +649,8 @@ async function handleKeysRead(env: VaultEnv, userId: string, url: URL): Promise<
  *   that revision. A row this same device wrote last also passes, because the
  *   newer revision is this device's own earlier write (still in flight when
  *   this one was made); another machine's write in between leaves another
- *   device as the last writer. No row at all is refused too: the client read
- *   one, so this is not the row it decided on.
+ *   device as the last writer. Connection edits always require the exact
+ *   revision, even from the same device. A missing row is also refused.
  * - `ifRevision` is `absent`: insert only when there is no row, a tombstone
  *   included. There is no same-device pass here: a client that read no row
  *   may have an empty cache (just signed in), and the row it would replace can
@@ -676,6 +713,8 @@ function vaultWriteStatement(
     `).bind(userId, write.scope, write.kind, write.key, sealedValue, updatedAt, writerDeviceId, write.refreshOwner, ...insertWhereBindings);
   }
   if (write.ifRevision !== null) {
+    const exactRevision = write.kind === "integration"
+      && (write.key === connectionPreferencesVaultKey || write.key.startsWith(apiConnectionPrefix));
     return env.DB.prepare(`
       update account_vault_items
       set ciphertext = ?, updated_at = ${NEXT_UPDATED_AT}, writer_device_id = ?, refresh_owner = ?, deleted = 0${setWhere}
@@ -693,7 +732,7 @@ function vaultWriteStatement(
       write.kind,
       write.key,
       write.ifRevision,
-      writerDeviceId,
+      exactRevision ? null : writerDeviceId,
     );
   }
   return env.DB.prepare(`
@@ -725,6 +764,85 @@ function vaultWriteStatement(
     itemResults ? staleWriteThreshold(clock, write.writtenAt) : staleWriteThreshold(clock, null),
     writerDeviceId,
   );
+}
+
+function nativeKeySources(env: VaultEnv, userId: string, key: CryptoKey) {
+  return readNativeKeySources(env.DB, userId, MAX_ITEMS_PER_ACCOUNT, storedWhere, (name, sealed) =>
+    openValue(key, sealed, vaultItemAadV2(userId, "all", "integration", name)));
+}
+
+/** A direct sync must enforce the same binding between a Console key and
+ * its selected plans as an editor write. Recheck only changed choices. A
+ * stale tab can be removed or left alone, but cannot become a new default. */
+async function validPreferenceWrite(env: VaultEnv, userId: string, key: CryptoKey, write: ParsedVaultWrite): Promise<boolean> {
+  const prefs = parseConnectionPreferences(JSON.parse(write.value));
+  if (!prefs) return false;
+  const choices = prefs.targets.flatMap(target => [target.defaultSelection, ...target.preferred]
+    .flatMap((selection, index) => selection?.id.startsWith("api:") ? [{ target, selection, isDefault: index === 0 }] : []));
+  if (!choices.length) return true;
+
+  let prior = emptyConnectionPreferences();
+  if (write.ifRevision !== VAULT_REVISION_ABSENT) {
+    const row = await readVaultRow(env, userId, write);
+    if (row && !row.deleted) {
+      const value = await openValue(key, row.ciphertext, vaultItemAadV2(userId, write.scope, write.kind, write.key));
+      if (!value) return false;
+      try {
+        const parsed = parseConnectionPreferences(JSON.parse(value));
+        if (!parsed) return false;
+        prior = parsed;
+      } catch { return false; }
+    }
+  }
+  const checked = new Map<string, ApiConnection>();
+  let sources: NativeKeySource[] | undefined;
+  for (const { target, selection, isDefault } of choices) {
+    const old = preferredConnection(prior, target, isDefault ? undefined : selection.source);
+    const { id, source, keyVersion } = selection;
+    if (old?.id === id && old.source === source && old.keyVersion === keyVersion) continue;
+    if (!keyVersion) return false;
+    let connection = checked.get(id);
+    if (!connection) {
+      const row = await readVaultRow(env, userId, { scope: "all", kind: "integration", key: apiConnectionPrefix + id.slice(4) });
+      if (!row || row.deleted || row.updated_at !== keyVersion) return false;
+      const opened = await openAccountConnection(userId, key, row);
+      if (!opened) return false;
+      connection = apiConnectionSummary(opened.record, opened.revision);
+      checked.set(id, connection);
+    }
+    if (connection.revision !== keyVersion || !matchesConsoleSource(connection, target.harness, source)) return false;
+    if (!isDefault) continue;
+    const cloud = target.machineKey === DAEX_CLOUD_WHERE_KEY;
+    if (target.disabled.includes(id) || !(connection.harnesses ?? ["opencode"]).includes(target.harness)
+      || !whereAllowsMachine(connection.where, target.machineKey, cloud) || (cloud && isLoopback(new URL(connection.baseUrl)))) return false;
+    if (connection.nativeKeyRef) {
+      sources ??= await nativeKeySources(env, userId, key);
+      if (!whereAllowsMachine(linkedKeyScope(connection.nativeKeyRef, connection.where, sources), target.machineKey, cloud)) return false;
+    }
+  }
+  return true;
+}
+
+/** A connection ID can never start following a replacement, even via the
+ * general vault write route. A later rotation invalidates the link at read. */
+async function validConnectionWrite(env: VaultEnv, userId: string, key: CryptoKey, write: ParsedVaultWrite): Promise<boolean> {
+  const next = parseStoredApiConnection(write.value);
+  if (!next) return false;
+  if (write.ifRevision !== VAULT_REVISION_ABSENT) {
+    const row = await readVaultRow(env, userId, write);
+    if (row && !row.deleted) {
+      const raw = await openValue(key, row.ciphertext, vaultItemAadV2(userId, write.scope, write.kind, write.key));
+      const prior = raw && parseStoredApiConnection(raw);
+      if (!prior || prior.openCodeConsole !== next.openCodeConsole || !sameNativeKey(prior.nativeKeyRef, next.nativeKeyRef)
+        || (prior.harnesses !== undefined && next.harnesses === undefined)) return false;
+      if (next.openCodeConsole && row.updated_at !== write.ifRevision) return false;
+      if (next.nativeKeyRef && (row.updated_at !== write.ifRevision || !withinKeyScope(next.where, prior.where)
+        || !withinKeyScope(next.where, storedWhere(row.where_scope) ?? prior.where))) return false;
+    } else if (next.nativeKeyRef || next.openCodeConsole || row?.deleted) return false;
+  }
+  if (!next.nativeKeyRef) return true;
+  const sources = await nativeKeySources(env, userId, key);
+  return sources.some(source => sameNativeKey(source.nativeKeyRef, next.nativeKeyRef) && withinKeyScope(next.where, source.where));
 }
 
 async function handleWrite(
@@ -773,6 +891,20 @@ async function handleWrite(
     );
   }
   const parsed = verdicts.flatMap((verdict) => (verdict.ok ? [verdict.write] : []));
+  for (const write of parsed) {
+    if (write.kind === "integration" && write.key === connectionPreferencesVaultKey
+      && !await validPreferenceWrite(env, userId, key, write)) {
+      // The directory uses a single-item CAS and reads its per-item status.
+      if (itemResults && verdicts.length === 1) {
+        return json({ ok: true, written: 0, updatedAt: null, results: [{ status: "stale" }] });
+      }
+      return json({ ok: false, code: "stale" }, { status: 409 });
+    }
+    if (write.kind === "integration" && write.key.startsWith(apiConnectionPrefix)
+      && !await validConnectionWrite(env, userId, key, write)) {
+      return json({ ok: false, code: "stale" }, { status: 409 });
+    }
+  }
   if (!parsed.length) {
     return json({
       ok: true,
@@ -1009,7 +1141,7 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     const nativeKey = scope === "all" && kind === "provider_api_key"
       && (key === "anthropic" || key === "openai" || key === "antigravity-gemini" || key === "copilot");
     const isProviderLogin = kind === "provider_login";
-    const isIntegration = kind === "integration";
+    const isIntegration = kind === "integration" && key !== connectionPreferencesVaultKey;
     const isMcpSecret = kind === "secret" && key !== null && key.startsWith("mcp/");
     if (!scope || !key || (!nativeKey && !isProviderLogin && !isIntegration && !isMcpSecret)) {
       return json({ ok: false, error: "invalid item" }, { status: 400 });
@@ -1034,13 +1166,16 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
       if (change.kind === "where" && current === null && next.mode === "everywhere") continue;
       const where = JSON.stringify(next);
       if (change.kind !== "end" && where === JSON.stringify(current)) continue;
-      if (ref.kind === "integration" && ref.key.startsWith(apiConnectionPrefix) && whereAllowsMachine(next, null, true)) {
+      if (ref.kind === "integration" && ref.key.startsWith(apiConnectionPrefix)) {
         const key = await vaultKey(env);
         if (!key) return vaultUnavailable();
         const aad = vaultItemAadV2(userId, row.scope_key, row.item_kind, row.item_key);
         const plain = await openValue(key, row.ciphertext, aad);
         const stored = plain && parseStoredApiConnection(plain);
-        if (!stored || isLoopback(new URL(stored.baseUrl))) {
+        if (stored && stored.nativeKeyRef && !withinKeyScope(next, stored.where)) {
+          return json({ ok: false, error: "This change exceeds the linked key’s computer access." }, { status: 400 });
+        }
+        if (whereAllowsMachine(next, null, true) && (!stored || isLoopback(new URL(stored.baseUrl)))) {
           return json({ ok: false, error: "This connection cannot run on DAEX Cloud." }, { status: 400 });
         }
       }
@@ -1155,7 +1290,7 @@ export async function handleAccountVaultRoute(
 
 // Reuse only catalog fields. Always re-read scope, deletion and revision before
 // including a model, even on a warm worker. Never cache a key or header here.
-type ConnectionListing = Pick<ApiConnection, "id" | "name" | "models" | "modelNicknames"> & { apiKeyTested: boolean };
+type ConnectionListing = Pick<ApiConnection, "id" | "name" | "models" | "modelNicknames" | "harnesses" | "nativeKeyRef" | "openCodeConsole"> & { apiKeyTested: boolean };
 const cloudListings = new Map<string, ConnectionListing>();
 
 async function readCloudConnections(env: VaultEnv, userId: string, key: CryptoKey): Promise<Response> {
@@ -1172,6 +1307,7 @@ async function readCloudConnections(env: VaultEnv, userId: string, key: CryptoKe
     return [{ row, where, cacheId, listing: cloudListings.get(cacheId) }];
   });
   const connections = [];
+  let sources: NativeKeySource[] | undefined;
   let remaining = 5000;
   for (let offset = 0; offset < allowed.length && remaining; offset += 32) {
     const page = allowed.slice(offset, offset + 32);
@@ -1192,15 +1328,22 @@ async function readCloudConnections(env: VaultEnv, userId: string, key: CryptoKe
           const plain = await openValue(key, sealed, vaultItemAadV2(userId, "all", "integration", itemKey));
           const stored = plain && parseStoredApiConnection(plain);
           if (!stored || apiConnectionPrefix + stored.id !== itemKey || isLoopback(new URL(stored.baseUrl))) return;
-          const { id, name, models, modelNicknames } = stored;
-          entry.listing = { id, name, models, modelNicknames, apiKeyTested: hasTestedApiKey(stored) };
+          const { id, name, models, modelNicknames, harnesses, nativeKeyRef, openCodeConsole } = stored;
+          if (nativeKeyRef && !whereAllowsMachine(stored.where, null, true)) return;
+          entry.listing = { id, name, models, modelNicknames, harnesses, nativeKeyRef, openCodeConsole, apiKeyTested: hasTestedApiKey(stored) };
           if (cloudListings.size >= 64) cloudListings.delete(cloudListings.keys().next().value!);
           cloudListings.set(entry.cacheId, entry.listing);
         }));
       }
     }
     for (const { listing, where } of page) {
-      if (!listing) continue;
+      // The custom catalog is also read by older directories which would
+      // otherwise turn a native Console selection into a daex-<uuid> provider.
+      if (!listing || listing.openCodeConsole || (listing.harnesses !== undefined && !listing.harnesses.includes("opencode"))) continue;
+      if (listing.nativeKeyRef) {
+        sources ??= await nativeKeySources(env, userId, key);
+        if (!whereAllowsMachine(linkedKeyScope(listing.nativeKeyRef, where, sources), null, true)) continue;
+      }
       const models = listing.models.slice(0, remaining);
       connections.push({ ...listing, models, where });
       remaining -= models.length;
@@ -1208,6 +1351,20 @@ async function readCloudConnections(env: VaultEnv, userId: string, key: CryptoKe
     }
   }
   return json({ connections });
+}
+
+async function openAccountConnection(userId: string, key: CryptoKey, row: VaultRowRecord, sources?: NativeKeySource[]) {
+  const where = storedWhere(row.where_scope) ?? { mode: "everywhere" as const, machines: [] };
+  const aad = vaultItemAadV2(userId, row.scope_key, row.item_kind, row.item_key);
+  const plain = await openValue(key, row.ciphertext, aad);
+  const stored = plain && parseStoredApiConnection(plain);
+  if (!stored || apiConnectionPrefix + stored.id !== row.item_key) return null;
+  // Sharing can also change independently in Computer settings.
+  if (stored.nativeKeyRef) {
+    const scope = intersectWhereScopes(stored.where, where);
+    stored.where = sources ? linkedKeyScope(stored.nativeKeyRef, scope, sources) : scope;
+  } else stored.where = where;
+  return { record: stored, revision: row.updated_at };
 }
 
 /**
@@ -1221,6 +1378,7 @@ async function readAccountConnections(env: VaultEnv, userId: string, id: string 
   const key = await vaultKey(env);
   if (!key) return vaultUnavailable();
   if (cloud) return readCloudConnections(env, userId, key);
+  const nativeKeys = id ? [] : await nativeKeySources(env, userId, key);
   const rows = id !== null
     ? await env.DB.prepare(`
         select ${VAULT_ROW_COLUMNS} from account_vault_items
@@ -1236,16 +1394,8 @@ async function readAccountConnections(env: VaultEnv, userId: string, id: string 
   // Decrypt a bounded batch at a time. A damaged entry must not hide unrelated
   // connections or cause the directory to fall back to a general vault read.
   for (let offset = 0; offset < rows.results.length; offset += 8) {
-    const batch = await Promise.all(rows.results.slice(offset, offset + 8).map(async row => {
-      const where = storedWhere(row.where_scope) ?? { mode: "everywhere" as const, machines: [] };
-      const aad = vaultItemAadV2(userId, row.scope_key, row.item_kind, row.item_key);
-      const plain = await openValue(key, row.ciphertext, aad);
-      const stored = plain && parseStoredApiConnection(plain);
-      if (!stored || apiConnectionPrefix + stored.id !== row.item_key) return null;
-      // Sharing can also change independently in Computer settings.
-      stored.where = where;
-      return { record: stored, revision: row.updated_at };
-    }));
+    const batch = await Promise.all(rows.results.slice(offset, offset + 8)
+      .map(row => openAccountConnection(userId, key, row, id ? undefined : nativeKeys)));
     for (const value of batch) {
       if (!value) continue;
       if (id) return json(value);
@@ -1254,7 +1404,7 @@ async function readAccountConnections(env: VaultEnv, userId: string, id: string 
   }
   if (id) return rows.results.length ? json({ ok: false }, { status: 503 }) : json({ record: null });
   entries.sort((a, b) => (b.revision ?? "").localeCompare(a.revision ?? ""));
-  return json({ connections: entries });
+  return json({ connections: entries, ...(nativeKeys.length ? { nativeKeys } : {}) });
 }
 
 /* ---- The account directory's Linear lease (directory secret, no account token) ---- */

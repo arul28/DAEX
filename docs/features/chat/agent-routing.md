@@ -11,6 +11,10 @@ Paths are under `apps/desktop/src/`.
 |---|---|
 | `shared/modelRegistry.ts` | `MODEL_REGISTRY` (`ModelDescriptor` rows), aliases, defaults, resolution helpers, `selectSupportedReasoningEffort`, `shorthandModelNameRefusal`. The model tables live here, not in docs. |
 | `shared/model-manifest.json`, `shared/modelManifest.ts`, `main/services/ai/modelManifestService.ts` | Model changes without a release. |
+| `shared/connectionCompatibility.ts`, `connectionPreferences.ts`, `connectionRoute.ts` | Endpoint formats, preferences and exact connection IDs. |
+| `renderer/components/shared/ModelPicker/pickerConnections.ts`, `renderer/lib/connectionLaunch.ts` | Sources, accounts, keys and the draft’s launch fields. |
+| `main/services/chat/sessionConnectionAdmission.ts`, `trackedCliSelection.ts` | Validate new sessions and recheck pinned routes. |
+| `main/services/opencode/openCodeApiConnections.ts`, `nativeKeyLinks.ts` | Resolve scoped vault entries and linked native keys on the destination. |
 | `shared/chatModelSwitching.ts` | Mid-session model list rules. |
 | `shared/permissionLadder.ts` | The four autonomy levels mapped onto every family. |
 | `main/services/chat/permissionMapping.ts` | Abstract `AgentChatPermissionMode` → native fields (one way only). |
@@ -157,6 +161,42 @@ running installs within minutes.
 - The account vault is not a provider config home: env vars, provider CLI stores
   and Pi's `auth.json` stay local.
 
+### API connections
+
+[Settings](../onboarding-and-settings/README.md#account-api-connections) chooses
+the allowed agents. `directConnectionReason` checks the endpoint, mode and
+saved model independently of those permissions.
+
+| Agent | Accepted format for an account connection | Mode |
+| --- | --- | --- |
+| Claude Code | Anthropic Messages with a normalized base ending in `/v1` | Chat and CLI |
+| Codex | OpenAI Responses | Chat and CLI |
+| Copilot | Chat Completions, Responses, Messages, Azure OpenAI Chat or Responses at `https://<resource>.openai.azure.com/openai/v1`, keyed Ollama or LM Studio | Chat only |
+| OpenCode | All generic formats, including Gemini and Azure OpenAI | Chat and CLI |
+| Antigravity | Native Gemini key only, configured on the agent page | No generic connection |
+
+Only the exact normalized OpenRouter base `https://openrouter.ai/api/v1`
+supports all three direct protocols through one connection. Only OpenCode
+handles custom headers or a keyless local server. Its generic connections
+use a `daex-<uuid>` provider in the registry model plus `connectionKeyVersion`.
+A native OpenCode account uses `openCodeSelection` to bind the active login
+on that computer. Zen and Go require an explicit Console key, its revision
+and a model listed under the selected plan. A matching URL or model never
+authorizes a plan. Zen Free uses the public configuration without a key.
+
+Claude Code, Codex and Copilot use a reserved `connection.` value in
+`presetId`. It binds the agent, connection UUID, vault revision and exact
+model ID. The model can be absent from the registry or collide with an alias.
+Resolve it for the session only. Reject malformed IDs, a conflicting model,
+an account, another credential or a preset snapshot on the same request.
+
+The destination checks account ownership, scope, agent, model and revision,
+including on warm starts. A new session also checks the target’s switches.
+Continuing the same session skips only that preference check. Changing a
+connection or replacing its underlying key can therefore block the next
+turn even if the process is still running. Never retry on a different key or
+an ambient sign-in.
+
 ### Pi sign-in
 
 `piAuthService.ts` drives Pi's `ModelRuntime.login` on an inventory-only worker;
@@ -251,8 +291,14 @@ each chat keeps its own `CodexRuntime`. Costs:
 - The pool routes by `threadId`; lines for a new thread wait up to 10 s for its
   owner. Process-wide notices go to every chat; startup warnings replay to late
   joiners.
-- Leaving: interrupt, `thread/unsubscribe`, wait for `thread/closed`
-  (`thread_unload_delay_secs=0`). The last chat stops the process.
+- When a chat leaves a shared process, interrupt its turn and unload its
+  thread and subagent threads in parallel. `thread/unsubscribe` requests
+  release. `thread/closed` confirms the writer lock is free
+  (`thread_unload_delay_secs=0`). A timeout retires that process from
+  sharing. Its other chats keep running until the last one leaves.
+- A resume blocked by a writer can ask DAEX’s live processes, including
+  retired ones, to release a departed chat’s thread. A thread another
+  chat still owns and external Codex processes are left alone.
 - A crash hits every chat; each resumes on a new process with its next message.
 - Off switch: `ADE_CODEX_SHARED_APP_SERVER=0`. One-off processes are never
   shared.
@@ -1012,6 +1058,12 @@ through `forkFromSdkSessionId`) or **brief** (any other pair:
 `buildDeterministicHandoffBrief()`).
 
 ### Switching a chat's model in place
+
+For an ordinary idle chat, the composer keeps a new account or key choice
+in the draft until send. Before dispatch it applies the change and checks
+the host’s reply against the selection. A host that cannot confirm the
+chosen key or account gets no message. A Cloud queue entry cannot change
+the saved direct route.
 
 `updateSession` with a model of another provider keeps the same chat (the
 picker, `daex chat update --model`, a fallback chain move):

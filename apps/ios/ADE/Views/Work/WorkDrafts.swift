@@ -13,7 +13,7 @@ func workComposerOverflowDraftTitle(hasContent: Bool) -> String {
 }
 
 func workDraftEntryLabel(_ entry: DraftEntry) -> String {
-  let normalized = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+  let normalized = WorkMentionConnection.preview(entry.text).trimmingCharacters(in: .whitespacesAndNewlines)
     .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
   if !normalized.isEmpty { return normalized }
   let count = entry.resolvedAttachmentCount

@@ -2284,19 +2284,16 @@ describe("createAgentChatService", () => {
     // An account is named by its email, and `ade usage limits` lists logins
     // from other machines too. An email this computer does not hold must not
     // quietly start the chat on whatever the default account is.
-    it("refuses an account email this computer does not hold, and keeps the old fallback for an unknown id", async () => {
+    it("refuses missing account emails and stale ids without substituting a default", async () => {
       const { service } = createService();
 
-      await expect(service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        instanceId: "elsewhere@example.com",
-      })).rejects.toThrow(/No Claude account elsewhere@example\.com/);
+      const args = { laneId: "lane-1", provider: "claude", model: "sonnet" } as const;
+      await expect(service.createSession({ ...args, instanceId: "elsewhere@example.com" }))
+        .rejects.toThrow(/No Claude account elsewhere@example\.com/);
+      await expect(service.createSession({ ...args, instanceId: "removed-account" })).rejects.toThrow(/account is no longer available/);
       expect(await service.listSessions()).toHaveLength(0);
-
-      const byId = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", instanceId: "removed-account" });
-      expect((await service.getSessionSummary(byId.id))?.instanceId).toBe("claude");
+      const implicit = await service.createSession(args);
+      expect((await service.getSessionSummary(implicit.id))?.instanceId).toBe("claude");
     });
 
     it("starts a Claude chat with its own account's subagent cache choice, and no other account's", async () => {

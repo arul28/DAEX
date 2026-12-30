@@ -8,17 +8,14 @@
  * the environment and a login inside OpenCode say nothing here. Nor does the
  * key say what the Console account pays for: a Go plan can't be read from it.
  */
-import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { validConnectionModel, type ApiConnection, type ApiConnectionOperation } from "../../../../../shared/apiConnections";
-import { modelOnlyRunsInOpenCode } from "../../../../../shared/harnessRoutes";
-import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId } from "../../../../../shared/modelRegistry";
-import { isOpenCodeHouseProvider, type OpenCodeHouseProviderId } from "../../../../../shared/opencodeProviders";
+import { useMemo } from "react";
+import { openCodeConsoleModelSource, type ApiConnection, type ApiConnectionOperation } from "../../../../../shared/apiConnections";
+import type { OpenCodeHouseProviderId } from "../../../../../shared/opencodeProviders";
 import { DAEX_CLOUD_WHERE_KEY, whereAllowsMachine, type WhereMachineOption } from "../../../../../shared/whereScope";
-import { registerAccountOwnedCache } from "../../../../state/accountOwnedCaches";
+import { useConnectionPreferences } from "../../../../hooks/useConnectionPreferences";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../../../../state/accountScopedStorage";
-import { useRemoteTargetMachineKey } from "../../../../state/projectMachines";
+import { useKeyPlace } from "../keys/useAccountProviderKeys";
 import { useIntegrationScopes } from "../../integrations/useIntegrationScopes";
-import { useSettingsMachineScope } from "../../SettingsMachineScope";
 
 /**
  * - `ready`: a key with models of this service works on this computer, and it is on for new chats.
@@ -40,20 +37,10 @@ export type ConsoleKeyState = Record<OpenCodeHouseProviderId, ConsoleKeyUse> & {
   settled: boolean;
 };
 
-/** The two fields of a Console key that a list from an older server lacks. */
-export type ConsoleKeyRow = Pick<ApiConnection, "id" | "name" | "models" | "where" | "keyTail" | "revision"> & { openCodeConsole?: true; harnesses?: readonly string[] };
+export type ConsoleKeyRow = Pick<ApiConnection, "id" | "name" | "models" | "where" | "keyTail" | "revision" | "openCodeConsole" | "harnesses">;
 
 const isConsoleKey = (row: ConsoleKeyRow) =>
   row.openCodeConsole === true && row.harnesses?.length === 1 && row.harnesses[0] === "opencode";
-
-/** The paid service a chosen model belongs to. Zen's free models need no key, so they count for none. */
-function paidService(modelId: string): OpenCodeHouseProviderId | null {
-  const model = decodeOpenCodeRegistryId(modelId);
-  if (!model) return null;
-  const { openCodeProviderId: service, openCodeModelId: raw } = model;
-  return isOpenCodeHouseProvider(service) && validConnectionModel(raw)
-    && encodeOpenCodeRegistryId(service, raw) === modelId && !modelOnlyRunsInOpenCode("opencode", raw) ? service : null;
-}
 
 /** The connections that are off for new chats, for each computer and harness. */
 export type OffTarget = { machineKey: string; harness: string; disabled: readonly string[] };
@@ -72,55 +59,23 @@ function consoleKeyUse({ keys, off }: Read, machine: WhereMachineOption | null, 
   if (!machine) return "unknown";
   const here = keys.filter((key) => whereAllowsMachine(key.where, machine.key, machine.key === DAEX_CLOUD_WHERE_KEY, machine.keptSeparate));
   if (here.length === 0) return "elsewhere";
-  const useful = here.filter((key) => key.models.some((model) => paidService(model) === service));
+  const useful = here.filter((key) => key.models.some((model) => openCodeConsoleModelSource(model) === service));
   if (useful.length === 0) return "no-models";
   if (!off) return "unchecked";
   const disabled = off.find((row) => row.machineKey === machine.key && row.harness === "opencode")?.disabled ?? [];
   return useful.every((key) => disabled.includes(`api:${key.id}`)) ? "off" : "ready";
 }
 
-type Read = { keys: readonly ConsoleKeyRow[] | null; off: readonly OffTarget[] | null; settled: boolean };
-const UNREAD: Read = { keys: null, off: null, settled: false };
-let read = UNREAD;
-let reading: Promise<void> | null = null;
-const listeners = new Set<() => void>();
-const snapshot = () => read;
-const subscribe = (listener: () => void) => {
-  listeners.add(listener);
-  return () => { listeners.delete(listener); };
-};
-function setRead(next: Read): void {
-  read = next;
-  for (const listener of listeners) listener();
-}
-registerAccountOwnedCache("settings: opencode console key", () => {
-  reading = null;
-  setRead(UNREAD);
-});
-
-/** Not in `ApiConnectionOperation` yet. An app without it refuses, and then nothing is known. */
-const PREFERENCES = { action: "preferences" } as unknown as ApiConnectionOperation;
+type Read = { keys: readonly ConsoleKeyRow[] | null; off: readonly OffTarget[] | null };
 
 /** Null when the read failed. The API keys page shows the error. */
-async function readConnections(operation: ApiConnectionOperation) {
+async function readConnections(operation: ApiConnectionOperation, expectedUserId: string) {
   try {
-    const answer = await window.ade?.adeCloud?.accountCall?.({ call: "apiConnections", operation });
+    const answer = await window.ade?.adeCloud?.accountCall?.({ call: "apiConnections", operation, expectedUserId });
     return answer?.ok ? answer.result : null;
   } catch {
     return null;
   }
-}
-
-async function load(): Promise<void> {
-  const stamp = accountReadStamp();
-  const [list, preferences] = await Promise.all([readConnections({ action: "list" }), readConnections(PREFERENCES)]);
-  if (!isAccountReadCurrent(stamp)) return;
-  setRead({
-    // The last list stays when a read fails. Old preferences do not: they are no proof that a key is on now.
-    keys: list ? ((list.connections ?? []) as ConsoleKeyRow[]).filter(isConsoleKey) : read.keys,
-    off: offTargets(preferences),
-    settled: true,
-  });
 }
 
 export type ConsoleKeyList = { keys: readonly ConsoleKeyRow[]; off: readonly OffTarget[] };
@@ -131,10 +86,14 @@ export type ConsoleKeyList = { keys: readonly ConsoleKeyRow[]; off: readonly Off
  */
 export async function readConsoleKeys(): Promise<ConsoleKeyList | null> {
   const stamp = accountReadStamp();
-  const [list, preferences] = await Promise.all([readConnections({ action: "list" }), readConnections(PREFERENCES)]);
+  if (!stamp.scope) return null;
+  const [list, preferences] = await Promise.all([
+    readConnections({ action: "list" }, stamp.scope),
+    readConnections({ action: "preferences" }, stamp.scope),
+  ]);
   const off = offTargets(preferences);
   if (!isAccountReadCurrent(stamp) || !Array.isArray(list?.connections) || !off) return null;
-  return { keys: (list.connections as ConsoleKeyRow[]).filter(isConsoleKey), off };
+  return { keys: list.connections.filter(isConsoleKey), off };
 }
 
 /** The keys that can pay for one exact model in a new choice on one computer, or why there are none. */
@@ -144,7 +103,7 @@ export function consoleKeysForModel({ keys, off }: ConsoleKeyList, machine: Wher
 } {
   const here = keys.filter((key) => key.revision
     && whereAllowsMachine(key.where, machine.key, machine.key === DAEX_CLOUD_WHERE_KEY, machine.keptSeparate));
-  const useful = here.filter((key) => key.models.includes(modelId));
+  const useful = openCodeConsoleModelSource(modelId) ? here.filter((key) => key.models.includes(modelId)) : [];
   const disabled = off.find((row) => row.machineKey === machine.key && row.harness === "opencode")?.disabled ?? [];
   const usable = useful.filter((key) => !disabled.includes(`api:${key.id}`));
   return {
@@ -153,34 +112,26 @@ export function consoleKeysForModel({ keys, off }: ConsoleKeyList, machine: Wher
   };
 }
 
-/**
- * The Console key on the computer this page shows, or on every cloud computer.
- * It reads again each time a page or sheet opens: the key is added on another page.
- */
-export function useConsoleKey({ enabled = true, cloud = false }: { enabled?: boolean; cloud?: boolean } = {}): ConsoleKeyState {
+/** Plans and the key switches share a snapshot, so a change updates both immediately. */
+export function useConsoleKey({ cloud = false }: { cloud?: boolean } = {}): ConsoleKeyState {
   const owner = useAccountScope();
-  useEffect(() => {
-    if (!enabled || reading) return;
-    const current = load().finally(() => { if (reading === current) reading = null; });
-    reading = current;
-  }, [enabled, owner]);
-  const current = useSyncExternalStore(subscribe, snapshot, snapshot);
-
-  const { machineId, isThisMachine, isCloudComputer } = useSettingsMachineScope();
-  const { machines, machinesLoading, thisMachineKey } = useIntegrationScopes({ enabled });
-  const remoteKey = useRemoteTargetMachineKey(enabled && !isThisMachine ? machineId : null);
-  const machineKey = cloud || isCloudComputer ? DAEX_CLOUD_WHERE_KEY : isThisMachine ? thisMachineKey : remoteKey;
+  const { connections, preferences, hasData, loaded, error } = useConnectionPreferences();
+  const place = useKeyPlace();
+  const { machines, machinesLoading } = useIntegrationScopes();
+  const machineKey = cloud ? DAEX_CLOUD_WHERE_KEY : place.whereKey;
   return useMemo(() => {
     // A computer missing from the account's list may be kept separate, so nothing is claimed for it.
     const machine = machines.find((entry) => entry.key === machineKey) ?? null;
+    const keys = hasData ? connections.filter(isConsoleKey) : null;
+    const current = { keys, off: loaded ? preferences.targets : null };
     return {
       opencode: consoleKeyUse(current, machine, "opencode"),
       "opencode-go": consoleKeyUse(current, machine, "opencode-go"),
-      connected: (current.keys?.length ?? 0) > 0,
-      failed: Boolean(owner) && current.settled && current.keys === null,
-      settled: current.settled && !machinesLoading,
+      connected: Boolean(keys?.length),
+      failed: Boolean(owner && error && !keys?.length),
+      settled: !owner || ((hasData || !!error) && !machinesLoading),
     };
-  }, [current, machineKey, machines, machinesLoading, owner]);
+  }, [connections, error, hasData, loaded, machineKey, machines, machinesLoading, owner, preferences]);
 }
 
 /**

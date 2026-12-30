@@ -40745,6 +40745,17 @@ async function runServe(
   const cloudChatRuntime = async (projectId: string) => (scouts && projectId === scouts.projectId
     ? await scouts.botsScope.runtimeForDelivery()
     : (await scopeRegistry.get(projectId)).runtime);
+  const cloudConnectionReaders = {
+    chatRoute: async (projectId: string, sessionId: string) => {
+      const chat = (await cloudChatRuntime(projectId)).agentChatService;
+      return await chat?.getSessionSummary(sessionId) ?? null;
+    },
+    cliRoute: async (projectId: string, sessionId: string) => {
+      const row = (await cloudChatRuntime(projectId)).sessionService.get(sessionId);
+      const { cliSessionRoute } = await import("../../desktop/src/shared/cliSessionRoute");
+      return row ? cliSessionRoute(row) : undefined;
+    },
+  };
   // What restores a saved chat into a project here, with the chat's own id.
   const cloudChatRestoreDeps = async (projectId: string): Promise<import("./services/cloudChats/cloudChatRestore").CloudChatRestoreDeps> => {
     const chat = (await scopeRegistry.get(projectId)).runtime.agentChatService;
@@ -40758,6 +40769,7 @@ async function runServe(
       machineKey: machineCloudRelayStore.getMachineIdentity().machineKey,
       logger: headlessProjectLogger,
       preflightChat: (modelId, route) => chat.preflightSavedCloudChat(modelId, route),
+      preflightCli: (tool, route, capsule) => chat.preflightSavedCloudCli(tool, route, capsule),
       restore: (restoreArgs) => chat.restoreSavedCloudChat(restoreArgs),
       restoreCli: (restoreArgs) => chat.restoreSavedCloudCli(restoreArgs),
       adopt: adoptRestoredCloudChat,
@@ -40893,6 +40905,7 @@ async function runServe(
       // The wait is free on the server until someone uses the computer: the first remote work is told at once.
       ...(cloudRest ? { onSignInWait: (waiting: boolean) => cloudRest.noteSignInWait(waiting) } : {}),
       providerReady: cloudProviderReady,
+      connectionReaders: cloudConnectionReaders,
       remoteSignIn: cloudRemoteSignIn,
       refreshVault: cloudRefreshVault,
       waitForProviderLoginSync: cloudSyncProviderLogins,
@@ -41185,6 +41198,9 @@ async function runServe(
           const { restoreCli: _cli, ...deps } = await cloudChatRestoreDeps(record.projectId);
           await restoreCloudChat(deps, {
             fromMachineKey: message.machineKey,
+            connectionPresetId: message.connectionPresetId,
+            openCodeSelection: message.openCodeSelection,
+            connectionKeyVersion: message.connectionKeyVersion,
             chatId: message.chatId,
             laneId,
             modelId: message.modelId,
@@ -41196,10 +41212,7 @@ async function runServe(
         }
         return launchSetsUp ? { wait: true } : null;
       },
-      chatRoute: async (projectId, sessionId) => {
-        const chat = (await cloudChatRuntime(projectId)).agentChatService;
-        return await chat?.getSessionSummary(sessionId) ?? null;
-      },
+      ...cloudConnectionReaders,
       waitForChatIdle: waitCloudChatIdle,
       sendChatMessage: sendCloudChatMessage,
       applyChatSettings: applyCloudChatSettings,

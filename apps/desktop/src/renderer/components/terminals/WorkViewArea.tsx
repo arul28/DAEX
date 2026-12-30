@@ -479,7 +479,7 @@ function WorkCliContinuationComposer({
     moveCliInputQueueToContinueDraft(session.id);
     return () => window.removeEventListener(CLI_CONTINUE_DRAFT_CHANGED_EVENT, reread);
   }, [session.id]);
-  const { menu, updateDraft, handleMenuKey, closeMenu } = useCliComposerMenu({
+  const { menu, modelInput, updateDraft, handleMenuKey, closeMenu } = useCliComposerMenu({
     sessionId: session.id, laneId: session.laneId, provider, pin: stableBinding, draft, setDraft: edit, textareaRef,
   });
   const sentPromptHistory = useSentPromptHistory();
@@ -602,7 +602,7 @@ function WorkCliContinuationComposer({
         <textarea
           data-chat-composer-text=""
           ref={textareaRef}
-          value={draft}
+          {...modelInput}
           rows={1}
           disabled={sending}
           onChange={(event) => {

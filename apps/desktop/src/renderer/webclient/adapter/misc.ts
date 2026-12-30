@@ -1185,8 +1185,10 @@ export function createMiscNamespaces(
         { ok: false, error: "OpenCode provider keys are unavailable in the web client while offline" },
         false,
       ),
-    opencodeAccounts: (args: unknown) =>
-      providerRead<OpenCodeAccountsResult>("ai.opencodeAccounts", args),
+    opencodeAccounts: async (args: unknown, pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.opencodeAccounts", pin, client);
+      return providerRead<OpenCodeAccountsResult>("ai.opencodeAccounts", args);
+    },
     opencodeAccountActivate: (args: unknown) =>
       call<OpenCodeAccountActionResult>(
         "ai.opencodeAccountActivate",

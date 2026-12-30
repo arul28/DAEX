@@ -1229,6 +1229,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     }
     return keys;
   }, [retainedCrossMachineSlices]);
+  // A CLI waiting for sign-in has no session ID. Its setup rows share the
+  // roster's project scope, but never join the terminal/session inventory.
+  const projectCliLaunchIds = useMemo(() => new Set(
+    selectProjectChatLaunches(chatLaunchRowSources, activeChatLaunchBindingKey, crossMachineBindingKeys)
+      .filter(({ snapshot }) => snapshot.kind === "cli")
+      .map(({ snapshot }) => snapshot.launchId),
+  ), [activeChatLaunchBindingKey, chatLaunchRowSources, crossMachineBindingKeys]);
   /**
    * Session ids owned by a live launch on this project — listed or not (see
    * `selectKnownLaunchSessionIds`). The prune below keeps these valid so the
@@ -5125,6 +5132,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   return {
     /** The list is on screen: on Work, or held in the sidebar under CTO or History. */
     listShown,
+    projectCliLaunchIds,
     // Raw active-binding inventory; SessionListPane layers foreign rows from
     // the cross-machine store rather than treating them as local refresh data.
     sessions,

@@ -1765,23 +1765,23 @@ struct WorkRootListScreen: View, Equatable {
   /// Same route, with the lane chosen by the caller rather than by the filter —
   /// the row menu's "Start chat in lane" targets the row's lane, not whatever
   /// the lane filter happens to be set to.
-  func pushNewChatRoute(preferredLaneId: String?) {
+  func pushNewChatRoute(preferredLaneId: String?, cloudCliDraft: WorkCloudCliDraft? = nil) {
     guard !navigationMutationPending else { return }
     navigationMutationPending = true
     Task { @MainActor in
       // Long-press menu actions fire mid-dismissal; pushing a route into that
       // animation is what the existing yield below is already guarding against.
       await Task.yield()
+      let route = WorkNewChatRoute(preferredLaneId: preferredLaneId, cloudCliDraft: cloudCliDraft)
       if duoLayout.isWide {
         // The page opens in the detail column with the list beside it, as on
         // desktop. The tools pane belongs to the chat it was open for.
         if duoPane.isOpen { duoPane.close() }
         withAnimation(DuoWorkMetrics.paneMotion(reduceMotion: reduceMotion)) {
-          duoComposeRoute = WorkNewChatRoute(preferredLaneId: preferredLaneId)
+          duoComposeRoute = route
           if duoWorkFamily == .wide { duoShowsSessionList = true }
         }
       } else {
-        let route = WorkNewChatRoute(preferredLaneId: preferredLaneId)
         lastPushedComposeRoute = route
         path.append(route)
       }
@@ -3222,6 +3222,9 @@ struct WorkRootListScreen: View, Equatable {
     // The chat's ⋯ is the list row's own menu (Select aside), wired to the
     // same actions, so the two can never offer different things.
     .environment(\.workSessionActionsMenu, sessionActionsProvider)
+    .environment(\.workOpenCloudCliDraft, { draft in
+      pushNewChatRoute(preferredLaneId: nil, cloudCliDraft: draft)
+    })
     .environmentObject(syncService)
     .environmentObject(dictationController)
   }
@@ -3304,6 +3307,7 @@ struct WorkRootListScreen: View, Equatable {
       lanes: workOrderedLanes.isEmpty ? lanes : workOrderedLanes,
       preferredLaneId: route.preferredLaneId,
       pageId: route.id,
+      cloudCliDraft: route.cloudCliDraft,
       activeProjectId: inputs.activeProjectId,
       activeProjectRootPath: inputs.activeProjectRootPath,
       onStarted: { summary, opener, openerDispatchHandled, openerDeliveryState, openerAttachments in

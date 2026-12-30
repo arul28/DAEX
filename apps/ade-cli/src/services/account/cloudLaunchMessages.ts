@@ -9,10 +9,11 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CloudBootLaunchDeps } from "./cloudBootLaunch";
+import { verifyCloudSendConnection } from "./cloudLaunchSignInWait";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { CLOUD_COMPUTER_MOVE_DELETE_SENTENCE, CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, cloudFreezeRefusal } from "../power/cloudDeleteFreeze";
 
-type MessageDeps = Pick<CloudBootLaunchDeps, "launchId" | "logger" | "stateFile" | "api" | "sendChatMessage" | "waitForChatIdle" | "typeIntoCli">;
+type MessageDeps = Pick<CloudBootLaunchDeps, "launchId" | "logger" | "stateFile" | "api" | "sendChatMessage" | "waitForChatIdle" | "typeIntoCli" | "connectionReaders" | "providerReady">;
 /** The chat the queued messages go to; `cli`: a restored CLI, so each one is typed at its prompt. */
 type MessageTarget = { sessionId: string; kind?: "cli" };
 
@@ -329,6 +330,10 @@ export async function deliverQueuedMessages(deps: MessageDeps, projectId: string
     combineCli: cli ? () => true : undefined,
     send: async (message, batch) => {
       const clientSendId = `launch-message-${launchId}-${message.messageId}`;
+      // An older server may omit the launch pin. A session already using
+      // a direct key must never receive that unverified follow-up.
+      await verifyCloudSendConnection(deps.connectionReaders, deps.providerReady,
+        listed.connection ?? { provider: null, modelId: null }, projectId, sessionId, cli);
       if (cli && typeIntoCli) {
         const outcome = await typeIntoCli(projectId, sessionId, {
           text: batch.map((row) => row.text).join("\n\n"),

@@ -75,6 +75,8 @@ import {
 import { isSettleTupleSettled, isWakingSessionError } from "../../../shared/sessionCanonicalState";
 import { stripAnsi } from "../../../shared/ansiStrip";
 import { isRouteHomeId } from "../../../shared/cliLaunch";
+import { parseOpenCodeSelection } from "../../../shared/connectionPreferences";
+import { isConnectionRoute } from "../../../shared/connectionRoute";
 import { readHistoryFileSync } from "../storage/historyCompression";
 import { resolveChatTranscriptReadPath } from "../storage/legacyChatTranscripts";
 import {
@@ -329,8 +331,28 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
     return fromRoot || null;
   };
   const instanceId = identityField("instanceId");
-  const presetId = identityField("presetId");
+  // Retain a refusal on corrupt billing metadata. Removing the identity
+  // would reopen the terminal under the machine's own sign-in.
+  const original = launchRecord.presetId ?? record.presetId;
+  const inconsistentRoute = (launchRecord.presetId != null && record.presetId != null && launchRecord.presetId !== record.presetId)
+    || (typeof original === "string" && isConnectionRoute(original) && (
+      original !== original.trim() || (launchRecord.model != null && launchRecord.model !== model)
+      || launchRecord.instanceId != null || record.instanceId != null
+      || launchRecord.credentialId != null || record.credentialId != null || launchRecord.routeHomeId
+    ));
+  const presetId = inconsistentRoute ? "connection.invalid" : identityField("presetId");
   const credentialId = identityField("credentialId");
+  const choices = [launchRecord.openCodeSelection, record.openCodeSelection]
+    .filter(value => value !== undefined).map(parseOpenCodeSelection);
+  const versions = [launchRecord.connectionKeyVersion, record.connectionKeyVersion].filter(value => value !== undefined);
+  const choice = choices[0];
+  const version = versions[0];
+  const openCodeIdentity = {
+    ...(choices.length ? { openCodeSelection: choice && choices.every(other =>
+      other?.id === choice.id && other.source === choice.source && other.keyVersion === choice.keyVersion) ? choice : null } : {}),
+    ...(versions.length ? { connectionKeyVersion: typeof version === "string" && /^[A-Za-z0-9._:+/=~-]{1,256}$/.test(version)
+      && versions.every(other => other === version) ? version : "" } : {}),
+  };
   // Only the folder-name shape: the id becomes a path on resume.
   const routeHomeId = !instanceId && !presetId && !credentialId
     && isRouteHomeId(launchRecord.routeHomeId)
@@ -370,6 +392,8 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
       ...(instanceId ? { instanceId } : {}),
       ...(presetId ? { presetId } : {}),
       ...(credentialId ? { credentialId } : {}),
+      ...openCodeIdentity,
+      ...((provider === "antigravity" || provider === "copilot") && launchRecord.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
       ...(routeHomeId ? { routeHomeId } : {}),
     },
     ...(importedFromProvider && importedFromTargetId && importedFromMode
@@ -387,6 +411,7 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
     ...(instanceId ? { instanceId } : {}),
     ...(presetId ? { presetId } : {}),
     ...(credentialId ? { credentialId } : {}),
+    ...openCodeIdentity,
     ...normalizeSpawnLineage(record),
   };
 }

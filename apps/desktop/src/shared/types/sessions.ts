@@ -316,6 +316,12 @@ export type TerminalResumeLaunchConfig = {
   presetId?: string | null;
   /** Stored API credential this tracked CLI launched under, when no preset. */
   credentialId?: string | null;
+  /** Keep an explicit Google or GitHub sign-in through restart. */
+  disableAutomaticApiKey?: boolean;
+  /** The OpenCode integration and local credential or Console plan. Null means a damaged selection. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection | null;
+  /** OpenCode opening revision. Never a key value or Cloud billing grant. */
+  connectionKeyVersion?: string;
   /**
    * ADE route home (`provider-homes/route/<id>`) to resume in, when Import
    * found the session there but could not name the route again. Set only
@@ -341,6 +347,9 @@ export type TerminalResumeMetadata = {
    */
   presetId?: string | null;
   credentialId?: string | null;
+  /** Mirrors the non-secret OpenCode identity stored in launch. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection | null;
+  connectionKeyVersion?: string;
   /** Chat that spawned this tracked CLI session, independent of terminal ownership. */
   orchestrationParentSessionId?: string;
   /** Automation ancestry survives a restart or a detached reporting link. */
@@ -936,6 +945,12 @@ export type PtyCreateArgs = PtyAutomationOrigin & {
    */
   runtimeCliLaunch?: {
     inheritedUnattended?: true;
+    /** Google or GitHub sign-in was explicitly selected for this terminal. */
+    disableAutomaticApiKey?: boolean;
+    /** The key revision shown in the local picker, only for new sessions. */
+    connectionKeyVersion?: string;
+    /** Native OpenCode account or paid Console plan chosen for this launch. */
+    openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
     /** Only for the opening launch on an explicitly chosen Cloud API key. */
     cloudKeyVersion?: string;
     automationId?: string;

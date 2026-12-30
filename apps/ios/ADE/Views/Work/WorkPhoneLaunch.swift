@@ -37,6 +37,8 @@ struct WorkChatStartRequest {
   var cloudKeyVersion: CloudKeyVersion? = nil
   var disableAutomaticApiKey: Bool = false
   var accountId: String?
+  /// The exact account or key, its version and the computer it was chosen for.
+  var connectionChoice: NewChatConnectionChoice? = nil
   var issues: [WorkLaunchIssue]
   /// The person's words, trimmed: a CLI's first input.
   var rawText: String

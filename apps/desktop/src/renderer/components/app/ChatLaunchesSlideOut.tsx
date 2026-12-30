@@ -5,6 +5,7 @@ import { CaretRight, ChatCircleText, Check, GitBranch, TerminalWindow, Warning }
 import { useNavigate } from "react-router-dom";
 import type { ChatLaunchSnapshot } from "../../../shared/types";
 import { chatLaunchProgress, chatLaunchStartedAt, chatLaunchStatusLine, isChatLaunchSucceeded } from "../../../shared/chatLaunch";
+import { isCloudCliSignInLaunch } from "../../../shared/cloudLaunchCard";
 import {
   chatLaunchStore,
   dismissChatLaunches,
@@ -19,6 +20,7 @@ import { STANDARD_EASE } from "../../lib/motion";
 import { cn } from "../ui/cn";
 import { cancelChatLaunch } from "../chat/launch/chatLaunchActions";
 import { LaneSetupCard } from "../chat/launch/LaneSetupCard";
+import { CloudCliLaunchCard } from "../chat/launch/CloudCliLaunchCard";
 import { LaunchStageGlyph } from "../chat/launch/stepCardParts";
 import { LaunchProgressRail } from "../chat/launch/LaunchProgressRail";
 import { useLaunchDurationText } from "../chat/launch/launchClock";
@@ -62,10 +64,11 @@ function useSlideOutLaunches(): ChatLaunchSnapshot[] {
 /**
  * A CLI launch still on the fetch stage has no lane and no session. Closing
  * the slide-out is the only control in view, so it cancels that launch.
- * Anything past fetch has a lane to delete, and that stays on the row's
- * Cancel button, which asks first.
+ * Anything past fetch or already assigned a Cloud computer has resources
+ * to delete. Leave that to the row's Cancel button, which asks first.
  */
 export function cliFetchDismissCancels(launch: ChatLaunchSnapshot): boolean {
+  if (launch.cloud?.instanceId) return false;
   if (launch.kind !== "cli" || launch.phase !== "running" || launch.laneCreated || launch.sessionId) return false;
   const active = launch.stages.find((stage) => stage.status === "running")
     ?? launch.stages.find((stage) => stage.status === "pending");
@@ -94,12 +97,13 @@ function LaunchElapsed({ launch }: { launch: ChatLaunchSnapshot }) {
 const LaunchRow = React.memo(function LaunchRow({ launch }: { launch: ChatLaunchSnapshot }) {
   const navigate = useNavigate();
   const reduceMotion = useReducedMotion();
-  const [expanded, setExpanded] = useState(launch.phase === "failed");
+  const cliSetup = isCloudCliSignInLaunch(launch);
+  const [expanded, setExpanded] = useState(launch.phase === "failed" || cliSetup);
   const failed = launch.phase === "failed";
   const succeeded = isChatLaunchSucceeded(launch);
   useEffect(() => {
-    if (failed) setExpanded(true);
-  }, [failed]);
+    if (failed || cliSetup) setExpanded(true);
+  }, [failed, cliSetup]);
   const { done, total } = chatLaunchProgress(launch);
   const canOpen = launch.kind === "chat" ? launch.sessionCreated && Boolean(launch.sessionId) : Boolean(launch.sessionId);
   const open = canOpen
@@ -198,7 +202,11 @@ const LaunchRow = React.memo(function LaunchRow({ launch }: { launch: ChatLaunch
             className="overflow-hidden"
           >
             <div className="mt-2 border-t border-fg/[0.06] pt-1.5">
-              <LaneSetupCard snapshot={launch} variant="compact" showTitle={false} onOpen={open} />
+              {cliSetup ? (
+                <CloudCliLaunchCard compact snapshot={launch} onDismiss={() => dismissChatLaunches([launch.launchId])} />
+              ) : (
+                <LaneSetupCard snapshot={launch} variant="compact" showTitle={false} onOpen={open} />
+              )}
             </div>
           </motion.div>
         ) : null}
@@ -252,11 +260,17 @@ export function ChatLaunchesSlideOut() {
         closeTitle: "Dismiss",
       }}
       onClose={() => {
+        const notices: string[] = [];
+        const dismissed: string[] = [];
         for (const launch of launches) {
-          if (!cliFetchDismissCancels(launch)) continue;
-          void cancelChatLaunch(launch.launchId).catch(() => undefined);
+          if (cliFetchDismissCancels(launch)) void cancelChatLaunch(launch.launchId).catch(() => undefined);
+          // Closing a progress notice shouldn't remove a sign-in from Work,
+          // even if the launch hasn't reached its provider step yet.
+          if (launch.kind === "cli" && launch.cloud && !launch.sessionId) notices.push(launch.launchId);
+          else dismissed.push(launch.launchId);
         }
-        dismissChatLaunches(launches.map((launch) => launch.launchId));
+        dismissChatLaunches(notices, "notice");
+        dismissChatLaunches(dismissed);
       }}
     />
   );

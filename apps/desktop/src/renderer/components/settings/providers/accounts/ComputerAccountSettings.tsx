@@ -6,39 +6,24 @@
  * (`useProviderInstances().announce`).
  */
 import { useMemo } from "react";
-import type { UsageSnapshot } from "../../../../../shared/types";
 import { showToast } from "../../../app/toast/toastStore";
 import { SettingsSelect } from "../../primitives/SettingsControls";
 import { useUsageSnapshot } from "../../../usage/useUsageSnapshot";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
-import { providerAccountDisplayName, providerInstanceHasAccount, type ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
+import { providerAccountDisplayName, type ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
 import { providerActionMessage } from "../providerErrorMessage";
 import { accountSignedOut } from "./accountPresentation";
 import { Banner } from "../../../ui/notice/Banner";
-import { pinnedProviderInstances, useProviderInstances, type ProviderInstancesState } from "./useProviderInstances";
+import { pinnedProviderInstances, useProviderInstances } from "./useProviderInstances";
 import { RoutingSwitches, routingSwitchesShown } from "./routingSwitches";
 
 /** The select's value while Smart balance picks. */
 const BALANCED = "";
-/** Its value while new chats use the computer's API key. */
-const API_KEY = "api-key";
 
 export function ComputerAccountSettings({ provider }: { provider: ProviderInstanceProvider }) {
   const { pin } = useSettingsMachineScope();
   const accounts = useProviderInstances(provider);
   const { snapshot } = useUsageSnapshot({ pin });
-  return <AccountRouting provider={provider} accounts={accounts} snapshot={snapshot} />;
-}
-
-export function AccountRouting({ provider, accounts, snapshot, inline = false, apiKey = null }: {
-  provider: ProviderInstanceProvider;
-  accounts: ProviderInstancesState;
-  snapshot: UsageSnapshot | null;
-  inline?: boolean;
-  /** The computer's API key, when new chats can use it. */
-  apiKey?: { label: string; inUse: boolean; onSelect: () => void } | null;
-}) {
-  const { pin } = useSettingsMachineScope();
   const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce } = accounts;
   // A copy of another account's login is not a choice of its own, and a signed-out one can't take a chat.
   const usable = useMemo(
@@ -46,27 +31,21 @@ export function AccountRouting({ provider, accounts, snapshot, inline = false, a
     [instances, provider, snapshot],
   );
   if (bridgeMissing || (loading && !instances.length)) return null;
-  const shown = routingSwitchesShown(provider, inline ? instances.filter(providerInstanceHasAccount) : instances, settings);
+  const shown = routingSwitchesShown(provider, instances, settings);
   const smartBalanceActive = provider !== "codex" && settings.smartBalance;
-  const current = smartBalanceActive ? BALANCED
-    : apiKey?.inUse ? API_KEY
-      : settings.preferApiKey ? BALANCED
-        : usable.find((instance) => instance.isDefault)?.id ?? BALANCED;
+  const current = smartBalanceActive || settings.preferApiKey ? BALANCED
+    : usable.find((instance) => instance.isDefault)?.id ?? BALANCED;
   const options = [
     ...(current === BALANCED ? [{ value: BALANCED, label: smartBalanceActive ? "Smart balance picks" : "Choose an account" }] : []),
     ...usable.map((instance) => ({ value: instance.id, label: instance.nickname ?? providerAccountDisplayName(instance) })),
-    // Smart balance never picks the key, so it is no choice while that is on (its card says so).
-    ...(apiKey && !smartBalanceActive ? [{ value: API_KEY, label: apiKey.label }] : []),
   ];
-  // One account and no key is nothing to pick from.
-  const showPick = usable.length > 1 || (inline && usable.length === 1 && options.length > 1);
+  const showPick = usable.length > 1;
   if (!showPick && !shown.smartBalance) return null;
 
   /** Picking an account means "use this one": Smart balance goes off first. */
   const pickAccount = async (id: string) => {
     const api = pinnedProviderInstances(pin);
     if (!api || !id || id === current) return;
-    if (id === API_KEY) return apiKey?.onSelect();
     try {
       // Smart balance still on would pick for new chats anyway: no switch without it off.
       if (smartBalanceActive && !(await saveSettings({ smartBalance: false }))) return;
@@ -93,7 +72,7 @@ export function AccountRouting({ provider, accounts, snapshot, inline = false, a
         </label>
       ) : null}
       <RoutingSwitches shown={shown} settings={settings} saveSettings={saveSettings} />
-      {error && !inline ? (
+      {error ? (
         <div className="ade-pv-details-accounts-error">
           <Banner layout="inline" model={{ id: `computer-account-settings-error-${provider}`, tone: "error", title: error }} />
         </div>

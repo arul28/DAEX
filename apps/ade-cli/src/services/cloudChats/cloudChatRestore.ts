@@ -24,12 +24,15 @@ import { gunzipSync } from "node:zlib";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import type { SessionLeadConfig } from "../../../../desktop/src/shared/lead";
 import type { SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
-import type { CliSessionRoute } from "../../../../desktop/src/shared/cliSessionRoute";
+import { readCliSessionRoute, type CliSessionRoute } from "../../../../desktop/src/shared/cliSessionRoute";
 import type { CloudCapsuleManifest, CloudChatRow, CloudSessionRow } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_CAPSULE_MAX_BYTES } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope } from "../../../../desktop/src/shared/types";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../../desktop/src/shared/connectionRoute";
+import { cloudConsoleSelection, sameConsoleSelection, CLOUD_CONNECTION_MISMATCH } from "../../../../desktop/src/shared/cloudConnectionRoute";
+import type { ConnectionSelection } from "../../../../desktop/src/shared/connectionPreferences";
 import { isNativeSubagentCopy } from "../../../../desktop/src/shared/cloudSavedChats";
 import { getModelById, resolveModelAlias, resolveProviderGroupForModel } from "../../../../desktop/src/shared/modelRegistry";
 
@@ -44,9 +47,39 @@ const MAX_TRANSCRIPT_CHARS = 64 * 1024 * 1024;
 const MAX_CAPSULE_JSON_BYTES = 96 * 1024 * 1024;
 const PAGE_LIMIT = 50;
 
-export type SavedChatRoute = { presetId?: string; credentialId?: string; requiresLocalKey?: true; inheritedUnattended?: true };
+type SavedConsoleRoute = { openCodeSelection?: ConnectionSelection; connectionKeyVersion?: string };
+export type SavedChatRoute = SavedConsoleRoute & { presetId?: string; credentialId?: string; requiresLocalKey?: true; inheritedUnattended?: true };
 
-export function modelProvider(modelId: string | null | undefined) {
+/** Older runtimes accept extra arguments but only check the global OpenCode
+ * login. Require an explicit plan acknowledgement before moving saved data. */
+export function requireConsolePreflight(route: SavedConsoleRoute | undefined, model: string | null | undefined,
+  checked: void | SavedConsoleRoute): void {
+  if (!route?.openCodeSelection) return;
+  const choice = cloudConsoleSelection(route.openCodeSelection, route.connectionKeyVersion, model ?? "");
+  if (!checked || !sameConsoleSelection(choice, checked.openCodeSelection) || checked.connectionKeyVersion !== choice.keyVersion) {
+    throw new Error("This computer couldn't verify the saved OpenCode Console plan. Update DAEX before restoring this chat.");
+  }
+}
+
+/** An older host may silently ignore the revision. Require the verified
+ * registry ID and revision before moving a copy or releasing a computer. */
+export function requireSavedChatPreflight(route: SavedChatRoute, model: string,
+  checked: void | (SavedConsoleRoute & { modelId?: string })): void {
+  if (route.openCodeSelection) return requireConsolePreflight(route, model, checked);
+  if (route.connectionKeyVersion === undefined && (route.presetId || !isOpenCodeConnectionModel(model))) return;
+  const pin = savedOpenCodeConnection(model, route.connectionKeyVersion);
+  if (!pin || route.presetId || route.credentialId || route.requiresLocalKey || !checked || checked.openCodeSelection
+    || checked.modelId !== model || checked.connectionKeyVersion !== pin.connectionKeyVersion) {
+    throw new Error(CLOUD_CONNECTION_MISMATCH);
+  }
+}
+
+export function modelProvider(modelId: string | null | undefined, presetId?: string | null) {
+  if (isConnectionRoute(presetId)) {
+    const direct = decodeConnectionRoute(presetId);
+    if (!direct || direct.model !== modelId) throw new Error(CLOUD_CONNECTION_MISMATCH);
+    return direct.harness;
+  }
   const model = modelId && (getModelById(modelId) ?? resolveModelAlias(modelId));
   return model ? resolveProviderGroupForModel(model) : null;
 }
@@ -58,8 +91,9 @@ export type CloudChatRestoreDeps = {
   /** This computer's machine key: the saved copy moves here. */
   machineKey: string;
   logger: Logger;
-  preflightChat?: (modelId: string, route: SavedChatRoute) => Promise<void>;
-  restore: (args: {
+  preflightChat?: (modelId: string, route: SavedChatRoute) => Promise<void | (SavedConsoleRoute & { modelId?: string })>;
+  preflightCli?: (tool: string, route: CliSessionRoute | undefined, capsule: AgentChatCrossMachineHandoffCapsule | null) => Promise<void | SavedConsoleRoute>;
+  restore: (args: SavedConsoleRoute & {
     credentialId?: string;
     presetId?: string;
     inheritedUnattended?: true;
@@ -275,8 +309,10 @@ export async function readCapsule(
   }
 }
 
-export type CloudChatRestoreArgs = {
+export type CloudChatRestoreArgs = SavedConsoleRoute & {
   credentialId?: string;
+  /** Pinned by the account at message submission. Never use it to change the saved route. */
+  connectionPresetId?: string;
   fromMachineKey: string;
   chatId: string;
   laneId: string;
@@ -337,8 +373,40 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
     const toolType = (copy?.session.kind === "cli" ? copy.session.toolType : null) ?? capsule?.cli?.toolType ?? null;
     if (!toolType) continue;
     assertCliHistoryCurrent(copy?.session, foundCapsule);
+    const saved = copy?.session.cliRoute === undefined ? undefined : readCliSessionRoute(copy.session.cliRoute);
+    const launch = capsule?.cli?.launch;
+    const presetId = saved?.presetId ?? launch?.presetId;
+    const openCode = toolType === "opencode" || toolType === "opencode-orchestrated";
+    if (saved?.requiresLocalKey) throw new Error(CLOUD_CONNECTION_MISMATCH);
+    // Older screens can have lost both the model and the revision. A
+    // prompt must never start a fresh OpenCode CLI on an unknown payer.
+    const needsPin = openCode && !capsule && !saved?.credentialId && !presetId && args.prompt.trim().length > 0;
+    if (!args.openCodeSelection && !saved?.openCodeSelection && (needsPin || saved?.connectionKeyVersion !== undefined
+      || args.connectionKeyVersion !== undefined || (openCode && isOpenCodeConnectionModel(args.modelId)))) {
+      if (!openCode || !saved?.connectionKeyVersion || capsule || args.connectionPresetId || args.credentialId
+        || args.modelId !== saved.model || args.connectionKeyVersion !== saved.connectionKeyVersion
+        || !deps.preflightCli) throw new Error(CLOUD_CONNECTION_MISMATCH);
+      await deps.preflightCli(toolType, saved, null);
+    } else if (args.openCodeSelection || saved?.openCodeSelection || args.connectionKeyVersion !== undefined) {
+      if (!saved?.openCodeSelection || presetId || saved.credentialId || args.credentialId
+        || args.connectionPresetId || toolType !== "opencode" || (args.modelId && saved.model !== args.modelId)
+        || (args.connectionKeyVersion !== undefined && !args.openCodeSelection)
+        || (args.openCodeSelection && (!sameConsoleSelection(args.openCodeSelection, saved.openCodeSelection)
+          || args.connectionKeyVersion !== saved.connectionKeyVersion))) throw new Error(CLOUD_CONNECTION_MISMATCH);
+      requireConsolePreflight(saved, saved.model, await deps.preflightCli?.(toolType, saved, capsule));
+    }
+    if (args.connectionPresetId || isConnectionRoute(presetId) || isConnectionRoute(launch?.presetId)) {
+      const direct = decodeConnectionRoute(presetId);
+      if (!direct || args.credentialId || args.connectionKeyVersion !== undefined || direct.harness === "copilot"
+        || direct.harness !== capsule?.cli?.provider || (saved && saved.presetId !== presetId)
+        || readCliSessionRoute(launch).presetId !== presetId
+        || (args.connectionPresetId && args.connectionPresetId !== presetId)
+        || (args.modelId && args.modelId !== direct.model)) throw new Error(CLOUD_CONNECTION_MISMATCH);
+      if (!deps.preflightCli) throw new Error(CLOUD_CONNECTION_MISMATCH);
+      await deps.preflightCli(toolType, saved, capsule);
+    }
     const restored = await deps.restoreCli({
-      cliRoute: copy?.session.cliRoute,
+      cliRoute: saved,
       sessionId: args.chatId,
       laneId: args.laneId,
       toolType,
@@ -396,7 +464,8 @@ export async function restoreCloudChat(
   if (args.kind === "cli") return await restoreSaved(deps, args);
   // The address of the saved row changes mid-restore. Only share requests
   // that agree about the destination, model and billing, irrespective of address.
-  const intent = JSON.stringify([deps.machineKey, args.laneId, args.modelId, args.credentialId]);
+  const intent = JSON.stringify([deps.machineKey, args.laneId, args.modelId, args.credentialId, args.connectionPresetId,
+    args.openCodeSelection, args.connectionKeyVersion]);
   const running = restoring.get(args.chatId);
   if (running) {
     if (running.intent !== intent) throw new Error("This chat is already being restored with different settings. Check the model and sign-in before sending again.");
@@ -455,25 +524,57 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
   if (stale) logger.info("cloud.restore_capsule_stale", { chatId: args.chatId });
   const current = found && !stale ? found.capsule : null;
   const { settings } = saved.chat;
-  const source = saved.chat.provider || modelProvider(settings?.modelId || saved.chat.model) || current?.source.provider;
+  const rowNamesRoute = settings && ("credentialId" in settings || "presetId" in settings || settings.requiresLocalKey
+    || settings.openCodeSelection || settings.connectionKeyVersion !== undefined);
+  // A stale history cannot resume the provider thread. Its pinned payer
+  // still matters for legacy rows that never saved their own route.
+  const capsuleRoute = found?.capsule.route;
+  const directId = rowNamesRoute ? settings?.presetId : capsuleRoute?.presetId;
+  const direct = decodeConnectionRoute(directId);
+  const consoleChoice = settings?.openCodeSelection;
+  const pin = !consoleChoice && savedOpenCodeConnection(settings?.modelId, settings?.connectionKeyVersion, saved.chat.model);
+  if (args.openCodeSelection || consoleChoice) {
+    const model = settings?.modelId || saved.chat.model;
+    if (!consoleChoice || !model || saved.chat.provider !== "opencode" || directId || settings?.credentialId
+      || args.credentialId || args.connectionPresetId || !deps.preflightChat || (args.modelId && args.modelId !== model)
+      || (args.connectionKeyVersion !== undefined && !args.openCodeSelection)
+      || (args.openCodeSelection && (!sameConsoleSelection(consoleChoice, args.openCodeSelection)
+        || args.connectionKeyVersion !== settings?.connectionKeyVersion))) throw new Error(CLOUD_CONNECTION_MISMATCH);
+    cloudConsoleSelection(consoleChoice, settings?.connectionKeyVersion, model);
+  } else if (args.connectionKeyVersion !== undefined || settings?.connectionKeyVersion !== undefined
+    || (!isConnectionRoute(directId) && [args.modelId, settings?.modelId, saved.chat.model].some(isOpenCodeConnectionModel))) {
+    if (!pin || saved.chat.provider !== "opencode" || directId || settings?.credentialId || settings?.requiresLocalKey
+      || args.credentialId || args.connectionPresetId || args.modelId !== pin.modelId
+      || args.connectionKeyVersion !== pin.connectionKeyVersion) throw new Error(CLOUD_CONNECTION_MISMATCH);
+  }
+  if (args.connectionPresetId || isConnectionRoute(directId)) {
+    if (!direct || args.credentialId || !deps.preflightChat || settings?.connectionKeyVersion !== undefined
+      || (args.connectionPresetId && args.connectionPresetId !== directId)
+      || (!rowNamesRoute && (capsuleRoute?.dropped || capsuleRoute?.credentialId || capsuleRoute?.account))
+      || (saved.chat.provider && saved.chat.provider !== direct.harness)
+      || (args.modelId && args.modelId !== direct.model)
+      || (settings?.modelId ?? saved.chat.model) !== direct.model) throw new Error(CLOUD_CONNECTION_MISMATCH);
+  }
+  const source = saved.chat.provider || modelProvider(settings?.modelId || saved.chat.model, directId) || current?.source.provider;
   // A continue may echo the provider's wire name. Prefer the saved registry id
   // in that case, but never let a capsule override a newly chosen model.
   const picked = args.modelId?.trim();
   const changedModel = !!picked && picked !== saved.chat.model && picked !== settings?.modelId;
-  const original = current?.source.provider === source ? current : null;
-  const modelId = changedModel ? picked : settings?.modelId || original?.target?.targetModelId || saved.chat.model;
+  const original = !consoleChoice && !pin && current && current.source.provider === source && (!direct || current.route?.presetId === directId) ? current : null;
+  const modelId = direct?.model ?? (changedModel ? picked : settings?.modelId || original?.target?.targetModelId || saved.chat.model);
   if (args.credentialId && !picked) throw new Error("Choose a model for the selected key before continuing.");
   if (!modelId) throw new Error(`${BRAND.NAME} can't tell which model this chat used, so it can't continue it here.`);
-  const destination = modelProvider(modelId);
+  const destination = consoleChoice || pin ? "opencode" : modelProvider(modelId, directId);
   const changedProvider = source && destination ? source !== destination : changedModel;
   if (changedProvider && !changedModel) throw new Error("The saved chat's provider changed. Choose a model before continuing.");
   const capsule = changedProvider ? null : original;
   // The default slot is provider-specific. Switching providers needs a fresh
   // route decision, even on replay when the old capsule is missing or stale.
   const portable = capsule?.route?.dropped ? null : capsule?.route;
-  const savedRoute = settings && ("credentialId" in settings || "presetId" in settings || settings.requiresLocalKey)
-    ? settings : portable;
+  const savedRoute = rowNamesRoute ? settings : direct ? capsuleRoute : portable;
   const route: SavedChatRoute = args.credentialId ? { credentialId: args.credentialId } : changedProvider ? {} : {
+    ...(consoleChoice ? { openCodeSelection: consoleChoice } : {}),
+    ...(settings?.connectionKeyVersion ? { connectionKeyVersion: settings.connectionKeyVersion } : {}),
     ...(savedRoute?.presetId ? { presetId: savedRoute.presetId } : {}),
     ...(savedRoute?.credentialId ? { credentialId: savedRoute.credentialId } : {}),
     ...(settings?.requiresLocalKey ? { requiresLocalKey: true } : {}),
@@ -484,7 +585,8 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
     throw new Error("This chat used a key saved only on its original computer. Choose a key or another model before continuing.");
   }
   if (route.credentialId && route.presetId) throw new Error("Select one sign-in for this chat before continuing.");
-  await deps.preflightChat?.(modelId, route);
+  const checked = await deps.preflightChat?.(modelId, route);
+  requireSavedChatPreflight(route, modelId, checked);
   // The copy moves to this computer's key BEFORE any part of this chat uploads
   // here (CONTRACTS: moveSavedChat). A failed move stops the continue: a
   // restored chat would otherwise upload as a second copy of the same chat.
@@ -495,6 +597,17 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
   if (!moved) {
     try {
       const answer = await api.moveSavedChat(from, args.chatId, { ...moveRequest(deps), keepCapsule: true });
+      const movedSettings = answer.chat.settings;
+      const movedPreset = movedSettings?.presetId;
+      if (((direct || isConnectionRoute(movedPreset)) && movedPreset !== settings?.presetId)
+        || !sameConsoleSelection(consoleChoice, movedSettings?.openCodeSelection)
+        || movedSettings?.connectionKeyVersion !== route.connectionKeyVersion
+        || (pin && (movedSettings?.presetId || movedSettings?.modelId !== pin.modelId
+          || !savedOpenCodeConnection(pin.modelId, pin.connectionKeyVersion, answer.chat.model)))
+        || ((direct || consoleChoice || pin) && (movedSettings?.requiresLocalKey || movedSettings?.credentialId
+          || answer.chat.provider !== saved.chat.provider || (movedSettings?.modelId ?? answer.chat.model) !== modelId))) {
+        throw new Error(CLOUD_CONNECTION_MISMATCH);
+      }
       lastSeq = answer.chat.lastSeq;
       moved = answer.moved;
     } catch (error) {
@@ -623,7 +736,9 @@ export async function restoreLaneChats(
         fromMachineKey: row.machineKey,
         chatId: row.chatId,
         laneId: args.laneId,
-        modelId: null,
+        modelId: row.settings?.connectionKeyVersion ? row.settings.modelId ?? row.model : null,
+        ...(row.settings?.connectionKeyVersion ? { connectionKeyVersion: row.settings.connectionKeyVersion } : {}),
+        ...(row.settings?.openCodeSelection ? { openCodeSelection: row.settings.openCodeSelection } : {}),
         prompt: "",
         clientMessageId: `restore-${row.chatId}`,
         kind: "chat",

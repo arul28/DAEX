@@ -6,6 +6,7 @@
 import { useEffect, useId, useState } from "react";
 import { ArrowsClockwise, CaretDown, CircleNotch, Cloud, GoogleLogo, Key, Plus } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
+import type { ConnectionSelection } from "../../../../../shared/connectionPreferences";
 import { cloudProviderKeyEligible, providerKeyEligible } from "../../../../../shared/types/apiCredentials";
 import type { AntigravityAuthMethod, AntigravitySignInState } from "../../../../../shared/types/config";
 import type { OpenProjectBinding, UsageSnapshot } from "../../../../../shared/types";
@@ -22,7 +23,11 @@ import type { ProviderKeyState, SavedProviderKey } from "../keys/useAccountProvi
 import { signInMachineWords } from "../signInSheetParts";
 import "../signInMethods.css";
 import { AddApiKeyButton, ApiKeyAccountCard, ApiKeySuggestionCard, EnvironmentKeyCard, ExtraKeyCards, SignInCard, useApiKeySheet, useKeySuggestion } from "./ApiKeyAccountCard";
+import { ACCOUNT_SOURCE, GOOGLE_ACCOUNT_ID, keyConnectionId } from "./connectionChoices";
+import { ConnectionOffNote, ConnectionSwitch } from "./connectionParts";
+import { ConnectionProblems, DefaultMismatch } from "./ConnectionRows";
 import type { AgentPlatformInputs, AntigravitySignInFlow } from "./useAntigravitySignIn";
+import { useHarnessConnections } from "./useHarnessConnections";
 
 const METHOD_LABEL: Record<AntigravityAuthMethod, string> = {
   "oauth-personal": "Google account",
@@ -129,6 +134,11 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
   const [methodsOpen, setMethodsOpen] = useState(false);
   const { state, running, switching, unsupported, unreadable } = signIn;
   const inCloudLane = keys.place.kind === "cloud-computer";
+  // Antigravity takes a Google account or a Gemini key only, so it has no rows for other saved connections.
+  const connections = useHarnessConnections({ harness: "antigravity", machineKey: keys.place.whereKey, placeName: where });
+  const keyId = keyConnectionId(keys.spec.store);
+  const ownKey: ConnectionSelection = { source: keys.spec.store, id: keyId, ...(keys.storedKeyVersion ? { keyVersion: keys.storedKeyVersion } : {}) };
+  const googleOff = !connections.enabled(GOOGLE_ACCOUNT_ID);
 
   /** After a key arrived or an account left: with nothing else signed in, the key is what chats use, unless it is for manual use only. */
   const settle = async (keyReady: boolean) => {
@@ -169,24 +179,38 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
     signIn.signIn("oauth-personal");
   };
 
+  /** A person's own choice: the computer switches, and every picker shows the same default. */
+  const choose = (next: "oauth-personal" | "gemini-api-key") => {
+    signIn.switchTo(next, (result) => {
+      if (inCloudLane || connections.lockedReason || antigravityMethodOf(result) !== next) return;
+      void connections.makeDefault(next === "gemini-api-key" ? ownKey : { source: ACCOUNT_SOURCE.antigravity.id, id: GOOGLE_ACCOUNT_ID });
+    });
+  };
+  const defaultId = keyInUse ? keyId : google ? GOOGLE_ACCOUNT_ID : null;
+  const conflictingDefault = !inCloudLane && !!connections.savedDefault && connections.savedDefault.id !== defaultId;
+  const defaultOff = known && defaultId !== null && !connections.enabled(defaultId);
+
   // A computer uses one sign-in at a time. The others are under "Change sign-in method".
   const keyCards = (
     <>
       <ApiKeyAccountCard
         keys={keys}
+        connections={connections}
         inUse={keyInUse}
         busy={switching === "gemini-api-key"}
         blockedReason={running && switching !== "gemini-api-key" ? "Wait for the running sign-in to finish." : null}
-        onSelect={known ? () => signIn.switchTo("gemini-api-key") : null}
+        onSelect={known ? () => choose("gemini-api-key") : null}
         onManage={keySheet.open}
         onReplace={keySheet.replace}
         note="No quota for API key"
       />
       {!keyHere && !keys.loading && (method === "gemini-api-key" || environmentKey) ? (
         <EnvironmentKeyCard name="Gemini API key" envVar={environmentKey?.envVar ?? (inCloudLane ? null : "GEMINI_API_KEY")} tail={environmentKey?.maskedTail ?? null}
-          inUse={keyInUse} detectedOnCloud={inCloudLane} />
+          inUse={keyInUse} detectedOnCloud={inCloudLane} off={!connections.enabled(keyId)}
+          control={<ConnectionSwitch connections={connections} id={keyId} name="Gemini API key" />}
+          note={<ConnectionOffNote connections={connections} id={keyId} />} />
       ) : null}
-      <ExtraKeyCards keys={keys} placeName={where} onChanged={onChanged} />
+      <ExtraKeyCards keys={keys} connections={connections} placeName={where} onChanged={onChanged} />
     </>
   );
   const offersPlatform = offers("agent-platform");
@@ -267,6 +291,23 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
           }} />
         ) : null}
 
+        <ConnectionProblems connections={connections} />
+        {known && !running && !switching && !keys.loading && !inCloudLane && (defaultId !== null || method === "agent-platform") ? (
+          <DefaultMismatch connections={connections}
+            current={defaultId === null ? null : defaultId === keyId ? ownKey : { source: ACCOUNT_SOURCE.antigravity.id, id: defaultId }}
+            currentLabel={defaultId === null ? "Agent Platform" : defaultId === keyId ? "the Gemini API key" : "the Google account"}
+            savedLabel={connections.savedDefault?.id === keyId ? "the Gemini API key" : connections.savedDefault?.id === GOOGLE_ACCOUNT_ID ? "the Google account" : null} />
+        ) : null}
+        {inCloudLane ? <span className="ade-pv-signcard-note">A switch here applies to every cloud computer.</span> : null}
+        {defaultOff ? (
+          <Banner layout="inline" model={{
+            id: "antigravity-default-off", tone: "warning",
+            title: `${defaultId === keyId ? "The Gemini API key" : "The Google account"} is the default, and it is off for new chats.`,
+            detail: "New chats wait until you turn it on or choose another sign-in method.",
+            actions: connections.lockedReason ? [] : [{ label: "Turn it on", variant: "secondary", busy: connections.saving, onClick: () => void connections.setEnabled(defaultId!, true) }],
+          }} />
+        ) : null}
+
         {known && !method && !keyInUse && !state.authUnknown && !running ? (
           <span className="ade-pv-signcard-note">{`Not signed in on ${where}. Add a Google account${inCloudLane ? "" : " or a Gemini API key"} to start chats.`}</span>
         ) : null}
@@ -284,8 +325,10 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
               name={email ?? (signIn.readingEmail ? "Reading the account…" : "Google account")}
               mask={email !== null}
               icon={<GoogleLogo size={14} weight="bold" aria-hidden />}
-              inUse={!keyInUse}
-              badge={keyInUse ? null : "New chats"}
+              inUse={!keyInUse && !googleOff && !conflictingDefault}
+              muted={googleOff}
+              badge={keyInUse || conflictingDefault ? null : googleOff ? "Default is off" : "Default"}
+              badgeTone={googleOff ? "warning" : "accent"}
               tags={method === "oauth-business" ? <span className="kit-tag">{METHOD_LABEL[method]}</span> : undefined}
               actions={(
                 <>
@@ -295,6 +338,8 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
               )}
             >
               <GoogleUsage snapshot={snapshot} email={email} pin={pin} />
+              {googleOff ? <ConnectionOffNote connections={connections} id={GOOGLE_ACCOUNT_ID} /> : null}
+              <div className="ade-cx-foot"><ConnectionSwitch connections={connections} id={GOOGLE_ACCOUNT_ID} name={email ?? "Google account"} /></div>
             </SignInCard>
           ) : null}
           {method === null || method === "gemini-api-key" ? keyCards : null}
@@ -302,8 +347,8 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
             <SignInCard
               name="Agent Platform"
               icon={<Cloud size={14} aria-hidden />}
-              inUse={!keyInUse}
-              badge={keyInUse ? null : "New chats"}
+              inUse={!keyInUse && !conflictingDefault}
+              badge={keyInUse || conflictingDefault ? null : "Default"}
               tags={(
                 <>
                   {state.agentPlatform.project ? <span className="kit-tag" data-ph-mask="">{state.agentPlatform.project}</span> : null}
@@ -334,10 +379,16 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
                       mask={email !== null}
                       icon={<GoogleLogo size={14} weight="bold" aria-hidden />}
                       busy={switching === "oauth-personal"}
-                      blockedReason={running && switching !== "oauth-personal" ? "Wait for the running sign-in to finish." : null}
-                      onSelect={() => signIn.switchTo("oauth-personal")}
+                      muted={googleOff}
+                      blockedReason={googleOff ? "Turn it on to make it the default."
+                        : running && switching !== "oauth-personal" ? "Wait for the running sign-in to finish." : null}
+                      reasonSaid={googleOff}
+                      onSelect={() => choose("oauth-personal")}
                       tags={<span className="ade-pv-signcard-note">{`Uses the account saved on ${where}, or opens Google's page.`}</span>}
-                    />
+                      actions={<ConnectionSwitch connections={connections} id={GOOGLE_ACCOUNT_ID} name={email ?? "Google account"} />}
+                    >
+                      {googleOff ? <ConnectionOffNote connections={connections} id={GOOGLE_ACCOUNT_ID} /> : null}
+                    </SignInCard>
                   )}
                   {method === "gemini-api-key" ? null : keyCards}
                   {offersNewKey ? (

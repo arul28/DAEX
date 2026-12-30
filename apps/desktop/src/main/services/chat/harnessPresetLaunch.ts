@@ -67,6 +67,7 @@ import {
   subagentLaunchModelIds,
 } from "./harnessPresetSubagents";
 import { isSafeIdentifier } from "../../../shared/safeIdentifier";
+import { decodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
 import { cliPresetGateReason } from "../../../shared/harnessPresetCliGate";
 import type { TrackedCliPresetLaunch } from "../../../shared/cliLaunch";
 import {
@@ -79,8 +80,8 @@ import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { getApiCredentialKey, getApiCredentialSummary } from "../ai/apiKeyStore";
 import { noteLentLoginUse } from "../tools/agentToolDemand";
 import { getMachineProviderInstanceStore, providerInstanceEnvPatch, resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { isBaseProviderInstance } from "../../../shared/types/providerInstances";
-import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
+import { isBaseProviderInstance, type ProviderInstanceProvider } from "../../../shared/types/providerInstances";
+import { resolveMachineAdeDir } from "../../../shared/adeDirNames";
 import {
   isProxySubscriptionHarness,
   proxyEnvForSubscription,
@@ -103,6 +104,7 @@ import {
 import { readHarnessPresetsFromMachine } from "./harnessPresetSettings";
 import { buildKeySourceLaunch, guardedPrivateHomeWrite } from "./harnessKeySourceLaunch";
 import {
+  buildDirectConnectionLaunch,
   buildRouteLaunch,
   buildSubscriptionRouteLaunch,
   routeModelSpelling,
@@ -173,7 +175,7 @@ export type HarnessPresetLaunchPlan = {
   claudeAgents?: Record<string, ClaudeBuiltinAgentOverride>;
   /** The preset-owned `CODEX_HOME` ADE created and wrote `config.toml` into. */
   codexConfigHome?: string;
-  /** Generated Codex proxy `config.toml` content (used by dry preflight checks before writeConfig runs). */
+  /** Generated Codex `config.toml` content (used by dry preflight checks before writeConfig runs). */
   codexConfigToml?: string;
   /** Provider block for OpenCode's config, when the preset is a key on OpenCode. */
   openCodeProvider?: HarnessPresetOpenCodeProvider;
@@ -200,7 +202,7 @@ export type HarnessPresetLaunchUnsupported = {
   status: "unsupported";
   presetId: string | null;
   provider: HarnessPresetBody | null;
-  /** One sentence, shown to the user. The chat falls back to native sign-in. */
+  /** One sentence, shown to the user. Explicit connection failures must stop launch. */
   unsupported: string;
   /** Set when a caller can fix the cause itself (`harnessLaunchPrepare` starts the proxy). */
   reasonCode?: RouteReasonCode;
@@ -249,12 +251,16 @@ export { buildKeySourceLaunch, stripTrailingV1 };
 // ---------------------------------------------------------------------------
 
 
+/** Preserve the fallback signal so admission can reject a missing account. */
+export function resolveHarnessAccount(provider: ProviderInstanceProvider, instanceId?: string | null) {
+  return getMachineProviderInstanceStore().resolve(provider, instanceId);
+}
+
 /** Before a session exists, an unqualified Codex launch uses the machine's
  * selected default. An explicit route (including the base account) wins. */
 export function harnessPreflightEnv(provider: string, routeEnv?: NodeJS.ProcessEnv, instanceId?: string): NodeJS.ProcessEnv {
   if (!routeEnv && (provider === "codex" || (provider === "claude" && instanceId))) {
-    const store = getMachineProviderInstanceStore();
-    const instance = instanceId ? store.resolve(provider, instanceId).instance : store.getDefault(provider);
+    const { instance } = resolveHarnessAccount(provider, instanceId);
     return { ...process.env, ...providerInstanceEnvPatch(instance) };
   }
   return { ...process.env, ...routeEnv };
@@ -282,6 +288,12 @@ export function resolveHarnessPresetForLaunch(
 ): HarnessPresetLaunchResult | null {
   const id = typeof presetId === "string" ? presetId.trim() : "";
   if (!id) return null;
+  // A generic preset lookup (including an exported shell environment) has
+  // no target harness against which to verify this selection.
+  if (isConnectionRoute(id)) {
+    return { status: "unsupported", presetId: id, provider: null,
+      unsupported: "Choose the API key and model in the harness that will run them." };
+  }
   // Refused before anything is read or written: an id that cannot name a
   // directory cannot name a preset either, and the answer must not depend on
   // the state of the disk.
@@ -901,6 +913,46 @@ export function resolveHarnessPresetPlan(
   };
 }
 
+export type HarnessLaunchSelection = {
+  provider: string;
+  presetId?: string | null;
+  credentialId?: string | null;
+  instanceId?: string | null;
+  mode?: "chat" | "cli";
+  model?: string | null;
+};
+
+/** The asynchronous validator and synchronous materializer must agree on the payer. */
+export function connectionRouteForLaunch(args: HarnessLaunchSelection) {
+  const route = decodeConnectionRoute(args.presetId);
+  if (!route || route.harness !== args.provider || args.credentialId || args.instanceId
+    || (args.mode !== undefined && args.mode !== "chat" && args.mode !== "cli")
+    || (args.model != null && args.model !== route.model)) return null;
+  return route;
+}
+
+function resolveConnectionLaunch(
+  args: HarnessLaunchSelection,
+  deps: HarnessPresetLaunchDeps,
+): HarnessPresetLaunchResult {
+  const presetId = args.presetId ?? null;
+  const selection = connectionRouteForLaunch(args);
+  if (!presetId || !selection) {
+    return { status: "unsupported", presetId, provider: null,
+      unsupported: "This API key selection does not match the harness or model. Choose it again." };
+  }
+  const writeConfig = deps.writeConfig !== false;
+  const home = routeConfigHome(deps.adeHome ?? resolveMachineAdeDir(), routeConfigHomeId(presetId));
+  const built = runRouteBuild(writeConfig, () => buildDirectConnectionLaunch(
+    selection, args.mode ?? "chat", home, writeConfig,
+    { platform: deps.platform, aclRunner: deps.aclRunner, currentUser: deps.currentWindowsUser },
+  ));
+  const provider = selection.harness;
+  if (built.status === "unsupported") return { ...built, provider, presetId };
+  if (provider !== "copilot") touchConfigHome(home, writeConfig);
+  return { ...built, provider, presetId, passthroughModelId: true };
+}
+
 /**
  * The one entry point every launch site calls.
  *
@@ -914,14 +966,11 @@ export function resolveHarnessPresetPlan(
  * and the one that must cost nothing.
  */
 export function resolveLaunchBrain(
-  args: {
-    provider: string;
-    presetId?: string | null;
-    credentialId?: string | null;
-  },
+  args: HarnessLaunchSelection,
   deps: HarnessPresetLaunchDeps = {},
 ): HarnessPresetLaunchResult | null {
   const presetId = args.presetId?.trim();
+  if (isConnectionRoute(presetId)) return resolveConnectionLaunch(args, deps);
   if (presetId) return resolveHarnessPresetForLaunch(presetId, deps);
   const credentialId = args.credentialId?.trim();
   if (!credentialId) return null;
@@ -962,20 +1011,16 @@ function redactLaunchPreviewEnv(env: Record<string, string>): Record<string, str
  * CLI launch is forbidden to use.
  */
 export function previewHarnessLaunchPlan(
-  args: {
-    provider: string;
-    presetId?: string | null;
-    credentialId?: string | null;
-    mode?: "chat" | "cli";
-  },
+  args: HarnessLaunchSelection,
   deps: HarnessPresetLaunchDeps = {},
 ): HarnessPresetLaunchPreview {
-  const provider = args.provider.trim().toLowerCase();
   const presetId = args.presetId?.trim() || null;
+  const direct = isConnectionRoute(presetId);
+  const provider = direct ? args.provider : args.provider.trim().toLowerCase();
   const credentialId = args.credentialId?.trim() || null;
   const providerBody = isHarnessPresetBody(provider) ? provider : null;
 
-  if (args.mode === "cli" && (presetId || credentialId)) {
+  if (args.mode === "cli" && !direct && (presetId || credentialId)) {
     const gateReason = cliPresetGateReason(provider);
     if (gateReason) {
       return {
@@ -990,7 +1035,7 @@ export function previewHarnessLaunchPlan(
   }
 
   const result = resolveLaunchBrain(
-    { provider, presetId, credentialId },
+    { ...args, provider },
     { ...deps, writeConfig: false },
   );
   if (!result) {
@@ -1036,7 +1081,7 @@ export function cloudCliNeedsOriginalRoute(provider: string): boolean {
 /** Resolve the preset handshake once for every tracked-CLI launch surface. */
 export function resolveTrackedCliPreset(
   provider: string,
-  args: { presetId?: string | null; credentialId?: string | null; cloudKeyVersion?: string },
+  args: Omit<HarnessLaunchSelection, "provider" | "mode"> & { cloudKeyVersion?: string },
   deps: HarnessPresetLaunchDeps = {},
 ): TrackedCliPresetResolution | null {
   const presetId = args.presetId?.trim() || null;
@@ -1053,13 +1098,14 @@ export function resolveTrackedCliPreset(
   }
   if (!presetId && !credentialId) return null;
 
-  const gateReason = cliPresetGateReason(provider);
+  const direct = isConnectionRoute(presetId);
+  const gateReason = direct ? null : cliPresetGateReason(provider);
   if (gateReason) return { preset: null, model: null, gateReason };
 
-  const resolved = resolveLaunchBrain({ provider, presetId, credentialId }, deps);
+  const resolved = resolveLaunchBrain({ ...args, provider, mode: "cli" }, deps);
   const plan = launchPlanOrNull(resolved);
   if (!plan && args.cloudKeyVersion !== undefined) throw new Error("The chosen Cloud API key is unavailable. Check it in Providers.");
-  if (!plan && cloudCliNeedsOriginalRoute(provider)) {
+  if (!plan && (direct || cloudCliNeedsOriginalRoute(provider))) {
     // A stored choice can disappear while a terminal sleeps. Switching back
     // to the computer's sign-in would change who pays without a new choice.
     throw new AdeExpectedError(resolved?.status === "unsupported" ? resolved.unsupported

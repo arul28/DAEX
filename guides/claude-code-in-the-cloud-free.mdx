@@ -1,19 +1,17 @@
 ---
 title: "Run Claude Code in the cloud for free"
-description: "Run Claude Code on a free DAEX Cloud computer: sign in on the web, add a project, connect your Claude plan, send a task and close your laptop."
+description: "Choose a Claude subscription or API key, start a task on DAEX Cloud and close your laptop. See when the computer is free."
 canonical: "https://daex.dev/docs/guides/claude-code-in-the-cloud-free"
 icon: "cloud"
 ---
 
-Claude Code in the cloud means the agent works on a computer that is not yours. It clones your repository, edits files, runs tests and keeps going when your laptop is closed. With DAEX you can do this for free, from a browser, with nothing to install.
-
-You pay Anthropic for Claude as you do today. DAEX does not resell Claude, and it adds no charge for running it.
+Claude Code can clone your repository, edit files and run tests on a DAEX Cloud computer while your laptop is closed. A Small computer can be free. Your Claude subscription or API usage is billed separately.
 
 ## What you need
 
 - A DAEX account. Sign in at [app.ade-app.dev](https://app.ade-app.dev) or in the [iPhone app](/devices/iphone-app).
 - A project on DAEX or GitHub. You can start a new project privately on DAEX with no GitHub account, or pick a GitHub repository. Cloud computers start from the branch you pushed.
-- A Claude subscription (for a cloud **CLI session**) or an Anthropic API key (for cloud chats, once you pick it or turn on **Use this key for new Cloud chats**). (**Run locally + Cloud** also works with a Claude subscription, but keeps the chat on your own computer so it needs to stay awake.)
+- An Anthropic or compatible API key for a Cloud chat, or a Claude Pro or Max subscription for a Cloud CLI session.
 
 No Claude subscription? DAEX [Free Models](/agents/free-models) run with no AI account.
 
@@ -24,10 +22,10 @@ No Claude subscription? DAEX [Free Models](/agents/free-models) run with no AI a
     Open [app.ade-app.dev](https://app.ade-app.dev) and sign in. Under **Get started with DAEX**, click **Add a project** to start a new project on DAEX or pick a GitHub repository (connect GitHub first for private repositories).
   </Step>
   <Step title="Connect Claude for DAEX Cloud">
-    Add an Anthropic API key in **Settings > Providers > Claude Code**, and turn on **Use this key for new Cloud chats** if you want new Cloud chats to use it (it is off by default). Or start a **CLI session** on a cloud lane (from the desktop app) and run `claude auth login` in its private terminal to use a Claude Pro or Max subscription while your laptop is closed. (If you choose **Run locally + Cloud** instead, the chat stays on your computer and offloads work, so your computer needs to stay awake.)
+    For a chat, [add an API key](/agents/pick-an-agent#connect-your-api-provider) in **Settings > Providers > API keys** and select Claude Code under **Agents**. To use a Claude subscription instead, start a **CLI session** from the desktop app and run `claude auth login` in the cloud computer’s private terminal when prompted.
   </Step>
   <Step title="Start a lane on DAEX Cloud">
-    Start a new chat or CLI session. In the **Run on** menu, pick **DAEX Cloud** and leave the size on **Small**. Pick a Claude model and send the task. DAEX makes a computer for it, clones the repository and starts Claude Code there.
+    Start a new chat or CLI session. In the **Run on** menu, pick **DAEX Cloud** and leave the size on **Small**. In chat, choose your key in the model picker or [confirm a Cloud default](/agents/pick-an-agent#choose-who-pays-for-a-cloud-chat). Pick a Claude model and send the task. DAEX makes a computer for it, clones the repository and starts Claude Code there.
   </Step>
 </Steps>
 
@@ -59,7 +57,7 @@ Ads are on by default in the US, except California. In California, Canada, the U
 
 ## Chat or CLI
 
-A chat shows Claude's work as a transcript with tool calls and approval cards, on desktop, web and phone (on DAEX Cloud, a Claude chat uses an Anthropic API key only when you pick it or turn on its Cloud-chat setting; otherwise use **Run locally + Cloud** from your own computer). A CLI session runs the real `claude` program in a terminal, where you sign in with a Claude subscription via `claude auth login` on that computer. A CLI session on a new cloud lane starts from the desktop app.
+A chat shows Claude’s work as a transcript with tool calls and approval cards. A CLI session runs `claude` in a terminal on the cloud computer. To use a subscription in chat, choose **Run locally + Cloud**. The chat stays on your computer, so it needs to stay awake.
 
 <CardGroup cols={2}>
   <Card title="Cloud computers" icon="cloud" href="/cloud/computers">

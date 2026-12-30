@@ -35,26 +35,41 @@ const LOST_LAUNCH_MESSAGE =
 export function useChatLaunchCliDriver(
   launchPtySession: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>,
   openSession: (ref: { kind: "cli"; sessionId: string }, source: ImportedSessionOwner) => void,
+  projectCliLaunchIds: ReadonlySet<string>,
+  selectedSetupId: string | null,
 ): void {
   const launchRef = useRef(launchPtySession);
   launchRef.current = launchPtySession;
+  const lastHandoff = useRef<string | null>(null);
 
   const ready = useChatLaunchSelector((state) => Object.values(state.entries)
     .filter(({ snapshot }) => snapshot.kind === "cli" && snapshot.agentStarted && snapshot.sessionId
-      && (!snapshot.cloud || (snapshot.cloud.binding && !snapshot.cloud.computerGone)))
+      && (!snapshot.cloud || (state.dismissed[snapshot.launchId] !== "person" && projectCliLaunchIds.has(snapshot.launchId)
+        && snapshot.cloud.binding && !snapshot.cloud.computerGone)))
     .map(({ launchId }) => launchId).join("\n"), sameString);
   useEffect(() => {
     if (!ready) return;
     for (const id of ready.split("\n")) {
       const record = getChatLaunchLocalRecord(id);
       const snapshot = getChatLaunchEntry(id)?.snapshot;
-      if (!record || opened.has(record) || record.args.mode !== "foreground" || !snapshot?.sessionId) continue;
+      if (snapshot?.kind !== "cli" || !snapshot.sessionId || !snapshot.agentStarted || snapshot.phase === "cancelled"
+        || (snapshot.cloud && (!snapshot.cloud.binding || snapshot.cloud.computerGone))) continue;
+      // A card picked here can have originated in another window, or before a
+      // reload. No draft, prompt replay or local-project fallback is needed.
+      if (id === selectedSetupId && snapshot.cloud?.binding) {
+        if (lastHandoff.current === id || (record && opened.has(record))) continue;
+        lastHandoff.current = id;
+        if (record) opened.add(record);
+        openSession({ kind: "cli", sessionId: snapshot.sessionId }, { binding: snapshot.cloud.binding });
+        continue;
+      }
+      if (!record || opened.has(record) || record.args.mode !== "foreground") continue;
       opened.add(record);
-      if (snapshot.phase !== "cancelled" && launchMayOpenItsSession(record.newDraftMarkAtSend)) {
+      if (!selectedSetupId && launchMayOpenItsSession(record.newDraftMarkAtSend)) {
         openSession({ kind: "cli", sessionId: snapshot.sessionId }, { binding: snapshot.cloud?.binding ?? record.pin });
       }
     }
-  }, [ready, openSession]);
+  }, [ready, openSession, selectedSetupId]);
 
   const awaitingSignature = useChatLaunchSelector((state) => {
     const originClientId = getChatLaunchOriginClientId();

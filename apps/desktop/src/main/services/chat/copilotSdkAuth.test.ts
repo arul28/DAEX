@@ -308,9 +308,10 @@ describe("Copilot session authorization", () => {
     expect(sessions).toHaveLength(2);
     for (const session of sessions) {
       expect(session.github).toEqual({ capi: { enabled: false } });
-      expect(session).toMatchObject({ model: "custom-model", inference: {
-        providers: [{ baseUrl: "https://custom.test", apiKey: "custom-key" }],
-        models: [{ id: "custom-model", wireModel: "wire" }],
+      expect(session).toMatchObject({ model: "ade-route/custom-model", inference: {
+        defaultProvider: "ade-route",
+        providers: [{ name: "ade-route", baseUrl: "https://custom.test", apiKey: "custom-key" }],
+        models: [{ provider: "ade-route", id: "custom-model", wireModel: "wire" }],
       } });
     }
   });

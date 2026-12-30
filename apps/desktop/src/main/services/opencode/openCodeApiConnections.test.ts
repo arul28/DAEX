@@ -1,12 +1,21 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   apiConnectionPrefix,
+  OPEN_CODE_CONSOLE_BASE_URL,
   type ApiFormat,
   type StoredApiConnection,
 } from "../../../shared/apiConnections";
 import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../shared/whereScope";
+import { encodeConnectionRoute } from "../../../shared/connectionRoute";
+import { nativeKeyEndpoint, nativeKeyRefForVaultItem } from "../../../shared/nativeKeyLink";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
 import type { AccountVaultItem } from "../../../shared/types/accountVault";
+import { prepareHarnessLaunch, registerHarnessProxyStarter } from "../chat/harnessLaunchPrepare";
+import { CLI_CONNECTION_MARKER } from "../chat/harnessPresetConfigHomes";
+import { previewHarnessLaunchPlan, resolveLaunchBrain, resolveTrackedCliPreset } from "../chat/harnessPresetLaunch";
 import { buildOpenCodeConfig } from "./openCodeConfig";
 import {
   __resetOpenCodeApiConnectionsForTests,
@@ -20,6 +29,7 @@ import {
   openCodeApiConnectionReadiness,
   openCodeApiConnectionsFingerprint,
   purgeOpenCodeApiConnections,
+  scopedApiConnectionForLaunch,
   syncOpenCodeApiConnections,
 } from "./openCodeApiConnections";
 
@@ -138,6 +148,242 @@ afterEach(() => {
 });
 
 describe("openCodeApiConnections", () => {
+  it("rechecks a linked Pi key for OpenCode and direct launches even when the connection is cached", async () => {
+    const { vault, syncSpy } = makeFakeVault();
+    const where: WhereScope = { mode: "everywhere", machines: [] };
+    const source: AccountVaultItem = {
+      scope: "all", kind: "provider_api_key", key: "openrouter#work", keyRevision: "a".repeat(64),
+      revision: "source", updatedAt: "source", readable: true, value: null, where,
+    };
+    const nativeKeyRef = await nativeKeyRefForVaultItem("owner", source.key, source.keyRevision);
+    const row = makeConnection({
+      ...nativeKeyEndpoint("openrouter"), key: "", headers: [], harnesses: ["codex", "opencode"], nativeKeyRef: nativeKeyRef!,
+    });
+    const link: AccountVaultItem = {
+      scope: "all", kind: "integration", key: apiConnectionPrefix + row.id, value: null,
+      revision: "link", updatedAt: "link", readable: true, where,
+    };
+    vault.list = async () => ({ ok: true, value: [link, { ...source }] });
+    let rotating = false;
+    vault.get = async (_scope, kind, key) => {
+      if (kind === link.kind && key === link.key) return { ok: true, value: JSON.stringify(row) };
+      if (kind !== source.kind || key !== source.key) return { ok: true, value: null };
+      if (rotating) source.keyRevision = "b".repeat(64);
+      return { ok: true, value: rotating ? "replacement" : "approved" };
+    };
+    let owner = "owner";
+    configureOpenCodeApiConnections({
+      getAccountVault: () => vault, getAccountUserId: () => owner, getMachineKey: () => "mac", isCloud: () => false,
+    });
+    const route = { harness: "codex", model: row.models[0]!, id: row.id, revision: link.revision! } as const;
+    const providerID = openCodeApiConnectionProviderId(row.id);
+    const direct = () => scopedApiConnectionForLaunch(route)?.key;
+    const openCode = () => getOpenCodeApiConnectionProviders()[providerID]?.settings?.apiKey;
+    await syncOpenCodeApiConnections();
+    expect([direct(), openCode()]).toEqual(["approved", "approved"]);
+    const preview = previewHarnessLaunchPlan({
+      provider: route.harness, model: route.model, presetId: encodeConnectionRoute(route),
+    });
+    expect(preview).toMatchObject({ status: "ready", env: { ADE_PRESET_API_KEY: "<redacted>" } });
+    expect(JSON.stringify(preview)).not.toContain("approved");
+    expect(scopedApiConnectionForLaunch({ ...route, harness: "claude" })).toBeNull();
+    syncSpy.mockRejectedValueOnce(new Error("offline"));
+    await expect(ensureOpenCodeApiConnectionsForLaunch({ providerID, id: route.model })).rejects.toThrow();
+    expect([direct(), openCode()]).toEqual([undefined, undefined]);
+    source.where = { mode: "only", machines: ["pc"] };
+    await syncOpenCodeApiConnections();
+    expect([direct(), openCode()]).toEqual([undefined, undefined]);
+    source.where = where;
+    owner = "different-account";
+    await syncOpenCodeApiConnections();
+    expect([direct(), openCode()]).toEqual([undefined, undefined]);
+    owner = "owner";
+    await syncOpenCodeApiConnections();
+    expect(direct()).toBe("approved");
+    rotating = true;
+    await syncOpenCodeApiConnections();
+    expect([direct(), openCode()]).toEqual([undefined, undefined]);
+    await syncOpenCodeApiConnections();
+    expect([direct(), openCode()]).toEqual([undefined, undefined]);
+  });
+
+  it("binds the exact approved key and model for Chat and CLI without registering an OpenCode provider or starting a proxy", async () => {
+    const fake = makeFakeVault();
+    const revision = "2026-12-29T00:00:00.000Z";
+    const model = "vendor/claude-opus-4.5";
+    const row = makeConnection({
+      harnesses: ["claude", "codex", "copilot"], baseUrl: "https://openrouter.ai/api/v1", headers: [],
+      models: [model, "vendor/other"], modelsByHarness: { codex: [model], claude: [model] },
+    });
+    fake.put(row, revision);
+    let separate = false;
+    configureOpenCodeApiConnections({
+      getAccountVault: () => fake.vault, getAccountUserId: () => "owner", getMachineKey: () => "machine-a",
+      isCloud: () => false, isKeptSeparate: () => separate,
+    });
+    const pick = (provider: "claude" | "codex" | "copilot", selected = model) => ({
+      provider, model: selected, presetId: encodeConnectionRoute({ harness: provider, id: row.id, revision, model: selected }),
+    });
+    const dry = { writeConfig: false };
+    const starter = vi.fn(async () => {});
+    const unregister = registerHarnessProxyStarter(starter);
+    try {
+      for (const provider of ["claude", "codex", "copilot"] as const) {
+        const args = pick(provider);
+        await prepareHarnessLaunch(args);
+        expect(resolveLaunchBrain(args, dry)).toMatchObject({ ...args, status: "ready", route: { kind: "direct" } });
+        expect(JSON.stringify(previewHarnessLaunchPlan(args))).not.toContain(row.key);
+      }
+      expect(starter).not.toHaveBeenCalled();
+      expect(getOpenCodeApiConnectionProviders()).toEqual({});
+      expect(resolveTrackedCliPreset("claude", pick("claude"), dry)?.preset?.env).toMatchObject({
+        ANTHROPIC_BASE_URL: "https://openrouter.ai/api", ANTHROPIC_AUTH_TOKEN: row.key,
+        ANTHROPIC_API_KEY: "", ANTHROPIC_MODEL: model, CLAUDE_CODE_SUBAGENT_MODEL: model,
+      });
+      const codex = pick("codex");
+      expect(resolveTrackedCliPreset("codex", codex, dry)?.preset?.env).toMatchObject({ ADE_PRESET_API_KEY: row.key });
+      expect(resolveLaunchBrain(pick("copilot"), dry)).toMatchObject({
+        env: { COPILOT_PROVIDER_BASE_URL: row.baseUrl, COPILOT_PROVIDER_API_KEY: row.key, COPILOT_PROVIDER_WIRE_MODEL: model },
+      });
+      expect(() => resolveTrackedCliPreset("copilot", pick("copilot"), dry)).toThrow(/chat/);
+      expect(() => resolveTrackedCliPreset("claude", codex, dry)).toThrow();
+      for (const harness of ["claude", "codex"] as const) {
+        const excluded = pick(harness, "vendor/other");
+        expect(scopedApiConnectionForLaunch({ harness, id: row.id, revision, model: excluded.model })).toBeNull();
+        expect(() => resolveTrackedCliPreset(harness, excluded, dry)).toThrow();
+      }
+      const draft = { ...codex };
+      const pending = prepareHarnessLaunch(draft);
+      Object.assign(draft, pick("claude"));
+      await expect(pending).rejects.toThrow();
+      for (const mismatch of [{ model: "other" }, { credentialId: "default" }, { instanceId: "other" }, { presetId: codex.presetId + "=" }]) {
+        expect(() => resolveTrackedCliPreset("codex", { ...codex, ...mismatch }, dry)).toThrow();
+      }
+      separate = true;
+      expect(() => resolveTrackedCliPreset("codex", codex, dry)).toThrow();
+      separate = false;
+      fake.syncSpy.mockRejectedValueOnce(new Error("offline"));
+      await expect(prepareHarnessLaunch(codex)).rejects.toThrow();
+      expect(() => resolveTrackedCliPreset("codex", codex, dry)).toThrow();
+      await prepareHarnessLaunch(codex);
+      fake.put({ ...row, key: "replacement" }, "2026-12-29T00:00:01.000Z");
+      await expect(prepareHarnessLaunch(codex)).rejects.toThrow();
+      expect(() => resolveTrackedCliPreset("codex", codex, dry)).toThrow();
+    } finally {
+      unregister();
+    }
+  });
+
+  it("marks direct transcript homes without storing a payer or letting a damaged marker fall back to native login", async () => {
+    const fake = makeFakeVault();
+    const row = makeConnection({
+      baseUrl: "https://openrouter.ai/api/v1", headers: [], harnesses: ["claude", "codex"],
+    });
+    fake.put(row, "approved");
+    configureOpenCodeApiConnections({
+      getAccountVault: () => fake.vault, getAccountUserId: () => "owner", getMachineKey: () => "machine-a", isCloud: () => false,
+    });
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-direct-home-"));
+    try {
+      for (const provider of ["claude", "codex"] as const) {
+        const model = row.models[0]!;
+        const presetId = encodeConnectionRoute({ harness: provider, id: row.id, revision: "approved", model });
+        const args = { provider, presetId, model };
+        await prepareHarnessLaunch(args);
+        const preview = resolveLaunchBrain(args, { adeHome, writeConfig: false });
+        if (preview?.status !== "ready") throw new Error("Expected a direct plan");
+        const home = preview.env[provider === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"]!;
+        const marker = path.join(home, CLI_CONNECTION_MARKER);
+        expect(fs.existsSync(home)).toBe(false);
+        expect(resolveLaunchBrain(args, { adeHome })?.status).toBe("ready");
+        expect(fs.readFileSync(marker, "utf8")).toBe("");
+        expect(resolveTrackedCliPreset(provider, args, { adeHome })?.model).toBe(model);
+        fs.writeFileSync(marker, "damaged");
+        expect(() => resolveTrackedCliPreset(provider, args, { adeHome })).toThrow();
+        expect(fs.readFileSync(marker, "utf8")).toBe("damaged");
+      }
+    } finally {
+      fs.rmSync(adeHome, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["azure-chat", "completions", "openai-chat"],
+    ["azure-responses", "responses", "openai-responses"],
+  ] as const)("pins Copilot Chat to the Azure v1 deployment for %s", async (format, wireApi, protocol) => {
+    const fake = makeFakeVault();
+    const origin = "https://my-resource.openai.azure.com";
+    const model = "Team-Deployment-01";
+    const row = makeConnection({ format, baseUrl: origin + "/openai/v1", headers: [], harnesses: ["copilot"], models: [model] });
+    configureOpenCodeApiConnections({
+      getAccountVault: () => fake.vault, getAccountUserId: () => "owner", getMachineKey: () => "machine-a", isCloud: () => false,
+    });
+    const pick = (revision: string) => ({
+      provider: "copilot", model, presetId: encodeConnectionRoute({ harness: "copilot", id: row.id, revision, model }),
+    });
+    fake.put(row, "approved");
+    const args = pick("approved");
+    await prepareHarnessLaunch(args);
+    const plan = resolveLaunchBrain(args, { writeConfig: false });
+    expect(plan).toMatchObject({ status: "ready", model, route: { kind: "direct", protocol, baseUrl: row.baseUrl } });
+    expect(plan?.status === "ready" && plan.env).toEqual({
+      COPILOT_PROVIDER_TYPE: "azure", COPILOT_PROVIDER_BASE_URL: origin, COPILOT_PROVIDER_API_KEY: row.key,
+      COPILOT_PROVIDER_WIRE_API: wireApi, COPILOT_PROVIDER_WIRE_MODEL: model, COPILOT_MODEL: model,
+    });
+    expect(() => resolveTrackedCliPreset("copilot", args, { writeConfig: false })).toThrow(/chat/i);
+    fake.put({ ...row, headers: [{ name: "X-Tenant", value: "fixture" }] }, "headers");
+    await expect(prepareHarnessLaunch(pick("headers"))).rejects.toThrow();
+    fake.put({ ...row, baseUrl: origin + "/tenant/openai/v1" }, "other");
+    await expect(prepareHarnessLaunch(pick("other"))).rejects.toThrow();
+  });
+
+  it("refuses a replacement that arrived between listing the approved revision and reading its secret", async () => {
+    const fake = makeFakeVault();
+    const row = makeConnection({ format: "responses", headers: [], harnesses: ["codex"] });
+    fake.put(row, "first");
+    fake.getSpy.mockImplementationOnce(async () => {
+      const replacement = { ...row, key: "replacement" };
+      fake.put(replacement, "second");
+      return { ok: true as const, value: JSON.stringify(replacement) };
+    });
+    configureOpenCodeApiConnections({
+      getAccountVault: () => fake.vault, getAccountUserId: () => "owner", getMachineKey: () => null, isCloud: () => true,
+    });
+    const presetId = encodeConnectionRoute({ harness: "codex", id: row.id, model: row.models[0]!, revision: "first" });
+    await expect(prepareHarnessLaunch({ provider: "codex", presetId })).rejects.toThrow();
+    expect(() => resolveTrackedCliPreset("codex", { presetId }, { writeConfig: false })).toThrow();
+  });
+
+  it("withdraws the generic provider when the same key is explicitly assigned to a paid Console channel", async () => {
+    const fake = makeFakeVault();
+    const model = "opencode/opencode-go/glm-5.4";
+    const row = makeConnection({
+      baseUrl: OPEN_CODE_CONSOLE_BASE_URL, headers: [], harnesses: ["opencode"], models: [model],
+    });
+    configureOpenCodeApiConnections({
+      getAccountVault: () => fake.vault, getAccountUserId: () => "owner", isCloud: () => true,
+    });
+    const providerID = openCodeApiConnectionProviderId(row.id);
+    const choice = { id: `api:${row.id}`, source: "opencode-go", keyVersion: "chosen" } as const;
+    const selection = { harness: "opencode", model, openCodeSelection: choice, connectionKeyVersion: "chosen" } as const;
+    // A matching address and model alone must never activate a paid channel.
+    fake.put(row, "ordinary");
+    await syncOpenCodeApiConnections({ pullVault: true });
+    expect(getOpenCodeApiConnectionProviders()[providerID]).toBeDefined();
+    expect(scopedApiConnectionForLaunch({
+      ...selection, openCodeSelection: { ...choice, keyVersion: "ordinary" }, connectionKeyVersion: "ordinary",
+    })).toBeNull();
+
+    fake.put({ ...row, openCodeConsole: true }, "chosen");
+    await syncOpenCodeApiConnections({ pullVault: true });
+    expect(getOpenCodeApiConnectionProviders()).toEqual({});
+    expect(getOpenCodeApiConnectionBaseUrl(providerID)).toBeNull();
+    expect(scopedApiConnectionForLaunch(selection)?.key).toBe(row.key);
+    expect(scopedApiConnectionForLaunch({ ...selection, connectionKeyVersion: "ordinary" })).toBeNull();
+    expect(scopedApiConnectionForLaunch({ ...selection, openCodeSelection: { ...choice, source: "opencode" } })).toBeNull();
+    expect(scopedApiConnectionForLaunch({ harness: "copilot", id: row.id, revision: "chosen", model })).toBeNull();
+  });
+
   it("routes all 8 API formats to the exact pinned OpenCode 2.6.7 provider adapters", () => {
     const cases: Array<{
       format: ApiFormat;

@@ -15,6 +15,10 @@
  * popover's `UsageAccountRow` (email, pace pill, reset credit, meters), so the
  * two surfaces draw one account the same way.
  *
+ * On a provider's page each account, key and saved API connection has a switch
+ * for new chats. Off never moves the default: new chats stop until the person
+ * picks another one.
+ *
  * With `where` (the provider page), each card also names the computers its
  * account is on, and the accounts that are only on other computers follow.
  * "Add account" then asks which computer the sign-in runs on.
@@ -34,13 +38,14 @@ import { usePrefersReducedMotion } from "../../../../hooks/usePrefersReducedMoti
 import {
   countProviderLogins,
   isBaseProviderInstance,
+  providerAccountDisplayName,
   providerAccountName,
   providerInstanceHasAccount,
   type ProviderInstance,
   type ProviderInstanceProvider,
+  type ProviderInstanceSettings,
 } from "../../../../../shared/types/providerInstances";
 import { accountLimitRow, accountSignedOut, providerInstanceUsesOutsideLogin } from "./accountPresentation";
-import { AccountRouting } from "./ComputerAccountSettings";
 import { AccountCard, type CardState, type ClaudeAccountSettingPatch, type RowMenuAction } from "./AccountCard";
 import { useAccountSignInSheet } from "../AccountSignInSheet";
 import { announceProviderAccounts, pinnedProviderInstances, useProviderInstances } from "./useProviderInstances";
@@ -62,7 +67,12 @@ import { useAccountProviderKeys, useKeyPlace, type ProviderKeyState } from "../k
 import type { MachineFirstSettingsProvider } from "../providerPageModel";
 import { signInMachineWords } from "../signInSheetParts";
 import { AddApiKeyButton, ApiKeyAccountCard, ApiKeySuggestionCard, EnvironmentKeyCard, ExtraKeyCards, useApiKeySheet, useKeySuggestion } from "./ApiKeyAccountCard";
+import { ACCOUNT_SOURCE, accountConnectionId, KEY_SOURCE_LABEL, keyConnectionId } from "./connectionChoices";
+import { ConnectionDefaults, ConnectionOffNote, ConnectionSwitch, type ConnectionSource } from "./connectionParts";
+import { ConnectionProblems, ConnectionRows, DefaultMismatch } from "./ConnectionRows";
 import { keyChoice, outsideLogins, SMART_BALANCE_BLOCKS_KEY } from "./keyChoice";
+import { useHarnessConnections } from "./useHarnessConnections";
+import type { ConnectionId, ConnectionSelection } from "../../../../../shared/connectionPreferences";
 
 /**
  * An account in a sentence: its email, or "this account" when it has none.
@@ -225,10 +235,18 @@ function ProviderAccountsView({
   // quota, so it does not count in the header.
   const cards = machineFirst ? instances.filter(hasAccountCard) : instances;
   const loginCount = countProviderLogins(machineFirst ? cards.filter(providerInstanceHasAccount) : cards);
-  const shown = routingSwitchesShown(provider, instances, settings);
+  const shown = routingSwitchesShown(provider, machineFirst ? cards.filter(providerInstanceHasAccount) : instances, settings);
+  const smartBalanceActive = provider !== "codex" && settings.smartBalance;
+  const connections = useHarnessConnections({
+    harness: provider, machineKey: machineKeys?.place.whereKey ?? null, placeName: signInMachineWords(isThisMachine, machineName),
+  });
+  // Set: new chats start on a saved API connection, whatever this computer's own registry says.
+  const apiDefault = machineFirst ? connections.apiDefault : null;
+  const savedDefault = machineFirst ? connections.savedDefault : null;
   const choice = machineKeys ? keyChoice(provider, instances, settings, machineKeys) : null;
-  const keyInUse = choice?.inUse === true;
-  const cloudKeyStartsChats = inCloudLane && keyInUse;
+  const keyInUse = choice?.inUse === true && !apiDefault;
+  const keyStopped = choice?.stopped === true && !apiDefault;
+  const cloudKeyStartsChats = inCloudLane && (keyInUse || apiDefault !== null);
   const outside = machineFirst ? outsideLogins(instances).filter((instance) => !hasAccountCard(instance)) : [];
   // The environment's keys by name; a login the registry found and the key list did not stands for itself.
   const environmentKeys = machineKeys?.environment ?? [];
@@ -302,16 +320,18 @@ function ProviderAccountsView({
   }, [highlighted]);
 
   const run = useCallback(
-    async (work: () => Promise<unknown>) => {
+    async (work: () => Promise<unknown>): Promise<boolean> => {
       setActionError(null);
       try {
         await work();
         await reload();
         announce();
+        return true;
       } catch (err) {
         // The store is the authority on what is allowed, so its sentence is
         // shown verbatim rather than replaced with a guess about why.
         setActionError(providerActionMessage(err, "That account change did not go through."));
+        return false;
       }
     },
     [announce, reload],
@@ -401,34 +421,59 @@ function ProviderAccountsView({
   }, [instances, provider, snapshot]);
 
   /**
+   * The computer's registry has the default already, and an older DAEX reads
+   * only that. The account's choice follows, so every picker shows the same
+   * one. A cloud computer's accounts are its own: nothing to share.
+   */
+  const shareDefault = async (selection: ConnectionSelection) => {
+    if (!machineFirst || inCloudLane || !connections.signedIn) return;
+    if (connections.lockedReason || !(await connections.makeDefault(selection))) {
+      setActionError("The computer saved this default, but your DAEX account didn’t. Check the default before starting a new chat.");
+      connections.refresh();
+    }
+  };
+
+  /**
    * Picking an account means "use this one": it turns smart balance off when
    * it was on, then makes the account the one new chats start on.
    */
-  const selectAccount = useCallback(
-    async (instance: ProviderInstance) => {
-      const api = pinnedProviderInstances(pinRef.current);
-      if (!api) return;
-      const smartBalanceActive = provider !== "codex" && settings.smartBalance;
-      // Choosing the default account again also turns off "use the API key".
-      const change = !instance.isDefault || settings.preferApiKey === true;
-      if (!smartBalanceActive && !change) return;
-      if (smartBalanceActive && !(await saveSettings({ smartBalance: false }))) return;
-      if (change) await run(() => api.setDefault({ id: instance.id }));
-    },
-    [provider, run, saveSettings, settings.preferApiKey, settings.smartBalance],
-  );
+  const selectAccount = async (instance: ProviderInstance) => {
+    const api = pinnedProviderInstances(pinRef.current);
+    if (!api) return;
+    // Choosing the default account again also turns off "use the API key".
+    const change = !instance.isDefault || settings.preferApiKey === true;
+    if (!smartBalanceActive && !change && (!savedDefault || savedDefault.id === accountConnectionId(instance.id))) return;
+    if (smartBalanceActive && !(await saveSettings({ smartBalance: false }))) return;
+    if (change && !(await run(() => api.setDefault({ id: instance.id })))) return;
+    await shareDefault({ source: ACCOUNT_SOURCE[provider].id, id: accountConnectionId(instance.id) });
+  };
+
+  /** Smart balance picks among the accounts, so no saved connection stays the default. */
+  const saveRouting = async (patch: Partial<ProviderInstanceSettings>): Promise<boolean> => {
+    const saved = await saveSettings(patch);
+    // Second, so a failure can't leave new chats on an account nobody chose.
+    if (saved && patch.smartBalance && savedDefault && !inCloudLane) await connections.clearDefault(savedDefault.source);
+    return saved;
+  };
 
   const [choosingKey, setChoosingKey] = useState(false);
   /** New chats use the API key. */
   const selectKey = async () => {
     const api = pinnedProviderInstances(pinRef.current);
     if (!api) return;
+    // The version the person sees now: a key replaced while this saves is not the one they chose.
+    const keyVersion = machineKeys?.storedKeyVersion;
+    if (machineFirst && connections.signedIn && !keyVersion) {
+      setActionError("Update DAEX on this computer and save the key again to confirm its version.");
+      return;
+    }
     setChoosingKey(true);
-    await run(async () => {
+    const saved = await run(async () => {
       const next = await api.setSettings({ provider, settings: { preferApiKey: true } });
       // An older host accepts a setting it does not know and saves nothing.
       if (next.preferApiKey !== true) throw new Error(`Update ${BRAND.NAME} on ${isThisMachine ? "this computer" : machineName} to use an API key for new chats.`);
     });
+    if (saved && machineKeys) await shareDefault({ source: machineKeys.spec.store, id: keyConnectionId(machineKeys.spec.store), ...(keyVersion ? { keyVersion } : {}) });
     setChoosingKey(false);
   };
 
@@ -572,7 +617,7 @@ function ProviderAccountsView({
   const keyHere = machineKeys?.saved?.here === true;
   // Detection on a Cloud computer says nothing about billing consent.
   const outsideInUse = (instance: ProviderInstance) =>
-    !(inCloudLane && instance.apiKeyLogin) && instance.isDefault && !keyInUse && !choice?.stopped && !choice?.smartBalance;
+    !(inCloudLane && instance.apiKeyLogin) && instance.isDefault && !keyInUse && !apiDefault && !keyStopped && !choice?.smartBalance;
   const outsideCount = outside.length + (outside.some((instance) => instance.apiKeyLogin) ? Math.max(0, environmentKeys.length - 1) : environmentKeys.length);
   const keyCount = !machineKeys ? 0
     : outsideCount + machineKeys.extra.length + (keyHere ? 1 : 0);
@@ -584,6 +629,49 @@ function ProviderAccountsView({
   // account: the page's sign-in row would only say it twice while it shows.
   const defaultCard = instances.find((instance) => instance.isDefault);
   const cardSignsIn = Boolean(defaultCard && !providerInstanceHasAccount(defaultCard) && !providerInstanceUsesOutsideLogin(defaultCard));
+
+  // A copy of another account's login is not a choice of its own, and a signed-out one can't take a chat.
+  const choosable = cards.filter((instance) => !instance.sameLoginAs && signedOutById.get(instance.id) !== true);
+  const accountOptions = [...choosable, ...outside.filter((instance) => !(inCloudLane && instance.apiKeyLogin))].map((instance) => {
+    const id = accountConnectionId(instance.id);
+    return {
+      id, off: !connections.enabled(id),
+      label: instance.nickname ?? (providerInstanceHasAccount(instance) ? providerAccountDisplayName(instance)
+        : `${instance.apiKeyLogin ? "API key" : "Login token"} set outside ${BRAND.NAME}`),
+    };
+  });
+  const keyId = machineKeys ? keyConnectionId(machineKeys.spec.store) : null;
+  const storedVersion = machineKeys?.storedKeyVersion ? { keyVersion: machineKeys.storedKeyVersion } : {};
+  const sources: ConnectionSource[] = [{ ...ACCOUNT_SOURCE[provider], options: accountOptions }];
+  // Smart balance never picks a key, so a key is no choice while that is on (its card says so).
+  if (machineKeys && keyId && !inCloudLane && !smartBalanceActive) {
+    if (keyHere && choice?.usable) {
+      sources.push({ id: machineKeys.spec.store, label: KEY_SOURCE_LABEL[machineKeys.spec.store], options: [{ id: keyId, label: machineKeys.saved!.label, off: !connections.enabled(keyId), ...storedVersion }] });
+    }
+    for (const entry of connections.used) {
+      if (entry.problem) continue;
+      const option = { id: entry.id, label: entry.row.name, off: !connections.enabled(entry.id), ...(entry.row.revision ? { keyVersion: entry.row.revision } : {}) };
+      const source = sources.find((row) => row.id === entry.source);
+      if (source) source.options.push(option);
+      else sources.push({ id: entry.source, label: entry.sourceLabel, options: [option] });
+    }
+  }
+  const defaultAccount = accountOptions.find((option) => defaultCard && option.id === accountConnectionId(defaultCard.id));
+  /** What new chats start on. Null while Smart balance picks, or while nothing is chosen. */
+  const currentId: ConnectionId | null = apiDefault ? apiDefault.id
+    : keyInUse ? keyId : smartBalanceActive || keyStopped ? null : defaultAccount?.id ?? null;
+  const conflictingDefault = !inCloudLane && !!savedDefault && savedDefault.id !== currentId;
+  const currentLabel = sources.flatMap((source) => source.options).find((option) => option.id === currentId)?.label
+    ?? (keyInUse ? machineKeys?.saved?.label : null) ?? "The default connection";
+  const defaultOff = machineFirst && currentId !== null && !loading && !connections.enabled(currentId)
+    // The key's own row says so on the page of a cloud computer.
+    && !(inCloudLane && currentId === keyId);
+  const pickDefault = (selection: ConnectionSelection) => {
+    if (selection.id === keyId) return void selectKey();
+    const instance = instances.find((entry) => accountConnectionId(entry.id) === selection.id);
+    if (instance) void selectAccount(instance);
+    else void connections.makeDefault(selection);
+  };
 
   return (
     <>
@@ -616,9 +704,22 @@ function ProviderAccountsView({
           </div>
         ) : null}
 
-        {machineFirst ? !cloudKeyStartsChats && (
-          <AccountRouting provider={provider} accounts={accounts} snapshot={snapshot} inline
-            apiKey={!inCloudLane && keyHere && choice?.usable ? { label: machineKeys!.saved!.label, inUse: keyInUse, onSelect: () => void selectKey() } : null} />
+        {machineFirst ? <ConnectionProblems connections={connections} /> : null}
+        {machineFirst && !inCloudLane && !loading && !machineKeys?.loading && (currentId !== null || smartBalanceActive) ? (
+          <DefaultMismatch connections={connections} currentLabel={smartBalanceActive ? "Smart balance" : currentLabel}
+            current={currentId === null ? null : currentId === keyId ? { source: machineKeys!.spec.store, id: currentId, ...storedVersion } : { source: ACCOUNT_SOURCE[provider].id, id: currentId }}
+            savedLabel={sources.flatMap((source) => source.options).find((option) => option.id === connections.savedDefault?.id)?.label ?? null} />
+        ) : null}
+        {inCloudLane ? (
+          <span className="ade-pv-signcard-note">
+            {`On ${BRAND.CLOUD_NAME}, ${provider === "claude" ? "Claude" : "ChatGPT"} subscriptions run in the CLI only. Chats need an API key. A switch here applies to every cloud computer.`}
+          </span>
+        ) : null}
+        {machineFirst ? !cloudKeyStartsChats && !(loading && !instances.length) && (
+          <ConnectionDefaults connections={connections} sources={sources} current={conflictingDefault ? null : currentId} busy={choosingKey || connections.saving}
+            placeholder={smartBalanceActive ? "Smart balance picks" : "Choose a connection"} onPick={pickDefault}>
+            {shown.smartBalance ? <RoutingSwitches shown={shown} settings={settings} saveSettings={saveRouting} /> : null}
+          </ConnectionDefaults>
         ) : routing && shown.smartBalance ? (
           <div
             style={{
@@ -638,20 +739,35 @@ function ProviderAccountsView({
               <span style={{ marginLeft: "auto", fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>
                 {settings.smartBalance
                   ? "New chats go to the account furthest behind the pace needed to use its weekly room before it resets."
-                  : "New chats use the account marked New chats."}
+                  : "New chats use the default account."}
               </span>
             ) : null}
           </div>
         ) : null}
 
-        {choice?.stopped ? (
+        {defaultOff ? (
+          <Banner layout="inline" model={{
+            id: "provider-default-off", tone: "warning",
+            title: <span data-ph-mask="">{currentLabel} is the default, and it is off for new chats.</span>,
+            ariaLabel: "The default connection is off for new chats",
+            detail: "New chats wait until you turn it on or choose another default.",
+            actions: connections.lockedReason ? [] : [{ label: "Turn it on", variant: "secondary", busy: connections.saving, onClick: () => void connections.setEnabled(currentId, true) }],
+          }} />
+        ) : null}
+        {machineFirst && smartBalanceActive && !apiDefault && choosable.length > 0 && choosable.every((instance) => !connections.enabled(accountConnectionId(instance.id))) ? (
+          <Banner layout="inline" model={{
+            id: "provider-balance-all-off", tone: "warning", title: "Smart balance has no account to pick.",
+            detail: "Every account here is off for new chats. Turn one on, or choose another default.",
+          }} />
+        ) : null}
+        {keyStopped ? (
           <Banner layout="inline" model={{
             id: "provider-chosen-key-missing",
             tone: "warning",
-            title: choice.rejected
+            title: choice?.rejected
               ? "New chats are set to use an API key that was rejected."
               : "New chats are set to use an API key that isn't on this computer.",
-            detail: choice.rejected ? "Test or replace the key, or choose an account below." : "Choose an account below, or add the key.",
+            detail: choice?.rejected ? "Test or replace the key, or choose an account below." : "Choose an account below, or add the key.",
           }} />
         ) : null}
         {machineKeys?.error ? (
@@ -693,11 +809,13 @@ function ProviderAccountsView({
                 ? { kind: "copy" }
                 : { kind: "ok" };
             const usable = state.kind === "ok";
-            const badge = !usable || cloudKeyStartsChats
+            const connectionId = accountConnectionId(instance.id);
+            const off = machineFirst && !connections.enabled(connectionId);
+            const badge = !usable || cloudKeyStartsChats || apiDefault || conflictingDefault
               ? null
               : settings.smartBalance && shown.smartBalance
-                ? (nextPickId === instance.id ? "Next chat" : null)
-                : instance.isDefault && !keyInUse && !choice?.stopped ? "New chats" : null;
+                ? (nextPickId === instance.id && !off ? "Next chat" : null)
+                : instance.isDefault && !keyInUse && !keyStopped ? (off ? "Default is off" : "Default") : null;
             const replaced = replacedNoticeIds.has(instance.id) ? instance.replacedAccount : undefined;
             const replacedNote = replaced ? (
               <Banner
@@ -739,8 +857,12 @@ function ProviderAccountsView({
                 pin={pin}
                 state={state}
                 badge={badge}
-                selectable={usable && !cloudKeyStartsChats && ((provider !== "codex" && settings.smartBalance)
-                  || !instance.isDefault || (machineFirst && !inCloudLane && settings.preferApiKey === true))}
+                badgeTone={off ? "warning" : "accent"}
+                off={off}
+                control={machineFirst && state.kind !== "copy" ? <ConnectionSwitch connections={connections} id={connectionId} name={instance.nickname ?? providerAccountName(instance)} /> : null}
+                offNote={off ? <ConnectionOffNote connections={connections} id={connectionId} /> : null}
+                selectable={usable && !cloudKeyStartsChats && (smartBalanceActive || conflictingDefault
+                  || !instance.isDefault || (machineFirst && !inCloudLane && (settings.preferApiKey === true || apiDefault !== null)))}
                 nowMs={nowMs}
                 reducedMotion={reducedMotion}
                 onSelect={() => void selectAccount(instance)}
@@ -775,29 +897,41 @@ function ProviderAccountsView({
 
         {machineKeys && (keyCount || suggestion.shown) ? (
           <div className="ade-pv-signcards">
-            <ApiKeyAccountCard keys={machineKeys} inUse={keyInUse} busy={choosingKey}
+            <ApiKeyAccountCard keys={machineKeys} connections={connections} inUse={keyInUse} busy={choosingKey}
               blockedReason={choice?.smartBalance ? SMART_BALANCE_BLOCKS_KEY : null}
               onSelect={() => void selectKey()} onManage={keySheet.open} onReplace={keySheet.replace} />
             {outside.map((instance) => {
               const row = instance.apiKeyLogin ? environmentKeys[0] : undefined;
-              const inUse = outsideInUse(instance);
+              const inUse = !conflictingDefault && outsideInUse(instance);
+              const connectionId = accountConnectionId(instance.id);
+              const name = instance.environmentLogin ? `${providerLabel} login token` : machineKeys.spec.name;
               return (
                 <EnvironmentKeyCard key={instance.id} inUse={inUse} detectedOnCloud={inCloudLane && instance.apiKeyLogin}
-                  name={instance.environmentLogin ? `${providerLabel} login token` : machineKeys.spec.name}
+                  off={!connections.enabled(connectionId)}
+                  control={<ConnectionSwitch connections={connections} id={connectionId} name={name} />}
+                  note={<ConnectionOffNote connections={connections} id={connectionId} />}
+                  name={name}
                   envVar={instance.environmentLogin ? "CLAUDE_CODE_OAUTH_TOKEN" : row?.envVar ?? null}
                   tail={row?.maskedTail ?? null}
-                  onSelect={instance.isDefault && !settings.preferApiKey && !choice?.smartBalance ? null : () => void selectAccount(instance)}
+                  onSelect={instance.isDefault && !settings.preferApiKey && !choice?.smartBalance && !apiDefault ? null : () => void selectAccount(instance)}
                   blockedReason={choice?.smartBalance ? "Turn off Smart balance to use this login for new chats." : null} />
               );
             })}
             {environmentKeys.slice(outside.some((instance) => instance.apiKeyLogin) ? 1 : 0).map((row) => (
               <EnvironmentKeyCard key={`${row.source}:${row.credentialId}:${row.envVar ?? ""}`} name={machineKeys.spec.name} envVar={row.envVar ?? null} tail={row.maskedTail ?? null} inUse={false} detectedOnCloud={inCloudLane} />
             ))}
-            <ExtraKeyCards keys={machineKeys} placeName={signInMachineWords(isThisMachine, machineName)} onChanged={onSignInChanged} />
+            <ExtraKeyCards keys={machineKeys} connections={connections} placeName={signInMachineWords(isThisMachine, machineName)} onChanged={onSignInChanged} />
             {suggestion.shown ? (
               <ApiKeySuggestionCard keys={machineKeys} onDismiss={suggestion.dismiss} placeName={signInMachineWords(isThisMachine, machineName)}
                 onManage={keySheet.open} onAdded={onSignInChanged} />
             ) : null}
+          </div>
+        ) : null}
+        {/* DAEX Cloud's saved connections are at the top of its tab, for every cloud computer at once. */}
+        {machineFirst && !inCloudLane ? (
+          <div className="ade-pv-signcards">
+            <ConnectionRows connections={connections}
+              defaultBlockedReason={smartBalanceActive ? "Turn off Smart balance to make this the default for new chats." : null} />
           </div>
         ) : null}
         {settings.ownLoginRemoved ? (

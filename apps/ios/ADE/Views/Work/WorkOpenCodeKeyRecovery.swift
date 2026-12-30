@@ -209,7 +209,8 @@ struct WorkOpenCodeKeySheet: View {
   @State private var problem: String?
   /// The computer answered that only a new chat can go on.
   @State private var mustFork = false
-  @State private var showsApiKeys = false
+  private enum KeyDestination: Hashable { case connect, manage }
+  @State private var keyDestination: KeyDestination?
 
   private var fork: Bool { need == .fork || mustFork }
   private var isGo: Bool { recovery.source == "opencode-go" }
@@ -269,8 +270,8 @@ struct WorkOpenCodeKeySheet: View {
           Button("Not now") { dismiss() }.disabled(busy)
         }
       }
-      .navigationDestination(isPresented: $showsApiKeys) {
-        SettingsApiKeysPage(syncService: actions.syncService)
+      .navigationDestination(item: $keyDestination) { destination in
+        SettingsApiKeysPage(syncService: actions.syncService, preset: destination == .connect ? .openCodeConsole : nil)
       }
     }
     // Keep the key suffix and Manage keys above the fixed confirmation button.
@@ -283,8 +284,8 @@ struct WorkOpenCodeKeySheet: View {
       let answer = await actions.read()
       if !Task.isCancelled { read = answer }
     }
-    .onChange(of: showsApiKeys) { _, shown in
-      if !shown { reload() }
+    .onChange(of: keyDestination) { _, destination in
+      if destination == nil { reload() }
     }
     // The computer reported a new state, so an older answer is about something that is gone.
     .onChange(of: recovery) {
@@ -312,7 +313,9 @@ struct WorkOpenCodeKeySheet: View {
       note("\(Brand.name) couldn't find \(machineName) in your account.", action: "Try again", perform: reload)
     case .ready(let choices):
       if let empty = choices.empty {
-        note(emptyText(empty), action: empty == .noKey ? "Connect OpenCode" : "Manage keys", main: true) { showsApiKeys = true }
+        note(emptyText(empty), action: empty == .noKey ? "Connect OpenCode" : "Manage keys", main: true) {
+          keyDestination = empty == .noKey ? .connect : .manage
+        }
       } else {
         VStack(alignment: .leading, spacing: 4) {
           ADESettingsRows {
@@ -324,7 +327,7 @@ struct WorkOpenCodeKeySheet: View {
               .foregroundStyle(ADEColor.textSecondary)
               .padding(.top, 8)
           }
-          Button("Manage keys") { showsApiKeys = true }
+          Button("Manage keys") { keyDestination = .manage }
             .font(.subheadline)
             .tint(ADEColor.accent)
             .frame(minHeight: 44)

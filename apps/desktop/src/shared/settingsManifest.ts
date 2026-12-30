@@ -1469,8 +1469,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   // ── Agents & Models ──────────────────────────────────────────────────────
   {
     id: "agents.api-connections",
-    label: "API connections",
-    keywords: ["connect api provider", "openai-compatible", "openai compatible", "custom provider", "base url", "endpoint",
+    label: "API keys",
+    keywords: ["api connections", "connect api provider", "openai-compatible", "openai compatible", "custom provider", "base url", "endpoint",
       "api key", "byok", "gemini", "anthropic", "azure openai", "ollama", "lm studio", "chat completions", "responses", "opencode"],
     tab: "agents",
     anchor: "api-connections",

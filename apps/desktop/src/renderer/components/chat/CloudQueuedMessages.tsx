@@ -3,6 +3,7 @@ import type { CloudChatQueuedMessage } from "../../../../../account-directory/sr
 import type { AgentChatEvent, AgentChatEventEnvelope } from "../../../shared/types/chat";
 import { Banner } from "../ui/notice";
 import { BRAND } from "../../../shared/brand";
+import { modelMentionPreview } from "./composerModelChip";
 
 const FAILED_FALLBACK = `${BRAND.NAME} couldn't send this message.`;
 
@@ -162,16 +163,19 @@ export function CloudQueuedMessages({
         report: false,
         extra: (
           <ul className="mt-1 flex flex-col gap-1.5" aria-label="Messages that didn't send">
-            {failed.map((message) => (
-              <li key={message.messageId} className="flex flex-col gap-0.5 text-[12px]">
-                <div className="flex items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate" title={message.text}>{message.text}</span>
-                  <button type="button" className={ROW_BUTTON} onClick={() => onPutBack(message)}>Put back</button>
-                  <button type="button" className={ROW_BUTTON} onClick={() => onDismiss(message.messageId)}>Dismiss</button>
-                </div>
-                <span className="opacity-80">{message.error?.trim() || FAILED_FALLBACK}</span>
-              </li>
-            ))}
+            {failed.map((message) => {
+              const preview = modelMentionPreview(message.text).text;
+              return (
+                <li key={message.messageId} className="flex flex-col gap-0.5 text-[12px]">
+                  <div className="flex items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate" title={preview}>{preview}</span>
+                    <button type="button" className={ROW_BUTTON} onClick={() => onPutBack(message)}>Put back</button>
+                    <button type="button" className={ROW_BUTTON} onClick={() => onDismiss(message.messageId)}>Dismiss</button>
+                  </div>
+                  <span className="opacity-80">{message.error?.trim() || FAILED_FALLBACK}</span>
+                </li>
+              );
+            })}
           </ul>
         ),
       }}

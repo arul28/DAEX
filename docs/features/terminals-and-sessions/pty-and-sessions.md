@@ -42,6 +42,19 @@ PTY has a `PtyEntry` in the `ptys` map. Tracked PTYs also mirror output into an
 exit, resize and every `terminal.preview`), so the phone and `daex terminal
 preview` get a real buffer.
 
+### Tracked CLI connections
+
+`chat/trackedCliSelection.ts` validates the [selected route](../chat/agent-routing.md#api-connections)
+before launch. A tool download or server start can take long enough for
+a key or switch to change. Check eligibility again before spawning. Keep
+the model and non-secret connection reference in `resumeMetadata` and
+`resumeMetadata.launch`. When both copies exist they must agree.
+
+Resume and **Recently deleted → Reopen** recheck scope and revision.
+A failed resume of a pinned connection stops. Falling back to a fresh CLI
+could bill the current default. A fork is a new session and must also pass
+the new-session switches.
+
 ### Create flow (`create(args)`)
 
 1. Resolve the lane cwd with `resolveLaneLaunchContext`; a path outside the lane is refused.

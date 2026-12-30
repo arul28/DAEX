@@ -241,6 +241,20 @@ sync.authorizeSshPairing
 - `sync.connectToBrain`, `sync.disconnectFromBrain` and `sync.transferBrainToLocal` are legacy wire names; prose says runtime connection, disconnection and sync authority transfer.
 - `sync.disconnectFromBrain` needs the project (`params.projectId`, or the `params.projectRoot` of a registered project), disconnects only that one, never falls back to another, and refuses a project that is not loaded.
 
+### Selecting a connection
+
+`daex harness routes --provider codex --text` lists sources for `--via`.
+`daex harness providers --text` lists named presets for `--custom-provider`.
+Use at most one of those flags or `--credential`, which takes a stored
+credential ID. To select a connection by its **Providers → API keys**
+display name, use the model picker.
+
+The `start_cli_session` RPC accepts a [direct connection](../../docs/features/chat/agent-routing.md#api-connections)
+in `presetId` for Claude Code or Codex. Its agent and raw model must match.
+The legacy `spawn_agent` uses the machine’s own sign-in and rejects connection
+selectors. See [tracked CLI connections](../../docs/features/terminals-and-sessions/pty-and-sessions.md#tracked-cli-connections)
+for resume behavior.
+
 ## Credentials
 
 `src/services/credentials/credentialStore.ts` owns the store under `~/.ade/secrets/`:

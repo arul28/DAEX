@@ -46,6 +46,7 @@ import { isNativeSubagentCopy, type CloudSavedChatRow } from "../../../shared/cl
 import {
   buildModelMentionDetail,
   parseModelMentions,
+  type ModelMention,
   type ModelMentionModelInfo,
 } from "../../../shared/modelMentions";
 import {
@@ -53,7 +54,11 @@ import {
   CLOUD_MENTION_MAX_PER_MESSAGE,
   parseCloudMentions,
 } from "../../../shared/cloudMentions";
-import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
+import { decodeMentionConnection, isMentionConnection } from "../../../shared/mentionConnection";
+import { isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../shared/connectionRoute";
+import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
+import { adeCloudComputerOs, isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { assertNewSessionConnection } from "./sessionConnectionAdmission";
 import type {
   ChatMentionDetail,
   ChatMentionKind,
@@ -167,8 +172,8 @@ export type ChatMentionServiceDeps = {
    */
   onMentionsExpanded?: ((event: { sessionId: string | null }) => void) | null;
   /**
-   * Optional: look up a model for an `@model:` chip. Absent means model chips
-   * expand as unavailable, which tells the agent to ask instead of guess.
+   * Optional catalog metadata for an `@model:` chip. An unbound chip
+   * needs a catalog match. Saved API connections can name other models.
    */
   describeModel?: ((modelId: string) => ModelMentionModelInfo | null) | null;
   /**
@@ -1406,7 +1411,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
   const expandChatMentionsForSend = async (text: string): Promise<string> => {
     const userText = maskBrowserTabMentions(text);
     const targets = collectChatMentionTargets(userText);
-    const modelBlocks = renderModelMentionBlocks(userText);
+    const modelBlocks = await renderModelMentionBlocks(userText);
     const cloudBlocks = renderCloudMentionBlocks(userText);
     if (!targets.length && !modelBlocks.length && !cloudBlocks.length) return text;
     const { details, reasons } = await resolveDetailsWithReasons(targets);
@@ -1434,23 +1439,54 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     return out;
   };
 
-  /** One block per distinct model chip. Needs no roster, only the model catalog. */
-  const renderModelMentionBlocks = (text: string): string[] => {
+  const connectionMachineKey = (): string | null => {
+    if (isAdeCloudComputer()) return DAEX_CLOUD_WHERE_KEY;
+    const key = localMachineKey();
+    return key === DAEX_CLOUD_WHERE_KEY ? null : key;
+  };
+
+  /** Bound the whole batch to one lookup window, preserving chip order. */
+  const renderModelMentionBlocks = (text: string): Promise<string[]> => {
     const seen = new Set<string>();
-    const out: string[] = [];
+    const unique: ModelMention[] = [];
     for (const mention of parseModelMentions(text)) {
       if (seen.has(mention.token)) continue;
       seen.add(mention.token);
+      unique.push(mention);
+      if (unique.length >= MODEL_MENTION_MAX_PER_MESSAGE) break;
+    }
+    return Promise.all(unique.map(async mention => {
+      const bound = isMentionConnection(mention.modelId);
       let info: ModelMentionModelInfo | null = null;
       try {
-        info = deps.describeModel?.(mention.modelId) ?? null;
+        const pick = decodeMentionConnection(mention.modelId);
+        if (pick?.harness === "opencode" && isOpenCodeConnectionModel(pick.modelId)) {
+          // The provider registry can be cold or stale. Only a canonical
+          // chip for this computer can ask the scoped store about a model.
+          const saved = savedOpenCodeConnection(pick.modelId, pick.keyVersion);
+          const target = connectionMachineKey();
+          if (saved && pick.id.startsWith("api:") && pick.machineKey === target) {
+            await withTimeout(assertNewSessionConnection({
+              provider: "opencode", mode: "chat", machineKey: target, modelId: saved.modelId,
+              keyVersion: saved.connectionKeyVersion, implicit: false,
+            }), "OpenCode mention check");
+            info = deps.describeModel?.(saved.modelId)
+              ?? { provider: "opencode", displayName: saved.modelId, reasoningTiers: null };
+          }
+        } else if (pick && pick.id.startsWith("api:") && pick.harness !== "opencode") {
+          // A direct key can name a model outside the registry, or reuse a
+          // registry id belonging to a different provider.
+          info = { provider: pick.harness, displayName: pick.modelId, reasoningTiers: [] };
+        } else if (pick || !bound) {
+          info = deps.describeModel?.(pick?.modelId ?? mention.modelId) ?? null;
+        }
       } catch (error) {
-        deps.logger?.warn?.("model mention lookup failed", { modelId: mention.modelId, error });
+        // A rejected connection stays unavailable even if a cached row exists.
+        if (!bound) deps.logger?.warn?.("model mention lookup failed", { modelId: mention.modelId, error });
       }
-      out.push(renderChatMentionBlock(buildModelMentionDetail(mention, info)));
-      if (out.length >= MODEL_MENTION_MAX_PER_MESSAGE) break;
-    }
-    return out;
+      // Recheck the target after the vault read before emitting a command.
+      return renderChatMentionBlock(buildModelMentionDetail(mention, info, bound ? connectionMachineKey() : null));
+    }));
   };
 
   /**

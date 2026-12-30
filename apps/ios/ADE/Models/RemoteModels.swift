@@ -2042,6 +2042,10 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   /// The stored API credential this chat launched from, when the model came
   /// from a provider key rather than a preset. Same additive rule.
   var credentialId: String? = nil
+  /// An exact native OpenCode login or a versioned Console plan, when
+  /// reported by the host. Never infer it from the model or active login.
+  var openCodeSelection: ConnectionSelection? = nil
+  var connectionKeyVersion: String? = nil
   /// Native Pi identity. Older hosts omit these additive fields; the iOS
   /// picker also derives them from the canonical `pi/...` model id.
   var piProfileId: String? = nil
@@ -2245,6 +2249,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.instanceId == rhs.instanceId,
       lhs.presetId == rhs.presetId,
       lhs.credentialId == rhs.credentialId,
+      lhs.openCodeSelection == rhs.openCodeSelection,
+      lhs.connectionKeyVersion == rhs.connectionKeyVersion,
       lhs.piProfileId == rhs.piProfileId,
       lhs.piProviderId == rhs.piProviderId,
       lhs.piModelId == rhs.piModelId,
@@ -2677,6 +2683,58 @@ struct AgentChatModelChange: Equatable {
 }
 
 extension AgentChatSessionSummary {
+  func connectionSelection(in connections: [ApiConnectionItem]) -> ConnectionSelection? {
+    .restored(provider: provider, modelId: modelId ?? model, presetId: presetId,
+              instanceId: instanceId, credentialId: credentialId, connections: connections,
+              openCodeSelection: openCodeSelection, connectionKeyVersion: connectionKeyVersion)
+  }
+
+  /// Check the host's receipt before sending the opener. A direct preset
+  /// carries its own revision. Other paid choices must echo their exact pin.
+  func confirmConnection(
+    _ choice: NewChatConnectionChoice?, requestedPreset: String?, requestedModel: String,
+    requestedProvider: String? = nil, cloudKeyVersion: CloudKeyVersion? = nil
+  ) throws {
+    let mismatch = NSError(domain: "ADE", code: 46, userInfo: [
+      NSLocalizedDescriptionKey: "This computer couldn’t confirm the selected account or key. Check the connection before sending."
+    ])
+    if ConnectionRoute.isConnectionRoute(requestedPreset) {
+      guard let route = ConnectionRoute(presetId: requestedPreset), presetId == requestedPreset,
+            instanceId == nil, credentialId == nil, connectionKeyVersion == nil, openCodeSelection == nil,
+            provider == route.harness.rawValue, route.model.utf8.elementsEqual(requestedModel.utf8),
+            (modelId ?? model).utf8.elementsEqual(route.model.utf8) else { throw mismatch }
+    }
+    if let cloudKeyVersion {
+      guard provider == requestedProvider, provider != "copilot", credentialId == "default", instanceId == nil,
+            presetId == nil, openCodeSelection == nil, connectionKeyVersion == cloudKeyVersion.value,
+            (modelId ?? model).utf8.elementsEqual(requestedModel.utf8) else { throw mismatch }
+    }
+    guard let choice else { return }
+    guard provider == choice.target.harness.rawValue, presetId == requestedPreset,
+          instanceId == nil || credentialId == nil else { throw mismatch }
+    let current = connectionSelection(in: [])
+    if let selected = choice.openCodeSelection {
+      guard openCodeSelection == selected, connectionKeyVersion == selected.keyVersion,
+            current?.matches(selected) == true, (modelId ?? model).utf8.elementsEqual(requestedModel.utf8) else {
+        throw mismatch
+      }
+      return
+    }
+    guard openCodeSelection == nil else { throw mismatch }
+    if choice.selection.id.hasPrefix("api:") || choice.selection.id.hasPrefix("key:") {
+      guard let expected = choice.selection.keyVersion, current?.keyVersion == expected,
+            current?.id == choice.selection.id, instanceId == nil,
+            (modelId ?? model).utf8.elementsEqual(requestedModel.utf8) else { throw mismatch }
+      if choice.selection.id.hasPrefix("key:"), credentialId != "default" { throw mismatch }
+      return
+    }
+    guard connectionKeyVersion == nil, credentialId == nil else { throw mismatch }
+    if current?.id == choice.selection.id { return }
+    // The machine's own login can be omitted on older hosts.
+    guard current == nil, nonEmptyTrimmed(presetId) == nil, nonEmptyTrimmed(credentialId) == nil,
+          nonEmptyTrimmed(instanceId) == nil, choice.selection.id == "account:\(provider)" else { throw mismatch }
+  }
+
   /// Overlay the non-nil mode fields from an incoming `session_meta_updated`
   /// event. Absent fields leave the current value intact so a partial update
   /// (a change touched only one mode) never clears the others.
@@ -4056,6 +4114,12 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
   var provider: String
   var model: String
   var modelId: String?
+  var instanceId: String?
+  var presetId: String?
+  var credentialId: String?
+  var antigravityGoogle: Bool?
+  var openCodeSelection: ConnectionSelection?
+  var connectionKeyVersion: String?
   var sessionProfile: String?
   var reasoningEffort: String?
   var codexFastMode: Bool?
@@ -4114,6 +4178,7 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     case provider
     case model
     case modelId
+    case instanceId, presetId, credentialId, antigravityGoogle, openCodeSelection, connectionKeyVersion
     case sessionProfile
     case reasoningEffort
     case codexFastMode
@@ -4167,6 +4232,12 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     provider = try container.decode(String.self, forKey: .provider)
     model = try container.decode(String.self, forKey: .model)
     modelId = try container.decodeIfPresent(String.self, forKey: .modelId)
+    instanceId = try container.decodeIfPresent(String.self, forKey: .instanceId)
+    presetId = try container.decodeIfPresent(String.self, forKey: .presetId)
+    credentialId = try container.decodeIfPresent(String.self, forKey: .credentialId)
+    antigravityGoogle = try container.decodeIfPresent(Bool.self, forKey: .antigravityGoogle)
+    openCodeSelection = try container.decodeIfPresent(ConnectionSelection.self, forKey: .openCodeSelection)
+    connectionKeyVersion = try container.decodeIfPresent(String.self, forKey: .connectionKeyVersion)
     sessionProfile = try container.decodeIfPresent(String.self, forKey: .sessionProfile)
     reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort)
     codexFastMode = try container.decodeIfPresent(Bool.self, forKey: .codexFastMode)
@@ -4219,6 +4290,12 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     try container.encode(provider, forKey: .provider)
     try container.encode(model, forKey: .model)
     try container.encodeIfPresent(modelId, forKey: .modelId)
+    try container.encodeIfPresent(instanceId, forKey: .instanceId)
+    try container.encodeIfPresent(presetId, forKey: .presetId)
+    try container.encodeIfPresent(credentialId, forKey: .credentialId)
+    try container.encodeIfPresent(antigravityGoogle, forKey: .antigravityGoogle)
+    try container.encodeIfPresent(openCodeSelection, forKey: .openCodeSelection)
+    try container.encodeIfPresent(connectionKeyVersion, forKey: .connectionKeyVersion)
     try container.encodeIfPresent(sessionProfile, forKey: .sessionProfile)
     try container.encodeIfPresent(reasoningEffort, forKey: .reasoningEffort)
     try container.encodeIfPresent(codexFastMode, forKey: .codexFastMode)
@@ -8096,6 +8173,14 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
   var sessionId: String
   var title: String?
   var modelId: String?
+  /// Omitted keeps the route. An explicit JSON null leaves it, even on the
+  /// same model. Synthesized Encodable preserves both states.
+  var presetId: String?? = nil
+  var connection: ChatSessionConnection? = nil
+  var openCodeSelection: ConnectionSelection? = nil
+  var connectionKeyVersion: String? = nil
+  var cloudApiKey: String? = nil
+  var cloudKeyVersion: String? = nil
   var reasoningEffort: String?
   var codexFastMode: Bool?
   var permissionMode: String?
@@ -8119,6 +8204,116 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
   var spawnKind: String?
   var subagentTakeoverPromptShown: Bool?
   var autoContinueAtUsageLimit: Bool?
+
+  var changesConnection: Bool {
+    presetId != nil || connection != nil || cloudApiKey != nil || cloudKeyVersion != nil
+      || openCodeSelection != nil || connectionKeyVersion != nil
+  }
+
+  private var leavesPresetOnly: Bool {
+    guard case .some(nil) = presetId else { return false }
+    return connection == nil && cloudApiKey == nil && cloudKeyVersion == nil
+  }
+
+  /// Existing chats are exempt from the new-chat switches. A payer change
+  /// still needs an unambiguous identity and a live answer from this chat.
+  func validateConnection(isCloud: Bool, target: ConnectionHarness?, currentCloudVersion: CloudKeyVersion?) throws {
+    let invalid = NSError(domain: "ADE", code: 46, userInfo: [
+      NSLocalizedDescriptionKey: "Choose the account or API key and model again before sending."
+    ])
+    if let openCodeSelection {
+      guard presetId == nil, connection == nil, cloudApiKey == nil, cloudKeyVersion == nil,
+            target == nil || target == .opencode,
+            let modelId, openCodeSelection.acceptsOpenCodeModel(modelId),
+            connectionKeyVersion == openCodeSelection.keyVersion else { throw invalid }
+      if let connectionKeyVersion {
+        guard ApiConnectionValidation.isRowRevision(connectionKeyVersion) else { throw invalid }
+      } else if isCloud {
+        throw invalid
+      }
+      return
+    }
+    guard connectionKeyVersion == nil else { throw invalid }
+    if case .some(.some(let presetId)) = presetId {
+      guard nonEmptyTrimmed(presetId) == presetId, connection == nil,
+            cloudApiKey == nil, cloudKeyVersion == nil else { throw invalid }
+      if ConnectionRoute.isConnectionRoute(presetId) {
+        guard let route = ConnectionRoute(presetId: presetId),
+              modelId == nil || modelId?.utf8.elementsEqual(route.model.utf8) == true else { throw invalid }
+      }
+      return
+    }
+    if leavesPresetOnly {
+      if let modelId, nonEmptyTrimmed(modelId) != modelId { throw invalid }
+      return
+    }
+    guard let modelId, nonEmptyTrimmed(modelId) == modelId else { throw invalid }
+    if let connection {
+      guard let target, connection.isValid, cloudApiKey == nil, cloudKeyVersion == nil else { throw invalid }
+      if let revision = connection.keyVersion {
+        guard let native = target.nativeKeyProvider,
+              connection.id == ConnectionSelection.key(native, keyVersion: revision).id,
+              !isCloud || currentCloudVersion?.value == revision else { throw invalid }
+      } else {
+        switch target {
+        case .claude, .codex: guard !isCloud else { throw invalid }
+        case .antigravity, .copilot: guard connection.id == "account:\(target.accountSource)" else { throw invalid }
+        case .opencode: throw invalid
+        }
+      }
+      return
+    }
+    guard isCloud, let cloudApiKey, ["claude", "codex"].contains(cloudApiKey),
+          let version = CloudKeyVersion(cloudKeyVersion), version == currentCloudVersion else { throw invalid }
+  }
+
+  /// Older hosts can ignore unknown arguments and return the unchanged chat.
+  /// Its session id and applied payer must agree before the caller may send.
+  func confirmConnection(in session: AgentChatSession) throws {
+    let mismatch = NSError(domain: "ADE", code: 46, userInfo: [
+      NSLocalizedDescriptionKey: "This computer couldn’t confirm the selected account or key. Your message wasn’t sent."
+    ])
+    guard session.sessionId == sessionId else { throw mismatch }
+    if let openCodeSelection {
+      guard session.provider == "opencode", session.presetId == nil, session.instanceId == nil,
+            session.credentialId == nil, session.antigravityGoogle != true,
+            session.openCodeSelection == openCodeSelection, session.connectionKeyVersion == openCodeSelection.keyVersion,
+            let modelId, session.modelId?.utf8.elementsEqual(modelId.utf8) == true else { throw mismatch }
+      return
+    }
+    guard session.openCodeSelection == nil else { throw mismatch }
+    if case .some(.some(let presetId)) = presetId {
+      guard session.presetId == presetId else { throw mismatch }
+      if let route = ConnectionRoute(presetId: presetId) {
+        guard session.provider == route.harness.rawValue, session.credentialId == nil, session.instanceId == nil,
+              (session.modelId ?? session.model).utf8.elementsEqual(route.model.utf8),
+              session.connectionKeyVersion == nil || session.connectionKeyVersion == route.revision else { throw mismatch }
+      }
+      return
+    }
+    if leavesPresetOnly {
+      guard session.presetId == nil, session.credentialId == nil, session.connectionKeyVersion == nil else { throw mismatch }
+      if let modelId, !(session.modelId ?? session.model).utf8.elementsEqual(modelId.utf8) { throw mismatch }
+      return
+    }
+    guard session.presetId == nil, let modelId, (session.modelId ?? session.model).utf8.elementsEqual(modelId.utf8),
+          session.instanceId == nil || session.credentialId == nil,
+          session.connectionKeyVersion == nil || session.connectionKeyVersion == (connection?.keyVersion ?? cloudKeyVersion)
+    else { throw mismatch }
+    if let cloudApiKey {
+      guard session.provider == cloudApiKey, session.credentialId == "default" else { throw mismatch }
+      return
+    }
+    guard let connection, session.provider != "opencode" else { throw mismatch }
+    let applied = ConnectionSelection.restored(
+      provider: session.provider, modelId: session.modelId, presetId: session.presetId,
+      instanceId: session.instanceId, credentialId: session.credentialId, connections: []
+    )
+    if applied?.id == connection.id { return }
+    // A host can omit the instance only for the machine's own login.
+    guard ["claude", "codex"].contains(session.provider), session.instanceId == nil,
+          session.credentialId == nil, connection.id == "account:\(session.provider)" else { throw mismatch }
+  }
 }
 
 struct AgentChatTranscriptEntry: Codable, Identifiable, Equatable {
@@ -8738,9 +8933,46 @@ struct ComputerUseArtifactReviewMetadata: Codable, Equatable {
   var reviewNote: String?
 }
 
+/// An explicit null from the host means that the original OpenCode identity
+/// was damaged. Keep that refusal through a cache round trip. Only a missing
+/// field represents an older terminal without a selection.
+enum TerminalOpenCodeSelection: Codable, Equatable {
+  case selected(ConnectionSelection)
+  case invalid
+
+  init(from decoder: Decoder) throws {
+    if let selection = try? ConnectionSelection(from: decoder), selection.isOpenCodeSelection {
+      self = .selected(selection)
+    } else {
+      self = .invalid
+    }
+  }
+
+  func encode(to encoder: Encoder) throws {
+    switch self {
+    case .selected(let selection): try selection.encode(to: encoder)
+    case .invalid:
+      var container = encoder.singleValueContainer()
+      try container.encodeNil()
+    }
+  }
+}
+
+extension KeyedDecodingContainer {
+  func decodeIfPresent(_ type: TerminalOpenCodeSelection.Type, forKey key: Key) throws -> TerminalOpenCodeSelection? {
+    guard contains(key) else { return nil }
+    if try decodeNil(forKey: key) { return .invalid }
+    return try decode(type, forKey: key)
+  }
+}
+
 struct TerminalResumeLaunchConfig: Codable, Equatable {
   var model: String? = nil
   var instanceId: String? = nil
+  var presetId: String? = nil
+  var credentialId: String? = nil
+  var openCodeSelection: TerminalOpenCodeSelection? = nil
+  var connectionKeyVersion: String? = nil
   var permissionMode: String?
   var claudePermissionMode: String?
   var codexApprovalPolicy: String?
@@ -8750,6 +8982,10 @@ struct TerminalResumeLaunchConfig: Codable, Equatable {
 
 struct TerminalResumeMetadata: Codable, Equatable {
   var instanceId: String? = nil
+  var presetId: String? = nil
+  var credentialId: String? = nil
+  var openCodeSelection: TerminalOpenCodeSelection? = nil
+  var connectionKeyVersion: String? = nil
   var provider: String
   var targetKind: String
   var targetId: String?
@@ -9440,6 +9676,11 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.runtimeState == rhs.runtimeState,
       lhs.resumeCommand == rhs.resumeCommand,
       lhs.resumeMetadata?.provider == rhs.resumeMetadata?.provider,
+      lhs.resumeMetadata?.instanceId == rhs.resumeMetadata?.instanceId,
+      lhs.resumeMetadata?.presetId == rhs.resumeMetadata?.presetId,
+      lhs.resumeMetadata?.credentialId == rhs.resumeMetadata?.credentialId,
+      lhs.resumeMetadata?.openCodeSelection == rhs.resumeMetadata?.openCodeSelection,
+      lhs.resumeMetadata?.connectionKeyVersion == rhs.resumeMetadata?.connectionKeyVersion,
       lhs.resumeMetadata?.targetKind == rhs.resumeMetadata?.targetKind,
       lhs.resumeMetadata?.targetId == rhs.resumeMetadata?.targetId,
       lhs.resumeMetadata?.target == rhs.resumeMetadata?.target,

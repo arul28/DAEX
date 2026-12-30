@@ -1025,7 +1025,7 @@ extension WorkSessionDestinationContent {
   /// True when the chat now runs on the model, or holds it for the next send.
   @MainActor
   @discardableResult
-  func selectModel(_ modelId: String, provider pickedProvider: String? = nil) async -> Bool {
+  func selectModel(_ modelId: String, provider pickedProvider: String? = nil, payer picked: WorkPayerChange = .model) async -> Bool {
     // A chat that reports to its parent never runs an ADE Free Model (the
     // brain refuses the switch too): say why instead of holding a dead pick.
     if workIsAdeFreeModel(modelId),
@@ -1036,6 +1036,19 @@ extension WorkSessionDestinationContent {
       return false
     }
     let pickedProvider = pickedProvider.flatMap { nonEmptyTrimmed($0) }
+    // A saved API connection runs only its own models: a model from anywhere
+    // else (a free one, say) leaves it, and the computer must hear that.
+    let current = composerChatSummary
+    let payer: WorkPayerChange = picked == .model && ConnectionRoute.isConnectionRoute(current?.presetId)
+      && modelId != (current?.modelId ?? current?.model) ? .leavesPreset : picked
+    if payer != .model, holdsModelPicks {
+      // Who pays is confirmed by the computer before a message goes. It never waits on the phone.
+      ADEHaptics.error()
+      errorMessage = picksRideCloudSend
+        ? "Wake this chat’s computer before you change its account or key."
+        : "Wait for this turn to finish before you change the account or key."
+      return false
+    }
     if holdsModelPicks {
       let current = composerChatSummary.map { $0.modelId ?? $0.model }
       if workModelIdsEquivalent(modelId, current) {
@@ -1067,7 +1080,32 @@ extension WorkSessionDestinationContent {
     // A pick made while no turn runs replaces any held one.
     heldModelPick = nil
     do {
-      _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId)
+      switch payer {
+      case .model:
+        _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId)
+      case .preset(let presetId):
+        _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId, presetId: .some(presetId))
+      case .openCodeKey(let version):
+        _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId, connectionKeyVersion: version)
+      case .openCodeSelection(let selection):
+        guard pickedProvider == "opencode", selection.acceptsOpenCodeModel(modelId) else {
+          errorMessage = "Choose the OpenCode model and its account or key together."
+          return false
+        }
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId, modelId: modelId, openCodeSelection: selection, connectionKeyVersion: selection.keyVersion
+        )
+      case .leavesPreset:
+        _ = try await syncService.updateChatSession(sessionId: sessionId, modelId: modelId, presetId: .some(nil))
+      case .connection(let connection, let target):
+        guard pickedProvider == target.rawValue else {
+          errorMessage = "Choose the model and its account or key together."
+          return false
+        }
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId, modelId: modelId, connection: connection, connectionTarget: target
+        )
+      }
       await refreshChatStateAfterAction(forceRemote: true)
       errorMessage = nil
       // Persist as the app-wide "last used" model so the next New Chat opens on
@@ -1076,7 +1114,8 @@ extension WorkSessionDestinationContent {
       // than persisting the chat's old provider — otherwise restore would seed a
       // mismatched provider/model pair the New Chat init does not reconcile.
       // Keep the independent composer settings when the model changes provider.
-      if let summary = chatSummary {
+      // A saved API connection's model means nothing to a new chat without its key.
+      if !payer.usesSavedAPI, let summary = chatSummary {
         let resolvedProvider = pickedProvider ?? workComposerRuntimeProvider(forModelId: modelId, currentProvider: summary.provider)
         WorkComposerPreferences.save(
           provider: resolvedProvider,

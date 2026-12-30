@@ -1094,6 +1094,14 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     },
     getSessionCapabilities: async (args, pin) => {
       guardPin("getSessionCapabilities", pin);
+      // A CLI handoff must ask the pinned host again at confirmation. Consume
+      // this renderer-only option here, keeping the existing wire contract.
+      if ("authoritative" in args && args.authoritative === true) {
+        return commands.call<AgentChatSessionCapabilities>("chat.getSessionCapabilities", { sessionId: args.sessionId }, {
+          authoritative: true, joinInFlight: false, retainLastRead: false,
+          fallback: () => { throw new Error("Couldn’t verify handoff support on this computer."); },
+        });
+      }
       return await call<AgentChatSessionCapabilities>("chat.getSessionCapabilities", args, {
         supportsSubagentInspection: false,
         supportsSubagentControl: false,

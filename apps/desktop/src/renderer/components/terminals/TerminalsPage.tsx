@@ -20,6 +20,7 @@ import { useAutoDismiss } from "../../lib/useAutoDismiss";
 import type { PaneSplit } from "../ui/PaneTilingLayout";
 import { useWorkSessions } from "./useWorkSessions";
 import { useChatLaunchCliDriver } from "./useChatLaunchCliDriver";
+import { CloudCliSetupPane, CloudCliSetupRows, useCloudCliSetup } from "./CloudCliSetup";
 import { isActiveBindingPin } from "../../lib/chatMachineRouting";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { noteLeftWorkSurface } from "../../webclient/adapter/infra/bootPriority";
@@ -34,8 +35,8 @@ import { useWorkFocusGrid } from "./useWorkFocusGrid";
 import { WorkShortcutSheet } from "../work/WorkShortcutSheet";
 import { useWorkShortcuts } from "../work/workShortcuts";
 import { Banner } from "../ui/notice/Banner";
-import { ProjectSidebarSlot, useHasProjectSidebar } from "../app/projectSidebar/ProjectSidebarSlot";
-import { PROJECT_SIDEBAR_DEFAULT_WIDTH, useProjectSidebarHidden } from "../app/projectSidebar/projectSidebarPrefs";
+import { ProjectSidebarSlot, useHasProjectSidebar, useShowHeldPage } from "../app/projectSidebar/ProjectSidebarSlot";
+import { PROJECT_SIDEBAR_DEFAULT_WIDTH, setProjectSidebarDrawerOpen, useProjectSidebarHidden } from "../app/projectSidebar/projectSidebarPrefs";
 import type { WorkSidebarContextTarget } from "./workToolContextInsertion";
 import { WorkToolsFrame, useWorkToolsPane } from "./WorkToolsPane";
 import { FilesPanelBesideChatContext } from "../chat/chatWorkspacePaths";
@@ -246,7 +247,13 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   scout?: React.ReactNode;
 }) {
   const work = useWorkSessions({ active, scoutOpen });
-  const workContentActive = active && !scoutOpen;
+  const projectStateKey = useAppStore(selectActiveProjectStateKey);
+  const showHeldPage = useShowHeldPage();
+  const setup = useCloudCliSetup(work.projectCliLaunchIds, projectStateKey, work.activeItemId);
+  const setupOpen = Boolean(setup.card || setup.connecting);
+  const leaveSetup = setup.leave;
+  const workPageActive = active && !scoutOpen;
+  const workContentActive = workPageActive && !setupOpen;
   // Notify the web boot gate when leaving Work content (inactive, Scout open,
   // or unmount), regardless of whether Work renders list, board, or focus-grid
   // mode (board and focus-grid omit WorkViewArea). `noteLeftWorkSurface()`
@@ -262,16 +269,20 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   }, [workContentActive]);
   const regularViewRef = useRef<HTMLDivElement>(null);
   const scoutViewRef = useRef<HTMLDivElement>(null);
-  useParkedSurfaceFocus(regularViewRef, scoutOpen);
+  useParkedSurfaceFocus(regularViewRef, scoutOpen || setupOpen);
   useParkedSurfaceFocus(scoutViewRef, !scoutOpen, Boolean(scout));
   // New-lane CLI launches this window started: open their PTY once the brain
   // reports the lane ready. Lives here, beside the roster that owns
   // `launchPtySession`, so it outlives the draft pane that sent the launch.
-  useChatLaunchCliDriver(work.launchPtySession, work.openExistingImportedSession);
+  useChatLaunchCliDriver(
+    work.launchPtySession,
+    work.openExistingImportedSession,
+    work.projectCliLaunchIds,
+    setup.card?.launchId ?? setup.handoffId,
+  );
   const { machineRouter, resolveSessionRuntimePin } = work;
   const projectStore = useAppStoreApi();
   const projectRoot = useAppStore(selectActiveProjectRoot);
-  const projectStateKey = useAppStore(selectActiveProjectStateKey);
   const projectBinding = useAppStore((s) => s.projectBinding);
   const refreshWork = work.refresh;
   const selectedLaneId = useAppStore((s) => s.selectedLaneId);
@@ -778,9 +789,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     const matchesSurface = (detail?: { projectScopeKey?: string | null } | null): boolean => {
       const requestedScope = detail?.projectScopeKey?.trim() || null;
       if (requestedScope) {
-        return surfaceScopeKey ? requestedScope === surfaceScopeKey : workContentActive;
+        return surfaceScopeKey ? requestedScope === surfaceScopeKey : workPageActive;
       }
-      return workContentActive;
+      return workPageActive;
     };
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{
@@ -806,6 +817,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       // not on the machine of the child that asked.
       const sessionId = parentChatRowId(requestedId);
       if (!sessionId) return;
+      leaveSetup();
       // Heard: `focusWorkSession` keeps no copy for a later mount.
       event.preventDefault();
       const binding = sessionId !== requestedId
@@ -875,7 +887,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     const pendingSelection = takePendingWorkSessionSelection(matchesSurface);
     if (pendingSelection) handler(new CustomEvent("ade:work:select-session", { detail: pendingSelection }));
     return () => window.removeEventListener("ade:work:select-session", handler as EventListener);
-  }, [applySessionFocus, dropPendingGridReveal, hasLoadedSession, machineRouter, projectBinding?.key, queueGridReveal, refreshLanes, resolveSessionRuntimePin, revealInFocusGrid, surfaceScopeKey, work, workContentActive]);
+  }, [applySessionFocus, dropPendingGridReveal, hasLoadedSession, leaveSetup, machineRouter, projectBinding?.key, queueGridReveal, refreshLanes, resolveSessionRuntimePin, revealInFocusGrid, surfaceScopeKey, work, workPageActive]);
 
   // A pane that cannot mount the menu itself (the chat actions pane's shell
   // rows) asks for it here, so there is still exactly one menu host. Only the
@@ -2038,11 +2050,13 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // agents run), and each new identity re-rendered every lane header and card.
   // Picking a session of this project closes a shared lane in the view area.
   const listSelectSession = useLatestCallback((...args: Parameters<typeof handleSelectSession>) => {
+    setup.leave();
     clearLaneShareWorkSelection();
     return sidebarClickDiagnostics.afterRowSelect(args[0], args[1], args[3] ?? null, handleSelectSession(...args));
   });
   // A new draft draws in the normal view, so starting one leaves the grid.
   const listShowDraftKind = useLatestCallback((...args: Parameters<typeof work.showDraftKind>) => {
+    setup.leave();
     setLeadDraftMode(projectStateKey, false);
     clearLaneShareWorkSelection();
     if (isWebClientMode() && !args[1]?.automatic) {
@@ -2054,6 +2068,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     return work.showDraftKind(...args);
   });
   const listNewLead = useLatestCallback(() => {
+    setup.leave();
     clearLaneShareWorkSelection();
     if (isWebClientMode()) {
       pendingSessionFocusRef.current = null;
@@ -2065,10 +2080,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     work.showDraftKind("chat");
   });
   const listSelectForeignRuntimeSession = useLatestCallback((...args: Parameters<typeof handleSelectForeignRuntimeSession>) => {
+    setup.leave();
     clearLaneShareWorkSelection();
     return sidebarClickDiagnostics.afterRowSelect(args[0].id, args[2], args[1], handleSelectForeignRuntimeSession(...args));
   });
   const listSelectGuestSession = useLatestCallback((grantId: string, sessionId: string | null) => {
+    setup.leave();
     selectLaneShareInWork(grantId, sessionId);
     if (!scoutOpen) return;
     if (work.workViewMode === "board") work.setWorkViewMode("list");
@@ -2084,13 +2101,30 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   const listBulkStopAndDelete = useLatestCallback(handleBulkStopAndDeleteSelected);
   const listRefreshOrphanSessions = useLatestCallback(handleRefreshOrphanSessions);
   const listSetWorkFocusGrid = useLatestCallback((enabled: boolean) => {
+    setup.leave();
     if (enabled) markFoundHere("grid-view");
     work.setWorkFocusGrid(enabled);
+  });
+  const listSetWorkViewMode = useLatestCallback((mode: Parameters<typeof work.setWorkViewMode>[0]) => {
+    if (mode === "board") setup.leave();
+    work.setWorkViewMode(mode);
   });
 
   // In the Focus grid the sidebar's one filled row is the focused tile, not
   // the chat that was last open in the normal view (it may be on another page).
-  const listSelectedSessionId = scoutOpen ? null : focus.selectedSessionId ?? work.selectedSessionId;
+  const listSelectedSessionId = scoutOpen || setupOpen ? null : focus.selectedSessionId ?? work.selectedSessionId;
+  const selectSetup = useLatestCallback((id: string) => {
+    showHeldPage?.();
+    setProjectSidebarDrawerOpen(false);
+    clearLaneShareWorkSelection();
+    pendingSessionFocusRef.current = null;
+    dropPendingGridReveal();
+    listClearSelection();
+    if (work.workViewMode === "board") work.setWorkViewMode("list");
+    if (work.workFocusGrid) work.setWorkFocusGrid(false);
+    if (scoutOpen) work.navigate("/work");
+    setup.select(id);
+  });
 
   /**
    * The Work page's shortcuts: ⌘↑/⌘↓ move the chat selection, ⌘I goes to the
@@ -2145,6 +2179,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           {/* Active-binding inventory only: this pane reads and filters foreign
               rows from its own cross-machine union subscription. */}
           <SessionListPane
+            cliSetupRows={setup.rows.length ? (
+              <CloudCliSetupRows rows={setup.rows} currentId={setup.card?.launchId} onSelect={selectSetup} />
+            ) : null}
             lanes={sortedLanes}
             runningFiltered={work.runningFiltered}
             awaitingInputFiltered={work.awaitingInputFiltered}
@@ -2165,9 +2202,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             selectedSessionId={listSelectedSessionId}
             selectedSessionIds={selectedSessionIds}
             gridSets={work.gridSets}
-            activeItemId={work.activeItemId}
+            activeItemId={setupOpen ? null : work.activeItemId}
             draftKind={work.draftKind}
-            showingDraft={!scoutOpen && work.activeItemId == null}
+            showingDraft={!scoutOpen && !setupOpen && work.activeItemId == null}
             onShowDraftKind={listShowDraftKind}
             onNewLead={listNewLead}
             onSelectSession={listSelectSession}
@@ -2186,7 +2223,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             sessionListOrganization={work.sessionListOrganization}
             setSessionListOrganization={work.setSessionListOrganization}
             workViewMode={scoutOpen ? "list" : work.workViewMode}
-            setWorkViewMode={work.setWorkViewMode}
+            setWorkViewMode={listSetWorkViewMode}
             workBoardBuckets={work.workBoardBuckets}
             workBoardWaitingReasons={work.workBoardWaitingReasons}
             boardHost={boardBesideList ? boardHost : undefined}
@@ -2224,6 +2261,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       </div>
     ),
     [
+      setup.rows,
+      setup.card,
+      setupOpen,
+      selectSetup,
       listShowDraftKind,
       listNewLead,
       work,
@@ -2242,6 +2283,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       listBulkStopAndDelete,
       listRefreshOrphanSessions,
       listSetWorkFocusGrid,
+      listSetWorkViewMode,
       handleContextMenu,
       handoffLaunchJobs,
       boardBesideList,
@@ -2256,7 +2298,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // the chat header on the same rail height as the tools pane header.
   const viewArea = (
     <div className="ade-work-surface relative min-h-0 min-w-0 flex-1 overflow-hidden" data-tour="work.viewArea">
-      <div ref={regularViewRef} className="h-full min-h-0" {...parkedSurfaceProps(scoutOpen)}>
+      <div ref={regularViewRef} className="h-full min-h-0" {...parkedSurfaceProps(scoutOpen || setupOpen)}>
         {guestSelectionEntry && guestSelection ? (
           <LaneShareGuestView
             entry={guestSelectionEntry}
@@ -2266,6 +2308,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           />
         ) : workViewWithSidebar}
       </div>
+      {workPageActive && setup.card ? (
+        <CloudCliSetupPane key={setup.card.launchId} snapshot={setup.card} />
+      ) : workPageActive && setup.connecting ? (
+        <div className="p-6 text-sm text-muted-fg" role="status">Connecting to the CLI…</div>
+      ) : null}
       {scout ? (
         <div ref={scoutViewRef} className="ade-project-page h-full min-h-0" {...parkedSurfaceProps(!scoutOpen)}>
           <FilesPanelBesideChatContext.Provider value={false}>{scout}</FilesPanelBesideChatContext.Provider>

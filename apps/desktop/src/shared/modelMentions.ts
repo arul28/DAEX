@@ -19,6 +19,8 @@ import {
   nativePermissionToCliMode,
   resolveModelPermissionValue,
 } from "./modelPermissions";
+import { decodeMentionConnection, isMentionConnection, mentionLaunchFields } from "./mentionConnection";
+import { isOpenCodeConnectionModel } from "./connectionRoute";
 import type { ThinkingLevel } from "./types/models";
 
 /** Permission modes a model chip can carry. Mirrors `--permissions` on `ade chat create`. */
@@ -179,6 +181,7 @@ function shellQuote(value: string): string {
 export function buildModelMentionDetail(
   mention: ModelMention,
   info: ModelMentionModelInfo | null,
+  machineKey?: string | null,
 ): {
   kind: "model";
   id: string;
@@ -186,6 +189,19 @@ export function buildModelMentionDetail(
   attributes: Array<[string, string]>;
   hint: string;
 } {
+  const bound = isMentionConnection(mention.modelId);
+  const pick = bound ? decodeMentionConnection(mention.modelId) : null;
+  const fields = pick && pick.machineKey === machineKey && pick.harness === info?.provider
+    ? mentionLaunchFields(pick) : null;
+  // A pasted registry id names a saved key but cannot prove which revision
+  // the person picked. A replacement must not inherit the old chip's consent.
+  if (isOpenCodeConnectionModel(mention.modelId) || (bound && !fields)) {
+    return {
+      kind: "model", id: "unavailable", title: "(connection unavailable)",
+      attributes: [["resolved", "false"]],
+      hint: "This exact connection cannot be used here. Ask the user to choose again. Do not launch with a different account, key or model.",
+    };
+  }
   if (!info) {
     return {
       kind: "model",
@@ -203,9 +219,11 @@ export function buildModelMentionDetail(
   // `--permissions` speaks the generic vocabulary, so map it back for the flags.
   const nativePermission = resolveModelPermissionValue(info.provider, mention.permission);
   const cliPermission = nativePermissionToCliMode(info.provider, nativePermission);
+  const modelId = pick?.modelId ?? mention.modelId;
   const flags = [
     `--provider ${shellQuote(info.provider)}`,
-    `--model ${shellQuote(mention.modelId)}`,
+    `--model ${shellQuote(modelId)}`,
+    fields ? `--input-json ${shellQuote(JSON.stringify(fields))}` : null,
     effort ? `--reasoning-effort ${shellQuote(effort)}` : null,
     cliPermission ? `--permissions ${shellQuote(cliPermission)}` : null,
   ].filter(Boolean).join(" ");
@@ -221,7 +239,7 @@ export function buildModelMentionDetail(
   }
   return {
     kind: "model",
-    id: mention.modelId,
+    id: modelId,
     title: info.displayName,
     attributes: [
       ["provider", info.provider],
@@ -234,10 +252,12 @@ export function buildModelMentionDetail(
         ? `- Before starting, verify the requested effort with \`daex chat models --provider ${shellQuote(info.provider)} --json\`. The catalog has not loaded here. If the effort is unavailable, report that instead of dropping it.`
         : null,
       `- To have this model do work (the default): \`ade new chat --mode chat ${flags} --prompt "<task>"\`. It runs as your subagent in this lane and reports back to you when it finishes.`,
-      info.provider === "claude"
+      !fields && info.provider === "claude"
         ? "- If you are a Claude chat, use your native Agent tool with this model instead; it is a subagent in the same chat."
         : null,
-      `- Only if the user asks to move this chat to the model: \`ade chat handoff <session> ${handoffFlags} --note "<instructions>"\``,
+      fields
+        ? "- Use this exact connection on this computer only. If the launch fails, stop and report it. Never retry without those fields or use a handoff."
+        : `- Only if the user asks to move this chat to the model: \`ade chat handoff <session> ${handoffFlags} --note "<instructions>"\``,
       ignored.length ? `Ignored from the chip: ${ignored.join("; ")}.` : null,
     ].filter(Boolean).join("\n"),
   };

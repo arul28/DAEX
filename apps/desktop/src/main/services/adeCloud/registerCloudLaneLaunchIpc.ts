@@ -3,6 +3,7 @@ import { markCloudLanePhase } from "../../sentry/ipcCallScope";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { app, ipcMain } from "electron";
+import { parseResumeCloudCliSignInArgs } from "../chat/chatLaunchArgs";
 import { parseCloudLaneLaunchAttachmentSources, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchCallRequest, type CloudLaneLaunchCallResult } from "../../../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { IPC } from "../../../shared/ipc";
@@ -112,9 +113,11 @@ export function registerCloudLaneLaunchIpc(args: {
     ),
   };
   const service = createCloudLaneLaunchService({
+    connectMachine: args.connectMachine,
     ...transport,
     recordsDir,
     emit: (event: ChatLaunchEvent) => {
+      if (event.type === "launch-updated" && !service.owns(event.launch.launchId)) return;
       show(event);
       countOutcome(event);
     },
@@ -207,8 +210,12 @@ export function registerCloudLaneLaunchIpc(args: {
       });
     },
   });
-  const stopAccountWatch = onCloudAccountChanged(found.lookAgain);
-  app.on("browser-window-focus", found.lookAgain);
+  const lookAgain = () => {
+    service.lookAgain();
+    found.lookAgain();
+  };
+  const stopAccountWatch = onCloudAccountChanged(lookAgain);
+  app.on("browser-window-focus", lookAgain);
   const startLaunch = async (
     request: Partial<CloudLaneLaunchCallRequest>,
     launchArgs: ChatLaunchArgs,
@@ -279,6 +286,7 @@ export function registerCloudLaneLaunchIpc(args: {
       }
       case "get":
       case "cancel":
+      case "resumeCloudCliSignIn":
       case "retry":
       case "startNow":
       case "queueMessage":
@@ -299,6 +307,11 @@ export function registerCloudLaneLaunchIpc(args: {
             return { owned: true, result: await host.get(idArgs) };
           case "cancel":
             return { owned: true, result: await host.cancel(request.args as ChatLaunchCancelArgs) };
+          case "resumeCloudCliSignIn": {
+            const pin = request.resumePin;
+            if (pin?.kind !== "remote" || !pin.targetId || !pin.projectId) throw new Error("Reconnect the original Cloud project.");
+            return { owned: true, result: await host.resumeCloudCliSignIn(parseResumeCloudCliSignInArgs(request.args), pin) };
+          }
           case "retry":
             return { owned: true, result: await host.retry(idArgs) };
           case "startNow":
@@ -379,7 +392,7 @@ export function registerCloudLaneLaunchIpc(args: {
   app.once("will-quit", () => {
     service.dispose();
     stopAccountWatch();
-    app.removeListener("browser-window-focus", found.lookAgain);
+    app.removeListener("browser-window-focus", lookAgain);
     found.dispose();
     ctoCloudHome.dispose();
   });

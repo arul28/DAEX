@@ -436,14 +436,15 @@ it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", 
     const catalog = await cloudModelCatalog(env, "none", NOW);
     const opencode = catalog.providers.find((provider) => provider.provider === "opencode");
     const ids = opencode?.models.map((model) => model.id) ?? [];
-    expect(ids).toContain("opencode/opencode-go/glm-5.3");
-    expect(ids).toContain("opencode/opencode-go/deepseek-v4.1-flash");
-    expect(ids).toContain("opencode/opencode/claude-sonnet-5");
-    expect(ids).not.toContain("opencode/opencode/deepseek-v4.1-flash-free");
+    expect(ids.filter(id => id.startsWith("opencode/opencode-go/") || id.startsWith("opencode/opencode/"))).toEqual([]);
 
     // A snapshot that lists what OpenCode sells now: a model with only a price is gone, and the rows have OpenCode's own names and efforts.
     const listings = {
-      "opencode-go": { "glm-5.3": { name: "GLM-5.3", efforts: ["low", "high", "max"] }, "glm-5.3-fast": { name: "GLM-5.3 Fast" }, "subq-savant-1.5": { name: "SubQ Savant 1.5", beta: true } },
+      "opencode-go": {
+        "glm-5.3": { name: "GLM-5.3", efforts: ["low", "high", "max"] },
+        "glm-5.3-fast": { name: "GLM-5.3 Fast" }, "subq-savant-1.5": { name: "SubQ Savant 1.5", beta: true },
+        "beam-free": { name: "Beam Free" },
+      },
       opencode: { "claude-sonnet-5": { name: "Claude Sonnet 5" }, "iceman-free": { name: "Iceman Free" } },
     };
     sql.exec("update model_registry_snapshots set body = ?", JSON.stringify({ ...snapshot, listings }));
@@ -453,10 +454,17 @@ it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", 
       ["opencode/opencode-go/glm-5.3", "GLM-5.3", ["low", "high", "max"]],
       ["opencode/opencode-go/glm-5.3-fast", "GLM-5.3 Fast", []],
       ["opencode/opencode-go/subq-savant-1.5", "SubQ Savant 1.5", []],
+      ["opencode/opencode-go/beam-free", "Beam Free", []],
       ["opencode/opencode/claude-sonnet-5", "Claude Sonnet 5", []],
       ["opencode/opencode/iceman-free", "Iceman Free", []],
     ]);
     expect(rows.defaultModelId).toBe("opencode/opencode/iceman-free");
+    expect(rows.models.find(model => model.id === "opencode/opencode-go/beam-free")).not.toHaveProperty("free");
+
+    sql.exec("update model_registry_snapshots set body = ?", JSON.stringify({ ...snapshot, listings: { opencode: listings.opencode } }));
+    resetCloudModelCatalogCache();
+    const zenOnly = (await cloudModelCatalog(env, "none", NOW)).providers.find(provider => provider.provider === "opencode");
+    expect(zenOnly?.models.map(model => model.id)).toEqual(["opencode/opencode/claude-sonnet-5"]);
   } finally {
     resetCloudModelCatalogCache();
   }

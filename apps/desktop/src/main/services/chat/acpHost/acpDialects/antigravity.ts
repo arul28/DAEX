@@ -377,7 +377,7 @@ export function buildAntigravitySpawnPlan(
     fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ auth: { type: method } }), { mode: 0o600 });
     extraArgs = [...extraArgs, "--gemini-dir", context.geminiKeyDir];
   } else if (method === undefined) {
-    method = antigravityMachineLaunchMethod(context.baseEnv);
+    method = antigravityMachineLaunchMethod(context.baseEnv, context.antigravityGoogle ? "google" : "machine");
   }
   const scratchDir = allocateAcpScratchDir("antigravity");
   return {

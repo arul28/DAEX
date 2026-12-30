@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CloudLaunchRecord } from "../../../../../../account-directory/src/cloud/contract";
+import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, type CloudLaunchRecord } from "../../../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../shared/cloudApiClient";
+import { foundLaunchSnapshot } from "../../../../shared/cloudChatLaunchFound";
+import { isCloudCliSignInLaunch, SERVER_LAUNCH_POLL_MS } from "../../../../shared/cloudLaunchCard";
 import type { ChatLaunchEvent, ChatLaunchSnapshot, OpenProjectBinding } from "../../../../shared/types";
 import { createCloudChatLaunches, type CloudChatLaunchDeps } from "../cloudChatLaunches";
 
@@ -23,12 +25,18 @@ const NEW_COMPUTER = { ...COMPUTER, key: "remote:box2:p1", targetId: "box2" };
 
 let computers = [{ id: "box-1", metadata: { ade_machine_key: "k1" } }];
 
-function host(cloud: Partial<CloudApiClient>, brainGet: () => ChatLaunchSnapshot | null, queueMessage = vi.fn()) {
+function host(
+  cloud: Partial<CloudApiClient>,
+  brainGet: () => ChatLaunchSnapshot | null,
+  queueMessage = vi.fn(),
+  overrides: Partial<CloudChatLaunchDeps["brain"]> = {},
+) {
   const brain = {
     get: vi.fn(async () => brainGet()),
     queueMessage,
     list: vi.fn(async () => []),
     onEvent: vi.fn(() => () => {}),
+    ...overrides,
   };
   return createCloudChatLaunches({
     cloud: () => cloud as CloudApiClient,
@@ -53,6 +61,150 @@ describe("cloud launches in a browser tab", () => {
     computers = [{ id: "box-1", metadata: { ade_machine_key: "k1" } }];
   });
   afterEach(() => { vi.useRealTimers(); });
+
+  function failedCli(): CloudLaunchRecord {
+    return serverRecord({
+      kind: "lane", machineKey: "k1", state: "failed", retainedCliSignIn: { provider: "codex" },
+      request: {
+        kind: "lane", launchId: LAUNCH_ID, lane: { id: LAUNCH_ID, name: "Fix it" },
+        sizeId: "small", project: { origin: ORIGIN },
+        cli: { provider: "codex", modelId: "test-model", prompt: START.prompt },
+      },
+    });
+  }
+
+  it("follows another device's Retry through the gap between computers without transferring the login", async () => {
+    const original = failedCli();
+    let server = original;
+    const done: ChatLaunchSnapshot = {
+      ...foundLaunchSnapshot(original)!, cloud: undefined, phase: "completed",
+      sessionId: LAUNCH_ID, agentStarted: true, sessionCreated: true, laneCreated: true,
+    };
+    const launches = host({
+      launchStatus: async () => server, activeLaunches: async () => ({ launches: [server] }),
+    } as unknown as Partial<CloudApiClient>, () => done);
+    const get = () => launches.chatLaunch.get({ launchId: LAUNCH_ID }, TAB);
+    try {
+      await launches.find(TAB);
+      server = { ...original, instanceId: "box-2", machineKey: "k2", updatedAt: 2 };
+      expect((await get())?.cloud?.instanceId).toBe("box-1");
+      server = { ...server, state: "making", instanceId: null, machineKey: null, retainedCliSignIn: undefined, updatedAt: 3 };
+      const moving = await get();
+      expect(moving).toMatchObject({ phase: "running", cloud: { instanceId: null, machineKey: null, binding: null } });
+      expect(moving?.cloud?.retainedCliSignIn).toBeUndefined();
+      server = { ...server, state: "running", instanceId: "box-2", machineKey: "k2", updatedAt: 4 };
+      await vi.advanceTimersByTimeAsync(SERVER_LAUNCH_POLL_MS * 2);
+      expect(launches.held(TAB)[0]).toMatchObject({
+        phase: "completed", sessionId: LAUNCH_ID, cloud: { instanceId: "box-2", binding: { key: NEW_COMPUTER.key } },
+      });
+    } finally {
+      launches.dispose();
+    }
+  });
+
+  it("follows an acknowledged claim after a lost resume reply without replaying it or restoring stale sign-in", async () => {
+    const original = failedCli();
+    let server = original;
+    const resume = vi.fn(async () => { throw new Error("reply lost"); });
+    const brainGet = vi.fn(() => null);
+    const launches = host({
+      launchStatus: async () => server, activeLaunches: async () => ({ launches: [server] }),
+    } as unknown as Partial<CloudApiClient>, brainGet, undefined, { resumeCloudCliSignIn: resume });
+    const proceed = () => launches.chatLaunch.resumeCloudCliSignIn!({ launchId: LAUNCH_ID, laneId: LAUNCH_ID, instanceId: "box-1" }, COMPUTER);
+    try {
+      await launches.find(TAB);
+      await expect(proceed()).rejects.toThrow();
+      const claimed = { ...original, state: "running" as const, retainedCliSignIn: undefined, cliSignInResumedAt: 2, updatedAt: 2 };
+      server = claimed;
+      const card = await launches.chatLaunch.get({ launchId: LAUNCH_ID }, TAB);
+      expect(card).toMatchObject({ phase: "running", sessionId: null, error: null });
+      expect(card?.cloud?.retainedCliSignIn).toBeUndefined();
+      await expect(proceed()).rejects.toThrow();
+      server = { ...original, updatedAt: 3 };
+      await vi.advanceTimersByTimeAsync(SERVER_LAUNCH_POLL_MS);
+      expect(launches.held(TAB)[0]?.phase).toBe("running");
+      server = { ...claimed, state: "done", sessionId: LAUNCH_ID, updatedAt: 4 };
+      await vi.advanceTimersByTimeAsync(SERVER_LAUNCH_POLL_MS);
+      expect(launches.held(TAB)[0]).toMatchObject({ phase: "completed", sessionId: LAUNCH_ID });
+      expect(resume).toHaveBeenCalledTimes(1);
+      expect(brainGet).not.toHaveBeenCalled();
+    } finally {
+      launches.dispose();
+    }
+  });
+
+  it.each(["started", "found"])("keeps a %s CLI in Work through a late timeout report and hands off the same computer again", async (source) => {
+    const provider = source === "started" ? "claude" : "codex";
+    const cli = { provider, modelId: "test-model", prompt: START.prompt };
+    let server = serverRecord({
+      kind: "lane", machineKey: "k1",
+      request: {
+        kind: "lane", launchId: LAUNCH_ID, cli, lane: { id: LAUNCH_ID, name: "Fix it" },
+        sizeId: "small", project: { origin: ORIGIN },
+      },
+    });
+    const running: ChatLaunchSnapshot = { ...foundLaunchSnapshot(server)!, cloud: undefined, sequence: 7, laneCreated: true };
+    const failed: ChatLaunchSnapshot = { ...running, phase: "failed", sequence: 8, error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT };
+    const done: ChatLaunchSnapshot = { ...running, phase: "completed", sequence: 10, agentStarted: true, sessionCreated: true, sessionId: LAUNCH_ID };
+    const streams: Array<(launch: ChatLaunchSnapshot) => void> = [];
+    const off = vi.fn();
+    const launchStatus = vi.fn(async () => server);
+    const resume = vi.fn(async () => {
+      // The old stream can see the session before the reply comes back.
+      streams[0]!(done);
+      return done;
+    });
+    const launches = host({
+      startLaunch: async () => server, launchStatus, activeLaunches: async () => ({ launches: [server] }),
+      launchMessages: async () => ({ messages: [] }),
+    } as unknown as Partial<CloudApiClient>, () => running, undefined, {
+      onEvent: (send) => {
+        streams.push((launch) => send({ type: "launch-updated", launch }));
+        return off;
+      },
+      resumeCloudCliSignIn: resume,
+    });
+    const card = () => launches.held(TAB)[0]!;
+    try {
+      if (source === "found") await launches.find(TAB);
+      else await launches.chatLaunch.start({ ...START, ...cli, kind: "cli", chat: undefined }, TAB);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(card().cloud?.handedOff).toBe(true);
+      launchStatus.mockClear();
+      server = { ...server, state: "waiting_for_sign_in", updatedAt: 2 };
+      streams[0]!(failed);
+      streams[0]!(failed);
+      streams[0]!(running);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(isCloudCliSignInLaunch(card())).toBe(true);
+      expect(card().cloud?.retainedCliSignIn).toBeUndefined();
+      expect(launchStatus).toHaveBeenCalledTimes(1);
+
+      server = { ...server, state: "failed", updatedAt: 3, error: failed.error, retainedCliSignIn: { provider } };
+      await vi.advanceTimersByTimeAsync(SERVER_LAUNCH_POLL_MS);
+      expect(card()).toMatchObject({ phase: "failed", laneCreated: true, cloud: { retainedCliSignIn: { provider } } });
+      expect(launchStatus).toHaveBeenCalledTimes(2);
+      const before = card().sequence;
+      const proceed = () => launches.chatLaunch.resumeCloudCliSignIn!({ launchId: LAUNCH_ID, laneId: LAUNCH_ID, instanceId: "box-1" }, COMPUTER);
+      const result = proceed();
+      await expect(proceed()).rejects.toThrow();
+      const resumed = await result;
+      expect(resume).toHaveBeenCalledTimes(1);
+      expect(resumed).toMatchObject({ phase: "completed", laneCreated: true, sessionId: LAUNCH_ID, agentStarted: true,
+        cloud: { handedOff: true, binding: { key: COMPUTER.key } } });
+      expect(resumed.cloud?.retainedCliSignIn).toBeUndefined();
+      expect(resumed.sequence).toBeGreaterThan(before);
+      expect(off).toHaveBeenCalledTimes(1);
+      streams[0]!({ ...done, sequence: 99, laneName: "Stale" });
+      streams[1]!(failed);
+      streams[1]!(done);
+      expect(card()).toEqual(resumed);
+      streams[1]!({ ...done, sequence: 11, laneName: "Renamed" });
+      expect(card().laneName).toBe("Renamed");
+    } finally {
+      launches.dispose();
+    }
+  });
 
   it("follows a launch the server calls running until its chat is there", async () => {
     // The computer reports `running` well before it names the chat.

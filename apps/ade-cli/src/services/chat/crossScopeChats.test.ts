@@ -944,7 +944,9 @@ describe("cross-scope chat wakes", () => {
     // Once hosted, the queue uses the scout's new chatId for provider/send while acknowledging the message.
     hostedChatId = "new-scout-chat";
     await expect(queue.drain("woke")).resolves.toEqual({ listed: 1, done: true });
-    expect(providerCalls).toEqual([{ projectId: "daex-bots-scope", sessionId: "new-scout-chat" }]);
+    // Both the initial check and the final payer check must read the replacement chat.
+    const destination = { projectId: "daex-bots-scope", sessionId: "new-scout-chat" };
+    expect(providerCalls).toEqual([destination, destination]);
     expect(sent).toEqual([{ projectId: "daex-bots-scope", sessionId: "new-scout-chat", text: "Hello scout" }]);
     expect(reported).toEqual([{ messageId: "msg-stale-1", state: "delivered", sessionId: "old-chat-id" }]);
   });

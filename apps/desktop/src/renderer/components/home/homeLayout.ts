@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { parseDraftConnection, type DraftConnection } from "../../lib/connectionLaunch";
 import { renumberAttachmentTokens } from "../../../shared/attachmentLabels";
 import { mergeAttachments, type AgentChatFileRef } from "../../../shared/types";
 import { captureHomeWidgetAdded } from "./homeAnalytics";
@@ -714,6 +715,8 @@ type HomeComposerDraftStore = {
   requestedModelId: string | null;
   /** "local", a specific account machine key, or null for DAEX Cloud. */
   requestedMachine: string | null;
+  /** Invalid saved choices require a new pick. Never turn them into an implicit default. */
+  requestedPayer: DraftConnection | "invalid" | null;
   /** Where Home's box sends now, kept with the draft. */
   destination: HomeDraftDestination | null;
   /** The destination a kept draft came back with, until the person picks another. */
@@ -721,7 +724,7 @@ type HomeComposerDraftStore = {
   noteDestination: (next: HomeDraftDestination) => void;
   dropRestoredDestination: () => void;
   setDraft: (next: string) => void;
-  requestModel: (modelId: string | null, machine?: string | null) => void;
+  requestModel: (modelId: string | null, machine?: string | null, payer?: DraftConnection | null) => void;
   setAttachments: (updater: AgentChatFileRef[] | ((current: AgentChatFileRef[]) => AgentChatFileRef[])) => void;
   syncOwner: (userId: string | null) => void;
 };
@@ -745,7 +748,7 @@ const RELOAD_DRAFT_TTL_MS = 7 * 24 * 60 * 60_000;
  * `held`: the bytes of files kept on this device, for a browser with no stored
  * copy of them. `machines`: where the other files were saved, by path.
  */
-type RedirectDraft = { machines?: Record<string, OpenProjectBinding>; userId: string; draft: string; attachments: AgentChatFileRef[]; held: CarriedHeldAttachment[]; requestedModelId?: string | null; requestedMachine?: string | null; destination?: HomeDraftDestination | null; at: number };
+type RedirectDraft = { machines?: Record<string, OpenProjectBinding>; userId: string; draft: string; attachments: AgentChatFileRef[]; held: CarriedHeldAttachment[]; requestedModelId?: string | null; requestedMachine?: string | null; requestedPayer?: HomeComposerDraftStore["requestedPayer"]; destination?: HomeDraftDestination | null; at: number };
 
 /**
  * Takes the draft a redirect kept for `userId` (once), or null. Another
@@ -791,6 +794,7 @@ function liveRedirectDraft(raw: string, ttlMs: number): RedirectDraft | null {
     machines: parsed.machines && typeof parsed.machines === "object" ? parsed.machines : {},
     requestedModelId: typeof parsed.requestedModelId === "string" && parsed.requestedModelId ? parsed.requestedModelId : null,
     requestedMachine: typeof parsed.requestedMachine === "string" && parsed.requestedMachine ? parsed.requestedMachine : null,
+    requestedPayer: parsed.requestedPayer == null ? null : parseDraftConnection(parsed.requestedPayer) ?? "invalid",
     destination: parsed.destination?.target ? parsed.destination : null,
     at: parsed.at,
   };
@@ -810,12 +814,15 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
   attachments: [],
   requestedModelId: null,
   requestedMachine: null,
+  requestedPayer: null,
   destination: null,
   restoredDestination: null,
   noteDestination: (destination) => set({ destination }),
   dropRestoredDestination: () => set((state) => (state.restoredDestination ? { restoredDestination: null } : state)),
   setDraft: (draft) => set({ draft }),
-  requestModel: (requestedModelId, requestedMachine = null) => set({ requestedModelId, requestedMachine }),
+  requestModel: (requestedModelId, requestedMachine = null, payer = null) => set({
+    requestedModelId, requestedMachine, requestedPayer: requestedModelId && payer ? parseDraftConnection(payer) ?? "invalid" : null,
+  }),
   setAttachments: (updater) => set((state) => ({
     attachments: typeof updater === "function" ? updater(state.attachments) : updater,
   })),
@@ -833,10 +840,11 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
         attachments: kept.attachments,
         requestedModelId: kept.requestedModelId ?? null,
         requestedMachine: kept.requestedMachine ?? null,
+        requestedPayer: kept.requestedPayer ?? null,
         ...(destination ? { destination, restoredDestination: destination } : {}),
       };
     }
-    return { ownerUserId: userId, draft: "", attachments: [], requestedModelId: null, requestedMachine: null, destination: null, restoredDestination: null };
+    return { ownerUserId: userId, draft: "", attachments: [], requestedModelId: null, requestedMachine: null, requestedPayer: null, destination: null, restoredDestination: null };
   }),
 }));
 
@@ -863,6 +871,13 @@ subscribeHomePromptHandoffExpired((handoff) => {
   const restoredText = renumberAttachmentTokens(handoff.text, handoff.attachments, merged);
   const destination = handoff.homeDestination;
   if (!typed && destination) useHomeComposerDraftStore.setState({ destination, restoredDestination: destination });
+  if (handoff.launch.connection && !handoff.launch.connectionDefaultModelId && handoff.modelId && !store.requestedModelId) {
+    const { connection, presetId, connectionMachineKey: machineKey } = handoff.launch;
+    store.requestModel(handoff.modelId, handoff.launch.executionDestination === "cloud" ? null
+      : handoff.launch.pick?.kind === "local" ? "local" : machineKey, {
+      connection, machineKey: machineKey ?? null, by: "person", ...(presetId ? { presetId } : {}),
+    });
+  }
   store.setAttachments(merged);
   store.setDraft(store.draft.trim() ? `${store.draft}\n\n${restoredText}` : restoredText);
   showToast({
@@ -900,9 +915,9 @@ function nothingToKeep(state: Pick<HomeComposerDraftStore, "draft" | "attachment
 
 /** The Home draft as it is kept, or null when there is nothing to keep or no account to keep it for. */
 function homeDraftToKeep(): RedirectDraft | null {
-  const { ownerUserId, draft, attachments, requestedModelId, requestedMachine, destination } = useHomeComposerDraftStore.getState();
+  const { ownerUserId, draft, attachments, requestedModelId, requestedMachine, requestedPayer, destination } = useHomeComposerDraftStore.getState();
   if (!ownerUserId || nothingToKeep({ draft, attachments, requestedModelId })) return null;
-  return { userId: ownerUserId, draft, attachments, held: [], machines: attachmentMachinesOf(attachments), ...(requestedModelId ? { requestedModelId, requestedMachine } : {}), destination, at: Date.now() };
+  return { userId: ownerUserId, draft, attachments, held: [], machines: attachmentMachinesOf(attachments), ...(requestedModelId ? { requestedModelId, requestedMachine, requestedPayer } : {}), destination, at: Date.now() };
 }
 
 /** Before a same-tab redirect: keeps the Home draft for this account until the page comes back. */

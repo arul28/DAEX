@@ -75,7 +75,7 @@ struct OpenCodeBlocker: Decodable, Equatable, Identifiable {
   var id: String { "\(kind)/\(sessionId)" }
 }
 
-private struct OpenCodeLoginsRead: Decodable, Equatable {
+struct OpenCodeLoginsRead: Decodable, Equatable {
   private let saved: [OpenCodeLogin]
   let blockers: [OpenCodeBlocker]?
   let legacyHouseOAuthProviderIds: [String]?
@@ -184,7 +184,7 @@ private struct OpenCodeSignInStatus: Decodable {
   let error: String?
 }
 
-private func openCodeAnswer<T: Decodable>(_ type: T.Type, from raw: Any) throws -> T {
+func openCodeAnswer<T: Decodable>(_ type: T.Type, from raw: Any) throws -> T {
   guard JSONSerialization.isValidJSONObject(raw) else {
     throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "OpenCode's answer is not an object."))
   }
@@ -816,7 +816,7 @@ private enum OpenCodeConsoleKeyUse {
     // A computer missing from the account's list may be kept separate, so nothing is claimed for it.
     guard !rows.isEmpty, let machine else { self = .none; return }
     let here = rows.filter { $0.whereScope.allowsMachine(machine) }
-    let useful = here.filter { $0.models.contains { openCodePaidService(of: $0) == service } }
+    let useful = here.filter { $0.models.contains { ApiConnectionValidation.openCodeConsoleModelSource($0) == service } }
     if here.isEmpty {
       self = .elsewhere
     } else if useful.isEmpty {
@@ -954,22 +954,6 @@ private final class OpenCodeConsoleKeys: ObservableObject {
   }
 }
 
-/// What `encodeURIComponent` leaves as it is.
-private let openCodeModelCharacters = CharacterSet(
-  charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()"
-)
-
-/// The paid service a chosen model (`opencode/<service>/<model>`) belongs to.
-/// Zen's free models need no key, so they count for none.
-private func openCodePaidService(of modelId: String) -> String? {
-  let parts = modelId.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-  guard parts.count == 3, parts[0] == "opencode", openCodeHouseProviders.contains(parts[1]),
-        let model = parts[2].removingPercentEncoding, ApiConnectionValidation.isValidModelId(model),
-        model.addingPercentEncoding(withAllowedCharacters: openCodeModelCharacters) == parts[2],
-        model.lowercased() != "big-pickle", !model.lowercased().hasSuffix("-free") else { return nil }
-  return parts[1]
-}
-
 /// The page's top: one icon of a normal size and the name. The computers come right after it.
 struct OpenCodePageHeader: View {
   var body: some View {
@@ -998,9 +982,15 @@ struct OpenCodePlansSection: View {
   /// A change to the account's API connections is a reason to read again.
   @ObservedObject private var connections = ApiConnectionsStore.shared
   @ObservedObject private var keys = OpenCodeConsoleKeys.shared
-  @State private var connecting = false
-  @State private var addsKey = false
-  @State private var showsKeys = false
+  private enum KeyDestination: Hashable { case connect, manage }
+  @State private var destination: KeyDestination?
+
+  /// A switch for new chats can change without changing the key's revision.
+  private var refreshToken: [String?] {
+    guard destination == nil else { return [] }
+    let disabled = connections.preferences.targets.first { $0.harness == .opencode && $0.machineKey == machine?.key }?.disabled ?? []
+    return [account.identity?.userId] + connections.connections.map(\.revision) + disabled
+  }
 
   var body: some View {
     ADESettingsSection("Plans") {
@@ -1017,20 +1007,11 @@ struct OpenCodePlansSection: View {
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, ADEKit.inset)
     }
-    // Toggling a connection leaves its key revision unchanged. Reload on return too.
-    .task(id: showsKeys ? [] : [account.identity?.userId] + connections.connections.map(\.revision)) {
-      if !showsKeys { await keys.load(syncService) }
+    .task(id: refreshToken) {
+      if destination == nil { await keys.load(syncService) }
     }
-    .navigationDestination(isPresented: $showsKeys) { SettingsApiKeysPage(syncService: syncService) }
-    .sheet(isPresented: $connecting, onDismiss: {
-      // The page opens after the sheet is gone, so the two do not move at once.
-      if addsKey { showsKeys = true }
-      addsKey = false
-    }) {
-      OpenCodeConnectSheet {
-        addsKey = true
-        connecting = false
-      }
+    .navigationDestination(item: $destination) { request in
+      SettingsApiKeysPage(syncService: syncService, preset: request == .connect ? .openCodeConsole : nil)
     }
   }
 
@@ -1044,7 +1025,7 @@ struct OpenCodePlansSection: View {
   @ViewBuilder
   private var action: some View {
     if keys.connected || keys.failed {
-      Button { showsKeys = true } label: {
+      Button { destination = .manage } label: {
         ADESettingsRow(title: keys.connected ? "Manage connection" : "Open API keys", titleColor: ADEColor.accent) {
           HStack(spacing: 8) {
             if keys.connected { Text("Connected").font(.subheadline).foregroundStyle(ADEColor.textSecondary) }
@@ -1054,7 +1035,7 @@ struct OpenCodePlansSection: View {
       }
       .buttonStyle(ADEKitRowButtonStyle())
     } else if keys.settled || account.identity == nil {
-      ADESettingsActionRow(title: "Connect OpenCode") { connecting = true }
+      ADESettingsActionRow(title: "Connect OpenCode") { destination = .connect }
     } else {
       ADESettingsLoadingRow(title: "Checking…")
     }
@@ -1086,54 +1067,6 @@ struct OpenCodePlansSection: View {
 
   private func planLine(_ text: String) -> some View {
     Text(text).font(.subheadline).foregroundStyle(ADEColor.textSecondary)
-  }
-}
-
-/// The short step before the API keys page.
-private struct OpenCodeConnectSheet: View {
-  let onAddKey: () -> Void
-  @Environment(\.dismiss) private var dismiss
-  @Environment(\.openURL) private var openURL
-  /// Where the person makes the key.
-  private static let consoleURL = URL(string: "https://opencode.ai/auth")!
-
-  var body: some View {
-    NavigationStack {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-          step(1, "Get a key from the OpenCode Console.")
-          step(2, "Add it to \(Brand.name) and choose your models.")
-          Text("Zen uses your OpenCode balance. Go needs a subscription.")
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textSecondary)
-          Button("Add API key", action: onAddKey)
-            .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
-            .padding(.top, 6)
-          Button("Get a key") { openURL(Self.consoleURL) }
-            .buttonStyle(ADEKitButtonStyle(wide: true))
-        }
-        .font(.subheadline)
-        .foregroundStyle(ADEColor.textPrimary)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(20)
-      }
-      .navigationTitle("Connect OpenCode")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-      }
-    }
-    .presentationDetents([.medium, .large])
-  }
-
-  /// A second line of text starts under the first one, not under the number.
-  private func step(_ number: Int, _ text: String) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 8) {
-      Text("\(number).").monospacedDigit().foregroundStyle(ADEColor.textSecondary)
-      Text(text)
-    }
-    .accessibilityElement(children: .combine)
   }
 }
 

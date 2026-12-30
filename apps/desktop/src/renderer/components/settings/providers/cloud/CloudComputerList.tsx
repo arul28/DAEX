@@ -11,7 +11,6 @@ import { THIS_MACHINE_ID } from "../../../../../shared/machineIdentity";
 import { machineScopePin } from "../../../../../shared/machineScope";
 import type { OpenProjectBinding } from "../../../../../shared/types";
 import { isProviderInstanceProvider, providerAccountCanTakeChats, type ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
-import { DAEX_CLOUD_WHERE_KEY } from "../../../../../shared/whereScope";
 import { useTicker } from "../../../../lib/ticker";
 import { invalidateAiDiscoveryCache } from "../../../../lib/aiDiscoveryCache";
 import { connectMachine } from "../../../../lib/machineConnect";
@@ -24,21 +23,19 @@ import { useCloudMachines } from "../../../remoteTargets/useCloudMachines";
 import { showToast } from "../../../app/toast/toastStore";
 import { AnchoredMenu } from "../../../ui/AnchoredMenu";
 import { confirmDialog } from "../../../ui/dialog/confirm";
-import { Banner } from "../../../ui/notice/Banner";
 import { useMenuKeys } from "../../../ui/useMenuKeys";
 import { dashLanes, removedReasonText, STATE_LABEL, type DashLane } from "../../cloudDashboard/cloudDashboardModel";
-import { ProviderPanel } from "../../providerSectionPrimitives";
 import { settingsMachineScope, SettingsMachineScopeProvider, useSettingsMachineScope, type SettingsMachineScope } from "../../SettingsMachineScope";
 import { AntigravityAccounts, antigravityLoginSummary, antigravityMethodOf } from "../accounts/AntigravityAccounts";
 import { CopilotAccounts } from "../accounts/CopilotAccounts";
 import { copilotLoginSummary, useCopilotAccounts } from "../accounts/useCopilotAccounts";
-import { AddApiKeyButton, ApiKeyAccountCard, ApiKeySuggestionCard, useApiKeySheet, useKeySuggestion } from "../accounts/ApiKeyAccountCard";
 import { MachineAccountsView, useMachineAccounts, useMachineProviderKeys } from "../accounts/ProviderAccountsPanel";
 import { useAntigravitySignIn } from "../accounts/useAntigravitySignIn";
 import { ComputerMenuItem } from "../computers/ComputerMenus";
 import { CLOUD_COMPUTER_PLACE, KeyPlaceProvider, type ProviderKeyState } from "../keys/useAccountProviderKeys";
 import { openCodeAccountsSummary, useOpenCodeAccounts } from "../opencode/OpenCodeAccounts";
-import type { MachineFirstPageProvider, MachineFirstSettingsProvider } from "../providerPageModel";
+import type { MachineFirstPageProvider } from "../providerPageModel";
+import { CloudHarnessKeys, CloudProviderKeys } from "./CloudProviderKeys";
 import { CloudProviderSignInSheet, wakeUsesCredits } from "./CloudProviderSignInSheet";
 import { OpenCodeCloudKeys } from "./OpenCodeCloudKeys";
 
@@ -143,32 +140,6 @@ function LaneGroup({ title, startOpen, children }: { title: string; startOpen: b
   );
 }
 
-/** The key every cloud computer shares. An account is signed in on one computer, so accounts are in its row. */
-function CloudKeyPanel({ provider, keys }: { provider: MachineFirstSettingsProvider; keys: ProviderKeyState }) {
-  const keySheet = useApiKeySheet(keys, BRAND.CLOUD_NAME);
-  const suggestion = useKeySuggestion(keys, provider, DAEX_CLOUD_WHERE_KEY);
-  return (
-    <>
-      {/* Only the key every cloud computer shares. An account is signed in on one computer, so accounts are in its row below. */}
-      <ProviderPanel title={`${BRAND.CLOUD_NAME} API key`} bodyStyle={{ gap: 10 }} actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}>
-        {keys.error ? (
-          <Banner layout="inline" model={{
-            id: "cloud-key-read", tone: "warning", title: keys.error,
-            actions: [keys.cloudReplacementId || keys.personalCloudAccess
-              ? { label: "Cloud key settings", variant: "secondary", onClick: keySheet.replace }
-              : { label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
-          }} />
-        ) : null}
-        <ApiKeyAccountCard keys={keys} inUse={keys.saved?.useForCloudChats === true} onSelect={null} onManage={keySheet.open} onReplace={keySheet.replace} />
-        {suggestion.shown ? <ApiKeySuggestionCard keys={keys} onDismiss={suggestion.dismiss} placeName={BRAND.CLOUD_NAME} onManage={keySheet.open} /> : null}
-        {keys.loading ? <p role="status">Checking for a saved key…</p>
-          : !keys.error && !keys.saved?.here && !suggestion.shown ? <p>Add a key to make it available on every cloud computer. New chats don't start on it unless you turn that on.</p> : null}
-      </ProviderPanel>
-      {keySheet.element}
-    </>
-  );
-}
-
 export function CloudComputerList({ provider, label, lanes, keys, onLanePin, InScope }: Provider & {
   InScope: ProviderInScopeView;
   lanes: ReturnType<typeof useProviderCloudLanes>;
@@ -269,10 +240,18 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin, InS
   const moving = lanes.rows.filter((lane) => ![awake, asleep, gone].some((group) => group.includes(lane)));
   return (
     <div className="ade-pv-cloud-lanes">
-      {provider === "opencode" ? <OpenCodeCloudKeys />
-        // Copilot's list holds its accounts and its token.
-        : provider === "copilot" ? <CopilotAccounts flow={cloudCopilot} keys={keys} mode="cloud" onChanged={() => invalidateAiDiscoveryCache()} />
-          : <CloudKeyPanel provider={provider} keys={keys} />}
+      {/* Copilot shares GitHub accounts and its token across Cloud. Other sign-ins belong to the computer rows below. */}
+      {provider === "opencode" ? (
+        <>
+          <OpenCodeCloudKeys />
+          <CloudHarnessKeys harness="opencode" />
+        </>
+      ) : isCopilot ? (
+        <>
+          <CopilotAccounts flow={cloudCopilot} keys={keys} mode="cloud" onChanged={() => invalidateAiDiscoveryCache()} />
+          <CloudHarnessKeys harness="copilot" />
+        </>
+      ) : <CloudProviderKeys keys={keys} />}
 
       <header className="ade-pv-lanes-head">
         <h3>Cloud computers</h3>

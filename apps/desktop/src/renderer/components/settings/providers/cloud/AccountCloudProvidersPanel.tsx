@@ -9,6 +9,7 @@ import type {
 } from "../../../../../shared/accountCloudLaunches";
 import type { CloudMachine } from "../../../../../shared/adeCloud";
 import { isOpenCodeApiConnectionProviderId } from "../../../../../shared/apiConnections";
+import { refreshConnectionPreferences } from "../../../../hooks/useConnectionPreferences";
 import { useCloudModelCatalog } from "../../../../state/cloudModelCatalog";
 import { accountReadStamp, accountScope, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
 import { useAppStore } from "../../../../state/appStore";
@@ -230,6 +231,11 @@ export function AccountCloudProvidersPanel({ onOpenAccounts }: {
   const active = tiles.find(({ descriptor }) => descriptor.id === signingIn?.provider);
   const edited = tiles.find(({ descriptor }) => descriptor.id === editing);
   const editedKey = edited ? nativeKeyProvider(edited.descriptor.id) : null;
+  const refreshKeys = () => {
+    beginChange()(null);
+    // A linked key can lose Cloud access without changing the link's revision.
+    refreshConnectionPreferences();
+  };
 
   return (
     <div className="ade-pv-page">
@@ -344,8 +350,8 @@ export function AccountCloudProvidersPanel({ onOpenAccounts }: {
           provider={editedKey}
           open
           defaultWhere={ONLY_CLOUD}
-          onSaved={() => beginChange()(null)}
-          onDeleted={() => beginChange()(null)}
+          onSaved={refreshKeys}
+          onDeleted={refreshKeys}
           onClose={() => setEditing(null)}
         />
       ) : edited?.signIn ? (

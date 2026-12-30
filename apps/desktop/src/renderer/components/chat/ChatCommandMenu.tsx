@@ -1,8 +1,10 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import {
   forwardRef,
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -44,9 +46,13 @@ import {
 } from "../../../shared/chatMentions";
 import { LinearMark } from "../lanes/linearBrand";
 import {
+  modelMentionHarnessLabel,
   rankComposerModelMatches,
-  type ComposerModelSuggestion,
 } from "../../../shared/modelMentions";
+import { isMentionConnection } from "../../../shared/mentionConnection";
+import { useLatestCallback } from "../../lib/stableIdentity";
+import type { ModelPickerConnections } from "../shared/ModelPicker/pickerConnections";
+import type { ComposerModelSuggestion } from "./composerModelChip";
 import {
   classifySlashCommand,
   scoreSlashCommand,
@@ -91,7 +97,7 @@ export type ComposerPrSuggestion = {
 export type ChatCommandMenuHandle = {
   moveUp(): void;
   moveDown(): void;
-  /** Returns true when a row was actually selected (the menu had a match). */
+  /** True if the menu consumed the key, including recovery from a stale choice. */
   selectCurrent(): boolean;
 };
 
@@ -123,6 +129,10 @@ type ChatCommandMenuProps = {
   modelOptions?: ComposerModelSuggestion[];
   /** This machine's model list is being read; the @ menu says so in a quiet row. */
   modelsLoading?: boolean;
+  /** Present after a failed preferences read. Retry at most once per @ menu. */
+  retryConnections?: () => void;
+  machineRead?: ModelPickerConnections["machineRead"];
+  supportsConnectionRoutes?: ModelPickerConnections["supportsConnectionRoutes"];
   /** Why the model list may lack some of the computer's models; the @ menu says it in a quiet row. */
   modelsPartialNote?: string | null;
   /** Model ids picked recently, newest first; matching ones lead the Models section. */
@@ -417,12 +427,14 @@ function lowestScore(sections: RawSection[]): string | null {
 function MenuRow({
   index,
   selected,
+  label,
   onHover,
   onSelect,
   children,
 }: {
   index: number;
   selected: boolean;
+  label?: string;
   onHover: (index: number) => void;
   onSelect: (index: number) => void;
   children: React.ReactNode;
@@ -431,11 +443,16 @@ function MenuRow({
     <div
       data-active={selected}
       data-menu-index={index}
+      role="option"
+      aria-selected={selected}
+      aria-label={label}
+      title={label}
       className={cn(
         "ade-chat-drawer-row mx-1 flex cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-[11px]",
         selected ? "text-fg/88" : "text-fg/58",
       )}
-      onMouseEnter={() => onHover(index)}
+      // A refresh can replace the row under a stationary pointer.
+      onMouseMove={selected ? undefined : () => onHover(index)}
       onClick={() => onSelect(index)}
     >
       {children}
@@ -478,10 +495,10 @@ function getViewportMenuStyle(anchor: NonNullable<ChatCommandMenuProps["anchor"]
 
 export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenuProps>(
   function ChatCommandMenu(
-    { trigger, slashCommands, onFileSearch, onMentionSearch, onPrSearch, modelOptions, modelsLoading = false, modelsPartialNote = null, recentModelIds, cloudOption = null, anchor, onSelect, onClose, onNoMatches },
+    { trigger, slashCommands, onFileSearch, onMentionSearch, onPrSearch, modelOptions, modelsLoading = false, modelsPartialNote = null, retryConnections, machineRead, supportsConnectionRoutes, recentModelIds, cloudOption = null, anchor, onSelect, onClose, onNoMatches },
     ref,
   ) {
-    const [selectedIndex, setSelectedIndex] = useState(0);
+    const [highlight, setHighlight] = useState<number | string>(0);
     const [expandedSections, setExpandedSections] = useState<Set<string>>(() => new Set());
     const listRef = useRef<HTMLDivElement | null>(null);
 
@@ -506,7 +523,24 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
 
     // ---- @ sources: files + entity mentions, each independently debounced ----
     const atQuery = triggerType === "at" ? triggerQuery.trim() : "";
+    const privateMode = useStreamerMode();
     const atActive = triggerType === "at";
+    const retriedConnections = useRef(false);
+    useEffect(() => {
+      if (!atActive) retriedConnections.current = false;
+      else if (retryConnections && !retriedConnections.current) {
+        retriedConnections.current = true;
+        retryConnections();
+      }
+    }, [atActive, retryConnections]);
+    // A failure while browsing stays visible. Retry on the next opening,
+    // never on every keystroke or in response to another failed read.
+    const retryMachineOnOpen = useLatestCallback(() => {
+      if (machineRead?.status === "partial") machineRead.retry();
+    });
+    useEffect(() => {
+      if (atActive) retryMachineOnOpen();
+    }, [atActive, retryMachineOnOpen]);
     // `@pr`, `@mac`, `@chat`, `@lane`, `@term` narrow the menu to one kind.
     // The mention service parses the same prefix, so the raw query goes to it.
     const atFilter = useMemo(
@@ -596,14 +630,18 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
       const atSearchQuery = atFilter.kind ? atFilter.rest : atQuery;
       const sections: RawSection[] = [];
       if (!atFilter.kind) {
-        const models = rankComposerModelMatches(modelOptions ?? [], atQuery, { recentModelIds });
+        // Search and rank by the actual model, never by opaque base64 text.
+        // Keep the original row so two accounts remain distinct on selection.
+        const models = rankComposerModelMatches((modelOptions ?? []).map(model => ({
+          ...model, modelId: model.searchModelId ?? model.modelId, original: model,
+        })), atQuery, { recentModelIds });
         sections.push({
           key: "models",
           label: "Models",
           Icon: Sparkle,
           accent: SECTION_ACCENT.models,
           moreLabel: "models",
-          rows: models.entries.map((entry) => ({ item: { type: "model" as const, model: entry.model }, score: entry.score })),
+          rows: models.entries.map((entry) => ({ item: { type: "model" as const, model: entry.model.original }, score: entry.score })),
         });
       }
 
@@ -680,14 +718,27 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
     );
     const showsMcp = sections.some((section) => section.key === "mcp" || section.key.startsWith("mcp:"));
 
-    // ---- Reset selection when items change; collapse sections on a new query ----
-    useEffect(() => {
-      setSelectedIndex((prev) => (items.length ? Math.min(prev, items.length - 1) : 0));
-    }, [items.length]);
-    useEffect(() => {
-      setSelectedIndex(0);
+    // A refresh can reorder, replace or remove a key while the menu is open.
+    // Enter must never accept a different payer at the same keyboard index.
+    const index = typeof highlight === "number" ? Math.max(0, Math.min(highlight, items.length - 1))
+      : items.findIndex(item => item.type === "model" && item.model.modelId === highlight);
+    // An async model result can displace a file or an empty list. A numeric
+    // highlight never authorizes the payer that just arrived at that index.
+    const candidate = items[index];
+    const needsChoice = typeof highlight === "number" && candidate?.type === "model" && isMentionConnection(candidate.model.modelId);
+    const selectedIndex = needsChoice ? -1 : index;
+    const selectedItem = items[selectedIndex];
+    const setSelectedIndex = useCallback((index: number) => {
+      const item = items[index];
+      setHighlight(item?.type === "model" && isMentionConnection(item.model.modelId) ? item.model.modelId : index);
+    }, [items]);
+    // Pin the initial row before keyboard input, only for a new search.
+    // Keeping the query open across a refresh must preserve a missing ID.
+    const selectFirst = useLatestCallback(() => setSelectedIndex(0));
+    useLayoutEffect(() => {
+      selectFirst();
       setExpandedSections(new Set());
-    }, [trigger?.query, trigger?.type]);
+    }, [selectFirst, triggerQuery, triggerType]);
 
     // ---- Scroll selected item into view ----
     useEffect(() => {
@@ -726,17 +777,22 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
       () => ({
         moveUp() {
           if (!items.length) return;
-          setSelectedIndex((prev) => (prev <= 0 ? items.length - 1 : prev - 1));
+          setSelectedIndex(selectedIndex <= 0 ? items.length - 1 : selectedIndex - 1);
         },
         moveDown() {
           if (!items.length) return;
-          setSelectedIndex((prev) => (prev >= items.length - 1 ? 0 : prev + 1));
+          setSelectedIndex(selectedIndex >= items.length - 1 ? 0 : selectedIndex + 1);
         },
         selectCurrent() {
-          return handleSelect(selectedIndex);
+          if (selectedIndex >= 0) return handleSelect(selectedIndex);
+          // Acknowledge a changed result without selecting a replacement or
+          // sending the draft. The next Enter acts on the visible highlight.
+          if (items.length) setSelectedIndex(0);
+          else onClose();
+          return true;
         },
       }),
-      [items.length, selectedIndex, handleSelect],
+      [items.length, selectedIndex, setSelectedIndex, handleSelect, onClose],
     );
 
     // ---- Visibility ----
@@ -748,12 +804,21 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
     const query = trigger?.query.trim() ?? "";
     const isAtTrigger = trigger?.type === "at";
     const isHashTrigger = trigger?.type === "hash";
-    const canSearchAt = Boolean(onFileSearch) || Boolean(onMentionSearch);
+    const canSearchAt = Boolean(onFileSearch || onMentionSearch || modelOptions?.length);
     const loading = fileLoading || mentionLoading || prLoading;
     // Models are part of a plain @ search only (a kind word narrows them out).
-    const atModelsLoading = isAtTrigger && !atFilter.kind && modelsLoading;
+    const atModels = isAtTrigger && !atFilter.kind;
+    const checkingRoutes = atModels && supportsConnectionRoutes === null;
+    const needsUpdate = atModels && supportsConnectionRoutes === false;
+    const atModelsLoading = atModels && (checkingRoutes || modelsLoading || machineRead?.status === "pending");
+    const partialMachine = atModels && machineRead?.status === "partial";
     // One word can be the name of a model that this list lacks. More words are a sentence.
-    const atModelsNote = isAtTrigger && !atFilter.kind && !modelsLoading && query.length > 0 && !/\s/.test(query) ? modelsPartialNote : null;
+    const atModelsNote = !atModels ? null
+      : needsUpdate ? `Update ${BRAND.NAME} on this computer to mention a model with an account or API key.`
+      : checkingRoutes ? null
+      : retryConnections ? "Couldn’t refresh connections. Reopen @ to try again."
+      : partialMachine ? "Some accounts or keys couldn’t be checked on this computer. Reopen @ to retry."
+      : !atModelsLoading && query.length > 0 && !/\s/.test(query) ? modelsPartialNote : null;
 
     // ---- Dead-query dismissal ----
     // An @ query that settles with zero rows is reported once so the owner can
@@ -774,14 +839,14 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
       // A failed file search shows its sentence; it is not a dead query.
       // A model list still being read can still match: not a dead query yet.
       // A list that may lack models says so.
-      if (!trigger.query.trim() || loading || atModelsLoading || atModelsNote || items.length > 0 || (trigger.type === "at" && fileError)) return;
+      if (selectedIndex < 0 || !trigger.query.trim() || loading || atModelsLoading || atModelsNote || items.length > 0 || (trigger.type === "at" && fileError)) return;
       if (reportedEmptyQueryRef.current === trigger.query) return;
       reportedEmptyQueryRef.current = trigger.query;
       onNoMatches?.(trigger);
-    }, [trigger, canSearchAt, loading, atModelsLoading, atModelsNote, items.length, onNoMatches, onPrSearch, fileError]);
+    }, [trigger, canSearchAt, loading, atModelsLoading, atModelsNote, items.length, onNoMatches, onPrSearch, fileError, selectedIndex]);
 
     // One empty-state message; the branches are mutually exclusive by construction.
-    const emptyMessage = !trigger || loading || (atModelsLoading && items.length === 0)
+    const emptyMessage = !trigger || loading || ((atModelsLoading || ((partialMachine || needsUpdate) && !fileError)) && items.length === 0)
       ? null
       : isAtTrigger && !canSearchAt
         ? "Search unavailable for this session"
@@ -825,18 +890,15 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
             {/* Header hint */}
             <div className="flex items-center gap-2 border-b border-fg/[0.06] px-3.5 py-2.5">
               {trigger!.type === "at" ? (
-                <>
-                  <MagnifyingGlass size={12} weight="bold" className="text-violet-400/60" />
-                  <span className="text-[10px] font-medium tracking-wide text-fg/46">
-                    {onMentionSearch
-                      ? atFilter.kind
-                        ? MENTION_SECTION_LABEL[atFilter.kind]
-                        : atQuery
-                          ? `Best match · models, files, chats, lanes, terminals, PRs, people, machines, ${BRAND.BOTS_NOUN}`
-                          : `Recent · type pr, people, mac, chat, lane, term, or ${BRAND.BOT_NOUN} to narrow`
-                      : "File search"}
-                  </span>
-                </>
+                <span className="text-[10px] font-medium tracking-wide text-fg/46">
+                  {onMentionSearch
+                    ? atFilter.kind
+                      ? MENTION_SECTION_LABEL[atFilter.kind]
+                      : atQuery
+                        ? "Best matches"
+                        : "Recent"
+                    : "File search"}
+                </span>
               ) : isHashTrigger ? (
                 <>
                   <MagnifyingGlass size={12} weight="bold" className="text-violet-400/60" />
@@ -851,7 +913,12 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
             </div>
 
             {/* Results list */}
-            <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto py-1">
+            <div role="status" className={selectedIndex < 0 ? "px-3 py-2 text-[11px] text-fg/70" : "sr-only"}>
+              {needsChoice ? "Choose a model to continue."
+                : selectedIndex < 0 ? "This connection changed. Choose a model again."
+                : selectedItem?.type === "model" ? `${selectedItem.model.title} · ${selectedItem.model.subtitle}` : null}
+            </div>
+            <div ref={listRef} role="listbox" aria-label="Suggestions" className="min-h-0 flex-1 overflow-y-auto py-1">
               {/* Loading state — only when there is nothing cached to show */}
               {loading && (trigger!.type === "at" || trigger!.type === "hash") && items.length === 0 && (
                 <div className="flex items-center gap-2 px-3 py-2">
@@ -864,12 +931,13 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
               {atModelsLoading && !(loading && items.length === 0) && (
                 <div className="flex items-center gap-2 px-3 py-2">
                   <SpinnerGap size={12} weight="bold" className="animate-spin text-violet-400/50" />
-                  <span className="text-[11px] text-fg/30">Loading models…</span>
+                  <span role="status" className="text-[11px] text-fg/70">
+                    {checkingRoutes ? "Checking which connections this computer supports…" : "Loading models…"}
+                  </span>
                 </div>
               )}
 
-              {/* The computer can't be asked, and its last known list may be short */}
-              {atModelsNote && <div role="note" className="px-3 py-2 text-[11px] text-fg/40">{atModelsNote}</div>}
+              {atModelsNote && <div role="status" className="px-3 py-2 text-[11px] text-fg/70">{atModelsNote}</div>}
 
               {/* Empty state */}
               {emptyMessage && <div className="px-3 py-2 text-[11px] text-fg/30">{emptyMessage}</div>}
@@ -899,9 +967,9 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
                         >
                           <Plus size={12} weight="bold" className={iconClass} />
                           <span className="truncate text-fg/50">
-                            + {item.count} more {item.label}
+                            {item.count} more {item.label}
                           </span>
-                          <span className="ml-auto shrink-0 text-[10px] text-fg/30">Tab to expand</span>
+                          <span className="ml-auto shrink-0 text-[10px] text-fg/30 max-[500px]:hidden [@media(pointer:coarse)]:hidden">Tab to expand</span>
                         </MenuRow>
                       );
                     }
@@ -1073,35 +1141,52 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
                     }
 
                     if (item.type === "model") {
+                      const { title, subtitle, connectionLabel, provider, routeLabel } = item.model;
+                      const tail = privateMode ? undefined : item.model.maskedKeyTail;
                       return (
                         <MenuRow
                           key={`model:${item.model.modelId}`}
+                          label={[title, subtitle, tail].filter(Boolean).join(" · ")}
                           index={index}
                           selected={isSelected}
                           onHover={setSelectedIndex}
                           onSelect={handleSelect}
                         >
-                          <ModelRowLogo
-                            modelFamily={item.model.modelFamily ?? ""}
-                            cliCommand={item.model.cliCommand}
-                            modelId={item.model.modelId}
-                            providerModelId={item.model.providerModelId}
-                            openCodeProviderId={item.model.openCodeProviderId}
-                            size={13}
-                          />
-                          <span className={cn("truncate", labelClass)}>{item.model.title}</span>
-                          {/* The same model can run through several routes (a
-                              subscription, a pay-per-use account, an API key);
-                              the route says which one this row bills. */}
-                          {item.model.routeLabel || item.model.subtitle ? (
-                            <span className="shrink-0 text-[11px] text-fg/40">
-                              via {item.model.routeLabel ?? item.model.subtitle}
-                            </span>
-                          ) : null}
-                          <span className="ml-auto flex shrink-0 items-center gap-1">
-                            {item.model.provider ? <ProviderLogo family={item.model.provider} size={11} /> : null}
-                            {item.model.routeKey ? <ProviderLogo family={item.model.routeKey} size={11} /> : null}
-                          </span>
+                          {connectionLabel && provider ? (
+                            <>
+                              <ProviderLogo family={provider === "codex" ? "openai" : provider} size={14} />
+                              <span className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 whitespace-nowrap min-[500px]:grid-cols-[minmax(0,1fr)_minmax(0,42%)_6.5em]">
+                                <span className={cn("truncate", labelClass)}>{title}</span>
+                                <span className="col-span-2 row-start-2 flex min-w-0 items-center gap-1.5 text-[10px] text-fg/65 min-[500px]:col-span-1 min-[500px]:row-auto min-[500px]:justify-end">
+                                  {routeLabel ? (
+                                    <span className="max-w-[42%] shrink-0 truncate">{routeLabel} ·</span>
+                                  ) : null}
+                                  <span className="min-w-0 truncate font-medium text-fg/85">{connectionLabel}</span>
+                                  {tail && <span data-streamer-private="" className="shrink-0 tabular-nums">{tail}</span>}
+                                </span>
+                                <span className="text-right text-[10px] text-fg/65">{modelMentionHarnessLabel(provider)}</span>
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <ModelRowLogo
+                                modelFamily={item.model.modelFamily ?? ""}
+                                cliCommand={item.model.cliCommand}
+                                modelId={item.model.modelId}
+                                providerModelId={item.model.providerModelId}
+                                openCodeProviderId={item.model.openCodeProviderId}
+                                size={13}
+                              />
+                              <span className={cn("min-w-0 truncate", labelClass)}>{title}</span>
+                              {routeLabel || subtitle ? (
+                                <span className="min-w-0 max-w-[50%] truncate text-fg/50">via {routeLabel ?? subtitle}</span>
+                              ) : null}
+                              <span aria-hidden className="ml-auto flex shrink-0 items-center gap-1">
+                                {provider ? <ProviderLogo family={provider} size={11} /> : null}
+                                {item.model.routeKey ? <ProviderLogo family={item.model.routeKey} size={11} /> : null}
+                              </span>
+                            </>
+                          )}
                         </MenuRow>
                       );
                     }
@@ -1171,8 +1256,9 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
             </div>
 
             {/* Key hints, and a way to the servers while their rows are listed */}
-            <div className="flex items-center gap-2 border-t border-fg/[0.06] px-3.5 py-1.5 text-[10px] text-fg/32">
-              <span className="min-w-0 truncate">↑↓ move · Tab insert · Esc close</span>
+            <div className={cn("flex items-center gap-2 border-t border-fg/[0.06] px-3.5 py-1.5 text-[10px] text-fg/32",
+              !showsMcp && "max-[500px]:hidden [@media(pointer:coarse)]:hidden")}>
+              <span className="min-w-0 truncate max-[500px]:hidden [@media(pointer:coarse)]:hidden">↑↓ move · Tab insert · Esc close</span>
               {showsMcp ? (
                 <MenuSettingsFooter
                   variant="inline"

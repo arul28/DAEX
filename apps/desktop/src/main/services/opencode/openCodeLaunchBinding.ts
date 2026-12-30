@@ -10,7 +10,7 @@ import { readOpenCodeCredentials } from "./openCodeCredentials";
 import type { OpenCodeProviderMap } from "./openCodeConfig";
 import type { OpenCodeModelRef } from "./openCodeSession";
 
-type Selection = { source: string; id: string; keyVersion?: string };
+type Selection = import("../../../shared/connectionPreferences").ConnectionSelection;
 export type OpenCodeLaunchPin = {
   openCodeSelection?: Selection;
   connectionKeyVersion?: string;
@@ -110,13 +110,6 @@ export function matchingOpenCodePin(input: OpenCodeLaunchPin, model: OpenCodeMod
   return input.openCodeSelection?.source === model.providerID ? openCodeLaunchPin(input) : {};
 }
 
-type ConsoleLookup = (args: {
-  harness: "opencode";
-  openCodeSelection: Selection & { id: `api:${string}` };
-  connectionKeyVersion: string;
-  model: string;
-}) => { key: string; openCodeConsole?: true } | null;
-
 export class OpenCodeConsoleKeyUnavailableError extends Error {
   constructor() {
     super("This OpenCode Console key changed or is no longer available here. Choose a key again.");
@@ -148,16 +141,11 @@ export async function resolveOpenCodeLaunchBinding(args: {
   }
   if (!choice?.keyVersion) throw new Error("Choose an OpenCode Console API key for Zen or Go in Settings.");
   await assertOpenCodePlanModel(source, modelId);
-  // The account vault owns the lookup and all scope, marker and revision
-  // checks. A host missing the new vault adapter must never use ambient auth.
-  const vault = await import("./openCodeApiConnections") as typeof import("./openCodeApiConnections") & {
-    scopedApiConnectionForLaunch?: ConsoleLookup;
-  };
-  if (!vault.scopedApiConnectionForLaunch) throw new Error("Update DAEX on this computer to use an OpenCode Console key.");
+  const vault = await import("./openCodeApiConnections");
   const sync = await vault.syncOpenCodeApiConnections({ pullVault: true });
   if (!sync.ok || !sync.pulled) throw new Error("DAEX couldn’t check the OpenCode Console key. Check your connection and try again.");
   const connection = vault.scopedApiConnectionForLaunch({
-    harness: "opencode", openCodeSelection: { ...choice, id: `api:${choice.id.slice(4)}` },
+    harness: "opencode", openCodeSelection: choice,
     connectionKeyVersion: choice.keyVersion, model: encodeOpenCodeRegistryId(source, modelId),
   });
   if (!connection?.openCodeConsole || !connection.key?.trim()) throw new OpenCodeConsoleKeyUnavailableError();

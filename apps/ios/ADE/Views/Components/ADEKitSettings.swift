@@ -5,6 +5,11 @@ import SwiftUI
 // Settings page is built from, after the desktop's `SettingsModern.tsx` and
 // `SettingsRows.tsx`, so the phone's pages read like the desktop's.
 
+extension EnvironmentValues {
+  /// Opt in where the page can reflow its controls below larger labels.
+  @Entry var adaptiveSettingsText = false
+}
+
 // MARK: - Settings page (desktop ModernPage / ModernSection / ModernRows / ModernRow)
 
 /// One calm scrolling column of sections on the page background, under a
@@ -421,6 +426,8 @@ struct ADESettingsHairline: View {
 
 /// One settings row: optional icon, title, optional hint, then the control.
 struct ADESettingsRow<Control: View>: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
+  @Environment(\.dynamicTypeSize) private var textSize
   let title: String
   var hint: String?
   var symbol: String?
@@ -440,28 +447,32 @@ struct ADESettingsRow<Control: View>: View {
   @ViewBuilder var control: () -> Control
 
   var body: some View {
-    HStack(spacing: 12) {
+    let stack = adaptive && textSize.isAccessibilitySize && symbol == nil
+    let layout = stack
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+      : AnyLayout(HStackLayout(spacing: 12))
+    layout {
       if let symbol {
         ADESettingsIconTile(symbol: symbol, tint: tint, size: symbolSize)
       }
       VStack(alignment: .leading, spacing: 2) {
         Text(title)
-          .font(.system(size: 15))
+          .font(adaptive ? .subheadline : .system(size: 15))
           .foregroundStyle(titleColor)
-          .lineLimit(titleLineLimit)
-          .fixedSize(horizontal: false, vertical: titleLineLimit == nil)
+          .lineLimit(adaptive && textSize.isAccessibilitySize ? nil : titleLineLimit)
+          .fixedSize(horizontal: false, vertical: titleLineLimit == nil || (adaptive && textSize.isAccessibilitySize))
         if let hint, !hint.isEmpty {
           Text(hint)
-            .font(.system(size: 12.5))
+            .font(adaptive ? .footnote : .system(size: 12.5))
             .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(hintLineLimit)
+            .lineLimit(adaptive && textSize.isAccessibilitySize ? nil : hintLineLimit)
             .fixedSize(horizontal: false, vertical: true)
         }
       }
       // The text takes the row's room before the spacer does; otherwise a
       // hint wrapped at half the row with empty space beside it.
       .layoutPriority(1)
-      Spacer(minLength: 8)
+      if !stack { Spacer(minLength: 8) }
       control()
         .layoutPriority(sizesControlFirst ? 2 : 0)
     }
@@ -541,14 +552,15 @@ struct ADESettingsLoadingRow: View {
 
 /// A menu's current choice, then the up-down chevrons that say it opens.
 struct ADESettingsMenuLabel: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
   let text: String
 
   var body: some View {
     HStack(spacing: 5) {
       Text(text)
-        .font(.system(size: 14))
+        .font(adaptive ? .subheadline : .system(size: 14))
         .foregroundStyle(ADEColor.textSecondary)
-        .lineLimit(1)
+        .lineLimit(adaptive ? 2 : 1)
       Image(systemName: "chevron.up.chevron.down")
         .font(.system(size: 11, weight: .semibold))
         .foregroundStyle(ADEColor.textMuted)
@@ -711,6 +723,7 @@ struct ADESettingsChevron: View {
 
 /// A tappable row that runs an action: accent text, or red for a destructive one.
 struct ADESettingsActionRow: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
   let title: String
   var symbol: String?
   var destructive = false
@@ -725,7 +738,7 @@ struct ADESettingsActionRow: View {
             .font(.system(size: 14, weight: .medium))
             .frame(width: 22)
         }
-        Text(title).font(.system(size: 15))
+        Text(title).font(adaptive ? .subheadline : .system(size: 15))
         Spacer(minLength: 0)
       }
       .foregroundStyle(destructive ? ADEColor.danger : ADEColor.accent)
@@ -739,6 +752,7 @@ struct ADESettingsActionRow: View {
 
 /// A one-line notice inside a section: a tone icon and a short message.
 struct ADESettingsNotice: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
   let message: String
   var tone: ADEKitTone = .warn
   var actionTitle: String?
@@ -749,25 +763,25 @@ struct ADESettingsNotice: View {
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 8) {
       Image(systemName: Self.symbol(for: tone))
-        .font(.system(size: 11, weight: .semibold))
+        .font(adaptive ? .caption.weight(.semibold) : .system(size: 11, weight: .semibold))
         .foregroundStyle(tone.color)
       VStack(alignment: .leading, spacing: 6) {
         Text(message)
-          .font(.system(size: 13))
+          .font(adaptive ? .footnote : .system(size: 13))
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
         if let actionTitle, let action {
           Button(actionTitle, action: action)
-            .buttonStyle(ADEKitButtonStyle())
+            .buttonStyle(ADEKitButtonStyle(adaptive: adaptive))
         }
       }
       Spacer(minLength: 0)
       if let dismiss {
         Button(action: dismiss) {
           Image(systemName: "xmark")
-            .font(.system(size: 11, weight: .semibold))
+            .font(adaptive ? .caption.weight(.semibold) : .system(size: 11, weight: .semibold))
             .foregroundStyle(ADEColor.textMuted)
-            .frame(width: 28, height: 28)
+            .frame(width: adaptive ? 44 : 28, height: adaptive ? 44 : 28)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -824,6 +838,8 @@ extension View {
 /// A settings section header: title, at most one hint line, optional trailing
 /// control. Drawn above `ADESettingsRows`, or (`inList`) as a List section header.
 struct ADESettingsHeader<Trailing: View>: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
+  @Environment(\.dynamicTypeSize) private var textSize
   var title: String?
   var hint: String?
   var symbol: String? = nil
@@ -832,7 +848,11 @@ struct ADESettingsHeader<Trailing: View>: View {
   @ViewBuilder var trailing: () -> Trailing
 
   var body: some View {
-    HStack(alignment: .bottom, spacing: 8) {
+    let stack = adaptive && textSize.isAccessibilitySize && hint != nil && Trailing.self != EmptyView.self
+    let layout = stack
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+      : AnyLayout(HStackLayout(alignment: adaptive && hint == nil ? .center : .bottom, spacing: 8))
+    layout {
       // A hint makes the heading two lines: the tile tops the first one.
       // Without one, the tile centres on the single title line.
       HStack(alignment: hint == nil ? .center : .top, spacing: 10) {
@@ -841,12 +861,12 @@ struct ADESettingsHeader<Trailing: View>: View {
         }
         headingText
       }
-      Spacer(minLength: 8)
+      if !stack { Spacer(minLength: 8) }
       trailing()
     }
     .textCase(nil)
-    .padding(.leading, inList ? -6 : 4)
-    .padding(.trailing, inList ? 0 : 4)
+    .padding(.leading, inList ? -6 : (stack ? 0 : 4))
+    .padding(.trailing, inList || adaptive ? 0 : 4)
     .padding(.bottom, inList ? 2 : 0)
     .accessibilityElement(children: .contain)
   }
@@ -855,12 +875,12 @@ struct ADESettingsHeader<Trailing: View>: View {
     VStack(alignment: .leading, spacing: 2) {
       if let title {
         Text(title)
-          .font(.system(size: symbol == nil ? 15 : 16, weight: .semibold))
+          .font(adaptive ? .subheadline.weight(.semibold) : .system(size: symbol == nil ? 15 : 16, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
       }
       if let hint {
         Text(hint)
-          .font(.system(size: 12.5))
+          .font(adaptive ? .footnote : .system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
       }
@@ -934,6 +954,12 @@ struct ADEBrand: Equatable {
     case "google": return make([0xFFFFFF, 0xE8F0FE], "ProviderGemini", ink: nil, scale: 0.68, edge: Color.black.opacity(0.08))
     case "deepseek": return make([0xFFFFFF, 0xE9EDFF], "ProviderDeepSeek", ink: nil, scale: 0.62, edge: Color.black.opacity(0.08))
     case "zai": return make([0x2A2A2F, 0x0B0B0D], "ProviderZai", ink: 0xFFFFFF)
+    // API provider marks from @lobehub/icons (see LobeHubIconsLicense in the asset catalog).
+    case "openrouter": return make([0x6566F1, 0x4849C7], "ProviderOpenRouter", ink: 0xFFFFFF, scale: 0.66)
+    case "mistral": return make([0xFFFFFF, 0xFFF2E5], "ProviderMistral", ink: nil, scale: 0.68, edge: Color.black.opacity(0.08))
+    case "groq": return make([0xF55036, 0xD43C24], "ProviderGroq", ink: 0xFFFFFF, scale: 0.7)
+    case "together": return make([0xFFFFFF, 0xF7F0FF], "ProviderTogether", ink: nil, scale: 0.62, edge: Color.black.opacity(0.08))
+    case "azure": return make([0xFFFFFF, 0xE8F3FF], "ProviderAzure", ink: nil, scale: 0.62, edge: Color.black.opacity(0.08))
     default:
       return make([0x2A2A2F, 0x111114], nil, ink: 0xF2F2F3, monogram: id.first.map { String($0).uppercased() } ?? "?")
     }
@@ -1169,6 +1195,7 @@ struct SettingsLazyRows<Item, ID: Hashable, Row: View>: View {
 
 /// The app catalogue and model list use the same search control.
 struct SettingsConnectionSearchField: View {
+  @Environment(\.adaptiveSettingsText) private var adaptive
   let placeholder: String
   @Binding var text: String
   let clearLabel: String
@@ -1176,11 +1203,11 @@ struct SettingsConnectionSearchField: View {
   var body: some View {
     HStack(spacing: 9) {
       Image(systemName: "magnifyingglass")
-        .font(.system(size: 15))
+        .font(adaptive ? .subheadline : .system(size: 15))
         .foregroundStyle(ADEColor.textSecondary)
         .accessibilityHidden(true)
       TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundStyle(ADEColor.textSecondary))
-        .font(.system(size: 16))
+        .font(adaptive ? .callout : .system(size: 16))
         .foregroundStyle(ADEColor.textPrimary)
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()

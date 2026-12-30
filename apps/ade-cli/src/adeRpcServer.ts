@@ -245,8 +245,9 @@ import type { CtoLinearQuickView } from "../../desktop/src/shared/types/cto";
 import type { LinearConnectionStatus } from "../../desktop/src/shared/types/linearSync";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
 import { resolveProviderInstanceForLaunch } from "./services/providerInstances/providerInstanceStore";
-import { resolveTrackedCliPreset } from "../../desktop/src/main/services/chat/harnessPresetLaunch";
-import { prepareHarnessLaunch } from "../../desktop/src/main/services/chat/harnessLaunchPrepare";
+import { sessionConnectionRoute } from "../../desktop/src/main/services/chat/sessionConnectionAdmission";
+import { admitNewCliConnection, assertDirectCliPayload, cliCloudKeyVersion, cliConnectionKeyVersion, prepareTrackedCliPreset } from "../../desktop/src/main/services/chat/trackedCliSelection";
+import { isConnectionRoute } from "../../desktop/src/shared/connectionRoute";
 import {
   buildTrackedCliLaunchCommand,
   deriveTrackedCliInitialInputSessionMeta,
@@ -775,13 +776,21 @@ const TOOL_SPECS: ToolSpec[] = [
         // Which of this machine's provider accounts the session signs in as.
         // Claude and Codex only; omit it to use the provider's default account.
         instanceId: { type: "string", minLength: 1 },
-        // The Custom provider (harness + where it runs + model) this CLI
-        // launches under, by id (the CLI resolves `--custom-provider <name>`).
-        // Ignored for grok/cursor/copilot/kimi, whose CLIs take no outside key
-        // and therefore launch on their own sign-in.
+        // A saved custom provider or a direct connection for this harness and model.
         presetId: { type: "string", minLength: 1 },
         // A stored API key, for a model chosen from a provider key.
         credentialId: { type: "string", minLength: 1 },
+        cloudKeyVersion: { type: "string", minLength: 1, maxLength: 70 },
+        disableAutomaticApiKey: { type: "boolean", description: "Keep an Antigravity or Copilot terminal on Google or GitHub sign-in." },
+        connectionKeyVersion: { type: "string", minLength: 1, maxLength: 256 },
+        openCodeSelection: {
+          type: "object", required: ["source", "id"], additionalProperties: false,
+          properties: {
+            source: { type: "string", minLength: 1 },
+            id: { type: "string", minLength: 1 },
+            keyVersion: { type: "string", minLength: 1, maxLength: 256 },
+          },
+        },
         tracked: { type: "boolean", default: true }
       }
     }
@@ -2411,6 +2420,21 @@ function savedRuleKeptBy(
     // caller can correct.
     captureError(error, { tags: { area: "rpc.model_name_guard" }, fingerprint: ["rpc", "model_name_guard", "saved_rule_read"] });
     return none;
+  }
+}
+
+/** Only the model pinned by an exact direct chat route is a provider's raw
+ * ID. Check the original wire fields before any stamping or normalization.
+ * Session admission still checks the revision and scope on this machine. */
+function directChatCreateModel(input: unknown): string | null {
+  if (!isRecord(input) || typeof input.presetId !== "string" || !isConnectionRoute(input.presetId)) return null;
+  try {
+    return sessionConnectionRoute({
+      ...input, mode: "chat", presetId: input.presetId,
+      provider: typeof input.provider === "string" ? input.provider : "",
+    })?.model ?? null;
+  } catch (error) {
+    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, error instanceof Error ? error.message : "Invalid API connection.");
   }
 }
 
@@ -8460,9 +8484,10 @@ async function runTool(args: {
       // `arg` (an object there reaches the action too), or `args`.
       const actionInput = argsList ? argsList[0] : hasScalarArg ? toolArgs.arg : toolArgs.args;
       const savedRule = savedRuleKeptBy(domain, action, actionInput, service);
-      assertActionModelNames(domain, action, actionInput, savedRule.modelNames);
+      const rawModel = domain === "chat" && action === "createSession" ? directChatCreateModel(actionInput) : null;
+      assertActionModelNames(domain, action, actionInput, rawModel ? new Set([rawModel]) : savedRule.modelNames);
       assertLaunchModels(domain, action, actionInput, {
-        readPresets: () => readHarnessPresetsFromMachine(resolveMachineAdeDir()),
+        readPresets: () => rawModel ? null : readHarnessPresetsFromMachine(resolveMachineAdeDir()),
         keptMissingModels: savedRule.missingModels,
       });
     }
@@ -10057,6 +10082,9 @@ async function runTool(args: {
   if (name === "start_cli_session") {
     const laneId = assertNonEmptyString(toolArgs.laneId, "laneId");
     const requestedChatSessionId = asOptionalTrimmedString(toolArgs.chatSessionId);
+    const openCodeSelection = assertDirectCliPayload(toolArgs);
+    const cloudKeyVersion = cliCloudKeyVersion(toolArgs);
+    const connectionKeyVersion = cliConnectionKeyVersion(toolArgs.connectionKeyVersion);
     const provider = parseCliSessionProvider(toolArgs.provider);
     const requestedPermissionMode = parseCliSessionPermissionMode(toolArgs.permissionMode);
     const requestedDroidPermissionMode = parseCliSessionDroidPermissionMode(toolArgs.droidPermissionMode);
@@ -10201,12 +10229,14 @@ async function runTool(args: {
     assertCliModelAllowed(model, asOptionalTrimmedString(toolArgs.modelId));
     if (!mayUseUserOnlyActions(session)) {
       assertCliLaunchModelNamed(model, provider);
-      assertFullModelName(model, provider);
-      // A Custom provider or route runs its own model; a different one named here
-      // would be replaced silently, so it is refused as on `chat.launchCli`.
-      assertLaunchModels("chat", "launchCli", { provider, model, presetId }, {
-        readPresets: () => readHarnessPresetsFromMachine(resolveMachineAdeDir()),
-      });
+      // assertDirectCliPayload already checked the exact raw model against
+      // the connection ID. It isn't a catalog alias or a saved Agent preset.
+      if (!isConnectionRoute(presetId)) {
+        assertFullModelName(model, provider);
+        assertLaunchModels("chat", "launchCli", { provider, model, presetId }, {
+          readPresets: () => readHarnessPresetsFromMachine(resolveMachineAdeDir()),
+        });
+      }
     }
     const reasoningEffort = asOptionalTrimmedString(toolArgs.reasoningEffort);
     const fastMode = asOptionalBoolean(toolArgs.fastMode) ?? asOptionalBoolean(toolArgs.codexFastMode);
@@ -10244,8 +10274,9 @@ async function runTool(args: {
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
         : null;
-      await prepareHarnessLaunch({ provider, presetId, credentialId });
-      const trackedPreset = resolveTrackedCliPreset(provider, { presetId, credentialId });
+      const disableAutomaticApiKey = (provider === "antigravity" || provider === "copilot") && toolArgs.disableAutomaticApiKey === true;
+      const selection = { provider, presetId, credentialId, instanceId, model, cloudKeyVersion, connectionKeyVersion, openCodeSelection, disableAutomaticApiKey };
+      const trackedPreset = await prepareTrackedCliPreset(selection);
       assertCliModelAllowed(trackedPreset?.model);
       const launchPreset = trackedPreset?.preset;
       if (trackedPreset?.gateReason) {
@@ -10259,7 +10290,7 @@ async function runTool(args: {
       // resolves to null and falls back to native auth, still pick the
       // configured default / balanced account rather than ambient env.
       let pickedInstanceId: string | null = null;
-      if (!launchPreset && !instanceId && !credentialId && provider !== "shell") {
+      if (!launchPreset && !instanceId && !credentialId && !openCodeSelection && !connectionKeyVersion && provider !== "shell") {
         if (runtime.agentChatService?.reserveNewCliSessionAccount) {
           accountReservation = runtime.agentChatService.reserveNewCliSessionAccount(provider, model ?? null);
           pickedInstanceId = accountReservation.instanceId ?? null;
@@ -10267,7 +10298,10 @@ async function runTool(args: {
           pickedInstanceId = runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null;
         }
       }
-      const launchInstance = launchPreset
+      const connectionAdmission = provider !== "shell"
+        ? await admitNewCliConnection(selection, pickedInstanceId)
+        : undefined;
+      const launchInstance = launchPreset || openCodeSelection || connectionKeyVersion
         ? null
         : resolveProviderInstanceForLaunch(provider, instanceId || pickedInstanceId);
       const userMcp = await resolveTrackedCliUserMcp({
@@ -10327,6 +10361,10 @@ async function runTool(args: {
         });
       })();
       const toolType = LAUNCH_PROFILE_TOOL_TYPE[provider];
+      const openCodeIdentity = provider === "opencode" ? {
+        ...(openCodeSelection ? { openCodeSelection } : {}),
+        ...(connectionKeyVersion ? { connectionKeyVersion } : {}),
+      } : {};
       const resumeMetadata: TerminalResumeMetadata | null = isCliProvider(provider)
         ? {
             provider,
@@ -10334,11 +10372,16 @@ async function runTool(args: {
             targetId: provider === "claude" ? preassignedSessionId ?? null : null,
             launch: {
               ...(parseTrackedCliLaunchConfig(launchFields.startupCommand ?? "", toolType) ?? {}),
+              ...(isConnectionRoute(presetId) ? { model: trackedPreset?.model } : {}),
+              ...(provider === "opencode" && model ? { model } : {}),
+              ...openCodeIdentity,
+              ...(disableAutomaticApiKey ? { disableAutomaticApiKey: true } : {}),
               ...(launchInstance ? { instanceId: launchInstance.id } : {}),
               ...(presetId ? { presetId } : {}),
               ...(trackedPreset && !presetId && credentialId ? { credentialId } : {}),
             },
             ...(launchInstance ? { instanceId: launchInstance.id } : {}),
+            ...openCodeIdentity,
             ...(presetId ? { presetId } : {}),
             ...(trackedPreset && !presetId && credentialId ? { credentialId } : {}),
             ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),
@@ -10350,6 +10393,7 @@ async function runTool(args: {
       const plan = groupParent && isCliProvider(provider) && toolArgs.tracked !== false
         ? runtime.agentChatService?.planAutoWorkGroupForParent?.(groupParent, { allowCreateForCrossLane: true, childLaneId: laneId })
         : null;
+      connectionAdmission?.recheck();
       created = await ptyService.create({
         ...(isCliProvider(provider) && unattendedCliCaller(runtime, callerActor) ? { inheritedUnattended: true } : {}),
         ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
@@ -10368,7 +10412,7 @@ async function runTool(args: {
         ...(plan ? { env: { ...launchFields.env, ADE_WORK_GROUP_ID: plan.group.id, ADE_WORK_GROUP_NAME: plan.group.name } } : {}),
         // Names the session from the person's prompt, wherever the launch put it.
         ...(isCliProvider(provider) && typeof initialInput === "string" && initialInput.trim() ? { firstPrompt: initialInput } : {}),
-      });
+      }, connectionAdmission ? { connectionAdmission } : undefined);
       accountCommitted = true;
       cliSpawnReservation?.commit();
       if (plan && groupParent) {
@@ -12341,8 +12385,10 @@ async function runTool(args: {
   }
 
   if (name === "spawn_agent") {
-
-
+    if (toolArgs.presetId != null || toolArgs.credentialId != null || toolArgs.cloudKeyVersion != null
+      || toolArgs.connectionKeyVersion != null || toolArgs.openCodeSelection != null) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Use start_cli_session to select a CLI connection.");
+    }
     const laneId = assertNonEmptyString(toolArgs.laneId, "laneId");
     const laneWorktreePath = resolveLaneWorktreePath(runtime, laneId);
     if (!laneWorktreePath) {
@@ -12358,6 +12404,8 @@ async function runTool(args: {
       assertFullModelName(model, provider);
     }
     const requestedSpawnPermissionMode = parseSpawnPermissionMode(toolArgs.permissionMode);
+    // This legacy command always runs on the machine's own sign-in.
+    const connectionAdmission = await admitNewCliConnection({ provider, model }, provider);
     const spawnCeiling = await agentCliPermissionCeiling(runtime, session, null);
     const permissionMode = spawnCeiling
       ? clampGenericPermissionMode(requestedSpawnPermissionMode, spawnCeiling) as SpawnPermissionMode
@@ -12510,7 +12558,7 @@ async function runTool(args: {
       args: commandArgs,
       env: workerEnv,
       startupCommand
-    });
+    }, { connectionAdmission });
 
     return {
       provider,

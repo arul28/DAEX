@@ -370,6 +370,9 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     }
     used.label = localSettings?.label ?? nativeProvider?.defaultLabel ?? label
     used.maskedTail = localKeyHint
+    // A device-only key is a distinct payer. An older machine that does
+    // not report its revision cannot borrow the account key's pin.
+    used.keyVersion = localSettings?.keyVersion
     used.useWhenSignedOut = localSettings?.useWhenSignedOut ?? true
     used.rejectedAt = localSettings?.rejectedAt
     used.rejectedReason = localSettings?.rejectedReason
@@ -449,6 +452,7 @@ struct LocalProviderKeySettings: Decodable, Equatable {
   var id: String?
   var source: String?
   var label: String?
+  var keyVersion: String? = nil
   var useWhenSignedOut: Bool?
   var rejectedAt: String?
   var rejectedReason: String?
@@ -537,6 +541,9 @@ enum ReplaceAntigravityKeyOutcome: Equatable {
 protocol ProviderAccountsHost: AnyObject {
   /// The machine advertises the account commands.
   var supportsProviderAccounts: Bool { get }
+  /// The connected host understands direct presets and versioned payer
+  /// choices. The existing chat and CLI command names predate those fields.
+  var supportsConnectionRoutes: Bool { get }
   /// The phone may change accounts there now (connected, and a controller).
   var canChangeProviderAccounts: Bool { get }
   /// A dropped connection, as opposed to a host that answered with an error.
@@ -548,6 +555,45 @@ protocol ProviderAccountsHost: AnyObject {
 }
 
 extension ProviderAccountsHost {
+  var supportsConnectionRoutes: Bool { false }
+
+  /// Check on the actual sending socket, including a retry that reconnected
+  /// to a different host version. Never drop the fields to make it work.
+  func checkConnectionRouteSupport(action: String, args: [String: Any]) throws {
+    guard !supportsConnectionRoutes else { return }
+    let method = action == "bots.call" ? nonEmptyTrimmed(args["method"] as? String) : action
+    let payload = action == "bots.call" ? (args["args"] as? [String: Any] ?? [:]) : args
+    switch method {
+    case "chat.startLaunch", "chat.retryLaunch", "chat.startLaunchNow",
+         "personalChats.startLaunch", "personalChats.retryLaunch", "personalChats.startLaunchNow",
+         "chat.create", "chat.launch", "chat.launchCli", "chat.updateSession", "work.startCliSession",
+         "personalChats.create", "personalChats.launch", "personalChats.launchCli", "personalChats.updateSession":
+      break
+    default: return
+    }
+    // A replay can carry the original launch inside an envelope. Check both
+    // shapes, including CLI controls, without walking message/attachment data.
+    let cliCommand = method == "work.startCliSession" || method == "chat.launchCli" || method == "personalChats.launchCli"
+    var envelopes = [payload]
+    if let launch = payload["launch"] as? [String: Any] { envelopes.append(launch) }
+    for envelope in envelopes {
+      let chat = envelope["chat"] as? [String: Any]
+      let cli = envelope["cli"] as? [String: Any]
+      let controls = [envelope, chat?["create"] as? [String: Any], cli].compactMap { $0 }
+      let provider = envelope["provider"] as? String ?? payload["provider"] as? String
+      let needsRoutes = controls.contains { fields in
+        ConnectionRoute.isConnectionRoute(fields["presetId"] as? String)
+          || ((fields["provider"] as? String ?? provider) == "copilot" && fields["disableAutomaticApiKey"] as? Bool == true)
+          || fields["connection"] != nil || fields["connectionKeyVersion"] != nil || fields["openCodeSelection"] != nil
+      }
+      // Versioned Cloud chat predates this feature. CLI key support does not.
+      guard needsRoutes || cli?["cloudKeyVersion"] != nil || (cliCommand && envelope["cloudKeyVersion"] != nil) else { continue }
+      throw NSError(domain: "ADE", code: 46, userInfo: [
+        NSLocalizedDescriptionKey: "Update \(Brand.name) on this computer before using the selected account or key."
+      ])
+    }
+  }
+
   func createAuthTerminal(provider: String = "claude", instanceId: String?, cols: Int, rows: Int) async throws -> String {
     var args: [String: Any] = ["provider": provider, "authProvider": provider, "cols": cols, "rows": rows]
     if let instanceId { args["instanceId"] = instanceId }

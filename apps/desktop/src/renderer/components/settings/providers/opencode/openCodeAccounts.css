@@ -69,12 +69,6 @@
 .ade-oc-plans-aside { margin: 0; padding: 9px 14px; border-top: 1px solid var(--kit-rule); font-size: 12.5px; line-height: 1.45; color: var(--kit-text-2); overflow-wrap: anywhere; }
 .ade-oc-plans-note:not([data-quiet="true"]) { color: color-mix(in srgb, var(--kit-warn) 78%, var(--color-fg)); }
 
-/* The steps before the API keys page. */
-.ade-oc-steps { display: grid; gap: 6px; margin: 0 0 12px; padding-left: 20px; list-style: decimal; font-size: 13px; line-height: 1.5; }
-
-.ade-oc-link { display: inline-flex; align-items: center; gap: 3px; padding: 0; border: 0; border-radius: 3px; background: none; color: var(--color-fg); font: inherit; text-decoration: underline; text-decoration-color: var(--kit-text-3); text-underline-offset: 3px; cursor: pointer; }
-.ade-oc-link:hover { text-decoration-color: currentColor; }
-
 /* ── Other providers ── */
 .ade-oc-providers { container-type: inline-size; display: flex; flex-direction: column; gap: 12px; }
 .ade-oc-providers h4 { margin: 12px 0 -4px; font-size: 13px; font-weight: 500; line-height: 1.4; color: var(--color-fg); }

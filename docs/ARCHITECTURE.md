@@ -164,13 +164,17 @@ OAuth app still needs a computer. See
 
 **Account sync.** The vault and account settings sync Passwords and secrets,
 eligible provider sign-ins, launch defaults, quick slots and DAEX Cloud
-always-allow rules (`/cloud/limits`). Claude Code and Codex sign in per computer.
-The provider key store (`provider_api_key`) delivers each key only where the
-person has made it available. Each native key has a separate, default-off
-preference for new interactive Cloud chats. A browser never
-reads a secret value: the push relay answers a request with an `Origin` header
-only on `BROWSER_ACCOUNT_ROUTES` (`apps/push-relay/src/relay.ts`), and none of
-them returns a secret. Personal chats stay on their machine.
+always-allow rules (`/cloud/limits`). Claude Code, Codex and Antigravity sign
+in per computer. Native provider keys (`provider_api_key`) and account API
+connections (`integration`) follow their saved computer scope.
+[Connection preferences](./features/onboarding-and-settings/README.md#account-api-connections)
+choose which agents can start new chats with them on each target. The
+destination resolves the chosen credential from its own authorized vault
+view. Each native key has a separate, default-off setting for interactive
+Cloud chats. Browsers receive only masked summaries of saved keys.
+The push relay answers a request with an `Origin` header only on
+`BROWSER_ACCOUNT_ROUTES` (`apps/push-relay/src/relay.ts`). None of these
+routes returns a secret. Personal chats stay on their machine.
 
 **Git identity on a cloud computer.** The computer sets the account's GitHub
 noreply identity, else `DAEX Cloud <cloud@users.noreply.ade-app.dev>`

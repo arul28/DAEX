@@ -96,8 +96,9 @@ export function cliMovePermissionLevel(mode: AgentChatPermissionMode): Permissio
 // The v1 CLI move protocol cannot promise a particular billing route or
 // automation guard. A Cloud rest save is read locally by the restore path.
 export function cliMoveRefusal(route: CliSessionRoute): string | null {
+  if (route.disableAutomaticApiKey) return "This move can’t preserve the selected sign-in. Start a new CLI with that account on the other computer.";
   if (route.inheritedUnattended) return "This automated CLI session must stay on this computer. Moving it could use a personal subscription.";
-  if (route.credentialId || route.presetId || route.requiresLocalKey) {
+  if (route.credentialId || route.presetId || route.requiresLocalKey || route.connectionKeyVersion || route.openCodeSelection) {
     return "This CLI session uses a key or preset that a move cannot preserve. Keep it here or start a new CLI with that sign-in on the other computer.";
   }
   return null;
@@ -120,6 +121,7 @@ export function cliMoveLaunch(metadata: TerminalResumeMetadata | null | undefine
     ...(launch.devinPermissionMode ? { devinPermissionMode: launch.devinPermissionMode } : {}),
     ...(route.presetId ? { presetId: route.presetId } : {}),
     ...(route.credentialId ? { credentialId: route.credentialId } : {}),
+    ...(route.nativeKeyVersion ? { nativeKeyVersion: route.nativeKeyVersion } : {}),
     ...(route.requiresLocalKey ? { requiresLocalKey: true } : {}),
   };
 }

@@ -22,6 +22,7 @@ import {
 import type { OpenProjectBinding } from "../../../../../shared/types/core";
 import { accountIdentityLine, providerInstanceUsesOutsideLogin } from "./accountPresentation";
 import { BRAND } from "../../../../../shared/brand";
+import type { NoticeTone } from "../../../ui/notice/noticeTones";
 
 export type RowMenuAction = "signIn" | "signOut" | "remove" | "removeLogin";
 
@@ -56,6 +57,10 @@ export function AccountCard({
   pin,
   state,
   badge,
+  badgeTone = "accent",
+  off = false,
+  control = null,
+  offNote = null,
   selectable,
   nowMs,
   reducedMotion,
@@ -76,9 +81,14 @@ export function AccountCard({
   /** The machine this Settings page shows (`useSettingsMachineScope().pin`); null is this one. */
   pin: OpenProjectBinding | null;
   state: CardState;
-  /** "New chats" / "Next chat": where new chats go. Absent for every other card. */
+  /** "Default" / "Next chat": where new chats go. Absent for every other card. */
   badge: string | null;
-  /** The card picks the account on click (smart balance off, a working login). */
+  badgeTone?: NoticeTone;
+  /** Turned off for new chats. `control` is its switch, `offNote` what off means. */
+  off?: boolean;
+  control?: React.ReactNode;
+  offNote?: React.ReactNode;
+  /** The card can become the default (a working login that isn't it yet). While it is off, its button says why it can't. */
   selectable: boolean;
   nowMs: number;
   reducedMotion: boolean;
@@ -113,7 +123,8 @@ export function AccountCard({
   const signedOut = state.kind === "signedOut" && !outsideLogin;
   const signInLabel = outsideLogin || (signedOut && (!machineFirst || !providerInstanceHasAccount(instance))) ? "Sign in" : "Sign in again";
   const isCopy = state.kind === "copy";
-  const inUse = badge !== null;
+  const inUse = badge !== null && !off;
+  const picks = selectable && !off;
   // The registry's copy of the email, else the one the usage poll read.
   const email = instance.account?.email ?? limitRow?.account?.email ?? null;
   // A nickname is only for display. A login always keeps its real email.
@@ -258,7 +269,7 @@ export function AccountCard({
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocusWithin(false);
       }}
       // The whole card picks the account, except its own controls.
-      onClick={selectable
+      onClick={picks
         ? (event) => {
           if ((event.target as HTMLElement).closest("button, input, [role='menu']")) return;
           onSelect();
@@ -273,10 +284,10 @@ export function AccountCard({
         border: `1px solid ${inUse ? "color-mix(in srgb, var(--color-accent) 38%, transparent)" : COLORS.borderMuted}`,
         background: inUse
           ? "color-mix(in srgb, var(--color-accent) 5%, transparent)"
-          : hovered && selectable
+          : hovered && picks
             ? COLORS.hoverBg
             : COLORS.cardBg,
-        cursor: selectable ? "pointer" : "default",
+        cursor: picks ? "pointer" : "default",
         transition: "background 120ms ease, border-color 120ms ease",
         minWidth: 0,
       }}
@@ -294,7 +305,7 @@ export function AccountCard({
               fontSize: 13,
               fontWeight: 500,
               fontFamily: SANS_FONT,
-              color: email ? COLORS.textPrimary : COLORS.textMuted,
+              color: email && !off ? COLORS.textPrimary : COLORS.textMuted,
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
@@ -302,7 +313,7 @@ export function AccountCard({
           >
             {name}
           </span>
-          {badge ? <NoticeBadge tone="accent">{badge}</NoticeBadge> : null}
+          {badge ? <NoticeBadge tone={badgeTone}>{badge}</NoticeBadge> : null}
           {signedOut && !machineFirst && !rowSaysSignedOut && providerInstanceHasAccount(instance) ? <NoticeBadge tone="warning">Not signed in</NoticeBadge> : null}
           {isCopy ? <NoticeBadge tone="neutral">Copy</NoticeBadge> : null}
           {longPromptCache ? <NoticeBadge tone="neutral">1h cache</NoticeBadge> : null}
@@ -321,12 +332,14 @@ export function AccountCard({
           <button
             type="button"
             aria-pressed={false}
-            aria-label={`Use ${name} for new chats`}
-            onClick={onSelect}
+            aria-label={`Make ${name} the default for new chats`}
+            aria-disabled={off || undefined}
+            title={off ? "Turn it on to make it the default." : undefined}
+            onClick={() => { if (!off) onSelect(); }}
             className="kit-btn"
             data-size="sm"
           >
-            Use
+            Make default
           </button>
         ) : null}
         <span style={{ position: "relative", display: "inline-flex" }}>
@@ -383,7 +396,7 @@ export function AccountCard({
                 {/* The store refuses both on the default, and Remove on the machine's own login. */}
                 {bottomMenuSection}
                 {machineFirst && instance.isDefault ? (
-                  <p style={{ ...menuNoteStyle, maxWidth: 228 }}>To sign out, first choose another account for new chats.</p>
+                  <p style={{ ...menuNoteStyle, maxWidth: 228 }}>To sign out, first make another account the default.</p>
                 ) : null}
               </>
             ) : menuView === "compaction" ? (
@@ -460,10 +473,12 @@ export function AccountCard({
 
       {nickname && email ? <span className="ade-pv-login-email" data-ph-mask="">{email}</span> : null}
       {loginEnd ? <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>{loginEnd}</span> : null}
-      {/* At the bottom, so the chips of cards in one row line up. */}
+      {off ? offNote : null}
+      {/* At the bottom, so the chips and switches of cards in one row line up. */}
       {places ? <div style={{ marginTop: "auto" }}>{places}</div> : null}
 
       {replacedNote}
+      {control ? <div className="ade-cx-foot" data-after-places={places ? "true" : undefined}>{control}</div> : null}
     </div>
   );
 }

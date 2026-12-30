@@ -507,6 +507,7 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // An agent asking to move a chat or batch must not approve its own request.
   // Only a person's client hosts an MCP App, so only it may pass an app's call on.
   chat: [
+    "resumeCloudCliSignIn",
     "resolveCrossMachineHandoffApproval",
     "resolveCrossMachineBatchMoveApproval",
     "mcpAppRequest",
@@ -1334,6 +1335,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "listLaunches",
     "cancelLaunch",
     "retryLaunch",
+    "resumeCloudCliSignIn",
     "startLaunchNow",
     "queueLaunchMessage",
     "completeLaunchClient",

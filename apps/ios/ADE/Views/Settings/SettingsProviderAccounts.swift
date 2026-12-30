@@ -339,6 +339,8 @@ struct ProviderAccountsScreen: View {
   /// Options for the computer scope picker in the unified API key sheet.
   var machineOptions: [IntegrationMachineOption] = []
   @StateObject private var apiKeys = AccountProviderKeysStore()
+  @ObservedObject private var savedKeys = ApiConnectionsStore.shared
+  @StateObject private var writer = SettingsConnectionWriter()
   @State private var adding = false
   @State private var signIn: ProviderAccountSignInRoute?
   @State private var removing: ProviderAccount?
@@ -405,7 +407,21 @@ struct ProviderAccountsScreen: View {
       useForCloudChats: keySummary?.cloudChatsSettingOn == true
     )
   }
-  private var cloudKeyStartsChats: Bool { isCloudComputer && keyChoice.inUse }
+  /// The account's choices beside this computer's own.
+  private var choices: ProviderAccountChoices {
+    ProviderAccountChoices(
+      connections: SettingsAgentConnections(
+        agent: provider == .claude ? .claude : .codex, machineKey: targetScopeKey, placeName: machine.name, machines: machineOptions
+      ),
+      provider: provider,
+      accounts: store.accounts,
+      settings: store.settings,
+      loaded: store.loaded,
+      choice: keyChoice,
+      key: keyAvailableHere ? keySummary : nil
+    )
+  }
+  private var cloudKeyStartsChats: Bool { isCloudComputer && (keyChoice.inUse || choices.connections.apiDefault != nil) }
   private var hostTaskToken: String {
     guard let host = machine.host else { return "nil" }
     return "\(AccountService.shared.identity?.userId ?? "-")|\(ObjectIdentifier(host))|\(host.providerAccountsConnected)"
@@ -413,6 +429,8 @@ struct ProviderAccountsScreen: View {
 
   var body: some View {
     let choice = keyChoice
+    let choices = self.choices
+    let connections = choices.connections
     List {
       Section {
         ProviderAccountsProviderPicker(selection: $provider)
@@ -432,7 +450,7 @@ struct ProviderAccountsScreen: View {
             tint: .teal,
             detail: balanceDetail(enabled: store.settings?.smartBalance ?? false),
             isOn: store.settings?.smartBalance ?? false
-          ) { value in Task { await store.setSmartBalance(value) } }
+          ) { value in setSmartBalance(value) }
           .adeSettingsListRow()
         }
       }
@@ -473,6 +491,13 @@ struct ProviderAccountsScreen: View {
         }
       }
 
+      if connections.offered {
+        Section {
+          ProviderAccountDefaultNotices(choices: choices, writer: writer, placeName: machine.name)
+            .adeSettingsListRow()
+        }
+      }
+
       Section {
         if canChange, store.loaded {
           ProviderAccountsActionBar(
@@ -498,6 +523,7 @@ struct ProviderAccountsScreen: View {
               canChange: canChange,
               canChooseForNewChats: canUse(account),
               routingBadge: routingBadge(account),
+              onMakeDefault: { useForNewChats(account) },
               onSignIn: { signIn = ProviderAccountSignInRoute(account: $0) },
               onRestoreReplaced: { restoreReplaced(account) }
             )
@@ -530,6 +556,13 @@ struct ProviderAccountsScreen: View {
             }
           }
           .adeContextMenu { contextMenu(account) }
+          if ProviderAccountStrip.shows(account, choices) {
+            ProviderAccountStrip(
+              account: account, choices: choices, writer: writer, busy: store.busyAccountId != nil || !canChange,
+              onMakeDefault: canMakeDefault(account) ? { useForNewChats(account) } : nil
+            )
+            .adeSettingsListRow(insets: EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+          }
         }
         if let keySummary {
           let whereLabel = keySummary.whereScope.providerKeyWhereSummary(machines: machineOptions)
@@ -537,9 +570,13 @@ struct ProviderAccountsScreen: View {
             AccountProviderApiKeyCard(
               summary: keySummary,
               whereLabel: whereLabel,
-              activeBadge: choice.inUse ? "New chats" : nil,
+              activeBadge: !choice.inUse || connections.apiDefault != nil ? nil
+                : !connections.offered ? "New chats"
+                : choices.keySelection.map { connections.isOn($0.id) } == true ? (isCloudComputer ? "New Cloud chats" : "Default") : nil,
               smartBalanceBlocksSelection: !isCloudComputer && choice.smartBalance,
-              canSelect: !isCloudComputer && canChange && !choice.smartBalance && !choice.inUse && !choice.rejected,
+              // With the account's choices, "Make default" is on the line below.
+              canSelect: !isCloudComputer && canChange && !connections.offered
+                && !choice.smartBalance && !choice.inUse && !choice.rejected,
               busy: apiKeys.busy || store.loading,
               canManage: canChange && machine.host != nil,
               showsManualOnly: !isCloudComputer,
@@ -550,6 +587,13 @@ struct ProviderAccountsScreen: View {
               onManage: { openKeySheet() }
             )
             .adeSettingsListRow(insets: EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+            if !isCloudComputer, connections.offered {
+              ProviderAccountKeyStrip(
+                summary: keySummary, choices: choices, writer: writer, busy: apiKeys.busy || store.loading || !canChange,
+                onMakeDefault: { selectApiKeyForNewChats(keySummary) }
+              )
+              .adeSettingsListRow(insets: EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+            }
           } else if mutedKeyShown {
             AccountProviderApiKeyMutedCard(
               summary: keySummary,
@@ -591,6 +635,7 @@ struct ProviderAccountsScreen: View {
     }
     .adeSettingsList()
     .refreshable {
+      if let syncService = SyncService.shared { await savedKeys.load(using: syncService, force: true) }
       await store.load(refresh: true)
       await machine.loadQuota(refresh: true)
       await apiKeys.load(using: machine.host)
@@ -599,6 +644,7 @@ struct ProviderAccountsScreen: View {
       if !store.loaded && !store.loading { await store.load() }
       if machine.quota == nil { await machine.loadQuota() }
       await apiKeys.load(using: machine.host)
+      if let syncService = SyncService.shared { await savedKeys.load(using: syncService) }
     }
     .adeToast($toast)
     .sheet(item: $keySheetMode) { mode in
@@ -762,7 +808,7 @@ struct ProviderAccountsScreen: View {
     if keyChoice.inUse {
       return "New chats use \(keySummary?.label ?? "your API key")."
     }
-    let fallback = store.accounts.first(where: \.isDefault)?.displayName(masked: streamerMode) ?? "the account marked New chats"
+    let fallback = store.accounts.first(where: \.isDefault)?.displayName(masked: streamerMode) ?? "the default account"
     return "New chats use \(fallback). Swipe right on another to use it."
   }
 
@@ -774,7 +820,7 @@ struct ProviderAccountsScreen: View {
   private func contextMenu(_ account: ProviderAccount) -> some View {
     if canChange {
       if canUse(account) {
-        Button { useForNewChats(account) } label: { Label("Use for new chats", systemImage: "checkmark.circle") }
+        Button { useForNewChats(account) } label: { Label("Make default", systemImage: "checkmark.circle") }
       }
       Button { signIn = ProviderAccountSignInRoute(account: account) } label: {
         Label(account.hasLogin ? "Sign in again" : "Sign in", systemImage: "person.badge.key")
@@ -809,8 +855,13 @@ struct ProviderAccountsScreen: View {
 
   /// The account can become where new chats go, and is not already.
   private func canUse(_ account: ProviderAccount) -> Bool {
+    choices.isOn(account) && canMakeDefault(account)
+  }
+
+  private func canMakeDefault(_ account: ProviderAccount) -> Bool {
     !cloudKeyStartsChats && account.canTakeChats && (
       (provider != .codex && store.settings?.smartBalance == true)
+      || (!isCloudComputer && choices.connections.apiDefault != nil)
       || (!isCloudComputer && store.settings?.prefersApiKey == true)
       || !account.isDefault
     )
@@ -819,6 +870,7 @@ struct ProviderAccountsScreen: View {
   private func useForNewChats(_ account: ProviderAccount) {
     Task {
       if await store.useForNewChats(id: account.id) {
+        guard await writer.shareDefault(choices.selection(account), choices.connections, using: SyncService.shared) else { return }
         ADEHaptics.success()
         toast = ADEToastMessage(text: "New chats use \(account.displayName(masked: streamerMode))")
       }
@@ -829,6 +881,9 @@ struct ProviderAccountsScreen: View {
     guard !keyChoice.smartBalance else { return }
     Task {
       if await store.setPreferApiKey(true, machineName: machine.name) {
+        if let selection = choices.keySelection {
+          guard await writer.shareDefault(selection, choices.connections, using: SyncService.shared) else { return }
+        }
         ADEHaptics.success()
         toast = ADEToastMessage(text: "New chats use \(summary.label)")
       }
@@ -862,12 +917,22 @@ struct ProviderAccountsScreen: View {
 
   private func routingBadge(_ account: ProviderAccount) -> String? {
     guard !cloudKeyStartsChats else { return nil }
-    return providerAccountRoutingBadge(
+    return choices.badge(providerAccountRoutingBadge(
       account,
       smartBalance: provider != .codex && store.settings?.smartBalance == true,
       preferApiKey: !isCloudComputer && (keyChoice.inUse || store.settings?.prefersApiKey == true),
       isNext: isBalanceNext(account)
-    )
+    ), for: account)
+  }
+
+  /// Smart switching picks among the logins, so the saved default steps back.
+  /// Second, so a failure can't leave new chats on a login nobody chose.
+  private func setSmartBalance(_ on: Bool) {
+    Task {
+      await store.setSmartBalance(on)
+      guard on, !isCloudComputer, store.errorMessage == nil, store.settings?.smartBalance == true else { return }
+      await writer.clearSharedDefault(choices.connections, using: SyncService.shared)
+    }
   }
 
   /// Brings a replaced login back (desktop `restoreReplaced`). A copy of this
@@ -928,7 +993,7 @@ struct ProviderAccountRow: View {
   let account: ProviderAccount
   var ownerLabel: String?
   var windows: [MobileUsageQuotaWindow] = []
-  /// "New chats" or "Next chat"; see `providerAccountRoutingBadge`.
+  /// "Default", "New chats" or "Next chat"; see `providerAccountRoutingBadge`.
   var routingBadge: String? = nil
   var busy = false
 
@@ -1038,6 +1103,8 @@ struct ProviderAccountDetailPage: View {
   var canChange = true
   var canChooseForNewChats = true
   var routingBadge: String? = nil
+  /// The page behind this one also saves the choice to the account.
+  var onMakeDefault: (() -> Void)? = nil
   var onSignIn: (ProviderAccount) -> Void = { _ in }
   var onRestoreReplaced: () -> Void = {}
   @Environment(\.dismiss) private var dismiss
@@ -1189,12 +1256,9 @@ struct ProviderAccountDetailPage: View {
   private func actionBar(_ account: ProviderAccount) -> some View {
     if canChange {
       HStack(spacing: 8) {
-        // Already where new chats go: the default with smart balance and API key preference off.
-        if canChooseForNewChats, account.canTakeChats,
-           (account.provider != "codex" && store.settings?.smartBalance == true)
-            || store.settings?.prefersApiKey == true
-            || !account.isDefault {
-          Button("Use for new chats") {
+        if canChooseForNewChats, onMakeDefault != nil || !account.isDefault {
+          Button("Make default") {
+            if let onMakeDefault { return onMakeDefault() }
             Task {
               if await store.useForNewChats(id: account.id) { ADEHaptics.success() }
             }

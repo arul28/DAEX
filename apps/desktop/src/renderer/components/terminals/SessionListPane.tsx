@@ -1393,6 +1393,7 @@ export function resolveLaneMenuForRow(
 
 export const SessionListPane = React.memo(function SessionListPane({
   lanes: lanesProp,
+  cliSetupRows,
   runningFiltered,
   awaitingInputFiltered,
   endedFiltered,
@@ -1469,6 +1470,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   onUpdateWorkGroupSessions,
 }: {
   lanes: LaneSummary[];
+  cliSetupRows?: React.ReactNode;
   runningFiltered: TerminalSessionSummary[];
   awaitingInputFiltered: TerminalSessionSummary[];
   endedFiltered: TerminalSessionSummary[];
@@ -7761,6 +7763,9 @@ export const SessionListPane = React.memo(function SessionListPane({
       ) : null}
 
       {/* Session list */}
+      {boardReplacesList && cliSetupRows ? (
+        <div className="max-h-[30%] shrink-0 overflow-y-auto px-1 pt-2">{cliSetupRows}</div>
+      ) : null}
       <div
         ref={listScrollRef}
         className={cn(
@@ -7803,7 +7808,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           ) : (
             boardElement
           )
-        ) : !hasAnySessions && !hasForeignSessions && chipFiltersActive && firstLoadFailure?.kind !== "error" ? (
+        ) : !cliSetupRows && !hasAnySessions && !hasForeignSessions && chipFiltersActive && firstLoadFailure?.kind !== "error" ? (
           // Chip filters persist across restarts, so an empty list has to say
           // WHY it is empty — otherwise a filter left on last week reads as
           // "all my work is gone". Another machine's matching rows still count:
@@ -7826,7 +7831,7 @@ export const SessionListPane = React.memo(function SessionListPane({
               Clear filters
             </button>
           </div>
-        ) : !hasAnySessions && !hasForeignSessions ? (
+        ) : !cliSetupRows && !hasAnySessions && !hasForeignSessions ? (
           <div className="flex flex-col items-center justify-center h-full px-3 py-10 text-center">
             <Terminal size={16} weight="regular" className="text-muted-fg/45 mb-2" />
             <div className="text-[12px] font-medium text-fg/70">
@@ -7877,6 +7882,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           </div>
         ) : (
           <SessionListViewportProvider scrollContainerRef={listScrollRef} enabled={virtualizeSessionList}>
+            {cliSetupRows}
             {firstLoadFailure?.kind === "error" ? (
               <div className="mx-2 mb-1.5 flex items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/[0.06] px-2.5 py-2 text-[11px] text-fg/80">
                 <div className="min-w-0 flex-1">

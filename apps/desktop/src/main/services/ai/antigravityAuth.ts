@@ -143,13 +143,24 @@ export function readAntigravitySettings(_env: NodeJS.ProcessEnv = process.env, h
  * a new chat, a resume or a terminal. A bound Gemini chat has its own private
  * selector, and the sign-in flow supplies its method directly.
  */
-export function antigravityMachineLaunchMethod(env: NodeJS.ProcessEnv): AntigravityAuthMethod | null {
+export function antigravityMachineLaunchMethod(
+  env: NodeJS.ProcessEnv,
+  selection: "machine" | "google" | "gemini-api-key" = "machine",
+): AntigravityAuthMethod | null {
   const { method } = readAntigravitySettings(env);
   if (method === "gemini-api-key" && (isAdeCloudComputer() || isAdeCloudComputer(env))) {
     throw new AdeExpectedError(
       "Antigravity on this Cloud computer is set to use a Gemini API key. Sign in with Google here or select a Gemini API key for a chat.",
       "user",
     );
+  }
+  // Never let a local CLI setting turn a Google chat or an unbound
+  // terminal into a paid key launch. Bound chats use a private selector.
+  if (method === "gemini-api-key" && selection !== "gemini-api-key") {
+    throw new AdeExpectedError("Select the Gemini API key or switch to Google in Antigravity settings.", "user");
+  }
+  if (method === "agent-platform" && selection === "google") {
+    throw new AdeExpectedError("Antigravity uses Agent Platform here. Switch to Google in Antigravity settings.", "user");
   }
   return method;
 }

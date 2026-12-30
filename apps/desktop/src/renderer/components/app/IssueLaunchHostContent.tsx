@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
+import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
 import {
   BatchLaunchAgentReadinessTracker,
   defaultIssueKickoffPrompt,
@@ -25,7 +26,11 @@ import {
   type IssueLaunchProgress,
   type IssueLaunchRequest,
 } from "../../lib/issueLaunchRequests";
-import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
+import { accountMachineKeyForTargetId, requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
+import { thisMachineKeyNow } from "../../state/accountProjectListStore";
+import { isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
+import { remoteTargetMachineKeyNow } from "../../state/projectMachines";
+import { ACCOUNT_MACHINE_TARGET_PREFIX } from "./projectTabGrouping";
 import { useActiveProjectRoot, useAppStore, workViewStoreForProject } from "../../state/appStore";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { settingsRouteFor } from "../settings/settingsManifest";
@@ -152,6 +157,12 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
     const pin = machine.pin;
     const callPin = pin ?? tabCopyPinRef.current;
     if (!callPin) throw new Error("No computer with this project is online.");
+    // Retry can outlive the modal and the original pairing.
+    const targetId = callPin.kind === "remote" ? callPin.targetId : null;
+    const targetKey = targetId?.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX) ? targetId.slice(ACCOUNT_MACHINE_TARGET_PREFIX.length)
+      : remoteTargetMachineKeyNow(targetId) ?? accountMachineKeyForTargetId(targetId);
+    const machineKey = callPin.kind === "local" ? thisMachineKeyNow()
+      : isAdeCloudComputer({ targetId, hostname: callPin.hostname, machineKey: targetKey }) ? DAEX_CLOUD_WHERE_KEY : targetKey;
     setBatchEventPin(callPin);
     for (const { issue } of entries) batchMachineByIssueRef.current.set(launchIssueIdentity(issue), machine);
     batchAgentReadinessRef.current.beginBatch();
@@ -186,26 +197,10 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
     const result = await runBatchLaunch(entries, {
       createLane: (args) => window.ade.lanes.create(args, callPin),
       launch: async (args) => {
+        const { permissionMode, ...payload } = args;
         const launchArgs: Parameters<typeof window.ade.agentChat.launch>[0] = {
-          laneId: args.laneId,
-          provider: args.provider,
-          model: args.model,
-          modelId: args.modelId,
-          reasoningEffort: args.reasoningEffort,
-          ...(args.fastMode !== undefined ? { fastMode: args.fastMode } : {}),
-          ...(args.permissionMode != null ? { permissionMode: args.permissionMode } : {}),
-          ...(args.interactionMode !== undefined ? { interactionMode: args.interactionMode } : {}),
-          ...(args.claudePermissionMode !== undefined ? { claudePermissionMode: args.claudePermissionMode } : {}),
-          ...(args.codexApprovalPolicy !== undefined ? { codexApprovalPolicy: args.codexApprovalPolicy } : {}),
-          ...(args.codexSandbox !== undefined ? { codexSandbox: args.codexSandbox } : {}),
-          ...(args.codexConfigSource !== undefined ? { codexConfigSource: args.codexConfigSource } : {}),
-          ...(args.opencodePermissionMode !== undefined ? { opencodePermissionMode: args.opencodePermissionMode } : {}),
-          ...(args.droidPermissionMode !== undefined ? { droidPermissionMode: args.droidPermissionMode } : {}),
-          ...(args.cursorModeId !== undefined ? { cursorModeId: args.cursorModeId } : {}),
-          ...(args.cursorConfigValues !== undefined ? { cursorConfigValues: args.cursorConfigValues } : {}),
-          kickoffText: args.kickoffText,
-          contextAttachments: args.contextAttachments,
-          ...(args.presetId ? { presetId: args.presetId } : {}),
+          ...payload,
+          ...(permissionMode != null ? { permissionMode } : {}),
         };
         await ensureHarnessPresetOnBrain(args.presetId, { targetsAnotherMachine: callPin.kind === "remote" });
         const session = await window.ade.agentChat.launch(launchArgs, callPin);
@@ -214,23 +209,16 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
       },
       launchCli: async (args) => {
         await ensureHarnessPresetOnBrain(args.presetId, { targetsAnotherMachine: callPin.kind === "remote" });
+        const { permissionMode, ...payload } = args;
         const cliArgs: Parameters<typeof window.ade.agentChat.launchCli>[0] = {
-          laneId: args.laneId,
-          provider: args.provider,
-          model: args.model,
-          reasoningEffort: args.reasoningEffort,
-          ...(args.fastMode !== undefined ? { fastMode: args.fastMode } : {}),
-          ...(args.permissionMode != null ? { permissionMode: args.permissionMode } : {}),
-          ...(args.droidPermissionMode ? { droidPermissionMode: args.droidPermissionMode } : {}),
-          ...(args.devinPermissionMode ? { devinPermissionMode: args.devinPermissionMode } : {}),
-          kickoffPrompt: args.kickoffPrompt,
-          ...(args.linearIssues ? { linearIssues: args.linearIssues } : {}),
-          ...(args.presetId ? { presetId: args.presetId } : {}),
+          ...payload,
+          ...(permissionMode != null ? { permissionMode } : {}),
         };
         return window.ade.agentChat.launchCli(cliArgs, callPin);
       },
       deleteLane: (args) => window.ade.lanes.delete(args, callPin).then(() => undefined),
     }, {
+      machineKey,
       onItem: (issueId, patch) => {
         if (patch.laneId) {
           clearCreatingIssue(issueId, launchProjectScopeKey);
@@ -294,20 +282,25 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
     const machineIds = new Set(failed.map((state) => batchMachineByIssueRef.current.get(launchIssueIdentity(state.issue))?.machineId ?? ""));
     if (machineIds.has("") || machineIds.size !== 1) return;
     const machine = batchMachineByIssueRef.current.get(launchIssueIdentity(failed[0]!.issue))!;
-    const entries = failed.map((state) => ({
-      issue: state.issue,
-      config: batchConfigByIssueRef.current.get(launchIssueIdentity(state.issue)) ?? {
-        modelId: "",
-        reasoningEffort: null,
-        fastMode: false,
-        kickoffPrompt: "",
-        branchOverride: "",
-      },
-    }));
+    const entries: BatchLaunchSubmit[] = [];
+    for (const { issue } of failed) {
+      const config = batchConfigByIssueRef.current.get(launchIssueIdentity(issue));
+      if (!config) {
+        updateStates((current) => {
+          const next = new Map(current);
+          const id = launchIssueIdentity(issue);
+          const state = current.get(id);
+          if (state) next.set(id, { ...state, error: "The original launch settings are missing. Start a new launch." });
+          return next;
+        });
+        return;
+      }
+      entries.push({ issue, config });
+    }
     void launchBatch(entries, machine).catch((error: unknown) => {
       console.error("[Issue launch] Batch retry failed:", error);
     });
-  }, [launchBatch]);
+  }, [launchBatch, updateStates]);
 
   const dismissStatus = useCallback(() => updateStates(() => new Map()), [updateStates]);
   const openLane = useCallback((laneId: string) => {

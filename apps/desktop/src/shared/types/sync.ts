@@ -1202,6 +1202,9 @@ export type SyncFeatureFlags = {
   chatHistoryPageBySequence?: {
     enabled: true;
   };
+  /** The host validates direct routes and explicit account and key revisions
+   * on chat and CLI launches. Older hosts may drop these fields. */
+  connectionRoutes?: { enabled: true };
   /**
    * Durable chat log protocol: `chat_subscribe` accepts `sinceSequence` +
    * `generation` (durable resume) and `chatLogV2` (turn-aligned snapshot with
@@ -3391,8 +3394,15 @@ export type SyncCliLaunchProvider =
   | "shell";
 
 export type SyncStartCliSessionArgs = {
+  disableAutomaticApiKey?: boolean;
   laneId: string;
   provider: SyncCliLaunchProvider;
+  /** Opening revision of the explicitly selected native Cloud key. */
+  cloudKeyVersion?: string;
+  /** Revision of the native key or OpenCode API connection the person picked. */
+  connectionKeyVersion?: string;
+  /** Native OpenCode account or paid Console plan chosen for this launch. */
+  openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
   /** Shell only: the chat that owns the terminal, as `pty.create` takes it. Kept when that chat is in the lane. */
   chatSessionId?: string | null;
   permissionMode?: AgentChatPermissionMode | null;
@@ -3750,6 +3760,7 @@ export type SyncRemoteCommandAction =
   | "chat.getLaunch"
   | "chat.listLaunches"
   | "chat.cancelLaunch"
+  | "chat.resumeCloudCliSignIn"
   | "chat.retryLaunch"
   | "chat.startLaunchNow"
   | "chat.queueLaunchMessage"

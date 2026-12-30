@@ -2803,6 +2803,7 @@ final class DatabaseService {
 
     private enum CodingKeys: String, CodingKey {
       case provider, targetKind, targetId, launch, target, permissionMode
+      case instanceId, presetId, credentialId, openCodeSelection, connectionKeyVersion
       case orchestrationParentSessionId, launchedBySessionId, spawnKind
     }
 
@@ -2824,6 +2825,11 @@ final class DatabaseService {
          let targetKind = try? c.decode(String.self, forKey: .targetKind),
          let launch = try? c.decode(TerminalResumeLaunchConfig.self, forKey: .launch) {
         resumeMetadata = TerminalResumeMetadata(
+          instanceId: try? c.decodeIfPresent(String.self, forKey: .instanceId),
+          presetId: try? c.decodeIfPresent(String.self, forKey: .presetId),
+          credentialId: try? c.decodeIfPresent(String.self, forKey: .credentialId),
+          openCodeSelection: try? c.decodeIfPresent(TerminalOpenCodeSelection.self, forKey: .openCodeSelection),
+          connectionKeyVersion: try? c.decodeIfPresent(String.self, forKey: .connectionKeyVersion),
           provider: provider,
           targetKind: targetKind,
           targetId: (try? c.decodeIfPresent(String.self, forKey: .targetId)) ?? nil,

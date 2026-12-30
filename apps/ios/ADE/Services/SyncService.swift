@@ -7126,6 +7126,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   private var supportsProjectActions = false
   /// The workspace owner answers `project_set_icon_request`.
   @Published private(set) var supportsProjectIcon = false
+  @Published private(set) var supportsConnectionRoutes = false
   private var supportsChatStreaming = false
   private var supportsChatHistoryPaging = false
   /// `hello.features.macDesktopStream`: the host can push the lane's Mac
@@ -22069,6 +22070,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     presetId: String? = nil,
     instanceId: String? = nil,
     credentialId: String? = nil,
+    cloudKeyVersion: CloudKeyVersion? = nil,
+    connectionChoice: NewChatConnectionChoice? = nil,
     linearIssues: [NormalizedLinearIssue] = [],
     cols: Int? = nil,
     rows: Int? = nil,
@@ -22090,6 +22093,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let credentialId, !credentialId.isEmpty {
       args["credentialId"] = credentialId
     }
+    if let cloudKeyVersion { args["cloudKeyVersion"] = cloudKeyVersion.value }
+    if let version = connectionChoice?.connectionKeyVersion { args["connectionKeyVersion"] = version }
+    if let selected = connectionChoice?.openCodeSelection { args["openCodeSelection"] = selected.wireFields }
+    if connectionChoice?.requiresCliLogin == true { args["disableAutomaticApiKey"] = true }
     // Full issue records: the host attaches them before the CLI spawns, so it
     // starts with ADE_LINEAR_* set.
     if !linearIssues.isEmpty {
@@ -22133,6 +22140,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let rows, rows > 0 {
       args["rows"] = rows
     }
+    await ApiConnectionsStore.shared.prepareForLaunch(provider: provider, presetId: presetId, using: self)
+    try checkNewChatConnection(args, choice: connectionChoice, targetProjectId: targetProjectId, cli: true)
     return try await sendDecodableCommand(
       action: "work.startCliSession",
       args: args,
@@ -23467,6 +23476,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     credentialId: String? = nil,
     cloudKeyVersion: CloudKeyVersion? = nil,
     disableAutomaticApiKey: Bool = false,
+    connectionChoice: NewChatConnectionChoice? = nil,
     lead: SessionLeadConfig? = nil,
     /// A start's own id for this create, kept across its Retry: the host's
     /// ledger answers a repeat by the first create's result. Nil makes one.
@@ -23504,6 +23514,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       credentialId: credentialId,
       cloudKeyVersion: cloudKeyVersion,
       disableAutomaticApiKey: disableAutomaticApiKey,
+      connectionChoice: connectionChoice,
       lead: lead
     )
     // Offline: queue the create with a stable command id and record a snapshot
@@ -23513,7 +23524,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // so enqueue it explicitly here. Commands targeting a other fleet
     // machine check that machine's liveness and never enqueue into the workspace
     // machine's offline queue.
+    await ApiConnectionsStore.shared.prepareForLaunch(provider: provider, presetId: presetId, using: self)
     try await waitForResumingLink(targetProjectId: targetProjectId, laneId: laneId)
+    try checkNewChatConnection(args, choice: connectionChoice, targetProjectId: targetProjectId)
     if !canSendLiveCommand(targetProjectId: targetProjectId, laneId: laneId),
        syncFleetTargetMachineKey(
          targetProjectId: targetProjectId,
@@ -23558,7 +23571,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         targetProjectId: targetProjectId,
         targetProjectRootPath: targetProjectRootPath
       )
-      return try decode(response, as: AgentChatSessionSummary.self)
+      let session = try decode(response, as: AgentChatSessionSummary.self)
+      try session.confirmConnection(
+        connectionChoice, requestedPreset: presetId, requestedModel: trimmedModel,
+        requestedProvider: provider, cloudKeyVersion: cloudKeyVersion
+      )
+      return session
     }
   }
 
@@ -23593,7 +23611,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil,
     pendingDisplayName: String? = nil,
-    presetId: String? = nil
+    presetId: String? = nil,
+    instanceId: String? = nil,
+    credentialId: String? = nil,
+    cloudKeyVersion: CloudKeyVersion? = nil,
+    disableAutomaticApiKey: Bool = false,
+    connectionChoice: NewChatConnectionChoice? = nil
   ) async throws -> AgentChatSessionSummary {
     var (args, trimmedModel) = chatSessionCreateArgs(
       laneId: laneId,
@@ -23622,11 +23645,18 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       cursorConfigValues: cursorConfigValues,
       computerUse: computerUse,
       requestedCwd: requestedCwd,
-      presetId: presetId
+      presetId: presetId,
+      instanceId: instanceId,
+      credentialId: credentialId,
+      cloudKeyVersion: cloudKeyVersion,
+      disableAutomaticApiKey: disableAutomaticApiKey,
+      connectionChoice: connectionChoice
     )
     args["kickoffText"] = kickoffText
 
+    await ApiConnectionsStore.shared.prepareForLaunch(provider: provider, presetId: presetId, using: self)
     try await waitForResumingLink(targetProjectId: targetProjectId, laneId: laneId)
+    try checkNewChatConnection(args, choice: connectionChoice, targetProjectId: targetProjectId)
     if !canSendLiveCommand(targetProjectId: targetProjectId, laneId: laneId),
        syncFleetTargetMachineKey(
          targetProjectId: targetProjectId,
@@ -23672,7 +23702,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         targetProjectId: targetProjectId,
         targetProjectRootPath: targetProjectRootPath
       )
-      return try decode(response, as: AgentChatSessionSummary.self)
+      let session = try decode(response, as: AgentChatSessionSummary.self)
+      try session.confirmConnection(
+        connectionChoice, requestedPreset: presetId, requestedModel: trimmedModel,
+        requestedProvider: provider, cloudKeyVersion: cloudKeyVersion
+      )
+      return session
     }
   }
 
@@ -23708,9 +23743,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     credentialId: String? = nil,
     cloudKeyVersion: CloudKeyVersion? = nil,
     disableAutomaticApiKey: Bool = false,
+    connectionChoice: NewChatConnectionChoice? = nil,
     lead: SessionLeadConfig? = nil
   ) -> ([String: Any], String) {
-    let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+    // An API route is bound to the raw, byte-exact model. Never repair a
+    // mismatch by trimming only one of the two fields.
+    let trimmedModel = ConnectionRoute.isConnectionRoute(presetId) ? model : model.trimmingCharacters(in: .whitespacesAndNewlines)
     var args: [String: Any] = [
       "laneId": laneId,
       "provider": provider,
@@ -23724,7 +23762,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     if let credentialId = nonEmptyTrimmed(credentialId) { args["credentialId"] = credentialId }
     if let cloudKeyVersion { args["cloudKeyVersion"] = cloudKeyVersion.value }
-    if disableAutomaticApiKey { args["disableAutomaticApiKey"] = true }
+    if let version = connectionChoice?.connectionKeyVersion { args["connectionKeyVersion"] = version }
+    if let selected = connectionChoice?.openCodeSelection { args["openCodeSelection"] = selected.wireFields }
+    if disableAutomaticApiKey || connectionChoice?.selection.id.hasPrefix("account:") == true {
+      args["disableAutomaticApiKey"] = true
+    }
     // The account resolves on the machine that owns the lane; only its id
     // crosses. Claude and Codex are the only providers with more than one.
     if let instanceId, !instanceId.isEmpty {
@@ -25708,6 +25750,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     sessionId: String,
     title: String? = nil,
     modelId: String? = nil,
+    /// Omit to leave unchanged, pass .some(nil) to explicitly leave a preset.
+    presetId: String?? = nil,
+    connection: ChatSessionConnection? = nil,
+    connectionTarget: ConnectionHarness? = nil,
+    openCodeSelection: ConnectionSelection? = nil,
+    /// Revision of a generic OpenCode API connection encoded in modelId.
+    connectionKeyVersion: String? = nil,
+    cloudApiKey: String? = nil,
+    cloudKeyVersion: CloudKeyVersion? = nil,
     reasoningEffort: String? = nil,
     codexFastMode: Bool? = nil,
     permissionMode: String? = nil,
@@ -25733,36 +25784,68 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     autoContinueAtUsageLimit: Bool? = nil
   ) async throws -> AgentChatSession {
     let scope = chatCommandScope(for: sessionId)
+    let action = chatActionName("chat.updateSession", sessionId: sessionId)
+    var request = AgentChatUpdateSessionRequest(
+      sessionId: sessionId,
+      title: title,
+      modelId: modelId,
+      // OpenCode choices stand alone. Other payer changes explicitly leave a preset.
+      presetId: (connection != nil || cloudApiKey != nil) && presetId == nil ? .some(nil) : presetId,
+      connection: connection,
+      openCodeSelection: openCodeSelection,
+      connectionKeyVersion: connectionKeyVersion ?? openCodeSelection?.keyVersion,
+      cloudApiKey: cloudApiKey,
+      cloudKeyVersion: cloudKeyVersion?.value,
+      reasoningEffort: reasoningEffort,
+      codexFastMode: codexFastMode,
+      permissionMode: permissionMode,
+      interactionMode: interactionMode,
+      claudePermissionMode: claudePermissionMode,
+      codexApprovalPolicy: codexApprovalPolicy,
+      codexSandbox: codexSandbox,
+      codexConfigSource: codexConfigSource,
+      opencodePermissionMode: opencodePermissionMode,
+      droidPermissionMode: droidPermissionMode,
+      musePermissionMode: musePermissionMode,
+      copilotPermissionMode: copilotPermissionMode,
+      copilotContextTier: copilotContextTier,
+      copilotAutoTier: copilotAutoTier,
+      devinPermissionMode: devinPermissionMode,
+      cursorModeId: cursorModeId,
+      cursorConfigValues: cursorConfigValues,
+      unifiedPermissionMode: unifiedPermissionMode,
+      computerUse: computerUse,
+      manuallyNamed: manuallyNamed,
+      spawnKind: spawnKind,
+      subagentTakeoverPromptShown: subagentTakeoverPromptShown,
+      autoContinueAtUsageLimit: autoContinueAtUsageLimit
+    )
+    let registryVersion = try request.registryKeyVersion(current: chatSummaryCache[sessionId])
+    if request.changesConnection || registryVersion != nil {
+      if let registryVersion {
+        request.connectionKeyVersion = registryVersion
+      } else {
+        let fleetKey = syncFleetTargetMachineKey(
+          targetProjectId: scope.projectId, laneId: nil, workspaceMachineKey: workspaceMachineKey
+        ) ?? workspaceMachineKey
+        let key = AccountService.shared.accountMachineKey(forFleetKey: fleetKey) ?? fleetKey
+        try request.validateConnection(
+          isCloud: isCloudFleetKey(fleetKey) || isADECloudMachineKey(key) || key == ADECloudMachine.id,
+          target: connectionTarget,
+          currentCloudVersion: (connectionTarget?.rawValue ?? cloudApiKey).flatMap { AccountCloudLaunchStore.shared.launchKeyVersion($0) }
+        )
+      }
+      let session = try await sendDecodableCommand(
+        action: action, args: try encodedCommandArgs(from: request),
+        targetProjectId: scope.projectId, targetProjectRootPath: scope.rootPath,
+        queueWhenOffline: false, as: AgentChatSession.self
+      )
+      try request.confirmAppliedConnection(in: session, registryVersion: registryVersion, target: connectionTarget)
+      return session
+    }
     return try await sendDecodableChatCommand(
-      action: chatActionName("chat.updateSession", sessionId: sessionId),
-      payload: AgentChatUpdateSessionRequest(
-        sessionId: sessionId,
-        title: title,
-        modelId: modelId,
-        reasoningEffort: reasoningEffort,
-        codexFastMode: codexFastMode,
-        permissionMode: permissionMode,
-        interactionMode: interactionMode,
-        claudePermissionMode: claudePermissionMode,
-        codexApprovalPolicy: codexApprovalPolicy,
-        codexSandbox: codexSandbox,
-        codexConfigSource: codexConfigSource,
-        opencodePermissionMode: opencodePermissionMode,
-        droidPermissionMode: droidPermissionMode,
-        musePermissionMode: musePermissionMode,
-        copilotPermissionMode: copilotPermissionMode,
-        copilotContextTier: copilotContextTier,
-        copilotAutoTier: copilotAutoTier,
-        devinPermissionMode: devinPermissionMode,
-        cursorModeId: cursorModeId,
-        cursorConfigValues: cursorConfigValues,
-        unifiedPermissionMode: unifiedPermissionMode,
-        computerUse: computerUse,
-        manuallyNamed: manuallyNamed,
-        spawnKind: spawnKind,
-        subagentTakeoverPromptShown: subagentTakeoverPromptShown,
-        autoContinueAtUsageLimit: autoContinueAtUsageLimit
-      ),
+      action: action,
+      payload: request,
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath,
       as: AgentChatSession.self
@@ -32185,6 +32268,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     supportsProjectCatalog = featureEnabled("projectCatalog", "project_catalog")
     supportsProjectActions = featureEnabled("projectActions", "project_actions")
     publishIfChanged(\.supportsProjectIcon, featureEnabled("projectIcon", "project_icon"))
+    publishIfChanged(\.supportsConnectionRoutes, featureEnabled("connectionRoutes", "connection_routes"))
     advertisesMacDesktopStream = featureEnabled("macDesktopStream", "mac_desktop_stream")
     supportsMachineDesktop = (negotiation.features?["machineDesktop"] as? [String: Any])?["version"] as? Int == 1
     advertisesMacDesktopControl = featureEnabled("macDesktopControl", "mac_desktop_control")
@@ -35330,6 +35414,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     let requestId = commandId ?? makeRequestId()
     let effectiveTimeoutNanoseconds = timeoutNanoseconds ?? SyncRequestTimeout.commandTimeoutNanoseconds(for: action)
+    try checkConnectionRouteSupport(action: action, args: args)
     ScrollDiagnostics.shared.event("sync.command", ["id": requestId, "action": action])
     let resolvedProjectId = scope.projectId
     let resolvedProjectRootPath = scope.rootPath

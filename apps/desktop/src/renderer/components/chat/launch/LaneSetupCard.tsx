@@ -227,7 +227,7 @@ export function laneSetupActions(snapshot: ChatLaunchSnapshot): LaneSetupActions
   return {
     cancel: running && !snapshot.agentStarted,
     startNow: running && !snapshot.agentStarted && environment?.status === "running",
-    retry: failed && !snapshot.cloud?.retryRefused,
+    retry: failed && !snapshot.cloud?.retryRefused && !snapshot.cloud?.retainedCliSignIn,
     startAnyway: failed && !snapshot.cloud?.computerGone && snapshot.laneCreated && failedStage?.id === "environment",
     delete: failed,
   };

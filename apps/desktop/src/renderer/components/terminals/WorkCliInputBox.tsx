@@ -167,7 +167,7 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
 }) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [draft, setDraft] = useCliInputDraft(sessionId);
-  const { menu, updateDraft, handleMenuKey, closeMenu, placeCaret } = useCliComposerMenu({
+  const { menu, modelInput, updateDraft, handleMenuKey, closeMenu, placeCaret } = useCliComposerMenu({
     sessionId, laneId, provider, pin, draft, setDraft, textareaRef,
   });
   useEffect(() => {
@@ -511,7 +511,7 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
         <textarea
           data-chat-composer-text=""
           ref={textareaRef}
-          value={draft}
+          {...modelInput}
           rows={1}
           onChange={(event) => {
             historyIndexRef.current = null;

@@ -48,7 +48,7 @@ describe("decideParkedThreadReuse", () => {
   it("resumes a persisted OpenCode thread only for its original payer and key revision", () => {
     const id = "api:00000000-0000-4000-8000-000000000001";
     const keyVersion = "vault:2+/=";
-    const selection = { source: "opencode", id, keyVersion };
+    const selection = { source: "opencode", id, keyVersion } as const;
     const pin = { openCodeSelection: selection, connectionKeyVersion: keyVersion };
     const extra = { ...pin, openCodeSelection: { ...selection, apiKey: "never-save" } };
     const route = (session: Parameters<typeof parkedThreadRouteKey>[1]) => parkedThreadRouteKey("opencode", session);
@@ -64,12 +64,12 @@ describe("decideParkedThreadReuse", () => {
     const changed = { reuse: false, reason: "route" };
     for (const choice of [
       { ...selection, source: "opencode-go" },
-      { ...selection, id: id.slice(0, -1) + "2" },
+      { ...selection, id: "api:00000000-0000-4000-8000-000000000002" as const },
       { ...selection, keyVersion: "vault:3" },
     ]) {
       expect(resume(original, route({ openCodeSelection: choice, connectionKeyVersion: choice.keyVersion }))).toEqual(changed);
     }
-    const account = (source: string, id: string) => route({ openCodeSelection: { source, id } });
+    const account = (source: string, id: `account:${string}`) => route({ openCodeSelection: { source, id } });
     const native = stored(account("openai", "account:work"))!;
     expect(resume(native, account("openai", "account:work"))).toEqual({ reuse: true });
     expect(resume(native, account("openai", "account:other"))).toEqual(changed);
@@ -136,6 +136,10 @@ describe("decideParkedThreadReuse", () => {
     ["an unknown size, cold", { lastActiveAt: coldAt, contextTokens: null }, {}, true],
     ["another provider", {}, { provider: "codex" }, "provider"],
     ["another account", {}, { instanceId: "claude-personal" }, "account"],
+    ["same GitHub account", { provider: "copilot", githubUserId: 42 }, { provider: "copilot", githubUserId: 42 }, true],
+    ["changed GitHub account", { provider: "copilot", githubUserId: 42 }, { provider: "copilot", githubUserId: 99 }, "account"],
+    ["GitHub to local login", { provider: "copilot", githubUserId: 42 }, { provider: "copilot" }, "account"],
+    ["local login to GitHub", { provider: "copilot" }, { provider: "copilot", githubUserId: 99 }, "account"],
     ["another preset", {}, { presetId: "deepseek" }, "route"],
     ["another stored key", {}, { credentialId: "key-2" }, "route"],
     ["another Pi profile", { provider: "pi", routeKey: parkedThreadRouteKey("pi", {}) },

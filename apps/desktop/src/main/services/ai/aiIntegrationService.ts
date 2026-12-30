@@ -102,8 +102,8 @@ import { getErrorMessage, isRecord, toOptionalString } from "../shared/utils";
 import { withDeadline } from "../shared/withTimeout";
 import { classifyProviderAccountRefusal } from "../../../shared/providerAccountRefusal";
 import { parseStructuredOutput } from "./utils";
+import { deleteProviderApiKey } from "../opencode/openCodeAccountGuard";
 import {
-  deleteApiKey as deleteStoredApiKey,
   getAllApiKeys,
   getApiCredentialSummary,
   getApiKey as getStoredApiKey,
@@ -2964,7 +2964,7 @@ export function createAiIntegrationService(args: {
       invalidateProviderReadinessCaches();
     },
     deleteApiKey(provider: string): void {
-      deleteStoredApiKey(provider);
+      deleteProviderApiKey(provider);
       if (provider.trim().toLowerCase() === "cursor") clearCursorCliModelsCache();
       invalidateProviderReadinessCaches();
     },

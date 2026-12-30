@@ -35,7 +35,11 @@ export type CopilotAccountsFlow = {
   /** New chats on one place (`targetKey`: a computer's key, or `DAEX_CLOUD_WHERE_KEY`). Chats that run keep their account. */
   toggleEnabled: (account: CopilotGithubAccountSummary, targetKey: string, enabled: boolean, knownMachineKeys?: readonly string[]) => Promise<boolean>;
   /** `isCloud`: the account-wide default for DAEX Cloud. Otherwise the pinned computer's own default. */
-  setDefault: (githubUserId: number | null, options?: { isCloud?: boolean }) => Promise<boolean>;
+  setDefault: (githubUserId: number | null, options?: {
+    isCloud?: boolean;
+    /** Release the selected place's external key only after GitHub confirms the chosen account. */
+    clearApiDefault?: () => Promise<boolean>;
+  }) => Promise<boolean>;
 };
 
 const changeListeners = new Set<() => Promise<void>>();
@@ -370,27 +374,43 @@ export function useCopilotAccounts(options: {
     return saved;
   }, [updateWhere]);
 
-  const setDefault = useCallback(async (githubUserId: number | null, options?: { isCloud?: boolean }): Promise<boolean> => {
+  const setDefault = useCallback<CopilotAccountsFlow["setDefault"]>(async (githubUserId, options) => {
     const isCloud = options?.isCloud === true;
     const api = window.ade?.ai?.copilotAccountsSetDefault;
-    if (!api) return false;
+    if (!api) {
+      setError("This computer can’t change the default Copilot account.");
+      return false;
+    }
     const stamp = accountReadStamp();
-    const startPinKey = pinRef.current?.key ?? "";
+    if (!isCurrentTarget(stamp, pinKey)) return false;
     setBusy(`default:${githubUserId ?? "auto"}`);
     setError(null);
     try {
       const next = await api({ githubUserId, ...(isCloud ? { isCloud: true } : {}) }, pinRef.current);
-      if (!isCurrentTarget(stamp, startPinKey)) return true;
+      if (!isCurrentTarget(stamp, pinKey)) return false;
       // The Cloud default is the account's, so its answer may know nothing of this computer.
-      setSnapshot((current) => isCloud && current ? { ...current, defaultCloudGithubUserId: githubUserId } : next);
+      setSnapshot((current) => isCloud && current ? { ...current, defaultCloudGithubUserId: next.defaultCloudGithubUserId } : next);
+      // The native write can succeed but return an unreachable or changed account.
+      // Never release a paid default to an unverified fallback.
+      const confirmed = next.accountReachable && !next.error
+        && (isCloud ? next.defaultCloudGithubUserId : next.defaultGithubUserId) === githubUserId
+        && next.accounts.some((account) => account.githubUserId === githubUserId && account.state === "active"
+          && (isCloud ? account.availableOnCloud : account.availableHere));
+      const switched = !options?.clearApiDefault || (confirmed && await options.clearApiDefault());
       await announceCopilotAccountsChanged();
+      if (!isCurrentTarget(stamp, pinKey)) return false;
       onChangedRef.current?.();
-      return true;
+      if (!switched) {
+        setError(confirmed
+          ? "Copilot saved your GitHub choice, but couldn’t clear the default API key. Check the default and try again."
+          : "Couldn’t confirm the GitHub account. The default API key was left in place.");
+      }
+      return switched;
     } catch (err) {
-      if (isCurrentTarget(stamp, startPinKey)) setError(providerActionMessage(err, "Couldn't switch the active Copilot account."));
+      if (isCurrentTarget(stamp, pinKey)) setError(providerActionMessage(err, "Couldn't switch the active Copilot account."));
       return false;
     } finally {
-      if (isCurrentTarget(stamp, startPinKey)) setBusy(null);
+      if (isCurrentTarget(stamp, pinKey)) setBusy(null);
     }
   }, [pinKey]);
 

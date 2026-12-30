@@ -10,6 +10,9 @@ import {
   toQueuedMessage,
 } from "../../../shared/chatLaunch";
 import { normalizeCloudMachineName, type CloudAgentMaker } from "../../../shared/adeCloud";
+import { createCloudCliFailureCheck, failedBeforeCloudCli, resumeRetainedCloudCli } from "../../../shared/cloudCliSignInRecovery";
+import { sameMachineKey } from "../../../shared/machineAddress";
+import type { MachineConnector } from "../machines/machineConnector";
 import {
   adoptBrainLaunchSnapshot,
   CLOUD_LAUNCH_BRAIN_STAGE_IDS,
@@ -30,6 +33,7 @@ import {
   newCloudLaunchState,
   setChatLaunchStage,
   showCloudLaunchEndFacts,
+  showCloudLaunchRecord,
   withKeptComputerSentence,
   setupSizePastCard,
 } from "../../../shared/cloudLaunchCard";
@@ -54,12 +58,14 @@ import type {
   ChatLaunchStageStatus,
   AgentChatEventHistorySnapshot,
   AgentChatFileRef,
+  OpenProjectBinding,
+  ResumeCloudCliSignInArgs,
 } from "../../../shared/types";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { getErrorMessage } from "../shared/utils";
 import { CloudCreateCancelled } from "./cloudMachineCreator";
 import { createCloudLaneComputerStages } from "./cloudLaneComputerStages";
-import { CLOUD_LAUNCH_DELETE_OWED, type CloudLaunchRecord } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_LAUNCH_DELETE_OWED, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, type CloudLaunchRecord } from "../../../../../account-directory/src/cloud/contract";
 import { launchFileName } from "./cloudLaunchFileCopies";
 import { createCloudLaneLaunchRecordStore, type CloudLaneLaunchRecord } from "./cloudLaneLaunchRecords";
 import {
@@ -142,7 +148,7 @@ function requireChatModel(launch: { chat?: ChatLaunchChatArgs }): void {
   throw new AdeExpectedError(launchModelRequiredMessage(create.provider ?? null, "model"), "user");
 }
 
-export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
+export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps & { connectMachine?: MachineConnector["connect"] }) {
   const { logger } = deps;
   const now = () => deps.now?.() ?? new Date();
   const nowIso = () => now().toISOString();
@@ -150,6 +156,16 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   const finishedRetentionMs = deps.finishedRetentionMs ?? DEFAULT_FINISHED_RETENTION_MS;
   const store = createCloudLaneLaunchRecordStore({ recordsDir: deps.recordsDir, logger });
   const records = new Map<string, CloudLaneLaunchRecord>();
+  const account = () => deps.creator.getAccountUserId?.() ?? null;
+  let owner = account();
+  // The desktop shares one records directory across sign-ins. Records without a known
+  // owner can still be rediscovered from the signed-in account's own launch list.
+  const belongs = (record: CloudLaneLaunchRecord): boolean =>
+    !deps.creator.getAccountUserId || Boolean(record.accountUserId && record.accountUserId === account());
+  const ownedRecord = (id: string) => {
+    const record = records.get(id);
+    return record && belongs(record) ? record : null;
+  };
 
   type Runtime = {
     abort: AbortController;
@@ -160,6 +176,8 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     resubscribeAttempts: number;
     /** A read of the brain failed and none worked since: repeats log at info. */
     readFailing: boolean;
+    cliFailureCheck?: ReturnType<typeof createCloudCliFailureCheck>;
+    resumingCli?: boolean;
     timer: ReturnType<typeof setTimeout> | null;
     expiry: ReturnType<typeof setTimeout> | null;
   };
@@ -180,6 +198,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const runtime = runtimes.get(launchId);
     if (!runtime) return;
     runtime.unsubscribe?.();
+    runtime.cliFailureCheck?.dispose();
     if (runtime.timer) clearTimeout(runtime.timer);
     if (runtime.expiry) clearTimeout(runtime.expiry);
     runtimes.delete(launchId);
@@ -205,7 +224,11 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     serverAskedAt.delete(launchId);
     stopFollowing(launchId);
     const runtime = runtimes.get(launchId);
-    if (runtime) runtime.resubscribeAttempts = 0;
+    if (runtime) {
+      runtime.resubscribeAttempts = 0;
+      runtime.cliFailureCheck?.dispose();
+      delete runtime.cliFailureCheck;
+    }
   };
 
   // ---------------------------------------------------------------------------
@@ -215,10 +238,14 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   const scheduleExpiry = (record: CloudLaneLaunchRecord): void => {
     const launchId = record.snapshot.launchId;
     const snapshot = record.snapshot;
-    if (disposed || !isChatLaunchTerminal(snapshot.phase) || record.pendingMessageIds.length > 0) return;
+    const previous = runtimes.get(launchId);
+    if (previous?.expiry) {
+      clearTimeout(previous.expiry);
+      previous.expiry = null;
+    }
+    if (disposed || snapshot.cloud.retainedCliSignIn || !isChatLaunchTerminal(snapshot.phase) || record.pendingMessageIds.length > 0) return;
     if (snapshot.phase === "cancelled" && !record.cleanupDone) return;
     const runtime = runtimeFor(launchId);
-    if (runtime.expiry) clearTimeout(runtime.expiry);
     runtime.expiry = setTimeout(() => {
       if (records.get(launchId) !== record) return;
       records.delete(launchId);
@@ -266,7 +293,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   };
 
   const assertActive = (record: CloudLaneLaunchRecord, signal: AbortSignal): void => {
-    if (disposed || signal.aborted || record.snapshot.phase === "cancelled") throw new LaunchCancelled();
+    if (disposed || signal.aborted || record.snapshot.phase === "cancelled" || (record.snapshot.kind === "cli" && !belongs(record))) throw new LaunchCancelled();
   };
 
   const isHandedOff = (record: CloudLaneLaunchRecord): boolean => record.snapshot.cloud.handedOff;
@@ -284,7 +311,8 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
    * after the chat started). Following stops once the record expires.
    */
   const followed = (record: CloudLaneLaunchRecord): boolean =>
-    !isSettled(record) || (record.snapshot.laneNaming && !record.snapshot.cloud.computerGone && isChatLaunchTerminal(record.snapshot.phase));
+    !runtimes.get(record.snapshot.launchId)?.cliFailureCheck?.following
+    && (!isSettled(record) || (record.snapshot.laneNaming && !record.snapshot.cloud.computerGone && isChatLaunchTerminal(record.snapshot.phase)));
 
   /**
    * The brain's snapshot, served as this launch: its sequence above the local
@@ -302,6 +330,15 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const local = record.snapshot;
     const pending = local.queuedMessages.filter((message) => record.pendingMessageIds.includes(message.id));
     record.snapshot = adoptBrainLaunchSnapshot(local, brain, { sequenceBase: record.sequenceBase, stillHere: pending });
+    if (record.via === "server" && failedBeforeCloudCli(record.snapshot)) {
+      // A hand-off during setup can precede every server sign-in stage.
+      // The provider keeps Work visible. Only the server can grant recovery.
+      const provider = record.launch.provider;
+      if (brain.error === CLOUD_LAUNCH_SIGN_IN_TIMED_OUT && (provider === "claude" || provider === "codex")) {
+        record.snapshot.cloud.cliSignInProvider = provider;
+      }
+      void checkSavedFailure(record);
+    }
     // The computer's brain renames its computer with the lane (cloudLaneNameSync.ts):
     // this launch's sentences name it the same, never the placeholder it started on.
     const laneName = brain.laneName?.trim();
@@ -359,17 +396,24 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   };
 
   /** What a reader gets: the record's snapshot, unshared. */
-  const served = (record: CloudLaneLaunchRecord): ChatLaunchSnapshot => clone(record.snapshot);
+  const served = (record: CloudLaneLaunchRecord): ChatLaunchSnapshot => {
+    if (!belongs(record)) throw new AdeExpectedError("This launch belongs to another account.", "user");
+    return clone(record.snapshot);
+  };
 
   // ---------------------------------------------------------------------------
   // The computer, through the server launcher (cloudLaneComputerStages.ts)
   // ---------------------------------------------------------------------------
 
-  const { providerClient, runServerLaunch, readOnServer, cancelOnServer, deleteOwnComputers, refreshServerSize, computerWords } = createCloudLaneComputerStages(
-    deps,
+  const computerStages = (transport: CloudLaneLaunchDeps) => createCloudLaneComputerStages(
+    transport,
     { stageOf, setStage, noteFinished, nowIso, publish, persist: (record) => store.persist(record), assertActive },
     { logger, sleep },
   );
+  const { providerClient, runServerLaunch, readOnServer, cancelOnServer, deleteOwnComputers, refreshServerSize, computerWords } = computerStages(deps);
+  // A Retry detected by a status read is another device's start. Follow it
+  // without letting the initial bind pass wake the replacement computer.
+  const followServerLaunch = computerStages({ ...deps, connect: (targetId) => deps.connect(targetId, { background: true }) }).runServerLaunch;
 
   // ---------------------------------------------------------------------------
   // Hand-off, and following the brain after it
@@ -386,11 +430,13 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   const onBrainEvent = (launchId: string, event: ChatLaunchEvent): void => {
     const record = records.get(launchId);
     if (!record || !isHandedOff(record) || record.snapshot.cloud.computerGone) return;
+    if (record.snapshot.kind === "cli" && (!belongs(record) || !followed(record))) return;
     if (event.type === "launch-removed") {
       if (event.launchId === launchId) void brainDropped(record);
       return;
     }
     if (event.launch.launchId !== launchId) return;
+    if (record.snapshot.kind === "cli" && event.launch.sequence <= (brainSequences.get(launchId) ?? -1)) return;
     adoptBrainSnapshot(record, event.launch);
     recordBranch(record);
     // Progress ticks are many; only settled changes are written down.
@@ -482,8 +528,8 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const { snapshot } = record;
     const { launchId } = snapshot;
     const verdict = cloudLaunchVerdict(server, snapshot.cloud.instanceId);
-    if (verdict === "elsewhere") {
-      followElsewhere(record);
+    if (server && verdict === "elsewhere") {
+      followElsewhere(record, server);
       return;
     }
     if (verdict === "unknown") {
@@ -503,7 +549,15 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     if (replaced) leaveComputer(record);
     delete snapshot.cloud.checking;
     const gone = cloudLaunchComputerGone(server);
-    const changed = showCloudLaunchEndFacts(snapshot.cloud, server);
+    const shown = server.state === "failed" && snapshot.kind === "cli"
+      ? showCloudLaunchRecord(snapshot, server, { computerName: record.computerName, computer: computerWords(record) }, nowIso)
+      : null;
+    const changed = showCloudLaunchEndFacts(snapshot.cloud, server) || shown?.changed;
+    if (snapshot.cloud.retainedCliSignIn) {
+      snapshot.laneCreated = true;
+      // A refresh of the same failure must not supersede a recovery already in flight.
+      if (!changed && !replaced && snapshot.phase === "failed") return;
+    }
     beginAttempt(record);
     if (verdict === "lane_deleted" || (gone && snapshot.agentStarted)) {
       const unsent = snapshot.queuedMessages.filter((message) => record.pendingMessageIds.includes(message.id));
@@ -516,7 +570,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     } else if (verdict === "cancelled") {
       void cancelledOnServer(record, server.endNote ?? null, server.keptComputerId ?? null);
     } else if (snapshot.phase !== "failed" || changed || replaced) {
-      fail(record, failingChatLaunchStage(snapshot) ?? "agent", new LaunchStepError(cloudLaunchFailureSentence(server)));
+      fail(record, snapshot.cloud.retainedCliSignIn ? null : failingChatLaunchStage(snapshot) ?? "agent", new LaunchStepError(cloudLaunchFailureSentence(server)));
     }
   };
 
@@ -525,6 +579,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const { snapshot } = record;
     // Only its files are there: Retry starts it.
     if (server.state === "draft") return;
+    delete snapshot.cloud.retainedCliSignIn;
     if (server.state === "done" && (record.pendingMessageIds.length === 0 || record.droppedByBrain)) {
       beginAttempt(record);
       delete snapshot.cloud.retryRefused;
@@ -567,8 +622,16 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   };
 
   /** A Retry on another device gave the launch another computer: this app follows that one from the start, and ends nothing. */
-  const followElsewhere = (record: CloudLaneLaunchRecord): void => {
+  const followElsewhere = (record: CloudLaneLaunchRecord, server: CloudLaunchRecord): void => {
     leaveComputer(record);
+    if (record.snapshot.kind === "cli") {
+      // A Retry can still be deleting the old computer. With no instance
+      // yet, onServer is what makes the pipeline read instead of POST.
+      record.onServer = true;
+      record.snapshot.cloud.instanceId = server.instanceId;
+      record.snapshot.cloud.machineKey = null;
+      delete record.pendingJoin;
+    }
     record.retryOnServer = false;
     runAgain(record);
     logger.info("cloud_lane_launch.followed_elsewhere", { launchId: record.snapshot.launchId });
@@ -647,6 +710,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       const brain = await deps.callChatAction(binding, "getLaunch", { args: { launchId } }) as ChatLaunchSnapshot | null;
       // A read that was out when the launch ended or moved to another computer says nothing about it now, nor does "no launch".
       if (!isCurrent(record, attempt) || record.snapshot.cloud.computerGone) return false;
+      if (record.snapshot.kind === "cli" && (!belongs(record) || !followed(record))) return false;
       const reading = runtimes.get(launchId);
       const back = reading?.readFailing === true;
       if (reading) reading.readFailing = false;
@@ -868,6 +932,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
 
   /** `stageId` null: the failure has no row of its own (the sign-in step); the card says why under the rows. */
   const fail = (record: CloudLaneLaunchRecord, stageId: ChatLaunchStageId | null, error: unknown): void => {
+    if (record.snapshot.cloud.retainedCliSignIn) record.snapshot.laneCreated = true;
     const sentence = cloudLaneLaunchFailureSentence(stageId ?? "agent", error);
     if (stageId) setStage(record, stageId, "failed", { error: sentence });
     record.snapshot.phase = "failed";
@@ -924,7 +989,8 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       delete record.snapshot.cloud.endNote;
       if (record.via !== "server") await startOverOnServer(record);
       assertActive(record, signal);
-      const brain = await runServerLaunch(record, signal);
+      const run = record.snapshot.kind === "cli" && record.onServer && !record.retryOnServer ? followServerLaunch : runServerLaunch;
+      const brain = await run(record, signal);
       assertActive(record, signal);
       await handOff(record, brain);
     } catch (error) {
@@ -1127,6 +1193,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   const start = async (input: CloudLaneLaunchStartInput): Promise<ChatLaunchSnapshot> => {
     if (disposed) throw new Error(`${BRAND.NAME} is shutting down.`);
     const args = input.args;
+    const accountUserId = account();
     const launchId = requireLaunchId(args?.launchId);
     const existing = records.get(launchId);
     if (existing) return served(existing);
@@ -1189,6 +1256,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     });
     const record: CloudLaneLaunchRecord = {
       v: 1,
+      ...(accountUserId ? { accountUserId } : {}),
       snapshot: {
         ...snapshot,
         cloud: {
@@ -1210,6 +1278,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       ...(input.localCopies && Object.keys(input.localCopies).length ? { localCopies: { ...input.localCopies } } : {}),
     };
     if (disposed) throw new Error(`${BRAND.NAME} is shutting down.`);
+    if (!belongs(record)) throw new AdeExpectedError("Sign in to your original account before starting this launch.", "user");
     if (input.isOrphaned?.()) {
       throw new AdeExpectedError("The parent chat was deleted before this Cloud launch started.", "user");
     }
@@ -1220,11 +1289,11 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     return served(record);
   };
 
-  const owns = (launchId: unknown): boolean => typeof launchId === "string" && records.has(launchId.trim().toLowerCase());
+  const owns = (launchId: unknown): boolean => typeof launchId === "string" && ownedRecord(launchId.trim().toLowerCase()) != null;
 
   /** What the record knows beyond the snapshot: the computer's name, the agent's chat that started it, a page waiting for the person. */
   const facts = (launchId: string): CloudLaneLaunchFacts | null => {
-    const record = records.get(launchId.trim().toLowerCase());
+    const record = ownedRecord(launchId.trim().toLowerCase());
     return record
       ? {
         computerName: record.computerName,
@@ -1236,17 +1305,22 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   };
 
   const recordFor = (args: ChatLaunchIdArgs | ChatLaunchQueueMessageArgs): CloudLaneLaunchRecord | null =>
-    records.get(requireLaunchId(args?.launchId)) ?? null;
+    ownedRecord(requireLaunchId(args?.launchId));
 
   const get = async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
     const record = recordFor(args);
     if (!record) return null;
+    if (record.via === "server" && (failedBeforeCloudCli(record.snapshot) || runtimes.get(record.snapshot.launchId)?.cliFailureCheck?.following)) {
+      // A lost recovery reply must refresh the existing launch, never submit a second start.
+      await checkSavedFailure(record);
+      return ownedRecord(record.snapshot.launchId) === record ? served(record) : null;
+    }
     // Followed launches only: a finished one still naming its lane is read too, so the final name lands.
     if (isHandedOff(record) && followed(record)) {
       markCloudLanePhase("brain");
       await refreshFromBrain(record);
     }
-    const current = records.get(record.snapshot.launchId);
+    const current = ownedRecord(record.snapshot.launchId);
     return current ? served(current) : null;
   };
 
@@ -1254,6 +1328,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   const list = (filter: { originUrl?: string | null } = {}): ChatLaunchSnapshot[] => {
     const identity = filter.originUrl ? normalizeGitRemoteIdentity(filter.originUrl) : null;
     return [...records.values()]
+      .filter(belongs)
       .filter((record) => !identity
         || sameRepositoryHere(record.project.identity, identity)
         || (record.originalProjectIdentity ? sameRepositoryHere(record.originalProjectIdentity, identity) : false))
@@ -1359,6 +1434,11 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     delete cloud.computerGone;
     delete cloud.computerDeletedBy;
     delete cloud.retryRefused;
+    delete cloud.retainedCliSignIn;
+    delete cloud.cliSignInProvider;
+    delete cloud.signIn;
+    delete cloud.signedInProvider;
+    delete cloud.claudeSignedIn;
     delete cloud.checking;
     // `instanceId` and `machineKey` stay until the new computer is there: `runServerLaunch` then forgets their connections.
     cloud.handedOff = false;
@@ -1399,10 +1479,56 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     })();
   };
 
+  const resumeCloudCliSignIn = async (args: ResumeCloudCliSignInArgs, pin: OpenProjectBinding): Promise<ChatLaunchSnapshot> => {
+    const record = recordFor(args);
+    const connect = deps.connectMachine;
+    if (!record || !connect) throw new AdeExpectedError("Reopen this launch on the original account.", "user");
+    const attempt = attemptOf(record);
+    const { snapshot } = record;
+    const runtime = runtimeFor(snapshot.launchId);
+    if (runtime.resumingCli) throw new AdeExpectedError("This CLI is already continuing. Check Work for the session.", "user");
+    const current = () => !disposed && belongs(record) && isCurrent(record, attempt)
+      && record.snapshot === snapshot && snapshot.phase === "failed";
+    runtime.resumingCli = true;
+    try {
+      const { brain, binding } = await resumeRetainedCloudCli(args, pin, snapshot, {
+        current,
+        read: () => readOnServer(record),
+        sameRepository: sameRepositoryHere,
+        targetFor: async (key) => {
+          const result = await connect(key, { background: true });
+          return result.ok && result.address.kind === "remote" && sameMachineKey(result.address.machineKey, key)
+            ? result.address.targetId : null;
+        },
+        projectOn: async (targetId, origin) => {
+          const project = (await deps.listProjects(targetId)).find((entry) => entry.exists !== false
+            && pin.kind === "remote" && entry.projectId === pin.projectId
+            && sameRepositoryHere(normalizeGitRemoteIdentity(entry.gitOriginUrl), origin));
+          return project ? deps.resolveBinding(targetId, project.projectId, project.rootPath) : null;
+        },
+        dispatch: (input, target) => deps.callChatAction(target, "resumeCloudCliSignIn", { args: input }) as Promise<ChatLaunchSnapshot>,
+      });
+      if (!current()) throw new AdeExpectedError("This CLI launch changed. Check Work for the session.", "user");
+      beginAttempt(record);
+      record.targetId = binding.targetId;
+      record.snapshot.cloud.binding = binding;
+      delete record.pendingJoin;
+      delete record.snapshot.cloud.retainedCliSignIn;
+      delete record.snapshot.cloud.signIn;
+      delete record.snapshot.cloud.endNote;
+      await handOff(record, brain);
+      return served(record);
+    } finally {
+      delete runtime.resumingCli;
+    }
+  };
+
   const retry = async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
     const record = recordFor(args);
     if (!record) return null;
     const { launchId, cloud } = record.snapshot;
+    if (runtimes.get(launchId)?.cliFailureCheck?.following) return served(record);
+    if (cloud.retainedCliSignIn) throw new AdeExpectedError("Sign in again on the existing computer to continue this CLI.", "user");
     let onComputer = isHandedOff(record) && !cloud.computerGone;
     if (record.snapshot.phase === "failed" && (cloud.instanceId || record.onServer) && record.via === "server") {
       const attempt = attemptOf(record);
@@ -1450,7 +1576,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const record = recordFor(args);
     if (!record) return null;
     // Before the hand-off there is no environment to skip yet.
-    if (!isHandedOff(record) || record.snapshot.cloud.computerGone) return served(record);
+    if (!isHandedOff(record) || record.snapshot.cloud.computerGone || runtimes.get(record.snapshot.launchId)?.cliFailureCheck?.following) return served(record);
     const attempt = attemptOf(record);
     markCloudLanePhase("brain");
     const brain = await deps.callChatAction(record.snapshot.cloud.binding!, "startLaunchNow", { args: { launchId: record.snapshot.launchId } }) as ChatLaunchSnapshot | null;
@@ -1555,14 +1681,38 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     return served(record);
   };
 
-  /** A failure that this app saved: the server says once, at the start, what became of it since. No answer leaves it. */
+  /** A CLI can time out while this app is still following the computer.
+   * Read only the account, also on refresh and refocus. */
   const checkSavedFailure = async (record: CloudLaneLaunchRecord): Promise<void> => {
-    if (record.via !== "server") return;
-    const { launchId } = record.snapshot;
+    if (disposed || record.via !== "server" || !belongs(record)) return;
+    const { snapshot } = record;
+    const { launchId } = snapshot;
+    const active = runtimes.get(launchId)?.cliFailureCheck;
+    if (active?.following) return active.refresh();
     const attempt = attemptOf(record);
+    if (failedBeforeCloudCli(snapshot)) {
+      const runtime = runtimeFor(launchId);
+      if (runtime.cliFailureCheck?.snapshot !== snapshot) {
+        runtime.cliFailureCheck?.dispose();
+        runtime.cliFailureCheck = createCloudCliFailureCheck(snapshot, {
+          launch: record.launch,
+          current: () => !disposed && belongs(record) && isCurrent(record, attempt)
+            && record.snapshot === snapshot && !runtime.resumingCli,
+          read: () => readOnServer(record),
+          sameRepository: sameRepositoryHere,
+          onClaim: () => {
+            stopFollowing(launchId);
+            publish(record);
+          },
+          apply: (server) => takeServerAnswer(record, server),
+          onError: (error) => logger.info("cloud_lane_launch.server_answer_failed", { launchId, error: getErrorMessage(error) }),
+        });
+      }
+      return runtime.cliFailureCheck.refresh();
+    }
     try {
       const server = await readOnServer(record);
-      if (isCurrent(record, attempt) && record.snapshot.phase === "failed") takeServerAnswer(record, server);
+      if (belongs(record) && isCurrent(record, attempt) && record.snapshot.phase === "failed") takeServerAnswer(record, server);
     } catch (error) {
       logger.info("cloud_lane_launch.server_answer_failed", { launchId, error: getErrorMessage(error) });
     }
@@ -1571,6 +1721,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   /** Picks up what a quit left: setup goes on, a handed-off launch is followed again, a cancel finishes its cleanup. */
   const resume = (): void => {
     for (const record of records.values()) {
+      if (!belongs(record)) continue;
       const launchId = record.snapshot.launchId;
       if (record.snapshot.phase === "cancelled") {
         if (!record.cleanupDone) void cleanUp(record);
@@ -1633,7 +1784,27 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     }
   };
 
-  return { start, owns, facts, get, list, cancel, retry, startNow, queueMessage, completeClient, dispose };
+  const lookAgain = (): void => {
+    if (disposed) return;
+    const next = account();
+    if (owner === next) {
+      for (const record of records.values()) {
+        if (failedBeforeCloudCli(record.snapshot) || runtimes.get(record.snapshot.launchId)?.cliFailureCheck?.following) void checkSavedFailure(record);
+      }
+      return;
+    }
+    owner = next;
+    if (resumeTimer) clearTimeout(resumeTimer);
+    for (const [id, record] of records) {
+      if (belongs(record)) continue;
+      attempts.delete(record);
+      runtimes.get(id)?.abort.abort();
+      disposeRuntime(id);
+    }
+    if (owner) resume();
+  };
+
+  return { start, owns, facts, get, list, cancel, retry, resumeCloudCliSignIn, lookAgain, startNow, queueMessage, completeClient, dispose };
 }
 
 export type CloudLaneLaunchService = ReturnType<typeof createCloudLaneLaunchService>;

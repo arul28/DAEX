@@ -44,13 +44,13 @@ The rules for every tab:
 - Before idle cleanup deletes an unused computer, DAEX pushes its work and saves each chat's fork capsule. The next message continues the chat on a new computer **in the same chat row**. Claude, Codex and OpenCode restore their native sessions; the other 10 providers replay the saved transcript.
 - A lane's chats show a "deleting soon" notice with **Keep it**. A refused wake (out of hours, too many awake, blocked, deleting, over the disk of the plan) shows the server's sentence. A blocked account can still read and export its saved chats.
 - Linear events and webhooks wake an asleep computer that has work for them.
-- Before moving a chat, DAEX checks that the target computer can run its model and sign-in. A person can choose another model with a handoff. There is no web push.
+- Before moving a chat, DAEX checks that the target computer can run its model and sign-in. A direct API connection must keep the same key revision, agent and model through handoff. There is no web push.
 
 **What the account syncs**
 
-- In Settings › Providers, people choose where each API key is available. Saving an OpenAI, Anthropic or Gemini key leaves it off for new Cloud chats. People can enable it per provider or select it for one task. A Cloud Claude or Codex subscription runs in a CLI session. Qwen on DAEX Cloud uses a DashScope API key.
+- In [Settings › Providers › API keys](./features/onboarding-and-settings/README.md#account-api-connections), people choose agents and models for each key. New hosted keys generally include DAEX Cloud. Per-computer switches govern new chats. A Cloud chat can use a key the person selects or confirms as the default. A Cloud Claude or Codex subscription runs in a CLI session. Qwen on DAEX Cloud uses a DashScope API key.
 - Passwords and secrets (the vault). Any agent on any computer can use them. A browser never reads a secret value. Web Passwords says: "Open DAEX desktop or the iPhone to see and change Passwords. Agents on every computer, DAEX Cloud too, still use them."
-- Eligible provider sign-ins (excluding Claude Code and Codex, which sign in per computer).
+- Eligible provider sign-ins (Claude Code, Codex and Antigravity sign in per computer).
 - Launch defaults, quick slots and what may always start on DAEX Cloud.
 - A small account lane index (name, branch, machine, PR number), used only where something else names a lane (PR rows, notifications, CTO messages, search).
 - A tip that offers to import a lane's `.env` into DAEX secrets.

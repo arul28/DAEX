@@ -13,6 +13,7 @@ import {
 } from "../../../../shared/modelRegistry";
 import { ModelRowLogo } from "../ProviderLogos";
 import { isOpenCodeApiConnectionProviderId } from "../../../../shared/apiConnections";
+import { isConnectionRoute } from "../../../../shared/connectionRoute";
 import { HarnessLogo } from "../HarnessLogo";
 import type { HarnessPresetLogo } from "../../../../shared/harnessPresets";
 import { BRAND } from "../../../../shared/brand";
@@ -61,6 +62,11 @@ import {
 import { daexFreeModelSkipsBar } from "../../../../shared/freeModels";
 import { showToast } from "../../app/toast/toastStore";
 import type { AccountModelsSource, AdeFreeRowLock } from "./ModelPickerContent";
+import {
+  apiConnectionModelRows,
+  pickerRouteLabel,
+  type ModelPickerConnections,
+} from "./pickerConnections";
 import { useCloudAccount } from "../../../state/cloudAccountStore";
 import { askAdeFreeModelsConsentAnswer, toastFreeModelsAdsOff } from "./AdeFreeModelsConsentDialog";
 import { askAdeFreeModelsUnlock } from "./AdeFreeModelsUnlockDialog";
@@ -264,6 +270,14 @@ export type ModelPickerProps = {
   accountModels?: AccountModelsSource | null;
   /** Automations only: holds back models that would run on a subscription, with one key control for each provider. */
   unattendedKeys?: UnattendedKeyPolicy | null;
+  /**
+   * The accounts and API keys that Claude Code, Codex, Antigravity, Copilot and
+   * OpenCode can use on this picker's computer (`buildPickerConnections`). Each
+   * provider page then shows one tab per source, and a pick names its exact
+   * payer in `options.connection`. Keep `connections.active` on the last pick:
+   * a ChatGPT plan and an OpenAI key run the same model IDs. Omitted: no tabs.
+   */
+  connections?: ModelPickerConnections | null;
   className?: string;
   triggerClassName?: string;
   /** Optional custom trigger element rendered inside Radix `Popover.Trigger asChild`. */
@@ -344,6 +358,7 @@ export const ModelPicker = memo(function ModelPicker({
   modelsFromAccount = false,
   accountModels = null,
   unattendedKeys = null,
+  connections = null,
   className,
   triggerClassName,
   trigger,
@@ -613,6 +628,22 @@ export const ModelPicker = memo(function ModelPicker({
     [catalogScopeKey, filter, runtimeCatalog],
   );
 
+  // The connection this chat uses. On a saved API connection `value` is that
+  // provider's own model ID, which the catalog can't name or must not rename.
+  const activeRoute = useMemo(() => {
+    const active = connections?.active;
+    const view = active ? connections.harnesses[active.harness] : undefined;
+    const entry = view?.sources.find((source) => source.id === active?.source)?.connections.find((row) => row.id === active?.id);
+    if (!active) return null;
+    return {
+      ownsModelIds: active.harness !== "opencode" && active.id.startsWith("api:"),
+      model: entry ? apiConnectionModelRows(entry, { every: true }).find((row) => row.providerModelId === value) : undefined,
+      // A key is named beside the model; a sign-in is what people expect.
+      keyLabel: entry && entry.kind !== "account" ? pickerRouteLabel(view, entry) : null,
+    };
+  }, [connections, value]);
+  const catalogValue = activeRoute?.ownsModelIds ? "" : value;
+
   const modelList = useMemo<readonly ModelDescriptor[]>(() => {
     const constrainedAvailable = constrainToAvailableModelIds
       ? new Set((availableModelIds ?? []).map((id) => id.trim()).filter(Boolean))
@@ -623,8 +654,8 @@ export const ModelPicker = memo(function ModelPicker({
       if (constrainedModels.length > 0) return constrainedModels;
     }
     const selectedValue = (() => {
-      if (!constrainedAvailable) return value;
-      const normalizedValue = value.trim();
+      if (!constrainedAvailable) return catalogValue;
+      const normalizedValue = catalogValue.trim();
       if (!normalizedValue) return "";
       return constrainedAvailable.has(normalizedValue) ? normalizedValue : "";
     })();
@@ -649,7 +680,7 @@ export const ModelPicker = memo(function ModelPicker({
     return withCopilotCatalogOrder([...merged.values()], catalogModels.models);
     // sharedCatalogVersion: the names come from module state, which the account's lists also fill.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [models, availableModelIds, value, filter, catalogMode, catalogModels.models, catalogScopeKey, constrainToAvailableModelIds, sharedCatalogVersion, skipRuntimeCatalogFilter, accountOnly]);
+  }, [models, availableModelIds, catalogValue, filter, catalogMode, catalogModels.models, catalogScopeKey, constrainToAvailableModelIds, sharedCatalogVersion, skipRuntimeCatalogFilter, accountOnly]);
 
   const effectiveValue = useMemo<string>(() => {
     if (value && value.length > 0) return value;
@@ -667,10 +698,11 @@ export const ModelPicker = memo(function ModelPicker({
   // label and Fast/tier support.
   const selectedModel = useMemo<ModelDescriptor | undefined>(() => {
     if (!value) return undefined;
+    if (activeRoute?.model) return activeRoute.model;
     return resolveModelDescriptorWithRuntimeCatalog(value, catalogScopeKey, accountOnly)
       ?? createUnknownModelPlaceholder(value);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the versions say when the lookup's module state changed
-  }, [accountOnly, catalogScopeKey, runtimeCatalog, sharedCatalogVersion, value]);
+  }, [accountOnly, activeRoute, catalogScopeKey, runtimeCatalog, sharedCatalogVersion, value]);
 
   const availableSet = useMemo(() => {
     const ids = constrainToAvailableModelIds || !runtimeCatalog
@@ -698,6 +730,8 @@ export const ModelPicker = memo(function ModelPicker({
 
   const handleSelect = useCallback(
     (modelId: string, options?: ModelPickerSelection) => {
+      // A saved key's own model ID can spell anything, a DAEX Free Model's ID too: only its route counts.
+      const isAdeFree = !isConnectionRoute(options?.presetId) && isAdeFreeModelId(modelId);
       // The permission, not the callback, is the lock: a selection that asks
       // for Fast on a locked account goes through at Standard.
       const asksForFast = options != null && (options.fastMode || options.serviceTier === "fast");
@@ -715,7 +749,7 @@ export const ModelPicker = memo(function ModelPicker({
         const currentFree = adeFreeStateRef.current;
         if (
           !options?.skipExhausted
-          && isAdeFreeModelId(modelId)
+          && isAdeFree
           && currentFree?.usage
           && adeFreeUsageNow(currentFree.usage, Date.now()).leftPercent === 0
           && !daexFreeModelSkipsBar(modelId, currentFree)
@@ -723,7 +757,7 @@ export const ModelPicker = memo(function ModelPicker({
           return true;
         }
         // Its version may have arrived after the row was listed.
-        if (!computerRunsAdeFreeModel(modelId, remoteTargetVersionNow(pickTargetIdRef.current))) {
+        if (isAdeFree && !computerRunsAdeFreeModel(modelId, remoteTargetVersionNow(pickTargetIdRef.current))) {
           showToast({
             id: "model-picker-ade-free-old-computer",
             tone: "warning",
@@ -732,7 +766,7 @@ export const ModelPicker = memo(function ModelPicker({
           });
           return true;
         }
-        if (!isAdeFreeModelId(modelId) || !adeFreeBlockedInChatRef.current) return false;
+        if (!isAdeFree || !adeFreeBlockedInChatRef.current) return false;
         showToast({
           id: "model-picker-ade-free-blocked",
           tone: "warning",
@@ -756,7 +790,7 @@ export const ModelPicker = memo(function ModelPicker({
       if (refusedInThisChat({ skipExhausted: Boolean(adeFreeLockedRef.current) })) return;
       // A locked ADE Free Model is never picked: the unlock sheet first, then
       // the consent sheet if the account hasn't said yes, then the pick.
-      if (isAdeFreeModelId(modelId) && adeFreeLockedRef.current) {
+      if (isAdeFree && adeFreeLockedRef.current) {
         setOpen(false);
         void askAdeFreeModelsUnlock().then(async (unlocked) => {
           if (!unlocked || !unlocked.available || !unlocked.modelIds.includes(modelId)) return;
@@ -766,7 +800,7 @@ export const ModelPicker = memo(function ModelPicker({
         return;
       }
       // An ADE Free Model before the account's yes: the sheet first, and the pick only after a yes.
-      if (isAdeFreeModelId(modelId) && adeFreeConsentRef.current !== "granted") {
+      if (isAdeFree && adeFreeConsentRef.current !== "granted") {
         setOpen(false);
         void commitAfterConsent();
         return;
@@ -848,6 +882,7 @@ export const ModelPicker = memo(function ModelPicker({
               value={value}
               emptyLabel={emptyLabel}
               {...(activePreset ? { activePreset } : {})}
+              keyLabel={activeRoute?.keyLabel ?? null}
               compact={compact}
               disabled={disabled}
               open={open}
@@ -944,6 +979,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(adeFreeState?.usage && (switchToChat || (adeFreeIdsKey !== "" && !adeFreeLocked && !adeFreeBlocked)) ? { adeFreeUsage: adeFreeState.usage } : {})}
                 {...(accountOnly ? { modelsFromAccount: true, accountModels } : {})}
                 {...(unattendedKeys ? { unattendedKeys } : {})}
+                {...(connections ? { connections } : {})}
               />
             ) : null}
           </Popover.Content>
@@ -1068,6 +1104,8 @@ type TriggerProps = {
   value: string;
   emptyLabel: string;
   activePreset?: ModelPickerActivePreset | null;
+  /** The API key that pays for this chat, when it isn't on a sign-in. */
+  keyLabel?: string | null;
   compact: boolean;
   disabled: boolean;
   open: boolean;
@@ -1082,7 +1120,7 @@ type TriggerProps = {
 const ModelPickerTrigger = memo(
   forwardRef<HTMLButtonElement, TriggerProps & React.ButtonHTMLAttributes<HTMLButtonElement>>(
     function ModelPickerTrigger(
-      { model, value, emptyLabel, activePreset, compact, disabled, open, fastMode, fastTier, fastModeSupported, serviceTier, serviceTierSupported, className, ...rest },
+      { model, value, emptyLabel, activePreset, keyLabel, compact, disabled, open, fastMode, fastTier, fastModeSupported, serviceTier, serviceTierSupported, className, ...rest },
       ref,
     ) {
       const label = composeModelPickerTriggerLabel({
@@ -1108,9 +1146,11 @@ const ModelPickerTrigger = memo(
           data-model-picker-trigger="true"
           data-state={open ? "open" : "closed"}
           disabled={disabled}
-          aria-label={`Select model (current: ${label})`}
+          aria-label={`Select model (current: ${label}${keyLabel ? `, ${keyLabel}` : ""})`}
           // The model the preset runs, where the label had no room for it.
-          {...(activePreset ? { title: `${activePreset.name} — ${model?.displayName ?? value}` } : {})}
+          {...(activePreset
+            ? { title: `${activePreset.name} — ${model?.displayName ?? value}` }
+            : keyLabel ? { title: `${label} — ${keyLabel}` } : {})}
           aria-haspopup="dialog"
           aria-expanded={open}
           className={cn(
@@ -1155,6 +1195,12 @@ const ModelPickerTrigger = memo(
             />
           ) : null}
           <span className={cn("min-w-0 truncate font-medium leading-none", compact && "ade-chat-composer-model-label")}>{label}</span>
+          {keyLabel && !activePreset ? (
+            // The aria-label above already says it.
+            <span aria-hidden data-model-picker-trigger-key="true" className="min-w-0 max-w-[45%] shrink-[2] truncate leading-none text-muted-fg/70">
+              {keyLabel}
+            </span>
+          ) : null}
           <CaretDown
             size={compact ? 9 : 10}
             weight="bold"

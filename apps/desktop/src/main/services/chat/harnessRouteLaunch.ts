@@ -49,6 +49,9 @@ import {
   type RouteProtocol,
 } from "../../../shared/harnessRoutes";
 import { isSafeIdentifier } from "../../../shared/safeIdentifier";
+import { apiConnectionSummary } from "../../../shared/apiConnections";
+import { connectionSourceId, directConnectionEndpoint, directConnectionReason, isAzureOpenAIBaseUrl } from "../../../shared/connectionCompatibility";
+import type { DirectConnectionRoute } from "../../../shared/connectionRoute";
 import type { ApiCredentialSummary } from "../../../shared/types/apiCredentials";
 import { getApiCredentialKey, getApiCredentialSummary } from "../ai/apiKeyStore";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
@@ -57,6 +60,7 @@ import {
   type OpenCodeLaunchSecret,
 } from "../opencode/openCodeCredentials";
 import { findPersistedOpenCodeModelDescriptor } from "../opencode/openCodeInventory";
+import { scopedApiConnectionForLaunch } from "../opencode/openCodeApiConnections";
 import { getModelData } from "../ai/modelsDevService";
 import {
   ensurePrivateDirectory,
@@ -74,7 +78,7 @@ import {
   type ProxySubscriptionConnectionUnavailable,
 } from "./harnessPresetProxyConnection";
 import { readRouteProbe } from "./harnessRouteProbes";
-import { droidCustomModelEntry, mirrorUserDroidMcpConfig, userGrokMcpServersToml } from "./harnessPresetConfigHomes";
+import { droidCustomModelEntry, markCliConnectionHome, mirrorUserDroidMcpConfig, userGrokMcpServersToml } from "./harnessPresetConfigHomes";
 import {
   codexSubagentConfigTomlLines,
   grokSubagentConfigTomlLines,
@@ -121,6 +125,7 @@ export type RouteLaunchResult =
       model: string;
       route: HarnessRoute;
       codexConfigHome?: string;
+      codexConfigToml?: string;
       /** When the source's token stops working (an OpenCode OAuth login). */
       expiresAt?: number;
       /**
@@ -134,7 +139,7 @@ export type RouteLaunchResult =
 
 /** What the per-harness writer produces, before the route is attached. */
 type HarnessEndpointEnv =
-  | { status: "ready"; env: Record<string, string>; model: string; codexConfigHome?: string }
+  | { status: "ready"; env: Record<string, string>; model: string; codexConfigHome?: string; codexConfigToml?: string }
   | RouteUnsupported;
 
 export type RouteLaunchDeps = {
@@ -230,6 +235,10 @@ export function resolveRouteSource(
   const providerId = source.providerId.trim();
   if (!isSafeIdentifier(providerId)) {
     return { unsupported: "This preset names an unsafe OpenCode provider id." };
+  }
+  // A legacy login does not identify the Console key or the approved revision.
+  if (isOpenCodeHouseSource(providerId)) {
+    return { unsupported: "Choose an OpenCode Console key for paid Zen or Go in Settings." };
   }
   const name = openCodeSourceLabel(providerId);
   // Preserve third-party sign-in and default key behavior, including OpenRouter.
@@ -433,6 +442,8 @@ function buildHarnessEndpointEnv(args: {
   subagent?: HarnessSubagentLaunch;
   /** A first-party Anthropic endpoint, whose own model tiers exist. */
   firstPartyAnthropic?: boolean;
+  /** A scoped account connection has an exact client base URL and its own private home. */
+  connection?: { source: string };
   configHome: string;
   writeConfig: boolean;
   security: PrivateFileSecurityOptions;
@@ -442,7 +453,7 @@ function buildHarnessEndpointEnv(args: {
     case "claude": {
       if (protocol !== "anthropic") break;
       const env: Record<string, string> = {
-        ANTHROPIC_BASE_URL: stripTrailingV1(baseUrl),
+        ANTHROPIC_BASE_URL: args.connection ? baseUrl : stripTrailingV1(baseUrl),
         ANTHROPIC_AUTH_TOKEN: token,
         // This route brings its own authentication. Never inherit a subscription.
         CLAUDE_CODE_OAUTH_TOKEN: "",
@@ -466,7 +477,19 @@ function buildHarnessEndpointEnv(args: {
       // Claude files a chat's transcript under `$CLAUDE_CONFIG_DIR/projects`.
       // A home that already holds transcripts stays in use, so those chats
       // still resume; new presets run in the user's own home.
-      if (fs.existsSync(path.join(args.configHome, "projects"))) env.CLAUDE_CONFIG_DIR = args.configHome;
+      if (args.connection) {
+        if (args.writeConfig) ensurePrivateDirectory(args.configHome, args.security);
+        env.CLAUDE_CONFIG_DIR = args.configHome;
+        env.CLAUDE_CODE_USE_BEDROCK = "";
+        env.CLAUDE_CODE_USE_VERTEX = "";
+        env.CLAUDE_CODE_USE_FOUNDRY = "";
+        env.ANTHROPIC_CUSTOM_HEADERS = "";
+        // Match the saved Messages request's x-api-key. OpenRouter takes a bearer instead.
+        if (args.connection.source !== "openrouter") {
+          env.ANTHROPIC_AUTH_TOKEN = "";
+          env.ANTHROPIC_API_KEY = token;
+        }
+      } else if (fs.existsSync(path.join(args.configHome, "projects"))) env.CLAUDE_CONFIG_DIR = args.configHome;
       if (limits.contextWindow) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(limits.contextWindow);
       // Since 2.1.323 Claude Code gives a model id it does not know a 1M window
       // (200K before). Another vendor's model with a smaller, unknown window
@@ -479,18 +502,26 @@ function buildHarnessEndpointEnv(args: {
     case "codex": {
       if (protocol !== "openai-responses") break;
       const env: Record<string, string> = { CODEX_HOME: args.configHome, [ROUTE_KEY_ENV]: token };
+      if (args.connection) {
+        env.OPENAI_API_KEY = "";
+        env.CODEX_API_KEY = "";
+        env.OPENAI_BASE_URL = baseUrl;
+      }
       if (args.sessionHeader) env[ROUTE_SESSION_ENV] = args.sessionHeader;
+      const config = codexRouteConfigToml({
+        baseUrl,
+        label: args.label,
+        sessionHeader: Boolean(args.sessionHeader),
+        limits,
+        ...(args.connection ? { model } : {}),
+        ...(subagent ? { subagent } : {}),
+      });
       if (args.writeConfig) {
         ensurePrivateDirectory(args.configHome, args.security);
-        writePrivateFile(path.join(args.configHome, "config.toml"), codexRouteConfigToml({
-          baseUrl,
-          label: args.label,
-          sessionHeader: Boolean(args.sessionHeader),
-          limits,
-          ...(subagent ? { subagent } : {}),
-        }), args.security);
+        writePrivateFile(path.join(args.configHome, "config.toml"), config, args.security);
       }
-      return { status: "ready", env, model, codexConfigHome: args.configHome };
+      return { status: "ready", env, model, codexConfigHome: args.configHome,
+        ...(args.connection ? { codexConfigToml: config } : {}) };
     }
     case "grok": {
       const env: Record<string, string> = { GROK_HOME: args.configHome, [ROUTE_KEY_ENV]: token };
@@ -573,16 +604,22 @@ function buildHarnessEndpointEnv(args: {
       return { status: "ready", env: { PI_CODING_AGENT_DIR: args.configHome }, model };
     }
     case "copilot": {
-      // The Copilot runtime's own BYOK switches (`copilot help environment`,
-      // CLI 1.0.105): with a provider base URL it skips GitHub's model routing
-      // and needs no GitHub sign-in. Read by the SDK runtime behind Copilot
-      // chats and by the terminal CLI alike, since both inherit this env.
-      const anthropic = protocol === "anthropic";
+      // Account API connections are Chat-only. The SDK worker converts these
+      // fields to a named provider on create and resume. Legacy preset routes
+      // can also pass the environment directly to the terminal CLI.
+      const azure = args.connection?.source === "azure";
+      // Only azure-chat / azure-responses have this source. The SDK adds
+      // /openai/v1 when azure.apiVersion is omitted. Never strip a custom path.
+      if (azure && !isAzureOpenAIBaseUrl(baseUrl)) {
+        return { status: "unsupported", unsupported: "Copilot requires the Azure OpenAI /openai/v1 endpoint." };
+      }
+      const providerBase = azure ? new URL(baseUrl).origin
+        : args.connection ? baseUrl : vendorBaseUrl(protocol, baseUrl);
       return {
         status: "ready",
         env: {
-          COPILOT_PROVIDER_BASE_URL: vendorBaseUrl(protocol, baseUrl),
-          COPILOT_PROVIDER_TYPE: anthropic ? "anthropic" : "openai",
+          COPILOT_PROVIDER_BASE_URL: providerBase,
+          COPILOT_PROVIDER_TYPE: azure ? "azure" : protocol === "anthropic" ? "anthropic" : "openai",
           COPILOT_PROVIDER_API_KEY: token,
           COPILOT_PROVIDER_WIRE_API: protocol === "openai-responses" ? "responses" : "completions",
           COPILOT_MODEL: model,
@@ -642,6 +679,7 @@ function tomlString(value: string): string {
 export function codexRouteConfigToml(args: {
   baseUrl: string;
   label: string;
+  model?: string;
   sessionHeader: boolean;
   limits: RouteModelLimits;
   subagent?: HarnessSubagentLaunch;
@@ -651,6 +689,7 @@ export function codexRouteConfigToml(args: {
     "# DAEX never writes to ~/.codex/config.toml; CODEX_HOME points Codex here.",
     'model_provider = "ade"',
   ];
+  if (args.model) lines.push(`model = ${tomlString(args.model)}`);
   if (args.limits.contextWindow) lines.push(`model_context_window = ${Math.floor(args.limits.contextWindow)}`);
   if (args.limits.maxOutputTokens) lines.push(`model_max_output_tokens = ${Math.floor(args.limits.maxOutputTokens)}`);
   lines.push(
@@ -736,6 +775,43 @@ function subagentModelIds(subagent: HarnessSubagentLaunch | undefined): string[]
     if (pin?.model) ids.add(pin.model);
   }
   return [...ids];
+}
+
+/** An account key is already paired with an endpoint. Never probe, infer a
+ * different vendor, rewrite a model name or consult the translating router. */
+export function buildDirectConnectionLaunch(
+  selection: DirectConnectionRoute,
+  mode: "chat" | "cli",
+  configHome: string,
+  writeConfig: boolean,
+  security: PrivateFileSecurityOptions,
+): RouteLaunchResult {
+  const stored = scopedApiConnectionForLaunch(selection);
+  if (!stored?.key) {
+    return { status: "unsupported", unsupported: "This API key or model changed or is unavailable here. Choose it again." };
+  }
+  const { harness, model } = selection;
+  const row = apiConnectionSummary(stored, selection.revision);
+  const reason = directConnectionReason(row, harness, mode, model);
+  if (reason) return { status: "unsupported", unsupported: reason };
+  const endpoint = directConnectionEndpoint(row, harness, model);
+  if (!endpoint) return { status: "unsupported", unsupported: "This harness cannot use the selected API endpoint directly." };
+  const built = buildHarnessEndpointEnv({
+    ...endpoint,
+    harness,
+    token: stored.key,
+    model,
+    label: row.name,
+    sessionHeader: null,
+    limits: {},
+    connection: { source: connectionSourceId(row) },
+    configHome,
+    writeConfig,
+    security,
+  });
+  if (built.status === "unsupported") return built;
+  if (writeConfig && (harness === "claude" || harness === "codex")) markCliConnectionHome(configHome);
+  return { ...built, route: { kind: "direct", ...endpoint } };
 }
 
 /**

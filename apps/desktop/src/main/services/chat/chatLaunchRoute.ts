@@ -5,6 +5,7 @@
 // ---------------------------------------------------------------------------
 
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { decodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
 import { matchesPresetAccount, normalizeHarnessPreset, presetLabel, presetSourceLabel, type HarnessPresetSource } from "../../../shared/harnessPresets";
 import { decodeRoutePresetId, harnessRouteSourceKey, isRoutePresetId, launchModelIdFor } from "../../../shared/harnessRoutes";
 import type { AgentChatCrossMachineRoute, AgentChatProvider } from "../../../shared/types";
@@ -125,6 +126,8 @@ export function crossMachineRouteFor(args: {
     provider: string;
     modelId?: string | null;
     presetId?: string | null;
+    openCodeSelection?: import("../../../shared/connectionPreferences").ConnectionSelection;
+    connectionKeyVersion?: string;
     credentialId?: string | null;
     instanceId?: string | null;
   };
@@ -134,10 +137,26 @@ export function crossMachineRouteFor(args: {
   adeHome: string;
 }): AgentChatCrossMachineRoute | null {
   const { source } = args;
-  const presetId = source.presetId?.trim();
+  const rawPresetId = source.presetId;
+  const sameProvider = args.targetProvider === source.provider;
+  // Cloud recovery carries a Console plan on its saved row. An ordinary
+  // move capsule cannot represent a local OpenCode login or a paid plan.
+  if (source.openCodeSelection !== undefined) {
+    throw new AdeExpectedError("This move cannot keep the selected OpenCode sign-in or plan. Keep this chat on its current computer.", "user");
+  }
+  // Only legacy presets allow trimming. The direct decoder checks the exact wire spelling.
+  if (typeof rawPresetId === "string" && isConnectionRoute(rawPresetId)) {
+    const direct = decodeConnectionRoute(rawPresetId);
+    if (!direct || source.credentialId || source.instanceId || !sameProvider || direct.harness !== source.provider
+      || source.connectionKeyVersion !== undefined
+      || direct.model !== args.targetModelId || (source.modelId != null && direct.model !== source.modelId)) {
+      throw new AdeExpectedError("This move must keep the chat's API key, harness and model together.", "user");
+    }
+    return { label: "the selected API key", presetId: rawPresetId };
+  }
+  const presetId = rawPresetId?.trim();
   const credentialId = source.credentialId?.trim();
   const instanceId = source.instanceId?.trim();
-  const sameProvider = args.targetProvider === source.provider;
   const nativeAccount = (id: string, fromPreset?: Extract<HarnessPresetSource, { kind: "account" }>): AgentChatCrossMachineRoute => {
     const { email, accountId } = args.accountIdentity(source.provider, id);
     const label = `${source.provider === "claude" ? "Claude" : "Codex"} account · ${email ?? id}`.slice(0, 200);
@@ -179,8 +198,17 @@ export function readCrossMachineRoute(value: unknown): AgentChatCrossMachineRout
   const text = (field: unknown, max: number): string | undefined =>
     typeof field === "string" && field.trim() && field.trim().length <= max ? field.trim() : undefined;
   const label = text(raw.label, 200);
+  const rawPresetId = raw.presetId;
+  if (typeof rawPresetId === "string" && isConnectionRoute(rawPresetId)) {
+    if (!label || !decodeConnectionRoute(rawPresetId) || raw.credentialId || raw.account || raw.instanceId
+      || raw.presetSnapshot || raw.dropped || raw.connectionKeyVersion !== undefined || raw.openCodeSelection !== undefined
+      || raw.cloudKeyVersion !== undefined || raw.preferApiKey) {
+      throw new AdeExpectedError("The saved API connection for this move is invalid. Start a new move.", "user");
+    }
+    return { label, presetId: rawPresetId };
+  }
   if (!label) return null;
-  const presetId = text(raw.presetId, 2_000);
+  const presetId = text(rawPresetId, 2_000);
   const snapshot = presetId ? normalizeHarnessPreset(raw.presetSnapshot) : null;
   const credentialId = text(raw.credentialId, 200);
   const rawAccount = raw.account && typeof raw.account === "object"

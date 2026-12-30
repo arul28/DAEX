@@ -40,6 +40,12 @@ export type HomePromptHandoffTarget =
     };
 
 export type HomePromptLaunch = ModelPickerSelection & {
+  /** A named payer was chosen for this exact destination, even after a redirect. */
+  connectionMachineKey?: string;
+  /** Work must recheck this Settings default. It isn't a one-time billing choice. */
+  connectionDefaultModelId?: string;
+  /** Home previewed the key's automatic Cloud setting, with no Settings pin. */
+  connectionAutomaticKey?: true;
   pick: QuickPromptProjectPick | null;
   laneMode: "new-lane" | "primary" | null;
   /** Optional operation id generated per submit so retries never duplicate project/launch creation. */

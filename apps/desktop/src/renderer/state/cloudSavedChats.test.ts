@@ -98,6 +98,22 @@ describe("a send to a chat on an ADE Cloud computer that may have just gone to s
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])("does not wake or retry a bound mention the queue cannot take (online: %s)", async online => {
+    const send = vi.fn(directSend("reconnecting"));
+    const pinFor = vi.fn(async () => PIN);
+    const wakeForSend = vi.fn(async () => PIN);
+    const queueSend = vi.fn(async () => "unsupported" as const);
+    const api = withSavedChatReads({ send } as unknown as AgentChatApi, {} as never, () => online,
+      { pinFor, wakeForSend, queueSend, reached: () => {} });
+    // Even a damaged or future connection token must not turn into a plain send.
+    const args = { ...ARGS, text: "Use @model:pick.v2.unknown.end" };
+    await expect(api.send(args, PIN)).rejects.toThrow();
+    expect(queueSend).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(online ? 1 : 0);
+    expect(pinFor).not.toHaveBeenCalled();
+    expect(wakeForSend).not.toHaveBeenCalled();
+  });
+
   it("keeps the direct answer when the queue refuses while the direct call is still out", async () => {
     let answer: () => void = () => {};
     const send = vi.fn(() => new Promise<void>((resolve) => { answer = resolve; }));

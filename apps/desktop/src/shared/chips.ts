@@ -39,6 +39,8 @@ import { looksLikeAdeDeeplink, parseDeeplink, type DeeplinkTarget } from "./deep
 import { openPlaceById } from "./openPlaces";
 import { resolveSettingsLink, settingsLinkLabelPath } from "./settingsManifest";
 import { getModelById, resolveProviderGroupForModel } from "./modelRegistry";
+import { decodeMentionConnection, isMentionConnection } from "./mentionConnection";
+import { decodeOpenCodeRegistryId } from "./opencodeProviders";
 import { modelMentionChipLabel, parseModelMentions, type ModelMention } from "./modelMentions";
 import { cloudMentionChipLabel, parseCloudMentions, type CloudMention } from "./cloudMentions";
 import { findSmartLinks, type SmartLinkPreview } from "./smartLinks";
@@ -224,14 +226,19 @@ export function chipFromMention(mentionKind: ChatMentionKind, id: string, label?
  * knows the model, and the last segment of the id when it does not.
  */
 export function chipFromModelMention(mention: ModelMention, token: string): Chip {
-  const descriptor = getModelById(mention.modelId);
-  const displayName = descriptor?.displayName
-    ?? mention.modelId.split("/").pop()
-    ?? mention.modelId;
+  const pick = decodeMentionConnection(mention.modelId);
+  const id = pick?.modelId ?? mention.modelId;
+  // A direct key can share a raw id with an unrelated registry model.
+  // Never display the encoded machine, account or revision as a label.
+  const direct = pick?.id.startsWith("api:");
+  const descriptor = direct ? undefined : getModelById(id);
+  const displayName = !pick && isMentionConnection(id) ? "Model unavailable"
+    : direct ? (pick?.harness === "opencode" ? decodeOpenCodeRegistryId(id)?.openCodeModelId ?? id : id)
+    : descriptor?.displayName ?? id.split("/").pop() ?? id;
   return {
     kind: "model",
     token,
-    label: modelMentionChipLabel(mention, displayName, descriptor ? resolveProviderGroupForModel(descriptor) : null),
+    label: modelMentionChipLabel(mention, displayName, pick?.harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : null)),
     source: { origin: "model", mention },
   };
 }

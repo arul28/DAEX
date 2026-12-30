@@ -168,8 +168,9 @@ None of these routes returns a secret value.
 
 API keys (`provider_api_key`), integration connections (`integration`, for
 example `repo:<origin>/integration/linear` and `.../jira`), provider sign-ins
-(`provider_login`) and ADE's own account items. Every machine of the account
-reads them, ADE Cloud computers too.
+(`provider_login`) and DAEX’s own account items. The relay checks the
+caller’s computer against the saved scope. A computer outside it gets a
+withheld row without a value. Older clients see a removal.
 
 - **Platform encryption.** The relay seals each value with
   `VAULT_ENCRYPTION_KEY` before it writes it to D1. A database dump alone shows
@@ -178,14 +179,38 @@ reads them, ADE Cloud computers too.
   `npm run deploy` refuses. A caller cannot send its own ciphertext.
 - **An unopenable row returns `value: null`**, so a client does not replace a
   value that is good elsewhere.
-- **`provider_login`** holds a provider CLI's login, up to 16,000 characters
-  (other kinds: 6,000). The relay never refreshes one.
+- **Value limits** are 16,000 characters for `provider_login`, 64,000 for
+  `integration`, 48,000 for `cto_copy` and 6,000 otherwise. The relay never
+  refreshes a provider login.
 - **`refresh_owner`** names the machine that may exchange a rotating
   credential, such as Linear's OAuth refresh token. The relay stores the owner
   the writer names. The stale-write rules, not the owner, protect a grant from
   an old copy. The account directory's own owner name is `ade-cloud-directory`.
 - **Item keys** are `/`-separated segments, 200 characters at most, none empty
   or starting with a dot (first: `[A-Za-z0-9][A-Za-z0-9._:-]*`).
+
+### API connections
+
+The [account directory](../account-directory/README.md#account-api-connections)
+uses two kinds of `all/integration` entries. Both require `ifRevision` on
+writes, including consecutive writes from one device.
+
+- `api-connection/<uuid>` holds the endpoint, agents, models and credentials
+  or an immutable native key link. The row and payload scopes must match on
+  save. Connections with an explicit agent list use a version 2 envelope
+  so an older client cannot treat them as generic OpenCode keys. The relay
+  wraps previously flat scoped records on read without changing their stored
+  revision. Legacy rows without an agent list remain OpenCode-only.
+- `connection-preferences-v1` holds disabled IDs, a preferred selection per
+  source and a distinct default per computer and agent. This account-wide
+  document cannot carry a computer scope. Hiding a row could lose a denial.
+
+`src/nativeKeySources.ts` binds a link to the account, vault slot and
+encrypted key revision. A scope edit preserves this identity. Saving even
+the same key again invalidates it. A link can only narrow the original
+scope. A separate Cloud slot prevents a personal key link from reaching
+Cloud. A missing, replaced or rejected source leaves the link removable
+with no eligible computers.
 
 ### Per-item answers and stale writes
 
@@ -212,7 +237,8 @@ forward by at least 1 ms, so a revision never repeats. An item can carry
 row. The relay then writes only while the row has that revision, in the
 statement's own `where`.
 
-- A row that this same device (`deviceId`) wrote last also passes.
+- A row this device (`deviceId`) wrote last also passes, except for API
+  connection and preference writes, which require an exact match.
 - `absent` passes only when there is no row, a tombstone included.
 - A named revision with no row is refused.
 - An item with no `ifRevision` follows the `writtenAt` rule.

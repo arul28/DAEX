@@ -3,6 +3,7 @@ import { isSafeIdentifier } from "../../../shared/safeIdentifier";
 import { scrubString } from "../../../shared/sentry/scrub";
 import type { OpenCodeAccountBlocker } from "../../../shared/types/config";
 import type { ListSessionsArgs, TerminalSessionSummary } from "../../../shared/types/sessions";
+import { deleteApiKey } from "../ai/apiKeyStore";
 import { readOpenCodeDb, resolveAdeOpenCodeDbPath } from "./openCodeCredentials";
 
 type ProjectSessions = {
@@ -103,6 +104,18 @@ type Refusal = { ok: false; error: string; blockers?: OpenCodeAccountBlocker[] }
 type Reservation = { ok: true; release(): void; recheck(): Refusal | null };
 const changing = new Map<string, boolean>();
 const BUSY = "An account change is already in progress for this OpenCode provider. Wait for it to finish or cancel sign-in.";
+
+/** Shared Settings removes only the default key. OpenCode's Disconnect also
+ * removes sign-ins and holds its own reservation across that larger operation. */
+export function deleteProviderApiKey(provider: string): void {
+  const reservation = reserveOpenCodeAccountChange({}, provider);
+  if (!reservation.ok) throw new Error(reservation.error);
+  try {
+    deleteApiKey(provider);
+  } finally {
+    reservation.release();
+  }
+}
 
 /** A browser approval can activate a login at any time, before the next status poll. */
 export function assertOpenCodeAccountStable(providerId: string): void {

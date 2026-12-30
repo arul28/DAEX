@@ -225,7 +225,7 @@ enum WorkSettingsCatalog {
     "android.auto-record": Setting(id: "android.auto-record", path: "Simulators › Record when an agent drives (Android)", page: "simulators", locked: false),
     "android.remote-bitrate": Setting(id: "android.remote-bitrate", path: "Simulators › Picture quality from another device (Android)", page: "simulators", locked: false),
     "android.recordings-warn": Setting(id: "android.recordings-warn", path: "Simulators › Warn about big recordings (Android)", page: "simulators", locked: false),
-    "agents.api-connections": Setting(id: "agents.api-connections", path: "Providers › API connections", page: "agents", locked: true),
+    "agents.api-connections": Setting(id: "agents.api-connections", path: "Providers › API keys", page: "agents", locked: true),
     "agents.providers": Setting(id: "agents.providers", path: "Providers › AI connections", page: "agents", locked: true),
     "agents.accounts": Setting(id: "agents.accounts", path: "Providers › AI accounts", page: "agents", locked: true),
     "agents.provider.claude": Setting(id: "agents.provider.claude", path: "Providers › Claude Code", page: "agents", locked: true),

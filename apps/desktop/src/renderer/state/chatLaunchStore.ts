@@ -24,6 +24,7 @@ import { rootAppStoreApi, selectActiveProjectRoot } from "./appStore";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
 import { isHeldAttachmentPath, releaseHeldAttachments } from "../components/chat/heldChatAttachments";
 import { dismissToast, showToast, updateToast } from "../components/app/toast/toastStore";
+import { accountReadStamp, isAccountReadCurrent } from "./accountScopedStorage";
 
 /**
  * Renderer mirror of the brain's new-lane launches (`shared/types/chatLaunch.ts`).
@@ -87,8 +88,8 @@ export type ChatLaunchEntry = {
   waitingForWake?: string | null;
 };
 
-/** Who hid a launch from the slide-out: the person, or the slide-out itself. */
-export type ChatLaunchDismissal = "person" | "automatic";
+/** "notice" closes only the slide-out. "person" also dismisses the setup row in Work. */
+export type ChatLaunchDismissal = "person" | "notice" | "automatic";
 
 type ChatLaunchState = {
   entries: Record<string, ChatLaunchEntry>;
@@ -430,6 +431,7 @@ const leftNotices = new Map<string, "shown" | "closed">();
 const leftNoticeId = (launchId: string) => `cloud-computer-left:${launchId}`;
 
 async function deleteLeftComputerNow(binding: OpenProjectBinding | null, launchId: string): Promise<void> {
+  const stamp = accountReadStamp();
   const id = leftNoticeId(launchId);
   // The launch's own machine, as the card's Cancel sends it (`requireChatPin`).
   if (!binding) {
@@ -439,6 +441,7 @@ async function deleteLeftComputerNow(binding: OpenProjectBinding | null, launchI
   updateToast(id, { message: "Deleting…" });
   try {
     const result = await window.ade.chatLaunch.cancel({ launchId }, binding);
+    if (!isAccountReadCurrent(stamp)) return;
     if (result?.cloud?.computerLeft) updateToast(id, { message: result.error ?? "It isn't deleted yet." });
     if (result) applyChatLaunchSnapshot(binding, result);
   } catch (error) {
@@ -1082,6 +1085,7 @@ export function refreshChatLaunch(launchId: string | null | undefined): void {
   const pin = entry.binding;
   if (!pin) return;
   const id = entry.launchId;
+  const stamp = accountReadStamp();
   refreshingLaunchIds.add(id);
   let request: Promise<ChatLaunchSnapshot | null>;
   try {
@@ -1091,6 +1095,7 @@ export function refreshChatLaunch(launchId: string | null | undefined): void {
     return;
   }
   void Promise.resolve(request).then((snapshot) => {
+    if ((entry.snapshot.cloud || snapshot?.cloud) && !isAccountReadCurrent(stamp)) return;
     const current = chatLaunchStore.getState().entries[id];
     if (!current) return;
     if (snapshot) applyChatLaunchSnapshot(current.binding, snapshot);
@@ -1127,6 +1132,7 @@ export function hydrateChatLaunchFromHost(launchId: string | null | undefined, b
   const last = hydrateAttemptedAt.get(launchId);
   if (last != null && Date.now() - last < CHAT_LAUNCH_HYDRATE_RETRY_MS) return;
   hydratingLaunchIds.add(launchId);
+  const stamp = accountReadStamp();
   hydrateAttemptedAt.set(launchId, Date.now());
   let request: Promise<ChatLaunchSnapshot | null>;
   try {
@@ -1136,6 +1142,7 @@ export function hydrateChatLaunchFromHost(launchId: string | null | undefined, b
     return;
   }
   void Promise.resolve(request).then((snapshot) => {
+    if (snapshot?.cloud && !isAccountReadCurrent(stamp)) return;
     // A concurrent snapshot may have landed first; `applyChatLaunchSnapshot`
     // merges, so the host's copy still wins when it is newer.
     if (snapshot) applyChatLaunchSnapshot(binding, snapshot);
@@ -1154,7 +1161,7 @@ export function dismissChatLaunches(launchIds: readonly string[], by: ChatLaunch
     const next = { ...state.dismissed };
     let changed = false;
     for (const id of launchIds) {
-      if (next[id] === "person" || next[id] === by) continue;
+      if (next[id] === "person" || next[id] === by || (next[id] === "notice" && by === "automatic")) continue;
       next[id] = by;
       changed = true;
     }
@@ -1339,6 +1346,40 @@ export function isChatLaunchLane(laneId: string | null | undefined): boolean {
     if (entry.snapshot.laneId === laneId) return true;
   }
   return false;
+}
+
+/** Drop the departing account's in-memory copies. Its machine and its pending work stay untouched. */
+export function clearAccountCloudLaunches(): void {
+  const ids = new Set<string>(leftNotices.keys());
+  for (const { launchId, snapshot } of Object.values(chatLaunchStore.getState().entries)) {
+    if (snapshot.cloud) ids.add(launchId);
+  }
+  for (const [id, record] of localRecords) if (record.args.cloud) ids.add(id);
+  if (!ids.size) return;
+  for (const id of ids) {
+    if (leftNotices.delete(id)) dismissToast(leftNoticeId(id));
+    localRecords.delete(id);
+    workGroupFlushes.delete(id);
+    launchOwnedHeldPaths.delete(id);
+    launchPromptRestored.delete(id);
+    cancellingHere.delete(id);
+    unsentQueuedMessages.delete(id);
+    refreshingLaunchIds.delete(id);
+    hydratingLaunchIds.delete(id);
+    hydrateAttemptedAt.delete(id);
+  }
+  chatLaunchStore.setState((state) => {
+    const entries = { ...state.entries };
+    const watched = { ...state.watched };
+    const dismissed = { ...state.dismissed };
+    for (const id of ids) {
+      delete entries[id];
+      delete watched[id];
+      delete dismissed[id];
+    }
+    return { entries, watched, dismissed, bridgeRetired: retiredWithin(state.bridgeRetired, entries),
+      pendingWorkGroups: pendingWorkGroupsWithin(state.pendingWorkGroups, entries) };
+  });
 }
 
 export function resetChatLaunchStoreForTests(): void {

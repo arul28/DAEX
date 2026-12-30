@@ -1,4 +1,8 @@
 import { noteOutsideAgentWork } from "./adPrice";
+import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel } from "../../../desktop/src/shared/connectionRoute";
+import { hasBoundModelMention } from "../../../desktop/src/shared/connectionRouteCapability";
+import { CLOUD_CONNECTION_MISMATCH, cloudConsoleSelection, sameConsoleSelection } from "../../../desktop/src/shared/cloudConnectionRoute";
+import type { ConnectionSelection } from "../../../desktop/src/shared/connectionPreferences";
 import { runWithConcurrency } from "./concurrency";
 import type { GravityEnv } from "./gravity";
 import {
@@ -11,8 +15,10 @@ import {
   CLOUD_CHAT_MESSAGES_OPEN_PER_CHAT,
   CLOUD_CHAT_MESSAGES_PER_MINUTE,
   CLOUD_COMPUTER_FEATURES_HEADER,
+  CLOUD_CONNECTION_FEATURE,
   cloudChatMessageRequiredControlsKept,
   cloudChatMessageSettingsOf,
+  cloudChatRowSettingsOf,
   cloudLaneColorOf,
   type CloudChatMessageAddResult,
   type CloudChatMessageAttachment,
@@ -86,6 +92,7 @@ const OPEN_STATES = "('queued', 'sending', 'waiting_for_sign_in')";
  * chat's access level, and only a computer with `chat_controls` applies them.
  */
 const CONTROLS_FEATURE = "chat_controls";
+const CONNECTION_UPDATE_NEEDED = "Update DAEX on this computer to verify the selected account or key. The message wasn't sent.";
 const REMOTE_WAKE_FEATURE = "remote_wake";
 /** It restores a chat it doesn't have into its lane there before the send (`laneTargetOf`). */
 const CHAT_RESTORE_FEATURE = "chat_restore";
@@ -100,11 +107,11 @@ const CONTROLS_NEW_COMPUTER_MESSAGE = "This chat continues on a new DAEX Cloud c
 const CONTROLS_MOVING_MESSAGE = "This chat is on its way to a new computer. Send this without changing the access level, then change it once the chat runs there.";
 
 /**
- * Whether the image a continue launch starts from applies required controls:
+ * Whether the image a continue launch starts from supports a required feature:
  * a computer on that image (a DAEX Cloud Mac: any Mac on the channel, since
  * a Mac updates at each start) said so in its boot report. Unknown is no.
  */
-async function launchImageAppliesControls(env: CloudEnv, onMac: boolean): Promise<boolean> {
+async function launchImageSupports(env: CloudEnv, onMac: boolean, feature: typeof CONTROLS_FEATURE | typeof CLOUD_CONNECTION_FEATURE): Promise<boolean> {
   if (onMac) {
     // A Mac takes the beta feed's DAEX at each start: the newest beta Mac start says what a new one runs now
     // (a feed rolled back shows from its next Mac start on).
@@ -113,7 +120,7 @@ async function launchImageAppliesControls(env: CloudEnv, onMac: boolean): Promis
       where template_version = ? and channel = 'beta' and ade_version_at is not null
       order by ade_version_at desc limit 1
     `).bind(MAC_TEMPLATE_VERSION).first<{ ade_features: string | null }>();
-    return namesFeature(newest?.ade_features ?? null, CONTROLS_FEATURE);
+    return namesFeature(newest?.ade_features ?? null, feature);
   }
   // A Linux image holds its DAEX (an update moves a computer to another image): any computer on the beta image that
   // reported the feature from that image speaks for it. A continue launch is made on the beta channel
@@ -123,11 +130,11 @@ async function launchImageAppliesControls(env: CloudEnv, onMac: boolean): Promis
   if (!template) return false;
   const known = await env.DB.prepare(`
     select 1 as known from cloud_computers
-    where template_version = ? and instr(',' || coalesce(ade_features, '') || ',', ',${CONTROLS_FEATURE},') > 0
+    where template_version = ? and instr(',' || coalesce(ade_features, '') || ',', ?) > 0
       and ade_version_at is not null and (update_started_at is null or ade_version_at > update_started_at)
       and coalesce(update_state, '') <> 'deferred'
     limit 1
-  `).bind(template).first<{ known: number }>();
+  `).bind(template, `,${feature},`).first<{ known: number }>();
   return known != null;
 }
 
@@ -166,6 +173,9 @@ const bodyAad = (row: Pick<ChatMessageRow, "user_id" | "message_id">): string =>
  * Only the chat's computer reads the settings and the envelope.
  */
 type MessageBody = {
+  connectionPresetId?: string;
+  openCodeSelection?: ConnectionSelection;
+  connectionKeyVersion?: string;
   text: string;
   attachments: CloudChatMessageAttachment[];
   settings: CloudChatMessageSettings | null;
@@ -254,6 +264,11 @@ async function openBody(keys: UserKeys, row: ChatMessageRow): Promise<MessageBod
     text: typeof record?.text === "string" ? record.text : "",
     attachments: Array.isArray(record?.attachments) ? record.attachments as CloudChatMessageAttachment[] : [],
     settings: cloudChatMessageSettingsOf(record?.settings),
+    ...(typeof record?.connectionPresetId === "string" ? { connectionPresetId: record.connectionPresetId } : {}),
+    ...(typeof record?.connectionKeyVersion === "string" ? { connectionKeyVersion: record.connectionKeyVersion } : {}),
+    ...(record?.openCodeSelection !== undefined ? {
+      openCodeSelection: cloudConsoleSelection(record.openCodeSelection, record.connectionKeyVersion, row.model_id ?? ""),
+    } : {}),
     botAsk: record?.origin === "bot" ? parseBotAsk(record.botAsk) : null,
     remoteWake: record?.origin === "wake" ? parseRemoteWake(record.remoteWake) : null,
   };
@@ -440,7 +455,17 @@ export type ChatMessageDeps = {
 /* ---- Person routes: /cloud/chats/:m/:c/messages[/:msg] ---- */
 
 /** The facts a continue launch needs, from the target's sealed summary. */
-type TargetFacts = { provider: string | null; model: string | null; laneName: string | null; projectId: string | null; laneColor: string | null };
+type TargetFacts = {
+  presetId?: string | null;
+  openCodeSelection?: ConnectionSelection;
+  connectionKeyVersion?: string;
+  requiresLocalKey?: true;
+  provider: string | null;
+  model: string | null;
+  laneName: string | null;
+  projectId: string | null;
+  laneColor: string | null;
+};
 
 /** What a send goes to: a saved chat, or a saved CLI session (its session id in `chat_id`). */
 type QueueTarget = Pick<CopyRow, "machine_key" | "chat_id" | "instance_id" | "project_key" | "lane_id"> & {
@@ -472,9 +497,14 @@ function chatTarget(chat: CopyRow): QueueTarget {
     last_activity_at: chat.last_activity_at,
     facts: async (keys) => {
       const summary = await openSummary(keys, chat) as Record<string, unknown> | null;
+      const settings = cloudChatRowSettingsOf(summary?.settings, summary);
       return {
+        presetId: settings?.presetId,
+        openCodeSelection: settings?.openCodeSelection,
+        connectionKeyVersion: settings?.connectionKeyVersion,
+        requiresLocalKey: settings?.requiresLocalKey,
         provider: textOf(summary, "provider"),
-        model: textOf(summary, "model"),
+        model: settings?.connectionKeyVersion ? settings.modelId ?? textOf(summary, "model") : textOf(summary, "model"),
         laneName: textOf(summary, "laneName"),
         projectId: textOf(summary, "projectId"),
         laneColor: cloudLaneColorOf(summary?.laneColor),
@@ -518,8 +548,12 @@ async function resolveTarget(env: CloudEnv, userId: string, machineKey: string, 
     facts: async (keys) => {
       const copy = await cliSessionCopy(env, keys, userId, cli.machine_key, cli.session_id);
       return {
+        presetId: copy?.cliRoute?.presetId,
+        openCodeSelection: copy?.cliRoute?.openCodeSelection,
+        connectionKeyVersion: copy?.cliRoute?.connectionKeyVersion,
+        requiresLocalKey: copy?.cliRoute?.requiresLocalKey,
         provider: cliProviderOf(copy?.toolType ?? null),
-        model: null,
+        model: copy?.cliRoute?.model ?? null,
         laneName: copy?.laneName ?? null,
         projectId: copy?.projectId ?? null,
         laneColor: copy?.laneColor ?? null,
@@ -907,6 +941,9 @@ async function capsRefusal(env: CloudEnv, userId: string, chat: QueueTarget, now
 }
 
 type SendInput = {
+  connectionPresetId?: string;
+  openCodeSelection?: ConnectionSelection;
+  connectionKeyVersion?: string;
   messageId: string;
   text: string;
   attachments: CloudChatMessageAttachment[];
@@ -959,6 +996,9 @@ async function insertRow(
     text: input.text,
     attachments: input.attachments,
     ...(input.settings ? { settings: input.settings } : {}),
+    ...(input.connectionPresetId ? { connectionPresetId: input.connectionPresetId } : {}),
+    ...(input.openCodeSelection ? { openCodeSelection: input.openCodeSelection } : {}),
+    ...(input.connectionKeyVersion ? { connectionKeyVersion: input.connectionKeyVersion } : {}),
     ...(input.remoteWake ? { origin: "wake", remoteWake: input.remoteWake } : input.botAsk ? { origin: "bot", botAsk: input.botAsk } : {}),
   });
   const copyHere = where.copyAt === "cli"
@@ -1036,10 +1076,14 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     }
     return notFound();
   }
-  // A required control this server can't keep: the app sends the message itself, with the controls (`update_needed`).
+  // Clients treat update_needed as permission to wake and send directly.
+  // A bound mention must stay in the draft if the queue cannot verify it.
+  const boundMention = hasBoundModelMention(text);
+  const unsupported = (reason: string) => fail(boundMention ? "route_needs_computer" : "update_needed", reason, 409);
+  // A required control this server can't keep: an ordinary send may go directly.
   // A CLI ignores controls, so its message goes without them.
   if (chat.kind !== "cli" && !cloudChatMessageRequiredControlsKept(body.settings, settings)) {
-    return fail("update_needed", CONTROLS_NOT_CARRIED_MESSAGE, 409);
+    return unsupported(CONTROLS_NOT_CARRIED_MESSAGE);
   }
   const [keys, repeat] = await Promise.all([
     userKeys(env, userId, now),
@@ -1090,6 +1134,47 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     messageId, text, attachments, provider, modelId, settings, size: size ?? null, outsideAgent: body.origin === "mcp",
     restoresLastSize: knowsPricingV3(request), botAsk,
   };
+  // A send made while the computer sleeps must not change the payer.
+  // Check before waking or provisioning, then keep the exact selection
+  // inside the sealed message so a later edit cannot redirect the send.
+  const facts = await chat.facts(keys);
+  const edits = body.settings as Record<string, unknown> | undefined;
+  const asked = edits?.presetId;
+  if (edits?.openCodeSelection !== undefined || edits?.connectionKeyVersion !== undefined
+    || (!facts.connectionKeyVersion && !isConnectionRoute(facts.presetId) && isOpenCodeConnectionModel(body.modelId))
+    || body.openCodeSelection !== undefined || body.connectionKeyVersion !== undefined
+    || body.connectionPresetId !== undefined || edits?.connectionPresetId !== undefined
+    || ((facts.openCodeSelection || facts.connectionKeyVersion || isConnectionRoute(facts.presetId))
+      && (body.credentialId || body.instanceId || body.cloudKeyVersion !== undefined
+        || edits?.credentialId || edits?.instanceId || edits?.cloudKeyVersion !== undefined))
+    || (facts.requiresLocalKey && (facts.provider === "opencode" || isConnectionRoute(facts.presetId)))) {
+    return fail("route_needs_computer", CLOUD_CONNECTION_MISMATCH, 409);
+  }
+  if (facts.openCodeSelection || facts.connectionKeyVersion) {
+    try {
+      if (!facts.model || facts.provider !== "opencode" || facts.presetId || asked != null
+        || (body.provider != null && body.provider !== facts.provider)
+        || (body.modelId != null && body.modelId !== facts.model)) throw new Error(CLOUD_CONNECTION_MISMATCH);
+      if (facts.openCodeSelection) {
+        input.openCodeSelection = cloudConsoleSelection(facts.openCodeSelection, facts.openCodeSelection.keyVersion, facts.model);
+      }
+      input.connectionKeyVersion = input.openCodeSelection?.keyVersion ?? facts.connectionKeyVersion;
+      input.provider = facts.provider;
+      input.modelId = facts.model;
+    } catch { return fail("route_needs_computer", CLOUD_CONNECTION_MISMATCH, 409); }
+  }
+  if (isConnectionRoute(facts.presetId) || (typeof asked === "string" && isConnectionRoute(asked.trim()))) {
+    const route = decodeConnectionRoute(facts.presetId);
+    if (!route || (asked !== undefined && asked !== facts.presetId)
+      || facts.provider !== route.harness || (body.provider != null && body.provider !== route.harness)
+      || (facts.model && facts.model !== route.model) || (body.modelId != null && body.modelId !== route.model)
+      || (chat.kind === "cli" && route.harness === "copilot")) {
+      return fail("route_needs_computer", CLOUD_CONNECTION_MISMATCH, 409);
+    }
+    input.connectionPresetId = facts.presetId!;
+    input.provider = route.harness;
+    input.modelId = route.model;
+  }
   // The chat's computer, or the one a move took its lane to; `held` while a move of it runs.
   let own = botTarget ?? await queueComputerOf(env, userId, chat);
   if (own.computer && !own.held && !botAsk && await notRestoredOn(env, userId, chat.chat_id, own.computer.instance_id)) own = { computer: null, held: false, landsOn: null };
@@ -1097,11 +1182,18 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   const onLane = own.computer || own.held || botAsk ? null : await laneTargetOf(env, userId, chat, now);
   const { computer, held, landsOn } = onLane ? await queueComputerOf(env, userId, onLane) : own;
   if (held && !computer) return fail("computer_busy", "This chat's computer is moving to a new one. Send the message again in a minute.", 409);
+  // A mention pins a child, never the chat's own billing. Check the
+  // destination before a wake proof, even when the parent has no route.
+  if (computer && !held) {
+    const pinnedParent = computer.ade_version_at != null && (input.connectionPresetId || input.connectionKeyVersion);
+    if (((boundMention || pinnedParent) && !namesFeature(computer.ade_features, CLOUD_CONNECTION_FEATURE))
+      || (boundMention && !namesFeature(computer.ade_features, "chat_queue"))) return unsupported(CONNECTION_UPDATE_NEEDED);
+  }
   // Required controls, for a computer whose last boot report said it can't apply them: the app wakes it and sends
   // itself, before any wake check (a proof) runs. No report yet, or a held send (the new computer's report is
   // not in), is decided when the computer drains it (`routeComputerMessages`).
   if (computer && requiresControls(input, chat) && !held && computer.ade_version_at != null && !namesFeature(computer.ade_features, CONTROLS_FEATURE)) {
-    return fail("update_needed", CONTROLS_UPDATE_NEEDED_MESSAGE, 409);
+    return unsupported(CONTROLS_UPDATE_NEEDED_MESSAGE);
   }
   if (computer) {
     // Every refusal runs before the row is written: a refused send stores nothing.
@@ -1147,7 +1239,7 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   if (input.botAsk || await deletedScoutComputerFor(env, userId, chat.machine_key, chat.instance_id)) {
     return botComputerGone(Boolean(input.botAsk));
   }
-  return await sendThroughLaunch(env, keys, userId, chat, input, deps);
+  return await sendThroughLaunch(env, keys, userId, chat, facts, input, deps);
 }
 
 /**
@@ -1254,9 +1346,12 @@ async function computerAfterHold(env: CloudEnv, userId: string, chat: QueueTarge
  * (`continueChat`) and carries this message. A launch already continuing it
  * takes the message as one more launch message.
  */
-async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, chat: QueueTarget, input: SendInput, deps: ChatMessageDeps): Promise<Response> {
+async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, chat: QueueTarget, facts: TargetFacts, input: SendInput, deps: ChatMessageDeps): Promise<Response> {
   const { now } = deps;
   const gone = (why: string) => fail("computer_deleted", why, 409);
+  if (facts.requiresLocalKey || (chat.kind === "cli" && facts.provider === "opencode" && !input.connectionKeyVersion)) {
+    return fail("route_needs_computer", CLOUD_CONNECTION_MISMATCH, 409);
+  }
   if (!chat.lane_id || !UUID_PATTERN.test(chat.lane_id)) {
     return gone("This chat's computer is gone and DAEX doesn't know its lane, so it can't continue it. Start a new chat in the lane.");
   }
@@ -1268,10 +1363,7 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
     return await addToLaunch(env, keys, userId, chat, input, running, deps);
   }
 
-  const [lane, facts] = await Promise.all([
-    laneFactsForChat(env, userId, chat),
-    chat.facts(keys),
-  ]);
+  const lane = await laneFactsForChat(env, userId, chat);
   const provider = input.provider ?? facts.provider;
   // A CLI needs no model: the computer restores it from its capsule with its own settings, or starts it fresh.
   const modelId = input.modelId ?? facts.model ?? (chat.kind === "cli" ? "" : null);
@@ -1290,8 +1382,11 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
   const last = input.restoresLastSize && !input.size && lane.size ? laneSizeOf(lane.size, macShown) : null;
   const onMac = input.restoresLastSize ? last?.type === "mac" : macShown;
   // The new computer applies the controls before the message only on an image that can (`chat_controls`).
-  if (controlsRequired && !await launchImageAppliesControls(env, onMac)) {
+  if (controlsRequired && !await launchImageSupports(env, onMac, CONTROLS_FEATURE)) {
     return fail("controls_need_computer", CONTROLS_NEW_COMPUTER_MESSAGE, 409);
+  }
+  if (hasBoundModelMention(input.text) && !await launchImageSupports(env, onMac, CLOUD_CONNECTION_FEATURE)) {
+    return fail("route_needs_computer", CONNECTION_UPDATE_NEEDED, 409);
   }
   // One with no tier (`sizeId` null) comes back only when the app names it: the apps in use show such a lane as Small.
   const lastSize = last?.sizeId ? sizeOfKey(last.shapeId) : null;
@@ -1328,6 +1423,9 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
     continueChat: {
       machineKey: chat.machine_key,
       chatId: chat.chat_id,
+      ...(input.connectionPresetId ? { connectionPresetId: input.connectionPresetId } : {}),
+      ...(input.openCodeSelection ? { openCodeSelection: input.openCodeSelection } : {}),
+      ...(input.connectionKeyVersion ? { connectionKeyVersion: input.connectionKeyVersion } : {}),
       ...(chat.kind === "cli" ? { kind: "cli" as const } : {}),
       ...(input.settings && chat.kind !== "cli" ? { settings: input.settings } : {}),
     },
@@ -1357,15 +1455,21 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
 async function addToLaunch(env: CloudEnv, keys: UserKeys, userId: string, chat: QueueTarget, input: SendInput, launch: LaunchRow, deps: ChatMessageDeps): Promise<Response> {
   if (input.attachments.length) return badRequest("Files can't be added while the chat moves to its new computer. Send them once it is ready.");
   const { now } = deps;
+  const request = recordOf(launch, now).request;
+  if (input.connectionPresetId !== request?.continueChat?.connectionPresetId
+    || input.connectionKeyVersion !== request?.continueChat?.connectionKeyVersion
+    || (input.connectionKeyVersion && input.modelId !== request?.chat?.modelId)
+    || !sameConsoleSelection(input.openCodeSelection, request?.continueChat?.openCodeSelection)) {
+    return fail("route_needs_computer", CLOUD_CONNECTION_MISMATCH, 409);
+  }
   // Later messages run on the opening route. Never queue a different pick
   // under that route's billing. An explicit null leaves a preset, whereas
   // omission keeps the saved chat's preset, which may still be unknown here.
   if (chat.kind !== "cli") {
-    const request = recordOf(launch, now).request;
     const preset = input.settings?.presetId;
     if ((input.provider != null && input.provider !== request?.chat?.provider)
       || (input.modelId != null && input.modelId !== request?.chat?.modelId)
-      || (preset !== undefined && preset !== request?.continueChat?.settings?.presetId)) {
+      || (preset !== undefined && preset !== (request?.continueChat?.connectionPresetId ?? request?.continueChat?.settings?.presetId))) {
       return fail("route_needs_computer", "Your message wasn't sent. Wait for the chat to finish moving, then send it with the model or provider you picked.", 409);
     }
   }
@@ -1435,6 +1539,9 @@ async function computerMessageOf(env: CloudEnv, keys: UserKeys, row: ChatMessage
   return {
     ...(await messageOf(env, keys, row, { codexTerminal: true, antigravityRemote: true }, body)),
     ...(body.settings ? { settings: body.settings } : {}),
+    ...(body.connectionPresetId ? { connectionPresetId: body.connectionPresetId } : {}),
+    ...(body.openCodeSelection ? { openCodeSelection: body.openCodeSelection } : {}),
+    ...(body.connectionKeyVersion ? { connectionKeyVersion: body.connectionKeyVersion } : {}),
     projectId: facts?.projectId ?? null,
     laneId: target?.lane_id ?? null,
     clientSendId: row.message_id,
@@ -1453,16 +1560,14 @@ async function computerRow(env: CloudEnv, computer: ComputerRow, messageId: stri
 }
 
 /**
- * A message whose required controls this computer's DAEX can't apply (its
- * read named no `chat_controls`, `CLOUD_COMPUTER_FEATURES_HEADER`): it fails
- * with a plain reason before the computer takes it, so it never runs at an
- * access level the person changed. One conditional write: only while queued.
+ * Fail unclaimed messages when the current reader can't verify a connection
+ * or apply required controls. Leave earlier claims to their original owner.
  */
-async function failForControls(env: CloudEnv, computer: ComputerRow, row: ChatMessageRow, now: number): Promise<void> {
+async function failUnsupportedMessage(env: CloudEnv, computer: ComputerRow, row: ChatMessageRow, now: number, reason: string): Promise<void> {
   await env.DB.prepare(`
     update cloud_chat_messages set state = 'failed', error = ?, updated_at = ?
     where user_id = ? and instance_id = ? and message_id = ? and via_launch = 0 and state = 'queued'
-  `).bind(CONTROLS_DRAIN_FAILED_MESSAGE, now, computer.user_id, computer.instance_id, row.message_id).run();
+  `).bind(reason, now, computer.user_id, computer.instance_id, row.message_id).run();
   logCloud("cloud.chat_message_controls_unsupported", { userId: computer.user_id, instanceId: computer.instance_id });
 }
 
@@ -1472,11 +1577,16 @@ export async function routeComputerMessages(request: Request, env: CloudEnv, com
   // This read's own word, not the last boot report: an image rolled back since then names none.
   const featuresHeader = request.headers.get(CLOUD_COMPUTER_FEATURES_HEADER);
   const appliesControls = namesFeature(featuresHeader, CONTROLS_FEATURE);
+  const verifiesConnections = namesFeature(featuresHeader, CLOUD_CONNECTION_FEATURE);
   const handlesRemoteWakes = namesFeature(featuresHeader, REMOTE_WAKE_FEATURE);
   // A message whose controls this reader can't apply. Queued, it fails (the person sends it again). Claimed (a newer
   // DAEX here took it, then the computer went back to an older one), it is neither listed nor claimed again: it may
   // have been sent already, so only its own claim's report ends it, or the unsent-message cleanup.
-  const needsControls = (body: MessageBody): boolean => !appliesControls && body.settings?.controlsRequired === true;
+  const unsupportedReason = (body: MessageBody): string | null => {
+    if (!verifiesConnections && (body.connectionPresetId || body.connectionKeyVersion
+      || isConnectionRoute(body.settings?.presetId) || hasBoundModelMention(body.text))) return CONNECTION_UPDATE_NEEDED;
+    return !appliesControls && body.settings?.controlsRequired === true ? CONTROLS_DRAIN_FAILED_MESSAGE : null;
+  };
   const needsRemoteWake = (body: MessageBody): boolean => !handlesRemoteWakes && body.remoteWake != null;
   if (rest.length === 0) {
     if (request.method !== "GET") return messageNotFound();
@@ -1501,8 +1611,9 @@ export async function routeComputerMessages(request: Request, env: CloudEnv, com
     for (const row of rows) {
       if (sendable.length >= CLOUD_CHAT_MESSAGES_LIST_MAX) break;
       const body = await openBody(keys, row);
-      if (needsControls(body)) {
-        if (row.state === "queued") await failForControls(env, computer, row, now);
+      const reason = unsupportedReason(body);
+      if (reason) {
+        if (row.state === "queued") await failUnsupportedMessage(env, computer, row, now, reason);
       } else if (needsRemoteWake(body)) {
         // Left queued, never failed: the sender already handed it over, so a DAEX
         // here that takes wakes (after an update) still delivers it, and the
@@ -1521,13 +1632,15 @@ export async function routeComputerMessages(request: Request, env: CloudEnv, com
   if (rest.length === 2) {
     if (rest[1] !== "claim" || request.method !== "POST") return messageNotFound();
     // A claim from a list read before this computer's DAEX changed: the same refusal as the list's.
-    const before = appliesControls && handlesRemoteWakes ? null : await computerRow(env, computer, messageId);
-    if (before) {
+    if (!appliesControls || !handlesRemoteWakes || !verifiesConnections) {
+      const before = await computerRow(env, computer, messageId);
+      if (!before) return messageNotFound();
       const opened = await openBody(keys, before);
-      if (needsControls(opened)) {
-        if (before.state !== "queued") return fail("message_taken", CONTROLS_UPDATE_NEEDED_MESSAGE, 409, { state: before.state });
-        await failForControls(env, computer, before, now);
-        return fail("message_taken", CONTROLS_DRAIN_FAILED_MESSAGE, 409, { state: "failed" });
+      const reason = unsupportedReason(opened);
+      if (reason) {
+        if (before.state !== "queued") return fail("message_taken", reason, 409, { state: before.state });
+        await failUnsupportedMessage(env, computer, before, now, reason);
+        return fail("message_taken", reason, 409, { state: "failed" });
       }
       if (needsRemoteWake(opened)) {
         // Refused but kept queued for a DAEX that takes wakes (see the list above).

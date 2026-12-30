@@ -1221,6 +1221,7 @@ import type {
   ChatLaunchCompleteClientArgs,
   ChatLaunchEvent,
   ChatLaunchIdArgs,
+  ResumeCloudCliSignInArgs,
   ChatLaunchCancelArgs,
   ChatLaunchQueueMessageArgs,
   ChatLaunchSnapshot,
@@ -10436,6 +10437,15 @@ const adeBridge = {
     },
     cancel: (args: ChatLaunchCancelArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot | null> =>
       callChatLaunchById<ChatLaunchSnapshot | null>("cancel", "cancelLaunch", args, pin),
+    resumeCloudCliSignIn: async (args: ResumeCloudCliSignInArgs, pin: OpenProjectBinding): Promise<ChatLaunchSnapshot> => {
+      if (pin.kind !== "remote") throw new Error("Reconnect the original Cloud project.");
+      const request: CloudLaneLaunchCallRequest = { method: "resumeCloudCliSignIn", args, resumePin: pin };
+      const answer = await ipcRenderer.invoke(IPC.cloudLaneLaunchCall, request) as CloudLaneLaunchCallResult;
+      if (!answer.owned || !answer.result) throw new Error("This Cloud launch is no longer available.");
+      const snapshot = answer.result as ChatLaunchSnapshot;
+      rememberCloudLaunch(snapshot);
+      return snapshot;
+    },
     retry: (args: ChatLaunchIdArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot | null> =>
       callChatLaunchById<ChatLaunchSnapshot | null>("retry", "retryLaunch", args, pin),
     startNow: (args: ChatLaunchIdArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot | null> =>

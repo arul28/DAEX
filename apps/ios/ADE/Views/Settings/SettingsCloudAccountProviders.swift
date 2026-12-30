@@ -127,7 +127,7 @@ func fallbackCloudCatalogProvider(for providerId: String) -> CloudCatalogProvide
 /// Derives the DAEX Cloud tab API key card's badge and status note. Cloud use is
 /// the key's own `useForCloudChats` opt-in, never the personal signed-out setting,
 /// and it doesn't depend on sign-ins: when on, new Cloud chats use the key even
-/// when signed in. A rejected key never shows `"New chats"`.
+/// when signed in. The Copilot token is only a fallback for missing logins.
 func cloudApiKeyCardState(
   availableOnCloud: Bool,
   isAntigravity: Bool,
@@ -136,21 +136,39 @@ func cloudApiKeyCardState(
   isRejected: Bool = false
 ) -> (activeBadge: String?, statusNote: String) {
   guard availableOnCloud, !isRejected else { return (nil, "") }
+  if isCopilot {
+    return (nil, useForCloudChats
+      ? "Used when no GitHub account is on. Uses your Copilot plan."
+      : "Off for new Cloud chats.")
+  }
   guard useForCloudChats else {
     return (nil, "Off for new Cloud chats. Explicit choices still work.")
   }
   return (
     "New chats",
-    isCopilot
-      ? "Used when no GitHub account is on. Uses your Copilot plan."
-      : isAntigravity
-        ? "Used for new Cloud chats instead of a Google sign-in. Billed to your Gemini API account."
-        : "Used for new Cloud chats instead of a subscription sign-in. Billed to your API account."
+    isAntigravity
+      ? "Used for new Cloud chats instead of a Google sign-in. Billed to your Gemini API account."
+      : "Used for new Cloud chats instead of a subscription sign-in. Billed to your API account."
   )
 }
 
-/// Top-of-tab API key section for `DAEX Cloud` across all three upgraded
-/// providers (`claude`, `codex`, `antigravity`). Uses the unified account-scoped
+/// The billing switch, the new-chat default and a tab preference are separate.
+/// Only a verified automatic key matching the saved default can get a badge.
+private struct SettingsCloudKeyChoice: Equatable {
+  let selection: ConnectionSelection
+  let state: CloudSignInKeyState
+  let saved: ConnectionSelection?
+  let enabled: Bool
+
+  var automatic: Bool { state == .automatic && selection.keyVersion != nil }
+  var active: Bool { automatic && enabled && saved?.matches(selection) != false }
+  var pinned: Bool { saved?.id.hasPrefix("key:") == true }
+  var canConfirm: Bool { automatic && enabled && saved != nil && !active }
+  var needsRelease: Bool { pinned && (state == .absent || state == .explicit || state == .rejected) }
+}
+
+/// Cloud API key section for Claude, Codex and Antigravity, and the optional
+/// token inside Copilot accounts. Uses the unified account-scoped
 /// API key contract (`ai.listAccountProviderApiKeys`, `ai.saveAccountProviderApiKey`,
 /// `ai.setProviderApiKeyWhere`, `ai.removeProviderApiKey`) when any live computer
 /// supports it, and falls back to `SettingsCloudProviderAccess` (never gated on
@@ -161,11 +179,15 @@ struct SettingsCloudNativeApiKeySection: View {
   let catalogProvider: CloudCatalogProvider?
   let accountKeyHost: ProviderAccountsHost?
   let machineOptions: [IntegrationMachineOption]
-  var onChanged: () -> Void
+  @ObservedObject var apiKeys: AccountProviderKeysStore
+  var onChanged: () -> Void = {}
 
-  @StateObject private var apiKeys: AccountProviderKeysStore
+  @ObservedObject private var launches = AccountCloudLaunchStore.shared
+  @ObservedObject private var savedKeys = ApiConnectionsStore.shared
+  @StateObject private var writer = SettingsConnectionWriter()
   @State private var keySheetMode: KeySheetMode?
   @State private var toast: ADEToastMessage?
+  @State private var confirming: SettingsCloudKeyChoice?
 
   private enum KeySheetMode: Identifiable {
     case add
@@ -178,40 +200,53 @@ struct SettingsCloudNativeApiKeySection: View {
     }
   }
 
-  /// `keys`: the page's own store, when another section reads the same key.
-  init(
-    syncService: SyncService,
-    providerId: String,
-    catalogProvider: CloudCatalogProvider?,
-    accountKeyHost: ProviderAccountsHost?,
-    machineOptions: [IntegrationMachineOption],
-    keys: AccountProviderKeysStore? = nil,
-    onChanged: @escaping () -> Void = {}
-  ) {
-    self.syncService = syncService
-    self.providerId = providerId
-    self.catalogProvider = catalogProvider
-    self.accountKeyHost = accountKeyHost
-    self.machineOptions = machineOptions
-    self.onChanged = onChanged
-    _apiKeys = StateObject(wrappedValue: keys ?? AccountProviderKeysStore())
-  }
-
   private var nativeProvider: NativeApiKeyProvider? {
     NativeApiKeyProvider(settingsProviderId: providerId)
   }
 
-  private var hostTaskToken: String {
-    guard let host = accountKeyHost else { return "\(providerId):none" }
-    return "\(AccountService.shared.identity?.userId ?? "-"):\(providerId):\(ObjectIdentifier(host)):\(host.providerAccountsConnected)"
+  /// The account's choices for every cloud computer.
+  private var connections: SettingsAgentConnections? {
+    // Copilot's optional token belongs to GitHub sign-in. Its saved API keys
+    // have their own section even when there is no token.
+    guard !isCopilot else { return nil }
+    return ConnectionHarness(rawValue: providerId).map {
+      SettingsAgentConnections(
+        agent: $0, machineKey: IntegrationWhereScope.cloudKey, placeName: Brand.cloudName, machines: machineOptions
+      )
+    }
+  }
+
+  private var unified: Bool { accountKeyHost != nil && !apiKeys.unsupported }
+
+  private func cloudChoice(_ provider: NativeApiKeyProvider, _ connections: SettingsAgentConnections) -> SettingsCloudKeyChoice {
+    let state: CloudSignInKeyState
+    let version: CloudKeyVersion?
+    if unified {
+      let summary = apiKeys.summary(for: provider)
+      version = CloudKeyVersion(summary?.keyVersion)
+      if !apiKeys.loaded || apiKeys.keyReadError(for: provider) != nil { state = .unknown }
+      else if let summary, summary.availableOnCloud && summary.whereScope.allowsCloud {
+        if summary.isRejected { state = .rejected }
+        else if version == nil { state = .unknown }
+        else { state = summary.startsCloudChats ? .automatic : .explicit }
+      } else { state = .absent }
+    } else {
+      // No awake computer. Only the account's Cloud slot can answer here.
+      let signIns = launches.currentAccountSignIns
+      state = signIns?.launchKeyState(providerId) ?? .unknown
+      version = signIns?.launchKeyVersion(providerId)
+    }
+    let selection = ConnectionSelection.key(provider, keyVersion: version?.value)
+    return SettingsCloudKeyChoice(
+      selection: selection, state: state, saved: connections.savedDefault, enabled: connections.isOn(selection.id)
+    )
   }
 
   var body: some View {
     if let nativeProvider {
-      Group {
+      VStack(alignment: .leading, spacing: 16) {
         if let host = accountKeyHost, !apiKeys.unsupported {
           unifiedSection(nativeProvider, host: host)
-            .adeToast($toast)
             .sheet(item: $keySheetMode) { mode in
               AccountProviderApiKeySheet(
                 provider: nativeProvider,
@@ -248,12 +283,107 @@ struct SettingsCloudNativeApiKeySection: View {
             }
           }
         }
+        if let connections {
+          let choice = cloudChoice(nativeProvider, connections)
+          defaultNotice(choice, connections, provider: nativeProvider)
+          if connections.agent != .antigravity {
+            SettingsAgentKeysSection(
+              syncService: syncService, agent: connections.agent, machineKey: IntegrationWhereScope.cloudKey,
+              placeName: Brand.cloudName, machines: machineOptions,
+              ownSources: sources(choice, provider: nativeProvider),
+              defaultBlocked: defaultBlocked(choice, provider: nativeProvider),
+              cloudKeyMayResume: choice.automatic || choice.state == .unknown,
+              onToast: { toast = $0 }
+            )
+          }
+        }
       }
-      // Attached outside `!apiKeys.unsupported` so switching from an older host
-      // to a newer live host always re-evaluates and clears `unsupported`.
-      .task(id: hostTaskToken) {
-        await apiKeys.load(using: accountKeyHost)
+      .adeToast($toast)
+      .settingsConnectionsLoad(syncService)
+      .alert("Use this key for new Cloud chats?", isPresented: Binding(
+        get: { confirming != nil }, set: { if !$0 { confirming = nil } }
+      ), presenting: confirming) { reviewed in
+        Button("Use for new Cloud chats") { confirm(reviewed, provider: nativeProvider) }
+        Button("Cancel", role: .cancel) {}
+      } message: { _ in
+        Text("This replaces the saved default. \(nativeProvider.billingNote) Existing chats keep their choice.")
       }
+    }
+  }
+
+  private func sources(_ choice: SettingsCloudKeyChoice, provider: NativeApiKeyProvider) -> [SettingsConnectionSource] {
+    guard choice.state == .automatic || choice.state == .explicit else { return [] }
+    return [SettingsConnectionSource(
+      id: choice.selection.source, label: provider.keyName,
+      options: [.init(selection: choice.selection, label: provider.keyName, off: !choice.enabled)]
+    )]
+  }
+
+  private func defaultBlocked(_ choice: SettingsCloudKeyChoice, provider: NativeApiKeyProvider) -> String? {
+    if apiKeys.busy || apiKeys.loading { return "Checking the provider’s Cloud key." }
+    if choice.state == .unknown { return "Check the provider’s Cloud key first." }
+    guard choice.automatic else { return nil }
+    if !unified { return "Connect a computer to turn off automatic billing for the Cloud key first." }
+    return "Automatic billing is on for your \(provider.keyName). Turn it off under Manage first."
+  }
+
+  @ViewBuilder
+  private func defaultNotice(
+    _ choice: SettingsCloudKeyChoice, _ connections: SettingsAgentConnections, provider: NativeApiKeyProvider
+  ) -> some View {
+    if let error = writer.error {
+      ADESettingsNotice(message: error, tone: .crit, actionTitle: "Retry", action: reload, dismiss: { writer.error = nil })
+    } else if connections.agent == .antigravity, let error = savedKeys.preferencesError ?? savedKeys.loadError {
+      ADESettingsNotice(message: error, tone: .warn, actionTitle: "Retry", action: reload)
+    } else if connections.offered, connections.lockedReason == nil, !apiKeys.busy, !apiKeys.loading {
+      if choice.state == .unknown && (!unified || apiKeys.keyReadError(for: provider) == nil) {
+        ADESettingsNotice(message: "Couldn’t verify the Cloud key for new chats.", tone: .warn, actionTitle: "Retry", action: reload)
+      } else if choice.needsRelease || (connections.agent == .antigravity && connections.apiDefault != nil && !choice.automatic) {
+        ADESettingsNotice(
+          message: "The saved Cloud key is unavailable or automatic billing is off. New chats need another choice.",
+          tone: .warn, actionTitle: "Clear default",
+          action: { Task { await writer.clearSharedDefault(connections, using: syncService) } }
+        )
+      } else if !unified, choice.automatic, !choice.enabled, choice.saved == nil || choice.pinned,
+                let target = connections.target {
+        ADESettingsNotice(
+          message: "The Cloud key is off. New chats wait until you turn it on or choose another default.",
+          tone: .warn, actionTitle: "Turn on",
+          action: { Task { await writer.save(.enabled(target: target, id: choice.selection.id, enabled: true), using: syncService) } }
+        )
+      } else if choice.canConfirm {
+        ADESettingsNotice(
+          message: choice.pinned ? "The saved Cloud key changed. Confirm this key before new chats can use it."
+            : connections.apiDefault != nil && !connections.apiDefaultReady
+              ? "The saved default can’t start new chats. Confirm your \(provider.keyName) to use it instead."
+              : "Automatic billing is on for your \(provider.keyName). The other default stays in place until you change it.",
+          tone: .warn, actionTitle: choice.pinned ? "Confirm key" : "Use this key",
+          action: { confirming = choice }
+        )
+      }
+    }
+  }
+
+  private func reload() {
+    writer.error = nil
+    Task {
+      await savedKeys.load(using: syncService, force: true)
+      if let host = accountKeyHost { await apiKeys.load(using: host) }
+      if !unified { await launches.loadCatalogIfNeeded(using: syncService) }
+    }
+  }
+
+  private func confirm(_ reviewed: SettingsCloudKeyChoice, provider: NativeApiKeyProvider) {
+    let owner = AccountService.shared.identity?.userId
+    Task {
+      if unified, let host = accountKeyHost { await apiKeys.load(using: host) }
+      guard let owner, owner == AccountService.shared.identity?.userId, savedKeys.loaded,
+            let connections, let target = connections.target, connections.lockedReason == nil,
+            !apiKeys.busy, reviewed.canConfirm, cloudChoice(provider, connections) == reviewed else {
+        writer.error = "The Cloud key or default changed. Review it again."
+        return
+      }
+      await writer.save(.default(target: target, selection: reviewed.selection, forNewChats: true), using: syncService)
     }
   }
 
@@ -294,20 +424,37 @@ struct SettingsCloudNativeApiKeySection: View {
               useForCloudChats: summary.startsCloudChats,
               isRejected: summary.isRejected
             )
-            AccountProviderApiKeyCard(
-              summary: summary,
-              whereLabel: whereLabel,
-              activeBadge: cardState.activeBadge,
-              statusNote: cardState.statusNote,
-              canSelect: false,
-              busy: apiKeys.busy,
-              canManage: true,
-              showsManualOnly: false,
-              onTestConnection: host.supportsProviderAccountsAction("ai.testProviderApiKey") ? {
-                testOnCloud(provider: nativeProvider, host: host)
-              } : nil,
-              onManage: { keySheetMode = .manage(summary) }
-            )
+            let choice = ownKeyChoice(summary, provider: nativeProvider, cardState: cardState)
+            VStack(alignment: .leading, spacing: 0) {
+              AccountProviderApiKeyCard(
+                summary: summary,
+                whereLabel: whereLabel,
+                activeBadge: choice.badge,
+                statusNote: choice.note,
+                canSelect: false,
+                busy: apiKeys.busy,
+                canManage: true,
+                showsManualOnly: false,
+                onTestConnection: host.supportsProviderAccountsAction("ai.testProviderApiKey") ? {
+                  testOnCloud(provider: nativeProvider, host: host)
+                } : nil,
+                onManage: { keySheetMode = .manage(summary) }
+              )
+              // No "Make default" here: the setting under Manage is the one
+              // place to say that new Cloud chats bill this key.
+              if let selection = choice.selection, let connections, connections.offered {
+                SettingsConnectionStrip(
+                  connections: connections,
+                  writer: writer,
+                  syncService: syncService,
+                  id: selection.id,
+                  name: summary.label,
+                  role: choice.role,
+                  taggedAbove: choice.badge != nil,
+                  busy: apiKeys.busy
+                )
+              }
+            }
           } else if !apiKeys.isMutedDismissed(provider: nativeProvider, targetId: IntegrationWhereScope.cloudKey) {
             AccountProviderApiKeyMutedCard(
               summary: summary,
@@ -334,7 +481,7 @@ struct SettingsCloudNativeApiKeySection: View {
             title: "No \(nativeProvider.keyName)",
             hint: isCopilot
               ? "Optional. Used when no GitHub account is on."
-              : "New Cloud chats use a key by default only when you turn that on."
+              : "A new key works on all your computers and \(Brand.cloudName). New Cloud chats start on it only when you turn that on."
           ) {
             Button(isCopilot ? "Add token" : "Add API key") { keySheetMode = .add }
               .buttonStyle(ADEKitButtonStyle())
@@ -348,6 +495,28 @@ struct SettingsCloudNativeApiKeySection: View {
         }
       }
     }
+  }
+
+  /// The card's tag and note beside the account's own choices.
+  private func ownKeyChoice(
+    _ summary: AccountProviderKeySummary, provider: NativeApiKeyProvider, cardState: (activeBadge: String?, statusNote: String)
+  ) -> (selection: ConnectionSelection?, badge: String?, note: String?, role: SettingsConnectionStrip.Role) {
+    if isCopilot { return (nil, nil, cardState.statusNote, .none) }
+    let selection = ConnectionSelection.key(provider, keyVersion: summary.keyVersion)
+    guard let connections, connections.offered, connections.lockedReason == nil else {
+      return (selection, nil, nil, .none)
+    }
+    let choice = cloudChoice(provider, connections)
+    if !choice.enabled {
+      let isDefault = choice.pinned || choice.automatic && choice.saved == nil
+      return (selection, nil, nil, isDefault ? .isDefault : .none)
+    }
+    if choice.active { return (selection, "New Cloud chats", cardState.statusNote, .isDefault) }
+    if choice.state == .explicit, !choice.pinned {
+      return (selection, nil, connections.apiDefaultReady ? "New Cloud chats use another saved API key."
+        : "Choose this key for one chat, or turn on automatic billing under Manage.", .none)
+    }
+    return (selection, nil, nil, .none)
   }
 
   private func enableOnCloud(_ summary: AccountProviderKeySummary, provider: NativeApiKeyProvider, host: ProviderAccountsHost) {
@@ -535,6 +704,7 @@ struct SettingsProviderCloudComputers: View {
           }
         } else if isCopilot {
           CopilotAccountsSection(
+            syncService: syncService,
             machineName: name,
             machineKey: IntegrationWhereScope.cloudKey,
             isCloudOverview: false,
@@ -928,7 +1098,7 @@ private struct SettingsCloudProviderRow: View {
     }
     if isAntigravity {
       return saved
-        ? "Saved to your account and billed to your Gemini API account. A Google sign-in takes priority."
+        ? "A Google sign-in stays on Google. Chats that use this key bill your Gemini API account."
         : "Optional. Billed to your Gemini API."
     }
     if isCopilot {

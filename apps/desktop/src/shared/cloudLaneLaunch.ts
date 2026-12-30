@@ -511,6 +511,7 @@ export type CloudLaneLaunchMethod =
   | "get"
   | "list"
   | "cancel"
+  | "resumeCloudCliSignIn"
   | "retry"
   | "startNow"
   | "queueMessage"
@@ -598,6 +599,7 @@ export function parseCloudLaneLaunchAttachmentSources(
 
 export type CloudLaneLaunchCallRequest = {
   method: CloudLaneLaunchMethod;
+  resumePin?: import("./types/core").OpenProjectBinding;
   args?: unknown;
   /**
    * The project the call comes from: `start` clones its origin on the new

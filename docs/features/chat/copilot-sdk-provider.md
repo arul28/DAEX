@@ -115,6 +115,10 @@ renderer or iOS.
 
 ## Auth and plan
 
+- A chat with an [external API connection](agent-routing.md#api-connections)
+  sends the saved model ID to that endpoint. The pool removes GitHub tokens
+  from the environment and skips carried credentials. The worker sets
+  `github.useLoggedInUser` to false. The Copilot CLI cannot use this route.
 - **Multi-account GitHub OAuth (`DAEX for Copilot` + `DAEX for GitHub` reuse):**
   - Users sign in once via the zero-permission `DAEX for Copilot` GitHub App (`Iv23lifid2BvKkmAL4V0`) or enable their already-connected `DAEX for GitHub` account in one click across all computers and DAEX Cloud, governed by server-side `WhereScope` and `kept_separate`.
   - Per-target on/off switches (`toggleCopilotWhereTarget`) control new chats only; existing/resumed chats keep running via per-chat `githubUserId` + `POST /github/copilot/token` `{ purpose: "existing_chat" }`. Each computer keeps its own local default and DAEX Cloud persists `defaultCloudGithubUserId` (`PUT /github/copilot/default-cloud`).

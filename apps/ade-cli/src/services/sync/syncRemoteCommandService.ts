@@ -25,7 +25,6 @@ import type { OpenCodeAuthDeps, OpenCodeOAuthPollScope } from "../../../../deskt
 import { openCodeProjectSessions } from "../../../../desktop/src/main/services/opencode/openCodeAccountGuard";
 import { apiConnectionId } from "../../../../desktop/src/shared/apiConnections";
 import { modelOnlyRunsInOpenCode } from "../../../../desktop/src/shared/harnessRoutes";
-import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId } from "../../../../desktop/src/shared/modelRegistry";
 import { isOpenCodeHouseProvider } from "../../../../desktop/src/shared/opencodeProviders";
 import { APP_STORE_CONNECT_CHECK_BUDGET_MS } from "../../../../desktop/src/shared/appStoreConnect";
 import type { AppStoreConnectService } from "../../../../desktop/src/main/services/appStoreConnect/appStoreConnectService";
@@ -101,6 +100,7 @@ import {
   normalizeAgentChatSessionMetadataFields,
   normalizeChatReactionEmoji,
   normalizeChatReactionPart,
+  parseHandoffConnection,
   type AdeMessageAuthor,
   type OpenCodeReconnect,
 } from "../../../../desktop/src/shared/types/chat";
@@ -458,7 +458,8 @@ import { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, DEFAULT_API_CREDENTIAL_ID, i
 import { PROVIDER_CONTEXT_PROVIDER_IDS } from "../../../../desktop/src/shared/types/providerContext";
 import { HARNESS_CREDENTIAL_STORE_PROVIDER } from "../../../../desktop/src/shared/harnessCredentialProviders";
 import { listAccountProviderApiKeys, removeProviderApiKey, saveAccountProviderApiKey, setProviderApiKeyWhere } from "../../../../desktop/src/main/services/ai/accountProviderKeys";
-import { credentialStorageKey, deleteApiKey, listApiCredentials, storeApiCredential } from "../../../../desktop/src/main/services/ai/apiKeyStore";
+import { credentialStorageKey, listApiCredentials, storeApiCredential } from "../../../../desktop/src/main/services/ai/apiKeyStore";
+import { deleteProviderApiKey } from "../../../../desktop/src/main/services/opencode/openCodeAccountGuard";
 import type { AgentCliLoginStartArgs } from "../../../../desktop/src/shared/types/agentCliLogin";
 import type { AntigravitySignInStartArgs } from "../../../../desktop/src/shared/types/config";
 import { resolveCodexComputerUseMcpConfig } from "../../../../desktop/src/main/utils/codexComputerUse";
@@ -500,6 +501,7 @@ import {
   parseChatLaunchArgs,
   parseChatLaunchCompleteClientArgs,
   parseChatLaunchIdArgs,
+  parseResumeCloudCliSignInArgs,
   parseChatLaunchQueueMessageArgs,
   parseCursorConfigValues,
 } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
@@ -527,8 +529,12 @@ import { createAuthTerminal } from "../../../../desktop/src/main/services/ipc/pt
 import type { AuthTerminalRequest } from "../../../../desktop/src/shared/types";
 import type { createPtyService } from "../../../../desktop/src/main/services/pty/ptyService";
 import { resolveProviderInstanceForLaunch } from "../providerInstances/providerInstanceStore";
-import { resolveTrackedCliPreset } from "../../../../desktop/src/main/services/chat/harnessPresetLaunch";
-import { prepareHarnessLaunch } from "../../../../desktop/src/main/services/chat/harnessLaunchPrepare";
+import { parseOpenCodeModelSelection } from "../../../../desktop/src/main/services/chat/sessionConnectionAdmission";
+import { admitNewCliConnection, assertDirectCliPayload, cliCloudKeyVersion, cliConnectionKeyVersion, prepareTrackedCliPreset } from "../../../../desktop/src/main/services/chat/trackedCliSelection";
+import { decodeConnectionRoute, isConnectionRoute } from "../../../../desktop/src/shared/connectionRoute";
+import { isConnectionId } from "../../../../desktop/src/shared/connectionPreferences";
+import { isOpenCodeApiConnectionProviderId } from "../../../../desktop/src/shared/apiConnections";
+import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId } from "../../../../desktop/src/shared/opencodeProviders";
 import { buildCliIdentityResumeMetadata } from "../../../../desktop/src/shared/cliLaunch";
 import type { UsageTrackingHost } from "../../../../desktop/src/main/services/usage/usageTrackingService";
 import type { JevService } from "../../../../desktop/src/main/services/jev/jevService";
@@ -1834,6 +1840,7 @@ function parseOpenCodeReconnect(value: Record<string, unknown>, action: "chat.up
 }
 
 function parseAgentChatHandoffArgs(value: Record<string, unknown>): AgentChatHandoffArgs {
+  const targetConnection = parseHandoffConnection(value);
   if (Object.hasOwn(value, "openCodeReconnect")) {
     return {
       sourceSessionId: requireString(value.sourceSessionId, "chat.handoff requires sourceSessionId."),
@@ -1849,6 +1856,7 @@ function parseAgentChatHandoffArgs(value: Record<string, unknown>): AgentChatHan
     // Empty only means something for a CLI session, which continues on its own
     // model; a chat without one is refused by the chat service.
     targetModelId: (typeof value.targetModelId === "string" ? value.targetModelId.trim() : "") as AgentChatHandoffArgs["targetModelId"],
+    ...(targetConnection ? { targetConnection } : {}),
     ...(handoffNote ? { handoffNote } : {}),
   };
 }
@@ -2320,6 +2328,13 @@ async function summarizeChatSessionForRemote(
     provider: session.provider,
     model: session.model,
     ...(session.modelId ? { modelId: session.modelId } : {}),
+    // The summary index can lag a newly created chat. Preserve the launch
+    // receipt so the caller can verify the choice before the first send.
+    ...(session.instanceId ? { instanceId: session.instanceId } : {}),
+    ...(session.presetId ? { presetId: session.presetId } : {}),
+    ...(session.credentialId ? { credentialId: session.credentialId } : {}),
+    ...(session.connectionKeyVersion ? { connectionKeyVersion: session.connectionKeyVersion } : {}),
+    ...(session.openCodeSelection ? { openCodeSelection: session.openCodeSelection } : {}),
     ...(session.openCodeRecovery ? { openCodeRecovery: session.openCodeRecovery } : {}),
     ...(session.sessionProfile ? { sessionProfile: session.sessionProfile } : {}),
     reasoningEffort: session.reasoningEffort ?? null,
@@ -2468,7 +2483,8 @@ function phoneLaneSummary(lane: LaneSummary): PhoneLaneSummary {
  * but the optional fields reach a spawned CLI's flags, so they are typed here
  * rather than passed through as whatever the peer sent.
  */
-function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatLaunchCliArgs {
+function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): Parameters<typeof launchAgentChatCli>[0] {
+  const openCodeSelection = assertDirectCliPayload(value);
   let transcriptChat: AgentChatLaunchCliArgs["transcriptChat"];
   if (value.transcriptChat !== undefined) {
     const route = value.transcriptChat;
@@ -2488,7 +2504,8 @@ function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatL
     }
     nativeChat = { sessionId: requireString(route.sessionId, "Choose a chat."), mode: route.mode };
   }
-  const model = asTrimmedString(value.model);
+  const model = asTrimmedString(value.model) ?? (value.provider === "opencode"
+    || (typeof value.presetId === "string" && isConnectionRoute(value.presetId)) ? asTrimmedString(value.modelId) : null);
   const reasoningEffort = asTrimmedString(value.reasoningEffort);
   const permissionMode = asTrimmedString(value.permissionMode);
   const title = asTrimmedString(value.title);
@@ -2515,6 +2532,10 @@ function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatL
     ...(isAgentChatDevinPermissionMode(devinPermissionMode) ? { devinPermissionMode } : {}),
     ...(asTrimmedString(value.instanceId) ? { instanceId: asTrimmedString(value.instanceId) } : {}),
     ...(asTrimmedString(value.presetId) ? { presetId: asTrimmedString(value.presetId) } : {}),
+    ...((value.provider === "antigravity" || value.provider === "copilot") && value.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+    ...(value.cloudKeyVersion !== undefined ? { cloudKeyVersion: cliCloudKeyVersion(value) } : {}),
+    ...(value.connectionKeyVersion !== undefined ? { connectionKeyVersion: cliConnectionKeyVersion(value.connectionKeyVersion) } : {}),
+    ...(openCodeSelection ? { openCodeSelection } : {}),
     ...(asTrimmedString(value.credentialId) ? { credentialId: asTrimmedString(value.credentialId) } : {}),
     ...(title ? { title } : {}),
     ...(disposition ? { disposition } : {}),
@@ -2771,6 +2792,7 @@ function parseOptionalCodexConfigSource(value: unknown): SyncSendToSessionArgs["
 }
 
 function parseStartCliSessionArgs(value: Record<string, unknown>): SyncStartCliSessionArgs {
+  const openCodeSelection = assertDirectCliPayload(value);
   const laneId = requireString(value.laneId, "work.startCliSession requires laneId.");
   const provider = parseCliProvider(value.provider);
   const droidPermissionMode = parseCliDroidPermissionMode(value.droidPermissionMode);
@@ -2810,6 +2832,10 @@ function parseStartCliSessionArgs(value: Record<string, unknown>): SyncStartCliS
     ...(value.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
     instanceId: asTrimmedString(value.instanceId),
     presetId: asTrimmedString(value.presetId),
+    ...((value.provider === "antigravity" || value.provider === "copilot") && value.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+    ...(value.cloudKeyVersion !== undefined ? { cloudKeyVersion: cliCloudKeyVersion(value) } : {}),
+    ...(value.connectionKeyVersion !== undefined ? { connectionKeyVersion: cliConnectionKeyVersion(value.connectionKeyVersion) } : {}),
+    ...(openCodeSelection ? { openCodeSelection } : {}),
     credentialId: asTrimmedString(value.credentialId),
     ...(linearIssues.length ? { linearIssues } : {}),
     ...(startupDelayMs !== undefined ? { startupDelayMs } : {}),
@@ -2881,6 +2907,7 @@ function parseListExternalSessionsArgs(value: Record<string, unknown>): SyncList
 
 function parseImportExternalSessionArgs(value: Record<string, unknown>): SyncImportExternalSessionArgs {
   if ("repairClippedMessages" in value) throw new Error("Message repair requires a local project terminal.");
+  if (value.model != null && typeof value.model !== "string") throw new Error("Choose a valid model for this session.");
   const provider = parseExternalSessionProvider(value.provider, "work.importExternalSession");
   const sessionId = requireString(value.sessionId, "work.importExternalSession requires sessionId.");
   const laneId = requireString(value.laneId, "work.importExternalSession requires laneId.");
@@ -2898,7 +2925,8 @@ function parseImportExternalSessionArgs(value: Record<string, unknown>): SyncImp
     laneId,
     target,
     mode,
-    ...(asTrimmedString(value.model) ? { model: asTrimmedString(value.model)! } : {}),
+    // Only the importing host knows whether this came from a direct route.
+    ...(typeof value.model === "string" ? { model: value.model } : {}),
     ...(asTrimmedString(value.reasoningEffort) ? { reasoningEffort: asTrimmedString(value.reasoningEffort)! } : {}),
     ...(typeof value.fastMode === "boolean" ? { fastMode: value.fastMode } : {}),
     ...(asTrimmedString(value.permissionMode) ? { permissionMode: asTrimmedString(value.permissionMode)! } : {}),
@@ -3259,13 +3287,15 @@ async function listRemoteWorkSessions(
 
 function parseSendToSessionArgs(value: Record<string, unknown>): SyncSendToSessionArgs {
   const text = requireString(value.text, "work.sendToSession requires text.");
+  if (value.model != null && typeof value.model !== "string") throw new Error("Choose a valid model for this session.");
   return {
     sessionId: requireString(value.sessionId, "work.sendToSession requires sessionId."),
     attachments: parseAgentChatFileRefs(value.attachments),
     text,
     cols: asOptionalNumber(value.cols),
     rows: asOptionalNumber(value.rows),
-    model: asTrimmedString(value.model),
+    // PTY compares against the saved connection before normalizing legacy overrides.
+    model: typeof value.model === "string" ? value.model : null,
     reasoningEffort: asTrimmedString(value.reasoningEffort),
     fastMode: asOptionalBoolean(value.fastMode),
     permissionMode: parseOptionalCliPermissionMode(value.permissionMode),
@@ -3523,6 +3553,58 @@ function parseAgentChatUpdateSessionArgs(value: Record<string, unknown>) {
   const parsed: AgentChatUpdateSessionArgs & { model?: string; pinned?: boolean } = {
     sessionId: requireString(value.sessionId, "chat.updateSession requires sessionId."),
   };
+  // Check billing fields before the legacy parser can trim an ID or drop
+  // part of a switch. The destination still verifies account and key access.
+  const direct = typeof value.presetId === "string" && isConnectionRoute(value.presetId);
+  if (direct || value.connection !== undefined || value.connectionKeyVersion !== undefined || value.openCodeSelection !== undefined) {
+    if (value.cloudApiKey !== undefined || value.cloudKeyVersion !== undefined || value.credentialId != null
+      || value.instanceId != null || value.presetSnapshot != null || value.model != null
+      || value.keyVersion !== undefined || value.runtimeActor != null) {
+      throw new Error("Choose one connection and model for this chat.");
+    }
+    if (value.openCodeSelection !== undefined) {
+      const choice = parseOpenCodeModelSelection(value.openCodeSelection, typeof value.modelId === "string" ? value.modelId : null);
+      if (!choice || value.connection !== undefined || value.presetId != null
+        || (value.provider !== undefined && value.provider !== "opencode") || value.connectionKeyVersion !== choice.keyVersion) {
+        throw new Error("Choose the OpenCode sign-in or Console plan and its model together.");
+      }
+      parsed.openCodeSelection = choice;
+      if (choice.keyVersion !== undefined) parsed.connectionKeyVersion = choice.keyVersion;
+    } else if (value.connectionKeyVersion !== undefined) {
+      const model = typeof value.modelId === "string" && decodeOpenCodeRegistryId(value.modelId);
+      if (!model || !isOpenCodeApiConnectionProviderId(model.openCodeProviderId)
+        || encodeOpenCodeRegistryId(model.openCodeProviderId, model.openCodeModelId) !== value.modelId
+        || value.connection !== undefined || value.presetId != null
+        || typeof value.connectionKeyVersion !== "string" || !/^[A-Za-z0-9._:+/=~-]{1,256}$/.test(value.connectionKeyVersion)) {
+        throw new Error("Choose the OpenCode model and its current API key together.");
+      }
+      parsed.connectionKeyVersion = value.connectionKeyVersion;
+    }
+    if (direct) {
+      const route = decodeConnectionRoute(value.presetId as string);
+      if (!route || (value.modelId != null && value.modelId !== route.model)) {
+        throw new Error("Choose the model and its API connection together.");
+      }
+    }
+    if (value.connection !== undefined) {
+      const choice = value.connection;
+      if (!isRecord(choice) || !isConnectionId(choice.id) || choice.id.startsWith("api:")
+        || value.presetId != null || typeof value.modelId !== "string"
+        || !value.modelId || value.modelId.trim() !== value.modelId) {
+        throw new Error("Choose an account or key and its model again.");
+      }
+      const { id, keyVersion } = choice;
+      if (id.startsWith("key:")) {
+        if (typeof keyVersion !== "string" || !/^[a-zA-Z0-9._:+/=~-]{1,256}$/.test(keyVersion)) {
+          throw new Error("Choose the current API key again.");
+        }
+        parsed.connection = { id, keyVersion };
+      } else {
+        if (keyVersion !== undefined) throw new Error("Choose an account without an API key.");
+        parsed.connection = { id };
+      }
+    }
+  }
   if (Object.hasOwn(value, "openCodeReconnect")) {
     parsed.openCodeReconnect = parseOpenCodeReconnect(value, "chat.updateSession");
   }
@@ -5538,7 +5620,9 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     // On a cloud computer, the account's sign-in for this CLI is written before
     // it starts, as on the desktop path (P5 §4.4). Null everywhere else: no await.
     // At most 20 s, under the phone's 30 s budget (`awaitCliProviderLogin`).
-    await awaitCliProviderLogin(provider, { event: "sync_remote.start_cli.provider_login", logger: args.logger });
+    if (!isConnectionRoute(parsed.presetId) && !parsed.openCodeSelection && !parsed.connectionKeyVersion && !parsed.cloudKeyVersion) {
+      await awaitCliProviderLogin(provider, { event: "sync_remote.start_cli.provider_login", logger: args.logger });
+    }
     const initialInputMeta = deriveTrackedCliInitialInputSessionMeta({
       provider,
       title: parsed.title,
@@ -5550,17 +5634,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       ? await resolveCodexComputerUseMcpConfig()
       : null;
 
-    if (provider !== "shell") {
-      await prepareHarnessLaunch({
-        provider,
-        presetId: parsed.presetId ?? null,
-        credentialId: parsed.credentialId ?? null,
-      });
-    }
-    const trackedPreset = resolveTrackedCliPreset(provider, {
-      presetId: parsed.presetId,
-      credentialId: parsed.credentialId,
-    });
+    const trackedPreset = provider === "shell" ? null : await prepareTrackedCliPreset(parsed);
     assertCliModelAllowed(trackedPreset?.model);
     const remotePreset = trackedPreset?.preset;
     // A named account wins; otherwise a new CLI session starts where a new
@@ -5569,7 +5643,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const pickModelId = trackedPreset?.model || parsed.modelId || parsed.model || null;
     let accountReservation: { instanceId: string | undefined; release: () => void } | null = null;
     let pickedInstanceId: string | null = null;
-    if (provider !== "shell" && !namedInstanceId && !remotePreset && !parsed.credentialId) {
+    if (provider !== "shell" && !namedInstanceId && !remotePreset && !parsed.credentialId && !parsed.openCodeSelection && !parsed.connectionKeyVersion) {
       if (args.agentChatService?.reserveNewCliSessionAccount) {
         accountReservation = args.agentChatService.reserveNewCliSessionAccount(provider, pickModelId);
         pickedInstanceId = accountReservation.instanceId ?? null;
@@ -5583,7 +5657,10 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     let resolvedInstance: ReturnType<typeof resolveProviderInstanceForLaunch> = null;
     let launch: Partial<TrackedCliLaunchCommand>;
     try {
-    resolvedInstance = provider === "shell" || remotePreset
+    const connectionAdmission = provider !== "shell"
+      ? await admitNewCliConnection(parsed, pickedInstanceId)
+      : undefined;
+    resolvedInstance = provider === "shell" || remotePreset || parsed.openCodeSelection || parsed.connectionKeyVersion
       ? null
       : resolveProviderInstanceForLaunch(provider, requestedInstanceId);
     if (resolvedInstance?.id && resolvedInstance.id !== provider) {
@@ -5625,6 +5702,9 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
           ...(resolvedInstance ? { instanceId: resolvedInstance.id } : {}),
           ...(parsed.presetId ? { presetId: parsed.presetId } : {}),
           ...(parsed.credentialId ? { credentialId: parsed.credentialId } : {}),
+          disableAutomaticApiKey: parsed.disableAutomaticApiKey,
+          ...(parsed.openCodeSelection ? { openCodeSelection: parsed.openCodeSelection } : {}),
+          ...(parsed.connectionKeyVersion ? { connectionKeyVersion: parsed.connectionKeyVersion } : {}),
         });
 
     function resolveLaunch(): Partial<TrackedCliLaunchCommand> {
@@ -5671,6 +5751,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const owner = parsed.chatSessionId ? args.sessionService.get(parsed.chatSessionId) : null;
 
     launch = resolveLaunch();
+    connectionAdmission?.recheck();
     result = await args.ptyService.create({
       ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
       allowNewSessionId: Boolean(preassignedSessionId),
@@ -5691,7 +5772,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       // so the CLI inherits ADE_LINEAR_* on the machine that owns the lane.
       ...(parsed.linearIssues?.length ? { linearIssues: parsed.linearIssues } : {}),
       ...(resumeMetadata ? { resumeMetadata } : {}),
-    }, trustedCliOpening(context));
+    }, { ...trustedCliOpening(context), connectionAdmission });
     accountCommitted = true;
     } finally {
       if (!accountCommitted) accountReservation?.release();
@@ -6034,12 +6115,18 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.setDevicePick", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     await requireService(args.agentChatService, "Chats are not available on this machine.").setDevicePick((payload ?? {}) as unknown as DevicePickSetArgs),
   );
-  // Ordinary handoffs and session updates can queue. Clients opt out for
-  // openCodeReconnect, and isLiveSessionCommand excludes it from host replay.
-  register("chat.handoff", { viewerAllowed: true, queueable: true }, async (payload) =>
-    requireService(args.agentChatService, "Agent chat service not available.").handoffSession(
+  const canPickConnection = (context: SyncRemoteCommandExecutionContext) =>
+    context.controller === true && !context.readOnly && !context.author && !context.machineDesktopPeer?.laneShareGuest;
+  // A brief can dispatch immediately. Never replay it from an offline queue.
+  register("chat.handoff", { viewerAllowed: true, queueable: false }, async (payload, context) => {
+    if ((payload.openCodeReconnect !== undefined || payload.targetConnection !== undefined || payload.targetPresetId !== undefined || payload.handoffRequestId !== undefined)
+      && !canPickConnection(context)) {
+      throw new Error("Only the owner can choose a connection for this CLI handoff.");
+    }
+    return requireService(args.agentChatService, "Agent chat service not available.").handoffSession(
       parseAgentChatHandoffArgs(payload),
-    ));
+    );
+  });
   register("chat.startSideChat", { viewerAllowed: true, queueable: false }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").startSideChat(
       parseStartSideChatArgs(payload),
@@ -6648,10 +6735,14 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // What the chat's runtime can show (subagents, review mode). The web
   // client's adapter already asks for it and fell back to "nothing" when no
   // host served it.
-  register("chat.getSessionCapabilities", { viewerAllowed: true, queueable: false }, async (payload) =>
-    requireService(args.agentChatService, "Agent chat service not available.").getSessionCapabilities({
+  register("chat.getSessionCapabilities", { viewerAllowed: true, queueable: false }, async (payload, context) => {
+    const capabilities = await requireService(args.agentChatService, "Agent chat service not available.").getSessionCapabilities({
       sessionId: requireString(payload.sessionId, "chat.getSessionCapabilities requires sessionId."),
-    }));
+    });
+    if (canPickConnection(context)) return capabilities;
+    const { handoffConnectionSupport: _ownerOnly, ...rest } = capabilities;
+    return rest;
+  });
   register("chat.listSubagents", { viewerAllowed: true, queueable: false, observesAbort: true }, async (payload, context) => {
     const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");
     const parsed = parseAgentChatSubagentListArgs(payload);
@@ -6713,6 +6804,10 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.listLaunches", { viewerAllowed: true }, async () => args.chatLaunchService?.list() ?? []);
   register("chat.cancelLaunch", { viewerAllowed: true }, async (payload) =>
     requireChatLaunchService().cancel(parseChatLaunchIdArgs(payload, "chat.cancelLaunch")));
+  register("chat.resumeCloudCliSignIn", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload, context) => {
+    if (!canPickConnection(context)) throw new Error("Only the owner can continue this CLI after sign-in.");
+    return requireChatLaunchService().resumeCloudCliSignIn(parseResumeCloudCliSignInArgs(payload));
+  });
   register("chat.retryLaunch", { viewerAllowed: true }, async (payload) =>
     requireChatLaunchService().retry(parseChatLaunchIdArgs(payload, "chat.retryLaunch")));
   register("chat.startLaunchNow", { viewerAllowed: true }, async (payload) =>
@@ -6872,9 +6967,13 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").resumeSession({
       sessionId: requireString(payload.sessionId, "chat.restart requires sessionId."),
     }));
-  register("chat.updateSession", { viewerAllowed: true, queueable: true }, async (payload) => {
+  register("chat.updateSession", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const service = requireService(args.agentChatService, "Agent chat service not available.");
     const update = parseAgentChatUpdateSessionArgs(payload);
+    if ((update.openCodeReconnect || update.openCodeSelection || update.connectionKeyVersion || update.connection || isConnectionRoute(update.presetId))
+      && !canPickConnection(context)) {
+      throw new Error("Only the owner can choose a connection for this chat.");
+    }
     // A CLI updater can consume the model change without applying the payer.
     if (update.openCodeReconnect) return service.updateSession(update);
     const cli = await service.updateAgentCliSession?.(update);
@@ -9609,7 +9708,7 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("ai.deleteApiKey", { viewerAllowed: true, queueable: true }, async (payload) => {
     const provider = requireString(payload.provider, "ai.deleteApiKey requires provider.");
-    deleteApiKey(provider);
+    deleteProviderApiKey(provider);
     try {
       // The key store mutation already succeeded; cache invalidation is a
       // freshness step and must not fail the delete.

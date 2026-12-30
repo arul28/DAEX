@@ -26,6 +26,7 @@ import {
   normalizeHarnessPresetList,
   type HarnessPreset,
 } from "../../shared/harnessPresets";
+import { isConnectionRoute } from "../../shared/connectionRoute";
 import { isRoutePresetId } from "../../shared/harnessRoutes";
 import { rootAppStoreApi } from "../state/appStore";
 import { flushAccountSettingKey } from "./accountSettingsFlush";
@@ -104,8 +105,8 @@ export async function saveHarnessPresetsToAccount(): Promise<HarnessPresetAccoun
 /**
  * Make sure the brain holds this preset before something reads it out of there.
  *
- * A route id (`route.<…>`) needs nothing: it carries the whole launch spec in
- * its own id. A preset id does, and a confirmed absence is the one case worth a
+ * A route id (`route.<…>` or `connection.<…>`) needs nothing: it carries the
+ * whole launch spec in its own id. A preset id does, and a confirmed absence is the one case worth a
  * write — the common case costs a single cached read.
  *
  * Never throws and never blocks a launch on a failure: `ok: false` says only
@@ -124,7 +125,7 @@ export async function ensureHarnessPresetOnBrain(
   } = {},
 ): Promise<HarnessPresetAccountSyncOutcome> {
   const id = presetId?.trim() ?? "";
-  if (!id || isRoutePresetId(id)) return { ok: true, message: null };
+  if (!id || isRoutePresetId(id) || isConnectionRoute(id)) return { ok: true, message: null };
   // WHY the catch is here rather than at each call site: every caller treats
   // this as a best-effort step it runs *before* something else, and a throw
   // from it would abort that something else — a launch that skips its own

@@ -15,6 +15,13 @@ import {
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { getAdeActionDomainServices } from "../adeActions/registry";
 import { scopeAutomationAdeActionArgs } from "../automations/automationService";
+import { buildClaudeForkLaunchCommand, buildCliIdentityResumeMetadata, buildTrackedCliResumeLaunchCommand } from "../../../shared/cliLaunch";
+import { encodeConnectionRoute } from "../../../shared/connectionRoute";
+import { encodeOpenCodeRegistryId } from "../../../shared/opencodeProviders";
+import * as apiKeyStore from "../ai/apiKeyStore";
+import * as apiConnections from "../opencode/openCodeApiConnections";
+import { launchAgentChatCli } from "../chat/agentChatCliLaunch";
+import { prepareTrackedCliPreset } from "../chat/trackedCliSelection";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { qwenProjectSlugForCwd } from "../externalSessions/discoverQwen";
 import { createSessionService } from "../sessions/sessionService";
@@ -38,6 +45,7 @@ vi.mock("./cliSignInGate", async (importOriginal) => ({
 
 const DAY_MS = 24 * 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
+const fixtureConnectionId = "11411a10-3993-4120-ace1-7fd43dcc53a3";
 // Past any platform's pid range, so never a live process.
 const DEAD_PID = 99_999_901;
 const OTHER_DEAD_PID = 99_999_902;
@@ -197,7 +205,7 @@ afterEach(() => {
 // a terminal that kept its first id reopened the one they had left. Payloads
 // as Claude Code 2.1.358 and Codex 0.180.0 sent them.
 describe("tracked CLI conversations", () => {
-  async function terminal(provider: "claude" | "codex" | "copilot" | "qwen" | "kimi" | "antigravity", pid?: number) {
+  async function terminal(provider: "claude" | "codex" | "copilot" | "qwen" | "kimi" | "antigravity" | "opencode", pid?: number) {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-pty-conversation-")));
     conversationCleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
     for (const key of ["HOME", "USERPROFILE", "ADE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) vi.stubEnv(key, path.join(root, "home"));
@@ -515,6 +523,308 @@ describe("tracked CLI conversations", () => {
     }
   });
 
+  it("refuses a changed model or an unverified key when reopening a direct CLI", async () => {
+    const { sessionService, makeService, spawn } = await terminal("codex");
+    const service = makeService();
+    const model = "vendor/resume/model";
+    const presetId = encodeConnectionRoute({
+      harness: "codex", id: fixtureConnectionId, revision: "rev:2", model,
+    });
+    // A warm local cache without a fresh pull cannot authorize the next process.
+    const sync = vi.spyOn(apiConnections, "syncOpenCodeApiConnections")
+      .mockResolvedValue({ ok: true, changed: false, count: 1 });
+    try {
+      const { sessionId, ptyId } = await service.create({
+        laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "codex",
+        runtimeCliLaunch: { provider: "codex", permissionMode: "default" },
+      });
+      sessionService.updateMeta({ sessionId, resumeMetadata: {
+        provider: "codex", targetKind: "thread", targetId: "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        presetId, launch: { presetId, model },
+      } });
+      service.dispose({ sessionId, ptyId });
+      await expect(service.sendToSession({ sessionId, model: "another/model", text: "go" })).rejects.toThrow();
+      await expect(service.sendToSession({ sessionId, model: ` ${model}`, text: "go" })).rejects.toMatchObject({ adeExpected: "user" });
+      await expect(service.resumeSession({ sessionId, model: `${model} ` })).rejects.toMatchObject({ adeExpected: "user" });
+      expect(sessionService.get(sessionId)?.resumeMetadata?.launch).toMatchObject({ model, presetId });
+      expect(sync).not.toHaveBeenCalled();
+      const offline = new Error("vault unavailable");
+      sync.mockRejectedValueOnce(offline);
+      await expect(service.resumeSession({ sessionId })).rejects.toBe(offline);
+      await expect(service.resumeSession({ sessionId })).rejects.toMatchObject({ adeExpected: "network" });
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      sync.mockRestore();
+      service.disposeAll();
+    }
+  });
+
+  it.each(["claude", "codex"] as const)("keeps the personal %s key through restart and refuses a different payer", async provider => {
+    const { root, sessionService, makeService, spawn } = await terminal(provider);
+    const first = makeService();
+    const next = makeService();
+    const original = "a".repeat(32);
+    const replacement = "b".repeat(32);
+    let keyVersion = original;
+    const account = vi.spyOn(apiKeyStore, "currentProviderKeyAccount").mockReturnValue(null);
+    const summary = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockImplementation(() => ({
+      provider: provider === "claude" ? "anthropic" : "openai", credentialId: "default", source: "store" as const, label: "Fixture",
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", keyVersion,
+    }));
+    const key = vi.spyOn(apiKeyStore, "getApiCredentialKey").mockReturnValue("fixture-native");
+    const identity = { credentialId: "default", connectionKeyVersion: original };
+    const model = provider === "claude" ? "claude-opus-4-6" : "gpt-5.5";
+    const runtimeCliLaunch = { provider, model, permissionMode: "default", ...identity } as const;
+    const args = { laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: provider };
+    const envKey = provider === "claude" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY";
+    const home = provider === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
+    const targetId = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    try {
+      // Work sends a prebuilt command. A remote runtime can build it inside the PTY.
+      const work = await launchAgentChatCli({ ...runtimeCliLaunch, laneId: args.laneId, kickoffPrompt: "Review" }, {
+        ptyService: first, projectRoot: root, laneService: { getLaneWorktreePath: () => root } as never,
+      });
+      expect(sessionService.get(work.sessionId)?.resumeMetadata).toMatchObject({ ...identity, launch: identity });
+      const { sessionId } = await first.create({ ...args, runtimeCliLaunch });
+      const initialEnv = spawn.mock.calls.at(-1)![2].env!;
+      if (provider === "claude") sessionService.setResumeCommand(sessionId, `claude --resume ${targetId}`);
+      first.disposeAll();
+      if (provider === "codex") {
+        // A crash before the first hook leaves only the key home's rollout.
+        await first.waitForResumeTargetBackfill(sessionId);
+        const row = sessionService.get(sessionId)!;
+        const date = new Date(row.startedAt);
+        const dir = path.join(initialEnv.CODEX_HOME!, "sessions", String(date.getFullYear()),
+          String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0"));
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "rollout.jsonl"), JSON.stringify({
+          type: "session_meta", payload: { id: targetId, cwd: root, timestamp: row.startedAt },
+        }) + "\n");
+        fs.writeFileSync(row.transcriptPath, "OpenAI Codex\n");
+        await next.ensureResumeTargets([sessionId]);
+      }
+      const saved = sessionService.get(sessionId)!.resumeMetadata!;
+      expect(saved).toMatchObject({ provider, targetId, ...identity, launch: identity });
+      expect(JSON.stringify(saved)).not.toContain("fixture-native");
+      const resume = () => next.resumeSession({ sessionId }, { reopenAfterRestart: true });
+      const beforeLaunch = vi.fn(() => { keyVersion = replacement; });
+      await expect(next.create({ ...args, runtimeCliLaunch }, { restoringCli: true, beforeLaunch }))
+        .rejects.toMatchObject({ adeExpected: "user" });
+      expect(beforeLaunch).toHaveBeenCalledTimes(1);
+      await expect(resume()).rejects.toMatchObject({ adeExpected: "user" });
+      // Import knows the key's folder and the source conversation, but not
+      // its revision. A fork cannot silently bind to today's default key.
+      const preset = (await prepareTrackedCliPreset({ provider, credentialId: "default" }))!.preset;
+      const forkId = "22222222-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      const command = provider === "claude" ? buildClaudeForkLaunchCommand(saved, forkId, { preset })
+        : buildTrackedCliResumeLaunchCommand(saved, { preset }, { fork: true });
+      const fork = () => next.create({
+        ...args, ...command,
+        resumeMetadata: {
+          provider, targetKind: saved.targetKind, targetId: provider === "claude" ? forkId : null,
+          credentialId: "default", launch: { model, credentialId: "default" },
+          importedFrom: { provider, targetId, mode: "fork", importedAt: new Date().toISOString() },
+        },
+      });
+      await expect(fork()).rejects.toMatchObject({ adeExpected: "user" });
+      keyVersion = original;
+      summary.mockReturnValueOnce(null);
+      await expect(resume()).rejects.toMatchObject({ adeExpected: "user" });
+      sessionService.updateMeta({ sessionId, resumeMetadata: { ...saved, connectionKeyVersion: replacement } });
+      await expect(resume()).rejects.toMatchObject({ adeExpected: "user" });
+      sessionService.updateMeta({ sessionId, resumeMetadata: saved });
+      await expect(next.restartAgentCli({ sessionId, instanceId: provider })).rejects.toThrow();
+      for (const conflict of [{ connectionKeyVersion: replacement }, { credentialId: "other" }, { instanceId: provider }]) {
+        await expect(next.create({ ...args, runtimeCliLaunch, resumeMetadata: { ...saved, ...conflict } })).rejects.toThrow();
+      }
+      expect(spawn).toHaveBeenCalledTimes(2);
+      await resume();
+      expect(spawn).toHaveBeenCalledTimes(3);
+      const resumed = spawn.mock.calls.at(-1)!;
+      expect(resumed[2].env?.[envKey]).toBe("fixture-native");
+      expect(resumed[2].env?.[home]).toBe(initialEnv[home]);
+      expect(JSON.stringify(resumed.slice(0, 2))).toContain(targetId);
+      expect(sessionService.get(sessionId)?.resumeMetadata).toMatchObject({ ...identity, launch: identity });
+      const copy = await fork();
+      expect(sessionService.get(copy.sessionId)?.resumeMetadata).toMatchObject({ ...identity, launch: identity });
+    } finally {
+      key.mockRestore();
+      summary.mockRestore();
+      account.mockRestore();
+      first.disposeAll();
+      next.disposeAll();
+    }
+  });
+
+  it.each(["claude", "codex", "antigravity"] as const)("reopens only the pinned %s key without renewing billing consent", async provider => {
+    const { root, sessionService, makeService, spawn } = await terminal(provider);
+    const gemini = provider === "antigravity";
+    vi.stubEnv("ADE_HOST_INSTANCE_ID", gemini ? "" : "cloud:fixture");
+    vi.stubEnv("GEMINI_API_KEY", "ambient");
+    vi.stubEnv("GOOGLE_API_KEY", "other");
+    const home = path.join(root, "home");
+    const homedir = vi.spyOn(os, "homedir").mockReturnValue(home);
+    const settings = path.join(home, ".gemini", "antigravity-cli", "settings.json");
+    const method = (type: string) => fs.writeFileSync(settings, JSON.stringify({ auth: { type } }));
+    if (gemini) {
+      fs.mkdirSync(path.dirname(settings), { recursive: true });
+      method("gemini-api-key");
+    }
+    const first = makeService();
+    const next = makeService();
+    const version = "vault:" + "a".repeat(64);
+    const pin = { credentialId: "default", connectionKeyVersion: version };
+    const opening = gemini ? pin : { credentialId: "default", cloudKeyVersion: version };
+    const vendor = gemini ? "antigravity-gemini" : provider === "claude" ? "anthropic" : "openai";
+    const envKey = gemini ? "GEMINI_API_KEY" : provider === "claude" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY";
+    const account = vi.spyOn(apiKeyStore, "currentProviderKeyAccount").mockReturnValue(null);
+    const current = {
+      provider: vendor, credentialId: "default", source: "store" as const, label: "Fixture",
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", keyVersion: version, useForCloudChats: true,
+    };
+    const summary = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockReturnValue(current);
+    const key = vi.spyOn(apiKeyStore, "getApiCredentialKey").mockImplementation(id => id === vendor ? "fixture-selected" : null);
+    const args = { laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: provider };
+    const runtimeCliLaunch = { provider, permissionMode: "default", ...opening } as const;
+    const targetId = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    try {
+      const work = await launchAgentChatCli({ ...runtimeCliLaunch, laneId: args.laneId, kickoffPrompt: "Review" }, {
+        ptyService: first, projectRoot: root, laneService: { getLaneWorktreePath: () => root } as never,
+      });
+      const { sessionId } = await first.create({ ...args, runtimeCliLaunch });
+      sessionService.setResumeCommand(sessionId, gemini ? `agy --conversation ${targetId}`
+        : provider === "claude" ? `claude --resume ${targetId}` : `codex resume ${targetId}`);
+      first.disposeAll();
+      for (const id of [work.sessionId, sessionId]) {
+        const metadata = sessionService.get(id)!.resumeMetadata!;
+        expect(metadata).toMatchObject({ provider, ...pin, launch: pin });
+        expect(JSON.stringify(metadata)).not.toMatch(/cloudKeyVersion|fixture-selected/);
+      }
+      const saved = sessionService.get(sessionId)!.resumeMetadata!;
+      expect(saved.targetId).toBe(targetId);
+      const resume = () => next.resumeSession({ sessionId }, { reopenAfterRestart: true });
+      for (const state of [null, { ...current, keyVersion: "b".repeat(32) }, { ...current, keyVersion: undefined },
+        { ...current, rejectedAt: current.updatedAt }]) {
+        summary.mockReturnValue(state);
+        await expect(resume()).rejects.toMatchObject({ adeExpected: "user" });
+        await expect(next.restartAgentCli({ sessionId })).rejects.toMatchObject({ adeExpected: "user" });
+      }
+      // Automatic new-chat billing is independent of the original explicit CLI choice.
+      summary.mockReturnValue({ ...current, useForCloudChats: false });
+      sessionService.updateMeta({ sessionId, resumeMetadata: {
+        ...saved, connectionKeyVersion: undefined, launch: { ...saved.launch, connectionKeyVersion: undefined },
+      } });
+      await expect(resume()).rejects.toMatchObject({ adeExpected: "user" });
+      sessionService.updateMeta({ sessionId, resumeMetadata: saved });
+      await expect(next.create({ ...args, runtimeCliLaunch: {
+        provider, permissionMode: "default", ...pin, cloudKeyVersion: version,
+      } })).rejects.toThrow();
+      if (gemini) {
+        await expect(next.create({ ...args, runtimeCliLaunch: { ...runtimeCliLaunch, disableAutomaticApiKey: true } })).rejects.toThrow();
+        sessionService.updateMeta({ sessionId, resumeMetadata: { ...saved, launch: { ...saved.launch, disableAutomaticApiKey: true } } });
+        await expect(resume()).rejects.toThrow();
+        sessionService.updateMeta({ sessionId, resumeMetadata: saved });
+        key.mockReturnValue(null);
+        await expect(resume()).rejects.toThrow(/Gemini API key/);
+        key.mockImplementation(id => id === vendor ? "fixture-selected" : null);
+        for (const type of ["oauth-personal", "agent-platform"]) {
+          method(type);
+          await expect(resume()).rejects.toThrow(/Gemini API key/);
+        }
+        method("gemini-api-key");
+        vi.stubEnv("ADE_HOST_INSTANCE_ID", "cloud:fixture");
+        await expect(resume()).rejects.toThrow();
+        vi.stubEnv("ADE_HOST_INSTANCE_ID", "");
+      } else {
+        await expect(next.create({ ...args, sessionId, runtimeCliLaunch }, { restoringCli: true })).rejects.toThrow();
+        await expect(next.create({ ...args, resumeMetadata: saved, runtimeCliLaunch: {
+          provider, permissionMode: "default", ...pin,
+        } })).rejects.toThrow();
+        await expect(next.create({ ...args, runtimeCliLaunch: { provider, permissionMode: "default", ...pin } })).rejects.toThrow();
+        await expect(next.create({ ...args, runtimeCliLaunch: { provider, permissionMode: "default", credentialId: "default" } })).rejects.toThrow();
+      }
+      expect(spawn).toHaveBeenCalledTimes(2);
+      await resume();
+      expect(spawn).toHaveBeenCalledTimes(3);
+      const resumed = spawn.mock.calls.at(-1)!;
+      expect(resumed[2].env?.[envKey]).toBe("fixture-selected");
+      if (gemini) expect(resumed[2].env).not.toHaveProperty("GOOGLE_API_KEY");
+      expect(JSON.stringify(resumed.slice(0, 2))).toContain(targetId);
+      expect(sessionService.get(sessionId)?.resumeMetadata).toMatchObject({ ...pin, launch: pin });
+    } finally {
+      key.mockRestore();
+      summary.mockRestore();
+      account.mockRestore();
+      homedir.mockRestore();
+      first.disposeAll();
+      next.disposeAll();
+    }
+  });
+
+  it("refuses a replaced Cloud key both before setup and at the last check before spawning", async () => {
+    const { makeService, spawn } = await terminal("codex");
+    vi.stubEnv("ADE_HOST_INSTANCE_ID", "cloud:fixture");
+    const service = makeService();
+    const original = "a".repeat(32);
+    const replacement = "b".repeat(32);
+    let keyVersion = replacement;
+    const account = vi.spyOn(apiKeyStore, "currentProviderKeyAccount").mockReturnValue(null);
+    const summary = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockImplementation(() => ({
+      provider: "openai", credentialId: "default", source: "store" as const, label: "Fixture",
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", keyVersion,
+    }));
+    const key = vi.spyOn(apiKeyStore, "getApiCredentialKey").mockReturnValue("fixture");
+    const beforeLaunch = vi.fn(() => { keyVersion = replacement; });
+    const launch = () => service.create({
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "codex",
+      runtimeCliLaunch: { provider: "codex", permissionMode: "default", credentialId: "default", cloudKeyVersion: original },
+    }, { beforeLaunch });
+    try {
+      await expect(launch()).rejects.toThrow();
+      expect(beforeLaunch).not.toHaveBeenCalled();
+      keyVersion = original;
+      await expect(launch()).rejects.toMatchObject({ adeExpected: "user" });
+      expect(beforeLaunch).toHaveBeenCalledTimes(1);
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      key.mockRestore();
+      summary.mockRestore();
+      account.mockRestore();
+      service.disposeAll();
+    }
+  });
+
+  it("keeps the Console plan through session ID backfill and refuses a wake without its binding", async () => {
+    const { root, sessionService, makeService, spawn } = await terminal("opencode");
+    const sessionId = "console-cli";
+    const model = encodeOpenCodeRegistryId("opencode-go", "vendor/paid-model");
+    const identity = {
+      openCodeSelection: { source: "opencode-go", id: `api:${fixtureConnectionId}`, keyVersion: "rev:2" },
+      connectionKeyVersion: "rev:2",
+    } as const;
+    sessionService.create({
+      sessionId, laneId: "lane-1", ptyId: null, tracked: true, title: "CLI", toolType: "opencode",
+      startedAt: new Date().toISOString(), transcriptPath: path.join(root, "console.log"),
+      resumeMetadata: buildCliIdentityResumeMetadata({
+        provider: "opencode", targetId: null, permissionMode: "default", model, ...identity,
+        reasoningEffort: null, fastMode: null,
+      }),
+    });
+    sessionService.setResumeCommand(sessionId, "opencode --session ses_0123456789abcdef");
+    expect(sessionService.get(sessionId)?.resumeMetadata).toMatchObject({
+      targetId: "ses_0123456789abcdef", ...identity, launch: { model, ...identity },
+    });
+    const service = makeService();
+    try {
+      await expect(service.sendToSession({ sessionId, text: "resume" })).rejects.toMatchObject({
+        code: "pty_send_pre_delivery", adeExpected: "user",
+      });
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      service.disposeAll();
+    }
+  });
+
   it("does not park an automation prompt for later delivery when a Codex resume needs sign-in", async () => {
     const { sessionService, makeService, spawn } = await terminal("codex");
     // A custom endpoint permits unattended use but still needs a login.
@@ -726,9 +1036,9 @@ describe("tracked CLI conversations", () => {
     }
   });
 
-  it("keeps a stale Gemini key selection and ambient keys out of Cloud Antigravity terminals", async () => {
-    const { root, makeService, spawn } = await terminal("antigravity");
-    vi.stubEnv("ADE_HOST_INSTANCE_ID", "cloud:fixture");
+  it.each(["personal", "cloud"])("keeps unselected Gemini keys out of %s Antigravity terminals", async (target) => {
+    const { root, makeService, sessionService, spawn } = await terminal("antigravity");
+    vi.stubEnv("ADE_HOST_INSTANCE_ID", target === "cloud" ? "cloud:fixture" : "");
     vi.stubEnv("GEMINI_API_KEY", "ambient");
     const home = path.join(root, "home");
     const homedir = vi.spyOn(os, "homedir").mockReturnValue(home);
@@ -745,8 +1055,17 @@ describe("tracked CLI conversations", () => {
       await expect(service.create(args)).rejects.toThrow(/Gemini API key/);
       expect(spawn).not.toHaveBeenCalled();
       fs.writeFileSync(settings, JSON.stringify({ auth: { type: "oauth-personal" } }));
-      await service.create(args);
+      const google = { ...args, runtimeCliLaunch: { ...args.runtimeCliLaunch, disableAutomaticApiKey: true } };
+      const { sessionId } = await service.create(google);
       expect(spawn.mock.calls.at(-1)?.[2].env).not.toHaveProperty("GEMINI_API_KEY");
+      expect(sessionService.get(sessionId)?.resumeMetadata?.launch.disableAutomaticApiKey).toBe(true);
+      if (target === "personal") {
+        fs.writeFileSync(settings, JSON.stringify({ auth: { type: "agent-platform" } }));
+        await expect(service.create(google)).rejects.toThrow(/Agent Platform/);
+        expect(spawn).toHaveBeenCalledTimes(1);
+        await service.create(args);
+        expect(spawn).toHaveBeenCalledTimes(2);
+      }
     } finally {
       homedir.mockRestore();
       service.disposeAll();

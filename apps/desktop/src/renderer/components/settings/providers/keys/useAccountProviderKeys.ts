@@ -240,6 +240,8 @@ export type ProviderKeyState = {
   pin: OpenProjectBinding | null;
   /** The key a page shows as a card, here or not. Null when there is none. */
   saved: SavedProviderKey | null;
+  /** The version of the key this computer's own store holds: what a default is pinned to. `saved.keyVersion` is the account's key, which can be another one. */
+  storedKeyVersion: string | null;
   /** More keys this computer holds (a second key, one with its own endpoint). */
   extra: ApiCredentialSummary[];
   /** Keys this computer's environment or config supplies. Read-only. */
@@ -599,11 +601,13 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
   const extra = useMemo(() => (read?.local ?? []).filter((row) => row.source === "store" && row.credentialId !== DEFAULT_API_CREDENTIAL_ID), [read]);
   const environment = useMemo(() => (read?.local ?? []).filter((row) => row.source !== "store"), [read]);
 
+  const storedKeyVersion = localDefault?.keyVersion ?? null;
+
   return useMemo(
-    () => ({ provider, spec, place: { kind, whereKey }, pin, saved, extra, environment, sharing, cloudOnly, loading, error, reload, personalCloudAccess, changePersonalAccess, cloudReplacementId, replaceCloudKey, save, setWhere, remove, testConnection, removeExtra }),
+    () => ({ provider, spec, place: { kind, whereKey }, pin, saved, storedKeyVersion, extra, environment, sharing, cloudOnly, loading, error, reload, personalCloudAccess, changePersonalAccess, cloudReplacementId, replaceCloudKey, save, setWhere, remove, testConnection, removeExtra }),
     // `pin` by its key: a rebuilt pin is the same computer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [provider, spec, kind, whereKey, pinKey, saved, extra, environment, sharing, cloudOnly, loading, error, reload, personalCloudAccess, changePersonalAccess, cloudReplacementId, replaceCloudKey, save, setWhere, remove, testConnection, removeExtra],
+    [provider, spec, kind, whereKey, pinKey, saved, storedKeyVersion, extra, environment, sharing, cloudOnly, loading, error, reload, personalCloudAccess, changePersonalAccess, cloudReplacementId, replaceCloudKey, save, setWhere, remove, testConnection, removeExtra],
   );
 }
 

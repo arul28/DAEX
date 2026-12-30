@@ -850,7 +850,7 @@ struct WorkNewChatScreen: View {
   @State var busy: Bool = false
   /// The message being sent. It outlives this copy of the page, so a fold
   /// during a start that fails keeps the message and its files.
-  @ObservedObject var pendingSubmission = WorkNewChatPendingSubmission.shared
+  @StateObject var pendingSubmission: WorkPendingSubmissionStore
   /// Owns a send when the page has no route id (previews).
   @State private var fallbackPageId = UUID()
   @State var errorMessage: String?
@@ -889,11 +889,8 @@ struct WorkNewChatScreen: View {
   /// sign-in rows: those include a provider's own logins (OpenCode's Anthropic,
   /// OpenAI…), which no launch can switch to.
   @State private var launchAccountState = WorkLaunchAccountState()
-  /// The account the next launch runs on; nil = the machine picks its default.
-  @State var selectedLaunchAccountId: String?
-  /// The account picked before a fold, while this copy of the page is not on
-  /// its provider and machine yet (`adoptKeptLaunchAccount`).
-  @State private var keptLaunchAccount: WorkNewChatPoseCarry.LaunchAccount?
+  /// The accounts and keys this chat can start on, and the one it does.
+  @StateObject var payers = WorkPayerModel()
   /// Issues the next launch starts with, from the menu's issue-context section.
   @State var launchIssues: [WorkLaunchIssue] = []
   @State private var linearIssuePickerPresented = false
@@ -904,8 +901,6 @@ struct WorkNewChatScreen: View {
   /// to the machine's default sign-in.
   @State private var restoredPresetId: String?
   @State var sessionMode: WorkNewSessionMode = .chat
-  @State private var confirmedCloudKey: [String]?
-  @State private var confirmedGoogleSignIn: [String]?
   /// The person picked Lead for this start (`startChoice` says whether it holds).
   @State var picksLead = false
   @State var shellLaunchBusy: Bool = false
@@ -933,6 +928,7 @@ struct WorkNewChatScreen: View {
   /// The selection the screen opened on, so the host's launch defaults only
   /// replace it while the user has not picked anything here yet.
   private let openingSelection: WorkComposerPreferences.Selection
+  private let cloudCliDraft: WorkCloudCliDraft?
   @State private var hostLaunchDefaultsChecked = false
   /// A newer version of the composer's model the chosen machine runs
   /// (ADE-300), and that machine's models, read with it. Only suggested:
@@ -965,6 +961,7 @@ struct WorkNewChatScreen: View {
     lanes: [LaneSummary],
     preferredLaneId: String?,
     pageId: UUID? = nil,
+    cloudCliDraft: WorkCloudCliDraft? = nil,
     activeProjectId: String?,
     activeProjectRootPath: String?,
     onStarted: @escaping @MainActor (AgentChatSessionSummary, String, Bool, String?, [AgentChatFileRef]) async -> Void,
@@ -992,7 +989,25 @@ struct WorkNewChatScreen: View {
     // handlers firing and resetting runtimeMode back to the provider default.
     var restoredProvider = "claude"
     var restoredModelId = ""
-    if let saved = WorkComposerPreferences.load() {
+    // A subscription repair opens an empty draft. Never seed it with the
+    // last chat's preset, paid key, permission override or message.
+    // A fold can rebuild this page after the person changed the draft.
+    let carried = cloudCliDraft != nil && pageId != nil && WorkNewChatPoseCarry.shared.pageId == pageId
+      ? WorkNewChatPoseCarry.shared.picks : nil
+    let saved = carried?.selection ?? cloudCliDraft.map {
+      WorkComposerPreferences.Selection(
+        provider: $0.provider, modelId: $0.modelId, runtimeMode: workDefaultRuntimeMode(provider: $0.provider),
+        reasoningEffort: "", codexFastMode: false
+      )
+    } ?? WorkComposerPreferences.load()
+    self.cloudCliDraft = cloudCliDraft
+    _pendingSubmission = StateObject(wrappedValue: cloudCliDraft?.submissionStore() ?? WorkNewChatPendingSubmission.shared)
+    if let cloudCliDraft {
+      _selectedMachineKey = State(initialValue: cloudCliDraft.routingKey)
+      _selectedLaneId = State(initialValue: cloudCliDraft.laneId)
+      _modelPickedByPerson = State(initialValue: true)
+    }
+    if let saved {
       restoredProvider = saved.provider
       restoredModelId = saved.modelId
       _provider = State(initialValue: saved.provider)
@@ -1010,11 +1025,10 @@ struct WorkNewChatScreen: View {
     // actually run in CLI; otherwise the session opens on chat WITHOUT rewriting
     // the stored preference (a later menu pick overwrites it).
     _sessionMode = State(initialValue: WorkNewSessionModePreferences.resolvedMode(
-      stored: WorkNewSessionModePreferences.load(projectId: activeProjectId),
+      stored: cloudCliDraft == nil ? WorkNewSessionModePreferences.load(projectId: activeProjectId) : carried?.mode ?? .cli,
       modelId: restoredModelId,
       provider: restoredProvider
     ))
-    let saved = WorkComposerPreferences.load()
     openingSelection = WorkComposerPreferences.Selection(
       provider: restoredProvider,
       modelId: restoredModelId,
@@ -1034,7 +1048,8 @@ struct WorkNewChatScreen: View {
     // composer (CLI mode, another machine, a preset, a changed selection).
     fastModeAllowed = await syncService.getFastModeEnabled()
     guard let defaults = await syncService.fetchChatLaunchDefaults() else { return }
-    guard sessionMode == .chat, selectedMachineKey == nil, composerSelection == openingSelection else { return }
+    guard sessionMode == .chat, selectedMachineKey == nil, composerSelection == openingSelection,
+          payers.payer?.byPerson != true else { return }
     // A persisted Custom harness is the user's own last choice and outranks the
     // machine's launch defaults. Hold the defaults until that preset has been
     // resolved or proven gone (which clears `restoredPresetId`), so the two
@@ -1104,6 +1119,7 @@ struct WorkNewChatScreen: View {
   }
 
   private func pickStart(_ choice: WorkStartChoice) {
+    guard cloudCliDraft == nil else { return }
     sessionMode = choice.mode
     picksLead = choice == .lead
     if choice != .lead { WorkNewSessionModePreferences.save(choice.mode, projectId: activeProjectId) }
@@ -1111,12 +1127,104 @@ struct WorkNewChatScreen: View {
 
   /// Whether the chat starts on ADE Cloud (through the account server).
   var isCloudSelected: Bool { selectedMachineKey == ADECloudMachine.id }
+
+  /// The computer this chat starts on, as the account's saved choices name it.
+  var payerPlace: WorkPayerPlace {
+    .current(
+      fleetKey: cloudCliDraft?.machineKey ?? selectedMachineKey ?? syncService.workspaceMachineKey, newCloudComputer: isCloudSelected,
+      name: selectedMachineOption.name, sync: syncService
+    )
+  }
+
+  /// The account or key the draft names. A Custom harness has its own.
+  var draftPayer: WorkDraftPayer? {
+    selectedPreset == nil ? payers.current(provider: provider, modelId: modelId) : nil
+  }
+
+  /// Why the draft can't start on its account or key, or nil.
+  var payerProblem: WorkPayerProblem? {
+    if let draft = cloudCliDraft {
+      guard startPlaceIsReady, sessionMode == .cli, !picksLead, selectedPreset == nil,
+            provider == draft.provider, modelId == draft.modelId else {
+        return WorkPayerProblem(message: "Return to the original chat to check its lane and computer.", fix: .wait)
+      }
+      if payers.reading { return WorkPayerProblem(message: "Checking the CLI login…", fix: .wait) }
+      guard let account = cloudCliAccount else {
+        return WorkPayerProblem(message: "Couldn’t verify this chat’s CLI login.", fix: .retry)
+      }
+      if let stop = account.stop {
+        return WorkPayerProblem(message: stop.reason, fix: stop.kind == .off ? .settings("Settings") : .retry)
+      }
+      guard let chosen = draftPayer, chosen.selection == account.selection, chosen.byPerson,
+            chosen.machineKey == IntegrationWhereScope.cloudKey, let id = chosen.accountId,
+            payerFields.instanceId == id, payerFields.disableAutomaticApiKey,
+            payerFields.credentialId == nil, payerFields.connectionChoice != nil else {
+        return WorkPayerProblem(message: "Use \(account.label) for this CLI?", fix: .pick)
+      }
+    }
+    guard selectedPreset == nil else { return nil }
+    return payers.problem(
+      provider: provider, modelId: modelId, cli: sessionMode == .cli,
+      automaticKey: isCloudTargetForSignIn && cloudCredentialId == "default"
+    )
+  }
+
+  private var cloudCliAccount: WorkPayerOption? {
+    guard let draft = cloudCliDraft else { return nil }
+    return payers.cloudCliAccount(provider: draft.provider, instanceId: draft.instanceId, fleetKey: draft.machineKey)
+  }
+
+  @ViewBuilder
+  private var cloudCliLogin: some View {
+    let problem = payerProblem
+    if !startPlaceIsReady {
+      HStack {
+        Text("Original lane unavailable.")
+          .frame(maxWidth: .infinity, alignment: .leading)
+        Button("Back") { dismiss() }
+          .frame(minHeight: 44)
+      }
+      .font(.footnote)
+    } else if let account = cloudCliAccount, problem == nil || problem?.fix == .pick {
+      HStack(spacing: 8) {
+        Label(account.label, systemImage: problem == nil ? "person.crop.circle.badge.checkmark" : "person.crop.circle")
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        if problem != nil {
+          Button("Use login") {
+            guard startPlaceIsReady, account == cloudCliAccount, account.stop == nil else { return }
+            payers.pick(account, modelId: modelId, from: (provider, modelId))
+          }
+          .fontWeight(.semibold)
+          .frame(minHeight: 44)
+          .layoutPriority(1)
+        }
+      }
+      .font(.footnote)
+    } else if let problem {
+      WorkPayerNote(
+        problem: problem,
+        onPick: { dismiss() },
+        onRetry: { Task { await payers.refresh(payerPlace, host: selectedMachineHost, using: syncService, force: true) } },
+        onSettings: { syncService.settingsPresented = true }
+      )
+    }
+  }
+
+  /// What the next start sends for its account or key.
+  var payerFields: WorkPayerFields {
+    payers.fields(
+      provider: provider, modelId: modelId, presetId: selectedPreset?.id, credentialId: cloudCredentialId,
+      cloudKeyVersion: selectedCloudKeyVersion, disableAutomaticApiKey: googleSignInForCloudChat
+    )
+  }
+
   var cloudCredentialId: String? {
-    let credential = workLaunchCredential(modelId, option: selectedModelOption, catalog: isCloudSelected ? cloudProviderEntry : nil)
-    return WorkCloudChatRoute.credential(
-      onCloud: isCloudTargetForSignIn, provider: provider, cli: sessionMode == .cli, modelCredential: credential,
-      accountId: selectedLaunchAccountId, choseKey: confirmedCloudKey == cloudKeyScope,
-      choseGoogle: confirmedGoogleSignIn == cloudSignInScope
+    payers.credentialId(
+      provider: provider, modelId: modelId, cli: sessionMode == .cli, onCloud: isCloudTargetForSignIn,
+      modelCredential: workLaunchCredential(modelId, option: selectedModelOption, catalog: isCloudSelected ? cloudProviderEntry : nil),
+      keyState: cloudKeyState
     )
   }
 
@@ -1124,31 +1232,21 @@ struct WorkNewChatScreen: View {
     isCloudSelected || syncService.isCloudFleetKey(selectedMachineKey ?? syncService.workspaceMachineKey)
   }
 
-  private var cloudKeyScope: [String] {
-    let version = cloudLaunches.accountSignIns?.launchKeyVersion(provider)?.value ?? ""
-    return cloudSignInScope + [version]
-  }
-
-  // Replacing a Gemini key revokes a one-time key choice. It must never
-  // change a draft the person explicitly chose to send with Google.
-  private var cloudSignInScope: [String] {
-    [AccountService.shared.identity?.userId ?? "", activeProjectId ?? "",
-     selectedMachineKey ?? syncService.workspaceMachineKey ?? "", selectedLaneId,
-     provider, modelId, String(describing: sessionMode), selectedPreset?.id ?? ""]
-  }
-
   private func useCloudKeyOnce() {
-    selectedLaunchAccountId = nil
-    keptLaunchAccount = nil
-    confirmedGoogleSignIn = nil
-    confirmedCloudKey = cloudKeyScope
+    payers.pickNativeKey(provider: provider, modelId: modelId, cli: sessionMode == .cli)
+  }
+
+  /// The plan's CLI, also when a key was chosen or is the default here.
+  private func switchToCloudCli() {
+    if draftPayer?.isKey == true { payers.pickAccount(provider, provider: provider, modelId: modelId) }
+    sessionMode = .cli
   }
 
   var cloudRoute: WorkCloudChatRoute {
     WorkCloudChatRoute.resolve(
       onCloud: isCloudTargetForSignIn, provider: provider, credentialId: cloudCredentialId,
-      presetId: selectedPreset?.id, keyState: cloudKeyState,
-      cli: sessionMode == .cli, accountId: selectedLaunchAccountId
+      presetId: selectedPreset?.id ?? draftPayer?.presetId, keyState: cloudKeyState,
+      cli: sessionMode == .cli, accountId: draftPayer?.accountId
     )
   }
 
@@ -1158,7 +1256,7 @@ struct WorkNewChatScreen: View {
     WorkCloudCliNoteView(
       provider: provider == "codex" ? "codex" : "claude",
       paused: cloudCliBlocked,
-      onSwitchToCli: { sessionMode = .cli },
+      onSwitchToCli: switchToCloudCli,
       onUseKey: cloudRoute == .chooseKey ? useCloudKeyOnce : nil,
       onRunLocallyAndCloud: {
         let choice = cloudPick.choice
@@ -1186,24 +1284,21 @@ struct WorkNewChatScreen: View {
   // account default must never bill a draft shown as using Google.
   var googleSignInForCloudChat: Bool {
     isCloudTargetForSignIn && sessionMode == .chat && provider == "antigravity" && cloudCredentialId == nil
-      && (confirmedGoogleSignIn == cloudSignInScope || cloudKeyState != .automatic)
   }
 
   private var cloudBillingNote: WorkCloudChatBillingNote? {
-    guard isCloudTargetForSignIn, sessionMode == .chat, selectedPreset == nil,
+    guard isCloudTargetForSignIn, sessionMode == .chat, selectedPreset == nil, draftPayer?.isApi != true,
           ["claude", "codex", "antigravity"].contains(provider) else { return nil }
     let google = provider == "antigravity"
     let usingKey = cloudCredentialId == "default"
-      || (selectedLaunchAccountId == nil && cloudKeyState == .automatic && !googleSignInForCloudChat)
     guard usingKey || (google && (cloudKeyState == .explicit || cloudKeyState == .automatic)) else { return nil }
     return WorkCloudChatBillingNote(
       provider: provider,
       keyPicked: usingKey,
       onUseKey: useCloudKeyOnce,
       onUsePlan: {
-        confirmedCloudKey = nil
-        if google { confirmedGoogleSignIn = cloudSignInScope }
-        else { sessionMode = .cli }
+        if google { payers.pickAccount("google", provider: provider, modelId: modelId) }
+        else { switchToCloudCli() }
       }
     )
   }
@@ -1252,7 +1347,8 @@ struct WorkNewChatScreen: View {
       sizeId: $cloudSizeId,
       sizePicked: $cloudSizePicked,
       cloudStore: cloudStore,
-      cloudLaunches: cloudLaunches
+      cloudLaunches: cloudLaunches,
+      onApiConnection: draftPayer?.isApi == true
     )
   }
 
@@ -1307,7 +1403,18 @@ struct WorkNewChatScreen: View {
 
   /// The place the pills show can take the chat now.
   var startPlaceIsReady: Bool {
-    openingPlace == nil && unreachedPlace == nil && !hasNoStartPlace
+    if let draft = cloudCliDraft {
+      guard let lane = selectedConcreteLane else { return false }
+      if draft.workspace {
+        let scope = workShellProjectScope(for: lane, projects: syncService.projects)
+        guard (scope.projectId ?? activeProjectId) == draft.checkoutId else { return false }
+      }
+      return selectedMachineKey == draft.routingKey && selectedLaneId == draft.laneId
+        && !isAutoCreateLane && !isCloudSelected
+        && selectedMachineHost?.providerAccountsConnected == true
+        && (draft.workspace ? syncService.canAskForLiveRequests() : machineFleet.isLive(draft.machineKey))
+    }
+    return openingPlace == nil && unreachedPlace == nil && !hasNoStartPlace
       && !(isCloudSelected && projectCloudRefusal != nil)
   }
 
@@ -1326,7 +1433,7 @@ struct WorkNewChatScreen: View {
     let pick = cloudPick
     if let refusal = cloudStore.startRefusal(pick.startSize) { return (refusal, true) }
     if let refusal = pick.sendRefusal { return (refusal, true) }
-    if cloudLaunches.catalog != nil, cloudProviderEntry?.models.contains(where: { $0.id == modelId }) != true {
+    if draftPayer?.isApi != true, cloudLaunches.catalog != nil, cloudProviderEntry?.models.contains(where: { $0.id == modelId }) != true {
       return ("Pick a model \(Brand.cloudName) runs.", false)
     }
     if let line = cloudStore.account.flatMap(cloudSmallStillRunsLine) { return (line, true) }
@@ -1337,6 +1444,9 @@ struct WorkNewChatScreen: View {
   /// for its one lane: its main checkout is only the clone that lane came
   /// from, so it is left out (the desktop's rule, `crossMachineLanes.ts`).
   var visibleLanes: [LaneSummary] {
+    if let cloudCliDraft {
+      return cloudCliDraft.currentLane(sync: syncService, lanes: lanes).map { [$0] } ?? []
+    }
     guard copyFirst == nil else { return [] }
     guard selectedMachineKey == nil else { return remoteLanes }
     return workspaceIsCloudComputer ? lanes.filter { $0.laneType != "primary" } : lanes
@@ -1369,6 +1479,10 @@ struct WorkNewChatScreen: View {
   }
 
   private var selectedMachineOption: WorkNewChatMachineOption {
+    if let draft = cloudCliDraft {
+      return WorkNewChatMachineOption(machineKey: draft.routingKey, name: Brand.cloudName, symbol: "cloud",
+                                      isLive: selectedMachineHost?.providerAccountsConnected == true)
+    }
     let options = machineOptions
     return options.first { $0.machineKey == selectedMachineKey } ?? options[0]
   }
@@ -1376,7 +1490,12 @@ struct WorkNewChatScreen: View {
   /// The chosen machine's checkout of the open repository (nil uses the open checkout):
   /// the one that holds the picked lane, else the main one.
   var selectedRemoteRepo: WorkRemoteMachineRepo? {
-    selectedMachineKey.flatMap(remoteRepo(machineKey:))
+    if let draft = cloudCliDraft {
+      guard !draft.workspace, let repo = syncService.remoteLaneRepo(laneId: draft.laneId),
+            repo.machineKey == draft.machineKey, repo.projectId == draft.checkoutId else { return nil }
+      return repo
+    }
+    return selectedMachineKey.flatMap(remoteRepo(machineKey:))
   }
 
   private func remoteRepo(machineKey: String) -> WorkRemoteMachineRepo? {
@@ -1514,7 +1633,7 @@ struct WorkNewChatScreen: View {
           }
         }
 
-        launchSelectionRow
+        if cloudCliDraft == nil { launchSelectionRow }
 
         if let errorMessage {
           Text(errorMessage)
@@ -1540,7 +1659,7 @@ struct WorkNewChatScreen: View {
         }
 
         VStack(spacing: 0) {
-          if let upgrade = shownModelUpgrade {
+          if cloudCliDraft == nil, let upgrade = shownModelUpgrade {
             // A tab on the prompt box, inset from its sides.
             WorkModelUpgradeStrip(
               upgrade: upgrade,
@@ -1556,10 +1675,21 @@ struct WorkNewChatScreen: View {
             .padding(.horizontal, 26)
             .transition(.opacity)
           }
-          if let issue = cloudRoute.issue {
+          if cloudCliDraft != nil {
+            cloudCliLogin
+              .padding(.horizontal, 22)
+          } else if let problem = payerProblem, problem.fix != .wait || !cloudCliBlocked {
+            WorkPayerNote(
+              problem: problem,
+              onPick: { modelPickerPresented = true },
+              onRetry: { Task { await payers.refresh(payerPlace, host: selectedMachineHost, using: syncService, force: true) } },
+              onSettings: { syncService.settingsPresented = true }
+            )
+            .padding(.horizontal, 22)
+          } else if let issue = cloudRoute.issue {
             WorkCloudKeyIssue(
               message: issue, onSwitchModel: { modelPickerPresented = true },
-              onSwitchToCli: provider == "claude" || provider == "codex" ? { sessionMode = .cli } : nil
+              onSwitchToCli: provider == "claude" || provider == "codex" ? switchToCloudCli : nil
             ) {
               cloudLaunches.signInsMayHaveChanged()
               Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
@@ -1614,7 +1744,7 @@ struct WorkNewChatScreen: View {
       selection: startChoice,
       leadAvailable: leadStartAvailable,
       busy: isSending,
-      disabled: isSending || shellLaunchBusy,
+      disabled: cloudCliDraft != nil || isSending || shellLaunchBusy,
       onSelect: pickStart
     ))
     // First: the page a fold or an unfold just built again keeps its picks.
@@ -1638,7 +1768,7 @@ struct WorkNewChatScreen: View {
     .onAppear {
       // A sign-in or key may have changed since the last read: DAEX Cloud's next load reads them again.
       cloudLaunches.signInsMayHaveChanged()
-      // No computer of the person's own serves this project: start on ADE Cloud.
+      guard cloudCliDraft == nil else { return }
       if selectDefaultMachine() {
         // Keep the selected lane when opening from a Cloud checkout.
         if workspaceIsCloudComputer, let preferredLaneId, let key = syncService.workspaceMachineKey {
@@ -1671,17 +1801,20 @@ struct WorkNewChatScreen: View {
       // Persist the full selection without deriving one setting from another.
       // A free model ADE picked is not the person's choice: never remember it,
       // also after a change to another setting such as the access mode.
-      guard !isOnFreeDefault else { return }
+      // Nor is a saved API connection's model: its id means nothing without its key.
+      guard cloudCliDraft == nil, !isOnFreeDefault, draftPayer?.isApi != true else { return }
       WorkComposerPreferences.save(newValue)
     }
+    .modifier(WorkPayerSync(
+      payers: payers, place: payerPlace, host: selectedMachineHost, sync: syncService,
+      provider: provider, modelId: modelId, cli: sessionMode == .cli, projectId: activeProjectId,
+      holds: cloudCliDraft != nil || isSending || selectedPreset != nil || isOnFreeDefault,
+      onModel: showPayerModel(provider:modelId:),
+      onDefaultsKnown: { if !modelPickedByPerson { checkModelOnMachine() } }
+    ))
     // A machine with nothing signed in starts the chat on a free model.
-    .task(id: freeDefaultTaskKey) { await applyFreeDefaultIfNeeded() }
-    .onChange(of: cloudKeyScope) { _, _ in confirmedCloudKey = nil }
-    .onChange(of: cloudSignInScope) { _, _ in confirmedGoogleSignIn = nil }
-    .onChange(of: selectedLaunchAccountId) { _, account in
-      if account != nil { confirmedCloudKey = nil }
-    }
-    .task(id: cloudKeyScope) {
+    .task(id: freeDefaultTaskKey) { if cloudCliDraft == nil { await applyFreeDefaultIfNeeded() } }
+    .task(id: [provider, payerPlace.machineKey ?? ""]) {
       if isCloudTargetForSignIn, ["claude", "codex", "antigravity"].contains(provider) {
         await cloudLaunches.loadCatalogIfNeeded(using: syncService)
       }
@@ -1707,13 +1840,6 @@ struct WorkNewChatScreen: View {
         if case .github = issue { return true }
         return false
       }
-    }
-    .onChange(of: launchAccountProvider) { _, _ in
-      // An id belongs to one provider. The read failure path may keep a valid
-      // same-provider pick, but a provider switch must never forward the old id
-      // (the host would treat it as an explicit choice and skip Smart balance).
-      selectedLaunchAccountId = nil
-      adoptKeptLaunchAccount()
     }
     .task { await applyHostLaunchDefaults() }
     // "A newer version is out" for the composer's model on the chosen machine.
@@ -1750,7 +1876,7 @@ struct WorkNewChatScreen: View {
         isBusy: false,
         onSelectPreset: { preset in
           modelPickedByPerson = true
-          keptLaunchAccount = nil
+          payers.pick(nil, modelId: preset.model, from: (provider, modelId))
           freeDefaultSelection = nil
           selectedPreset = preset
           selectedModelOption = nil
@@ -1777,13 +1903,13 @@ struct WorkNewChatScreen: View {
         freeModelsMachine: selectedMachineHost.map { WorkFreeModelsMachine.host($0) } ?? .unreachable,
         // So is the main list: another computer's models, never the open one's.
         catalogMachine: pickerCatalogMachine,
+        payers: payers,
         onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
           modelPickedByPerson = true
-          keptLaunchAccount = nil
           // An older version picked by hand turns its newer-version pair down.
           // The picker also reports effort and Fast changes on the current
           // model; those are not a pick and decline nothing.
-          if option.id != modelId
+          if !option.isDirectConnectionModel, option.id != modelId
             || ((pickedReasoning ?? "") == reasoningEffort && pickedFastMode == codexFastMode) {
             noteModelHandPicked(option.id)
           }
@@ -1791,9 +1917,12 @@ struct WorkNewChatScreen: View {
           selectedPreset = nil
           selectedModelOption = option
           modelId = option.id
-          provider = sessionMode == .chat
-            ? workNormalizedChatProvider(runtimeProvider)
-            : workResolveCliProvider(for: option.id, provider: runtimeProvider) ?? runtimeProvider
+          provider = option.isDirectConnectionModel
+            // The model id is the connection's own: only its agent is known.
+            ? runtimeProvider
+            : sessionMode == .chat
+              ? workNormalizedChatProvider(runtimeProvider)
+              : workResolveCliProvider(for: option.id, provider: runtimeProvider) ?? runtimeProvider
           let nextReasoning = pickedReasoning ?? ""
           if nextReasoning != reasoningEffort { reasoningEffort = nextReasoning }
           if pickedFastMode != codexFastMode { codexFastMode = pickedFastMode }
@@ -1820,6 +1949,7 @@ struct WorkNewChatScreen: View {
   /// connection to another machine. Nil for ADE Cloud and for a machine the
   /// phone has no connection to.
   private var selectedMachineHost: ProviderAccountsHost? {
+    if let draft = cloudCliDraft, draft.currentLane(sync: syncService, lanes: lanes) == nil { return nil }
     guard !isCloudSelected else { return nil }
     guard let selectedMachineKey else { return syncService }
     return machineFleet.connection(for: selectedMachineKey)
@@ -1853,7 +1983,13 @@ struct WorkNewChatScreen: View {
     let generation = host.map { freeModelsStore.generation(for: $0) } ?? 0
     // DAEX Cloud: the account's answer arriving (sign-ins, the model list) runs it again.
     let cloud = isCloudSelected ? (cloudFreeDefaultModelId ?? "-") : ""
-    return "\(machine)|\(phase)|\(link)|\(sessionMode)|\(generation)|\(isSending)|\(cloud)"
+    return "\(machine)|\(phase)|\(link)|\(sessionMode)|\(generation)|\(isSending)|\(cloud)|\(keyOutranksFree)"
+  }
+
+  /// The person's own default for new chats is an API key: it needs no
+  /// sign-in, so a computer without one gives no reason for a free model.
+  private var keyOutranksFree: Bool {
+    payers.paidDefault(provider: isOnFreeDefault ? openingSelection.provider : provider, at: payerPlace)
   }
 
   /// DAEX Cloud's free default for a new chat (`NewChatCloudPick.freeDefaultModelId`), while DAEX Cloud is picked.
@@ -1868,6 +2004,11 @@ struct WorkNewChatScreen: View {
   /// free model ADE chose for another machine.
   @MainActor
   private func applyFreeDefaultIfNeeded() async {
+    guard !keyOutranksFree else {
+      freeDefaultModelId = nil
+      revertFreeDefaultUnlessBusy()
+      return
+    }
     guard let host = selectedMachineHost else {
       freeModelsStatus = nil
       freeDefaultModelId = nil
@@ -1917,7 +2058,8 @@ struct WorkNewChatScreen: View {
     guard !adsOffHere else { return false }
     return NewChatCloudPick.takesFreeDefault(
       pick, modelId: modelId, onFreeDefault: isOnFreeDefault, pickedByPerson: modelPickedByPerson,
-      hasHarness: selectedPreset != nil, busy: isSending, sessionMode: sessionMode
+      hasHarness: selectedPreset != nil || payers.payer?.byPerson == true || draftPayer.map { !$0.isAccount } == true,
+      busy: isSending, sessionMode: sessionMode
     )
   }
 
@@ -1941,7 +2083,7 @@ struct WorkNewChatScreen: View {
   /// The suggestion while the composer is still on the older version, read
   /// from the list of the machine and mode it launches on now.
   private var shownModelUpgrade: WorkModelUpgrade? {
-    guard let modelUpgrade, modelUpgrade.fromModelId == modelId, selectedPreset == nil,
+    guard let modelUpgrade, modelUpgrade.fromModelId == modelId, selectedPreset == nil, draftPayer?.isApi != true,
           modelUpgradeReadScope == modelUpgradeScope else { return nil }
     return modelUpgrade
   }
@@ -1953,7 +2095,7 @@ struct WorkNewChatScreen: View {
   private func refreshModelUpgrade() async {
     let from = modelId
     let scope = modelUpgradeScope
-    guard selectedPreset == nil, workModelNewerVersionName(from) != nil else {
+    guard selectedPreset == nil, draftPayer?.isApi != true, workModelNewerVersionName(from) != nil else {
       modelUpgrade = nil
       return
     }
@@ -2096,6 +2238,23 @@ struct WorkNewChatScreen: View {
     }
   }
 
+  /// The model a saved API connection brings, or the one to go back to.
+  private func showPayerModel(provider next: String, modelId nextModel: String) {
+    selectedModelOption = nil
+    provider = next
+    modelId = nextModel
+    reasoningEffort = ""
+    codexFastMode = false
+    machineModelHint = nil
+  }
+
+  /// Settings' default is read again for the next computer. A choice of the
+  /// person stays, and says so when it can't be used there.
+  private func dropDefaultPayer() {
+    guard payers.payer?.byPerson == false, let base = payers.clear() else { return }
+    showPayerModel(provider: base.provider, modelId: base.modelId)
+  }
+
   private func applyFreeModelSelection(_ selection: WorkComposerPreferences.Selection) {
     selectedModelOption = nil
     provider = selection.provider
@@ -2149,6 +2308,7 @@ struct WorkNewChatScreen: View {
     // A launch in progress keeps the model it started with.
     guard !isSending else { return }
     modelPickedByPerson = true
+    payers.pick(nil, modelId: id, from: (provider, modelId))
     freeDefaultSelection = nil
     selectedPreset = nil
     applyFreeModelSelection(freeModelSelection(id))
@@ -2202,11 +2362,17 @@ struct WorkNewChatScreen: View {
           lane: isAutoCreateLane ? "New lane" : selectedConcreteLane?.displayName ?? (remoteLanesLoading ? "\u{2026}" : "Select lane")
         ),
         runOn: runOnPill,
-        disabled: isSending || openingPlace != nil,
+        disabled: cloudCliDraft != nil || isSending || openingPlace != nil,
         onPlace: { openSheet($placePresented) },
         onRunOn: { openSheet($runOnPresented) }
       )
-      if let unreachedPlace {
+      if cloudCliDraft != nil {
+        Text("Separate CLI. History and draft stay in chat.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 12)
+      } else if let unreachedPlace {
         unreachedNote(unreachedPlace)
       } else if let machineModelHint {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -2291,7 +2457,10 @@ struct WorkNewChatScreen: View {
       fastModeAllowed: fastModeAllowed,
       opening: openingPlace,
       unreached: unreachedPlace,
-      launchAccount: launchAccountPick,
+      payer: payers.payer,
+      selection: composerSelection,
+      mode: sessionMode,
+      leftDefaultPayer: payers.leftDefault,
       copyFirst: copyFirst,
       copySheet: copySheet
     )
@@ -2299,6 +2468,11 @@ struct WorkNewChatScreen: View {
 
   /// Puts back what the page showed before the pose changed.
   private func restore(_ kept: WorkNewChatPoseCarry.Picks) {
+    if cloudCliDraft != nil {
+      payers.restore(kept.payer, leftDefault: kept.leftDefaultPayer)
+      if firstMessage.text.isEmpty { firstMessage.text = kept.text }
+      return
+    }
     picksLead = kept.picksLead
     if kept.machineKey == ADECloudMachine.id {
       selectMachine(workNewChatCloudOption())
@@ -2311,8 +2485,11 @@ struct WorkNewChatScreen: View {
     unreachedPlace = kept.unreached
     copyFirst = kept.copyFirst
     copySheet = kept.copySheet
-    keptLaunchAccount = kept.launchAccount
-    adoptKeptLaunchAccount()
+    payers.restore(kept.payer, leftDefault: kept.leftDefaultPayer)
+    // Never saved as the last model, so this copy of the page did not open on it.
+    if let payer = kept.payer, payer.isApi {
+      showPayerModel(provider: payer.harness.rawValue, modelId: kept.selection.modelId)
+    }
     // The copy of the page before this one began this open: follow the same one.
     if let target = kept.opening, let open = WorkNewChatPoseCarry.shared.openTask, open.target == target {
       follow(open.task, to: target)
@@ -2366,10 +2543,9 @@ struct WorkNewChatScreen: View {
     }
     if selectedMachineKey != option.machineKey { selectedModelOption = nil }
     selectedMachineKey = option.machineKey
-    // The account id and issue links name things on the previous machine;
-    // neither may ride along to the next launch.
-    selectedLaunchAccountId = nil
-    keptLaunchAccount = nil
+    // Issue links name things on the previous machine; they may not ride
+    // along to the next launch.
+    dropDefaultPayer()
     launchIssues.removeAll()
     launchAccountState.clear()
     let keepsAutoCreate = isAutoCreateLane
@@ -2404,7 +2580,8 @@ struct WorkNewChatScreen: View {
   /// Keeps the model on one ADE Cloud runs: the last cloud pick, else the
   /// catalog's default.
   private func pickCloudModelIfNeeded() {
-    guard isCloudSelected, cloudProviderEntry?.models.contains(where: { $0.id == modelId }) != true,
+    guard isCloudSelected, !payers.keepsModel(provider: provider, modelId: modelId, at: payerPlace),
+          cloudProviderEntry?.models.contains(where: { $0.id == modelId }) != true,
           let pick = cloudLaunches.defaultModel(cli: sessionMode == .cli) else { return }
     provider = pick.provider
     modelId = pick.modelId
@@ -2531,7 +2708,7 @@ struct WorkNewChatScreen: View {
   /// real accounts. A Custom harness names its own sign-in, so it has no account
   /// to pick.
   private var launchAccountProvider: ProviderAccountProvider? {
-    guard selectedPreset == nil else { return nil }
+    guard selectedPreset == nil, draftPayer?.isApi != true else { return nil }
     guard let cliProvider = workResolveCliProvider(for: modelId, provider: provider) else { return nil }
     return ProviderAccountProvider(rawValue: cliProvider.lowercased())
   }
@@ -2543,28 +2720,8 @@ struct WorkNewChatScreen: View {
     launchAccountState.choices
   }
 
-  private var selectedLaunchAccount: ProviderAccount? {
-    guard let selectedLaunchAccountId else { return nil }
-    return launchAccountChoices.first { $0.id == selectedLaunchAccountId }
-  }
-
-  /// The computer an account pick belongs to, by its own key: "the open one"
-  /// can be another computer after a fold.
-  private var launchAccountMachineKey: String? { selectedMachineKey ?? syncService.workspaceMachineKey }
-
-  /// The account pick with the provider and the computer it was made for.
-  private var launchAccountPick: WorkNewChatPoseCarry.LaunchAccount? {
-    guard let selectedLaunchAccountId, let provider = launchAccountProvider else { return keptLaunchAccount }
-    return .init(id: selectedLaunchAccountId, provider: provider.rawValue, machineKey: launchAccountMachineKey)
-  }
-
-  /// Puts the pick of the page before the fold back, once this copy runs the
-  /// same provider on the same computer.
-  private func adoptKeptLaunchAccount() {
-    guard let kept = keptLaunchAccount, kept.provider == launchAccountProvider?.rawValue,
-          kept.machineKey == launchAccountMachineKey else { return }
-    selectedLaunchAccountId = kept.id
-    keptLaunchAccount = nil
+  private var hasSavedDefault: Bool {
+    ConnectionHarness(rawValue: provider).flatMap { payers.harness($0, cli: sessionMode == .cli)?.defaultSelection } != nil
   }
 
   private var launchAccountsScope: String {
@@ -2605,7 +2762,7 @@ struct WorkNewChatScreen: View {
   /// accounts any launch can switch to.
   @MainActor
   private func loadLaunchAccounts() async {
-    let machineKey = launchAccountMachineKey
+    let machineKey = payerPlace.machineKey
     let answered = await launchAccountState.load(
       provider: launchAccountProvider,
       machineKey: selectedMachineKey,
@@ -2614,14 +2771,12 @@ struct WorkNewChatScreen: View {
     )
     // A read that failed, was cancelled or belongs to another provider or
     // computer says nothing about the pick.
-    guard answered, machineKey == launchAccountMachineKey,
-          launchAccountState.loadedScope == launchAccountsScope else { return }
-    // A pick that is no longer a choice (signed out, or now the only working
-    // login, which is the machine default) is dropped, so the Account row and
-    // pill always name what the launch sends.
-    if let selectedLaunchAccountId,
-       !launchAccountChoices.contains(where: { $0.id == selectedLaunchAccountId }) {
-      self.selectedLaunchAccountId = nil
+    guard answered, machineKey == payerPlace.machineKey, launchAccountState.loadedScope == launchAccountsScope else { return }
+    // Signed out of the account, only this read knows the choices: a pick that
+    // is no longer one is dropped, so the pill names what the launch sends.
+    if payerPlace.signedIn == false, let picked = draftPayer?.accountId,
+       !launchAccountChoices.contains(where: { $0.id == picked }) {
+      payers.clear()
     }
   }
 
@@ -2666,19 +2821,13 @@ struct WorkNewChatScreen: View {
   /// a pill; the controls themselves live in the composer's ⋯ menu.
   @ViewBuilder
   private var launchSelectionRow: some View {
-    if selectedLaunchAccount != nil || !launchIssues.isEmpty {
+    let payer = selectedPreset == nil
+      ? payers.shown(provider: provider, modelId: modelId, cli: sessionMode == .cli) : nil
+    if payer != nil || !launchIssues.isEmpty {
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 8) {
-          if let account = selectedLaunchAccount {
-            Button {
-              selectedLaunchAccountId = nil
-            } label: {
-              launchOptionPill(systemImage: "person.crop.circle", title: account.displayName(masked: streamerMode))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Account: \(account.displayName(masked: streamerMode))")
-            .accessibilityHint("Removes the pick; the machine's default account is used.")
-            .accessibilityIdentifier("Work.NewChat.Account")
+          if let payer {
+            WorkPayerPill(label: payer.label, isAccount: draftPayer?.isAccount == true) { modelPickerPresented = true }
           }
           ForEach(launchIssues) { issue in
             Button {
@@ -2706,12 +2855,13 @@ struct WorkNewChatScreen: View {
       Section {
         ADEMenu {
           Button {
-            selectedLaunchAccountId = nil
+            // Settings' default for new chats comes back by itself, if there is one.
+            payers.clear()
           } label: {
             launchMenuRow(
-              "Machine default",
-              subtitle: "Picked by the machine",
-              checked: selectedLaunchAccountId == nil
+              hasSavedDefault ? "Your default" : "Machine default",
+              subtitle: hasSavedDefault ? "From Settings" : "Picked by the machine",
+              checked: draftPayer?.byPerson != true
             )
           }
           Section {
@@ -2729,9 +2879,9 @@ struct WorkNewChatScreen: View {
             } else {
               ForEach(accounts) { account in
                 Button {
-                  selectedLaunchAccountId = account.id
+                  payers.pickAccount(account.id, provider: provider, modelId: modelId)
                 } label: {
-                  launchAccountMenuRow(account, checked: selectedLaunchAccount?.id == account.id)
+                  launchAccountMenuRow(account, checked: draftPayer?.byPerson == true && draftPayer?.accountId == account.id)
                 }
               }
             }
@@ -2739,7 +2889,7 @@ struct WorkNewChatScreen: View {
         } label: {
           Label {
             Text("Account")
-            Text(selectedLaunchAccount?.displayName(masked: streamerMode) ?? "Machine default")
+            Text(payers.shown(provider: provider, modelId: modelId, cli: sessionMode == .cli)?.label ?? "Machine default")
           } icon: {
             Image(systemName: "person.crop.circle")
           }
@@ -2814,6 +2964,7 @@ struct WorkNewChatScreen: View {
     guard selectedMachineKey == nil,
           selectedPreset == nil,
           selectedModelOption == nil,
+          payers.payer?.byPerson != true,
           let restoredPresetId else { return }
     self.restoredPresetId = nil
     guard let preset = harnessPresets.first(where: { $0.id == restoredPresetId && $0.bound }) else { return }
@@ -2829,9 +2980,14 @@ struct WorkNewChatScreen: View {
   /// machine has none for the model's provider, pick its first provider's
   /// default model and say so.
   private func checkModelOnMachine() {
+    guard cloudCliDraft == nil else { return }
     machineModelHint = nil
     // A free model needs no account: it runs in the machine's OpenCode.
     if workIsFreeModel(modelId) { return }
+    // The account's defaults say whether an API key runs this model: read them
+    // first. `WorkPayerSync` checks again when they are here.
+    let place = payerPlace
+    guard payers.defaultsKnown(at: place) || modelId.isEmpty, !payers.keepsModel(provider: provider, modelId: modelId, at: place) else { return }
     let machineName = selectedMachineOption.name
     let mode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
     switch workNewChatModelCheck(
@@ -2908,6 +3064,7 @@ struct WorkNewChatScreen: View {
 
   /// Another project is open under the page: what it read for the last one goes.
   private func projectChanged() {
+    guard cloudCliDraft == nil else { return }
     newLaneStartDetail = nil
     newLaneStartScope = nil
     if placePresented { loadNewLaneStartDetailIfNeeded() }
@@ -3087,6 +3244,7 @@ struct WorkNewChatScreen: View {
 
   /// The new copy is open: the message that waited for it goes there.
   private func sendAfterCopy(_ target: WorkNewChatOpenTarget) {
+    guard cloudCliDraft == nil else { return }
     let carry = WorkNewChatPoseCarry.shared
     guard let waiting = carry.copiedSend, carry.layoutId == layoutId else { return }
     carry.copiedSend = nil
@@ -3126,8 +3284,7 @@ struct WorkNewChatScreen: View {
     copyFirst = nil
     clearRemoteLanes()
     selectedLaneId = workAutoCreateLaneSentinelId
-    selectedLaunchAccountId = nil
-    keptLaunchAccount = nil
+    dropDefaultPayer()
     launchIssues.removeAll()
     launchAccountState.clear()
   }
@@ -3436,6 +3593,12 @@ struct WorkNewChatScreen: View {
   private var composerBar: some View {
     WorkNewChatComposerBar(
       firstMessage: firstMessage,
+      pendingSubmission: pendingSubmission,
+      draftKey: cloudCliDraft?.draftKey ?? WorkComposerDraftStore.workNewChatKey,
+      mentionDestination: WorkMentionDestination(
+        place: payerPlace, host: selectedMachineHost, cloudCatalog: isCloudSelected ? cloudLaunches.catalog : nil
+      ),
+      mentionPayers: payers,
       draftScopeProjectId: activeProjectId,
       draftScopeProjectRootPath: activeProjectRootPath,
       sessionMode: sessionMode,
@@ -3447,7 +3610,7 @@ struct WorkNewChatScreen: View {
       busy: isSending,
       // Send stays off while ADE Cloud can't take this start (the web's rule).
       cloudClaudePaused: cloudCliBlocked,
-      canStart: !cloudCliBlocked && !isSending && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
+      canStart: !cloudCliBlocked && payerProblem == nil && !isSending && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
       attachmentsAvailable: attachmentsAvailable,
       canUploadAttachments: canUploadAttachments,
       runtimeMode: $runtimeMode,
@@ -3455,10 +3618,8 @@ struct WorkNewChatScreen: View {
       codexFastMode: $codexFastMode,
       fastModeAllowed: isCloudSelected ? cloudModelRunsFast : fastModeAllowed,
       composerFocused: $composerFocused,
-      onOpenModelPicker: {
-        modelPickerPresented = true
-      },
-      launchMenu: AnyView(launchOptionsMenu),
+      onOpenModelPicker: cloudCliDraft == nil ? { modelPickerPresented = true } : nil,
+      launchMenu: cloudCliDraft == nil ? AnyView(launchOptionsMenu) : nil,
       resumeSend: resumeSend,
       onResumeBlocked: noteCopiedWithoutSend,
       sendAfterAdsOn: sendAfterAdsOn,
@@ -3475,6 +3636,10 @@ struct WorkNewChatScreen: View {
   @MainActor
   private func send(text: String, attachments: [WorkChatInputAttachment]) -> Bool {
     errorMessage = nil
+    if cloudCliDraft != nil, let problem = payerProblem {
+      errorMessage = problem.message
+      return false
+    }
     if let copyFirst {
       copySheet = copyFirst
       return false
@@ -3485,8 +3650,8 @@ struct WorkNewChatScreen: View {
     Task {
       guard let submission = pendingSubmission.submission(id) else { return }
       if await submit(submission) {
-        confirmedCloudKey = nil
-        confirmedGoogleSignIn = nil
+        // The choice was for this chat only.
+        if let base = payers.clear() { showPayerModel(provider: base.provider, modelId: base.modelId) }
         pendingSubmission.accept(id)
       } else {
         pendingSubmission.fail(id, message: errorMessage)
@@ -3511,7 +3676,7 @@ struct WorkNewChatScreen: View {
   }
 
   private func prettyNewChatModelName(_ model: String) -> String {
-    let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmed = workConnectionModelName(model.trimmingCharacters(in: .whitespacesAndNewlines))
     guard !trimmed.isEmpty else { return "Model" }
     // The live host catalog names the model the same way the desktop picker
     // does ("DeepSeek V4.1 Flash"). Only when it has never been seen does the
@@ -3603,6 +3768,10 @@ struct WorkNewChatScreen: View {
 private struct WorkNewChatComposerBar: View {
   /// The first message (the start screen keeps it for the model picker's actions).
   @ObservedObject var firstMessage: WorkNewChatFirstMessage
+  @ObservedObject var pendingSubmission: WorkPendingSubmissionStore
+  let draftKey: String
+  let mentionDestination: WorkMentionDestination
+  let mentionPayers: WorkPayerModel
   /// The project the drafts this composer opens belong to, so a draft listed
   /// or scheduled here targets the project the user is looking at.
   let draftScopeProjectId: String?
@@ -3629,7 +3798,7 @@ private struct WorkNewChatComposerBar: View {
   let fastModeAllowed: Bool
   /// Owned by the screen so a pill's sheet can park and restore keyboard focus.
   @Binding var composerFocused: Bool
-  let onOpenModelPicker: () -> Void
+  let onOpenModelPicker: (() -> Void)?
   /// Launch options the ⋯ menu draws (account, issue context), owned by the
   /// screen so the picks survive the composer's own state.
   var launchMenu: AnyView? = nil
@@ -3644,7 +3813,6 @@ private struct WorkNewChatComposerBar: View {
   /// Takes back a message whose start failed, joined with what is typed here.
   let onTakeFailed: @MainActor (WorkComposerDraftStore.ComposerContent) -> WorkComposerDraftStore.ComposerContent?
 
-  @ObservedObject private var pendingSubmission = WorkNewChatPendingSubmission.shared
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   private var draft: String {
@@ -3700,12 +3868,15 @@ private struct WorkNewChatComposerBar: View {
 
   var body: some View {
     VStack(spacing: 6) {
-      if cloudSuggestions.isVisible {
+      if cloudSuggestions.isVisible || cloudSuggestions.editingSegment != nil {
         WorkComposerSuggestionStrip(controller: cloudSuggestions)
           .frame(maxHeight: 204)
           .padding(.horizontal, 10)
       }
       messageField
+    }
+    .onChange(of: mentionDestination, initial: true) { _, next in
+      cloudSuggestions.bindModels(to: next, using: syncService, payers: mentionPayers, offersCloudTargets: true)
     }
   }
 
@@ -3770,8 +3941,8 @@ private struct WorkNewChatComposerBar: View {
       attachments: $attachments,
       onDismiss: { composerFocused = true }
     )
-    .workPersistedDraft($firstMessage.text, key: WorkComposerDraftStore.workNewChatKey)
-    .workPersistedDraftAttachments($attachments, key: WorkComposerDraftStore.workNewChatKey)
+    .workPersistedDraft($firstMessage.text, key: draftKey)
+    .workPersistedDraftAttachments($attachments, key: draftKey)
     // A start that failed, here or in the copy of the page before this one.
     .onChange(of: pendingSubmission.failedSubmissionId, initial: true) { _, failed in
       if failed != nil { takeFailedSubmission() }
@@ -3985,10 +4156,111 @@ final class WorkNewChatPageLifetime: ObservableObject {
   }
 }
 
+/// A separate, empty CLI on an existing Cloud checkout. A new Cloud
+/// computer (or a new lane on one) is never a substitute for this target.
+struct WorkCloudCliDraft: Hashable {
+  let provider: String
+  let modelId: String
+  let instanceId: String?
+  let machineKey: String
+  let laneId: String
+  let checkoutId: String
+  let workspace: Bool
+  let accountProjectId: String
+  let userId: String
+  let sessionId: String
+
+  var routingKey: String? { workspace ? nil : machineKey }
+
+  @MainActor
+  init?(provider: String, modelId: String, instanceId: String?, sessionId: String,
+        machineKey: String, laneId: String, sync: SyncService) {
+    guard provider == "claude" || provider == "codex",
+          nonEmptyTrimmed(modelId) == modelId, nonEmptyTrimmed(instanceId) == instanceId,
+          nonEmptyTrimmed(sessionId) == sessionId, nonEmptyTrimmed(machineKey) == machineKey,
+          workResolveCliProvider(for: modelId, provider: provider) == provider,
+          workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: .cli),
+          sync.isCloudFleetKey(machineKey), machineKey != ADECloudMachine.id,
+          let user = AccountService.shared.identity?.userId,
+          let project = sync.activeAccountProjectForCloud,
+          let lane = Self.lane(laneId, on: machineKey) else { return nil }
+
+    let workspace = machineKey == sync.workspaceMachineKey
+    if workspace {
+      guard let id = sync.activeProjectId, lane.checkoutProjectId == nil || lane.checkoutProjectId == id else { return nil }
+      checkoutId = id
+      self.laneId = lane.laneId
+    } else {
+      let routed = workRemoteLaneId(machineKey: machineKey, laneId: lane.laneId, checkoutProjectId: lane.checkoutProjectId)
+      guard let repo = sync.remoteLaneRepo(laneId: routed), repo.machineKey == machineKey,
+            lane.checkoutProjectId == nil || lane.checkoutProjectId == repo.projectId,
+            repo.lanes.contains(where: { $0.id == lane.laneId }) else { return nil }
+      checkoutId = repo.projectId
+      self.laneId = routed
+    }
+    self.workspace = workspace
+    self.machineKey = machineKey
+    self.provider = provider
+    self.modelId = modelId
+    self.instanceId = instanceId
+    self.userId = user
+    self.sessionId = sessionId
+    accountProjectId = project.id
+  }
+
+  static func lane(_ id: String, on machineKey: String) -> WorkRemoteLaneRef? {
+    let lane = workParseRemoteLaneId(id) ?? WorkRemoteLaneRef(machineKey: machineKey, laneId: id)
+    guard lane.machineKey == machineKey, nonEmptyTrimmed(lane.laneId) == lane.laneId,
+          !isWorkRemoteLaneId(lane.laneId), lane.laneId != "saved-chats",
+          lane.laneId != workAutoCreateLaneSentinelId else { return nil }
+    return lane
+  }
+
+  @MainActor
+  func currentLane(sync: SyncService, lanes: [LaneSummary]) -> LaneSummary? {
+    guard AccountService.shared.identity?.userId == userId,
+          sync.activeAccountProjectForCloud?.id == accountProjectId, sync.isCloudFleetKey(machineKey),
+          sync.cloudServerInstance(fleetKey: machineKey)?.isGone == false,
+          workspace == (sync.workspaceMachineKey == machineKey) else { return nil }
+    if workspace {
+      guard sync.activeProjectId == checkoutId else { return nil }
+      return lanes.first { $0.id == laneId }
+    }
+    guard let repo = sync.remoteLaneRepo(laneId: laneId), repo.machineKey == machineKey, repo.projectId == checkoutId,
+          let raw = workParseRemoteLaneId(laneId)?.laneId, let lane = repo.lanes.first(where: { $0.id == raw }) else { return nil }
+    var result = lane.asLaneSummary()
+    result.id = laneId
+    return result
+  }
+
+  // The ordinary New Chat draft and its in-flight send belong to a different composer.
+  var draftKey: String {
+    let parts = [userId, accountProjectId, machineKey, checkoutId, laneId, sessionId, provider, modelId, instanceId ?? ""]
+    return "work-cloud-cli-" + parts.map { "\($0.utf8.count)-\($0)" }.joined()
+  }
+
+  /// A fold can build a second copy during the first one's Send.
+  @MainActor private static let pending = NSMapTable<NSString, WorkPendingSubmissionStore>.strongToWeakObjects()
+
+  @MainActor
+  func submissionStore() -> WorkPendingSubmissionStore {
+    let key = draftKey as NSString
+    if let existing = Self.pending.object(forKey: key) { return existing }
+    let store = WorkPendingSubmissionStore(heldKey: draftKey + "-sending", draftKey: draftKey)
+    Self.pending.setObject(store, forKey: key)
+    return store
+  }
+}
+
+extension EnvironmentValues {
+  @Entry var workOpenCloudCliDraft: ((WorkCloudCliDraft) -> Void)? = nil
+}
+
 struct WorkNewChatRoute: Hashable {
   /// One opened page, the same through every fold and unfold.
   let id = UUID()
   let preferredLaneId: String?
+  var cloudCliDraft: WorkCloudCliDraft? = nil
 }
 
 /// The open new-chat page's picks. Each pose lays out its own copy of the page
@@ -4015,17 +4287,12 @@ final class WorkNewChatPoseCarry {
     var fastModeAllowed: Bool
     var opening: WorkNewChatOpenTarget?
     var unreached: WorkNewChatOpenTarget?
-    var launchAccount: LaunchAccount?
+    var payer: WorkDraftPayer?
+    var selection: WorkComposerPreferences.Selection
+    var mode: WorkNewSessionMode
+    var leftDefaultPayer: Bool
     var copyFirst: WorkCopyFirstPick?
     var copySheet: WorkCopyFirstPick?
-  }
-
-  /// A picked provider account: its id means nothing for another provider or
-  /// on another computer.
-  struct LaunchAccount: Equatable {
-    let id: String
-    let provider: String
-    let machineKey: String?
   }
 
   /// A send that waits until the project's new copy is open on its computer.

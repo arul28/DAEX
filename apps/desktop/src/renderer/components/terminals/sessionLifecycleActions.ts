@@ -1,12 +1,21 @@
 import type {
+  AgentChatHandoffArgs,
+  AgentChatHandoffResult,
   AutomationRuleDraft,
   AutomationRuleSummary,
   OpenProjectBinding,
   SessionSettleOverride,
   TerminalSessionSummary,
 } from "../../../shared/types";
+import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
+import { cliSessionRoute } from "../../../shared/cliSessionRoute";
+import { isFreeModelId } from "../../../shared/freeModels";
+import { sameMachineKey } from "../../../shared/machineAddress";
+import { getModelById, getRuntimeModelRefForDescriptor } from "../../../shared/modelRegistry";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
+import { CLI_HANDOFF_CREATED_WARNING } from "../../../shared/types/chat";
 import { isTurnInFlightError } from "../../../shared/codedError";
-import { isRemoteCallNotSentError, isRemoteMachineAwayError, isRemoteOutcomeUnknownError } from "../../../shared/runtimeErrors";
+import { errorMessage, isRemoteCallNotSentError, isRemoteMachineAwayError, isRemoteOutcomeUnknownError } from "../../../shared/runtimeErrors";
 import { READABLE_TOAST_DURATION_MS, dismissToast, showToast } from "../app/toast/toastStore";
 import { ADE_FREE_MODELS_REPORTING_CHANGE_MESSAGE } from "../../../shared/adeFreeModels";
 import { confirmDialog, promptDialog } from "../ui/dialog";
@@ -21,6 +30,7 @@ import {
   type SnoozeDurationKey,
 } from "../../lib/sessionSnooze";
 import { isAdeAvailable } from "../../lib/adeAvailability";
+import { assertConnectionApplied } from "../../lib/connectionLaunch";
 import { machineErrorText } from "../../lib/machineErrorText";
 import {
   awakeSessionPin,
@@ -31,6 +41,9 @@ import {
 } from "../../state/cloudSavedChatsSync";
 import { PartialSavedChatsSettleError, editSavedCloudSessions, savedDeleteFamily, settleSavedCloudChats } from "../../state/cloudSavedSessionEdits";
 import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
+import { cloudConnectionMachineKey } from "../../state/cloudSavedChats";
+import { isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
+import { remoteTargetMachineKeyNow } from "../../state/projectMachines";
 import type { CloudSessionEdit } from "../../../shared/cloudSavedChats";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
 import { cancelCrossMachineOptimisticChatSession, requestCloudSavedChatsRead } from "../../state/crossMachineLanes";
@@ -936,14 +949,57 @@ export async function archiveAgentCliSession(
   }
 }
 
-/**
- * Hand off or fork an agent CLI into a new chat on the CLI's own machine, on
- * the model the CLI ran. A fork copies the CLI's own conversation when ADE
- * knows it; a handoff sends a brief (from the terminal's output when ADE
- * cannot read the conversation). Opens the new chat.
- */
+function subscriptionCli(row: TerminalSessionSummary): boolean {
+  if (!row.tracked || row.archivedAt) return false;
+  const provider = row.toolType === "claude" || row.toolType === "claude-orchestrated" ? "claude"
+    : row.toolType === "codex" || row.toolType === "codex-orchestrated" ? "codex" : null;
+  if (!provider || (row.resumeMetadata && row.resumeMetadata.provider !== provider)) return false;
+  const route = cliSessionRoute(row);
+  return !route.inheritedUnattended && !route.credentialId && !route.presetId && !route.requiresLocalKey
+    && !route.openCodeSelection && !route.connectionKeyVersion && row.resumeMetadata?.openCodeSelection === undefined;
+}
+
+function confirmsCliHandoff(args: AgentChatHandoffArgs, result: AgentChatHandoffResult, catalogModel?: string): boolean {
+  const { targetConnection: choice, targetModelId: modelId, targetPresetId: presetId } = args;
+  if (!choice && !modelId) return true; // Continue on the CLI's own model without a chooser.
+  const { session } = result;
+  if (!session?.id || session.id === args.sourceSessionId || !session.laneId || session.modelId !== modelId
+    || session.presetId !== presetId || session.openCodeSelection !== undefined || session.fellBackToModelId
+    || (args.mode === "fork" && (result.usedFallbackSummary !== false || result.cliContextSource !== "provider_transcript"))) return false;
+  // Both Free sources run in OpenCode under the full registry id. Neither
+  // may inherit a sign-in, API route, key revision or fallback model.
+  if (!choice) return isFreeModelId(modelId) && !presetId && session.provider === "opencode" && session.model === modelId
+    && !session.credentialId && !session.connectionKeyVersion && !session.instanceId && !session.antigravityGoogle;
+  if (choice.harness === "codex") {
+    if (session.permissionMode !== args.permissionMode || session.codexConfigSource !== "flags") return false;
+    if (args.permissionMode === "plan") {
+      if (session.codexSandbox !== "read-only" || session.codexApprovalPolicy !== "on-request") return false;
+    } else if (args.permissionMode !== "full-auto" || session.codexSandbox !== "danger-full-access" || session.codexApprovalPolicy !== "never") {
+      return false;
+    }
+  }
+  // Native CLI tokens may be shorter than their canonical IDs. A direct
+  // model is already raw, even when its spelling matches a registry entry.
+  const descriptor = presetId ? undefined : getModelById(modelId);
+  const runtimeModel = presetId ? modelId
+    : descriptor?.id === modelId ? getRuntimeModelRefForDescriptor(descriptor) : catalogModel;
+  if (session.provider !== choice.harness || !runtimeModel || session.model !== runtimeModel
+    || session.credentialId !== (choice.id.startsWith("key:") ? DEFAULT_API_CREDENTIAL_ID : undefined)) return false;
+  try {
+    // A direct route carries the revision in the preset. A native key must
+    // confirm it on the session, and a Google sign-in needs its explicit flag.
+    assertConnectionApplied({ connection: choice, modelId }, session, choice.harness);
+    if (presetId) assertConnectionApplied({ presetId, modelId }, session);
+    return true;
+  } catch {
+    // The update helper's pre-send error would be misleading after handoff.
+    return false;
+  }
+}
+
+/** Both commands stay on the source computer. Only Cloud subscription CLIs need a new payer. */
 export async function handoffAgentCliSession(
-  session: Pick<TerminalSessionSummary, "id" | "laneId">,
+  session: TerminalSessionSummary,
   mode: "brief" | "fork",
   pin?: OpenProjectBinding | null,
 ): Promise<void> {
@@ -951,21 +1007,69 @@ export async function handoffAgentCliSession(
   const toastId = `cli-handoff:${session.id}`;
   try {
     const awakePin = await wakeForAction(session.id, pin, toastId);
+    const saved = savedTerminalAddress(session.id);
+    const sourceSessionId = saved?.sessionId ?? session.id;
+    const submit = async (args: AgentChatHandoffArgs, catalogModel?: string) => {
+      let created = false;
+      const result = await window.ade.agentChat.handoff(args, awakePin).catch((error: unknown) => {
+        if (!args.handoffRequestId) throw error;
+        // Close the chooser after a partial handoff or a lost reply. Only
+        // pre-creation refusals and rolled-back attempts can safely retry.
+        created = errorMessage(error).includes(CLI_HANDOFF_CREATED_WARNING);
+        // Web can also lose a reply when the active connection is replaced.
+        const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+        if (created || isRemoteOutcomeUnknownError(error) || code === "disconnected" || code === "timeout") return null;
+        throw error;
+      });
+      if (!result || !confirmsCliHandoff(args, result, catalogModel)) {
+        showToast({
+          id: toastId, tone: "error", durationMs: READABLE_TOAST_DURATION_MS,
+          title: "Couldn’t confirm the handoff",
+          message: created ? CLI_HANDOFF_CREATED_WARNING : mode === "fork"
+            ? "A chat may already exist. Check its history, model and billing in Work before trying again."
+            : "The brief may already have been sent. Check the chat’s model and billing in Work before trying again.",
+        });
+        return;
+      }
+      window.dispatchEvent(new CustomEvent("ade:work:select-session", {
+        detail: { sessionId: result.session.id, laneId: result.session.laneId, binding: awakePin },
+      }));
+      showToast({
+        id: toastId,
+        tone: "success",
+        title: mode === "fork" ? "Forked into a chat" : "Handed off to a chat",
+        message: result.cliContextSource === "terminal_output"
+          ? `${BRAND.NAME} couldn't read the CLI's conversation, so the chat starts from its last terminal output.`
+          : "The chat carries the CLI's conversation. The CLI is left as it was.",
+      });
+    };
+    if (subscriptionCli(session) && (saved || (awakePin.kind === "remote" && isAdeCloudComputer({
+      targetId: awakePin.targetId, hostname: awakePin.hostname, machineKey: remoteTargetMachineKeyNow(awakePin.targetId),
+    })))) {
+      if (awakePin.kind !== "remote" || isAccountAnsweredPin(awakePin)) {
+        throw new Error(`Reconnect to this CLI’s ${BRAND.CLOUD_NAME} computer and try again.`);
+      }
+      const machineKey = cloudConnectionMachineKey(awakePin.targetId) ?? remoteTargetMachineKeyNow(awakePin.targetId);
+      if (saved && !sameMachineKey(saved.machineKey, machineKey)) throw new Error("Couldn’t verify this CLI’s computer.");
+      const { CLI_HANDOFF_UNSUPPORTED, openCloudCliHandoff, supportsCliHandoffChoice } = await import("./CloudCliHandoffDialog");
+      // An older host can turn even a Free fork into a brief and send it.
+      if (await supportsCliHandoffChoice(awakePin, sourceSessionId)) {
+        dismissToast(toastId);
+        openCloudCliHandoff({ awakePin, sourceSessionId, mode, submit });
+        return;
+      }
+      // Both saved rows and stale sidebar summaries can omit the key.
+      // Only a confirmed keyed CLI can continue without the chooser.
+      const live = await window.ade.sessions.get(sourceSessionId, awakePin, { authoritative: true });
+      if (!live || live.id !== sourceSessionId) throw new Error("Couldn’t find this CLI on its computer.");
+      if (!live.tracked || live.archivedAt || live.toolType !== session.toolType
+        || !(live.credentialId || live.presetId || live.resumeMetadata?.credentialId || live.resumeMetadata?.presetId
+          || live.resumeMetadata?.launch?.credentialId || live.resumeMetadata?.launch?.presetId)) {
+        throw new Error(CLI_HANDOFF_UNSUPPORTED);
+      }
+    }
     showToast({ id: toastId, title: mode === "fork" ? "Forking into a chat…" : "Handing off to a chat…" });
-    // A sleeping computer's CLI row is a saved copy with an id of its own.
-    const args = { sourceSessionId: savedTerminalAddress(session.id)?.sessionId ?? session.id, targetModelId: "", mode };
-    const result = await window.ade.agentChat.handoff(args, awakePin);
-    window.dispatchEvent(new CustomEvent("ade:work:select-session", {
-      detail: { sessionId: result.session.id, laneId: result.session.laneId, binding: awakePin },
-    }));
-    showToast({
-      id: toastId,
-      tone: "success",
-      title: mode === "fork" ? "Forked into a chat" : "Handed off to a chat",
-      message: result.cliContextSource === "terminal_output"
-        ? `${BRAND.NAME} couldn't read the CLI's conversation, so the chat starts from its last terminal output.`
-        : "The chat carries the CLI's conversation. The CLI is left as it was.",
-    });
+    await submit({ sourceSessionId, targetModelId: "", mode });
   } catch (error) {
     dismissToast(toastId);
     reportFailure(action, session.id, error);

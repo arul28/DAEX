@@ -241,6 +241,9 @@ struct AccountProviderApiKeySheet: View {
   @State private var useForCloudChats: Bool
   @State private var openingKeyVersion: CloudKeyVersion?
   @State private var whereScopeValid = true
+  /// The saved key has a limit, or doesn't reach the place the sheet is about.
+  /// Fixed while the sheet is open, so a pick never hides the list.
+  @State private var picksComputers: Bool
   @State private var busy = false
   @State private var testing = false
   @State private var testResult: ProviderKeyTestResult?
@@ -249,6 +252,7 @@ struct AccountProviderApiKeySheet: View {
   /// The fields for a new key are open. A name is saved only with a key.
   @State private var replacing: Bool
   @FocusState private var keyFocused: Bool
+  @ObservedObject private var account = AccountService.shared
 
   init(
     provider: NativeApiKeyProvider,
@@ -270,24 +274,29 @@ struct AccountProviderApiKeySheet: View {
     self.onRemoved = onRemoved
     let used = existing?.keyInUse(isCloud: place.isCloud)
     _label = State(initialValue: used?.label ?? provider.defaultLabel)
-    _whereScope = State(initialValue: Self.startingWhere(existing: used, place: place, machineOptions: machineOptions))
-    _useWhenSignedOut = State(initialValue: used?.useWhenSignedOut ?? true)
+    let startingWhere = Self.startingWhere(existing: used, place: place, machineOptions: machineOptions)
+    _whereScope = State(initialValue: startingWhere)
+    let isHere = place.isCloud ? used?.availableOnCloud : used?.availableHere
+    _picksComputers = State(initialValue: used.map {
+      $0.whereScope.whereMode != .everywhere || startingWhere.whereMode != .everywhere || (place.scopeKey != nil && isHere != true)
+    } ?? false)
+    // Added on the cloud's page, the key also reaches the person's computers.
+    // It starts no chats there unless they say so.
+    _useWhenSignedOut = State(initialValue: used?.useWhenSignedOut ?? !place.isCloud)
     _useForCloudChats = State(initialValue: existing?.cloudChatsSettingOn ?? false)
     _openingKeyVersion = State(initialValue: CloudKeyVersion(existing?.keyVersion))
     _replacing = State(initialValue: existing == nil)
   }
 
-  /// The computers the sheet opens on. Opened from a place without the key,
-  /// that place is what the person came to add.
+  /// The computers the sheet opens on. A new key goes to every computer and to
+  /// the cloud. A saved one keeps its limit; opened from a place without the
+  /// key, that place is what the person came to add.
   private static func startingWhere(
     existing: AccountProviderKeySummary?,
     place: Place,
     machineOptions: [IntegrationMachineOption]
   ) -> IntegrationWhereScope {
     guard let existing else {
-      if place.isCloud {
-        return IntegrationWhereScope(whereMode: .only, machines: [IntegrationWhereScope.cloudKey])
-      }
       // A computer that is kept separate gets a key only by name.
       if let key = place.scopeKey, IntegrationWhereScope.everywhere.needsExplicitName(for: key, in: machineOptions) {
         return IntegrationWhereScope(whereMode: .only, machines: [key])
@@ -300,6 +309,16 @@ struct AccountProviderApiKeySheet: View {
   }
 
   private var isManaging: Bool { existing != nil }
+
+  /// "Every computer" leaves out one that is kept separate, so the list has to
+  /// be read before a new key is saved from a computer's page.
+  private var checkingComputers: Bool {
+    guard !isManaging, !place.isCloud, place.scopeKey != nil, account.identity != nil, account.machines.isEmpty else { return false }
+    switch account.machinesState {
+    case .idle, .loading: return true
+    default: return false
+    }
+  }
   private var liveSummary: AccountProviderKeySummary? {
     (store.summary(for: provider) ?? existing)?.keyInUse(isCloud: place.isCloud)
   }
@@ -346,7 +365,7 @@ struct AccountProviderApiKeySheet: View {
   }
 
   private var canSave: Bool {
-    guard !busy && !testing else { return false }
+    guard !busy && !testing && !checkingComputers else { return false }
     if !isManaging, !store.canAddKey(provider, using: host) { return false }
     if supportsAccountKeys, !scopeIsValid { return false }
     if isManaging {
@@ -483,21 +502,30 @@ struct AccountProviderApiKeySheet: View {
                 tone: .neutral
               )
             } else {
-              ADESettingsSection(
-                "Available on",
-                hint: "Choose which computers (and \(Brand.cloudName)) receive this key."
-              ) {
-                SettingsMcpComputersGrid(
-                  machines: machineOptions,
-                  scope: whereScope,
-                  disabled: busy || testing,
-                  showsVaultSecurityHint: false,
-                  commitStyle: .immediate,
-                  onValidityChange: { whereScopeValid = $0 },
-                  onChange: { next in
-                    if !next.allowsCloud { useForCloudChats = false }
-                    whereScope = next
-                  }
+              if picksComputers {
+                ADESettingsSection(
+                  "Available on",
+                  hint: "This key has a limit. Choose which computers (and \(Brand.cloudName)) receive it."
+                ) {
+                  SettingsMcpComputersGrid(
+                    machines: machineOptions,
+                    scope: whereScope,
+                    disabled: busy || testing,
+                    showsVaultSecurityHint: false,
+                    commitStyle: .immediate,
+                    onValidityChange: { whereScopeValid = $0 },
+                    onChange: { next in
+                      if !next.allowsCloud { useForCloudChats = false }
+                      whereScope = next
+                    }
+                  )
+                }
+              } else {
+                ADESettingsNotice(
+                  message: checkingComputers ? "Checking your computers…" : whereScope.whereMode == .only
+                    ? "You keep \(place.name) separate, so the key is saved for it alone."
+                    : "Works on all your computers and \(Brand.cloudName), also on new ones.",
+                  tone: .neutral
                 )
               }
 
@@ -506,9 +534,10 @@ struct AccountProviderApiKeySheet: View {
                 ADESettingsSection("Cloud chats") {
                   ADESettingsRows {
                     ADESettingsToggleRow(
-                      title: "Default for new Cloud chats",
+                      title: provider == .copilot ? "Use this token when no GitHub account is signed in" : "Default for new Cloud chats",
                       hint: rejectedKey ? "Cloud chats can't use this key until it passes a test or you replace it."
                         : !replacing && openingKeyVersion == nil ? "Refresh or update the computer to confirm this key before turning this on."
+                        : provider == .copilot ? "Only new Cloud chats are affected. Uses your GitHub Copilot plan."
                         : "When on, new Cloud chats use this key even when you're signed in. When off, choose it for individual chats. \(provider.billingNote)",
                       isOn: $useForCloudChats,
                       disabled: busy || testing || (!replacing && (rejectedKey || openingKeyVersion == nil) && !useForCloudChats)
@@ -557,6 +586,10 @@ struct AccountProviderApiKeySheet: View {
       }
     }
     .onAppear { if !isManaging { keyFocused = true } }
+    .onChange(of: machineOptions) { _, options in
+      guard !isManaging, !busy else { return }
+      whereScope = Self.startingWhere(existing: nil, place: place, machineOptions: options)
+    }
     .interactiveDismissDisabled(busy || testing)
     .alert("Delete \(liveSummary?.label ?? provider.keyName)?", isPresented: $confirmDelete) {
       Button("Delete", role: .destructive) { Task { await deleteKey() } }
@@ -1297,6 +1330,11 @@ struct AntigravityComputerSection: View {
   @State private var refresh = 0
   @State private var changeMethodExpanded = false
   @State private var keySheetMode: KeySheetMode?
+  @ObservedObject private var savedKeys = ApiConnectionsStore.shared
+  @StateObject private var writer = SettingsConnectionWriter()
+  /// The sign-in the person picked as the default. The account hears of it
+  /// only after the computer says that it changed.
+  @State private var pickedDefault: String?
 
   private enum KeySheetMode: Identifiable {
     case add
@@ -1341,6 +1379,143 @@ struct AntigravityComputerSection: View {
   private var geminiKeyAvailableHere: Bool {
     guard let summary = geminiKeySummary else { return false }
     return isCloudComputer ? summary.availableOnCloud : summary.availableHere
+  }
+
+  // MARK: - The default and the switches
+
+  private var connections: SettingsAgentConnections {
+    SettingsAgentConnections(agent: .antigravity, machineKey: targetScopeKey, placeName: machineName, machines: machineOptions)
+  }
+
+  private static let googleSelection = ConnectionSelection.account(.antigravity, instanceId: "google")
+
+  /// A key from the computer's environment has no version, so it can be off
+  /// but it can't be saved as the default.
+  private var keySelection: ConnectionSelection {
+    .key(.antigravityGemini, keyVersion: geminiKeyAvailableHere ? geminiKeySummary?.keyVersion : nil)
+  }
+
+  /// What this computer starts new chats on. Nil for Agent Platform, which has
+  /// no switch, and while nothing is signed in.
+  private var currentDefault: ConnectionSelection? {
+    if geminiKeyActive { return keySelection }
+    guard let state, answer == .signedIn else { return nil }
+    if state.method == "gemini-api-key" { return geminiKeyAvailableHere || isCloudComputer ? nil : keySelection }
+    return state.usesKey ? nil : Self.googleSelection
+  }
+
+  private func choiceName(_ id: String?) -> String? {
+    switch id {
+    case Self.googleSelection.id: return "the Google account"
+    case keySelection.id: return "the Gemini API key"
+    default: return nil
+    }
+  }
+
+  private func role(_ selection: ConnectionSelection, _ connections: SettingsAgentConnections) -> SettingsConnectionStrip.Role {
+    guard currentDefault?.id == selection.id else { return .none }
+    if let saved = connections.savedDefault, saved.id == selection.id, selection.keyVersion != nil, !saved.matches(selection) {
+      return .confirm
+    }
+    return .isDefault
+  }
+
+  /// The computer changes first. `load()` then tells the account.
+  private func makeDefault(_ selection: ConnectionSelection) {
+    if role(selection, connections) == .confirm {
+      share(selection)
+      return
+    }
+    pickedDefault = selection.id
+    if selection.id == Self.googleSelection.id {
+      open(.google, expectedEmail: resolvedEmail)
+    } else {
+      open(.connectSavedGeminiKey)
+    }
+  }
+
+  private func share(_ selection: ConnectionSelection) {
+    let connections = self.connections
+    Task { await writer.shareDefault(selection, connections, using: SyncService.shared) }
+  }
+
+  @ViewBuilder
+  private func defaultNotices(_ connections: SettingsAgentConnections) -> some View {
+    if let error = writer.error {
+      ADESettingsNotice(message: error, tone: .crit, dismiss: { writer.error = nil })
+    }
+    if connections.offered, host != nil, let state, answer != .unknown {
+      if isCloudComputer {
+        ADESettingsNotice(message: "A switch here applies to every cloud computer.", tone: .neutral)
+      }
+      let current = currentDefault
+      if let current, !connections.isOn(current.id), !(isCloudComputer && current.id == keySelection.id) {
+        ADESettingsNotice(
+          message: "\(current.id == keySelection.id ? "The Gemini API key" : "The Google account") is the default, and it is off for new chats. New chats wait until you turn it on or choose another sign-in method.",
+          tone: .warn,
+          actionTitle: connections.lockedReason == nil ? "Turn it on" : nil,
+          action: connections.lockedReason == nil ? { turnOn(current.id, connections) } : nil
+        )
+      }
+      if !isCloudComputer, connections.lockedReason == nil, !writer.saving, pickedDefault == nil, apiKeys.loaded,
+         let saved = connections.savedDefault, saved.id != current?.id,
+         current != nil || (answer == .signedIn && state.method == "agent-platform") {
+        mismatchNotice(saved: saved, current: current, connections)
+      }
+    }
+  }
+
+  private func mismatchNotice(
+    saved: ConnectionSelection, current: ConnectionSelection?, _ connections: SettingsAgentConnections
+  ) -> some View {
+    let used = current == nil ? "Agent Platform" : choiceName(current?.id) ?? "another sign-in"
+    let shareable = current.flatMap { $0.id == Self.googleSelection.id || $0.keyVersion != nil ? $0 : nil }
+    return ADESettingsNotice(
+      message: "The default on \(machineName) doesn't match the one saved in your account. It uses \(used). Your account has \(choiceName(saved.id) ?? "another connection"). New chats wait until you confirm one.",
+      tone: .warn,
+      actionTitle: shareable == nil ? "Clear saved default" : "Use \(used)",
+      action: {
+        if let shareable {
+          share(shareable)
+        } else {
+          Task { await writer.clearSharedDefault(connections, using: SyncService.shared) }
+        }
+      }
+    )
+  }
+
+  private func turnOn(_ id: String, _ connections: SettingsAgentConnections) {
+    guard let target = connections.target, let syncService = SyncService.shared else { return }
+    Task { await writer.save(.enabled(target: target, id: id, enabled: true), using: syncService) }
+  }
+
+  @ViewBuilder
+  private func strip(
+    _ selection: ConnectionSelection, name: String, defaultBlocked: String? = nil, onMakeDefault: (() -> Void)? = nil
+  ) -> some View {
+    let connections = self.connections
+    if connections.offered, let syncService = SyncService.shared {
+      SettingsConnectionStrip(
+        connections: connections,
+        writer: writer,
+        syncService: syncService,
+        id: selection.id,
+        name: name,
+        role: role(selection, connections),
+        taggedAbove: true,
+        defaultBlocked: defaultBlocked,
+        busy: apiKeys.busy || !canChange,
+        onMakeDefault: onMakeDefault
+      )
+    }
+  }
+
+  /// "Default" once the account keeps the choice; no tag while it is off.
+  private func newChatsTag(_ id: String?) -> String? {
+    let connections = self.connections
+    guard connections.offered else { return "New chats" }
+    if let id, !connections.isOn(id) { return nil }
+    return "Default"
   }
 
   /// The key has its own row here, with Manage or Use here on it, so the bar
@@ -1431,6 +1606,7 @@ struct AntigravityComputerSection: View {
       if let error = apiKeys.keyReadError(for: .antigravityGemini), host != nil {
         ProviderKeyReadNotice(store: apiKeys, provider: .antigravityGemini, host: host, message: error)
       }
+      defaultNotices(connections)
       if host == nil {
         ADESettingsNotice(
           message: "\(machineName) is offline. Sign-in status will refresh when it reconnects.",
@@ -1463,6 +1639,9 @@ struct AntigravityComputerSection: View {
       }
     }
     .task(id: "\(hostTaskToken)|\(refresh)") { await load() }
+    .task(id: AccountService.shared.identity?.userId) {
+      if let syncService = SyncService.shared { await ApiConnectionsStore.shared.load(using: syncService) }
+    }
     .onAppear { onSummaryChange?(summaryLine) }
     .onChange(of: summaryLine) { _, line in onSummaryChange?(line) }
     .onDisappear { onSummaryChange?(nil) }
@@ -1542,40 +1721,48 @@ struct AntigravityComputerSection: View {
       EmptyView()
     } else {
       let windows = state.usesKey ? [] : antigravityQuotaWindows(from: quota)
-      HStack(alignment: .top, spacing: 12) {
-        ADEBrandTile(brand: .provider("antigravity"), size: 32)
-        VStack(alignment: .leading, spacing: 4) {
-          Text(accountCardTitle(state))
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-          ProviderAccountDetailLine(text: accountCardSubtitle(state)) {
-            if isCloudComputer && state.method == "gemini-api-key" {
-              ADEKitTag(text: "Detected", tone: .neutral, keepsCase: true)
-            } else if !isCloudComputer || !geminiKeyActive {
-              ADEKitTag(text: "New chats", tone: .accent, keepsCase: true)
+      VStack(alignment: .leading, spacing: 0) {
+        HStack(alignment: .top, spacing: 12) {
+          ADEBrandTile(brand: .provider("antigravity"), size: 32)
+          VStack(alignment: .leading, spacing: 4) {
+            Text(accountCardTitle(state))
+              .font(.system(size: 15, weight: .semibold))
+              .foregroundStyle(ADEColor.textPrimary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+            ProviderAccountDetailLine(text: accountCardSubtitle(state)) {
+              if isCloudComputer && state.method == "gemini-api-key" {
+                ADEKitTag(text: "Detected", tone: .neutral, keepsCase: true)
+              } else if !isCloudComputer || !geminiKeyActive, let tag = newChatsTag(currentDefault?.id) {
+                ADEKitTag(text: tag, tone: .accent, keepsCase: true)
+              }
             }
-          }
 
-          if state.usesKey {
-            Text(state.method == "agent-platform" ? "No quota for Agent Platform" : "No quota for API key")
-              .font(.system(size: 12))
-              .foregroundStyle(ADEColor.textMuted)
-          } else if !windows.isEmpty {
-            // Every window: this account has no page of its own to hold the rest.
-            ProviderAccountQuotaMeters(windows: windows, tint: ADEColor.providerBrand(for: "antigravity"))
-              .padding(.top, 6)
-          }
+            if state.usesKey {
+              Text(state.method == "agent-platform" ? "No quota for Agent Platform" : "No quota for API key")
+                .font(.system(size: 12))
+                .foregroundStyle(ADEColor.textMuted)
+            } else if !windows.isEmpty {
+              // Every window: this account has no page of its own to hold the rest.
+              ProviderAccountQuotaMeters(windows: windows, tint: ADEColor.providerBrand(for: "antigravity"))
+                .padding(.top, 6)
+            }
 
-          // In the text column, under what they act on.
-          accountCardActions(state)
-            .padding(.top, 8)
+            // In the text column, under what they act on.
+            accountCardActions(state)
+              .padding(.top, 8)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.vertical, 12)
+        if !state.usesKey {
+          strip(Self.googleSelection, name: accountCardTitle(state))
+        } else if state.method == "gemini-api-key", !isCloudComputer {
+          // The key comes from the computer's environment, so it has no row of its own.
+          strip(keySelection, name: "Gemini API key")
+        }
       }
-      .padding(.horizontal, ADEKit.inset)
-      .padding(.vertical, 12)
       .providerRowHighlight(ADEColor.accent.opacity(0.06))
     }
   }
@@ -1639,19 +1826,21 @@ struct AntigravityComputerSection: View {
   }
 
   private var keyNeedsChoiceCard: some View {
-    ADESettingsRow(
+    let keyOff = !isCloudComputer && !connections.isOn(keySelection.id)
+    return ADESettingsRow(
       title: "Not signed in",
       hint: isCloudComputer ? "Add a Google account or enable the key for new Cloud chats."
+        : keyOff ? "The key is off for new chats. Turn it on below, or add a Google account."
         : "Nothing is signed in for new chats. Choose the key, or add a Google account.",
       symbol: "person.crop.circle",
       tint: .slate,
       symbolSize: 32
     ) {
       Button(isCloudComputer ? "Manage" : "Use key") {
-        if isCloudComputer { openKeySheet() } else { open(.connectSavedGeminiKey) }
+        if isCloudComputer { openKeySheet() } else { makeDefault(keySelection) }
       }
         .buttonStyle(ADEKitButtonStyle())
-        .disabled(!canChange || apiKeys.busy)
+        .disabled(!canChange || apiKeys.busy || keyOff)
     }
   }
 
@@ -1682,20 +1871,30 @@ struct AntigravityComputerSection: View {
     if let summary = geminiKeySummary {
       let whereLabel = summary.whereScope.providerKeyWhereSummary(machines: machineOptions)
       if geminiKeyAvailableHere {
-        AccountProviderApiKeyCard(
-          summary: summary,
-          whereLabel: whereLabel,
-          activeBadge: geminiKeyActive ? "New chats" : nil,
-          canSelect: !isCloudComputer && canChange && !geminiKeyActive && !summary.isRejected,
-          busy: apiKeys.busy,
-          canManage: canChange,
-          showsManualOnly: !isCloudComputer,
-          onSelect: { open(.connectSavedGeminiKey) },
-          onTestConnection: host?.supportsProviderAccountsAction("ai.testProviderApiKey") == true ? {
-            testGeminiKey()
-          } : nil,
-          onManage: { openKeySheet() }
-        )
+        VStack(alignment: .leading, spacing: 0) {
+          AccountProviderApiKeyCard(
+            summary: summary,
+            whereLabel: whereLabel,
+            activeBadge: !geminiKeyActive ? nil : isCloudComputer ? "New Cloud chats" : newChatsTag(keySelection.id),
+            // With the account's choices, "Make default" is on the line below.
+            canSelect: !isCloudComputer && canChange && !connections.offered && !geminiKeyActive && !summary.isRejected,
+            busy: apiKeys.busy,
+            canManage: canChange,
+            showsManualOnly: !isCloudComputer,
+            onSelect: { open(.connectSavedGeminiKey) },
+            onTestConnection: host?.supportsProviderAccountsAction("ai.testProviderApiKey") == true ? {
+              testGeminiKey()
+            } : nil,
+            onManage: { openKeySheet() }
+          )
+          // The cloud's key has its switch at the top of its tab.
+          if !isCloudComputer {
+            strip(
+              keySelection, name: summary.label, defaultBlocked: summary.isRejected ? summary.rejectionText : nil,
+              onMakeDefault: { makeDefault(keySelection) }
+            )
+          }
+        }
       } else if mutedKeyShown {
         AccountProviderApiKeyMutedCard(
           summary: summary,
@@ -1734,20 +1933,27 @@ struct AntigravityComputerSection: View {
     // Google is a choice only while a key is in use. Otherwise the card above
     // already offers its Sign in, and this row said it a second time.
     if answer == .signedIn && state.usesKey {
-      ADESettingsRow(
-        title: "Google account",
-        hint: "Sign in with Google on \(machineName).",
-        symbol: "person.crop.circle",
-        tint: .slate,
-        symbolSize: 32
-      ) {
-        Button("Use Google") {
-          open(.google, expectedEmail: resolvedEmail)
+      let onLine = connections.offered && !isCloudComputer
+      VStack(alignment: .leading, spacing: 0) {
+        ADESettingsRow(
+          title: "Google account",
+          hint: "Uses the account saved on \(machineName), or opens Google's page.",
+          symbol: "person.crop.circle",
+          tint: .slate,
+          symbolSize: 32
+        ) {
+          if !onLine {
+            Button("Use Google") {
+              open(.google, expectedEmail: resolvedEmail)
+            }
+            .buttonStyle(ADEKitButtonStyle())
+          }
         }
-        .buttonStyle(ADEKitButtonStyle())
+        strip(Self.googleSelection, name: "Google account", onMakeDefault: onLine ? { makeDefault(Self.googleSelection) } : nil)
       }
     }
-    if !isCloudComputer && canOpenKeySheet {
+    // A key that is here has its own row above, with its switch.
+    if !isCloudComputer && canOpenKeySheet && !(connections.offered && geminiKeyAvailableHere) {
       geminiKeyMethodRow(state)
     }
     ADESettingsRow(
@@ -1865,6 +2071,12 @@ struct AntigravityComputerSection: View {
     case .success(let read):
       readProblem = nil
       state = read
+      // The sheet is closed: either the computer uses the pick now, or the
+      // person left it.
+      if route == nil, let picked = pickedDefault {
+        pickedDefault = nil
+        if let current = currentDefault, current.id == picked { share(current) }
+      }
     case .failure(let error):
       readProblem = isUnsupportedProviderActionError(error)
         ? SettingsPageCopy.updateADE(on: machineName)
@@ -1963,6 +2175,7 @@ struct AntigravityComputerSection: View {
 /// Unified GitHub Copilot Accounts section for own computers, awake Cloud
 /// computers, and the top of the `DAEX Cloud` tab (zero-wake).
 struct CopilotAccountsSection: View {
+  let syncService: SyncService?
   let machineName: String
   let machineKey: String?
   let isCloudOverview: Bool
@@ -1980,6 +2193,8 @@ struct CopilotAccountsSection: View {
 
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   @StateObject private var copilotStore: CopilotAccountsStore
+  @ObservedObject private var savedKeys = ApiConnectionsStore.shared
+  @StateObject private var writer = SettingsConnectionWriter()
   @StateObject private var apiKeys = AccountProviderKeysStore()
   @State private var addOpen = false
   /// What was picked in the "Add account" sheet. It starts when that sheet is gone.
@@ -1990,6 +2205,7 @@ struct CopilotAccountsSection: View {
   @State private var toast: ADEToastMessage?
 
   init(
+    syncService: SyncService? = nil,
     machineName: String,
     machineKey: String?,
     isCloudOverview: Bool,
@@ -2002,6 +2218,7 @@ struct CopilotAccountsSection: View {
     onSummaryChange: ((String) -> Void)? = nil,
     onChanged: @escaping () -> Void = {}
   ) {
+    self.syncService = syncService
     self.machineName = machineName
     self.machineKey = machineKey
     self.isCloudOverview = isCloudOverview
@@ -2036,6 +2253,14 @@ struct CopilotAccountsSection: View {
   private var onCloud: Bool { isCloudOverview || isCloudComputer }
   private var targetKey: String? { onCloud ? IntegrationWhereScope.cloudKey : machineKey }
 
+  private var connections: SettingsAgentConnections {
+    SettingsAgentConnections(agent: .copilot, machineKey: targetKey, placeName: machineName, machines: machineOptions)
+  }
+
+  private var defaultsReady: Bool {
+    syncService == nil || AccountService.shared.identity == nil || savedKeys.unsupported || savedKeys.loaded
+  }
+
   private func isOn(_ account: CopilotGithubAccountSummary) -> Bool {
     onCloud ? account.availableOnCloud : account.availableHere
   }
@@ -2052,8 +2277,10 @@ struct CopilotAccountsSection: View {
     return (usable.first { $0.githubUserId == chosen } ?? usable.first)?.githubUserId
   }
 
-  private var canSetDefault: Bool {
-    usable.count > 1 && (onCloud || (copilotStore.machineDefaultKnown && CopilotAccountsStore.supportsMachineDefault(host)))
+  private func canSetDefault(_ choices: SettingsAgentConnections) -> Bool {
+    defaultsReady && !writer.saving && copilotStore.loaded && !copilotStore.loading
+      && (usable.count > 1 || choices.apiDefault != nil)
+      && (onCloud || (copilotStore.machineDefaultKnown && CopilotAccountsStore.supportsMachineDefault(host)))
   }
 
   private var tokenSummary: AccountProviderKeySummary? {
@@ -2062,6 +2289,8 @@ struct CopilotAccountsSection: View {
 
   private var activeSummaryLine: String {
     if copilotStore.loading && !copilotStore.loaded { return "Checking…" }
+    let choices = connections
+    if choices.apiDefault != nil { return choices.apiDefaultReady ? "API key" : "Check default key" }
     if usable.count > 1 { return "\(usable.count) accounts" }
     if let first = usable.first { return "@\(first.login)" }
     if let key = tokenSummary, key.availableHere {
@@ -2128,6 +2357,7 @@ struct CopilotAccountsSection: View {
   }
 
   var body: some View {
+    let choices = connections
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
       ADESettingsSection(
         "Accounts",
@@ -2147,6 +2377,9 @@ struct CopilotAccountsSection: View {
           .disabled(copilotStore.busy)
         }
       ) {
+        if let error = writer.error {
+          ADESettingsNotice(message: error, tone: .crit, dismiss: { writer.error = nil })
+        }
         if let error = copilotStore.errorMessage {
           if copilotStore.loaded {
             ADESettingsNotice(message: error, tone: .crit, dismiss: { copilotStore.errorMessage = nil })
@@ -2171,7 +2404,7 @@ struct CopilotAccountsSection: View {
             }
           }
           ForEach(copilotStore.accounts) { account in
-            accountRow(account)
+            accountRow(account, choices: choices)
           }
           if copilotStore.loaded, copilotStore.accounts.isEmpty, copilotStore.reusableGithubApp == nil {
             ADESettingsRow(
@@ -2282,10 +2515,11 @@ struct CopilotAccountsSection: View {
     }
   }
 
-  private func accountRow(_ account: CopilotGithubAccountSummary) -> some View {
+  private func accountRow(_ account: CopilotGithubAccountSummary, choices: SettingsAgentConnections) -> some View {
     let on = isOn(account)
     let name = streamerMode ? "@••••" : "@\(account.login)"
-    let isDefault = defaultAccountId == account.githubUserId
+    // A disabled, removed or replaced key still owns the saved default.
+    let isDefault = defaultsReady && choices.apiDefault == nil && defaultAccountId == account.githubUserId
     // "All computers" never reaches a computer that is kept separate, so the switch can't turn this on.
     let separateOff = !on && !onCloud && account.whereScope.needsExplicitName(for: machineKey, in: machineOptions)
     let detail = separateOff
@@ -2332,16 +2566,17 @@ struct CopilotAccountsSection: View {
         ))
         .labelsHidden()
         .tint(ADEColor.accent)
-        .disabled(copilotStore.busy || targetKey == nil || separateOff)
+        .disabled(copilotStore.busy || writer.saving || targetKey == nil || separateOff)
       }
       HStack(spacing: 14) {
         if account.needsReauth {
           Button("Reconnect") { connect(ephemeral: false) }
             .buttonStyle(ADEKitButtonStyle())
             .disabled(!copilotStore.copilotAppConfigured)
-        } else if on, !isDefault, canSetDefault {
-          Button("Set default") { setDefault(account) }
+        } else if on, !isDefault, usable.count > 1 || choices.apiDefault != nil {
+          Button("Set default") { setDefault(account, choices: choices) }
             .buttonStyle(ADEKitButtonStyle())
+            .disabled(!canSetDefault(choices))
         }
         Button { disconnectCandidate = account } label: {
           Text("Disconnect")
@@ -2352,15 +2587,19 @@ struct CopilotAccountsSection: View {
         }
         .buttonStyle(.plain)
       }
-      .disabled(copilotStore.busy)
+      .disabled(copilotStore.busy || writer.saving)
     }
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 11)
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
-  private func setDefault(_ account: CopilotGithubAccountSummary) {
+  private func setDefault(_ account: CopilotGithubAccountSummary, choices: SettingsAgentConnections) {
+    let owner = AccountService.shared.identity?.userId
     Task {
+      guard canSetDefault(choices), owner == AccountService.shared.identity?.userId,
+            connections.savedDefault == choices.savedDefault else { return }
+      writer.error = nil
       let saved: Bool
       if onCloud {
         saved = await copilotStore.setCloudDefault(githubUserId: account.githubUserId)
@@ -2369,10 +2608,20 @@ struct CopilotAccountsSection: View {
       } else {
         saved = false
       }
-      if saved {
-        ADEHaptics.success()
-        onChanged()
+      guard saved, owner == AccountService.shared.identity?.userId else { return }
+      // Save GitHub first. A failed account change must leave the key in
+      // place. Never clear a newer default, even on the same provider tab.
+      let confirmed = onCloud ? copilotStore.defaultCloudGithubUserId : copilotStore.machineDefaultGithubUserId
+      guard confirmed == account.githubUserId, defaultAccountId == confirmed, connections.savedDefault == choices.savedDefault else {
+        writer.error = "Couldn’t confirm the default for new chats. Check it again."
+        return
       }
+      if choices.apiDefault != nil {
+        await writer.clearSharedDefault(choices, using: syncService)
+        guard writer.error == nil else { return }
+      }
+      ADEHaptics.success()
+      onChanged()
     }
   }
 
@@ -2402,10 +2651,11 @@ struct CopilotAccountsSection: View {
           summary: summary,
           whereLabel: whereLabel,
           activeBadge: nil,
-          statusNote: usable.isEmpty ? "Uses your Copilot plan." : "Used when no GitHub account is on.",
+          statusNote: summary.useWhenSignedOut ? "Used when no GitHub account is on." : "Off for new chats.",
           canSelect: false,
           busy: apiKeys.busy,
           canManage: true,
+          showsManualOnly: false,
           onTestConnection: host.supportsProviderAccountsAction("ai.testProviderApiKey") ? {
             Task {
               if let result = await apiKeys.testProviderApiKey(provider: .copilot, using: host) {

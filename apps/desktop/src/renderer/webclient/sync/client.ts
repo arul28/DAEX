@@ -1,4 +1,5 @@
 import { BATCH_SOURCE_CHECK_TIMEOUT_MS } from "../../../shared/readTimeoutPolicy";
+import { assertConnectionRouteSupport, connectionRoutesEnabled } from "../../../shared/connectionRouteCapability";
 import { isWorkToolShowSurface } from "../../../shared/types/workToolShow";
 import type { SyncWorkToolShowPayload } from "../../../shared/types/sync";
 import type {
@@ -1163,6 +1164,8 @@ export class AdeSyncClient {
     opts: SendCommandOptions = {},
   ): Promise<unknown> {
     const generation = this.requireReadyGeneration();
+    // A saved draft can reconnect to a different host version before Send.
+    assertConnectionRouteSupport(this.supportsConnectionRoutes(), action, args);
     const commandId = opts.commandId ?? uuid();
     // Taking over a waiting entry would leave its caller without an answer.
     if (this.pendingCommands.has(commandId)) {
@@ -1777,6 +1780,11 @@ export class AdeSyncClient {
 
   supportsProjectSwitchInPlace(): boolean {
     return this.latestHello?.features?.projectSwitchInPlaceV1 === true && this.connection.isConnected();
+  }
+
+  supportsConnectionRoutes(): boolean {
+    return this.readiness === "ready" && this.connection.isConnected()
+      && connectionRoutesEnabled(this.latestHello?.features);
   }
 
   hasChatSubscription(sessionId: string): boolean {

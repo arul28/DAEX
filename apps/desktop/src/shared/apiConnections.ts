@@ -1,4 +1,14 @@
+import { apiConnectionId, connectionTextField as textField, validConnectionModel } from "./connectionRoute";
+import type { ModelsByHarness } from "./connectionCompatibility";
+import {
+  CONNECTION_HARNESSES, isConnectionHarness, type ConnectionChange, type ConnectionHarness, type ConnectionPreferences,
+} from "./connectionPreferences";
+import { nativeKeyEndpoint, parseNativeKeyRef, type NativeKeyRef, type NativeKeySource } from "./nativeKeyLink";
+import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId, isOpenCodeHouseProvider, isOpenCodeZenFreeModel, type OpenCodeHouseProviderId } from "./opencodeProviders";
+import { nativeKeyProvider } from "./types/apiCredentials";
 import { MAX_MACHINES_IN_LIST, whereAllowsMachine, type WhereScope } from "./whereScope";
+
+export type { ModelsByHarness };
 
 // Presets describe the address a person enters. The runtime selects the adapter.
 export const API_FORMATS = {
@@ -13,6 +23,7 @@ export const API_FORMATS = {
 } as const;
 
 export type ApiFormat = keyof typeof API_FORMATS;
+export const OPEN_CODE_CONSOLE_BASE_URL = "https://opencode.ai/inference/openai/v1";
 
 // OpenCode 2.6.7's Responses adapter requires a nonempty apiKey before it
 // constructs a request, including for localhost and header-only gateways.
@@ -23,11 +34,19 @@ export type ConnectionDetails = {
   format: ApiFormat;
   baseUrl: string;
   where: WhereScope;
+  /** Missing on legacy OpenCode connections. An explicit empty list enables no harness. */
+  harnesses?: ConnectionHarness[];
+  /** An explicit link to an existing account key. No key or headers are stored on the link. */
+  nativeKeyRef?: NativeKeyRef;
+  /** One explicit Console key for selected native paid Zen and Go registry IDs. */
+  openCodeConsole?: true;
 };
 
 // No secrets in the list, even when the viewer can edit this connection.
 type ConnectionModels = {
   models: string[];
+  /** Compatibility hints only. [] means no selected matches, and omission means unknown. */
+  modelsByHarness?: ModelsByHarness;
   /** Display only. Model IDs stay unchanged for tests, launches, recents and saved chats. */
   modelNicknames?: Record<string, string>;
   testedModel?: string;
@@ -46,10 +65,11 @@ export type ConnectionDraft = ConnectionDetails & {
   headers: { name: string; value: string }[];
 };
 
-
 export type StoredApiConnection = ConnectionDraft & ConnectionModels & { id: string };
 export type ApiConnectionOperation =
   | { action: "list" }
+  | { action: "preferences" }
+  | { action: "changePreference"; change: ConnectionChange; revision: string }
   | { action: "models"; draft: ConnectionDraft }
   | { action: "test"; draft: ConnectionDraft; model: string }
   | ({ action: "save"; draft: ConnectionDraft; revision?: string } & ConnectionModels)
@@ -57,14 +77,21 @@ export type ApiConnectionOperation =
 
 export type ApiConnectionResult = {
   connections?: ApiConnection[];
+  nativeKeys?: NativeKeySource[];
   connection?: ApiConnection;
+  preferences?: ConnectionPreferences;
+  /** "absent" until the first change is saved. */
+  preferencesRevision?: string;
   models?: string[];
+  modelsByHarness?: ModelsByHarness;
   ok?: boolean;
 };
 
 export const apiConnectionPrefix = "api-connection/";
+export const connectionPreferencesVaultKey = "connection-preferences-v1";
 export const apiConnectionPath = "/cloud/api-connections";
-export const apiConnectionId = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+export const connectionPreferencesPath = apiConnectionPath + "/preferences";
+export { apiConnectionId, validConnectionModel };
 
 export const OPENCODE_API_CONNECTION_PROVIDER_PREFIX = "daex-";
 
@@ -82,7 +109,7 @@ export function connectionModelName(row: Pick<ApiConnection, "name" | "modelNick
 }
 
 export function hasTestedApiKey(row: ApiConnection | StoredApiConnection): boolean {
-  return !!row.testedModel && !!("key" in row ? row.key : row.keyTail);
+  return !row.openCodeConsole && !!row.testedModel && !!("key" in row ? row.key : row.keyTail);
 }
 
 export function isOpenCodeApiConnectionProviderId(providerId: string | null | undefined): boolean {
@@ -111,8 +138,13 @@ function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-function textField(value: unknown, max: number): value is string {
-  return typeof value === "string" && value.length <= max && !/[\p{Cc}]/u.test(value);
+/** A missing payer revision is a stale choice, including when the OpenCode
+ * selection parser would otherwise reject it before the vault lookup. */
+export function apiDefaultMissingRevision(change: unknown): boolean {
+  if (!object(change) || change.kind !== "default" || change.forNewChats !== true || !object(change.selection)) return false;
+  const { id, keyVersion } = change.selection;
+  return typeof id === "string" && id.startsWith("api:") && apiConnectionId.test(id.slice(4))
+    && (keyVersion == null || keyVersion === "");
 }
 
 export function connectionWhere(raw: unknown, stored = false): WhereScope | null {
@@ -150,11 +182,31 @@ export function connectionBasePath(path: string, format: ApiFormat): string {
 
 export function parseConnectionDraft(input: unknown, stored = false): ConnectionDraft | null {
   if (!object(input)) return null;
-  const { id, name, format, baseUrl, key, headers } = input;
+  const { id, name, format, baseUrl, key, headers, harnesses } = input;
+  if (harnesses !== undefined && (!Array.isArray(harnesses) || harnesses.length > CONNECTION_HARNESSES.length
+    || !harnesses.every(isConnectionHarness) || new Set(harnesses).size !== harnesses.length)) return null;
   const where = connectionWhere(input.where, stored);
   if (id !== undefined && (!textField(id, 36) || !apiConnectionId.test(id))) return null;
   if (!where || !textField(name, 100) || !name.trim() || !textField(format, 32) || !Object.hasOwn(API_FORMATS, format)) return null;
   if (!textField(baseUrl, 1024) || !textField(key, 8192) || !Array.isArray(headers) || headers.length > 16) return null;
+  if (input.openCodeConsole !== undefined) {
+    // Compare the submitted address verbatim. An ordinary connection to this
+    // same URL stays ordinary. Only an edit can retain an existing Console key.
+    if (input.openCodeConsole !== true || baseUrl !== OPEN_CODE_CONSOLE_BASE_URL || format !== "chat"
+      || input.nativeKeyRef !== undefined || headers.length || harnesses?.length !== 1 || harnesses[0] !== "opencode"
+      || (!key.trim() && (stored || !id)) || (key.trim() && !/^[\x21-\x7e]+$/.test(key.trim()))) return null;
+    return { id, name: name.trim(), format, baseUrl, key: key.trim(), where, headers: [], harnesses, openCodeConsole: true };
+  }
+  if (input.nativeKeyRef !== undefined) {
+    const nativeKeyRef = parseNativeKeyRef(input.nativeKeyRef);
+    if (!nativeKeyRef || key !== "" || headers.length || !harnesses) return null;
+    const endpoint = nativeKeyEndpoint(nativeKeyRef.provider);
+    // Compare the submitted address verbatim, before URL normalization. The
+    // provider's own harness must keep its native billing and selection path.
+    if (baseUrl !== endpoint.baseUrl || format !== endpoint.format
+      || harnesses.some(harness => nativeKeyProvider(harness) === nativeKeyRef.provider)) return null;
+    return { id, name: name.trim(), ...endpoint, key: "", headers: [], nativeKeyRef, where, harnesses };
+  }
   const address = apiBase(baseUrl);
   if (!address || /\/models\/[^/]+:(?:stream)?generateContent\/?$/i.test(address.pathname) || (isLoopback(address) && whereAllowsMachine(where, null, true))) return null;
   if (key.trim() && !/^[\x21-\x7e]+$/.test(key.trim())) return null;
@@ -167,15 +219,31 @@ export function parseConnectionDraft(input: unknown, stored = false): Connection
     names.add(lower);
     parsed.push({ name: header.name, value: header.value });
   }
-  return { id, name: name.trim(), format: format as ApiFormat, baseUrl: address.origin + connectionBasePath(address.pathname, format as ApiFormat), key: key.trim(), where, headers: parsed };
+  return {
+    id, name: name.trim(), format: format as ApiFormat, baseUrl: address.origin + connectionBasePath(address.pathname, format as ApiFormat),
+    key: key.trim(), where, headers: parsed, ...(harnesses !== undefined ? { harnesses } : {}),
+  };
 }
 
-export function validConnectionModel(id: unknown): id is string {
-  if (!textField(id, 200) || !id || id.trim() !== id || ["__proto__", "constructor", "prototype"].includes(id)
-    || /(^|\/)\.{1,2}(\/|$)|[?#\\]/.test(id)) return false;
-  // Cloud launch accepts 300 ASCII characters including opencode/daex-<uuid>/.
-  try { return encodeURIComponent(id).length <= 300 - "opencode/daex-".length - 36 - 1; }
-  catch { return false; }
+/** Classify a canonical, selected model ID. This says nothing about a key's
+ * entitlement to use either service, even when both list the same raw model. */
+export function openCodeConsoleModelSource(id: string): OpenCodeHouseProviderId | null {
+  if (typeof id !== "string" || id.length > 300) return null;
+  const model = decodeOpenCodeRegistryId(id);
+  if (!model) return null;
+  const { openCodeProviderId: source, openCodeModelId: raw } = model;
+  if (!isOpenCodeHouseProvider(source) || !validConnectionModel(raw)
+    || encodeOpenCodeRegistryId(source, raw) !== id
+    || (source === "opencode" && isOpenCodeZenFreeModel(raw))) return null;
+  return source;
+}
+
+/** A native plan must be explicitly selected on a Console row. Neither its
+ * endpoint nor the presence of the other plan makes a key eligible. */
+export function matchesConsoleSource(row: ApiConnection, harness: ConnectionHarness, source: string): boolean {
+  if (!row.openCodeConsole) return !isOpenCodeHouseProvider(source);
+  return harness === "opencode" && row.harnesses?.length === 1 && row.harnesses[0] === "opencode"
+    && row.models.some(model => openCodeConsoleModelSource(model) === source);
 }
 
 /** The only projection exposed by the account service. Never spread a stored record into a reply. */
@@ -183,22 +251,62 @@ export function apiConnectionSummary(row: StoredApiConnection, revision: string)
   const { id, name, baseUrl, format, where, models, testedModel, key, headers, modelNicknames } = row;
   return {
     id, name, baseUrl, format, where, models, testedModel, revision, modelNicknames,
-    keyTail: key ? (key.length > 8 ? key.slice(-4) : "••••") : undefined,
+    ...(row.modelsByHarness ? { modelsByHarness: row.modelsByHarness } : {}),
+    ...(row.harnesses !== undefined ? { harnesses: row.harnesses } : {}),
+    ...(row.nativeKeyRef ? { nativeKeyRef: row.nativeKeyRef } : {}),
+    ...(row.openCodeConsole ? { openCodeConsole: true } : {}),
+    keyTail: row.nativeKeyRef ? "••••" : key ? (key.length > 8 ? key.slice(-4) : "••••") : undefined,
     headerNames: headers.map(h => h.name),
   };
 }
 
+const maxStoredConnectionLength = 64_000;
+const scopedConnectionVersion = 2;
+
+/** A legacy runtime ignores new fields on a flat record and registers the
+ * credential as a generic OpenCode provider. Keep every required field inside
+ * the envelope, including for [] and explicit OpenCode-only selections.
+ * Console keys and native links always require an explicit harness list. */
+export function serializeStoredApiConnection(row: StoredApiConnection): string | null {
+  const scoped = row.harnesses !== undefined || row.openCodeConsole === true || row.nativeKeyRef !== undefined;
+  const value = JSON.stringify(scoped ? { version: scopedConnectionVersion, connection: row } : row);
+  return value.length <= maxStoredConnectionLength ? value : null;
+}
+
 export function parseStoredApiConnection(value: string): StoredApiConnection | null {
-  if (!value || value.length > 64_000) return null;
+  if (!value || value.length > maxStoredConnectionLength) return null;
   try {
-    const raw: unknown = JSON.parse(value);
+    const payload: unknown = JSON.parse(value);
+    if (!object(payload)) return null;
+    let raw = payload;
+    // A damaged or future envelope must never fall through to the flat
+    // reader. Flat records remain valid for existing rows and editor DTOs.
+    if (Object.hasOwn(payload, "version") || Object.hasOwn(payload, "connection")) {
+      if (payload.version !== scopedConnectionVersion || Object.keys(payload).length !== 2
+        || !object(payload.connection) || !Array.isArray(payload.connection.harnesses)
+        || Object.hasOwn(payload.connection, "version") || Object.hasOwn(payload.connection, "connection")) return null;
+      raw = payload.connection;
+    }
     const draft = parseConnectionDraft(raw, true);
-    if (!draft?.id || !object(raw) || !Array.isArray(raw.models) || !raw.models.length || raw.models.length > 5000) return null;
-    if (!raw.models.every(validConnectionModel) || draft.headers.some(h => !h.value.trim())) return null;
-    if (!draft.key && draft.format === "responses") return null;
-    if (!draft.key && !draft.headers.length && !isLoopback(new URL(draft.baseUrl))) return null;
+    if (!draft?.id || !Array.isArray(raw.models) || !raw.models.length || raw.models.length > 5000) return null;
+    if (draft.openCodeConsole) {
+      if (raw.modelsByHarness !== undefined || !raw.models.every(id => openCodeConsoleModelSource(id))) return null;
+    } else if (!raw.models.every(validConnectionModel)) return null;
+    if (draft.headers.some(h => !h.value.trim())) return null;
+    if (!draft.nativeKeyRef && !draft.key && (draft.format === "responses"
+      || (!draft.headers.length && !isLoopback(new URL(draft.baseUrl))))) return null;
     const selected = new Set<string>(raw.models);
     const models = [...selected];
+    const modelsByHarness: ModelsByHarness = {};
+    if (raw.modelsByHarness !== undefined) {
+      if (!object(raw.modelsByHarness)) return null;
+      for (const [harness, ids] of Object.entries(raw.modelsByHarness)) {
+        if ((harness !== "codex" && harness !== "claude") || !Array.isArray(ids)
+          || ids.length > 5000 || !ids.every(validConnectionModel)) return null;
+        // Preserve [] even when none of this client's models were selected.
+        modelsByHarness[harness] = [...new Set(ids.filter(id => selected.has(id)))];
+      }
+    }
     const names: [string, string][] = [];
     if (raw.modelNicknames !== undefined) {
       if (!object(raw.modelNicknames)) return null;
@@ -208,7 +316,12 @@ export function parseStoredApiConnection(value: string): StoredApiConnection | n
         if (nickname.trim()) names.push([model, nickname.trim()]);
       }
     }
-    const testedModel = typeof raw.testedModel === "string" && models.includes(raw.testedModel) ? raw.testedModel : undefined;
-    return { ...draft, id: draft.id, models, testedModel, ...(names.length ? { modelNicknames: Object.fromEntries(names) } : {}) };
+    const testedModel = !draft.nativeKeyRef && !draft.openCodeConsole && typeof raw.testedModel === "string" && models.includes(raw.testedModel)
+      ? raw.testedModel : undefined;
+    return {
+      ...draft, id: draft.id, models, testedModel,
+      ...(Object.keys(modelsByHarness).length ? { modelsByHarness } : {}),
+      ...(names.length ? { modelNicknames: Object.fromEntries(names) } : {}),
+    };
   } catch { return null; }
 }

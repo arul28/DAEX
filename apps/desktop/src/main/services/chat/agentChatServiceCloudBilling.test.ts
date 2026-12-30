@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import {
   claudeSdkCreateSessionCompat,
   codexAppServerSpawns,
   createService,
   fs,
   installClaudeResponseFixture,
+  mapPermissionToCodex,
   path,
   readPersistedChatState,
   tmpRoot,
@@ -95,7 +97,7 @@ it.each(["claude", "codex"] as const)("pins the %s key only for new chats that s
   const keys = await import("../ai/apiKeyStore");
   const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
     provider: provider === "codex" ? "openai" : "anthropic", credentialId: "default",
-    label: "Native", source: "store", createdAt: "", updatedAt: "",
+    label: "Native", source: "store", createdAt: "", updatedAt: "", keyVersion: "a".repeat(32),
   });
   const secret = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("saved-native-key");
   const launch = await import("./harnessPresetLaunch");
@@ -165,7 +167,7 @@ it.each(["claude", "codex"] as const)("pins the %s key only for new chats that s
       expect((await create()).credentialId).toBeFalsy();
       vi.stubEnv("OPENAI_BASE_URL", "");
       expect((await create()).credentialId).toBe("default");
-      const key = { provider: "openai", credentialId: "default", label: "Native", source: "store" as const, createdAt: "", updatedAt: "" };
+      const key = original;
       summary.mockReturnValue({ ...key, useWhenSignedOut: false });
       expect((await create()).credentialId).toBeFalsy();
       const args = { laneId: "lane-1", provider, model: "gpt-5.4" };
@@ -193,7 +195,7 @@ it.each(["claude", "codex"] as const)("pins the %s key only for new chats that s
 });
 
 it("keeps selected accounts off the Cloud key and carries explicit keys only within the same provider", async () => {
-  const { service } = createService();
+  const { service, sessionService } = createService();
   const adeHome = fs.mkdtempSync(path.join(tmpRoot, "ade-codex-cloud-default-"));
   const codexHome = path.join(adeHome, ".codex");
   fs.mkdirSync(codexHome, { recursive: true });
@@ -205,6 +207,10 @@ it("keeps selected accounts off the Cloud key and carries explicit keys only wit
   const { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } = accounts;
   const apiKeyStore = await import("../ai/apiKeyStore");
   resetSharedProviderInstanceStoresForTests();
+  const history = await import("../externalSessions/events");
+  const realHistory = await vi.importActual<typeof history>("../externalSessions/events");
+  const mapping = await vi.importActual<typeof import("./permissionMapping")>("./permissionMapping");
+  const previousMapping = vi.mocked(mapPermissionToCodex).getMockImplementation()!;
   const summarySpy = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockReturnValue({
     provider: "openai", credentialId: "default", label: "OpenAI API key",
     source: "store", envVar: "OPENAI_API_KEY", updatedAt: "2026-01-01T00:00:00.000Z",
@@ -213,6 +219,8 @@ it("keeps selected accounts off the Cloud key and carries explicit keys only wit
     status: "ready", provider: "codex", instanceId: null, env: {},
   } as any);
   try {
+    // The shared harness maps every mode to Plan. Check the real Full access policy too.
+    vi.mocked(mapPermissionToCodex).mockImplementation(mapping.mapPermissionToCodex);
     const store = getMachineProviderInstanceStore();
     const secondary = store.create({ provider: "codex", label: "Work" }).instance;
     store.setDefault(secondary.id);
@@ -246,7 +254,83 @@ it("keeps selected accounts off the Cloud key and carries explicit keys only wit
     summarySpy.mockReturnValue({ ...key, keyVersion: pick.cloudKeyVersion });
     await expect(service.updateSession(pick)).resolves.toMatchObject({ provider: "codex", credentialId: "default" });
     expect((await service.getSessionSummary(source.id))?.credentialId).toBe("default");
+
+    // The subscription CLI's history is local. Even its fork must never open
+    // a Codex chat on the subscription just to read the source thread.
+    const threadId = "47e7e1ad-7053-494c-b653-2e9001422cef";
+    const dir = path.join(codexHome, "sessions", "2026", "07", "12");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `rollout-2026-07-12T00-00-00-${threadId}.jsonl`), [
+      { type: "session_meta", payload: { id: threadId, originator: "codex_cli_rs", cwd: tmpRoot } },
+      { type: "event_msg", payload: { type: "user_message", message: "Keep the CLI context" } },
+      { type: "event_msg", payload: { type: "agent_message", message: "CLI answer" } },
+    ].map(row => JSON.stringify({ ...row, timestamp: "2026-07-12T00:00:00.000Z" })).join("\n") + "\n");
+    // Discover and replay the fixture from the isolated Codex home. The
+    // harness normally returns an empty history without consulting disk.
+    vi.mocked(history.discoverExternalSessionRecord).mockImplementation(realHistory.discoverExternalSessionRecord);
+    vi.mocked(history.jsonlSourceFor).mockImplementation(realHistory.jsonlSourceFor);
+    vi.mocked(history.loadWholeExternalSessionHistory).mockImplementation(realHistory.loadWholeExternalSessionHistory);
+    sessionService.create({ sessionId: "cli", tracked: true, toolType: "codex", laneId: "lane-1" });
+    const free = { sourceSessionId: "cli", mode: "fork", targetModelId: "opencode/opencode/big-pickle", handoffRequestId: randomUUID() } as const;
+    await expect(service.handoffSession(free)).rejects.toThrow(/no CLI conversation/i);
+    sessionService.get("cli")!.resumeMetadata = { provider: "codex", targetKind: "thread", targetId: threadId, launch: {} };
+    expect(service.getSessionCapabilities({ sessionId: "cli" }).handoffConnectionSupport).toBe(1);
+    const destination = {
+      sourceSessionId: "cli", targetModelId: "openai/gpt-5.5",
+      targetConnection: { harness: "codex", source: "openai", id: "key:openai:default", keyVersion: pick.cloudKeyVersion },
+      permissionMode: "plan", reasoningEffort: "low", fastMode: true,
+    } as const;
+    await expect(service.handoffSession({ ...free, targetModelId: destination.targetModelId })).rejects.toThrow(/free model/i);
+    sessionService.get("cli")!.resumeMetadata!.instanceId = secondary.id;
+    await expect(service.handoffSession({ ...destination, mode: "fork", handoffRequestId: randomUUID() }))
+      .rejects.toThrow(/saved conversation is unavailable/i);
+    sessionService.get("cli")!.resumeMetadata!.instanceId = "codex";
+    for (const mode of ["fork", "brief"] as const) {
+      const request = { ...destination, mode, handoffRequestId: randomUUID() };
+      let before = sessionService.create.mock.calls.length;
+      for (const permissionMode of [undefined, "default", "edit", "auto", "config-toml"] as const) {
+        await expect(service.handoffSession({ ...request, permissionMode })).rejects.toThrow(/Plan or Full access/i);
+      }
+      expect(sessionService.create).toHaveBeenCalledTimes(before);
+      summarySpy.mockReturnValue({ ...key, keyVersion: "b".repeat(32) });
+      await expect(service.handoffSession(request)).rejects.toThrow(/key changed/i);
+      expect(sessionService.create).toHaveBeenCalledTimes(before);
+      if (mode === "brief") {
+        // A replacement after creation but before first send leaves no empty
+        // chat. A retry after restoring the selection is still safe.
+        const create = sessionService.create.getMockImplementation()!;
+        sessionService.create.mockImplementationOnce((args: Parameters<typeof create>[0]) => {
+          create(args);
+          summarySpy.mockReturnValue({ ...key, keyVersion: "b".repeat(32) });
+        });
+        summarySpy.mockReturnValue({ ...key, keyVersion: pick.cloudKeyVersion });
+        await expect(service.handoffSession(request)).rejects.toThrow(/key changed/i);
+        before += 1;
+        expect(sessionService.create).toHaveBeenCalledTimes(before);
+        expect(sessionService.get(sessionService.create.mock.calls.at(-1)![0].sessionId)).toBeNull();
+      }
+      summarySpy.mockReturnValue({ ...key, keyVersion: pick.cloudKeyVersion, useForCloudChats: false });
+      const [result, concurrent] = await Promise.all([service.handoffSession(request), service.handoffSession(request)]);
+      expect(concurrent.session.id).toBe(result.session.id);
+      expect((await service.handoffSession(request)).session.id).toBe(result.session.id);
+      await expect(service.handoffSession({ ...request, handoffNote: "changed" })).rejects.toThrow(/options changed/i);
+      expect(sessionService.create).toHaveBeenCalledTimes(before + 1);
+      expect(result.session).toMatchObject({
+        provider: "codex", credentialId: "default", connectionKeyVersion: pick.cloudKeyVersion, modelId: destination.targetModelId,
+        permissionMode: "plan", codexSandbox: "read-only", reasoningEffort: "low", fastMode: true,
+      });
+      expect(result.session.instanceId).toBeUndefined();
+      expect(result.usedFallbackSummary).toBe(mode === "brief");
+      await expect(service.handoffSession({ ...request, handoffRequestId: randomUUID(), permissionMode: "full-auto" }))
+        .resolves.toMatchObject({
+          session: { permissionMode: "full-auto", codexConfigSource: "flags", codexSandbox: "danger-full-access", codexApprovalPolicy: "never" },
+        });
+    }
   } finally {
+    vi.mocked(mapPermissionToCodex).mockImplementation(previousMapping);
+    vi.mocked(history.discoverExternalSessionRecord).mockResolvedValue(null);
+    vi.mocked(history.jsonlSourceFor).mockReturnValue(null);
+    vi.mocked(history.loadWholeExternalSessionHistory).mockResolvedValue({ events: [], partial: null });
     summarySpy.mockRestore();
     brainSpy.mockRestore();
     resetSharedProviderInstanceStoresForTests();

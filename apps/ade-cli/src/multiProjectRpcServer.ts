@@ -4209,6 +4209,8 @@ export function createMultiProjectRpcRequestHandler(
           // this machine proves is that repository (a rename).
           expectedRepositoryCheck: true,
           expectedCheckoutCheck: true,
+          // SSH clients have no sync hello. Mirror its connectionRoutes feature.
+          connectionRoutes: true,
           // `chat.sendMessage` drops a repeat of a `clientSendId` it has seen.
           // A client retries a send of unknown outcome only against this.
           clientSendDedupe: true,

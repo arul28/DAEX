@@ -14,6 +14,8 @@ import {
   type CloudChatMessageSettings,
 } from "../../../../account-directory/src/cloud/contract";
 import { isAccountAnsweredPin } from "../../shared/adeCloud/binding";
+import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel } from "../../shared/connectionRoute";
+import { hasBoundModelMention } from "../../shared/connectionRouteCapability";
 import { sendCarriesFiles } from "../../shared/adeCloud/chatQueue";
 import { captureError } from "../../shared/sentry/capture";
 import { BRAND } from "../../shared/brand";
@@ -70,6 +72,7 @@ export const SAVED_CHAT_COMPUTER_GONE_MESSAGE = "This computer was deleted. Its 
  * computer refused for its move says it after (`withSavedChatReads`).
  */
 export const CHAT_MOVE_HOLDS_FILES_MESSAGE = "Files and comments can't go while this chat's computer moves. They stay here; send them once the move is done.";
+const BOUND_MENTION_UNSUPPORTED = `This chat’s computer couldn’t verify the mentioned account or key. Check that ${BRAND.NAME} is up to date there and try again.`;
 
 export type SavedChatLocation = {
   /** The machine the chat lives on now: a send goes there. */
@@ -656,10 +659,14 @@ function chatProviderForModel(modelId: string, scopeKey?: string): string | null
 
 /** The chat's agent once the picks apply: a picked model's own, else the saved row's. Null when neither is known. */
 export function pickedChatProvider(
-  row: Pick<CloudSavedChatRow, "provider">,
+  row: Pick<CloudSavedChatRow, "provider"> & { settings?: CloudSavedChatRow["settings"] },
   picks: { modelId?: string | null } | null,
   scopeKey?: string,
 ): string | null {
+  // A direct model is a raw provider ID. Even an exact registry hit can
+  // belong to a different agent from the one running this connection.
+  const route = decodeConnectionRoute(row.settings?.presetId);
+  if (route && (!picks?.modelId || picks.modelId === route.model)) return route.harness;
   return (picks?.modelId ? chatProviderForModel(picks.modelId, scopeKey) : null) ?? row.provider ?? null;
 }
 
@@ -781,8 +788,29 @@ const QUEUE_CARRIED_UPDATE_KEYS: ReadonlySet<string> = new Set([
   ...CONTROL_FIELDS,
 ]);
 
-function updateCarriedByQueue(args: AgentChatUpdateSessionArgs): boolean {
-  return Object.entries(args).every(([key, value]) => QUEUE_CARRIED_UPDATE_KEYS.has(key) || value === undefined);
+/** A saved copy cannot acknowledge a payer change. A queue can continue
+ * an existing direct route only at its original model and revision. */
+export function chatRouteNeedsComputer(
+  args: Partial<AgentChatUpdateSessionArgs>,
+  current?: {
+    presetId?: string | null; modelId?: string | null; provider?: string | null;
+    credentialId?: string | null; openCodeSelection?: unknown;
+  } | null,
+): boolean {
+  if (args.connection !== undefined || args.openCodeSelection !== undefined || args.connectionKeyVersion !== undefined
+    || args.cloudApiKey !== undefined || args.cloudKeyVersion !== undefined
+    || isConnectionRoute(args.presetId)
+    || (args.presetId !== undefined && args.presetId !== (current?.presetId ?? null))) return true;
+  const model = decodeConnectionRoute(current?.presetId)?.model ?? current?.modelId;
+  if (!args.modelId || args.modelId === model) return false;
+  return Boolean(isConnectionRoute(current?.presetId) || current?.openCodeSelection
+    || isOpenCodeConnectionModel(model) || isOpenCodeConnectionModel(args.modelId)
+    || (current?.credentialId && chatProviderForModel(args.modelId) !== current.provider));
+}
+
+function updateCarriedByQueue(args: AgentChatUpdateSessionArgs, row: CloudSavedChatRow): boolean {
+  return !chatRouteNeedsComputer(args, { ...row.settings, provider: row.provider, modelId: row.settings?.modelId ?? row.model })
+    && Object.entries(args).every(([key, value]) => QUEUE_CARRIED_UPDATE_KEYS.has(key) || value === undefined);
 }
 
 /**
@@ -802,7 +830,9 @@ export function picksChangeAccessLevel(
   const controls = controlPicksOf(picks);
   if (!ACCESS_CONTROL_FIELDS.some((key) => controls[key] !== undefined)) return false;
   const from = row.provider ?? null;
-  const to = picks.modelId ? chatProviderForModel(picks.modelId, scopeKey) : from;
+  const to = picks.modelId
+    ? isConnectionRoute(row.settings?.presetId) ? decodeConnectionRoute(row.settings?.presetId)?.harness : chatProviderForModel(picks.modelId, scopeKey)
+    : from;
   if (!from || !to) return true;
   const switched: SessionPermissionFields = { ...(savedChatSettingsSummaryFields({ settings: row.settings ?? null }) as SessionPermissionFields), provider: to };
   if (to !== from) capPermissionsForProviderSwitch(switched, from);
@@ -1303,6 +1333,9 @@ export function withSavedChatReads(
     if (refusedForMove(settled.error)) {
       throw moveRefusal(sendCarriesFiles(args) ? CHAT_MOVE_HOLDS_FILES_MESSAGE : personErrorText(settled.error));
     }
+    // The queue also returns "unsupported" when the host cannot check a
+    // connection. Never translate that refusal into a wake and direct retry.
+    if (hasBoundModelMention(args.text)) throw new Error(BOUND_MENTION_UNSUPPORTED);
     // Refused before leaving, or explicitly refused while going to sleep
     // (`refusedForSleep`) when the queue can't take this send (thread comments,
     // files, an older server): wake the computer and retry once; if wake fails
@@ -1470,7 +1503,8 @@ export function withSavedChatReads(
       invalidateSavedChatPageCacheForChat(bridge, args.sessionId);
       const resolveMovedKey = (match: { laneId?: string | null; fromInstanceId?: string | null; machineKey?: string | null }) =>
         reach?.movedMachineKeyFor?.(match) ?? movedCloudLaneLookup?.(match) ?? null;
-      const location = locate(args.sessionId, pin);
+      const bound = hasBoundModelMention(args.text);
+      const location = bound ? locateOrOfflineCloud(args.sessionId, pin) : locate(args.sessionId, pin);
       if (location?.computerGone) {
         const movedKey = resolveMovedKey({ laneId: location.row.laneId ?? null, fromInstanceId: location.row.instanceId, machineKey: location.machineKey });
         if (movedKey && reach?.queueSend && await reach.queueSend({ machineKey: movedKey, chatId: location.chatId, pinKey: location.pinKey ?? pin?.key, row: location.row }, args) === "sent") {
@@ -1483,12 +1517,18 @@ export function withSavedChatReads(
       // So is an ADE Cloud computer this window has a connection to that went
       // to sleep: a plain send through the connection only dials, which an
       // asleep computer does not answer.
+      if (bound && location && !reach) throw new Error(BOUND_MENTION_UNSUPPORTED);
       if (!location || !reach || !(isSavedChatsMachineId(location.machineId) || isCloudConnectionTarget(location.machineId))) {
         // Picks made while the chat rested reach it before this send.
-        await applyDirectSendPicks(args.sessionId, location, (picks) => wakeOnRefusal(pin, args.sessionId, (callPin) => api.updateSession({ sessionId: args.sessionId, ...picks }, callPin), true), pin?.key);
+        await applyDirectSendPicks(args.sessionId, location, (picks) => {
+          const update = { sessionId: args.sessionId, ...picks };
+          return bound ? api.updateSession(update, pin)
+            : wakeOnRefusal(pin, args.sessionId, (callPin) => api.updateSession(update, callPin), true);
+        }, pin?.key);
         const target = args.clientSendId && reach?.queueSend ? cloudConnectionQueueTarget(pin, args.sessionId) : null;
         if (!target || !reach?.queueSend) {
           try {
+            if (bound) return await sendDirect(args, pin);
             return await wakeOnRefusal(pin, args.sessionId, (callPin) => sendDirect(args, callPin));
           } catch (error) {
             if (goneConnection(error) && pin?.kind === "remote" && reach?.queueSend) {
@@ -1508,6 +1548,7 @@ export function withSavedChatReads(
       // The account's queue keeps the message and wakes the computer; the
       // send never waits for the computer to come up.
       if (reach.queueSend && await reach.queueSend(location, args) === "sent") return;
+      if (bound) throw new Error(BOUND_MENTION_UNSUPPORTED);
       // A direct send (thread comments, files, an older server): the picks the
       // queue would have carried reach the chat first. Reuse a pin just woken
       // for this send's hand-over, and retry once if the computer refused
@@ -1538,7 +1579,7 @@ export function withSavedChatReads(
       // carries them, so metadata/settings updates on a resting cloud chat
       // NEVER wake the computer.
       if (isRestingCloud) {
-        if (updateCarriedByQueue(args)) {
+        if (updateCarriedByQueue(args, location.row)) {
           notePicks(location.chatId, args);
           return savedChatSessionAfterPick(location);
         }
@@ -1550,9 +1591,9 @@ export function withSavedChatReads(
         }
         throw new Error(`This chat's ${BRAND.CLOUD_NAME} computer is asleep. Wake it or send a message before changing chat details.`);
       }
-      // This change reaches the computer now: older waiting picks of the same keys must not follow it.
+      const applied = await api.updateSession(args, pin);
       dropPicksSetBy(args.sessionId, args);
-      return api.updateSession(args, pin);
+      return applied;
     },
     // A message typed while a turn reads running. It names the turn it may
     // join, so after the wake it goes in once or is refused, never twice.
@@ -1623,6 +1664,42 @@ export function withSavedChatReads(
     has: (_target, property) => Object.hasOwn(savedReads, property) || Reflect.has(api, property),
   });
   sendReaches.set(wrappedApi, forSend);
+  // Only an actual Send or Retry can wake a computer for a switch. Use
+  // the underlying API on the reached pin even while the sidebar still
+  // reads the saved copy. Never race this send against the account queue,
+  // whose last saved route may still belong to a different payer.
+  routeUpdates.set(wrappedApi, async (args, pin, confirm, beforeUpdate) => {
+    const { sessionId } = args;
+    const location = locateOrOfflineCloud(sessionId, pin);
+    const waiting = queuedChatPicks.get(sessionId);
+    const earlier = sentChatPicks.get(sessionId)?.slice();
+    const live = await forSend(sessionId, pin, async (target) => {
+      if (target.kind !== "remote" || isAccountAnsweredPin(target)) {
+        throw new Error("Couldn’t reach this chat’s computer to confirm the account or key. Try sending again.");
+      }
+      // The user can take the message back while this computer wakes.
+      beforeUpdate?.();
+      const applied = await api.updateSession(args, target);
+      confirm(applied);
+      return target;
+    }, false);
+    // A native switch intentionally omits presetId. Neither a pending
+    // preset nor a previous send's model may undo the confirmed switch.
+    if (queuedChatPicks.get(sessionId) === waiting) {
+      dropPicksSetBy(sessionId, { ...args, modelId: "", presetId: null });
+    }
+    for (const sent of earlier ?? []) {
+      delete sent.picks.modelId;
+      delete sent.picks.presetId;
+    }
+    return async (message) => {
+      if (message.sessionId !== sessionId) throw new Error("The selected chat changed. Try sending again.");
+      invalidateSavedChatPageCacheForChat(bridge, sessionId);
+      const result = await withMoveSentence(() => sendDirect(message, live));
+      if (location) reach?.reached(location);
+      return result;
+    };
+  });
   return wrappedApi;
 }
 
@@ -1643,6 +1720,18 @@ export type ChatSendReach = <T>(
 ) => Promise<T>;
 
 const sendReaches = new WeakMap<object, ChatSendReach>();
+
+type ChatRouteUpdate = (
+  update: AgentChatUpdateSessionArgs,
+  pin: OpenProjectBinding,
+  confirm: (session: Awaited<ReturnType<AgentChatApi["updateSession"]>>) => void,
+  beforeUpdate?: () => void,
+) => Promise<AgentChatApi["send"]>;
+const routeUpdates = new WeakMap<object, ChatRouteUpdate>();
+
+export function chatRouteUpdateForSend(api: AgentChatApi): ChatRouteUpdate | undefined {
+  return routeUpdates.get(api);
+}
 
 /** The send reach of a pane's chat API (`withSavedChatReads`), or null for an API without one. */
 export function chatSendReach(api: AgentChatApi | null | undefined): ChatSendReach | null {

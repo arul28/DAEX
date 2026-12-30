@@ -37,9 +37,13 @@ import {
   providerAccountDisplayName,
   type ProviderInstance,
 } from "../../../shared/types/providerInstances";
-import { getModelById } from "../../../shared/modelRegistry";
+import { getModelById, resolveCliProviderForModel } from "../../../shared/modelRegistry";
+import { resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import { BRAND } from "../../../shared/brand";
 import { useAccountScope } from "../../state/accountScopedStorage";
+import { isConnectionEnabled } from "../../../shared/connectionPreferences";
+import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
+import { useConnectionPreferences } from "../../hooks/useConnectionPreferences";
 import { useStreamerMode } from "../../lib/streamerMode";
 import { plainErrorText } from "../../lib/plainError";
 import { openChatInWork } from "../../lib/workSessionRequests";
@@ -348,7 +352,7 @@ function accountDot(account: ProviderInstance): ReactNode {
 
 function accountDetail(account: ProviderInstance): string {
   const plan = account.account?.plan?.trim();
-  return [plan, account.isDefault ? "Default for new chats" : null].filter(Boolean).join(" · ") || "Signed in";
+  return [plan, account.isDefault ? "Default" : null].filter(Boolean).join(" · ") || "Signed in";
 }
 
 const ROW_CLASS = "flex w-full min-w-0 items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left font-sans";
@@ -392,7 +396,7 @@ function RadioRow({ checked, tabStop, disabled, title, detail, trailing, onSelec
       </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[12.5px] font-medium text-fg">{title}</span>
-        <span className={cn("block text-[11.5px] leading-4", checked ? "text-[var(--kit-text-2)]" : "text-[var(--kit-text-3)]")}>
+        <span title={detail} className={cn("block truncate text-[11.5px] leading-4", checked ? "text-[var(--kit-text-2)]" : "text-[var(--kit-text-3)]")}>
           {detail}
         </span>
       </span>
@@ -430,8 +434,12 @@ export function ChatToCliDialog({
   pin,
   provider,
   modelId,
+  initialInstanceId,
+  initialProviderModelId,
   draft,
   away = false,
+  turnActive = false,
+  awaitingInput = false,
   onClose,
 }: {
   session: AgentChatSessionSummary;
@@ -439,12 +447,21 @@ export function ChatToCliDialog({
   pin: OpenProjectBinding | null;
   provider: CliProvider;
   modelId?: string;
+  /** Cloud picker only. Null asks for a login here, without assuming the machine's default. */
+  initialInstanceId?: string | null;
+  /** Exact model behind the pressed row, before a Cloud wake can replace the catalog. */
+  initialProviderModelId?: string;
   draft: string;
   away?: boolean;
+  turnActive?: boolean;
+  awaitingInput?: boolean;
   onClose: () => void;
 }) {
   const streamer = useStreamerMode();
   const owner = useAccountScope();
+  const fromCloudPicker = initialInstanceId !== undefined;
+  const connections = useConnectionPreferences();
+  const checkingAccess = fromCloudPicker && !connections.loaded;
   const providerLabel = PROVIDER_LABELS[provider];
   const cliName = CLI_NAMES[provider];
   const machineName = machineNameForBinding(pin);
@@ -578,9 +595,15 @@ export function ChatToCliDialog({
     : (pin ? "loading" : "no-machine");
   const currentAccountsError = accountsInScope ? accountsError : null;
 
+  // A sleeping computer's picker didn't know these accounts. Apply the
+  // Cloud switches to the live list, including logins added by this dialog.
+  const disabledIds = useMemo(() => new Set((currentAccounts ?? [])
+    .filter(account => fromCloudPicker && !isConnectionEnabled(connections.preferences,
+      { machineKey: DAEX_CLOUD_WHERE_KEY, harness: provider }, `account:${account.id}`))
+    .map(account => account.id)), [connections.preferences, currentAccounts, fromCloudPicker, provider]);
   const usableAccounts = useMemo(
-    () => (currentAccounts ?? []).filter((account) => account.provider === provider && canUseAccount(account)),
-    [currentAccounts, provider],
+    () => (currentAccounts ?? []).filter((account) => account.provider === provider && !disabledIds.has(account.id) && canUseAccount(account)),
+    [currentAccounts, disabledIds, provider],
   );
 
   // Older Cloud chats could run on a machine-wide key without recording a
@@ -601,12 +624,15 @@ export function ChatToCliDialog({
     return false;
   }, [events, session.provider, session.sessionId]);
   const preferredAccount = useMemo(() => {
+    // A picker choice can cross providers. If the login disappeared, leave
+    // the choice empty instead of silently selecting this chat's account.
+    if (initialInstanceId !== undefined) return usableAccounts.find(account => account.id === initialInstanceId) ?? null;
     // Only this chat's own sign-in is carried over. A chat on an API key, a
     // preset or another provider asks for an explicit choice.
     if (session.provider !== provider || session.presetId || session.credentialId || lastTurnUsedKey) return null;
     const sourceInstanceId = session.instanceId?.trim() ?? "";
     return usableAccounts.find((account) => sourceInstanceId ? account.id === sourceInstanceId : account.isDefault) ?? null;
-  }, [lastTurnUsedKey, provider, session.credentialId, session.instanceId, session.presetId, session.provider, usableAccounts]);
+  }, [initialInstanceId, lastTurnUsedKey, provider, session.credentialId, session.instanceId, session.presetId, session.provider, usableAccounts]);
 
   const selectedAccount = useMemo(
     () => selectedAccountId ? usableAccounts.find(account => account.id === selectedAccountId) ?? null : preferredAccount,
@@ -623,23 +649,32 @@ export function ChatToCliDialog({
   // A second home signed in to the same login takes no new chats, but it does
   // hold this chat's history.
   const originalAccountUsable = originalAccount !== null
+    && !disabledIds.has(originalAccount.id)
     && originalAccount.signedIn
     && originalAccount.loginBroken !== true
     && originalAccount.ownLoginRemoved !== true;
 
   const recovery = session.continuityRecovery;
-  const nativeBlockedReason = session.provider !== provider
-    ? `This isn\u2019t a ${providerLabel} chat, so its messages carry over as text.`
-    : session.presetId || session.credentialId || lastTurnUsedKey
-      ? `This chat runs on ${session.presetId ? "a preset" : "an API key"}, so its messages carry over as text.`
-      : recovery?.state === "required" && recovery.provider === provider
-        ? `The original ${providerLabel} session can\u2019t be opened. The messages saved in this chat carry over as text.`
-        : currentAccountsStatus === "ready" && !originalAccount
-          ? `The account this chat used is no longer on ${where}, so its messages carry over as text.`
-          : null;
-  const recommendedMode: ContinueMode = nativeBlockedReason ? "history" : "fork";
+  // Native forks and resumes always use the original account and model.
+  // Carry history as text whenever opening that thread would undo the pick.
+  const trimmedModelId = modelId?.trim() ?? "";
+  const differentTarget = initialInstanceId === null || Boolean(trimmedModelId && trimmedModelId !== session.modelId) || (initialInstanceId && (
+    initialInstanceId !== (originalInstanceId || provider)
+    || (currentAccountsStatus === "ready" && !preferredAccount)
+  ));
+  const sameTarget = session.provider === provider && !session.presetId && !session.credentialId
+    && !lastTurnUsedKey && !differentTarget;
+  const nativeBlockedReason = !sameTarget
+    ? null
+    : recovery?.state === "required" && recovery.provider === provider
+      ? `The original ${providerLabel} session can’t be opened.`
+      : currentAccountsStatus === "ready" && !originalAccount
+        ? `The original account is no longer on ${where}.`
+        : null;
+  const canUseOriginal = sameTarget && !nativeBlockedReason;
+  const recommendedMode: ContinueMode = canUseOriginal ? "fork" : "history";
   const picked = pickedMode?.scopeKey === scopeKey ? pickedMode.mode : null;
-  const mode: ContinueMode = picked && !(nativeBlockedReason && (picked === "fork" || picked === "resume"))
+  const mode: ContinueMode = picked && !(!canUseOriginal && (picked === "fork" || picked === "resume"))
     ? picked
     : recommendedMode;
   const nativeMode = mode === "fork" || mode === "resume" ? mode : null;
@@ -654,7 +689,7 @@ export function ChatToCliDialog({
   };
   const signInSheet = useAccountSignInSheet({ provider, providerLabel, onChanged: handleSignInClosed });
   const handleSignIn = (account: ProviderInstance | null) => {
-    if (!pin || launching) return;
+    if (!pin || launching || (fromCloudPicker && (!connections.isCurrent() || (account && disabledIds.has(account.id))))) return;
     // Another computer takes the terminal sheet without its API key offer: a
     // key can't start this CLI, which runs on an account.
     if (runsHere) signInSheet.open({ existing: account, machine: { pin, isThisMachine: true, machineName } });
@@ -669,14 +704,15 @@ export function ChatToCliDialog({
     signedInOverRef.current = null;
     if (before.scopeKey !== scopeKey) return;
     const added = usableAccounts.filter((account) => !before.usableIds.has(account.id));
-    const picked = added.length === 1 ? added[0]! : selectedAccount;
-    if (added.length === 1) setSelectedAccountId(picked!.id);
+    const pickAdded = !initialInstanceId && added.length === 1;
+    const picked = pickAdded ? added[0]! : selectedAccount;
+    if (pickAdded) setSelectedAccountId(picked!.id);
     const index = picked ? usableAccounts.indexOf(picked) : 0;
     const list = accountsRef.current;
     (list?.querySelectorAll<HTMLElement>('[role="radio"]')[index]
       ?? list?.querySelector<HTMLElement>("button")
       ?? viewRef.current)?.focus();
-  }, [currentAccountsStatus, scopeKey, selectedAccount, usableAccounts]);
+  }, [currentAccountsStatus, initialInstanceId, scopeKey, selectedAccount, usableAccounts]);
 
   // The button that switched the way is gone afterwards; focus goes to the new one.
   useEffect(() => {
@@ -690,10 +726,13 @@ export function ChatToCliDialog({
     [events, session.sessionId],
   );
 
-  const trimmedModelId = modelId?.trim() ?? "";
-  const modelLabel = trimmedModelId
-    ? (getModelById(trimmedModelId)?.displayName ?? trimmedModelId)
-    : null;
+  const descriptor = pinKey ? resolveScopedModelDescriptor(trimmedModelId, pinKey) : getModelById(trimmedModelId);
+  const modelChanged = fromCloudPicker && (!initialProviderModelId || Boolean(descriptor && (
+    descriptor.providerModelId !== initialProviderModelId || descriptor.credentialId || resolveCliProviderForModel(descriptor) !== provider
+  )));
+  const modelLabel = modelChanged ? trimmedModelId : (descriptor?.displayName ?? trimmedModelId) || null;
+  const cliModel = initialProviderModelId ?? descriptor?.providerModelId ?? (trimmedModelId.startsWith(`${provider}/`)
+    ? trimmedModelId.slice(provider.length + 1) : trimmedModelId);
 
   // Never grant a fresh CLI more access than the chat has now. An explicit plan
   // view is conservatively kept at plan even when the provider holds a looser
@@ -738,19 +777,21 @@ export function ChatToCliDialog({
     } else if (!hasPin) {
       messages.push("This chat's computer isn't known yet. Reopen the chat and try again.");
     }
-    if (session.status === "active" || session.currentTurnStartedAt) {
+    if (turnActive || session.status === "active" || session.currentTurnStartedAt) {
       messages.push("This chat is still responding. Wait for the turn to finish before continuing in a CLI.");
     }
-    if (session.awaitingInput === true) {
+    if (awaitingInput || session.awaitingInput === true) {
       messages.push("This chat is waiting for your answer. Resolve the pending question or approval first.");
     }
     if (session.surface && session.surface !== "work") {
       messages.push("Only project Work chats can continue in a CLI.");
     }
+    if (modelChanged) messages.push("This model changed on the Cloud computer. Close this dialog and choose a model again.");
     return messages;
-  }, [away, hasPin, session]);
+  }, [away, hasPin, session, turnActive, awaitingInput, modelChanged]);
 
   const launchDisabled = launching
+    || checkingAccess
     || blockerMessages.length > 0
     || currentAccountsStatus !== "ready"
     || !launchAccount
@@ -764,12 +805,22 @@ export function ChatToCliDialog({
     footerStatus = `${cliName} didn't start.`;
   } else if (blockerMessages.length > 0) {
     footerStatus = "Can't start yet.";
+  } else if (checkingAccess) {
+    footerStatus = connections.error ? "Couldn’t check account access." : "Checking account access…";
   } else if (currentAccountsStatus === "loading") {
     footerStatus = "Reading accounts…";
   } else if (currentAccountsStatus === "error") {
     footerStatus = "Couldn't read accounts.";
   } else if (currentAccountsStatus === "ready" && !launchAccount) {
-    footerStatus = nativeMode ? "Sign in to this chat's account first." : usableAccounts.length ? "Choose an account to continue." : `Sign in to ${providerLabel} to continue.`;
+    if (disabledIds.size && !usableAccounts.length && !currentAccounts?.some(account => !disabledIds.has(account.id) && canSignInTo(account))) {
+      footerStatus = "Turn on an account in Cloud settings.";
+    } else if (initialInstanceId && !preferredAccount && usableAccounts.length) {
+      footerStatus = "Selected account unavailable. Choose another.";
+    } else if (nativeMode) {
+      footerStatus = "Sign in to this chat's account first.";
+    } else {
+      footerStatus = usableAccounts.length ? "Choose an account to continue." : `Sign in to ${providerLabel} to continue.`;
+    }
   } else if (!nativeMode && outgoingText.length === 0) {
     footerStatus = mode === "history" ? "Write a first message to start." : "Add a prompt to start.";
   }
@@ -800,6 +851,7 @@ export function ChatToCliDialog({
 
   const handleLaunch = async () => {
     if (launchingRef.current || launchDisabled) return;
+    if (fromCloudPicker && !connections.isCurrent()) return;
     const launchPin = pinRef.current;
     const account = launchAccount;
     if (!launchPin || blockerMessages.length > 0 || currentAccountsStatus !== "ready") return;
@@ -821,7 +873,7 @@ export function ChatToCliDialog({
         ? { nativeChat: { sessionId: session.sessionId, mode: nativeMode } }
         : {
           ...(mode === "history" ? { transcriptChat: { sessionId: session.sessionId, message: outgoingText } } : {}),
-          ...(trimmedModelId ? { model: getModelById(trimmedModelId)?.providerModelId ?? trimmedModelId } : {}),
+          ...(cliModel ? { model: cliModel } : {}),
         }),
     };
     // The same start pressed again (a dropped connection) keeps its id, so the
@@ -858,15 +910,12 @@ export function ChatToCliDialog({
   };
 
   const accountRows = currentAccountsStatus === "ready" ? (currentAccounts ?? []) : [];
-  const otherAccounts = accountRows.filter((account) => !canUseAccount(account));
+  const otherAccounts = accountRows.filter((account) => disabledIds.has(account.id) || !canUseAccount(account));
   const nameOf = (account: ProviderInstance) => (
     streamer ? `Account ${accountRows.indexOf(account) + 1}` : accountRowName(account, providerLabel)
   );
-  const canSignIn = Boolean(pin) && !launching;
+  const canSignIn = Boolean(pin) && !away && !launching && !checkingAccess && !modelChanged;
   const tabStopId = selectedAccount?.id ?? usableAccounts[0]?.id ?? null;
-
-  // The chat's own key or preset is not an account, so it never picks one.
-  const keySource = session.presetId ? "preset" : session.credentialId || lastTurnUsedKey ? "API key" : null;
 
   const hasNotice = Boolean(launchError) || blockerMessages.length > 0;
   const headingClass = "m-0 font-sans text-[12px] font-semibold text-fg";
@@ -889,14 +938,13 @@ export function ChatToCliDialog({
       ],
     },
     history: {
-      title: `Start ${cliName} with chat history`,
+      title: `Start ${cliName}`,
       detail: "A new conversation on any signed-in account, with this chat\u2019s messages as text.",
       icon: <ChatText size={14} />,
       start: "Start and send",
       facts: [
-        { text: "Starts a new conversation with a compact copy of this chat\u2019s messages." },
-        { text: "This chat stays as it is." },
-        { text: "Older turns may be left out to fit. Tool output and attached files aren\u2019t included.", left: true },
+        { text: `${providerLabel} gets a text copy of recent messages. This chat stays open.` },
+        { text: "Attachments and tool output aren’t copied.", left: true },
       ],
     },
     resume: {
@@ -924,7 +972,7 @@ export function ChatToCliDialog({
   const way = ways[mode];
   // Only ways that work for this chat are listed.
   const otherModes = (["fork", "history", "resume", "brief"] as const)
-    .filter((option) => option !== mode && !(nativeBlockedReason && (option === "fork" || option === "resume")));
+    .filter((option) => option !== mode && !(!canUseOriginal && (option === "fork" || option === "resume")));
   // An account that can't start is the one case where the person needs another way at once.
   const otherWaysOpen = otherWaysToggled
     ?? (nativeMode !== null && currentAccountsStatus === "ready" && !launchAccount);
@@ -940,7 +988,7 @@ export function ChatToCliDialog({
           if (!next && !launching) onClose();
         }}
         title={way.title}
-        description={hasNotice ? undefined : `Opens in this lane on ${where}, on the same files.`}
+        description={hasNotice ? undefined : `Same lane and files on ${where}.`}
         // Above the scrolling body, so a failed start shows wherever the person scrolled to.
         headerExtra={hasNotice ? (
           <div className="flex flex-col gap-2 pb-1.5">
@@ -1020,9 +1068,15 @@ export function ChatToCliDialog({
 
           <section ref={accountsRef} aria-busy={currentAccountsStatus === "loading"}>
             <h3 id={accountHeadingId} className={headingClass}>{nativeMode ? "This chat\u2019s account" : `Account on ${where}`}</h3>
+            {checkingAccess && connections.error ? (
+              <Banner layout="inline" model={{
+                id: "chat-to-cli-access", tone: "warning", title: "Couldn’t check account access.",
+                actions: [{ label: "Retry", variant: "secondary", onClick: connections.refresh }],
+              }} />
+            ) : null}
             {nativeMode ? null : (
               <p className="m-0 mt-0.5 font-sans text-[11.5px] leading-4 text-[var(--kit-text-3)]">
-                Usage counts toward the account you choose{keySource ? `, not this chat\u2019s ${keySource}` : ""}.
+                Usage counts toward the selected account.
               </p>
             )}
             <div className="mt-2 flex flex-col gap-1.5">
@@ -1069,6 +1123,7 @@ export function ChatToCliDialog({
 
               {shownOther.map((account) => {
                 const name = nameOf(account);
+                const off = disabledIds.has(account.id);
                 const ready = nativeMode !== null && originalAccountUsable;
                 return (
                   <div key={account.id} className={cn(ROW_CLASS, "border-[var(--kit-panel-edge)]")}>
@@ -1076,10 +1131,10 @@ export function ChatToCliDialog({
                     <span className="min-w-0 flex-1">
                       <span className={cn("block truncate text-[12.5px] font-medium", ready ? "text-fg" : "text-[var(--kit-text-2)]")}>{name}</span>
                       <span className={cn("block text-[11.5px] leading-4", !ready && canSignInTo(account) ? "text-[color-mix(in_srgb,var(--kit-warn)_85%,var(--color-fg))]" : "text-[var(--kit-text-3)]")}>
-                        {ready ? account.account?.plan?.trim() || "Signed in" : accountProblem(account)}
+                        {off ? "Off for new chats on Cloud" : ready ? account.account?.plan?.trim() || "Signed in" : accountProblem(account)}
                       </span>
                     </span>
-                    {ready ? accountDot(account) : canSignInTo(account) ? (
+                    {ready ? accountDot(account) : !off && canSignInTo(account) ? (
                       <button
                         type="button"
                         className="kit-btn shrink-0"
@@ -1095,7 +1150,7 @@ export function ChatToCliDialog({
                 );
               })}
 
-              {currentAccountsStatus === "ready" && !nativeMode && usableAccounts.length === 0 && !otherAccounts.some(canSignInTo) ? (
+              {currentAccountsStatus === "ready" && !nativeMode && usableAccounts.length === 0 && !disabledIds.size && !otherAccounts.some(canSignInTo) ? (
                 <Banner
                   layout="inline"
                   model={{
@@ -1116,16 +1171,24 @@ export function ChatToCliDialog({
             ) : null}
           </section>
 
+          {!nativeMode ? (
+            <dl className="m-0 flex flex-wrap items-center gap-x-6 gap-y-1 font-sans text-[12px]">
+              <div className="flex min-w-0 items-baseline gap-2">
+                <dt className="shrink-0 text-[var(--kit-text-2)]">Model</dt>
+                <dd className="m-0 truncate font-medium text-fg" title={modelLabel ?? undefined}>{modelLabel ?? "Default"}</dd>
+              </div>
+              <div className="flex items-baseline gap-2 whitespace-nowrap">
+                <dt className="text-[var(--kit-text-2)]">Permissions</dt>
+                <dd className="m-0 font-medium text-fg">{permissionLabel}</dd>
+              </div>
+            </dl>
+          ) : null}
+
           {mode === "history" ? <section>
-            <div className="flex min-h-[18px] items-center justify-between gap-3">
-              <label htmlFor={messageId} className={headingClass}>First message</label>
-              <span className="min-w-0 flex-1 truncate font-sans text-[11.5px] text-[var(--kit-text-3)]">
-                {modelLabel ?? "Default model"} · {permissionLabel}
-              </span>
-            </div>
+            <label htmlFor={messageId} className={headingClass}>First message</label>
             <textarea
               id={messageId}
-              aria-describedby={messageNoteId}
+              aria-describedby={draft.trim() ? messageNoteId : undefined}
               value={message}
               disabled={launching}
               placeholder={`What should ${providerLabel} do next?`}
@@ -1133,19 +1196,16 @@ export function ChatToCliDialog({
               className="kit-input mt-2 block min-h-[84px] w-full font-sans disabled:opacity-60"
               style={{ resize: "vertical" }}
             />
-            <p id={messageNoteId} className="m-0 mt-1.5 font-sans text-[11.5px] leading-4 text-[var(--kit-text-3)]">
-              {draft.trim()
-                ? message === draft ? "Filled in from your draft. The draft stays in this chat." : "Your draft stays in this chat."
-                : `${providerLabel} reads the chat history first, then this message.`}
-            </p>
+            {draft.trim() ? (
+              <p id={messageNoteId} className="m-0 mt-1.5 font-sans text-[11.5px] leading-4 text-[var(--kit-text-3)]">
+                Your draft stays in this chat.
+              </p>
+            ) : null}
           </section> : null}
 
           {mode === "brief" ? <section>
             <div className="flex min-h-[18px] items-center justify-between gap-3">
               <label htmlFor={promptId} className={headingClass}>Prompt</label>
-              <span className="min-w-0 flex-1 truncate font-sans text-[11.5px] text-[var(--kit-text-3)]">
-                {modelLabel ?? "Default model"} · {permissionLabel}
-              </span>
               {promptEdited ? (
                 <button
                   type="button"
