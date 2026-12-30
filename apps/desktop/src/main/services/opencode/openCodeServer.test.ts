@@ -644,6 +644,20 @@ describe("OpenCode chat recovery", () => {
     return { session, config, put, release, acquire, personalStore };
   }
 
+  it("refuses Config before starting an isolated chat or changing its saved session", async () => {
+    const { acquire } = await recoveryServer();
+    for (const config of [
+      { projectConfig: {}, isolated: true },
+      { projectConfig: {}, nativeAccount: { source: "openai", id: "account:chosen" } },
+    ]) {
+      for (const sessionId of [undefined, args.sessionId]) {
+        await expect(startOpenCodeChatSession({ ...args, sessionId, config, agent: null }))
+          .rejects.toThrow(/Config permissions/);
+      }
+    }
+    expect(acquire).not.toHaveBeenCalled();
+  });
+
   it("requires the original session for recovery and preserves the ordinary missing-session fallback", async () => {
     const { session, release, acquire, personalStore } = await recoveryServer();
     const strict = { ...args, requireExistingSession: true };

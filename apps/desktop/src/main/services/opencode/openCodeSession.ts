@@ -13,6 +13,7 @@ import { pinnedToolNotReadyError } from "../ai/pinnedProviderTools";
 import { readOpenCodeDb } from "./openCodeCredentials";
 import { ensureOpenCodeApiConnectionsForLaunch } from "./openCodeApiConnections";
 import {
+  assertOpenCodeAgentAllowed,
   buildOpenCodeConfig,
   openCodeProfileFor,
   resolveOpenCodeModelRef,
@@ -107,6 +108,7 @@ export async function applyOpenCodeSessionMode(
 
 export type OpenCodeSessionHandle = {
   lease: OpenCodeServerLease;
+  isolated: boolean;
   client: OpenCodeClient;
   sessionId: string;
   directory: string;
@@ -296,17 +298,12 @@ export async function startOpenCodeChatSession(args: {
 }): Promise<OpenCodeSessionHandle> {
   const persisted = args.sessionId?.trim();
   if (args.requireExistingSession && !persisted) throw new OpenCodeResumeUnavailableError();
+  const profile = openCodeProfileFor(args.config);
+  assertOpenCodeAgentAllowed(profile.isolated, args.agent);
   await ensureOpenCodeAvailable(args.onDownload);
   await ensureOpenCodeApiConnectionsForLaunch(args.model, args.logger);
   const lease = await acquireOpenCodeServer({
-    profile: openCodeProfileFor({
-      projectConfig: args.config.projectConfig,
-      isolated: args.config.isolated,
-      personal: args.config.personal,
-      mcpServers: args.config.mcpServers,
-      presetProviders: args.config.presetProviders,
-      nativeAccount: args.config.nativeAccount,
-    }),
+    profile,
     config: buildOpenCodeConfig(args.config),
     ownerKind: args.ownerKind ?? "chat",
     ownerId: args.ownerId ?? null,
@@ -317,6 +314,7 @@ export async function startOpenCodeChatSession(args: {
     lease.release({ stopIfUnused: args.stopServerOnClose === true && !options?.keepServer });
   const handleFor = (sessionId: string, title: string | null | undefined, resumed: boolean): OpenCodeSessionHandle => ({
     lease,
+    isolated: profile.isolated,
     client,
     sessionId,
     directory: args.directory,

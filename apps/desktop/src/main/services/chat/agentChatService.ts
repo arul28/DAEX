@@ -2099,6 +2099,7 @@ import {
 import type { OpenCodeEvent } from "@opencode/client";
 import {
   adeOpenCodeMode,
+  assertOpenCodeAgentAllowed,
   buildOpenCodeConfig,
   openCodeAgentFor,
   openCodeSessionRulesFor,
@@ -56061,8 +56062,9 @@ export function createAgentChatService(args: {
         // Agent (permissions), session rules, and model (with the effort/Fast
         // variant) live on the OpenCode session. They are checked against the
         // server each turn, not a cache: another surface may have changed them.
-        const agent = openCodeAgentFor(runtime.permissionMode);
         const current = await client.session.get({ sessionID });
+        const agent = openCodeAgentFor(runtime.permissionMode);
+        assertOpenCodeAgentAllowed(runtime.handle.isolated, agent);
         await applyOpenCodeSessionMode(client, current, {
           agent,
           model,
@@ -112663,6 +112665,13 @@ export function createAgentChatService(args: {
     assertExpectedFallbackChain();
 
     const { providerChanged, sameModel, route, restoredCredentialId, clearingCredential } = switchRoute(requestedModel);
+    // Reject a live switch before saving it. A replacement server checks its own profile at launch.
+    if (managed.runtime?.kind === "opencode" && !permissionsPinned && !providerChanged && sameModel
+      && !route.joinsPreset && !route.leavesPreset && (permissionMode !== undefined || opencodePermissionMode !== undefined)) {
+      const nextMode = opencodePermissionMode ?? legacyPermissionModeToOpenCodePermissionMode(permissionMode, "opencode")
+        ?? resolveSessionOpenCodePermissionMode(managed.session, chatConfig.opencodePermissionMode);
+      assertOpenCodeAgentAllowed(managed.runtime.handle.isolated, openCodeAgentFor(nextMode));
+    }
     // Resume a dormant conversation on its old model before asking Copilot
     // to change it. Opening it directly on the new one skips the consent step.
     const editsCopilot = managed.session.provider === "copilot"

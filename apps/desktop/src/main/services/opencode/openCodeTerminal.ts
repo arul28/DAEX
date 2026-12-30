@@ -16,6 +16,7 @@ import { buildCodingAgentSystemPrompt } from "../ai/tools/systemPrompt";
 import { adePromptAgentSkillRoots, existingAgentSkillRoots } from "../skills/agentSkillRuntimeService";
 import {
   adeOpenCodeMode,
+  assertOpenCodeAgentAllowed,
   buildOpenCodeConfig,
   openCodeAgentFor,
   openCodeProfileFor,
@@ -312,6 +313,7 @@ export async function attachOpenCodeTerminal(args: OpenCodeLaunchPin & {
   const mcpServers = args.mcpServers && Object.keys(args.mcpServers).length ? args.mcpServers : undefined;
   const acquire = (binding?: Awaited<ReturnType<typeof resolveOpenCodeLaunchBinding>>, nativeAccount?: OpenCodeLaunchPin["openCodeSelection"], oneOff = false) => {
     const isolated = Boolean(binding || nativeAccount);
+    assertOpenCodeAgentAllowed(isolated, agent);
     const config = { projectConfig: args.projectConfig, mcpServers, isolated, presetProviders: binding, nativeAccount };
     return acquireOpenCodeServer({
       profile: isolated || mcpServers ? openCodeProfileFor(config) : sharedOpenCodeProfileFor(args.projectConfig),

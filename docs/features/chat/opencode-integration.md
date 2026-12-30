@@ -372,7 +372,11 @@ endpoint that cannot read them rejects every request.
   all side effects.
 - Agent rules do not reach children (a child runs under its own agent), so the
   mode's rules are also set on the session (`openCodeSessionRulesFor`) and
-  children inherit them. `config-toml` clears them.
+  children inherit them. Config (`config-toml`) uses the user's project and
+  global rules alongside the lane guards. Isolated servers cannot read those
+  files. Zen Free, paid Zen and Go, pinned native accounts and strict MCP
+  therefore require an explicit DAEX mode such as Plan or Edit. This also
+  applies to terminal resumes and permission changes in a running chat.
 - `permission.asked` (parent or child) becomes an approval card keyed by the
   tool call id; a child ask is attributed to the subagent and marks it blocked.
   The reply goes to `permission.reply` with the asking session and request id.

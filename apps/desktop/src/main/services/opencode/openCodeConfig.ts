@@ -251,6 +251,13 @@ export function openCodeAgentFor(mode: string | null | undefined): OpenCodeAgent
   return effective ? "ade-edit" : null;
 }
 
+/** Config delegates permissions to files an isolated server deliberately cannot load. */
+export function assertOpenCodeAgentAllowed(isolated: boolean, agent: OpenCodeAgentProfile | null): void {
+  if (isolated && !agent) {
+    throw new Error("This OpenCode session can't load your Config permissions. Choose Plan or Edit to continue.");
+  }
+}
+
 function normalizeProviderModelId(descriptor: ModelDescriptor): string {
   const candidate = descriptor.providerModelId.trim();
   const providerPrefix = `${descriptor.family}/`;
