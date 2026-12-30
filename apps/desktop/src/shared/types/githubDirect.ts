@@ -117,6 +117,8 @@ export type GithubDirectPull = {
 };
 
 export type GithubDirectPullDetail = GithubDirectPull & {
+  /** Global GraphQL node ID (used by GraphQL mergePullRequest). */
+  nodeId: string | null;
   body: string;
   mergeable: boolean | null;
   mergeableState: string | null;
@@ -127,6 +129,44 @@ export type GithubDirectPullDetail = GithubDirectPull & {
   comments: number | null;
   reviewComments: number | null;
   requestedReviewers: string[];
+};
+
+export type GithubDirectPullFile = {
+  filename: string;
+  status: "added" | "removed" | "modified" | "renamed" | "copied";
+  previousFilename: string | null;
+  additions: number;
+  deletions: number;
+  patch: string | null;
+};
+
+export type GithubDirectMergeMethod = "merge" | "squash" | "rebase";
+
+export type GithubDirectPullMergeState = {
+  nodeId: string | null;
+  mergeStateStatus: "behind" | "blocked" | "clean" | "dirty" | "draft" | "has_hooks" | "unknown" | "unstable" | null;
+  mergeableUnknown: boolean;
+  reviewDecision: "approved" | "changes_requested" | "review_required" | null;
+  approvalsCount: number | null;
+  requiredApprovals: number | null;
+  canBypass: boolean;
+  headSha: string | null;
+  autoMergeAllowed: boolean;
+  autoMergeEnabled: boolean;
+  autoMergeMethod: GithubDirectMergeMethod | null;
+  allowedMergeMethods: GithubDirectMergeMethod[] | null;
+  inMergeQueue: boolean;
+};
+
+export type GithubDirectMergePullResult = {
+  merged: boolean;
+  sha: string | null;
+  message: string | null;
+};
+
+export type GithubDirectUpdateBranchResult = {
+  updated: boolean;
+  message: string | null;
 };
 
 export type GithubDirectCheckRun = {
@@ -263,14 +303,39 @@ export type GithubDirectRepositoriesDiagnosis = {
 
 export type GithubDirectListState = "open" | "closed" | "all";
 
-/** One direct read. The client builds the GitHub request from it and nothing else. */
+/** One direct GitHub operation. The client builds the GitHub request from it and nothing else. */
 export type GithubDirectRequest =
   | { op: "listRepositories"; params?: { maxPages?: number } }
   | { op: "listPulls"; params: GithubDirectRepoRef & { state?: GithubDirectListState; maxPages?: number } }
   | { op: "getPull"; params: GithubDirectRepoRef & { number: number } }
+  | { op: "getPullMergeState"; params: GithubDirectRepoRef & { number: number } }
+  | { op: "listPullFiles"; params: GithubDirectRepoRef & { number: number } }
   | { op: "listChecks"; params: GithubDirectRepoRef & { sha: string } }
   | { op: "listReviews"; params: GithubDirectRepoRef & { number: number } }
   | { op: "listComments"; params: GithubDirectRepoRef & { number: number } }
+  | {
+      op: "mergePull";
+      params: GithubDirectRepoRef & {
+        number: number;
+        method: GithubDirectMergeMethod;
+        commitTitle?: string;
+        commitBody?: string;
+        expectedHeadSha?: string;
+        bypassRules?: boolean;
+        pullRequestNodeId?: string;
+      };
+    }
+  | { op: "updatePullBranch"; params: GithubDirectRepoRef & { number: number; expectedHeadSha?: string } }
+  | { op: "setPullState"; params: GithubDirectRepoRef & { number: number; state: "open" | "closed" } }
+  | { op: "createPullComment"; params: GithubDirectRepoRef & { number: number; body: string } }
+  | {
+      op: "submitPullReview";
+      params: GithubDirectRepoRef & {
+        number: number;
+        event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+        body?: string;
+      };
+    }
   | { op: "listIssues"; params: GithubDirectRepoRef & { state?: GithubDirectListState; maxPages?: number } }
   | { op: "getIssue"; params: GithubDirectRepoRef & { number: number } }
   | { op: "listIssueComments"; params: GithubDirectRepoRef & { number: number } }
@@ -288,9 +353,16 @@ export type GithubDirectData = {
   listRepositories: GithubDirectRepository[];
   listPulls: GithubDirectPull[];
   getPull: GithubDirectPullDetail;
+  getPullMergeState: GithubDirectPullMergeState;
+  listPullFiles: GithubDirectPullFile[];
   listChecks: GithubDirectChecks;
   listReviews: GithubDirectReview[];
   listComments: GithubDirectComment[];
+  mergePull: GithubDirectMergePullResult;
+  updatePullBranch: GithubDirectUpdateBranchResult;
+  setPullState: GithubDirectPullDetail;
+  createPullComment: GithubDirectComment;
+  submitPullReview: GithubDirectReview;
   listIssues: GithubDirectIssue[];
   getIssue: GithubDirectIssueDetail;
   listIssueComments: GithubDirectComment[];

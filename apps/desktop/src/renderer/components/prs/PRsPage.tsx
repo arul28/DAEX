@@ -406,7 +406,10 @@ function PRsPageInner({ active }: { active: boolean }) {
   // requests. Nothing is called in this state (PrsProvider reads nothing).
   const noMachineContent = direct ? (
     // A hidden page passes no repository, so the read has no subscriber and does not poll.
-    <DirectPrsList repo={active ? reader.repo : null} />
+    <DirectPrsList
+      repo={active ? reader.repo : null}
+      initialPrNumber={selectedPrTarget?.prNumber ?? null}
+    />
   ) : noMachine ? (
     <EmptyState
       title="No computer is online"

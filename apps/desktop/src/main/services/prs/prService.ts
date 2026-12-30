@@ -7582,6 +7582,34 @@ export function createPrService({
         ],
       );
       emitPrsUpdated();
+      // When a tracked PR was merged externally (e.g. from another computer,
+      // mobile, web, or github.com while this machine was asleep), refresh the
+      // local base branch and lane cache on wake so local refs catch up cleanly.
+      // Skip if this process just ran `land()` for this PR (which already ran
+      // `runPostMergeCleanup` / `refreshDefaultBranchAfterMerge`).
+      const previousState = stored?.state ?? row.state;
+      const landedKey = `${updated.repoOwner.toLowerCase()}/${updated.repoName.toLowerCase()}#${updated.githubPrNumber}`;
+      const landedAt = recentlyLandedPrAtMs.get(landedKey);
+      const justLandedLocally = landedAt !== undefined && Date.now() - landedAt < 30_000;
+      if (previousState !== "merged" && updated.state === "merged" && !justLandedLocally) {
+        try {
+          laneService.invalidateCache?.();
+        } catch (cacheError) {
+          logger.warn("prs.lane_cache_invalidation_failed", {
+            prId: row.id,
+            error: getErrorMessage(cacheError),
+          });
+        }
+        if (refreshDefaultBranchAfterMerge && updated.baseBranch) {
+          void Promise.resolve(refreshDefaultBranchAfterMerge(updated.baseBranch)).catch((error) => {
+            logger.warn("prs.default_branch_refresh_failed", {
+              prNumber: updated.githubPrNumber,
+              baseBranch: updated.baseBranch,
+              error: getErrorMessage(error),
+            });
+          });
+        }
+      }
     }
 
     return updated;
@@ -7655,11 +7683,16 @@ export function createPrService({
     autoMergeAllowed: boolean;
     autoMergeEnabled: boolean;
     autoMergeMethod: MergeMethod | null;
+    allowedMergeMethods: MergeMethod[] | null;
+    inMergeQueue: boolean;
   } | null> => {
     type MergeStateGraphqlData = {
       repository?: {
         viewerPermission?: unknown;
         autoMergeAllowed?: unknown;
+        squashMergeAllowed?: unknown;
+        mergeCommitAllowed?: unknown;
+        rebaseMergeAllowed?: unknown;
         pullRequest?: {
           autoMergeRequest?: { mergeMethod?: unknown } | null;
           mergeable?: unknown;
@@ -7667,6 +7700,8 @@ export function createPrService({
           reviewDecision?: unknown;
           headRefOid?: unknown;
           baseRefName?: unknown;
+          viewerCanMergeAsAdmin?: unknown;
+          mergeQueueEntry?: { state?: unknown } | null;
           baseRef?: { branchProtectionRule?: { requiredApprovingReviewCount?: unknown } | null } | null;
           stack?: { baseRefName?: unknown } | null;
           latestOpinionatedReviews?: { nodes?: Array<{ state?: unknown } | null> | null } | null;
@@ -7677,8 +7712,13 @@ export function createPrService({
   repository(owner:$owner,name:$name){
     viewerPermission
     autoMergeAllowed
+    squashMergeAllowed
+    mergeCommitAllowed
+    rebaseMergeAllowed
     pullRequest(number:$number){
       mergeable mergeStateStatus reviewDecision headRefOid baseRefName
+      viewerCanMergeAsAdmin
+      mergeQueueEntry { state }
       autoMergeRequest { mergeMethod }
       baseRef { branchProtectionRule { requiredApprovingReviewCount } }
       ${includeStack ? "stack { baseRefName }" : ""}
@@ -7788,17 +7828,38 @@ export function createPrService({
         (node) => asString(node?.state).trim().toUpperCase() === "APPROVED",
       ).length;
 
+      const hasMethodFlags =
+        typeof repository?.squashMergeAllowed === "boolean"
+        || typeof repository?.mergeCommitAllowed === "boolean"
+        || typeof repository?.rebaseMergeAllowed === "boolean";
+      const allowedMergeMethods: MergeMethod[] | null = hasMethodFlags
+        ? ([
+            ...(repository?.squashMergeAllowed === true ? (["squash"] as const) : []),
+            ...(repository?.mergeCommitAllowed === true ? (["merge"] as const) : []),
+            ...(repository?.rebaseMergeAllowed === true ? (["rebase"] as const) : []),
+          ])
+        : null;
+      // Prefer GitHub's authoritative `viewerCanMergeAsAdmin`, which evaluates
+      // BOTH classic branch protection AND repository ruleset bypass lists
+      // (including non-admin Maintain / custom roles / teams). Fall back to
+      // `viewerPermission === "ADMIN"` only when the field is absent.
+      const canBypass = typeof pull.viewerCanMergeAsAdmin === "boolean"
+        ? pull.viewerCanMergeAsAdmin
+        : asString(repository?.viewerPermission).trim().toUpperCase() === "ADMIN";
+
       return {
         mergeStateStatus: normalizeMergeStateStatus(pull.mergeStateStatus),
         mergeableUnknown: asString(pull.mergeable).trim().toUpperCase() === "UNKNOWN",
         reviewDecision: normalizeReviewDecision(pull.reviewDecision),
         requiredApprovals,
         approvalsCount: reviewNodes.length > 0 || requiredApprovals != null ? approvalsCount : null,
-        canBypass: asString(repository?.viewerPermission).trim().toUpperCase() === "ADMIN",
+        canBypass,
         headSha: asString(pull.headRefOid).trim() || null,
         autoMergeAllowed: repository?.autoMergeAllowed === true,
         autoMergeEnabled: pull.autoMergeRequest != null,
         autoMergeMethod: normalizeGraphqlMergeMethod(pull.autoMergeRequest?.mergeMethod),
+        allowedMergeMethods: allowedMergeMethods && allowedMergeMethods.length > 0 ? allowedMergeMethods : null,
+        inMergeQueue: pull.mergeQueueEntry != null,
       };
     } catch (error) {
       if (isGithubRateLimitFailure(error)) {
@@ -7955,6 +8016,8 @@ export function createPrService({
           autoMergeAllowed: mergeState.autoMergeAllowed,
           autoMergeEnabled: mergeState.autoMergeEnabled,
           autoMergeMethod: mergeState.autoMergeMethod,
+          ...(mergeState.allowedMergeMethods ? { allowedMergeMethods: mergeState.allowedMergeMethods } : {}),
+          ...(mergeState.inMergeQueue ? { inMergeQueue: true } : {}),
         } : {}),
       },
     };
@@ -10373,7 +10436,12 @@ export function createPrService({
 
   type GhRunResult = { exitCode: number; stdout: string; stderr: string };
 
-  const runGh = async (ghArgs: string[], opts: { cwd: string; timeoutMs?: number; preferUploadToken?: boolean }): Promise<GhRunResult> => {
+  const recentlyLandedPrAtMs = new Map<string, number>();
+
+  const runGh = async (
+    ghArgs: string[],
+    opts: { cwd: string; timeoutMs?: number; preferUploadToken?: boolean; avoidAppToken?: boolean; owner?: string | null },
+  ): Promise<GhRunResult> => {
     const timeoutMs = opts.timeoutMs ?? 90_000;
     let ghToken: string | null = null;
     if (opts.preferUploadToken) {
@@ -10387,10 +10455,12 @@ export function createPrService({
     }
     if (!ghToken) {
       try {
-        const candidate = await githubService.getTokenOrThrowAsync();
-        // Never inject a GitHub App token (`ghu_`/`ghs_`) into `gh --attach`:
-        // GitHub refuses App tokens on upload and setting GH_TOKEN would override a local `gh` login.
-        if (!opts.preferUploadToken || !/^gh[us]_/.test(candidate.trim())) {
+        const candidate = await githubService.getTokenOrThrowAsync(opts.avoidAppToken ? null : (opts.owner ?? null));
+        // Never inject a GitHub App token (`ghu_`/`ghs_`) into `gh --attach`
+        // or into an admin-merge fallback after an App token already failed:
+        // setting GH_TOKEN would override a stronger local `gh` login.
+        const isAppToken = /^gh[us]_/.test(candidate.trim());
+        if ((!opts.preferUploadToken && !opts.avoidAppToken) || !isAppToken) {
           ghToken = candidate;
         }
       } catch {
@@ -10436,9 +10506,66 @@ export function createPrService({
       timer = setTimeout(() => finish(124), timeoutMs);
       child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
       child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
-      child.on("error", () => finish(1));
+      child.on("error", (err) => {
+        if (!stderr.trim()) {
+          stderr = err instanceof Error ? err.message : String(err);
+        }
+        finish(1);
+      });
       child.on("close", (code) => finish(code ?? 1));
     });
+  };
+
+  const attemptGraphqlMerge = async (args: {
+    repo: GitHubRepoRef;
+    pullRequestNodeId: string;
+    method: MergeMethod;
+    commitTitle?: string;
+    commitBody?: string;
+    expectedHeadSha?: string;
+  }): Promise<{ success: true; mergeCommitSha: string | null } | { success: false; error: string }> => {
+    const input: Record<string, unknown> = {
+      pullRequestId: args.pullRequestNodeId,
+      mergeMethod: args.method.toUpperCase(),
+    };
+    if (args.method !== "rebase") {
+      const headline = asString(args.commitTitle).trim();
+      const body = asString(args.commitBody);
+      if (headline) input.commitHeadline = headline;
+      if (body) input.commitBody = body;
+    }
+    const expectedHead = asString(args.expectedHeadSha).trim();
+    if (expectedHead) input.expectedHeadOid = expectedHead;
+    try {
+      const data = await graphqlRequest<{
+        mergePullRequest?: {
+          pullRequest?: { merged?: unknown; mergeCommit?: { oid?: unknown } | null } | null;
+        } | null;
+      }>(
+        `mutation AdeMergePullRequest($input: MergePullRequestInput!) {
+  mergePullRequest(input: $input) {
+    pullRequest {
+      merged
+      mergeCommit { oid }
+    }
+  }
+}`,
+        { input },
+        { repo: args.repo, capability: "write" },
+      );
+      if (data?.mergePullRequest?.pullRequest?.merged === true) {
+        const sha = asString(data.mergePullRequest.pullRequest.mergeCommit?.oid).trim() || null;
+        return { success: true, mergeCommitSha: sha };
+      }
+      return { success: false, error: "GitHub GraphQL mergePullRequest did not confirm the merge." };
+    } catch (error) {
+      const msg = getErrorMessage(error);
+      logger.warn("prs.graphql_merge_bypass_failed", {
+        repo: `${args.repo.owner}/${args.repo.name}`,
+        error: msg.slice(0, 200),
+      });
+      return { success: false, error: msg };
+    }
   };
 
   const attemptAdminMerge = async (args: {
@@ -10447,19 +10574,20 @@ export function createPrService({
     commitTitle?: string;
     commitBody?: string;
     expectedHeadSha?: string;
+    avoidAppToken?: boolean;
   }): Promise<{ success: true; mergeCommitSha: string | null } | { success: false; error: string }> => {
-    // `gh` needs a repo context. A lane gives one through its worktree; without a
-    // lane, run from the project root and name the repo explicitly, which also
-    // keeps a PR in a different repository addressable.
+    // `--repo owner/name` makes the merge independent of any local worktree, so
+    // an archived or missing lane worktree simply falls back to `projectRoot`.
     let cwd = projectRoot;
     if (args.target.row) {
       try {
-        cwd = laneService.getLaneBaseAndBranch(args.target.row.lane_id).worktreePath;
+        cwd = laneService.getLaneBaseAndBranch(args.target.row.lane_id).worktreePath || projectRoot;
       } catch (error) {
-        return {
-          success: false,
-          error: `Admin merge failed because the lane worktree is unavailable: ${getErrorMessage(error)}`,
-        };
+        logger.warn("prs.admin_merge_worktree_fallback", {
+          prNumber: args.target.prNumber,
+          reason: error instanceof Error ? error.name : "lookup_failed",
+        });
+        cwd = projectRoot;
       }
     }
     const repoArgs = ["--repo", `${args.target.repo.owner}/${args.target.repo.name}`];
@@ -10482,7 +10610,7 @@ export function createPrService({
       : [];
     const adminRes = await runGh(
       ["pr", "merge", String(args.target.prNumber), ...repoArgs, `--${args.method}`, "--admin", ...matchHeadArgs, ...messageArgs],
-      { cwd, timeoutMs: 90_000 },
+      { cwd, timeoutMs: 90_000, owner: args.target.repo.owner, avoidAppToken: args.avoidAppToken },
     );
     if (adminRes.exitCode !== 0) {
       const adminErr = adminRes.stderr.trim() || adminRes.stdout.trim() || `exit ${adminRes.exitCode}`;
@@ -10685,7 +10813,8 @@ export function createPrService({
       return await githubStackMerge.land(target, args, githubStackNumber, op.operationId);
     }
 
-    const formatMergeError = (rawMsg: string): string => formatMergeErrorMessage(rawMsg, args.expectedHeadSha);
+    const formatMergeError = (rawMsg: string, httpStatus?: number | null): string =>
+      formatMergeErrorMessage(rawMsg, args.expectedHeadSha, httpStatus);
     // The head moved past what the user looked at: nothing merges, and the
     // result says what landed so the user can merge again against it.
     const finishHeadChanged = (rawMsg: string, headChanged: LandHeadChange): LandResult => ({
@@ -10696,7 +10825,9 @@ export function createPrService({
     let mergeBaseBranch = String(row?.base_branch ?? "").trim();
     let latestPull: any = null;
     try {
-      latestPull = await fetchPr(repo, prNumber, { waitForKnownMergeability: true });
+      // On an explicit bypass merge, skip the multi-second mergeability wait
+      // loop (we still check fresh state, head SHA, and known conflicts).
+      latestPull = await fetchPr(repo, prNumber, args.bypassRules ? { fresh: true } : { waitForKnownMergeability: true });
       const liveStackNumber = githubStackStore.parseMembership(latestPull?.stack)?.number ?? null;
       if (liveStackNumber) {
         return await githubStackMerge.land(target, args, liveStackNumber, op.operationId);
@@ -10749,9 +10880,14 @@ export function createPrService({
       const merge = await githubService.apiRequest<any>({
         method: "PUT",
         path: `/repos/${repo.owner}/${repo.name}/pulls/${prNumber}/merge`,
-        body: mergeBody
+        body: mergeBody,
+        // Never fail over to a stronger credential on HTTP 405 during an
+        // ordinary (non-bypass) merge — an admin login would silently bypass
+        // branch rules the user did not ask to override.
+        ...(args.bypassRules ? { retryOnStatuses: [405] } : {}),
       });
 
+      recentlyLandedPrAtMs.set(`${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${prNumber}`, Date.now());
       const mergeCommitSha = asString(merge.data?.sha) || null;
       const cleanup = await finishSuccessfulMerge(target, args, mergeCommitSha, op.operationId, mergeBaseBranch, latestPull);
 
@@ -10766,19 +10902,73 @@ export function createPrService({
       };
     } catch (error) {
       const rawMsg = error instanceof Error ? error.message : String(error);
+      const httpStatus = (error as { status?: number; authFailure?: { status?: number } } | null)?.status
+        ?? (error as { authFailure?: { status?: number } } | null)?.authFailure?.status
+        ?? null;
       const headMoved = await headMovedDuringMerge(rawMsg);
       if (headMoved) return headMoved;
-      const userMsg = formatMergeError(rawMsg);
+      const userMsg = formatMergeError(rawMsg, httpStatus);
 
-      if (args.bypassRules && shouldAttemptAdminMergeForRestError(rawMsg, { allowForceMerge: true })) {
+      const isConflictRefusal = httpStatus === 409 || /\b409\b/.test(rawMsg) || /merge conflict/i.test(rawMsg);
+      const isPolicyOrMethodRefusal =
+        httpStatus === 405
+        || httpStatus === 422
+        || shouldAttemptAdminMergeForRestError(rawMsg, { allowForceMerge: true })
+        || /\b405\b|Method Not Allowed|rule|bypass|queue|not mergeable/i.test(rawMsg);
+      if (args.bypassRules && !isConflictRefusal && isPolicyOrMethodRefusal) {
+        // Prefer direct GitHub GraphQL `mergePullRequest` first: no `gh` CLI
+        // subprocess, works with PAT / `gh` / `account_app` / `account_gh`,
+        // bypasses merge queues and rulesets, and returns `mergeCommit.oid`.
+        const pullRequestNodeId = asString(latestPull?.node_id).trim();
+        let graphqlError: string | null = null;
+        if (pullRequestNodeId) {
+          const gqlAttempt = await attemptGraphqlMerge({
+            repo,
+            pullRequestNodeId,
+            method: args.method,
+            commitTitle: args.commitTitle,
+            commitBody: args.commitBody,
+            expectedHeadSha: args.expectedHeadSha,
+          });
+          if (gqlAttempt.success) {
+            recentlyLandedPrAtMs.set(`${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${prNumber}`, Date.now());
+            const cleanup = await finishSuccessfulMerge(
+              target,
+              args,
+              gqlAttempt.mergeCommitSha,
+              op.operationId,
+              mergeBaseBranch,
+              latestPull,
+            );
+            return {
+              prId: args.prId,
+              prNumber,
+              success: true,
+              mergeCommitSha: gqlAttempt.mergeCommitSha,
+              branchDeleted: cleanup.branchDeleted,
+              laneArchived: cleanup.laneArchived,
+              error: null,
+            };
+          }
+          const gqlHeadMoved = await headMovedDuringMerge(gqlAttempt.error);
+          if (gqlHeadMoved) return gqlHeadMoved;
+          graphqlError = gqlAttempt.error;
+        }
+
+        // Fall back to `gh pr merge --admin` when GraphQL is unavailable or
+        // couldn't bypass (e.g. legacy GHES or local `gh` login with higher
+        // ruleset bypass rights). Avoid injecting an App token so `gh` can use
+        // its own stronger login or a non-App token.
         const adminAttempt = await attemptAdminMerge({
           target,
           method: args.method,
           commitTitle: args.commitTitle,
           commitBody: args.commitBody,
           expectedHeadSha: args.expectedHeadSha,
+          avoidAppToken: true,
         });
         if (adminAttempt.success) {
+          recentlyLandedPrAtMs.set(`${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${prNumber}`, Date.now());
           const cleanup = await finishSuccessfulMerge(
             target,
             args,
@@ -10799,7 +10989,12 @@ export function createPrService({
         }
         const adminHeadMoved = await headMovedDuringMerge(adminAttempt.error);
         if (adminHeadMoved) return adminHeadMoved;
-        return finishFailure(adminAttempt.error, formatMergeError(adminAttempt.error));
+        // Prefer the clearer GitHub API error if `gh` failed only because the
+        // `gh` binary is missing on this machine.
+        const bestError = /ENOENT|not found|not recognized|exit 127/i.test(adminAttempt.error)
+          ? (graphqlError ?? rawMsg)
+          : adminAttempt.error;
+        return finishFailure(bestError, formatMergeError(bestError));
       }
 
       return finishFailure(rawMsg, userMsg);

@@ -70,6 +70,8 @@ struct GitHubDirectError: Error, Equatable {
   var sso = false
   var manageUrl: String? = nil
   var accountType: String? = nil
+  /// Raw GitHub error message when GitHub explained a refusal (e.g. 405/422 merge refusal).
+  var message: String? = nil
 }
 
 struct GitHubDirectPull: Identifiable, Equatable, Hashable {
@@ -100,6 +102,34 @@ struct GitHubDirectPullDetail: Equatable {
   let changedFiles: Int?
   let commits: Int?
   let requestedReviewers: [String]
+  var nodeId: String? = nil
+}
+
+struct GitHubDirectPullMergeState: Equatable {
+  let nodeId: String?
+  let mergeStateStatus: PrMergeStateStatus?
+  let mergeableUnknown: Bool
+  let reviewDecision: PrReviewDecisionValue?
+  let approvalsCount: Int?
+  let requiredApprovals: Int?
+  let canBypass: Bool
+  let headSha: String?
+  let autoMergeAllowed: Bool
+  let autoMergeEnabled: Bool
+  let autoMergeMethod: String?
+  let allowedMergeMethods: [String]?
+  let inMergeQueue: Bool
+}
+
+struct GitHubDirectMergePullResult: Equatable {
+  let merged: Bool
+  let sha: String?
+  let message: String?
+}
+
+struct GitHubDirectUpdateBranchResult: Equatable {
+  let updated: Bool
+  let message: String?
 }
 
 struct GitHubDirectCheckRun: Equatable, Identifiable {
@@ -388,7 +418,12 @@ func githubClassifyDirectResponse(
 ) -> GitHubDirectError? {
   if (200..<300).contains(status) || status == 304 { return nil }
   func int(_ name: String) -> Int? { header(name).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } }
-  var error = GitHubDirectError(kind: .forbidden, owner: repo?.owner, name: repo?.name)
+  var error = GitHubDirectError(
+    kind: .forbidden,
+    owner: repo?.owner,
+    name: repo?.name,
+    message: message.isEmpty ? nil : String(message.prefix(300))
+  )
   switch status {
   case 401:
     error.kind = .signInExpired
@@ -987,6 +1022,267 @@ final class GitHubDirectClient {
     }
   }
 
+  /// Authoritative GraphQL merge-box state for a direct PR (single request).
+  func getPullMergeState(_ repo: GitHubDirectRepoRef, number: Int) async -> Result<GitHubDirectPullMergeState, GitHubDirectError> {
+    let query = """
+query($owner:String!,$name:String!,$number:Int!){
+  repository(owner:$owner,name:$name){
+    viewerPermission
+    autoMergeAllowed
+    squashMergeAllowed
+    mergeCommitAllowed
+    rebaseMergeAllowed
+    pullRequest(number:$number){
+      id mergeable mergeStateStatus reviewDecision headRefOid
+      viewerCanMergeAsAdmin
+      mergeQueueEntry { state }
+      autoMergeRequest { mergeMethod }
+      baseRef { branchProtectionRule { requiredApprovingReviewCount } }
+      latestOpinionatedReviews(first:100){ nodes { state } }
+    }
+  }
+}
+"""
+    return await read(repo: repo, background: false) { token, _, epoch in
+      let data = try await self.postGraphql(
+        query: query,
+        variables: ["owner": repo.owner, "name": repo.name, "number": number],
+        token: token,
+        repo: repo,
+        epoch: epoch,
+        accept: "application/vnd.github.merge-info-preview+json",
+        allowPartialData: true
+      )
+      guard let repository = data["repository"] as? [String: Any],
+            let pull = repository["pullRequest"] as? [String: Any] else {
+        return .failure(GitHubDirectError(kind: .notFound, owner: repo.owner, name: repo.name))
+      }
+      let rawMergeState = (pull["mergeStateStatus"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let mergeStateStatus = rawMergeState.flatMap(PrMergeStateStatus.init(rawValue:))
+      let rawDecision = (pull["reviewDecision"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let reviewDecision = rawDecision.flatMap(PrReviewDecisionValue.init(rawValue:))
+      let requiredApprovals = (((pull["baseRef"] as? [String: Any])?["branchProtectionRule"] as? [String: Any])?["requiredApprovingReviewCount"] as? NSNumber)?.intValue
+      let reviewNodes = ((pull["latestOpinionatedReviews"] as? [String: Any])?["nodes"] as? [[String: Any]]) ?? []
+      let approvalsCount: Int? = (!reviewNodes.isEmpty || requiredApprovals != nil)
+        ? reviewNodes.filter { ($0["state"] as? String)?.uppercased() == "APPROVED" }.count
+        : nil
+      let hasMethodFlags = repository["squashMergeAllowed"] is Bool
+        || repository["mergeCommitAllowed"] is Bool
+        || repository["rebaseMergeAllowed"] is Bool
+      var allowed: [String] = []
+      if repository["squashMergeAllowed"] as? Bool == true { allowed.append("squash") }
+      if repository["mergeCommitAllowed"] as? Bool == true { allowed.append("merge") }
+      if repository["rebaseMergeAllowed"] as? Bool == true { allowed.append("rebase") }
+      let autoMethod = ((pull["autoMergeRequest"] as? [String: Any])?["mergeMethod"] as? String)?.lowercased()
+      let canBypass: Bool
+      if let explicit = pull["viewerCanMergeAsAdmin"] as? Bool {
+        canBypass = explicit
+      } else {
+        canBypass = (repository["viewerPermission"] as? String)?.uppercased() == "ADMIN"
+      }
+      return .success(GitHubDirectPullMergeState(
+        nodeId: pull["id"] as? String,
+        mergeStateStatus: mergeStateStatus,
+        mergeableUnknown: (pull["mergeable"] as? String)?.uppercased() == "UNKNOWN",
+        reviewDecision: reviewDecision,
+        approvalsCount: approvalsCount,
+        requiredApprovals: requiredApprovals,
+        canBypass: canBypass,
+        headSha: pull["headRefOid"] as? String,
+        autoMergeAllowed: repository["autoMergeAllowed"] as? Bool == true,
+        autoMergeEnabled: pull["autoMergeRequest"] != nil && !(pull["autoMergeRequest"] is NSNull),
+        autoMergeMethod: autoMethod,
+        allowedMergeMethods: hasMethodFlags && !allowed.isEmpty ? allowed : nil,
+        inMergeQueue: pull["mergeQueueEntry"] != nil && !(pull["mergeQueueEntry"] is NSNull)
+      ))
+    }
+  }
+
+  /// Merge a pull request directly via GitHub REST API, falling back to GraphQL
+  /// `mergePullRequest` when `bypassRules` is set and REST returns a rule/405 block.
+  func mergePull(
+    _ repo: GitHubDirectRepoRef,
+    number: Int,
+    method: String,
+    commitTitle: String? = nil,
+    commitBody: String? = nil,
+    expectedHeadSha: String? = nil,
+    bypassRules: Bool = false,
+    pullRequestNodeId: String? = nil
+  ) async -> Result<GitHubDirectMergePullResult, GitHubDirectError> {
+    guard ["merge", "squash", "rebase"].contains(method) else {
+      return .failure(GitHubDirectError(kind: .invalidRequest, owner: repo.owner, name: repo.name))
+    }
+    return await read(repo: repo, background: false) { token, scope, epoch in
+      var body: [String: Any] = ["merge_method": method]
+      if method != "rebase" {
+        if let title = commitTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+          body["commit_title"] = title
+        }
+        if let commitBody, !commitBody.isEmpty {
+          body["commit_message"] = commitBody
+        }
+      }
+      if let sha = expectedHeadSha?.trimmingCharacters(in: .whitespacesAndNewlines), !sha.isEmpty {
+        body["sha"] = sha
+      }
+      do {
+        let answer = try await self.sendJson(
+          method: "PUT",
+          path: "/repos/\(repo.owner)/\(repo.name)/pulls/\(number)/merge",
+          body: body,
+          token: token,
+          repo: repo,
+          epoch: epoch
+        )
+        self.clearRepoPages(repo)
+        let dict = answer as? [String: Any] ?? [:]
+        return .success(GitHubDirectMergePullResult(
+          merged: (dict["merged"] as? Bool) ?? true,
+          sha: dict["sha"] as? String,
+          message: dict["message"] as? String
+        ))
+      } catch let restError as GitHubDirectError {
+        let msg = restError.message ?? ""
+        let isConflictOrHead = msg.range(of: "head branch was modified|merge conflict", options: [.regularExpression, .caseInsensitive]) != nil
+        if bypassRules && !isConflictOrHead && (restError.kind == .forbidden || restError.kind == .invalidRequest || restError.kind == .rightsNotAccepted) {
+          var nodeId = pullRequestNodeId
+          if nodeId == nil {
+            if let pullObj = try? await self.single(path: "/repos/\(repo.owner)/\(repo.name)/pulls/\(number)", token: token, scope: scope, repo: repo, epoch: epoch) as? [String: Any] {
+              nodeId = pullObj["node_id"] as? String
+            }
+          }
+          if let nodeId, !nodeId.isEmpty {
+            var input: [String: Any] = [
+              "pullRequestId": nodeId,
+              "mergeMethod": method.uppercased(),
+            ]
+            if method != "rebase" {
+              if let title = commitTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                input["commitHeadline"] = title
+              }
+              if let commitBody, !commitBody.isEmpty {
+                input["commitBody"] = commitBody
+              }
+            }
+            if let sha = expectedHeadSha?.trimmingCharacters(in: .whitespacesAndNewlines), !sha.isEmpty {
+              input["expectedHeadOid"] = sha
+            }
+            if let gqlData = try? await self.postGraphql(
+              query: "mutation($input:MergePullRequestInput!){ mergePullRequest(input:$input){ pullRequest { merged mergeCommit { oid } } } }",
+              variables: ["input": input],
+              token: token,
+              repo: repo,
+              epoch: epoch
+            ),
+               let mergeObj = gqlData["mergePullRequest"] as? [String: Any],
+               let prObj = mergeObj["pullRequest"] as? [String: Any],
+               prObj["merged"] as? Bool == true {
+              self.clearRepoPages(repo)
+              let sha = (prObj["mergeCommit"] as? [String: Any])?["oid"] as? String
+              return .success(GitHubDirectMergePullResult(merged: true, sha: sha, message: "Pull Request successfully merged"))
+            }
+          }
+        }
+        throw restError
+      }
+    }
+  }
+
+  func updatePullBranch(
+    _ repo: GitHubDirectRepoRef,
+    number: Int,
+    expectedHeadSha: String? = nil
+  ) async -> Result<GitHubDirectUpdateBranchResult, GitHubDirectError> {
+    await read(repo: repo, background: false) { token, _, epoch in
+      var body: [String: Any] = [:]
+      if let sha = expectedHeadSha?.trimmingCharacters(in: .whitespacesAndNewlines), !sha.isEmpty {
+        body["expected_head_sha"] = sha
+      }
+      let answer = try await self.sendJson(
+        method: "PUT",
+        path: "/repos/\(repo.owner)/\(repo.name)/pulls/\(number)/update-branch",
+        body: body,
+        token: token,
+        repo: repo,
+        epoch: epoch
+      )
+      self.clearRepoPages(repo)
+      let dict = answer as? [String: Any] ?? [:]
+      return .success(GitHubDirectUpdateBranchResult(updated: true, message: dict["message"] as? String))
+    }
+  }
+
+  func setPullState(_ repo: GitHubDirectRepoRef, number: Int, state: String) async -> Result<GitHubDirectPullDetail, GitHubDirectError> {
+    guard state == "open" || state == "closed" else {
+      return .failure(GitHubDirectError(kind: .invalidRequest, owner: repo.owner, name: repo.name))
+    }
+    return await read(repo: repo, background: false) { token, _, epoch in
+      let answer = try await self.sendJson(
+        method: "PATCH",
+        path: "/repos/\(repo.owner)/\(repo.name)/pulls/\(number)",
+        body: ["state": state],
+        token: token,
+        repo: repo,
+        epoch: epoch
+      )
+      self.clearRepoPages(repo)
+      guard let detail = Self.pullDetail(answer) else {
+        return .failure(GitHubDirectError(kind: .githubUnavailable, owner: repo.owner, name: repo.name))
+      }
+      return .success(detail)
+    }
+  }
+
+  func createPullComment(_ repo: GitHubDirectRepoRef, number: Int, body text: String) async -> Result<GitHubDirectComment, GitHubDirectError> {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      return .failure(GitHubDirectError(kind: .invalidRequest, owner: repo.owner, name: repo.name))
+    }
+    return await read(repo: repo, background: false) { token, _, epoch in
+      let answer = try await self.sendJson(
+        method: "POST",
+        path: "/repos/\(repo.owner)/\(repo.name)/issues/\(number)/comments",
+        body: ["body": trimmed],
+        token: token,
+        repo: repo,
+        epoch: epoch
+      )
+      self.clearRepoPages(repo)
+      guard let comment = answer.flatMap({ Self.comment($0, kind: "issue") }) else {
+        return .failure(GitHubDirectError(kind: .githubUnavailable, owner: repo.owner, name: repo.name))
+      }
+      return .success(comment)
+    }
+  }
+
+  func submitPullReview(_ repo: GitHubDirectRepoRef, number: Int, event: String, body text: String?) async -> Result<GitHubDirectReview, GitHubDirectError> {
+    guard ["APPROVE", "REQUEST_CHANGES", "COMMENT"].contains(event) else {
+      return .failure(GitHubDirectError(kind: .invalidRequest, owner: repo.owner, name: repo.name))
+    }
+    let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if event != "APPROVE" && trimmed.isEmpty {
+      return .failure(GitHubDirectError(kind: .invalidRequest, owner: repo.owner, name: repo.name))
+    }
+    return await read(repo: repo, background: false) { token, _, epoch in
+      var payload: [String: Any] = ["event": event]
+      if !trimmed.isEmpty { payload["body"] = trimmed }
+      let answer = try await self.sendJson(
+        method: "POST",
+        path: "/repos/\(repo.owner)/\(repo.name)/pulls/\(number)/reviews",
+        body: payload,
+        token: token,
+        repo: repo,
+        epoch: epoch
+      )
+      self.clearRepoPages(repo)
+      guard let review = answer.flatMap(Self.review) else {
+        return .failure(GitHubDirectError(kind: .githubUnavailable, owner: repo.owner, name: repo.name))
+      }
+      return .success(review)
+    }
+  }
+
   /// The repositories the GitHub sign-in can see, most recently pushed first.
   func listRepositories() async -> Result<[GitHubDirectRepository], GitHubDirectError> {
     await read(repo: nil, background: false) { token, scope, epoch in
@@ -1115,8 +1411,8 @@ final class GitHubDirectClient {
       } catch let error as GitHubDirectError {
         guard epoch == signInEpoch, accountUserIdProvider() == scope else { throw CancellationError() }
         var refined = error
-        if error.kind == .notFound, let repo {
-          // A missing repository and a hidden one look the same; ask which.
+        if (error.kind == .notFound || error.kind == .rightsNotAccepted), let repo {
+          // Refine 404 or missing integration permissions with the installation's manage URL.
           if let diagnosis = try await diagnose(repo, token: token, scope: scope, epoch: epoch) { refined = diagnosis }
         }
         guard epoch == signInEpoch, accountUserIdProvider() == scope else { throw CancellationError() }
@@ -1285,6 +1581,97 @@ final class GitHubDirectClient {
       ?? GitHubDirectError(kind: .forbidden)
   }
 
+  private func clearRepoPages(_ repo: GitHubDirectRepoRef) {
+    let marker = "/repos/\(repo.owner)/\(repo.name)/".lowercased()
+    let dropped = pages.keys.filter { $0.lowercased().contains(marker) }
+    for key in dropped {
+      pages[key] = nil
+    }
+    if !dropped.isEmpty {
+      let droppedSet = Set(dropped)
+      pageOrder.removeAll { droppedSet.contains($0) }
+    }
+  }
+
+  private func sendJson(
+    method: String,
+    path: String,
+    body: [String: Any],
+    token: String,
+    repo: GitHubDirectRepoRef?,
+    epoch: Int,
+    accept: String = "application/vnd.github+json"
+  ) async throws -> Any? {
+    guard epoch == signInEpoch else { throw CancellationError() }
+    guard let url = Self.url(path: path, query: [:]) else { throw GitHubDirectError(kind: .invalidRequest) }
+    var request = URLRequest(url: url)
+    request.httpMethod = method
+    request.setValue(accept, forHTTPHeaderField: "Accept")
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue(Self.apiVersion, forHTTPHeaderField: "X-GitHub-Api-Version")
+    request.httpBody = try JSONSerialization.data(withJSONObject: body)
+    let data: Data
+    let response: URLResponse
+    do {
+      (data, response) = try await session.data(for: request)
+    } catch {
+      throw GitHubDirectError(kind: .githubUnavailable, owner: repo?.owner, name: repo?.name)
+    }
+    guard epoch == signInEpoch else { throw CancellationError() }
+    guard let http = response as? HTTPURLResponse else {
+      throw GitHubDirectError(kind: .githubUnavailable, owner: repo?.owner, name: repo?.name)
+    }
+    var headers: [String: String] = [:]
+    for (name, value) in http.allHeaderFields {
+      if let name = name as? String, let value = value as? String { headers[name.lowercased()] = value }
+    }
+    noteRateLimit(headers)
+    if http.statusCode == 401 { throw Rejected(token: token) }
+    let json = try? JSONSerialization.jsonObject(with: data)
+    if (200..<300).contains(http.statusCode) { return json }
+    let message = (json as? [String: Any])?["message"] as? String ?? ""
+    throw githubClassifyDirectResponse(status: http.statusCode, header: { headers[$0] }, message: message, now: Date(), repo: repo)
+      ?? GitHubDirectError(kind: .forbidden, owner: repo?.owner, name: repo?.name, message: message.isEmpty ? nil : message)
+  }
+
+  private func postGraphql(
+    query: String,
+    variables: [String: Any],
+    token: String,
+    repo: GitHubDirectRepoRef,
+    epoch: Int,
+    accept: String = "application/vnd.github+json",
+    allowPartialData: Bool = false
+  ) async throws -> [String: Any] {
+    let raw = try await sendJson(
+      method: "POST",
+      path: "/graphql",
+      body: ["query": query, "variables": variables],
+      token: token,
+      repo: repo,
+      epoch: epoch,
+      accept: accept
+    )
+    let payload = raw as? [String: Any] ?? [:]
+    let data = payload["data"] as? [String: Any]
+    if let errors = payload["errors"] as? [[String: Any]], let first = errors.first, !(allowPartialData && data != nil) {
+      let msg = first["message"] as? String ?? "GitHub GraphQL request failed."
+      let type = (first["type"] as? String)?.uppercased() ?? ""
+      if type == "RATE_LIMITED" || msg.range(of: "rate limit", options: .caseInsensitive) != nil {
+        throw GitHubDirectError(kind: .rateLimited, retryAt: Date().addingTimeInterval(60), owner: repo.owner, name: repo.name, message: msg)
+      }
+      if msg.range(of: "resource not accessible by integration", options: .caseInsensitive) != nil {
+        throw GitHubDirectError(kind: .rightsNotAccepted, owner: repo.owner, name: repo.name, message: msg)
+      }
+      if type == "NOT_FOUND" {
+        throw GitHubDirectError(kind: .notFound, owner: repo.owner, name: repo.name, message: msg)
+      }
+      throw GitHubDirectError(kind: .forbidden, owner: repo.owner, name: repo.name, message: msg)
+    }
+    return data ?? [:]
+  }
+
   private func remember(_ key: String, _ page: CachedPage) {
     pages[key] = page
     pageOrder.removeAll { $0 == key }
@@ -1365,7 +1752,8 @@ final class GitHubDirectClient {
       deletions: (object["deletions"] as? NSNumber)?.intValue,
       changedFiles: (object["changed_files"] as? NSNumber)?.intValue,
       commits: (object["commits"] as? NSNumber)?.intValue,
-      requestedReviewers: (object["requested_reviewers"] as? [Any] ?? []).compactMap(login)
+      requestedReviewers: (object["requested_reviewers"] as? [Any] ?? []).compactMap(login),
+      nodeId: object["node_id"] as? String
     )
   }
 

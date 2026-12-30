@@ -653,6 +653,7 @@ struct PrDirectDetailScreen: View {
   /// it at once and is brought up to date in place.
   private struct Copy {
     var detail: GitHubDirectPullDetail?
+    var mergeState: GitHubDirectPullMergeState?
     var checks: GitHubDirectChecks?
     var reviews: [GitHubDirectReview] = []
     var comments: [GitHubDirectComment] = []
@@ -664,6 +665,7 @@ struct PrDirectDetailScreen: View {
   }
 
   private var detail: GitHubDirectPullDetail? { copy.detail }
+  private var mergeState: GitHubDirectPullMergeState? { copy.mergeState }
   private var checks: GitHubDirectChecks? { copy.checks }
   private var reviews: [GitHubDirectReview] { copy.reviews }
   private var comments: [GitHubDirectComment] { copy.comments }
@@ -673,6 +675,15 @@ struct PrDirectDetailScreen: View {
   @State private var diffs = PrDiffPlaces()
   @State private var shownInitialTab = false
   @State private var toast: ADEToastMessage?
+  @State private var actionBusy = false
+  @State private var actionError: GitHubDirectError?
+  @State private var mergeDialogPresented = false
+  @State private var mergeDialogBypass = false
+  @State private var closeConfirmPresented = false
+  @State private var commentSheetPresented = false
+  @State private var reviewSheetPresented = false
+  @State private var loadGeneration = 0
+  @State private var pendingReload = false
 
   init(
     repo: GitHubDirectRepoRef,
@@ -724,10 +735,95 @@ struct PrDirectDetailScreen: View {
     }
   }
 
+  private var availableMergeMethods: [PrMergeMethodOption] {
+    if let raw = mergeState?.allowedMergeMethods, !raw.isEmpty {
+      let allowed = PrMergeMethodOption.allCases.filter { raw.contains($0.rawValue) }
+      if !allowed.isEmpty { return allowed }
+    }
+    return PrMergeMethodOption.allCases
+  }
+
+  private var directNextStep: PrNextStep? {
+    guard let current = detail?.pull ?? initialPull else { return nil }
+    let state = current.merged ? "merged" : current.draft ? "draft" : current.state
+    let mergeStateStatus: PrMergeStateStatus? = mergeState?.mergeStateStatus
+      ?? detail?.mergeableState.flatMap { PrMergeStateStatus(rawValue: $0.lowercased()) }
+    var failing = 0
+    var pending = 0
+    var passing = 0
+    if let checks {
+      for run in checks.runs {
+        let s = run.status.lowercased()
+        let c = (run.conclusion ?? "").lowercased()
+        if s != "completed" { pending += 1 }
+        else if ["failure", "timed_out", "action_required", "startup_failure", "cancelled"].contains(c) { failing += 1 }
+        else if c == "success" { passing += 1 }
+      }
+      for st in checks.statuses {
+        let s = st.state.lowercased()
+        if s == "pending" { pending += 1 }
+        else if s == "failure" || s == "error" { failing += 1 }
+        else if s == "success" { passing += 1 }
+      }
+    }
+    var latestByReviewer: [String: String] = [:]
+    for r in reviews {
+      guard let login = r.author else { continue }
+      let st = r.state.uppercased()
+      if st == "COMMENTED" || st == "PENDING" { continue }
+      latestByReviewer[login] = st
+    }
+    let changesRequested = latestByReviewer.compactMap { $0.value == "CHANGES_REQUESTED" ? $0.key : nil }
+    let checksStatus = failing > 0 ? "failing" : pending > 0 ? "pending" : passing > 0 ? "passing" : "none"
+    return PrNextStep.resolve(PrNextStepInput(
+      state: state,
+      mergeStateStatus: mergeStateStatus,
+      mergeConflicts: mergeStateStatus == .dirty || detail?.mergeable == false,
+      behindBaseBy: nil,
+      mergeabilityComputing: mergeState?.mergeableUnknown == true || mergeStateStatus == .unknown || (mergeState == nil && detail?.mergeable == nil),
+      checksStatus: checksStatus,
+      failingChecks: failing,
+      pendingChecks: pending,
+      passingChecks: passing,
+      reviewDecision: mergeState?.reviewDecision,
+      approvalsCount: mergeState?.approvalsCount,
+      requiredApprovals: mergeState?.requiredApprovals,
+      changesRequestedBy: changesRequested,
+      unresolvedThreads: 0,
+      canBypass: mergeState?.canBypass,
+      autoMergeAllowed: mergeState?.autoMergeAllowed,
+      autoMergeEnabled: mergeState?.autoMergeEnabled ?? false,
+      autoMergeMethod: mergeState?.autoMergeMethod,
+      baseBranch: current.baseRef
+    ))
+  }
+
   private var page: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
         if let current = detail?.pull ?? initialPull { header(current) }
+        if let actionError {
+          if (actionError.kind == .forbidden || actionError.kind == .invalidRequest),
+             let rawMessage = actionError.message, !rawMessage.isEmpty {
+            Text(rawMessage)
+              .font(.system(size: 12.5))
+              .foregroundStyle(ADEColor.danger)
+              .fixedSize(horizontal: false, vertical: true)
+          } else if let copy = githubDirectStateCopy(actionError, owner: repo.owner, name: repo.name, githubLogin: connection.state.login) {
+            GitHubStateCard(copy: copy) {
+              self.actionError = nil
+              Task { await load(force: true) }
+            }
+          } else {
+            Text(actionError.message ?? "GitHub refused that action.")
+              .font(.system(size: 12.5))
+              .foregroundStyle(ADEColor.danger)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+        if let current = detail?.pull ?? initialPull, let step = directNextStep {
+          mergeAndActionsCard(current: current, step: step)
+        }
         if let error {
           if let copy = githubDirectStateCopy(error, owner: repo.owner, name: repo.name, githubLogin: connection.state.login) {
             GitHubStateCard(copy: copy) {
@@ -848,6 +944,254 @@ struct PrDirectDetailScreen: View {
     .adeToast($toast)
     .refreshable { await load() }
     .task(id: number) { await load() }
+    .alert(
+      mergeDialogBypass ? "Bypass rules and merge?" : "Merge pull request #\(number)?",
+      isPresented: $mergeDialogPresented
+    ) {
+      ForEach(availableMergeMethods) { method in
+        Button(mergeDialogBypass ? "\(method.title), bypassing rules" : method.title, role: mergeDialogBypass ? .destructive : nil) {
+          Task { await performDirectMerge(method: method, bypassRules: mergeDialogBypass) }
+        }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      if let step = directNextStep, !step.mergeAnyway.skips.isEmpty {
+        Text("Merging now skips: \(step.mergeAnyway.skips.joined(separator: ", ")).")
+      } else {
+        Text("GitHub merges this pull request directly.")
+      }
+    }
+    .alert("Close pull request #\(number)?", isPresented: $closeConfirmPresented) {
+      Button("Close pull request", role: .destructive) {
+        Task { await performDirectStateChange("closed") }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("The branch stays on GitHub. You can reopen the pull request later.")
+    }
+    .sheet(isPresented: $commentSheetPresented) {
+      PrDirectCommentSheet { body in
+        await performDirectComment(body)
+      }
+      .presentationDetents([.medium, .large])
+    }
+    .sheet(isPresented: $reviewSheetPresented) {
+      PrDirectReviewSheet { event, body in
+        await performDirectReview(event: event, body: body)
+      }
+      .presentationDetents([.medium, .large])
+    }
+  }
+
+  @ViewBuilder
+  private func mergeAndActionsCard(current: GitHubDirectPull, step: PrNextStep) -> some View {
+    let isOpen = !current.merged && current.state == "open"
+    let isDraft = current.draft && isOpen
+    section("Merge & actions") {
+      VStack(alignment: .leading, spacing: 10) {
+        Text(step.headline)
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        if let detailText = step.detail {
+          Text(detailText)
+            .font(.system(size: 12.5))
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        if !step.chips.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            ForEach(step.chips) { chip in
+              let (icon, color): (String, Color) = switch chip.state {
+              case .pass: ("checkmark.circle.fill", ADEColor.success)
+              case .fail: ("xmark.circle.fill", ADEColor.danger)
+              case .pending: ("clock.fill", ADEColor.warning)
+              case .neutral: ("circle", ADEColor.textMuted)
+              }
+              HStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 11, weight: .semibold)).foregroundStyle(color)
+                Text(chip.label).font(.system(size: 12.5)).foregroundStyle(ADEColor.textPrimary)
+              }
+            }
+          }
+        }
+        if isOpen && !isDraft {
+          HStack(spacing: 8) {
+            if step.primary == .merge {
+              Button {
+                mergeDialogBypass = false
+                mergeDialogPresented = true
+              } label: {
+                Label("Merge…", systemImage: "arrow.triangle.merge")
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.success, adaptive: true))
+              .disabled(actionBusy)
+            } else if step.primary == .updateBranch {
+              Button {
+                Task { await performDirectUpdateBranch() }
+              } label: {
+                Label("Update branch", systemImage: "arrow.triangle.2.circlepath")
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: true, adaptive: true))
+              .disabled(actionBusy)
+            } else if let primary = step.primary, primary != .fixChecks, primary != .reopen,
+                      let url = current.htmlUrl {
+              Button {
+                if let target = URL(string: url) { UIApplication.shared.open(target) }
+              } label: {
+                Label("Open on GitHub", systemImage: "arrow.up.right.square")
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: false, adaptive: true))
+            }
+            if step.mergeAnyway.visible && !step.mergeAnyway.blocked {
+              Button(role: step.mergeAnyway.bypass ? .destructive : nil) {
+                mergeDialogBypass = step.mergeAnyway.bypass
+                mergeDialogPresented = true
+              } label: {
+                Label(step.mergeAnyway.bypass ? "Bypass & merge…" : "Merge anyway…", systemImage: "arrow.triangle.merge")
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: false, adaptive: true))
+              .disabled(actionBusy)
+            }
+          }
+          if step.mergeAnyway.visible && step.mergeAnyway.blocked, let reason = step.mergeAnyway.blockedReason {
+            Text(reason)
+              .font(.system(size: 12))
+              .foregroundStyle(ADEColor.textMuted)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+        HStack(spacing: 8) {
+          Button {
+            commentSheetPresented = true
+          } label: {
+            Label("Comment", systemImage: "text.bubble")
+          }
+          .buttonStyle(ADEKitButtonStyle(adaptive: true))
+          .disabled(actionBusy)
+          if isOpen {
+            Button {
+              reviewSheetPresented = true
+            } label: {
+              Label("Review", systemImage: "checkmark.bubble")
+            }
+            .buttonStyle(ADEKitButtonStyle(adaptive: true))
+            .disabled(actionBusy)
+            Button(role: .destructive) {
+              closeConfirmPresented = true
+            } label: {
+              Label("Close", systemImage: "xmark.circle")
+            }
+            .buttonStyle(ADEKitButtonStyle(adaptive: true))
+            .disabled(actionBusy)
+          } else if !current.merged && current.state == "closed" {
+            Button {
+              Task { await performDirectStateChange("open") }
+            } label: {
+              Label("Reopen", systemImage: "arrow.uturn.backward.circle")
+            }
+            .buttonStyle(ADEKitButtonStyle(adaptive: true))
+            .disabled(actionBusy)
+          }
+        }
+      }
+    }
+  }
+
+  private func performDirectMerge(method: PrMergeMethodOption, bypassRules: Bool) async {
+    guard !actionBusy else { return }
+    actionBusy = true
+    actionError = nil
+    defer { actionBusy = false }
+    let res = await GitHubDirectClient.shared.mergePull(
+      repo,
+      number: number,
+      method: method.rawValue,
+      expectedHeadSha: mergeState?.headSha ?? detail?.pull.headSha,
+      bypassRules: bypassRules,
+      pullRequestNodeId: mergeState?.nodeId ?? detail?.nodeId
+    )
+    switch res {
+    case .success:
+      ADEHaptics.success()
+      toast = ADEToastMessage(text: "Merged PR #\(number)")
+      await load(force: true)
+    case .failure(let err):
+      actionError = err
+    }
+  }
+
+  private func performDirectUpdateBranch() async {
+    guard !actionBusy else { return }
+    actionBusy = true
+    actionError = nil
+    defer { actionBusy = false }
+    let res = await GitHubDirectClient.shared.updatePullBranch(
+      repo,
+      number: number,
+      expectedHeadSha: mergeState?.headSha ?? detail?.pull.headSha
+    )
+    switch res {
+    case .success:
+      ADEHaptics.success()
+      toast = ADEToastMessage(text: "Branch updated with base")
+      await load(force: true)
+    case .failure(let err):
+      actionError = err
+    }
+  }
+
+  private func performDirectStateChange(_ state: String) async {
+    guard !actionBusy else { return }
+    actionBusy = true
+    actionError = nil
+    defer { actionBusy = false }
+    let res = await GitHubDirectClient.shared.setPullState(repo, number: number, state: state)
+    switch res {
+    case .success(let updated):
+      loadGeneration &+= 1
+      copy.detail = updated
+      ADEHaptics.success()
+      toast = ADEToastMessage(text: state == "closed" ? "Closed PR #\(number)" : "Reopened PR #\(number)")
+      await load(force: true)
+    case .failure(let err):
+      actionError = err
+    }
+  }
+
+  private func performDirectComment(_ body: String) async -> String? {
+    guard !actionBusy else { return "Another action is already in progress." }
+    actionBusy = true
+    actionError = nil
+    defer { actionBusy = false }
+    let res = await GitHubDirectClient.shared.createPullComment(repo, number: number, body: body)
+    switch res {
+    case .success:
+      ADEHaptics.success()
+      toast = ADEToastMessage(text: "Comment posted")
+      await load(force: true)
+      return nil
+    case .failure(let err):
+      actionError = err
+      return err.message ?? "Could not post comment."
+    }
+  }
+
+  private func performDirectReview(event: PrReviewEventOption, body: String?) async -> String? {
+    guard !actionBusy else { return "Another action is already in progress." }
+    actionBusy = true
+    actionError = nil
+    defer { actionBusy = false }
+    let res = await GitHubDirectClient.shared.submitPullReview(repo, number: number, event: event.rawValue, body: body)
+    switch res {
+    case .success:
+      ADEHaptics.success()
+      toast = ADEToastMessage(text: "Review submitted")
+      await load(force: true)
+      return nil
+    case .failure(let err):
+      actionError = err
+      return err.message ?? "Could not submit review."
+    }
   }
 
   private func header(_ current: GitHubDirectPull) -> some View {
@@ -909,8 +1253,8 @@ struct PrDirectDetailScreen: View {
   }
 
   private var footer: some View {
-    Text(computerName.map { "Merge, review and lane work open on GitHub or in \(Brand.name). Lane info shows when \($0) is online." }
-      ?? "Merge, review and lane work open on GitHub or in \(Brand.name). Lane info shows when a computer with this project is online.")
+    Text(computerName.map { "Connected directly to GitHub. Lane info shows when \($0) is online." }
+      ?? "Connected directly to GitHub. Lane info shows when a computer with this project is online.")
       .font(.system(size: 12))
       .foregroundStyle(ADEColor.textMuted)
       .fixedSize(horizontal: false, vertical: true)
@@ -991,22 +1335,41 @@ struct PrDirectDetailScreen: View {
     }
   }
 
-  private func load() async {
-    guard !loading else { return }
+  private func load(force: Bool = false) async {
+    if loading {
+      if force { pendingReload = true }
+      return
+    }
     loading = true
-    defer { loading = false }
+    loadGeneration &+= 1
+    let myGen = loadGeneration
+    defer {
+      loading = false
+      if pendingReload {
+        pendingReload = false
+        Task { await load(force: false) }
+      }
+    }
     let client = GitHubDirectClient.shared
+    let headChanged: Bool
     switch await client.getPull(repo, number: number) {
     case .success(let value):
-      // The checks belong to one commit.
-      if copy.detail?.pull.headSha != value.pull.headSha { copy.checks = nil }
+      guard myGen == loadGeneration else { return }
+      headChanged = copy.detail?.pull.headSha != value.pull.headSha
+      // The checks and merge state belong to one commit.
+      if headChanged {
+        copy.checks = nil
+        copy.mergeState = nil
+      }
       copy.detail = value
       error = nil
     case .failure(let failure):
+      guard myGen == loadGeneration else { return }
       error = failure
       return
     }
-    guard !Task.isCancelled, let sha = detail?.pull.headSha else { return }
+    guard !Task.isCancelled, myGen == loadGeneration, let sha = detail?.pull.headSha else { return }
+    async let mergeStateAnswer = client.getPullMergeState(repo, number: number)
     async let checkAnswer = client.listChecks(repo, sha: sha)
     async let reviewAnswer = client.listReviews(repo, number: number)
     async let commentAnswer = client.listComments(repo, number: number)
@@ -1015,6 +1378,13 @@ struct PrDirectDetailScreen: View {
     // it that was already being read. A part that failed keeps what it had.
     var next = copy
     next.partial = false
+    switch await mergeStateAnswer {
+    case .success(let value):
+      next.mergeState = value
+    case .failure:
+      next.partial = true
+      if headChanged { next.mergeState = nil }
+    }
     switch await checkAnswer {
     case .success(let value): next.checks = value
     case .failure: next.partial = true
@@ -1034,7 +1404,7 @@ struct PrDirectDetailScreen: View {
     case .failure:
       next.partial = true
     }
-    guard !Task.isCancelled else { return }
+    guard !Task.isCancelled, myGen == loadGeneration else { return }
     copy = next
     ScreenMemory.shared.store(copy, Self.memoryKey(repo, number), scope: Self.memoryScope)
   }
@@ -1056,5 +1426,115 @@ func prDirectCheckGlyph(_ state: String) -> (String, Color) {
   case "failure", "error", "timed_out", "action_required", "startup_failure": return ("xmark.circle.fill", ADEColor.danger)
   case "cancelled", "stale": return ("minus.circle", ADEColor.textMuted)
   default: return ("circle.dotted", ADEColor.warning)
+  }
+}
+
+private struct PrDirectCommentSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  let onSubmit: (String) async -> String?
+  @State private var bodyText = ""
+  @State private var submitting = false
+  @State private var submitError: String?
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section("Comment") {
+          TextEditor(text: $bodyText)
+            .frame(minHeight: 140)
+            .disabled(submitting)
+        }
+        if let submitError {
+          Section {
+            Text(submitError)
+              .font(.footnote)
+              .foregroundStyle(ADEColor.danger)
+          }
+        }
+      }
+      .navigationTitle("Comment")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(submitting) }
+        ToolbarItem(placement: .confirmationAction) {
+          Button(submitting ? "Posting…" : "Post") {
+            let trimmed = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !submitting else { return }
+            submitting = true
+            submitError = nil
+            Task {
+              let err = await onSubmit(trimmed)
+              submitting = false
+              if let err {
+                submitError = err
+              } else {
+                dismiss()
+              }
+            }
+          }
+          .disabled(submitting || bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+      }
+    }
+  }
+}
+
+private struct PrDirectReviewSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  let onSubmit: (PrReviewEventOption, String?) async -> String?
+  @State private var event: PrReviewEventOption = .approve
+  @State private var bodyText = ""
+  @State private var submitting = false
+  @State private var submitError: String?
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section("Verdict") {
+          Picker("Verdict", selection: $event) {
+            ForEach(PrReviewEventOption.allCases) { option in
+              Text(option.title).tag(option)
+            }
+          }
+          .pickerStyle(.segmented)
+          .disabled(submitting)
+        }
+        Section("Summary") {
+          TextEditor(text: $bodyText)
+            .frame(minHeight: 120)
+            .disabled(submitting)
+        }
+        if let submitError {
+          Section {
+            Text(submitError)
+              .font(.footnote)
+              .foregroundStyle(ADEColor.danger)
+          }
+        }
+      }
+      .navigationTitle("Submit review")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(submitting) }
+        ToolbarItem(placement: .confirmationAction) {
+          Button(submitting ? "Submitting…" : "Submit") {
+            let trimmed = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !submitting else { return }
+            submitting = true
+            submitError = nil
+            Task {
+              let err = await onSubmit(event, trimmed.isEmpty ? nil : trimmed)
+              submitting = false
+              if let err {
+                submitError = err
+              } else {
+                dismiss()
+              }
+            }
+          }
+          .disabled(submitting || (event != .approve && bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+        }
+      }
+    }
   }
 }

@@ -7,18 +7,22 @@ import type {
   GithubDirectError,
   GithubDirectErrorKind,
   GithubDirectListState,
+  GithubDirectMergeMethod,
+  GithubDirectMergePullResult,
   GithubDirectMeta,
   GithubDirectOp,
+  GithubDirectPullMergeState,
   GithubDirectRepoRef,
   GithubDirectRepositoriesDiagnosis,
   GithubDirectRepositoryDiagnosis,
   GithubDirectRequest,
   GithubDirectRequestOptions,
   GithubDirectResult,
+  GithubDirectUpdateBranchResult,
 } from "../types";
 import { GITHUB_DIRECT_ACCOUNT_CHANGED } from "../types/githubDirect";
 import type { AccountAppTokenClient } from "./accountAppTokenClient";
-import { isRecord, str, bool, mapRepository, mapBranch, mapContentEntry, mapFileContent, mapCommit, mapPull, mapPullDetail, mapCheckRun, mapReview, mapComment, mapIssue, mapIssueDetail, listOf } from "./directMappers";
+import { isRecord, str, bool, mapRepository, mapBranch, mapContentEntry, mapFileContent, mapCommit, mapPull, mapPullDetail, mapPullFile, mapCheckRun, mapReview, mapComment, mapIssue, mapIssueDetail, listOf } from "./directMappers";
 import { appGrantMissingPermissions, appGrantNeedsApproval, appInstallationGrantForOwner } from "./githubAppGrant";
 import { GITHUB_APP_INSTALL_URL } from "./githubAppIdentity";
 import { BRAND } from "../brand";
@@ -75,6 +79,10 @@ const SHA_PATTERN = /^[0-9a-fA-F]{7,40}$/;
 /** A branch, tag or SHA as GitHub accepts it in `?ref=`. */
 const REF_PATTERN = /^[A-Za-z0-9._\/-]{1,200}$/;
 const LIST_STATES: ReadonlySet<string> = new Set(["open", "closed", "all"]);
+const MERGE_METHODS: ReadonlySet<string> = new Set(["merge", "squash", "rebase"]);
+const REVIEW_EVENTS: ReadonlySet<string> = new Set(["APPROVE", "REQUEST_CHANGES", "COMMENT"]);
+const PULL_STATES: ReadonlySet<string> = new Set(["open", "closed"]);
+const DIRECT_MERGE_STATE_VALUES = new Set(["behind", "blocked", "clean", "dirty", "draft", "has_hooks", "unknown", "unstable"]);
 
 export type GithubDirectHttpStep = {
   /** API path (always starts with `/`). */
@@ -84,11 +92,39 @@ export type GithubDirectHttpStep = {
   maxPages: number;
 };
 
+export type GithubDirectMutationPlan =
+  | { kind: "getPullMergeState"; repo: GithubDirectRepoRef; number: number }
+  | {
+      kind: "mergePull";
+      repo: GithubDirectRepoRef;
+      number: number;
+      method: GithubDirectMergeMethod;
+      commitTitle?: string;
+      commitBody?: string;
+      expectedHeadSha?: string;
+      bypassRules: boolean;
+      pullRequestNodeId?: string;
+    }
+  | { kind: "updatePullBranch"; repo: GithubDirectRepoRef; number: number; expectedHeadSha?: string }
+  | { kind: "setPullState"; repo: GithubDirectRepoRef; number: number; state: "open" | "closed" }
+  | { kind: "createPullComment"; repo: GithubDirectRepoRef; number: number; body: string }
+  | { kind: "submitPullReview"; repo: GithubDirectRepoRef; number: number; event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT"; body?: string };
+
 const DIAGNOSE_REPOS_MAX = 500;
 const GITHUB_INSTALLATIONS_SETTINGS_URL = "https://github.com/settings/installations";
 
 export type GithubDirectBuiltRequest =
-  | { ok: true; op: GithubDirectOp; repo: GithubDirectRepoRef | null; repos?: GithubDirectRepoRef[]; reposTruncated?: boolean; steps: GithubDirectHttpStep[] }
+  | {
+      ok: true;
+      op: GithubDirectOp;
+      repo: GithubDirectRepoRef | null;
+      repos?: GithubDirectRepoRef[];
+      reposTruncated?: boolean;
+      steps: GithubDirectHttpStep[];
+      /** Set for GraphQL reads and REST/GraphQL writes handled outside the paginated GET runner. */
+      special?: GithubDirectMutationPlan;
+      isWrite?: boolean;
+    }
   | { ok: false; error: GithubDirectError };
 
 const invalid = (message: string): { ok: false; error: GithubDirectError } => ({
@@ -182,6 +218,7 @@ export function buildGithubDirectRequest(request: unknown): GithubDirectBuiltReq
         : { ok: true, op: "listIssueComments", repo, steps: [{ path: `${base}/comments`, query: { per_page: "100" }, maxPages: SUBLIST_MAX_PAGES }] };
     }
     case "getPull":
+    case "listPullFiles":
     case "listReviews":
     case "listComments": {
       const repo = checkRepo(params);
@@ -191,6 +228,14 @@ export function buildGithubDirectRequest(request: unknown): GithubDirectBuiltReq
       const base = repoPath(repo);
       if (request.op === "getPull") {
         return { ok: true, op: "getPull", repo, steps: [{ path: `${base}/pulls/${number}`, query: {}, maxPages: 1 }] };
+      }
+      if (request.op === "listPullFiles") {
+        return {
+          ok: true,
+          op: "listPullFiles",
+          repo,
+          steps: [{ path: `${base}/pulls/${number}/files`, query: { per_page: "100" }, maxPages: SUBLIST_MAX_PAGES }],
+        };
       }
       if (request.op === "listReviews") {
         return {
@@ -208,6 +253,143 @@ export function buildGithubDirectRequest(request: unknown): GithubDirectBuiltReq
           { path: `${base}/issues/${number}/comments`, query: { per_page: "100" }, maxPages: SUBLIST_MAX_PAGES },
           { path: `${base}/pulls/${number}/comments`, query: { per_page: "100" }, maxPages: SUBLIST_MAX_PAGES },
         ],
+      };
+    }
+    case "getPullMergeState": {
+      const repo = checkRepo(params);
+      if (typeof repo === "string") return invalid(repo);
+      const number = checkNumber((params as Record<string, unknown>).number);
+      if (number == null) return invalid("number is a positive whole number");
+      return {
+        ok: true,
+        op: "getPullMergeState",
+        repo,
+        steps: [],
+        special: { kind: "getPullMergeState", repo, number },
+      };
+    }
+    case "mergePull": {
+      const repo = checkRepo(params);
+      if (typeof repo === "string") return invalid(repo);
+      const record = params as Record<string, unknown>;
+      const number = checkNumber(record.number);
+      if (number == null) return invalid("number is a positive whole number");
+      const method = typeof record.method === "string" && MERGE_METHODS.has(record.method)
+        ? (record.method as GithubDirectMergeMethod)
+        : null;
+      if (!method) return invalid("method is merge, squash or rebase");
+      let expectedHeadSha: string | undefined;
+      if (record.expectedHeadSha !== undefined && record.expectedHeadSha !== null && record.expectedHeadSha !== "") {
+        if (typeof record.expectedHeadSha !== "string" || !SHA_PATTERN.test(record.expectedHeadSha.trim())) {
+          return invalid("expectedHeadSha must be a git commit SHA");
+        }
+        expectedHeadSha = record.expectedHeadSha.trim();
+      }
+      const commitTitle = typeof record.commitTitle === "string" && record.commitTitle.trim()
+        ? record.commitTitle.trim().slice(0, 1000)
+        : undefined;
+      const commitBody = typeof record.commitBody === "string" && record.commitBody.length > 0
+        ? record.commitBody.slice(0, 65_536)
+        : undefined;
+      const pullRequestNodeId = typeof record.pullRequestNodeId === "string" && /^[A-Za-z0-9_=:-]{4,200}$/.test(record.pullRequestNodeId.trim())
+        ? record.pullRequestNodeId.trim()
+        : undefined;
+      return {
+        ok: true,
+        op: "mergePull",
+        repo,
+        steps: [],
+        isWrite: true,
+        special: {
+          kind: "mergePull",
+          repo,
+          number,
+          method,
+          commitTitle,
+          commitBody,
+          expectedHeadSha,
+          bypassRules: record.bypassRules === true,
+          pullRequestNodeId,
+        },
+      };
+    }
+    case "updatePullBranch": {
+      const repo = checkRepo(params);
+      if (typeof repo === "string") return invalid(repo);
+      const record = params as Record<string, unknown>;
+      const number = checkNumber(record.number);
+      if (number == null) return invalid("number is a positive whole number");
+      let expectedHeadSha: string | undefined;
+      if (record.expectedHeadSha !== undefined && record.expectedHeadSha !== null && record.expectedHeadSha !== "") {
+        if (typeof record.expectedHeadSha !== "string" || !SHA_PATTERN.test(record.expectedHeadSha.trim())) {
+          return invalid("expectedHeadSha must be a git commit SHA");
+        }
+        expectedHeadSha = record.expectedHeadSha.trim();
+      }
+      return {
+        ok: true,
+        op: "updatePullBranch",
+        repo,
+        steps: [],
+        isWrite: true,
+        special: { kind: "updatePullBranch", repo, number, expectedHeadSha },
+      };
+    }
+    case "setPullState": {
+      const repo = checkRepo(params);
+      if (typeof repo === "string") return invalid(repo);
+      const record = params as Record<string, unknown>;
+      const number = checkNumber(record.number);
+      if (number == null) return invalid("number is a positive whole number");
+      const state = typeof record.state === "string" && PULL_STATES.has(record.state)
+        ? (record.state as "open" | "closed")
+        : null;
+      if (!state) return invalid("state is open or closed");
+      return {
+        ok: true,
+        op: "setPullState",
+        repo,
+        steps: [],
+        isWrite: true,
+        special: { kind: "setPullState", repo, number, state },
+      };
+    }
+    case "createPullComment": {
+      const repo = checkRepo(params);
+      if (typeof repo === "string") return invalid(repo);
+      const record = params as Record<string, unknown>;
+      const number = checkNumber(record.number);
+      if (number == null) return invalid("number is a positive whole number");
+      const body = typeof record.body === "string" ? record.body.trim() : "";
+      if (!body) return invalid("comment body is required");
+      return {
+        ok: true,
+        op: "createPullComment",
+        repo,
+        steps: [],
+        isWrite: true,
+        special: { kind: "createPullComment", repo, number, body: body.slice(0, 65_536) },
+      };
+    }
+    case "submitPullReview": {
+      const repo = checkRepo(params);
+      if (typeof repo === "string") return invalid(repo);
+      const record = params as Record<string, unknown>;
+      const number = checkNumber(record.number);
+      if (number == null) return invalid("number is a positive whole number");
+      const event = typeof record.event === "string" && REVIEW_EVENTS.has(record.event)
+        ? (record.event as "APPROVE" | "REQUEST_CHANGES" | "COMMENT")
+        : null;
+      if (!event) return invalid("event is APPROVE, REQUEST_CHANGES or COMMENT");
+      const body = typeof record.body === "string" && record.body.trim() ? record.body.trim().slice(0, 65_536) : undefined;
+      if (event !== "APPROVE" && !body) return invalid("review body is required for this event");
+      return {
+        ok: true,
+        op: "submitPullReview",
+        repo,
+        steps: [],
+        isWrite: true,
+        special: { kind: "submitPullReview", repo, number, event, body },
       };
     }
     case "listChecks": {
@@ -563,6 +745,14 @@ export type GithubDirectCredential = {
   onRejected: (token: string) => Promise<string | null>;
   /** Keys the ETag cache, so one account's pages never answer another's reads. */
   scopeKey: () => string | null;
+  /**
+   * Optional desktop-only fallback credential (local `gh` CLI login or stored
+   * PAT). Used when the account App is unavailable or lacks write/bypass rights
+   * on a repository.
+   */
+  getFallbackToken?: (opts: { capability: "read" | "write" }) => Promise<string | null>;
+  /** Called when a fallback token is rejected with HTTP 401 so its cache can be cleared. */
+  onFallbackRejected?: () => void;
 };
 
 /** The direct-read credential over the account App token client (desktop main, web). */
@@ -913,6 +1103,8 @@ export function createGithubDirectClient(options: GithubDirectClientOptions) {
         return listOf(mapComment("issue"))(first!.items);
       case "getPull":
         return mapPullDetail(first!.single);
+      case "listPullFiles":
+        return listOf(mapPullFile)(first!.items);
       case "listReviews":
         return listOf(mapReview)(first!.items);
       case "listComments":
@@ -948,7 +1140,369 @@ export function createGithubDirectClient(options: GithubDirectClientOptions) {
     }
   };
 
-  /** One direct read. Never throws. */
+  const clearRepoPages = (repo: GithubDirectRepoRef): void => {
+    const marker = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/`.toLowerCase();
+    for (const key of [...pages.keys()]) {
+      if (key.toLowerCase().includes(marker)) pages.delete(key);
+    }
+  };
+
+  type JsonAnswer =
+    | { ok: true; status: number; body: unknown; headers: Pick<Headers, "get"> }
+    | { ok: false; status: number; body: unknown; headers: Pick<Headers, "get"> | null; error: GithubDirectError };
+
+  /** One non-GET or GraphQL request. Throws `RejectedToken` on 401. */
+  const sendJson = async (args: {
+    method: "POST" | "PUT" | "PATCH";
+    path: string;
+    body: unknown;
+    token: string;
+    repo: GithubDirectRepoRef | null;
+    accept?: string;
+  }): Promise<JsonAnswer> => {
+    const url = `${apiBase}${args.path}`;
+    const release = await acquireSlot();
+    let response: Response;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      counts.requests += 1;
+      response = await fetchImpl(url, {
+        method: args.method,
+        headers: {
+          accept: args.accept ?? "application/vnd.github+json",
+          authorization: `Bearer ${args.token}`,
+          "content-type": "application/json",
+          "x-github-api-version": GITHUB_API_VERSION,
+        },
+        body: JSON.stringify(args.body),
+        signal: controller.signal,
+        cache: "no-store",
+        ...(options.browser ? { credentials: "omit" as const, referrerPolicy: "no-referrer" as const } : {}),
+      });
+    } catch {
+      return { ok: false, status: 0, body: null, headers: null, error: { kind: "github_unavailable", message: "GitHub could not be reached." } };
+    } finally {
+      clearTimeout(timer);
+      release();
+    }
+    noteRateLimit(response.headers);
+    counts.counted += 1;
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new RejectedToken(args.token);
+    }
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    if (response.ok) {
+      return { ok: true, status: response.status, body, headers: response.headers };
+    }
+    const error = classifyGithubDirectResponse({
+      status: response.status,
+      headers: response.headers,
+      body,
+      now: now(),
+      repo: args.repo,
+    }) ?? { kind: "forbidden" as const, message: `GitHub answered ${response.status}.` };
+    return { ok: false, status: response.status, body, headers: response.headers, error };
+  };
+
+  const postGraphql = async <T>(args: {
+    query: string;
+    variables: Record<string, unknown>;
+    token: string;
+    repo: GithubDirectRepoRef;
+    accept?: string;
+    /** When true, return partial `data` even if non-fatal field-level errors (e.g. `branchProtectionRule` on an App token) also appear. */
+    allowPartialData?: boolean;
+  }): Promise<{ ok: true; data: T } | { ok: false; error: GithubDirectError; status: number }> => {
+    const answer = await sendJson({
+      method: "POST",
+      path: "/graphql",
+      body: { query: args.query, variables: args.variables },
+      token: args.token,
+      repo: args.repo,
+      accept: args.accept,
+    });
+    if (!answer.ok) return { ok: false, error: answer.error, status: answer.status };
+    const payload = isRecord(answer.body) ? answer.body : {};
+    const errors = Array.isArray(payload.errors) ? payload.errors : [];
+    const data = payload.data as T | undefined;
+    if (errors.length > 0 && (!args.allowPartialData || !data)) {
+      const first = isRecord(errors[0]) ? errors[0] : {};
+      const msg = str(first.message) ?? "GitHub GraphQL request failed.";
+      const type = str(first.type)?.toUpperCase() ?? "";
+      if (type === "RATE_LIMITED" || /rate limit/i.test(msg)) {
+        return { ok: false, status: 403, error: { kind: "rate_limited", message: msg, retryAt: now() + SECONDARY_LIMIT_DEFAULT_MS } };
+      }
+      if (/resource not accessible by integration/i.test(msg)) {
+        return { ok: false, status: 403, error: { kind: "rights_not_accepted", message: msg, owner: args.repo.owner, name: args.repo.name } };
+      }
+      if (type === "NOT_FOUND") {
+        return { ok: false, status: 404, error: { kind: "not_found", message: msg, owner: args.repo.owner, name: args.repo.name } };
+      }
+      return { ok: false, status: 422, error: { kind: "forbidden", message: msg, owner: args.repo.owner, name: args.repo.name } };
+    }
+    return { ok: true, data: data as T };
+  };
+
+  const runSpecial = async (
+    plan: GithubDirectMutationPlan,
+    token: string,
+    scope: string,
+    allowDiagnose: boolean,
+  ): Promise<{ ok: true; data: unknown } | { ok: false; error: GithubDirectError; status: number }> => {
+    const refineError = async (error: GithubDirectError, status: number): Promise<{ ok: false; error: GithubDirectError; status: number }> => {
+      if (allowDiagnose && (error.kind === "not_found" || error.kind === "rights_not_accepted")) {
+        const diagnosis = await diagnose(plan.repo, token, scope);
+        if (!("kind" in diagnosis) && diagnosis.error) {
+          if (diagnosis.state === "app_not_installed" || diagnosis.state === "repo_not_reachable" || diagnosis.state === "rights_not_accepted") {
+            return { ok: false, error: diagnosis.error, status };
+          }
+        }
+      }
+      return { ok: false, error, status };
+    };
+
+    switch (plan.kind) {
+      case "getPullMergeState": {
+        type MergeStatePayload = {
+          repository?: {
+            viewerPermission?: unknown;
+            autoMergeAllowed?: unknown;
+            squashMergeAllowed?: unknown;
+            mergeCommitAllowed?: unknown;
+            rebaseMergeAllowed?: unknown;
+            pullRequest?: {
+              id?: unknown;
+              mergeable?: unknown;
+              mergeStateStatus?: unknown;
+              reviewDecision?: unknown;
+              headRefOid?: unknown;
+              viewerCanMergeAsAdmin?: unknown;
+              mergeQueueEntry?: { state?: unknown } | null;
+              autoMergeRequest?: { mergeMethod?: unknown } | null;
+              baseRef?: { branchProtectionRule?: { requiredApprovingReviewCount?: unknown } | null } | null;
+              latestOpinionatedReviews?: { nodes?: Array<{ state?: unknown } | null> | null } | null;
+            } | null;
+          } | null;
+        };
+        const gql = await postGraphql<MergeStatePayload>({
+          query: `query($owner:String!,$name:String!,$number:Int!){
+  repository(owner:$owner,name:$name){
+    viewerPermission
+    autoMergeAllowed
+    squashMergeAllowed
+    mergeCommitAllowed
+    rebaseMergeAllowed
+    pullRequest(number:$number){
+      id mergeable mergeStateStatus reviewDecision headRefOid
+      viewerCanMergeAsAdmin
+      mergeQueueEntry { state }
+      autoMergeRequest { mergeMethod }
+      baseRef { branchProtectionRule { requiredApprovingReviewCount } }
+      latestOpinionatedReviews(first:100){ nodes { state } }
+    }
+  }
+}`,
+          variables: { owner: plan.repo.owner, name: plan.repo.name, number: plan.number },
+          token,
+          repo: plan.repo,
+          accept: "application/vnd.github.merge-info-preview+json",
+          allowPartialData: true,
+        });
+        if (!gql.ok) return refineError(gql.error, gql.status);
+        const repository = gql.data?.repository ?? null;
+        const pull = repository?.pullRequest ?? null;
+        if (!pull) return refineError({ kind: "not_found", message: "Pull request not found.", owner: plan.repo.owner, name: plan.repo.name }, 404);
+        const rawMergeState = (str(pull.mergeStateStatus) ?? "").trim().toLowerCase();
+        const mergeStateStatus = DIRECT_MERGE_STATE_VALUES.has(rawMergeState)
+          ? (rawMergeState as GithubDirectPullMergeState["mergeStateStatus"])
+          : null;
+        const rawDecision = (str(pull.reviewDecision) ?? "").trim().toLowerCase();
+        const reviewDecision: GithubDirectPullMergeState["reviewDecision"] =
+          rawDecision === "approved" || rawDecision === "changes_requested" || rawDecision === "review_required"
+            ? rawDecision
+            : null;
+        const reqRaw = pull.baseRef?.branchProtectionRule?.requiredApprovingReviewCount;
+        const requiredApprovals = typeof reqRaw === "number" && Number.isFinite(reqRaw) ? reqRaw : null;
+        const reviewNodes = Array.isArray(pull.latestOpinionatedReviews?.nodes) ? pull.latestOpinionatedReviews!.nodes! : [];
+        const approvalsCount = reviewNodes.length > 0 || requiredApprovals != null
+          ? reviewNodes.filter((n) => (str(n?.state) ?? "").trim().toUpperCase() === "APPROVED").length
+          : null;
+        const hasMethodFlags =
+          typeof repository?.squashMergeAllowed === "boolean"
+          || typeof repository?.mergeCommitAllowed === "boolean"
+          || typeof repository?.rebaseMergeAllowed === "boolean";
+        const allowed: GithubDirectMergeMethod[] = [];
+        if (repository?.squashMergeAllowed === true) allowed.push("squash");
+        if (repository?.mergeCommitAllowed === true) allowed.push("merge");
+        if (repository?.rebaseMergeAllowed === true) allowed.push("rebase");
+        const autoMethodRaw = (str(pull.autoMergeRequest?.mergeMethod) ?? "").trim().toLowerCase();
+        const autoMergeMethod: GithubDirectMergeMethod | null =
+          autoMethodRaw === "squash" || autoMethodRaw === "merge" || autoMethodRaw === "rebase" ? autoMethodRaw : null;
+        const canBypass = typeof pull.viewerCanMergeAsAdmin === "boolean"
+          ? pull.viewerCanMergeAsAdmin
+          : (str(repository?.viewerPermission) ?? "").trim().toUpperCase() === "ADMIN";
+        const state: GithubDirectPullMergeState = {
+          nodeId: str(pull.id),
+          mergeStateStatus,
+          mergeableUnknown: (str(pull.mergeable) ?? "").trim().toUpperCase() === "UNKNOWN",
+          reviewDecision,
+          approvalsCount,
+          requiredApprovals,
+          canBypass,
+          headSha: str(pull.headRefOid),
+          autoMergeAllowed: repository?.autoMergeAllowed === true,
+          autoMergeEnabled: pull.autoMergeRequest != null,
+          autoMergeMethod,
+          allowedMergeMethods: hasMethodFlags && allowed.length > 0 ? allowed : null,
+          inMergeQueue: pull.mergeQueueEntry != null,
+        };
+        return { ok: true, data: state };
+      }
+
+      case "mergePull": {
+        const mergeBody: Record<string, unknown> = { merge_method: plan.method };
+        if (plan.method !== "rebase") {
+          if (plan.commitTitle) mergeBody.commit_title = plan.commitTitle;
+          if (plan.commitBody) mergeBody.commit_message = plan.commitBody;
+        }
+        if (plan.expectedHeadSha) mergeBody.sha = plan.expectedHeadSha;
+        const rest = await sendJson({
+          method: "PUT",
+          path: `${repoPath(plan.repo)}/pulls/${plan.number}/merge`,
+          body: mergeBody,
+          token,
+          repo: plan.repo,
+        });
+        if (rest.ok) {
+          clearRepoPages(plan.repo);
+          const payload = isRecord(rest.body) ? rest.body : {};
+          const result: GithubDirectMergePullResult = {
+            merged: payload.merged !== false,
+            sha: str(payload.sha),
+            message: str(payload.message),
+          };
+          return { ok: true, data: result };
+        }
+        const isHeadOrConflict = rest.status === 409 || /head branch was modified|merge conflict/i.test(rest.error.message);
+        if (plan.bypassRules && !isHeadOrConflict && (rest.status === 405 || rest.status === 422 || rest.status === 403)) {
+          let nodeId = plan.pullRequestNodeId ?? null;
+          if (!nodeId) {
+            const pullStep = await runStep({ path: `${repoPath(plan.repo)}/pulls/${plan.number}`, query: {}, maxPages: 1 }, token, scope, plan.repo);
+            if (pullStep.ok && isRecord(pullStep.single)) nodeId = str(pullStep.single.node_id);
+          }
+          if (nodeId) {
+            const input: Record<string, unknown> = {
+              pullRequestId: nodeId,
+              mergeMethod: plan.method.toUpperCase(),
+            };
+            if (plan.method !== "rebase") {
+              if (plan.commitTitle) input.commitHeadline = plan.commitTitle;
+              if (plan.commitBody) input.commitBody = plan.commitBody;
+            }
+            if (plan.expectedHeadSha) input.expectedHeadOid = plan.expectedHeadSha;
+            const gql = await postGraphql<{
+              mergePullRequest?: { pullRequest?: { merged?: unknown; mergeCommit?: { oid?: unknown } | null } | null } | null;
+            }>({
+              query: `mutation($input: MergePullRequestInput!){
+  mergePullRequest(input:$input){
+    pullRequest { merged mergeCommit { oid } }
+  }
+}`,
+              variables: { input },
+              token,
+              repo: plan.repo,
+            });
+            if (gql.ok && gql.data?.mergePullRequest?.pullRequest?.merged === true) {
+              clearRepoPages(plan.repo);
+              const result: GithubDirectMergePullResult = {
+                merged: true,
+                sha: str(gql.data.mergePullRequest.pullRequest.mergeCommit?.oid),
+                message: "Pull Request successfully merged",
+              };
+              return { ok: true, data: result };
+            }
+            if (!gql.ok) {
+              return refineError(gql.error, gql.status);
+            }
+          }
+        }
+        return refineError(rest.error, rest.status);
+      }
+
+      case "updatePullBranch": {
+        const body: Record<string, unknown> = {};
+        if (plan.expectedHeadSha) body.expected_head_sha = plan.expectedHeadSha;
+        const rest = await sendJson({
+          method: "PUT",
+          path: `${repoPath(plan.repo)}/pulls/${plan.number}/update-branch`,
+          body,
+          token,
+          repo: plan.repo,
+        });
+        if (!rest.ok) return refineError(rest.error, rest.status);
+        clearRepoPages(plan.repo);
+        const payload = isRecord(rest.body) ? rest.body : {};
+        const result: GithubDirectUpdateBranchResult = { updated: true, message: str(payload.message) };
+        return { ok: true, data: result };
+      }
+
+      case "setPullState": {
+        const rest = await sendJson({
+          method: "PATCH",
+          path: `${repoPath(plan.repo)}/pulls/${plan.number}`,
+          body: { state: plan.state },
+          token,
+          repo: plan.repo,
+        });
+        if (!rest.ok) return refineError(rest.error, rest.status);
+        clearRepoPages(plan.repo);
+        const mapped = mapPullDetail(rest.body);
+        if (!mapped) return { ok: false, status: 500, error: { kind: "github_unavailable", message: "GitHub returned an unreadable pull request." } };
+        return { ok: true, data: mapped };
+      }
+
+      case "createPullComment": {
+        const rest = await sendJson({
+          method: "POST",
+          path: `${repoPath(plan.repo)}/issues/${plan.number}/comments`,
+          body: { body: plan.body },
+          token,
+          repo: plan.repo,
+        });
+        if (!rest.ok) return refineError(rest.error, rest.status);
+        clearRepoPages(plan.repo);
+        const mapped = mapComment("issue")(rest.body);
+        if (!mapped) return { ok: false, status: 500, error: { kind: "github_unavailable", message: "GitHub returned an unreadable comment." } };
+        return { ok: true, data: mapped };
+      }
+
+      case "submitPullReview": {
+        const reviewBody: Record<string, unknown> = { event: plan.event };
+        if (plan.body) reviewBody.body = plan.body;
+        const rest = await sendJson({
+          method: "POST",
+          path: `${repoPath(plan.repo)}/pulls/${plan.number}/reviews`,
+          body: reviewBody,
+          token,
+          repo: plan.repo,
+        });
+        if (!rest.ok) return refineError(rest.error, rest.status);
+        clearRepoPages(plan.repo);
+        const mapped = mapReview(rest.body);
+        if (!mapped) return { ok: false, status: 500, error: { kind: "github_unavailable", message: "GitHub returned an unreadable review." } };
+        return { ok: true, data: mapped };
+      }
+    }
+  };
+
+  /** One direct GitHub operation. Never throws. */
   const request = async <O extends GithubDirectOp>(
     input: Extract<GithubDirectRequest, { op: O }> | GithubDirectRequest,
     requestOptions: GithubDirectRequestOptions = {},
@@ -960,7 +1514,7 @@ export function createGithubDirectClient(options: GithubDirectClientOptions) {
       counts.blocked += 1;
       return { ok: false, error: blocked };
     }
-    if (requestOptions.background && backgroundPaused()) {
+    if (!built.isWrite && requestOptions.background && backgroundPaused()) {
       counts.blocked += 1;
       return {
         ok: false,
@@ -978,12 +1532,72 @@ export function createGithubDirectClient(options: GithubDirectClientOptions) {
     const scope = options.credential.scopeKey() ?? "anonymous";
     const accountChanged = (): boolean => (options.credential.scopeKey() ?? "anonymous") !== scope;
     const changedAnswer = { ok: false as const, error: { kind: "github_unavailable" as const, message: `The ${BRAND.NAME} account changed during the read.`, reason: GITHUB_DIRECT_ACCOUNT_CHANGED } };
-    const tokenAnswer = await options.credential.getToken().catch(() => null);
+    const isDiagnoseOp = built.op === "diagnoseRepository" || built.op === "diagnoseRepositories";
+    const capability = built.isWrite ? "write" : "read";
+    let tokenAnswer = await options.credential.getToken().catch(() => null);
+    let usingFallback = false;
     if (accountChanged()) return changedAnswer;
+    // Desktop fallback: if account App is unavailable, try local `gh` / PAT
+    // (never for App diagnosis ops, which must test the App connection itself).
+    if (!isDiagnoseOp && (!tokenAnswer || !tokenAnswer.ok) && options.credential.getFallbackToken) {
+      const fallback = await options.credential.getFallbackToken({ capability }).catch(() => null);
+      if (accountChanged()) return changedAnswer;
+      if (fallback) {
+        tokenAnswer = { ok: true, token: fallback };
+        usingFallback = true;
+      }
+    }
     if (!tokenAnswer) return { ok: false, error: { kind: "github_unavailable", message: "The GitHub sign-in could not be read." } };
     if (!tokenAnswer.ok) return { ok: false, error: tokenAnswer.error };
 
-    const attempt = async (token: string): Promise<GithubDirectResult<GithubDirectData[O]>> => {
+    const attempt = async (token: string, isFallback: boolean): Promise<GithubDirectResult<GithubDirectData[O]>> => {
+      if (built.special) {
+        const special = await runSpecial(built.special, token, isFallback ? `${scope}:fallback` : scope, !isFallback);
+        if (!special.ok) {
+          // On desktop, if the account App lacks permission on a repository,
+          // retry once with the local `gh`/PAT fallback before giving up.
+          // Never switch to a stronger fallback login on a 405 merge refusal
+          // unless the user explicitly requested `bypassRules`, and never
+          // bypass a rate limit.
+          const isBypassMerge405 =
+            built.special.kind === "mergePull"
+            && built.special.bypassRules
+            && (special.status === 405 || special.status === 422);
+          const isPermissionRefusal =
+            special.error.kind === "rights_not_accepted"
+            || special.error.kind === "app_not_installed"
+            || special.error.kind === "repo_not_reachable"
+            || (special.error.kind === "forbidden" && special.status === 403);
+          const canRetryWithFallback =
+            !isFallback
+            && Boolean(options.credential.getFallbackToken)
+            && special.error.kind !== "rate_limited"
+            && (isPermissionRefusal || isBypassMerge405);
+          if (canRetryWithFallback) {
+            const fallback = await options.credential.getFallbackToken!({ capability }).catch(() => null);
+            if (accountChanged()) return changedAnswer;
+            if (fallback && fallback !== token) {
+              try {
+                const retried = await runSpecial(built.special, fallback, `${scope}:fallback`, false);
+                if (retried.ok) {
+                  return { ok: true, data: retried.data as GithubDirectData[O], meta: { pagesRead: 1, notModified: 0, truncated: false, fetchedAt: now(), scope } };
+                }
+                if (retried.error.message && retried.error.kind !== "github_unavailable") {
+                  return fail(retried.error);
+                }
+              } catch (fallbackErr) {
+                if (fallbackErr instanceof RejectedToken) {
+                  options.credential.onFallbackRejected?.();
+                  return fail(special.error);
+                }
+                throw fallbackErr;
+              }
+            }
+          }
+          return fail(special.error);
+        }
+        return { ok: true, data: special.data as GithubDirectData[O], meta: { pagesRead: 1, notModified: 0, truncated: false, fetchedAt: now(), scope } };
+      }
       if (built.op === "diagnoseRepository") {
         const diagnosis = await diagnose(built.repo!, token, scope);
         if ("kind" in diagnosis) return fail(diagnosis);
@@ -1000,14 +1614,34 @@ export function createGithubDirectClient(options: GithubDirectClientOptions) {
       }
       const answers: Array<Extract<StepAnswer, { ok: true }>> = [];
       for (const step of built.steps) {
-        const answer = await runStep(step, token, scope, built.repo);
+        const answer = await runStep(step, token, isFallback ? `${scope}:fallback` : scope, built.repo);
         if (!answer.ok) {
           let error = answer.error;
-          if (error.kind === "not_found" && built.repo) {
+          if (!isFallback && error.kind === "not_found" && built.repo) {
             // A missing repository and a hidden one look the same; ask which.
             const diagnosis = await diagnose(built.repo, token, scope);
             if ("kind" in diagnosis) error = diagnosis;
             else if (diagnosis.state === "app_not_installed" || diagnosis.state === "repo_not_reachable") error = diagnosis.error!;
+          }
+          if (
+            !isFallback
+            && options.credential.getFallbackToken
+            && error.kind !== "rate_limited"
+            && (error.kind === "app_not_installed" || error.kind === "repo_not_reachable" || error.kind === "forbidden")
+          ) {
+            const fallback = await options.credential.getFallbackToken({ capability }).catch(() => null);
+            if (accountChanged()) return changedAnswer;
+            if (fallback && fallback !== token) {
+              try {
+                return await attempt(fallback, true);
+              } catch (fallbackErr) {
+                if (fallbackErr instanceof RejectedToken) {
+                  options.credential.onFallbackRejected?.();
+                  return fail(error);
+                }
+                throw fallbackErr;
+              }
+            }
           }
           return fail(error);
         }
@@ -1028,18 +1662,22 @@ export function createGithubDirectClient(options: GithubDirectClientOptions) {
 
     const forThisAccount = (result: GithubDirectResult<GithubDirectData[O]>) => (accountChanged() ? changedAnswer : result);
     try {
-      return forThisAccount(await attempt(tokenAnswer.token));
+      return forThisAccount(await attempt(tokenAnswer.token, usingFallback));
     } catch (error) {
       if (accountChanged()) return changedAnswer;
       if (!(error instanceof RejectedToken)) {
         return { ok: false, error: { kind: "github_unavailable", message: "The GitHub read failed." } };
+      }
+      if (usingFallback) {
+        options.credential.onFallbackRejected?.();
+        return { ok: false, error: { kind: "sign_in_expired", message: "GitHub did not accept the sign-in." } };
       }
       const replacement = await options.credential.onRejected(error.token).catch(() => null);
       if (accountChanged()) return changedAnswer;
       if (!replacement) return { ok: false, error: { kind: "sign_in_expired", message: "GitHub did not accept the sign-in." } };
       counts.retriesAfter401 += 1;
       try {
-        return forThisAccount(await attempt(replacement));
+        return forThisAccount(await attempt(replacement, false));
       } catch (again) {
         if (accountChanged()) return changedAnswer;
         if (again instanceof RejectedToken) {

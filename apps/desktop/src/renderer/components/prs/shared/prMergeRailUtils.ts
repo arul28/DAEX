@@ -75,15 +75,14 @@ export function canAttemptMerge(args: {
   if (mergeState) {
     if (mergeState === "dirty" || mergeState === "draft") return false;
     if (status?.mergeConflicts) return false;
-    // Admin bypass can land anything that isn't conflicted/draft, as long as we
-    // have a status snapshot to merge against.
-    if (bypassRules) return Boolean(status);
-    return mergeState === "clean" || mergeState === "has_hooks" || mergeState === "unstable";
+    // Admin / ruleset bypass can land anything that isn't conflicted or draft.
+    if (bypassRules) return true;
+    return mergeState === "clean" || mergeState === "has_hooks" || mergeState === "unstable" || mergeState === "unknown";
   }
-  // Fallback to the legacy boolean when mergeStateStatus is absent.
+  // Fallback when mergeStateStatus is absent (GraphQL cooldown or older host).
   if (status?.mergeConflicts) return false;
-  if (bypassRules) return Boolean(status);
-  return Boolean(status?.isMergeable);
+  if (bypassRules) return true;
+  return status ? status.isMergeable !== false : true;
 }
 
 /**

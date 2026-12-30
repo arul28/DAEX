@@ -14378,10 +14378,11 @@ app.whenReady().then(async () => {
     analytics: productAnalyticsService,
     logger: getMachineMainLogger(),
   });
-  // Direct GitHub reads with that sign-in (no machine). Account-scoped: no pin.
+  // Direct GitHub reads & PR actions with account sign-in + desktop gh/PAT fallback. Account-scoped: no pin.
   registerGithubDirectIpc({
     tokenClient: accountGithubAppClient,
     getAccountUserId: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }).getStatus().userId,
+    credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
     logger: getMachineMainLogger(),
   });
 

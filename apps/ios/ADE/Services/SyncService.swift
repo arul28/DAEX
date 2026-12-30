@@ -27486,6 +27486,20 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     _ = try await sendCommand(action: "prs.close", args: ["prId": prId])
   }
 
+  func updatePullRequestBranch(
+    prId: String,
+    strategy: String = "merge",
+    expectedHeadSha: String? = nil
+  ) async throws {
+    var args: [String: Any] = ["prId": prId, "strategy": strategy]
+    if let expectedHeadSha, !expectedHeadSha.isEmpty { args["expectedHeadSha"] = expectedHeadSha }
+    let raw = try await sendCommand(action: "prs.updateBranch", args: args)
+    if let dict = raw as? [String: Any], (dict["success"] as? Bool) == false {
+      let msg = (dict["error"] as? String) ?? "Could not update the PR branch."
+      throw NSError(domain: "ADE", code: 41, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+  }
+
   func reopenPullRequest(prId: String) async throws {
     _ = try await sendCommand(action: "prs.reopen", args: ["prId": prId])
   }
