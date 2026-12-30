@@ -66,8 +66,6 @@ export const CloudIphone: React.FC = () => {
   const t = frame / fps;
   const L = layoutOf(W, H);
   const wide = L.wide;
-  const tag = wide ? "wide" : "square";
-  const geo = wide ? parts.wide : parts.square;
   const win = wide
     ? { x: 304, y: 196, w: 1312, h: 820 }
     : { x: 130, y: 148, w: 820, h: 920 };
@@ -76,14 +74,14 @@ export const CloudIphone: React.FC = () => {
   const phoneRise = spr(t - 0.12, 1.7, 0.78);
   const hookPhone = {
     x: W / 2,
-    y: mix(H + 280, wide ? 640 : 690, phoneRise),
+    y: mix(H + 280, wide ? 640 : 668, phoneRise),
     h: phoneH,
   };
 
   const toolsTag = "wide";
   const toolsApp = { w: 1600, h: 1000 };
   const toolsGeo = parts.wide;
-  const toolsWin = wide ? win : { x: 42, y: 214, w: 980, h: 612 };
+  const toolsWin = wide ? win : { x: 36, y: 214, w: 960, h: 600 };
   const toolsScale = toolsWin.w / toolsApp.w;
   const toolsOrigin = { x: toolsWin.x, y: toolsWin.y, s: toolsScale };
   const onTools = (p: { x: number; y: number }) => ({ x: toolsWin.x + p.x * toolsScale, y: toolsWin.y + p.y * toolsScale });
@@ -134,7 +132,7 @@ export const CloudIphone: React.FC = () => {
       <SceneField name="violet" />
       {t < T.tools + 0.2 ? (
         <>
-          <Head t={t} cx={L.head.cx} cy={L.head.cy} size={wide ? 84 : 68} lines={["Test the iPhone app in the cloud"]} inAt={0.28} outAt={T.hookOut} dot="#fff" />
+          <Head t={t} cx={L.head.cx} cy={L.head.cy} size={wide ? 84 : 64} lines={wide ? ["Test the iPhone app in the cloud"] : ["Test the iPhone app", "in the cloud"]} inAt={0.28} outAt={T.hookOut} dot="#fff" />
           <div style={{ position: "absolute", left: 0, top: 0, transform: move(hookPhone.x - (402 * hookPhone.h) / 874 / 2, hookPhone.y - hookPhone.h / 2) }}>
             <Phone h={hookPhone.h}>
               <MossScreen name="home" />
