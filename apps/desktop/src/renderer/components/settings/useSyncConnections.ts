@@ -10,8 +10,29 @@ import { isDegradedSyncSnapshot, readLocalSyncStatus } from "../../lib/localSync
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { useProjectPageShown } from "../../lib/projectPageShown";
 import { BRAND } from "../../../shared/brand";
+import { captureError, wasReportedToSentry } from "../../../shared/sentry/capture";
 
 export type SyncConnections = ReturnType<typeof useSyncConnections>;
+
+// Polls, focus changes and sync events can all hit the same failure in a burst.
+let nextRefreshReportAt = 0;
+let suppressedRefreshErrors = 0;
+function reportBackgroundRefreshError(error: unknown): void {
+  if (wasReportedToSentry(error)) return;
+  const now = performance.now();
+  if (now < nextRefreshReportAt) {
+    suppressedRefreshErrors++;
+    return;
+  }
+  nextRefreshReportAt = now + 60_000;
+  captureError(error instanceof Error ? error : new Error("Background Connections refresh failed"), {
+    fingerprint: ["connections", "background_refresh"],
+    level: "warning",
+    handled: true,
+    extra: { suppressedRefreshErrors },
+  });
+  suppressedRefreshErrors = 0;
+}
 
 /** Display name for a machine snapshot, preferring its per-runtime name. */
 function machineDisplayName(status: SyncRoleSnapshot | null): string {
@@ -46,53 +67,75 @@ export function useSyncConnections() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const refreshGeneration = useRef(0);
+  const active = useRef(false);
+  const forceNextLocalRead = useRef(false);
+  const pending = useRef<{ again: boolean; pinUpdated: boolean } | null>(null);
 
   // `force` bypasses the local-status backoff window for reads a person asked
   // for (Try again, or the read that follows a device mutation).
-  const refresh = useCallback(async (options?: { force?: boolean }) => {
-    const generation = ++refreshGeneration.current;
-    // Settle each read independently. The local snapshot is authoritative for
-    // the This-Mac card; the routed status/devices are best-effort context
-    // (remote-binding detection + the working machine's name). A remote-bound
-    // window whose routed runtime is offline must still render the physical Mac,
-    // so a routed failure never clears the local snapshot or surfaces an error.
-    const [routedResult, localResult, devicesResult] = await Promise.all([
-      window.ade.sync.getStatus().then(
-        // A synthesized snapshot is not a reading of the routed machine.
-        (routed) => ({ status: isDegradedSyncSnapshot(routed) ? null : routed }),
-        () => ({ status: null }),
-      ),
-      // Shared reader: coalesces with every other subscriber's read of the
-      // same broadcast and backs off while the local runtime is unhealthy.
-      readLocalSyncStatus({ force: options?.force === true }).then(
-        (localStatus) => ({ status: localStatus, error: null }),
-        (localError: unknown) => ({ status: null, error: localError }),
-      ),
-      window.ade.sync.listDevices().then(
-        (list) => ({ devices: list }),
-        () => ({ devices: null }),
-      ),
-    ]);
-    if (generation !== refreshGeneration.current) return;
-    // Keep the last known routed context on failure rather than flickering it
-    // away during a transient outage.
-    if (routedResult.status !== null) setRoutedStatus(routedResult.status);
-    if (devicesResult.devices !== null) setRoutedDevices(devicesResult.devices);
-    if (!localResult.status) {
-      // A routed status may describe another machine. Never substitute it for
-      // an unavailable local snapshot or expose its device mutations as local.
-      setStatus(null);
-      setError(errorMessage(localResult.error));
+  const refresh = useCallback(async function refresh(options?: { force?: boolean }) {
+    if (!active.current) return;
+    if (pending.current && !options?.force) {
+      // A focus or sync event may reflect a change after the read started.
+      // Keep one follow-up without discarding a slow but successful answer.
+      pending.current.again = true;
       return;
     }
-    setStatus(localResult.status);
-    setError(null);
+    const request = { again: false, pinUpdated: false };
+    pending.current = request;
+    const forceLocal = options?.force === true || forceNextLocalRead.current;
+    forceNextLocalRead.current = false;
+    try {
+      // Settle each read independently. The local snapshot is authoritative for
+      // the This-Mac card; the routed status/devices are best-effort context
+      // (remote-binding detection + the working machine's name). A remote-bound
+      // window whose routed runtime is offline must still render the physical Mac,
+      // so a routed failure never clears the local snapshot or surfaces an error.
+      const [routedResult, localResult, devicesResult] = await Promise.all([
+        window.ade.sync.getStatus().then(
+          // A synthesized snapshot is not a reading of the routed machine.
+          (routed) => ({ status: isDegradedSyncSnapshot(routed) ? null : routed }),
+          () => ({ status: null }),
+        ),
+        // Shared reader: coalesces with every other subscriber's read of the
+        // same broadcast and backs off while the local runtime is unhealthy.
+        readLocalSyncStatus({ force: forceLocal }).then(
+          (localStatus) => ({ status: localStatus, error: null }),
+          (localError: unknown) => ({ status: null, error: localError }),
+        ),
+        window.ade.sync.listDevices().then(
+          (list) => ({ devices: list }),
+          () => ({ devices: null }),
+        ),
+      ]);
+      if (pending.current !== request) return;
+      // Keep the last known routed context on failure rather than flickering it
+      // away during a transient outage.
+      if (routedResult.status !== null) setRoutedStatus(routedResult.status);
+      if (devicesResult.devices !== null) setRoutedDevices(devicesResult.devices);
+      if (request.pinUpdated) return;
+      if (!localResult.status) {
+        // A routed status may describe another machine. Never substitute it for
+        // an unavailable local snapshot or expose its device mutations as local.
+        setStatus(null);
+        setError(errorMessage(localResult.error));
+        return;
+      }
+      setStatus(localResult.status);
+      setError(null);
+    } finally {
+      // A forced read or page cleanup supersedes this request and its queue.
+      if (pending.current === request) {
+        pending.current = null;
+        if (request.again) void refresh().catch(reportBackgroundRefreshError);
+      }
+    }
   }, []);
 
   const pageShown = useProjectPageShown();
   useEffect(() => {
     if (!pageShown) return undefined;
+    active.current = true;
     let cancelled = false;
     void (async () => {
       try {
@@ -109,15 +152,16 @@ export function useSyncConnections() {
     })();
     const dispose = window.ade.sync.onEvent((event) => {
       if (event.type !== "sync-status" || cancelled) return;
-      void refresh().catch(() => {});
+      void refresh().catch(reportBackgroundRefreshError);
     });
     const refreshOnFocus = () => {
-      if (!cancelled) void refresh().catch(() => {});
+      if (!cancelled) void refresh().catch(reportBackgroundRefreshError);
     };
     window.addEventListener("focus", refreshOnFocus);
     return () => {
       cancelled = true;
-      refreshGeneration.current += 1;
+      active.current = false;
+      pending.current = null;
       window.removeEventListener("focus", refreshOnFocus);
       dispose();
     };
@@ -132,10 +176,11 @@ export function useSyncConnections() {
     // Only refresh immediately when the window itself returns from hidden;
     // the pageShown effect above already issues the forced read on page show.
     if (becameVisible) {
-      void refresh().catch(() => {});
+      void refresh().catch(reportBackgroundRefreshError);
     }
     const interval = window.setInterval(() => {
-      void refresh().catch(() => {});
+      // A timer tick carries no new information and needs no follow-up.
+      if (!pending.current) void refresh().catch(reportBackgroundRefreshError);
     }, 5_000);
     return () => window.clearInterval(interval);
   }, [documentVisible, pageShown, refresh]);
@@ -168,6 +213,10 @@ export function useSyncConnections() {
   // the control. Returns the authoritative snapshot rather than re-fetching.
   const setPinValue = useCallback(async (pin: string) => {
     const nextStatus = await window.ade.sync.setPin(pin);
+    // A read started before the edit must not restore the old PIN.
+    if (pending.current) pending.current.pinUpdated = true;
+    // The next event or poll must not replay a pre-save failure from backoff.
+    forceNextLocalRead.current = true;
     setStatus(nextStatus);
   }, []);
 
