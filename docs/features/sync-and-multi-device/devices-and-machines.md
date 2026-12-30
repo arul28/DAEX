@@ -1,10 +1,9 @@
 # Devices and machines: one model for agents
 
-An agent on any machine can use any device on any of the person's machines (an
-iPhone simulator on the Mac, an Android emulator on the Windows PC, a Linux
-screen, an app under App Control) or the account's DAEX Cloud iPhone. This page
-is the model agents learn: words, commands, MCP and the cloud phone. The
-implementation is [cross-machine agents](cross-machine-agents.md). The CLI is
+An agent can use permitted devices here, on another personal computer or on
+DAEX Cloud. This page covers the commands, MCP and the cloud phone. See
+[cross-machine agents](cross-machine-agents.md) for implementation details.
+The CLI is
 `daex` (`ade` still works).
 
 Code: `apps/ade-cli/src/cliDevices.ts` (the commands) and
@@ -45,72 +44,63 @@ A device id is `<kind>@<source>`: `ios@here`, `ios@MacBook Pro`,
 `screen@cloud`, `android@cloud`. Per-lane DAEX Cloud computers are never listed
 in `daex devices` and are refused as `--machine` targets for remote borrowing.
 
-### Pick a device once per chat
+### Route work to a machine
 
-```bash
-daex devices use "ios@Mac Studio"
-daex devices use ios@here
-daex devices current --text
-```
-
-After `use`, plain commands (`daex apple launch`, `tap`, `screenshot`) go there;
-a build sends your code first. The chat's own machine keeps the choice across
-restarts.
-
-### Or name the machine on one command
+For a specific job, name the machine on the action. Keep the same machine
+and device for follow-ups, including proof and cleanup.
 
 ```bash
 daex apple screenshot --machine "MacBook Pro"
 daex screen open Calculator --machine "MacBook Pro"
 ```
 
+Use `daex devices current --text` to inspect this chat's choices.
+`daex devices use "ios@MacBook Pro"` sets a persistent chat destination
+for commands without an explicit machine. Use it only for an ongoing
+choice. It survives restarts on the chat's machine.
+
 Ids are only for `devices use`. `--device` on `daex apple` / `daex android`
 still names one of the lane's simulators or emulators.
 
 ### Where iPhone, Android and Mac app work runs: the person's pick
 
-A choice covers builds, runs and tests of the same kind (`shared/devicePicks.ts`,
-`main/services/devicePicks/`). Helpers follow the chat that started them.
+The same approach applies to checks, shells, builds, apps and proof.
+Device decisions go through `shared/devicePicks.ts` and
+`main/services/devicePicks/`.
 
-- **A named computer.** The model interprets “try the simulator on my Mac Studio”
-  in context. It matches one trusted computer in `daex devices --text` and runs
-  `daex devices use "ios@Mac Studio"` for ongoing work or adds
-  `--machine "Mac Studio"` to one action. Android uses `android@<name>`, App
-  Control uses `app@<name>`. For Mac app work, add `--mac-app` to each
-  `app-control` or `screen` command before any `--` to use the Mac default.
-  Other desktop work keeps its own route. DAEX checks the target and permissions. Chat text
-  is never parsed by regex to answer a card, lift a refusal or authorize a charge.
-- **Reuse.** Respect the person's explicit pick, including a switch in the tool
-  or **Change** panel. Keep a valid route across subsequent commands, restarts
-  and helpers. A command flag cannot override a conflicting pick
-  (`device_pick_elsewhere`). If a change is needed, explain why with
-  `daex devices ask ios --change --why "Mac Studio needs Xcode"` (also
-  `android` and `mac`). Don't reopen a picker for an ordinary retry.
-- **Scope.** The closest choice wins in order of chat, lane, project, everywhere.
-  [Default computer](../onboarding-and-settings/README.md#default-computer)
-  sets project and account preferences. Automatic lets DAEX choose. Ask me
-  requests a decision when there is no closer pick. Neither a default nor an
-  agent's route grants permission.
-- **When a decision is needed.** If several computers match, the choice is
-  unclear, Ask me applies or approval is required, let DAEX ask once. A card
-  holds only that kind of work. Continue other tasks while it waits. The card
-  survives the turn and the answer reaches the chat automatically.
-- **Closing and No.** Closing approves nothing new. An existing valid choice
-  can still run without a new charge. **No** suspends that work everywhere
-  for this chat and its helpers. Wait for the person to explicitly retry or
-  change the choice through DAEX. A new message or default alone cannot
-  clear a refusal. Paid work still needs valid approval at the current price.
-- **Free checks.** DAEX can run iOS Simulator and Android Emulator checks on
-  a verified, healthy personal computer with `checks: auto` when allowed by
-  the choices above. The person controls **Let agents run checks here without
-  asking** in Settings › Your computers. Mac desktop and App Control access
-  and DAEX Cloud spending have separate checks.
-- **Busy computers.** When load alone blocks a saved or previously used
-  automatic route, keep it. A read-only plan reports `wait` without starting
-  a watcher. On that plan, `--ask` can start the wait
-  (`answerWait.state = cooling`). A direct launch returns
-  `device_pick_cooling`. Tell the person
-  once and continue other work. DAEX wakes the chat to retry there with
+- **Intent.** “My Mac Studio is fine for this” means use that Mac within
+  existing permissions. The agent resolves the request to a unique trusted
+  machine and routes with `--machine "Mac Studio"`. DAEX does not scan chat
+  text for names, answers or permission. A name cannot grant access, change
+  account policy, clear a refusal or approve a price.
+- **Limits.** “Only X” excludes all other machines. If X is unavailable,
+  report why without offering a card or another destination. “Allow any
+  machines” removes location restrictions within the person's permissions.
+- **Each new job.** Within those limits, prefer the current computer if safe
+  and capable, then an approved personal computer, then separately approved
+  DAEX Cloud. Reassess load and capabilities between jobs. Keep the active
+  session on its machine and device for retries, proof, cleanup and helpers.
+- **Permission.** A person can approve checks on a personal Mac for this
+  chat. That approval covers subsequent checks there in the chat and its
+  helpers while valid. It does not bind unrelated jobs to that Mac. Only
+  the person can enable automatic checks across chats. Desktop control,
+  sensitive access and Cloud charges retain their own approvals.
+- **Decisions.** Explain what is missing and the impact before requesting
+  permission. For a real device choice, use `daex devices ask ios` (also
+  `android` or `mac`). For a requested change use `--change --why "<reason>"`.
+  Leave a pending card open and continue unrelated work. Closing grants
+  nothing new. After **No**, stop until the person chooses again or explicitly
+  requests a retry. For a retry, the original chat can check `daex devices
+  current --text` and run `daex devices use "ios@Mac Studio" --retry` with
+  the current iOS or Android computer. DAEX checks the same personal machine,
+  existing permission and fresh load. A new message alone changes nothing.
+  A helper, automation, different host or paid destination cannot resume
+  work this way. Never reopen the picker if the retry fails.
+- **Busy computers.** Follow DAEX's wait instruction for an active session.
+  A read-only plan reports `wait` without starting a watcher. On that plan,
+  `--ask` can start the wait (`answerWait.state = cooling`). A direct launch
+  returns `device_pick_cooling`. Explain the wait once and continue other
+  work. DAEX wakes the chat to retry on the same machine with
   normal authorization. Don't poll, switch or reopen the picker on your own.
   Closing an optional change card keeps the wait. No or Stop ends it.
   Taps, typing and gestures on the selected Mac's simulator can continue
@@ -122,9 +112,6 @@ A choice covers builds, runs and tests of the same kind (`shared/devicePicks.ts`
   agent. "Use next time" saves the pick and lets this run finish. Panel:
   `chat.getDevicePick` / `chat.setDevicePick`, on the desktop, the web client
   and the iPhone.
-
-Not held: a plain `daex shell start --machine` that runs a build by hand, and
-App Control on another Windows or Linux computer.
 
 ### Your code there
 
@@ -139,7 +126,9 @@ App Control on another Windows or Linux computer.
 See [private files and artifacts](cross-machine-agents.md#private-files-and-artifacts)
 for target-specific opt-in and [conflict recovery](cross-machine-agents.md#conflicts-and-recovery)
 for simultaneous edits. Deleting a single chat does not release a shared lane
-runner. `daex shell clean --machine <name>` also handles legacy chat copies.
+runner. Use `daex shell clean --machine <name>`
+only for a disposable copy you own after verifying all work has synced
+and no session needs it.
 
 ### Run a command there
 

@@ -3399,13 +3399,15 @@ export function formatMachineLoadCell(machine: JsonObject): string {
 export function formatMachineChecksCell(machine: JsonObject): string {
   if (machine.cloud === true) return "ask (cloud)";
   if (machine.isThisMachine === true) return "here";
+  // Older rosters can report true for an unset preference.
+  if (machine.checksAllowedExplicit !== true) return "ask";
   if (machine.checksAllowed === false) return "ask (setting off)";
   if (machine.checksAllowed === true) {
+    if (machine.online !== true || machine.healthStatus === "unavailable") return "ask (load unknown)";
     const status = asString(machine.loadStatus);
     if (status === "healthy") return "auto";
     if (status === "busy" || status === "critical") return "ask (busy)";
-    if (machine.online !== true) return "auto when online";
-    if (asString(machine.healthStatus) === "unsupported" && machine.checksAllowedExplicit === true) {
+    if (asString(machine.healthStatus) === "unsupported") {
       return "auto (explicit)";
     }
     return "ask (load unknown)";

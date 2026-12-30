@@ -32854,14 +32854,19 @@ function buildMachinesPlan(args: string[]): CliPlan {
                   ...(extra.cloud === true ? { cloud: true } : {}),
                   ...(asString(extra.loadStatus) && !asString(entry.loadStatus) ? { loadStatus: extra.loadStatus, loadSummary: extra.loadSummary ?? null } : {}),
                   ...(asString(extra.healthStatus) && !asString(entry.healthStatus) ? { healthStatus: extra.healthStatus } : {}),
-                  ...(entry.checksAllowed === undefined && extra.checksAllowed !== undefined ? { checksAllowed: extra.checksAllowed } : {}),
-                  ...(extra.checksAllowedExplicit === true ? { checksAllowedExplicit: true } : {}),
+                  ...(entry.checksAllowed === undefined && extra.checksAllowed !== undefined
+                    ? { checksAllowed: extra.checksAllowed, checksAllowedExplicit: extra.checksAllowedExplicit === true }
+                    : {}),
                 }
               : entry;
             const isCloudEntry = merged.cloud === true || isRecord(merged.cloud);
             if (isCloudEntry) return { ...merged, cloud: true, checksAllowed: false };
             // Fail closed when Cloud computer list could not be read: never report `checksAllowed: true`.
             if (!cloudKnown && merged.checksAllowed === true) return { ...merged, checksAllowed: null };
+            // A legacy roster can report an implicit true. Keep JSON and text in sync.
+            if (merged.isThisMachine !== true && merged.checksAllowed === true && merged.checksAllowedExplicit !== true) {
+              return { ...merged, checksAllowed: false };
+            }
             return merged;
           })
         : markedRaw;

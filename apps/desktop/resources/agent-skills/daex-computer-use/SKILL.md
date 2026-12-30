@@ -7,9 +7,9 @@ description: "Any computer use: drive app, screen, simulator or web page, click,
 
 Use CLI, APIs or tests first. For visible behavior use the requested backend; if unavailable, stop and report — never switch to or record the user's screen, never quit/hide/touch others' apps, never pass `--consent`, `--allow-prompt` or `--role cto`, and never repair DAEX (no installing deps or restarting a brain/service). Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`) for `daex`.
 
-**Pick the surface:** web/localhost → **daex-browser** (`attach` only on request) · Electron → **daex-app-control** · iOS → **daex-apple** (`apple plan preview --text`) · Expo → **daex-expo** (`expo plan preview --text`) · Android → **daex-android** (never Simulator.app or raw emulator) · Scout helping on user's screen → `daex screen-control` (`references/copilot.md`, Scouts only) · other native UI → `daex screen` below · wrong OS/hardware or overloaded local machine → `daex machines list --projects --capabilities --text` & `daex devices --text` (see `references/other-machines.md` for named computers, saved picks, waits and approvals).
+**Pick the surface:** web/localhost → **daex-browser** (`attach` only on request) · Electron → **daex-app-control** · iOS → **daex-apple** (`apple plan preview --text`) · Expo → **daex-expo** (`expo plan preview --text`) · Android → **daex-android** (never Simulator.app or raw emulator) · Scout helping on user's screen → `daex screen-control` (`references/copilot.md`, Scouts only) · other native UI → `daex screen` below.
 
-For Mac app work use `--mac-app` on each `screen` or `app-control` command before any `--`. This selects the saved Mac and leaves permission checks in place.
+**Where to work.** Follow the person's limits. Prefer this computer when safe and capable, then an approved personal machine, then separately approved DAEX Cloud. Reassess between jobs. Keep the active session for follow-ups and cleanup. See `references/other-machines.md` for routing with `--machine`, permissions and waits.
 
 ## Golden Loop (`daex screen`)
 1. **Start & observe** (`status` → `start` → `open` → `observe`) before acting; use fresh handles.

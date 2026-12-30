@@ -205,19 +205,13 @@ additional checks apply:
   CI can prove contracts; installed Stable/Beta isolation, second-account pipe
   denial, clean-host restart, and GUI evidence remain explicit blockers until
   captured on the corresponding hosts.
-- Before you record any platform check (Windows, macOS, Linux, iPhone) as
-  unverified, external proof or waiting on the owner, list the account's
-  machines and devices (`daex machines list --projects --capabilities --text`,
-  `daex devices --text`). On a `healthy` own computer that has this project and
-  `checks: auto`, run a normal `--machine` shell check directly and say what ran
-  where; ask first (`daex chat ask`, naming the machine and why) only if a shell
-  check hits a `busy`/low-resource machine, `checks: ask`, `--clone`, heavy
-  work, or opens windows there (skills **daex-cli-control-plane**,
-  **daex-computer-use**). For device checks, honor a named trusted computer
-  (`daex devices use "ios@Mac Studio"` or `--machine` for one action). Reuse
-  valid picks across commands and helpers. Let DAEX handle Ask me, ambiguity
-  and approvals. On `device_pick_cooling` or `answerWait.state = cooling`,
-  note the wait once and continue other work until DAEX wakes the chat.
+- Before marking platform evidence unavailable, check permitted machines with
+  `daex machines list --projects --capabilities --text` and `daex devices --text`.
+  Follow **daex-computer-use** `references/other-machines.md`. Prefer a safe,
+  capable current machine, then an approved personal machine, then separately
+  approved DAEX Cloud. Honor the person's limits. Use `--machine` for routing
+  and report what ran where. Reuse valid approvals and explain any missing
+  permission before asking. Keep the active session through proof and cleanup.
   Leave for the person only what needs their hands (a keypress
   no DAEX surface can make, such as a global shortcut on a Mac; a permission or
   password prompt; a clean-host install), as a short concrete list. This changes

@@ -199,16 +199,15 @@ never rewritten.
 
 **Planning.** `apple plan <intent> --text` inspects routes without opening a
 card (`apple/applePlanResolver.ts`). For several apps, `several_apps` lists
-commands. The agent chooses the app with `--path`. For preview or test, route
-an explicit request for a trusted Mac with `daex devices use "ios@Mac Studio"`
-or `--machine "Mac Studio"` on one action. A plan's `--target` inspects that
-preference. Reuse a valid [device choice](../sync-and-multi-device/devices-and-machines.md#where-iphone-android-and-mac-app-work-runs-the-persons-pick)
-for builds, runs, tests and helpers.
+commands. The agent chooses the app with `--path`. For preview and test,
+`--target` inspects a preference. Use `--machine "Mac Studio"` to route
+actions to the requested Mac. Follow the [machine choice and approval rules](../sync-and-multi-device/devices-and-machines.md#where-iphone-android-and-mac-app-work-runs-the-persons-pick)
+and keep the active simulator for retries and proof.
 
-**Plan cards.** For a needed decision or approval, add `--ask`. The card
-(`ApplePlanCard.tsx`) shows applicable routes, setup steps and reasons for
-unavailability. While `answerWait.state` is `waiting`, leave it open. The
-answer reaches the chat automatically.
+**Plan cards.** Explain any missing decision or permission before adding
+`--ask`. The card (`ApplePlanCard.tsx`) shows applicable routes, setup steps
+and reasons for unavailability. While `answerWait.state` is `waiting`,
+leave it open. The answer reaches the chat automatically.
 
 The rest of this section is about the other intents' cards. The card outlives the turn (also on Codex, whose turn end
 otherwise cancels ADE cards) and one chat holds one open plan card: a newer
@@ -239,8 +238,8 @@ saved as the project's `sim_model` preference whatever "Use this next time"
 says; a missing one (an older client or an untouched card) saves nothing, and
 one the card never offered saves nothing and leaves a warning. A remembered
 route's receipt names the model a new device will be.
-Settings › iPhone simulators › Default simulator sets or clears the model.
-**Default computer** on the same page selects where the simulator runs.
+Settings › Apple Development › Default simulator sets or clears the same
+preference.
 
 `apple plan ship --scheme <name> --configuration <name>` names what to archive.
 Each release command carries both flags and the card names them. The plan

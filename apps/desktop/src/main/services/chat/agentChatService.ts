@@ -1476,7 +1476,6 @@ import {
   type DevicePickPanel,
   type DevicePickSetArgs,
 } from "../../../shared/devicePicks";
-import type { DeviceDefaultsApi, DeviceDefaultSetArgs, DeviceDefaultsPanel } from "../../../shared/deviceDefaults";
 import type { UsageAccount, UsageSnapshot, UsageWindow } from "../../../shared/types/usage";
 import {
   CLAUDE_RESUME_RETURN_OPTIONS,
@@ -15111,7 +15110,7 @@ function isClaudeStaleSessionError(err: unknown): boolean {
 }
 
 /** What the brain's device picks need from the chats, and the chats from them. */
-export type DevicePickHost = DeviceDefaultsApi & {
+export type DevicePickHost = {
   /** Stop and teardown also cancel outstanding idle peer checks. */
   cancelPeerWaits?(sessionId?: string): void;
   /** The person's pick that covers this chat, or null. A cheap, local read. */
@@ -15130,7 +15129,7 @@ export type DevicePickHost = DeviceDefaultsApi & {
   /** The person switched a tool to another computer: that is their pick for this chat. */
   personChose(args: ChatSetDeviceSourceArgs): void;
   /** An agent chose a place for a tool: throws when the person's pick is another one. */
-  refuseAgainstPick(args: ChatSetDeviceSourceArgs): Promise<void>;
+  refuseAgainstPick(args: ChatSetDeviceSourceArgs, currentMachine?: () => string | null): Promise<void>;
 };
 
 /** What a caller hands `requestChatInput` to raise a blocking pending-input card in a chat. */
@@ -119893,7 +119892,7 @@ ${schedule.prompt}`
     const managed = deviceSourcesSession(args?.sessionId);
     const sources = sourcesUnderPicks(managed);
     // Mac work is explicitly requested. Other app and screen calls keep their
-    // platform-neutral chat routes even if there is a default Mac.
+    // platform-neutral chat routes even if a Mac was explicitly selected.
     if (args?.kind === "mac") {
       const pick = devicePickHost?.pickFor(managed.session.id, "mac");
       if (pick) {
@@ -119925,8 +119924,6 @@ ${schedule.prompt}`
       // computer belongs to the chat that acquired it.
       if (parent?.[kind]?.kind === "machine") sources[kind] = parent[kind];
       const pick = devicePickHost?.pickFor(managed.session.id, kind);
-      // Ask me masks any previous route, including an inherited one. Only
-      // a concrete answer can put a destination back in the dispatch path.
       if (!pick) continue;
       const machineKey = placeMachineKey(pick.place);
       if (machineKey) sources[kind] = { kind: "machine", machineKey, machineName: pick.label, chosenAt: pick.at };
@@ -119963,6 +119960,8 @@ ${schedule.prompt}`
 
   const setDeviceSource = async (args: ChatSetDeviceSourceArgs | null | undefined): Promise<ChatDeviceSourcesResult> => {
     const managed = deviceSourcesSession(args?.sessionId);
+    // A retry never writes a source, even if the preference changed during dispatch.
+    if (args?.retry === true) return getDeviceSources({ sessionId: managed.session.id });
     const kind = args?.kind;
     if (!isDeviceKind(kind)) throw new Error("kind must be ios, android, screen or app.");
     const source = args?.source;
@@ -119983,9 +119982,6 @@ ${schedule.prompt}`
     const before = managed.state.deviceSources?.[kind];
     if (kind === "ios" || kind === "android") {
       const pick = devicePickHost?.pickFor(managed.session.id, kind);
-      if (pick?.place === "ask") {
-        throw new AdeExpectedError(`Ask me is enabled. Run daex devices ask ${kind} before choosing a computer.`, "user");
-      }
       const inherited = parentDeviceSources(managed)?.[kind];
       if (!pick && inherited?.kind === "machine" && (chosen?.kind !== "machine" || chosen.machineKey !== inherited.machineKey)) {
         throw new AdeExpectedError(`This helper follows the parent chat's ${kind} computer. Change the source in the parent chat.`, "user");
@@ -121260,15 +121256,12 @@ ${schedule.prompt}`
     },
     /** Before `setDeviceSource` for an agent (`daex devices use`): throws when the person picked another place for this kind. */
     async refuseDeviceChoiceAgainstPick(args: ChatSetDeviceSourceArgs): Promise<void> {
-      await devicePickHost?.refuseAgainstPick({ ...args, sessionId: deviceSourcesSession(args?.sessionId).session.id });
-    },
-    async getDeviceDefaults(args: { kind: DevicePickKind }): Promise<DeviceDefaultsPanel> {
-      if (!devicePickHost) throw new Error("Device defaults are not available here.");
-      return await devicePickHost.getDeviceDefaults(args);
-    },
-    async setDeviceDefault(args: DeviceDefaultSetArgs): Promise<DeviceDefaultsPanel> {
-      if (!devicePickHost) throw new Error("Device defaults are not available here.");
-      return await devicePickHost.setDeviceDefault(args);
+      const sessionId = deviceSourcesSession(args?.sessionId).session.id;
+      if (args.retry === true && !devicePickHost) throw new Error("Device picks are not available here.");
+      await devicePickHost?.refuseAgainstPick({ ...args, sessionId }, () => {
+        const source = getDeviceSources({ sessionId }).sources[args.kind];
+        return source?.kind === "machine" ? source.machineKey : null;
+      });
     },
     async getDevicePick(args: { sessionId?: string; kind?: DevicePickKind } | null | undefined): Promise<DevicePickPanel> {
       const { sessionId, kind, host } = devicePickCall(args);

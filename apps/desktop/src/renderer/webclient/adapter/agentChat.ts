@@ -5,7 +5,6 @@ import type { AgentCliTypeArgs, AgentCliTypeResult, ExternalSessionDetail, Resol
 import type { ChatMentionSuggestResult } from "../../../shared/types/chatMentions";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../../../shared/devicePicks";
-import type { DeviceDefaultSetArgs, DeviceDefaultsPanel } from "../../../shared/deviceDefaults";
 import type { SyncChatEventPayload } from "../../../shared/types/sync";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { LEGACY_MAX_CHAT_ATTACHMENT_BYTES, MAX_CHAT_ATTACHMENT_BYTES } from "../../../shared/chatAttachmentLimits";
@@ -107,7 +106,6 @@ const WRITES_WITHOUT_ROW: ReadonlySet<string> = new Set([
   "chat.setParallelLaunchState",
   "chat.setDeviceSource",
   "chat.setDevicePick",
-  "chat.setDeviceDefault",
   "chat.createDraft",
   "chat.updateDraft",
   "chat.deleteDraft",
@@ -513,19 +511,6 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       guardPin("setDevicePick", pin);
       requireDeviceSourceCommand("chat.setDevicePick");
       return await callRequiredMutation<DevicePickPanel>("chat.setDevicePick", args);
-    },
-    getDeviceDefaults: async (args: { kind: DevicePickKind }, pin?: RuntimePinArg) => {
-      guardPin("getDeviceDefaults", pin);
-      requireDeviceSourceCommand("chat.getDeviceDefaults");
-      return await commands.call<DeviceDefaultsPanel>("chat.getDeviceDefaults", args, {
-        authoritative: true, retainLastRead: false, joinInFlight: false,
-        fallback: () => { throw new Error("Device defaults are unavailable on this computer."); },
-      });
-    },
-    setDeviceDefault: async (args: DeviceDefaultSetArgs, pin?: RuntimePinArg) => {
-      guardPin("setDeviceDefault", pin);
-      requireDeviceSourceCommand("chat.setDeviceDefault");
-      return await callRequiredMutation<DeviceDefaultsPanel>("chat.setDeviceDefault", args);
     },
     getRootFullAccess: async (pin?: RuntimePinArg) => {
       guardPin("getRootFullAccess", pin);

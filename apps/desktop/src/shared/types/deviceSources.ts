@@ -145,6 +145,8 @@ export type DevicesSubcommand = {
   why: string | null;
   /** `--change` on `ask`: the saved pick can't do it. */
   change: boolean;
+  /** A person-directed retry on the current personal computer. */
+  retry: boolean;
   /** `--recommend`'s place for `ask`, or null: the one the card highlights. */
   recommend: string | null;
   /** Every other flag, as typed. */
@@ -165,9 +167,12 @@ export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
   let why: string | null = null;
   let recommend: string | null = null;
   let change = false;
+  let retry = false;
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
-    if (token === "--change") {
+    if (token === "--retry") {
+      retry = true;
+    } else if (token === "--change") {
       change = true;
     } else if (token === "--why") {
       why = args[index + 1] ?? "";
@@ -211,9 +216,9 @@ export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
     }
   }
   const first = words[0]?.toLowerCase() ?? null;
-  if (first === null) return { sub: "list", first, rest: [], kind, os, size, why, change, recommend, otherFlags };
+  if (first === null) return { sub: "list", first, rest: [], kind, os, size, why, change, retry, recommend, otherFlags };
   const sub = Object.hasOwn(DEVICES_SUBCOMMANDS, first) ? DEVICES_SUBCOMMANDS[first]! : null;
-  return { sub, first, rest: words.slice(1), kind, os, size, why, change, recommend, otherFlags };
+  return { sub, first, rest: words.slice(1), kind, os, size, why, change, retry, recommend, otherFlags };
 }
 
 export type CloudDeviceRunnerOs = "linux" | "mac";
@@ -322,6 +327,8 @@ export type ChatDeviceSourcesResult = {
 export type ChatSetDeviceSourceArgs = {
   sessionId: string;
   kind: DeviceKind;
+  /** Recheck an existing personal route after a refusal. Never changes the source. */
+  retry?: boolean;
   /** `here` clears the kind's choice; `cloud` targets DAEX Cloud (Cloud iPhone or a borrowed runner). */
   source:
     | { kind: "here" }

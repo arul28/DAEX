@@ -124,6 +124,8 @@ async function startBrain(sourcesFor?: (kind: unknown) => Record<string, unknown
 describe("daex devices use on a DAEX Cloud computer", () => {
   it.each<[string, string | null, string[], string | RegExp | Record<string, unknown>]>([
     ["a cloud Mac refuses the cloud iPhone", CLOUD_MAC_ID, ["ios@cloud"], CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR],
+    ["retry cannot borrow a paid device", null, ["ios@cloud", "--retry"], /current personal computer/],
+    ["retry cannot allow desktop access", null, ["screen@Studio", "--retry"], /current personal computer/],
     ["a cloud Linux computer keeps the cloud iPhone", CLOUD_LINUX_ID, ["ios@cloud"], { kind: "cloud" }],
     ["a cloud Mac refuses another cloud computer", CLOUD_MAC_ID, ["ios@Other lane"], /another DAEX Cloud computer/],
     ["a cloud Linux computer refuses another cloud computer", CLOUD_LINUX_ID, ["ios@Other lane"], /another DAEX Cloud computer/],
@@ -302,6 +304,8 @@ describe("cross-machine read-only desktop capability discovery", () => {
       { machineKey: "k-here", name: "MacBook Pro", online: true, isThisMachine: true, platform: process.platform },
       ...["k-win", "k-locked", "k-disconnected"].map((machineKey) => ({
         machineKey, name: machineKey === "k-win" ? "Windows PC" : machineKey, online: true, platform: "win32",
+        loadStatus: "healthy", checksAllowed: true,
+        ...(machineKey === "k-locked" ? {} : { checksAllowedExplicit: machineKey === "k-win" }),
         projects: [{ projectId: "p-" + machineKey, name: "app", exists: true, lastOpenedAt: 100 }],
       })),
       { machineKey: "k-linux", name: "Linux Box", online: true, platform: "linux", projects: [{ projectId: "p-lin", name: "app", exists: true, lastOpenedAt: 100 }] },
@@ -393,11 +397,18 @@ describe("cross-machine read-only desktop capability discovery", () => {
         };
       }
       if (method === "projects.add") return {};
+      if (method === "machines.workspaceSync") return { version: 1 };
       if (method === "machines.call") {
         const target = String(params.machine ?? "");
         const req = params.request?.params ?? {};
         const args = req.arguments ?? {};
         called.push({ method, machine: target, domain: args.domain, action: args.action, wake: params.wake });
+        if (args.domain === "android_emulator" && args.action === "getStatus") {
+          return {
+            machine: { key: target, name: target },
+            result: { structuredContent: { domain: args.domain, action: args.action, result: {} } },
+          };
+        }
         if (args.domain === "mac_desktop" && args.action === "getStatus" && target in remoteScreenStatus) {
           return {
             machine: { key: target, name: target },
@@ -409,6 +420,9 @@ describe("cross-machine read-only desktop capability discovery", () => {
       if (method === "ade/actions/call") {
         const call = params.arguments ?? {};
         called.push({ method, domain: call.domain, action: call.action });
+        if (call.domain === "android_emulator" && call.action === "getStatus") {
+          return { domain: call.domain, action: call.action, result: {} };
+        }
         if (call.domain === "chat" && call.action === "getDeviceSources") {
           return { domain: "chat", action: "getDeviceSources", result: { sessionId: "chat-1", sources: {} } };
         }
@@ -471,6 +485,21 @@ describe("cross-machine read-only desktop capability discovery", () => {
     await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
     return { called, socketPath };
   }
+
+  it("requires explicit opt-in even when an older roster reports healthy peers as allowed", async () => {
+    const { socketPath } = await startCapabilitiesBrain();
+    const args = ["--socket", socketPath, "--project-root", dir, "devices", "--kind", "android"];
+    const { output } = await runCli([...args, "--text"]);
+    expect(output).toContain("Windows PC: healthy · checks: auto");
+    expect(output).toContain("k-locked: healthy · checks: ask");
+    expect(output).toContain("k-disconnected: healthy · checks: ask");
+    const { devices } = JSON.parse((await runCli([...args, "--json"])).output);
+    expect(devices).toEqual(expect.arrayContaining([
+      expect.objectContaining({ machineKey: "k-win", checksAllowed: true, checksAllowedExplicit: true }),
+      expect.objectContaining({ machineKey: "k-locked", checksAllowed: false }),
+      expect.objectContaining({ machineKey: "k-disconnected", checksAllowed: false }),
+    ]));
+  });
 
   it("reports consistent read-only summaries across environments in daex devices and daex machines list --capabilities without leaking personal contents or mutating state", async () => {
     const brain = await startCapabilitiesBrain();
@@ -594,6 +623,7 @@ describe("cross-machine read-only desktop capability discovery", () => {
           loadStatus: "healthy",
           loadSummary: "CPU 12%, 24 GB free",
           checksAllowed: true,
+          checksAllowedExplicit: true,
         },
         {
           machineKey: "cloud-1",

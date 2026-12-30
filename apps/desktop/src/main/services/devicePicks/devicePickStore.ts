@@ -6,17 +6,14 @@
  * resolution checks chat picks from root down, then lane picks from the root
  * chat's lane down (matching where `save` writes), then project, then
  * everywhere. Only a person writes: every save comes from a card answer, the
- * Change panel or Settings, never from an agent's call.
+ * Change panel or the person's own message, never from an agent's call.
  */
 import type { ApplePlanPrefSlot, ApplePlanWriterKind } from "../../../shared/applePlan";
-import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import type { AccountSettingsWriteOptions } from "../../../shared/types/accountSettings";
-import type { DeviceDefaultSetArgs } from "../../../shared/deviceDefaults";
 import {
   DEVICE_PLACE_HERE,
-  devicePickSettingKey,
-  legacyDevicePickSettingKey,
   machinePlace,
+  placeMachineKey,
+  sameDevicePlace,
   normalizeDevicePlace,
   readDevicePick,
   type DevicePick,
@@ -36,30 +33,13 @@ const PICK_SLOT: Readonly<Record<DevicePickKind, ApplePlanPrefSlot>> = {
 /** A helper of a helper of a helper: far past any real chain, and it ends a broken loop. */
 const MAX_CHAIN = 8;
 
-/** Settings records a preference without starting the recent-approval grace period. */
-const NO_APPROVAL = new Date(0).toISOString();
-
-type DefaultScope = DeviceDefaultSetArgs["scope"];
-
-export type DevicePickAccount = {
-  accountSettings: {
-    get(scope: string, key: string): unknown;
-    deletedKeys(scope: string): Array<{ key: string }>;
-    set(scope: string, key: string, value: unknown, options?: AccountSettingsWriteOptions): boolean;
-    remove(scope: string, key: string, options?: AccountSettingsWriteOptions): boolean;
-  } | null;
-  accountUserId: () => string | null;
-  repoScope: () => string | null;
-};
-
-// Project runtimes sharing an account store also share its Everywhere slot.
-const pendingDefaults = new WeakMap<object, Map<string, symbol>>();
-
-type DevicePickStoreDeps = DevicePickAccount & {
+type DevicePickStoreDeps = {
   projectId: string;
   prefs: Pick<ReturnType<typeof createApplePlanPrefsStore>, "getPreferences" | "setPreference" | "clearPreference">;
   /** The project has a database to keep lane and project picks in. */
   hasProjectStore: boolean;
+  /** The account-wide picks; null when signed-in settings aren't available. */
+  everywhere: { read(kind: DevicePickKind): unknown; write(kind: DevicePickKind, pick: DevicePick | null): void } | null;
   chats: {
     parentOf(chatSessionId: string): string | null;
     laneOf(chatSessionId: string): string | null;
@@ -99,81 +79,7 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
   const saved = (laneId: string | null, kind: DevicePickKind): DevicePick | null => {
     const prefs = deps.prefs.getPreferences({ projectId: deps.projectId, laneId });
     const entry = (laneId ? prefs.laneDefaults : prefs.projectDefaults)[PICK_SLOT[kind]];
-    return entry ? {
-      place: entry.value,
-      label: entry.label ?? entry.value,
-      price: entry.updatedBy === "settings" ? null : entry.price ?? null,
-      at: entry.updatedBy === "settings" ? NO_APPROVAL : entry.updatedAt,
-    } : null;
-  };
-
-  const settings = deps.accountSettings;
-  const owner = settings ?? deps;
-  const pending = pendingDefaults.get(owner) ?? new Map<string, symbol>();
-  pendingDefaults.set(owner, pending);
-
-  const address = (kind: DevicePickKind, scope: DefaultScope) => {
-    const userId = deps.accountUserId();
-    const accountScope = userId ? (scope === "project" ? deps.repoScope() : ACCOUNT_SCOPE_ALL) : null;
-    return { userId, accountScope, scope, kind, key: devicePickSettingKey(kind) };
-  };
-  type Address = ReturnType<typeof address>;
-  const slotId = ({ userId, accountScope, scope, kind }: Address) =>
-    JSON.stringify([userId, accountScope, accountScope ? null : deps.projectId, scope, kind]);
-
-  const readDefault = ({ accountScope, scope, key, kind }: Address): DevicePick | null => {
-    const row = accountScope ? settings?.get(accountScope, key) : undefined;
-    if (row !== undefined) return readDevicePick(row);
-    const legacy = scope === "project"
-      ? (deps.hasProjectStore ? saved(null, kind) : null)
-      : (accountScope ? readDevicePick(settings?.get(accountScope, legacyDevicePickSettingKey(kind))) : null);
-    // Consult tombstones only when a legacy pick could reappear after a remote clear.
-    if (legacy && accountScope && settings?.deletedKeys(accountScope).some((entry) => entry.key === key)) return null;
-    return legacy;
-  };
-
-  const defaults = (kind: DevicePickKind) => ({
-    project: readDefault(address(kind, "project")),
-    everywhere: readDefault(address(kind, "everywhere")),
-  });
-
-  const writeDefault = (slot: Address, pick: DevicePick | null, writer: ApplePlanWriterKind, expectedValue?: unknown) => {
-    const { accountScope, userId, scope, key, kind } = slot;
-    pending.delete(slotId(slot));
-    if (accountScope && userId) {
-      if (!settings) throw new Error("Account settings are unavailable.");
-      if (pick?.place === DEVICE_PLACE_HERE) throw new Error("This computer has no account key yet.");
-      const options = { expectedAccountUserId: userId, expectedValue };
-      const ok = pick ? settings.set(accountScope, key, pick, options) : settings.remove(accountScope, key, options);
-      if (!ok) throw new Error("Couldn’t save the device pick to your account.");
-      return;
-    }
-    if (scope === "everywhere") throw new Error("Account settings are unavailable.");
-    if (!deps.hasProjectStore) throw new Error("Project settings are unavailable.");
-    const pref = { projectId: deps.projectId, laneId: null, slot: PICK_SLOT[kind] };
-    if (pick) deps.prefs.setPreference({ ...pref, value: pick.place, label: pick.label, price: pick.price }, { writer });
-    else deps.prefs.clearPreference(pref, { writer });
-  };
-
-  /** Capture the owner before discovery. A later Settings edit or card answer wins. */
-  const setDefault = async (
-    kind: DevicePickKind, scope: DefaultScope,
-    prepare: () => Promise<Pick<DevicePick, "place" | "label"> | null>,
-  ) => {
-    const slot = address(kind, scope);
-    const id = slotId(slot);
-    const before = slot.accountScope ? settings?.get(slot.accountScope, slot.key) ?? null : undefined;
-    const token = Symbol();
-    pending.set(id, token);
-    try {
-      const choice = await prepare();
-      if (pending.get(id) !== token || slotId(address(kind, scope)) !== id) {
-        throw new Error("The account or device choice changed. Refresh Settings and try again.");
-      }
-      writeDefault(slot, choice && { place: choice.place, label: choice.label, at: NO_APPROVAL }, "settings", before);
-    } finally {
-      if (pending.get(id) === token) pending.delete(id);
-    }
+    return entry ? { place: entry.value, label: entry.label ?? entry.value, price: entry.price ?? null, at: entry.updatedAt } : null;
   };
 
   const resolve = ({ kind, chatSessionId, laneId }: DevicePickTarget): ResolvedDevicePick | null => {
@@ -187,9 +93,10 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
         const pick = asRead(saved(lane, kind), "lane");
         if (pick) return pick;
       }
+      const pick = asRead(saved(null, kind), "project");
+      if (pick) return pick;
     }
-    return asRead(readDefault(address(kind, "project")), "project")
-      ?? asRead(readDefault(address(kind, "everywhere")), "everywhere");
+    return asRead(readDevicePick(deps.everywhere?.read(kind)), "everywhere");
   };
 
   /** The scopes a pick from this chat can reach, nearest first. */
@@ -198,12 +105,11 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     const root = chain.at(-1) ?? null;
     const canSaveChat = Boolean(root && (deps.chats.canSavePick ? deps.chats.canSavePick(root) : true));
     const lanes = lanesOf(chain, laneId);
-    const signedIn = Boolean(settings && deps.accountUserId());
     return [
       ...(canSaveChat ? ["chat" as const] : []),
       ...(deps.hasProjectStore && lanes.length ? ["lane" as const] : []),
-      ...(deps.hasProjectStore || (signedIn && deps.repoScope()) ? ["project" as const] : []),
-      ...(signedIn ? ["everywhere" as const] : []),
+      ...(deps.hasProjectStore ? ["project" as const] : []),
+      ...(deps.everywhere ? ["everywhere" as const] : []),
     ];
   };
 
@@ -216,7 +122,7 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     target: DevicePickTarget,
     pick: Omit<DevicePick, "at">,
     scope: DevicePickScope,
-    writer: Exclude<ApplePlanWriterKind, "settings">,
+    writer: ApplePlanWriterKind,
     options: { keepChat?: boolean; preservePickAt?: string } = {},
   ): ResolvedDevicePick => {
     const { kind, chatSessionId, laneId } = target;
@@ -234,7 +140,6 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     if (scope === "chat" && !reach.includes("chat")) {
       throw new Error("This session can’t keep a chat-only pick.");
     }
-    if (scope === "everywhere" && !reach.includes("everywhere")) throw new Error("Account settings are unavailable.");
     const to = reach.includes(scope) ? scope : reach.find((entry) => entry === "project" || entry === "chat") ?? reach[0];
     if (!to) {
       throw new Error("Nowhere to save this pick.");
@@ -243,30 +148,53 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     if (to === "chat") {
       if (!root) throw new Error("Pick it from a chat.");
       for (const id of chain) if (id !== root && deps.chats.pickOf(id, kind)) deps.chats.savePick(id, kind, null);
+      // Only a person answering a device card can add a peer. Never carry
+      // these grants into project/account storage, an agent source or Mac control.
+      if (writer === "plan-ask-card" && kind !== "mac") {
+        const prior = deps.chats.pickOf(root, kind)?.chatPeers ?? [];
+        kept.chatPeers = !pick.price && placeMachineKey(pick.place)
+          ? [...prior.filter((peer) => !sameDevicePlace(peer.place, pick.place)),
+            { place: pick.place, label: pick.label, at }].slice(-32)
+          : prior;
+      }
       deps.chats.savePick(root, kind, kept);
       return { ...kept, place: pick.place, scope: to };
     }
     const prefs = { projectId: deps.projectId, slot: PICK_SLOT[kind] };
     const value = { value: kept.place, label: kept.label, price: kept.price ?? null };
     if (to === "lane") deps.prefs.setPreference({ ...prefs, laneId: lane, ...value }, { writer });
-    if (to === "project") writeDefault(address(kind, "project"), kept, writer);
-    if (to === "everywhere") {
-      const project = address(kind, "project");
-      writeDefault(address(kind, "everywhere"), kept, writer);
-      // A card moves this chat to the new choice. Clear the repository slot
-      // even if only another checkout has a legacy project preference.
-      if (project.accountScope || deps.hasProjectStore) writeDefault(project, null, writer);
-    }
+    if (to === "project") deps.prefs.setPreference({ ...prefs, laneId: null, ...value }, { writer });
+    if (to === "everywhere") deps.everywhere!.write(kind, kept);
     if (!options.keepChat) {
       for (const id of chain) if (deps.chats.pickOf(id, kind)) deps.chats.savePick(id, kind, null);
     }
     if (deps.hasProjectStore && to !== "lane") {
       for (const id of lanes) if (saved(id, kind)) deps.prefs.clearPreference({ ...prefs, laneId: id }, { writer });
+      if (to === "everywhere" && saved(null, kind)) deps.prefs.clearPreference({ ...prefs, laneId: null }, { writer });
     }
     return { ...kept, place: pick.place, scope: to };
   };
 
-  return { resolve, save, defaults, setDefault, scopesFor, rootOf, selfKey: deps.selfKey };
+  const approvedPeers = ({ chatSessionId, kind }: DevicePickTarget): ResolvedDevicePick[] => {
+    if (!chatSessionId || kind === "mac") return [];
+    const root = rootOf(chatSessionId);
+    const peers = new Map<string, ResolvedDevicePick>();
+    for (const source of ["ios", "android"] as const) {
+      const answer = deps.chats.pickOf(root, source);
+      for (const peer of answer?.chatPeers ?? []) {
+        const key = placeMachineKey(peer.place)?.toLowerCase();
+        if (!key || key === deps.selfKey()?.toLowerCase()) continue;
+        const earlier = peers.get(key);
+        const currentAnswer = source === kind && answer?.at === peer.at && sameDevicePlace(answer.place, peer.place);
+        if (!earlier || currentAnswer || (!earlier.currentAnswer && earlier.at < peer.at)) {
+          peers.set(key, { ...peer, scope: "chat", currentAnswer });
+        }
+      }
+    }
+    return [...peers.values()];
+  };
+
+  return { approvedPeers, resolve, save, scopesFor, rootOf, selfKey: deps.selfKey };
 }
 
 export type DevicePickStore = ReturnType<typeof createDevicePickStore>;

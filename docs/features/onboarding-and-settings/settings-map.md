@@ -53,8 +53,8 @@ One setting has one home. Another page may link to it with
 | `deleted` | Deleted & Archived | Lanes and chats to bring back. | `machine-repo` |
 | `storage` | Disk space | What takes room, and how to clear it: this project, all projects, the whole computer. | `machine-repo` |
 | `simulators` | Simulators | What recordings and the phone panes show, for iPhone and Android together. | `machine` |
-| `apple` | iPhone simulators | Where iPhone and Mac app work runs, and Xcode, simulators and runtimes on one Mac. | `machine`, `account-repo` |
-| `android` | Android emulators | Where Android work runs, and the Android SDK and emulators on one computer. | `machine`, `account-repo` |
+| `apple` | iPhone simulators | Xcode, simulators and runtimes on one Mac. | `machine`, `account-repo` |
+| `android` | Android emulators | The Android SDK and emulators on one computer. | `machine` |
 | `advanced` | Repair & reset | The background service, the command line, reports, database copies and reset. | `machine` |
 
 **Claude Code** (`agents.provider.claude`), **Codex** (`agents.provider.codex`)

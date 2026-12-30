@@ -8,7 +8,7 @@ import type { AdeCardPayload } from "../../../shared/adeCard";
 import { isTrackedAgentCliToolType, type TerminalToolType } from "../../../shared/types/sessions";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import type { DevicePickKind } from "../../../shared/devicePicks";
+import { devicePickSettingKey, type DevicePickKind } from "../../../shared/devicePicks";
 import { machineChecksSettingKey, readMachineChecksSetting } from "../../../shared/machineChecksTrust";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
@@ -19,19 +19,20 @@ import type { createAgentChatService } from "../chat/agentChatService";
 import type { CardRequestChatInput } from "../chat/chatCardRequest";
 import { listDevicePlaces, type AccountComputer } from "./devicePlaces";
 import { createDevicePickService, type DevicePickService, type WherePlace } from "./devicePickService";
-import { createDevicePickStore, type DevicePickAccount } from "./devicePickStore";
+import { createDevicePickStore } from "./devicePickStore";
 
 type ChatService = Pick<ReturnType<typeof createAgentChatService>,
   | "getSessionOrchestrationParentId" | "getChatDevicePick" | "setChatDevicePick" | "getChatDevicePickHold" | "setChatDevicePickHold" | "closeStaleDeviceCards"
   | "openDeviceCards" | "respondToDaexCard" | "tellAgentAnswer" | "queueAgentNote" | "getActiveTurnId"
   | "getSessionSummary" | "emitAdeCard" | "getDevicePickLine" | "setDevicePickHost">;
 
-type DevicePickRuntimeHost = DevicePickAccount & {
+type DevicePickRuntimeHost = {
   projectId: string;
   db: ApplePlanPrefsDb | null;
   chats: ChatService | null;
   session: (sessionId: string) => { tracked?: boolean; laneId?: string | null; toolType?: string | null; orchestrationParentSessionId?: string | null } | null;
   requestChatInput: CardRequestChatInput | null;
+  accountSettings: { get(scope: string, key: string): unknown; set(scope: string, key: string, value: unknown): boolean; remove(scope: string, key: string): boolean } | null;
   /** This computer's account key. */
   selfKey: () => string | null;
   /** Fail-closed verification that `machineKey` is a non-Cloud local computer on the signed-in account. */
@@ -74,9 +75,17 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
     projectId: host.projectId,
     prefs,
     hasProjectStore: host.db != null,
-    accountSettings: settings,
-    accountUserId: host.accountUserId,
-    repoScope: host.repoScope,
+    everywhere: settings
+      ? {
+        read: (kind) => settings.get(ACCOUNT_SCOPE_ALL, devicePickSettingKey(kind)),
+        write: (kind, pick) => {
+          const ok = pick
+            ? settings.set(ACCOUNT_SCOPE_ALL, devicePickSettingKey(kind), pick)
+            : settings.remove(ACCOUNT_SCOPE_ALL, devicePickSettingKey(kind));
+          if (!ok) throw new Error("Couldn’t save the account-wide pick.");
+        },
+      }
+      : null,
     chats: {
       parentOf: (sessionId) => {
         const parent = chats?.getSessionOrchestrationParentId(sessionId)?.trim()
@@ -100,7 +109,7 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
   const places: Parameters<typeof createDevicePickService>[0]["places"] = async (target, { fresh }) => {
     const { kind, chatSessionId, laneId } = target;
     if (kind === "ios") return await host.iphonePlaces({ chatSessionId, laneId, fresh });
-    const key = `${host.accountUserId() ?? ""}\u0000${kind}\u0000${chatSessionId ?? ""}`;
+    const key = `${kind}\u0000${chatSessionId ?? ""}`;
     const known = recent.get(key);
     if (!fresh && known && Date.now() - known.at < PLACES_FRESH_MS) return await known.places;
     const read = (async () => {
@@ -199,8 +208,6 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
     saveSimulatorModel: (line, modelId) => saveSimulatorModelPick({ prefs, projectId: host.projectId, line, modelId }),
     onAlwaysAllowChecks: async (machineKey) => {
       if (!settings) return;
-      const expectedAccountUserId = host.accountUserId();
-      if (!expectedAccountUserId) throw new Error("Sign in to allow computer checks.");
       const settingKey = machineChecksSettingKey(machineKey);
       if (!settingKey) return;
       // Fail closed: never save checks-allowed for a DAEX Cloud computer or unverified key.
@@ -208,7 +215,7 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
       if (!verified) {
         throw new Error("Could not verify that this is one of your own local computers. Try again from Settings › Your computers.");
       }
-      const ok = settings.set(ACCOUNT_SCOPE_ALL, settingKey, { allowed: true, updatedAt: new Date().toISOString() }, { expectedAccountUserId });
+      const ok = settings.set(ACCOUNT_SCOPE_ALL, settingKey, { allowed: true, updatedAt: new Date().toISOString() });
       if (!ok) throw new Error("Couldn’t save the computer checks setting.");
     },
     track: (action: keyof typeof OUTCOME, kind: DevicePickKind) => captureFeatureUsedAnalytics({

@@ -10,7 +10,6 @@ import { useSettingsMachines } from "../machines/settingsMachinesContext";
 import { SettingsLead } from "../primitives";
 import { SkyWindow } from "../art/SettingsSky";
 import { AppleDevState } from "../art/DevToolsArt";
-import { AppleDefaultsSection } from "./DefaultComputerRow";
 import { AppleToolsSection } from "./AppleToolsSection";
 import { useDevToolsStorage } from "./useDevToolsStorage";
 import { BRAND } from "../../../../shared/brand";
@@ -20,7 +19,7 @@ import { BRAND } from "../../../../shared/brand";
  * the page title (`?machine=`). A Mac shows its Xcode, simulators, runtimes and
  * build data. Any other machine says the simulator needs a Mac and offers the
  * DAEX Cloud iPhone and the person's own Macs instead, so a Windows laptop
- * never meets an empty page or an error. The default computers show on both.
+ * never meets an empty page or an error.
  */
 
 type MachineKind = "mac" | "other" | "unknown";
@@ -49,15 +48,12 @@ export function AppleMachineSection() {
     .filter((entry) => entry.machineId !== scope.machineId && entry.online && entry.hasRepo && facts.get(entry.machineId)?.platform === "mac")
     .map((entry) => ({ id: entry.machineId, name: machineNames.get(entry.machineId) ?? entry.machineName }));
   const needsMac = (
-    <>
-      <NeedsMacLead
-        machineName={scope.isThisMachine ? "This computer" : scope.machineName}
-        macs={macs}
-        onPickMac={(id) => openMachine(id, "apple")}
-        onOpenCloud={adeCloudEnabled() ? () => openTab("ade-cloud") : null}
-      />
-      <AppleDefaultsSection />
-    </>
+    <NeedsMacLead
+      machineName={scope.isThisMachine ? "This computer" : scope.machineName}
+      macs={macs}
+      onPickMac={(id) => openMachine(id, "apple")}
+      onOpenCloud={adeCloudEnabled() ? () => openTab("ade-cloud") : null}
+    />
   );
 
   if (kind === "other") return needsMac;
@@ -75,17 +71,14 @@ export function AppleMachineSection() {
         ? "Xcode, simulators, runtimes and build data are managed once a project is open."
         : "Its simulators can't be read from here without a copy of this project.";
     return (
-      <>
-        <div id="apple-xcode" data-settings-anchor="apple-xcode" className="ade-dev-lead-wrap">
-          <SettingsLead
-            tone="slate"
-            window={<SkyWindow at="26% 42%"><AppleDevState state="dim" kind="device" /></SkyWindow>}
-            fact={fact}
-            sub={sub}
-          />
-        </div>
-        <AppleDefaultsSection />
-      </>
+      <div id="apple-xcode" data-settings-anchor="apple-xcode" className="ade-dev-lead-wrap">
+        <SettingsLead
+          tone="slate"
+          window={<SkyWindow at="26% 42%"><AppleDevState state="dim" kind="device" /></SkyWindow>}
+          fact={fact}
+          sub={sub}
+        />
+      </div>
     );
   }
   return (
@@ -131,9 +124,9 @@ function NeedsMacLead({
   onPickMac: (id: string) => void;
   onOpenCloud: (() => void) | null;
 }) {
-  // Standalone Settings has no Defaults section to point at.
-  const choose = isStandaloneSettings() ? "Use" : "Under Defaults, choose";
-  const offer = `${choose} one of your Macs${onOpenCloud ? ` or ${BRAND.CLOUD_NAME} iPhone` : ""} for iPhone work.`;
+  const offer = onOpenCloud
+    ? `Use the ${BRAND.CLOUD_NAME} iPhone from any computer${macs.length ? ", or one of your Macs" : ""}.`
+    : macs.length ? "Use one of your Macs." : `Open ${BRAND.NAME} on a Mac to use one.`;
   const hasActions = Boolean(onOpenCloud || macs.length);
   return (
     <div id="apple-xcode" data-settings-anchor="apple-xcode" className="ade-dev-lead-wrap">
@@ -141,7 +134,7 @@ function NeedsMacLead({
         tone="slate"
         window={<SkyWindow at="26% 42%"><AppleDevState state="dim" kind="device" /></SkyWindow>}
         fact="The iOS Simulator runs on a Mac"
-        sub={`${machineName} can't run Xcode. ${offer}`}
+        sub={`${machineName} can't run Xcode. ${offer} A lane's Apple pane picks it for you.`}
         action={hasActions ? (
           <>
             {onOpenCloud ? (

@@ -373,7 +373,7 @@ export const ADE_PUBLISH_GITHUB_CARD_GUIDANCE =
   "To move this project to GitHub when the person asks (or if repo size approaches 1 GB / 32 MiB per file), run `daex projects publish-github --reason \"<one line>\"` to show them an in-chat card.";
 
 /**
- * What to do when the work needs a system or hardware this machine lacks.
+ * How to choose a machine for a job and respect existing permissions.
  * In the prompt, not only in the skills: an agent that hits a wrong-OS wall
  * does not open a machines skill unless something tells it machines exist, and
  * a scout told the person to buy a Windows computer because nothing here named
@@ -383,8 +383,14 @@ export const ADE_PUBLISH_GITHUB_CARD_GUIDANCE =
 export function adeOtherSystemGuidance(): string {
   const cloud = isAgentSkillNamed("daex-cloud", adeWithheldAgentSkills())
     ? ""
-    : " None fits: DAEX Cloud may run it (Windows, Mac, Linux, Android, iPhone). Read `daex-cloud`; DAEX's card asks about credits, so don't ask in chat.";
-  return `Wrong OS or hardware, or busy here? Before calling a check unverifiable, run \`daex machines list --projects --text\` and \`daex devices --text\`. Run normal shell checks on the person's healthy computer with this project and \`checks: auto\` (\`daex shell start --machine "<name>"\`, unpushed work syncs). Say what ran where. Ask before busy or low-resource shell checks, \`checks: ask\`, cloning, heavy work or opening windows. For iPhone, Android or Mac apps, interpret the request in context. For “try the simulator on my Mac Studio” use the unique trusted match (\`daex devices use "ios@Mac Studio"\`, or \`--machine "Mac Studio"\` for one command). Respect explicit picks. Reuse valid routes across commands and helpers without asking again. Let DAEX ask once for ambiguity, Ask me or required approval. Naming a computer never authorizes spending. Closing leaves prior valid picks intact. After No, wait for a retry or new choice through DAEX. If only load blocks a saved computer, tell them once you'll wait, follow DAEX's wait instruction and resume there. Show alternatives only on request.${cloud}`;
+    : " Consider DAEX Cloud last or on request, within the person's limits. Read `daex-cloud` and require separate Cloud approval at the current price.";
+  return [
+    "For each job, prefer this computer when safe and capable, then a personal computer the person has approved." + cloud,
+    "If blocked here, inspect `daex machines list --projects --capabilities --text` and `daex devices --text`. Reassess between jobs. Keep the active machine and device through retries, proof and cleanup.",
+    "If the person explicitly acknowledges a machine for this work in their prompt, use it within existing permissions. Route a unique trusted match with `--machine <name>`. Never scan chat for names or consent. ‘Only X’ excludes alternatives. If X is unavailable, report why without offering a card. ‘Allow any machines’ removes location limits only.",
+    "A valid chat approval for a personal Mac covers later checks there by this chat and its helpers. Never bypass security, change account permissions or infer approval for a price or sensitive access.",
+    "Explain the need and impact before asking for missing permission. Use `daex devices ask <ios|android|mac>` only for a real decision. Respect No. Explain a wait once and follow DAEX’s instructions without polling or asking again. Say what ran where. Stop only idle resources you started.",
+  ].join(" ");
 }
 
 export function buildAdeBootstrapGuidance(

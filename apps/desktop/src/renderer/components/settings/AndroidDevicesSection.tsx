@@ -22,7 +22,6 @@ import { AndroidLicenseDialog } from "../android/AndroidLicenseDialog";
 import { androidSdkTool, describeAndroidError, type AndroidErrorDescription } from "../android/androidDeviceState";
 import { androidInstallLine } from "../android/androidSdkFormat";
 import { useAndroidSdkSetup } from "../android/useAndroidSdkSetup";
-import { isWebClientMode } from "../../lib/webClientMode";
 import { Spinner } from "../ui/Spinner";
 import { Banner } from "../ui/notice";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
@@ -37,7 +36,6 @@ import {
 } from "./primitives";
 import { SkyWindow } from "./art/SettingsSky";
 import { AndroidDevState, type AndroidDevArtState } from "./art/DevToolsArt";
-import { AndroidDefaultsSection } from "./devices/DefaultComputerRow";
 import { AndroidEmulatorsSection } from "./devices/AndroidEmulatorsSection";
 
 /**
@@ -48,11 +46,6 @@ import { AndroidEmulatorsSection } from "./devices/AndroidEmulatorsSection";
  * is already ready). Every call carries the picked machine's pin.
  */
 export function AndroidDevicesSection() {
-  // The web app has no Android tools yet; the default computer needs none.
-  return isWebClientMode() ? <div className="ade-settings-stack"><AndroidDefaultsSection /></div> : <AndroidDeviceTools />;
-}
-
-function AndroidDeviceTools() {
   const scope = useSettingsMachineScope();
   const pinRef = useRef(scope.pin);
   pinRef.current = scope.pin;
@@ -747,7 +740,6 @@ function AndroidSdkPageBody({
         </ModernSection>
       ) : null}
 
-      <AndroidDefaultsSection />
       <AndroidEmulatorsSection />
 
       {status && foldSdkIntoMore ? (

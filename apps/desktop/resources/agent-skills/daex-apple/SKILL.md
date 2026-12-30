@@ -7,20 +7,20 @@ description: "Run, preview, test, install on an iPhone, share or ship an iOS, Sw
 
 Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`, no `--socket`). Never open/script Simulator.app, use `--foreground`/`--window`, or capture via `simctl`.
 
-**Choose the computer once.** “Run the simulator on my Mac Studio” means use that trusted Mac. If it matches one entry in `daex devices --kind ios --text`, run `daex devices use "ios@Mac Studio"` for ongoing work, or pass `--machine "Mac Studio"` on one action. Respect explicit picks and reuse valid choices for builds, tests, restarts and helpers. See **daex-computer-use** `references/other-machines.md`.
+Follow **daex-computer-use** `references/other-machines.md` for machine choice. A personal Mac approved for checks in this chat can serve later checks and helpers within that approval. Route with `--machine "<Mac>"` and keep the same simulator and slot for the active session.
 
-**Plan.** Inspect `apple plan <preview|test|my-iphone|share|ship> --text` unless they already said how they get builds (below). Follow ready steps. For an unresolved choice, Ask me or required approval, add `--ask` once. Never duplicate a card. For several apps choose `--path apps/ios` from the task, one app at a time. Pass `--device-type` only for a requested model. Answer cost/setup questions without paths or device IDs.
+**Plan.** Inspect `apple plan <preview|test|my-iphone|share|ship> --text` unless the build method is already clear (below). Follow ready steps within the person's limits. Explain the reason before adding `--ask` for a missing decision or approval. For several apps choose `--path apps/ios` from the task, one app at a time. Pass `--device-type` only for a requested model. Answer cost/setup questions without paths or device IDs.
 
-On exit 3 check `answerWait.state`. While `waiting`, continue other work until the answer arrives. Closing approves nothing new and keeps any valid prior pick. After **No**, stop iPhone work until an explicit retry or new choice. If the pick can't do the job, use `devices ask ios --change --why "<reason>"`.
+On a read-only `wait`, follow the plan's instruction to start waiting. On exit 3 check `answerWait.state`. For `waiting`, leave the card open. For `cooling` or `device_pick_cooling`, explain the wait once. Continue other work until DAEX wakes the chat. Never poll or reopen the card for a retry.
 
-**Busy computer.** A read-only `wait` starts no watcher. Follow the plan's wait instruction. On `cooling` or `device_pick_cooling`, tell the person once you'll wait and can show alternatives on request. Continue other work until DAEX wakes the chat. Don't poll or switch. Only on request, show alternatives with `devices ask ios --change --why "The selected computer is busy"`.
+After **No**, only on an explicit request to retry, read `devices current --text` and run `devices use "ios@<current Mac>" --retry` for that same approved Mac. If unavailable or refused, stop without another card.
 
 ## Golden Loop
 1. **Plan & launch** (`apple plan preview --text` → run returned steps with its workspace/device/machine flags; `apple launch --follow --open-drawer` for native, **daex-expo** `expo preview` for Expo Go, `apple scaffold --template swiftui MyApp` for new apps, `apple test` for XCTest).
 2. **Observe fast & verify context** (`apple snapshot --no-screenshot` for ~7.5 ms AX-only tree, or `--diff` / `--screenshot`; inspect `webDiagnostics` for Safari).
 3. **Act or batch** (`tap-element`, `fill-element`, `scroll-to --max-steps`, unified `batch` incl. multi-point `drag`/`touchPath`, or multi-step local `do "<clauses>"`).
 4. **Settle & verify** (`apple settle`, `apple watch`, `wait-for-element`, `assert-visible`, `foreground`, `effect:` — sent input alone proves nothing).
-5. **Proof & cleanup** (verify screen first; `apple proof --caption`, `apple screenshot --caption`, `record-start` / `record-stop --keep`; `--plain` for gameplay/animation timing; run `apple stop --machine cloud` when done or between edits).
+5. **Proof & cleanup** (verify screen first; `apple proof --caption`, `apple screenshot --caption`, `record-start` / `record-stop --keep`; `--plain` for gameplay/animation timing; stop your own idle Cloud iPhone with `apple stop --machine cloud`).
 
 ```bash
 A="$DAEX_CLI_PATH"
@@ -32,8 +32,8 @@ A="$DAEX_CLI_PATH"
 ```
 
 **How the person gets a build** (also in passing, or for DAEX itself):
-- **They ask in general** ("how can I test this?", "put it on my phone"): run `apple plan my-iphone --change --text` (no `--ask`; `--change` lists all, even with a saved one) and offer every option it lists in plain words, never from memory. Build nothing yet.
-- **They name a way, said once how they want builds, or always take one way in this chat:** do that again. Post no card, ask nothing, and say in one line what you did. Link: `apple share --dry-run --text`, then `apple share --text` (same link; `--cloud` with no Mac; also `apple share crashes`, `apple share revoke --dry-run`). Cable: `apple run --on my-iphone`. Expo Go: `expo preview --phone`. Stream: `apple launch --watch-on-phone`. Only TestFlight has a card: `apple plan ship --ask`, with Send for each upload.
+- **They ask in general** ("how can I test this?", "put it on my phone"): run `apple plan my-iphone --change --text` (no `--ask`; `--change` lists all, even with a saved one) and explain the options within their limits in plain words, never from memory. Build nothing yet.
+- **They name a way, said once how they want builds, or always take one way in this chat:** reuse that method within existing permissions. Link: `apple share --dry-run --text`, then `apple share --text` (same link, `--cloud` only with Cloud approval, also `apple share crashes`, `apple share revoke --dry-run`). Cable: `apple run --on my-iphone`. Expo Go: `expo preview --phone`. Stream: `apple launch --watch-on-phone`. For TestFlight use `apple plan ship --ask`, with Send for each upload.
 - **Always ask:** an App Store release, a purchase, a new sign-in. A new dry-run warning they have not seen: tell them first.
 - **Your own testing** uses `preview`/`test` and never asks this.
 

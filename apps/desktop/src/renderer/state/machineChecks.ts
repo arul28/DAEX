@@ -164,8 +164,7 @@ export function useMachineChecksAllowed() {
     if (current.failed || !current.loaded || !current.signedIn) return false;
     const key = machineKey?.trim();
     if (!key) return false;
-    const record = current.records[key];
-    return record ? record.allowed : true;
+    return current.records[key]?.allowed === true;
   }, [current.failed, current.loaded, current.signedIn, current.records]);
 
   const setAllowed = useCallback(async (machineKey: string, allowed: boolean): Promise<void> => {

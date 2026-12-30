@@ -42,7 +42,9 @@ export function devicePickWaitingMessage(kind: DevicePickKind, told: boolean): s
 }
 
 export function devicePickNoMessage(kind: DevicePickKind): string {
-  return `The person said No to "${DEVICE_PICK_QUESTION[kind]}". Don't do ${DEVICE_PICK_NOUN[kind]} on any computer, and don't ask again until they choose a place or ask to retry. Carry on with the rest, and say in one line what you left out.`;
+  const retry = kind === "ios" || kind === "android"
+    ? ` Only if they explicitly ask to retry, check daex devices current and use daex devices use "${kind}@<same approved personal computer>" --retry. Never reopen the picker on a failed retry.` : "";
+  return `The person said No to "${DEVICE_PICK_QUESTION[kind]}". Don't do ${DEVICE_PICK_NOUN[kind]} on any computer, and don't ask again until they choose a place or ask to retry.${retry} Carry on with the rest, and say in one line what you left out.`;
 }
 
 export function devicePickClosedMessage(kind: DevicePickKind): string {
@@ -56,7 +58,7 @@ export function devicePickNowhereMessage(kind: DevicePickKind): string {
 
 /** How an agent's next command reaches the pick. Mac app work and tracked CLI sessions pass the flag; chats go there by themselves. */
 function runItThereWords(pick: ResolvedDevicePick, kind: DevicePickKind, autoRouted = true): string {
-  if (kind !== "mac" && autoRouted) return `Run your command again without a --machine flag: ${BRAND.NAME} sends it there.`;
+  if (!pick.chatPeers && kind !== "mac" && autoRouted) return `Run your command again without a --machine flag: ${BRAND.NAME} sends it there.`;
   const key = placeMachineKey(pick.place);
   const flag = key
     ? `with \`--machine ${key}\``
@@ -102,7 +104,7 @@ export function devicePickConflictMessage(pick: ResolvedDevicePick, kind: Device
   return [
     `Not run: the person picked ${pick.label} for ${DEVICE_PICK_NOUN[kind]}, ${DEVICE_PICK_SCOPE_PHRASE[pick.scope]}.`,
     runItThereWords(pick, kind, autoRouted),
-    `If ${pick.label} can't do this, ask them to change it: \`${BRAND.CLI} devices ask ${kind} --change --why "<reason>"\`.`,
+    `If alternatives are allowed and another choice is needed, use \`${BRAND.CLI} devices ask ${kind} --change --why "<reason>"\`.`,
   ].join(" ");
 }
 

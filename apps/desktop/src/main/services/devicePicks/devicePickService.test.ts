@@ -29,11 +29,8 @@ import {
   evaluateSavedPeerPick,
   isMachineHealthSnapshot,
 } from "../../../shared/machineChecksTrust";
-import { devicePickSettingKey, legacyDevicePickSettingKey, readDevicePickHold, type DevicePick, type DevicePickHold, type DevicePickKind } from "../../../shared/devicePicks";
-import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
-import { createAccountSettingsStore } from "../../../../../ade-cli/src/services/account/accountSettingsStore";
+import { readDevicePickHold, type DevicePick, type DevicePickHold, type DevicePickKind } from "../../../shared/devicePicks";
 import type { PendingInputRequest } from "../../../shared/types/chat";
-import type { ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
@@ -43,7 +40,7 @@ import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { createDevicePicks } from "./devicePickRuntime";
 import { listDevicePlaces } from "./devicePlaces";
 import { createDevicePickService, type DevicePickServiceDeps, type WherePlace } from "./devicePickService";
-import { createDevicePickStore, type DevicePickAccount } from "./devicePickStore";
+import { createDevicePickStore } from "./devicePickStore";
 
 const SELF = "5e1f000000000000";
 const STUDIO = "57d1000000000000";
@@ -66,7 +63,6 @@ let projects = 0;
 /** One project: `main` in lane `L1` with `helper` under it, `next` in the same lane, `far` in lane `L2`. */
 function setUp(options: {
   restartOf?: { projectId: string; chatPicks: Map<string, DevicePick>; chatHolds?: Map<string, DevicePickHold>; account: Map<string, DevicePick> };
-  storage?: DevicePickAccount;
   saveSimulatorModel?: DevicePickServiceDeps["saveSimulatorModel"];
   recheckPeer?: DevicePickServiceDeps["recheckPeer"];
   onAlwaysAllowChecks?: DevicePickServiceDeps["onAlwaysAllowChecks"];
@@ -140,20 +136,13 @@ function setUp(options: {
     projectId,
     prefs: createApplePlanPrefsStore({ db }),
     hasProjectStore: true,
-    ...(options.storage ?? {
-      accountUserId: () => "owner",
-      repoScope: () => null,
-      accountSettings: {
-        get: (_scope, key) => account.get(key),
-        deletedKeys: () => [],
-        set: (_scope, key, pick) => {
-          if (options.failEverywhereWrite) throw new Error("Couldn’t save the account-wide pick.");
-          account.set(key, pick as DevicePick);
-          return true;
-        },
-        remove: (_scope, key) => account.delete(key),
+    everywhere: {
+      read: (kind) => account.get(kind),
+      write: (kind, pick) => {
+        if (options.failEverywhereWrite) throw new Error("Couldn’t save the account-wide pick.");
+        if (pick) account.set(kind, pick); else account.delete(kind);
       },
-    } satisfies DevicePickAccount),
+    },
     chats: {
       parentOf: (id) => (id === "helper" ? "main" : null),
       laneOf: (id) => lane[id] ?? null,
@@ -210,130 +199,6 @@ const pick = (id: string, scope: string, paid = false): Record<string, string[]>
 });
 
 describe("the person's device pick", () => {
-  it("shares project picks across checkouts and keeps legacy picks cleared after Settings and card writes", async () => {
-    const accountUserId = () => "owner";
-    const accountSettings = createAccountSettingsStore({ adeDir: path.join(dir, "shared"), relay: null, getAccountUserId: accountUserId });
-    const storage = (origin: string) => ({ accountSettings, accountUserId, repoScope: () => accountRepoScopeKey(origin) });
-    const first = setUp({ storage: storage("git@github.com:team/app.git") });
-    const second = setUp({ storage: storage("https://github.com/Team/App") });
-    const other = setUp({ storage: storage("https://github.com/team/different") });
-    const kind = "ios";
-    const target = { kind, laneId: null, chatSessionId: null } as const;
-    const studio = { place: `machine:${STUDIO}`, label: "Mac Studio" };
-    accountSettings.set("all", legacyDevicePickSettingKey(kind), { ...studio, at: new Date(0).toISOString() });
-    expect(first.store.resolve(target)).toMatchObject({ scope: "everywhere", ...studio });
-    createApplePlanPrefsStore({ db }).setPreference({
-      projectId: second.projectId, slot: "sim_target", value: studio.place,
-    }, { writer: "device-picker" });
-    expect(second.store.resolve(target)).toMatchObject({ scope: "project", place: studio.place });
-    const save = first.service.host.setDeviceDefault;
-    await save({ kind, scope: "project", place: "automatic" });
-    await save({ kind, scope: "everywhere", place: "ask" });
-    expect(second.store.resolve(target)).toMatchObject({ scope: "project", place: "automatic", at: new Date(0).toISOString() });
-    expect(other.store.resolve(target)).toMatchObject({ scope: "everywhere", place: "ask" });
-    await save({ kind, scope: "project", place: null });
-    expect(second.store.resolve(target)?.place).toBe("ask");
-    second.store.save(target, studio, "project", "plan-ask-card");
-    expect((await first.service.host.getDeviceDefaults({ kind })).project).toMatchObject(studio);
-    expect(Date.parse(first.store.resolve(target)!.at)).toBeGreaterThan(0);
-    first.store.save(target, studio, "everywhere", "plan-ask-card");
-    expect(second.store.resolve(target)).toMatchObject({ scope: "everywhere", ...studio });
-    await save({ kind, scope: "everywhere", place: null });
-    expect(second.store.resolve(target)).toBeNull();
-  });
-
-  it("rejects superseded Settings edits and writes whose account owner changed during discovery", async () => {
-    let user = "owner";
-    let cacheOwner = user;
-    const storage = {
-      accountUserId: () => user,
-      repoScope: () => "repo:github.com/team/app",
-      accountSettings: createAccountSettingsStore({ adeDir: path.join(dir, "race"), relay: null, getAccountUserId: () => cacheOwner }),
-    };
-    const one = setUp({ storage });
-    const two = setUp({ storage });
-    const edit = { kind: "ios", scope: "project", place: "ask" } as const;
-    const save = one.service.host.setDeviceDefault;
-    // Both enter discovery before either resumes. Only the last edit can commit.
-    const older = save(edit);
-    const newer = two.service.host.setDeviceDefault({ ...edit, place: "automatic" });
-    await expect(older).rejects.toThrow();
-    await expect(newer).resolves.toMatchObject({ project: { place: "automatic" } });
-    const beforeCard = save(edit);
-    const target = { kind: edit.kind, laneId: null, chatSessionId: null };
-    const studio = { place: `machine:${STUDIO}`, label: "Mac Studio" };
-    two.store.save(target, studio, "project", "plan-ask-card");
-    await expect(beforeCard).rejects.toThrow();
-    const pending = save(edit);
-    user = "another";
-    await expect(pending).rejects.toThrow();
-    user = "owner";
-    expect(one.store.resolve(target)).toMatchObject({ scope: "project", ...studio });
-    // The account cache can switch first. Its own expectedAccountUserId check must refuse the write.
-    cacheOwner = "another";
-    await expect(save({ ...edit, scope: "everywhere" })).rejects.toThrow();
-    expect(storage.accountSettings.get("all", devicePickSettingKey("ios"))).toBeUndefined();
-  });
-
-  it("edits one Settings slot across restarts without removing overrides or granting approval", async () => {
-    const one = setUp();
-    const kind = "ios";
-    const main = { kind, chatSessionId: "main", laneId: "L1" } as const;
-    const far = { kind, chatSessionId: "far", laneId: "L2" } as const;
-    const studio = { place: `machine:${STUDIO}`, label: "Mac Studio" };
-    const epoch = new Date(0).toISOString();
-    one.store.save(far, { place: "cloud-iphone", label: "Cloud", price: "credits|5|5 credits/min" }, "project", "plan-ask-card");
-    expect(Date.parse(one.store.resolve(far)!.at)).toBeGreaterThan(0);
-    one.store.save(main, studio, "lane", "plan-ask-card");
-    one.store.save(main, { place: "here", label: "Local" }, "chat", "device-picker");
-    const { setDeviceDefault } = one.service.host;
-    const panel = await setDeviceDefault({ kind, scope: "everywhere", place: "ask" });
-    expect(panel.project?.price).toBeTruthy();
-    expect(panel.everywhere).toMatchObject({ place: "ask", at: epoch });
-    one.state.studioOn = false;
-    await expect(setDeviceDefault({ kind, scope: "project", place: studio.place })).rejects.toThrow();
-    expect(one.store.resolve(far)?.price).toBe(panel.project?.price);
-    await setDeviceDefault({ kind, scope: "project", place: "automatic" });
-    const two = setUp({ restartOf: one });
-    expect(two.store.resolve(main)).toMatchObject({ scope: "chat", place: "here" });
-    expect(two.store.resolve({ ...main, chatSessionId: "next" })).toMatchObject({ scope: "lane", ...studio });
-    expect(two.store.resolve(far)).toMatchObject({ scope: "project", place: "automatic", at: epoch });
-    const save = two.service.host.setDeviceDefault;
-    await save({ kind, scope: "project", place: null });
-    expect(two.store.resolve(far)).toMatchObject({ scope: "everywhere", place: "ask", at: epoch });
-    for (const scope of ["everywhere", "project"] as const) {
-      const forged = { kind, scope, place: "cloud-iphone", price: "credits|5|5 credits/min", at: new Date().toISOString() } as const;
-      const updated = await save(forged);
-      expect(updated.options.find((row) => row.place === forged.place)?.price).toBeTruthy();
-      expect(two.store.resolve(far)).toMatchObject({ scope, place: forged.place, at: epoch });
-      expect(two.store.resolve(far)?.price ?? null).toBeNull();
-    }
-    await save({ kind, scope: "everywhere", place: null });
-    expect(two.store.resolve(far)?.scope).toBe("project");
-    expect(two.account.has(devicePickSettingKey(kind))).toBe(false);
-  });
-
-  it("pins the local computer by key and refuses foreign or unsupported defaults without falling back", async () => {
-    const runtime = createDevicePicks({
-      projectId: `defaults-${++projects}`, db, chats: null, session: () => null, requestChatInput: null,
-      accountSettings: null, accountUserId: () => null, repoScope: () => null,
-      selfKey: () => SELF, computers: async () => [], cloudStatus: async () => null,
-      ownCloud: async () => ({ linux: null, mac: null }), androidHere: async () => "ready",
-      iphonePlaces: async () => [], analytics: null, warn: () => {},
-    });
-    const kind = "android";
-    const place = `machine:${SELF}`;
-    const { getDeviceDefaults, setDeviceDefault } = runtime.host;
-    expect((await getDeviceDefaults({ kind })).options).toContainEqual(expect.objectContaining({ place }));
-    await setDeviceDefault({ kind, scope: "project", place });
-    for (const invalid of ["here", `machine:${STUDIO}`, "cloud-iphone"]) {
-      await expect(setDeviceDefault({ kind, scope: "project", place: invalid })).rejects.toThrow();
-    }
-    await expect(setDeviceDefault({ kind, scope: "everywhere", place: "ask" })).rejects.toThrow();
-    expect((await getDeviceDefaults({ kind })).project?.place).toBe(place);
-    expect(runtime.resolve({ kind, chatSessionId: null, laneId: null })).toMatchObject({ place: "here", at: new Date(0).toISOString() });
-  });
-
   it("continues on the same personal simulator after an automatic launch makes it busy, without sharing consent", async () => {
     const at = setUp();
     const studio = `machine:${STUDIO}`;
@@ -360,36 +225,9 @@ describe("the person's device pick", () => {
     await expect(at.use("helper", studio, busy)).resolves.toBe("device_pick_no");
   });
 
-  it("asks once per conversation even for an eligible peer, and Automatic can mask Ask me without deleting it", async () => {
-    const at = setUp();
-    const studio = `machine:${STUDIO}`;
-    const allow = { alwaysAllowed: async () => true };
-    at.account.set(devicePickSettingKey("ios"), { place: "ask", label: "Ask me", at: new Date(0).toISOString() });
-    at.automations.add("far");
-    await expect(at.use("far", studio, allow)).resolves.toBe("device_pick_closed");
-    at.automations.clear();
-    const one = at.use("main", studio, allow);
-    const two = at.use("helper", studio, allow);
-    const card = await at.card();
-    expect(readApplePlanCard(card.request)?.where?.defaultScope).toBe("chat");
-    await card.answer(pick(studio, "chat"));
-    await expect(Promise.all([one, two])).resolves.toEqual(["runs", "runs"]);
-    await expect(at.use("helper", studio, allow)).resolves.toBe("runs");
-    expect(at.cards).toHaveLength(1);
-    const local = at.use("next", "here");
-    (await at.card("next")).close();
-    await expect(local).resolves.toBe("device_pick_closed");
-    const target = { chatSessionId: "far", laneId: "L2", kind: "ios" as const };
-    at.store.save(target, { place: "automatic", label: "Automatic" }, "project", "device-picker");
-    expect(at.service.resolve(target)).toBeNull();
-    await expect(at.use("far", studio, allow)).resolves.toBe("runs");
-    expect(at.account.get(devicePickSettingKey("ios"))?.place).toBe("ask");
-  });
-
   it("requires separate approval for remote Mac control and never dispatches a stopped command on a late answer", async () => {
     const at = setUp();
     const place = `machine:${STUDIO}`;
-    await at.service.host.setDeviceDefault({ kind: "mac", scope: "project", place });
     const pending = at.use("helper", place, { kind: "mac" });
     const card = await at.card();
     at.service.host.cancelPeerWaits!("main");
@@ -410,15 +248,16 @@ describe("the person's device pick", () => {
     await card.answer(pick("cloud-iphone", "lane", true));
     await expect(run).resolves.toBe("runs");
 
-    // Every start after that, in the lane's other chats and after DAEX restarts, runs on the same yes.
+    // A stale client cannot widen chat-only approval by answering lane.
     const two = setUp({ restartOf: one });
-    for (const chat of ["main", "helper", "next", "main"]) await expect(two.use(chat, "cloud-iphone")).resolves.toBe("runs");
+    for (const chat of ["main", "helper", "main"]) await expect(two.use(chat, "cloud-iphone")).resolves.toBe("runs");
     two.state.rate = 4;
     await expect(two.use("main", "cloud-iphone")).resolves.toBe("runs");
     expect(two.cards).toHaveLength(0);
-    // Another lane never agreed to it.
-    void two.use("far", "cloud-iphone");
-    expect((await two.card("far")).chat).toBe("far");
+    // Even a sibling chat in the same lane has no spend approval.
+    const sibling = two.use("next", "cloud-iphone");
+    (await two.card("next")).close();
+    await expect(sibling).resolves.toBe("device_pick_closed");
 
     for (const rate of [6, null]) {
       const later = setUp({ restartOf: one });
@@ -445,27 +284,41 @@ describe("the person's device pick", () => {
     expect(at.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toMatchObject({ scope: "chat", price: expect.stringContaining("9 credits/min") });
   });
 
-  it("holds every agent to the pick, helpers too, and asks before another of the person's computers is used", async () => {
+  it("shares approved peers across checks and helpers without pinning jobs or granting a new host", async () => {
     const at = setUp();
     // This computer is where the chat already runs: no card.
     await expect(at.use("main", "here")).resolves.toBe("runs");
     // A helper's ask shows in the chat the person talks to, says who asks, and a second ask joins it.
     const asks = [at.use("helper", `machine:${STUDIO}`), at.use("main", "cloud-iphone")];
     const card = await at.card();
-    expect(readApplePlanCard(card.request)?.where).toMatchObject({ helper: true, askerChatId: "helper", scopes: ["chat", "lane", "project", "everywhere"], defaultScope: "lane" });
+    expect(readApplePlanCard(card.request)?.where).toMatchObject({ helper: true, askerChatId: "helper", scopes: ["chat"], defaultScope: "chat" });
     await card.answer(pick(`machine:${STUDIO}`, "chat"));
     await expect(Promise.all(asks)).resolves.toEqual(["runs", "device_pick_elsewhere"]);
     expect(at.cards).toHaveLength(1);
-    for (const chat of ["main", "helper"]) {
-      await expect(at.use(chat, "here")).resolves.toBe("device_pick_elsewhere");
-      await expect(at.use(chat, "cloud-iphone", { approved: true })).resolves.toBe("device_pick_elsewhere");
+    const studio = `machine:${STUDIO}`;
+    const second = `machine:${OTHER_STUDIO}`;
+    const healthy = { alwaysAllowed: async () => ({ allow: false, reason: "setting_unset" } as const) };
+    await expect(at.use("helper", "here")).resolves.toBe("runs");
+    await expect(at.use("helper", studio, { ...healthy, kind: "android" })).resolves.toBe("runs");
+    await expect(at.use("helper", studio, {
+      kind: "android", alwaysAllowed: async () => ({ allow: false, reason: "setting_unset_busy", busy: true }),
+    })).resolves.toBe("device_pick_cooling");
+    at.state.otherMac = "Mac mini";
+    const next = at.use("helper", second, healthy);
+    await (await at.card()).answer(pick(second, "chat"));
+    await expect(next).resolves.toBe("runs");
+    const after = setUp({ restartOf: at });
+    for (const place of [studio, second]) {
+      await expect(after.use("main", place, healthy)).resolves.toBe("runs");
     }
-    // `daex devices use` hears the same no at once; the picked place itself is fine.
-    const choose = (source: ChatSetDeviceSourceArgs["source"]) => () => at.service.host.refuseAgainstPick({ sessionId: "main", kind: "ios", source });
-    await expect(choose({ kind: "cloud", os: "mac" })()).rejects.toThrow(/picked Mac Studio/);
-    await expect(choose({ kind: "machine", machineKey: STUDIO, machineName: "Mac Studio" })()).resolves.toBeUndefined();
-    // Kept for this chat only: the lane's next chat isn't bound by it.
-    await expect(at.use("next", "here")).resolves.toBe("runs");
+    const unrelated = after.use("next", studio, healthy);
+    (await after.card("next")).close();
+    await expect(unrelated).resolves.toBe("device_pick_closed");
+    const revoked = after.use("helper", studio, {
+      alwaysAllowed: async () => ({ allow: false, reason: "setting_off", settingRevokedAtMs: Date.now() + 1 }),
+    });
+    (await after.card()).close();
+    await expect(revoked).resolves.toBe("device_pick_closed");
   });
 
   it("a message ends a dismissal but cannot answer the card or override an explicit No", async () => {
@@ -519,6 +372,42 @@ describe("the person's device pick", () => {
     expect(at.told[0]).toContain("Mac Studio");
   });
 
+  it("resumes only a user-requested retry of the same healthy, approved personal peer", async () => {
+    const load = { status: "healthy" as const, reasons: [], summary: "idle" };
+    const probe = vi.fn(async () => ({ allow: true, load }));
+    const at = setUp({ recheckPeer: probe });
+    const declined = at.use("main", "cloud-iphone");
+    await (await at.card()).answer(null);
+    await expect(declined).resolves.toBe("device_pick_no");
+    const host = at.service.host;
+    const retry = (sessionId = "main", current = STUDIO) => host.refuseAgainstPick({
+      sessionId, kind: "ios", source: { kind: "machine", machineKey: STUDIO, machineName: "Studio" }, retry: true,
+    }, () => current);
+    const denied = { code: "device_pick_no" };
+    host.onPersonMessage("helper");
+    await expect(retry()).rejects.toMatchObject(denied);
+    host.onPersonMessage("main");
+    await expect(retry("helper")).rejects.toMatchObject(denied);
+    await expect(retry("main", OTHER_STUDIO)).rejects.toMatchObject(denied);
+    at.automations.add("main");
+    await expect(retry()).rejects.toMatchObject(denied);
+    at.automations.delete("main");
+    expect(probe).not.toHaveBeenCalled();
+    probe.mockResolvedValueOnce({ allow: false, load });
+    await expect(retry()).rejects.toMatchObject(denied);
+    probe.mockImplementationOnce(async () => {
+      host.cancelPeerWaits?.("main");
+      return { allow: true, load };
+    });
+    await expect(retry()).rejects.toMatchObject(denied);
+    await expect(retry()).rejects.toMatchObject(denied);
+    await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
+    host.onPersonMessage("main");
+    await retry();
+    await expect(at.use("main", `machine:${STUDIO}`, { alwaysAllowed: probe })).resolves.toBe("runs");
+    expect(at.cards).toHaveLength(1);
+  });
+
   it("keeps a declined paid pick suspended across messages and restarts until a new price confirmation", async () => {
     const at = setUp();
     const first = at.use("main", "cloud-iphone");
@@ -539,6 +428,9 @@ describe("the person's device pick", () => {
     await expect(at.use("helper", "cloud-iphone", { paid: false })).resolves.toBe("device_pick_no");
     const restarted = setUp({ restartOf: at });
     restarted.service.host.onPersonMessage("main");
+    await expect(restarted.service.host.refuseAgainstPick({
+      sessionId: "main", kind: "ios", source: { kind: "cloud" }, retry: true,
+    })).rejects.toMatchObject({ code: "device_pick_elsewhere" });
     await expect(restarted.use("helper", "cloud-iphone", { alwaysAllowed: async () => true })).resolves.toBe("device_pick_no");
     at.service.host.personChose({ sessionId: "main", kind: "ios", source: { kind: "cloud" } });
     const fromTools = at.use("main", "cloud-iphone");
@@ -560,26 +452,11 @@ describe("the person's device pick", () => {
     expect(restarted.service.resolve({ chatSessionId: "next", kind: "ios", laneId: "L1" })?.place).toBe(`machine:${OTHER_STUDIO}`);
   });
 
-  it("a picked computer that is off or gone asks for another place once, and only for the pick itself", async () => {
-    const at = setUp();
-    void at.use("main", `machine:${STUDIO}`);
-    await (await at.card()).answer(pick(`machine:${STUDIO}`, "lane"));
-    at.state.studioOn = false;
-    const failed = { kind: "ios" as const, chatSessionId: "main", laneId: "L1" };
-    await expect(at.service.askInstead({ ...failed, target: "machine:0ther0000000000" })).resolves.toBeNull();
-    const again = at.service.askInstead({ ...failed, target: "machine:mac studio", named: "mac studio" });
-    const card = await at.card();
-    expect(readApplePlanCard(card.request)?.where?.notice).toMatch(/Mac Studio isn.t available/);
-    await card.answer(pick("cloud-iphone", "lane", true));
-    await expect(again).resolves.toMatchObject({ code: "device_pick_elsewhere" });
-    await expect(at.use("main", "cloud-iphone")).resolves.toBe("runs");
-    expect(at.cards).toHaveLength(2);
-  });
-
   it("an automation never stops to ask, and a saved always-allow counts as the yes", async () => {
     const at = setUp();
     at.automations.add("far");
-    await expect(at.use("far", "cloud-iphone")).resolves.toBe("runs");
+    await expect(at.service.host.askNow({ sessionId: "far", kind: "ios" })).resolves.toMatchObject({ state: "closed" });
+    await expect(at.use("far", "cloud-iphone")).resolves.toBe("device_pick_closed");
     await expect(at.use("main", "cloud-iphone", { alwaysAllowed: async () => true })).resolves.toBe("runs");
     expect(at.cards).toHaveLength(0);
   });
@@ -596,7 +473,9 @@ describe("the person's device pick", () => {
     at.state.rate = 9;
     await expect(at.service.host.set({ ...change, when: "next", confirmedPrice: old })).rejects.toThrow(/price .* changed/);
     await at.service.host.set({ ...change, when: "next", confirmedPrice: await shown() });
-    await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
+    await expect(at.use("main", `machine:${STUDIO}`, {
+      alwaysAllowed: async () => ({ allow: false, reason: "setting_unset" }),
+    })).resolves.toBe("runs");
     await expect(at.use("next", `machine:${STUDIO}`)).resolves.toBe("device_pick_elsewhere");
     expect(at.notes).toEqual([]);
     await at.service.host.set({ ...change, when: "now", confirmedPrice: await shown() });
@@ -758,8 +637,6 @@ describe("the person's device pick", () => {
       session: (id) => sessions[id] ?? null,
       requestChatInput: null,
       accountSettings: null,
-      accountUserId: () => null,
-      repoScope: () => null,
       selfKey: () => SELF,
       computers: async () => [],
       cloudStatus: async () => null,
@@ -1110,7 +987,7 @@ describe("the person's device pick", () => {
     });
     const healthyPeer: RawPeerMacFact = {
       machineKey: "studio", name: "Mac Studio", online: true, isCloudMac: false,
-      verifiedOwn: true, checksLoaded: true, checksAllowed: true, health: healthyHealth,
+      verifiedOwn: true, checksLoaded: true, checksAllowed: true, checksAllowedExplicit: true, health: healthyHealth,
     };
 
     const autoPlan = resolveMobilePlan({ intent: "preview", ask: true, facts: makeFacts(healthyPeer) });

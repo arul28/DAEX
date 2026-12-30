@@ -482,11 +482,11 @@ takes the lease, mirrors a folding phone's hinge, and supports Live Inspect via
 
 ## Another machine
 
-Settings › Android emulators › [Default computer](../onboarding-and-settings/README.md#default-computer)
-sets the project or account preference. Respect a closer chat or lane pick.
-For a requested trusted computer, use `daex devices use "android@Windows PC"`
-or `--machine "Windows PC"` for one command. Keep the same computer for helpers
-and later device commands. Each renderer call carries the machine pin.
+Follow the [machine choice](../sync-and-multi-device/devices-and-machines.md#where-iphone-android-and-mac-app-work-runs-the-persons-pick)
+for this job. Use `--machine "Windows PC"` to target a requested computer
+and keep the same emulator through proof and cleanup. Each renderer call
+carries the machine pin. Actions use the `android_emulator` domain and
+`actionPolicy` entries.
 
 - Remote builds sync the [lane workspace](../sync-and-multi-device/devices-and-machines.md#your-code-there),
   including unpushed edits. `status` and `devices` make no copy.

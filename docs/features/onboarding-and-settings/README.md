@@ -277,7 +277,6 @@ Renderer components are under `renderer/components/`.
 - Keyboard: `keyboard/`, `CaptureGestureSection.tsx`.
 - Simulators: `simulators/SimulatorsPage.tsx`; its two setup pages are
   `AppleDevicesSection.tsx` and `AndroidDevicesSection.tsx`.
-  See [Default computer](#default-computer) for where device work runs.
 - Appearance: `AppearanceSection.tsx`, `ThemeGallery.tsx`,
   `ThemeCustomizer.tsx`, `ThemeImportExport.tsx`,
   `AppearanceScheduleSettings.tsx`; themes in `shared/theme/` and
@@ -875,19 +874,6 @@ the account holds stays, on a DAEX Cloud pin (`useAccountProjectPage`):
   local projects. On the web, Disk space shows the notice.
 - On DAEX Web, Lanes & pull requests shows only the notice. The web's Linear
   and Jira pages show the status and dim the changes.
-
-### Default computer
-
-In Settings › Simulators, open **iPhone simulators** for **Default computer**
-and **Default computer for Mac apps**. Open **Android emulators** for Android's
-**Default computer**. **Default simulator** selects the iPhone model separately.
-
-Choose **This project** or **Everywhere**, then **Automatic** (`automatic`) to
-let DAEX choose, **Ask me** (`ask`) to request a choice, or a specific computer.
-**Same as Everywhere** removes the project override. Choosing **Automatic** for
-a project overrides an account preference. Chat and lane picks take priority.
-Only the person can change these defaults. They grant no access, approve no
-charges and never clear a refusal. See [Devices and machines](../sync-and-multi-device/devices-and-machines.md).
 
 ### Settings with no project
 

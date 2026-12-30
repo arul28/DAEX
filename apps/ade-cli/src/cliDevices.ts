@@ -38,6 +38,7 @@ import {
   cloudComputerKeysOf,
   deviceTargetFlags,
   flagNamesOutsideFreeText,
+  formatMachineChecksCell,
   formatMachinesRoster,
   isCloudRunnerSelector,
   wordIndexOutsideFreeText,
@@ -469,7 +470,10 @@ async function readRoster(options: GlobalOptions, purpose: "list" | "use"): Prom
       if (!key) return [];
       const cloud = machine.cloud === true || (cloudKeys !== null && [...cloudKeys].some((ck) => ck.toLowerCase() === key.toLowerCase()));
       // Fail closed when Cloud computer list is unavailable: never expose `checksAllowed: true`.
-      const rawChecks = typeof machine.checksAllowed === "boolean" ? machine.checksAllowed : null;
+      // Older rosters can report true for an unset preference.
+      const rawChecks = typeof machine.checksAllowed === "boolean"
+        ? machine.checksAllowed && (machine.isThisMachine === true || machine.checksAllowedExplicit === true)
+        : null;
       const checksAllowed = cloud ? false : (cloudKeys === null ? null : rawChecks);
       return [{
         key,
@@ -964,26 +968,16 @@ function formatDevicesList(value: DevicesList): string {
   );
   const peerHealthLines: string[] = [];
   const seenPeerHealth = new Set<string>();
-  for (const row of value.devices) {
-    if (row.source !== "machine" || !row.machineKey || seenPeerHealth.has(row.machineKey)) continue;
-    const entry = row as DeviceEntry;
+  for (const entry of value.devices) {
+    if (entry.source !== "machine" || entry.kind === null || !entry.machineKey || seenPeerHealth.has(entry.machineKey)) continue;
     if (!entry.loadStatus && entry.checksAllowed === undefined) continue;
-    seenPeerHealth.add(row.machineKey);
+    seenPeerHealth.add(entry.machineKey);
     const loadText = entry.loadStatus
       ? (entry.loadSummary && entry.loadSummary !== entry.loadStatus ? `${entry.loadStatus} (${entry.loadSummary})` : entry.loadStatus)
       : "load unknown";
-    const checksText = entry.checksAllowed === false
-      ? "checks: ask (setting off)"
-      : entry.checksAllowed === true
-        ? (entry.loadStatus === "healthy"
-            ? "checks: auto"
-            : entry.loadStatus
-              ? "checks: ask (busy)"
-              : entry.healthStatus === "unsupported" && entry.checksAllowedExplicit === true
-                ? "checks: auto (explicit)"
-                : "checks: ask (load unknown)")
-        : "checks: ask";
-    peerHealthLines.push(`${entry.machine}: ${loadText} · ${checksText}`);
+    // Offline peers have a single unread row (kind === null).
+    const checks = formatMachineChecksCell({ ...entry, online: true });
+    peerHealthLines.push(`${entry.machine}: ${loadText} · checks: ${checks}`);
   }
   const capabilitySection = value.machines?.length ? `\n\n${formatMachineCapabilitiesSection(value.machines)}` : "";
   const footer = [
@@ -1078,7 +1072,7 @@ function choiceChat(): { chat: string } | { refusal: string } {
 async function useDevice(
   options: GlobalOptions,
   typed: string,
-  cloudOpts: { os?: string | null; size?: string | null } = {},
+  cloudOpts: { os?: string | null; size?: string | null; retry?: boolean } = {},
 ): Promise<{ value: JsonObject; text: string }> {
   const owner = choiceChat();
   if ("refusal" in owner) throw new CliUsageError(owner.refusal);
@@ -1086,6 +1080,9 @@ async function useDevice(
   const parsed = parseDeviceId(typed);
   if (!parsed.ok) throw new CliUsageError(parsed.error);
   const { kind, source } = parsed.id;
+  if (cloudOpts.retry && (source.kind !== "machine" || (kind !== "ios" && kind !== "android"))) {
+    throw new CliUsageError("--retry needs the current personal computer for ios or android.");
+  }
   if (source.kind !== "cloud" && (cloudOpts.os != null || cloudOpts.size != null)) {
     throw new CliUsageError("--os and --size apply only to daex devices use <kind>@cloud.");
   }
@@ -1147,8 +1144,10 @@ async function useDevice(
   if (target && !deviceKindRunsOnPlatform(kind, target.platform)) {
     throw new CliUsageError(`${target.name} can't run an ${DEVICE_KIND_NOUN[kind]}: they run on a Mac. daex devices --kind ${kind} --text lists the ones you can use.`);
   }
+  if (cloudOpts.retry && !target) throw new CliUsageError("--retry needs the current personal peer.");
   const sources = await chatDeviceAction(single, "setDeviceSource", {
     kind,
+    ...(cloudOpts.retry ? { retry: true } : {}),
     source: target ? { kind: "machine", machineKey: target.key, machineName: target.name } : { kind: "here" },
   });
   const command = DEVICE_KIND_COMMAND[kind];
@@ -1201,14 +1200,15 @@ export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: st
     throw new CliUsageError("daex devices already lists every machine; leave out --machine.");
   }
   // Global flags are already out of the command here.
-  const { sub, first, rest, kind, os, size, why, change, recommend, otherFlags } = devicesSubcommand(parsed.command.slice(1));
+  const { sub, first, rest, kind, os, size, why, change, retry, recommend, otherFlags } = devicesSubcommand(parsed.command.slice(1));
+  if (retry && sub !== "use") throw new CliUsageError("--retry applies only to daex devices use.");
   if (otherFlags.length) throw new CliUsageError(`daex devices does not take ${otherFlags[0]}. daex devices --help shows its options.`);
   const print = (value: unknown, text: string) => (options.text ? `${text.endsWith("\n") ? text : `${text}\n`}` : formatOutput(value, options, undefined));
   // Before any command runs: `use` changes the chat's choice.
   if (sub !== "ask" && (change || why != null || recommend != null)) throw new CliUsageError("--change, --why and --recommend apply only to daex devices ask <kind>.");
   if (sub === "use") {
     if (kind) throw new CliUsageError("daex devices use takes one device id, e.g. daex devices use android@here.");
-    const result = await useDevice(options, rest.join(" "), { os, size });
+    const result = await useDevice(options, rest.join(" "), { os, size, retry });
     return { output: print(result.value, result.text), exitCode: 0 };
   }
   if (sub === "ask") {

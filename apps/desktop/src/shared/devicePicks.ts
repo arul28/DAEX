@@ -16,13 +16,7 @@ import { BRAND } from "./brand";
 export const DEVICE_PICK_KINDS = ["ios", "android", "mac"] as const;
 export type DevicePickKind = (typeof DEVICE_PICK_KINDS)[number];
 
-/** The same person-only key under "all" and the repository's account scope. */
 export function devicePickSettingKey(kind: DevicePickKind): string {
-  return `device-pick.${kind}`;
-}
-
-/** Older clients cached this Everywhere key locally. The relay does not accept colons. */
-export function legacyDevicePickSettingKey(kind: DevicePickKind): string {
   return `device-pick:${kind}`;
 }
 
@@ -74,10 +68,9 @@ export const DEVICE_PICK_SCOPE_LINE: Readonly<Record<DevicePickScope, string>> =
   everywhere: "your pick everywhere",
 };
 
-/** Testing a Mac app is usually a one-off, so its pick stays in the chat unless the person says more. */
-export function defaultDevicePickScope(kind: DevicePickKind, hasLane: boolean): DevicePickScope {
-  if (kind === "mac") return "chat";
-  return hasLane ? "lane" : "project";
+/** A routine approval belongs to the conversation that asked for it. */
+export function defaultDevicePickScope(): DevicePickScope {
+  return "chat";
 }
 
 /**
@@ -85,7 +78,6 @@ export function defaultDevicePickScope(kind: DevicePickKind, hasLane: boolean): 
  * `here` (the computer this chat runs on), `machine:<key>` (another of the
  * person's computers), `cloud-iphone`, `cloud-mac` and `cloud-linux` (this
  * chat's own borrowed cloud computer), and `expo-go-phone`.
- * The saved modes `automatic` and `ask` stay distinct from concrete places.
  */
 export type DevicePlaceId = string;
 export const DEVICE_PLACE_HERE = "here";
@@ -120,7 +112,6 @@ export function normalizeDevicePlace(raw: string | null | undefined, selfKey: st
   const value = raw?.trim() ?? "";
   if (!value) return null;
   const lower = value.toLowerCase();
-  if (lower === "automatic" || lower === "ask") return lower;
   if (["here", "local", "local-mac", "ios@here", "android@here"].includes(lower)) return DEVICE_PLACE_HERE;
   if (["cloud", "ios@cloud", DEVICE_PLACE_CLOUD_IPHONE].includes(lower)) return DEVICE_PLACE_CLOUD_IPHONE;
   if (lower === DEVICE_PLACE_CLOUD_MAC || lower === DEVICE_PLACE_CLOUD_LINUX || lower === DEVICE_PLACE_EXPO_GO) return lower;
@@ -142,11 +133,17 @@ export type DevicePick = {
   label: string;
   /** What the person agreed to pay (`applePlanPriceKey`), for a paid place. */
   price?: string | null;
+  /** Chat card answers permit checks on these personal hosts, without pinning future jobs. */
+  chatPeers?: { place: string; label: string; at: string }[];
   /** ISO time of the pick. */
   at: string;
 };
 
-export type ResolvedDevicePick = DevicePick & { scope: DevicePickScope };
+export type ResolvedDevicePick = DevicePick & {
+  scope: DevicePickScope;
+  /** Computed when reading a grant for its original kind. Never persisted. */
+  currentAnswer?: boolean;
+};
 
 export function readDevicePick(value: unknown): DevicePick | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -170,7 +167,18 @@ export function normalizeChatDevicePicks(value: unknown): ChatDevicePicks | unde
   for (const [kind, entry] of Object.entries(value as Record<string, unknown>)) {
     if (!isDevicePickKind(kind)) continue;
     const pick = readDevicePick(entry);
-    if (pick) out[kind] = pick;
+    if (!pick) continue;
+    const peers = (entry as DevicePick).chatPeers;
+    if (Array.isArray(peers) && kind !== "mac") {
+      pick.chatPeers = [];
+      for (const item of peers.slice(-32)) {
+        const peer = readDevicePick(item);
+        if (peer && !peer.price && placeMachineKey(peer.place) && Date.parse(peer.at) > 0) {
+          pick.chatPeers.push({ place: peer.place, label: peer.label, at: peer.at });
+        }
+      }
+    }
+    out[kind] = pick;
   }
   return Object.keys(out).length ? out : undefined;
 }

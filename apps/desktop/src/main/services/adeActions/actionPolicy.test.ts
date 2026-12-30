@@ -14,7 +14,6 @@ import {
   userSettingWrite,
 } from "./actionPolicy";
 import { machineChecksSettingKey } from "../../../shared/machineChecksTrust";
-import { DEVICE_PICK_KINDS, devicePickSettingKey, legacyDevicePickSettingKey } from "../../../shared/devicePicks";
 import { accountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import { settingsEntryById } from "../../../shared/settingsManifest";
 import type { AdeActionDomain } from "./domains";
@@ -779,19 +778,6 @@ describe("CTO domain coverage over the ADE action bus", () => {
     // The whole point of `allExcept`: no edit to this file is needed for a new
     // method to be closed, and no edit to another one can silently open it.
     expect(isCtoOnlyAdeAction("cto_memory", "someMethodAddedLater")).toBe(true);
-  });
-
-  it("keeps device defaults person-only on both account scopes and never replays a lost edit", () => {
-    expect(isReplaySafeAdeAction("chat", "setDeviceDefault")).toBe(false);
-    for (const kind of DEVICE_PICK_KINDS) {
-      const key = devicePickSettingKey(kind);
-      expect(key).toMatch(/^[A-Za-z0-9._-]+$/);
-      for (const action of ["set", "remove"]) {
-        for (const [scope, name] of [["repo:github.com/team/app", key], ["all", key], ["all", legacyDevicePickSettingKey(kind)]]) {
-          expect(personOnlyAccountSettingRefusal("account_settings", action, [scope, name])).toMatchObject({ kind: "policy" });
-        }
-      }
-    }
   });
 
   it("blocks agents and scouts from mutating machine.checks-allowed.* account settings", () => {

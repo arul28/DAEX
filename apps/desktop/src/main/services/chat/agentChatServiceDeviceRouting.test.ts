@@ -3,7 +3,6 @@ import { createService } from "./agentChatService.testHarness";
 import { createDevicePicks } from "../devicePicks/devicePickRuntime";
 
 const studio = { kind: "machine" as const, machineKey: "a".repeat(32), machineName: "Studio" };
-const ask = { place: "ask", label: "Ask me", at: new Date(0).toISOString() };
 
 async function conversation() {
   const first = createService();
@@ -13,7 +12,7 @@ async function conversation() {
   const bind = (chats: typeof first.service) => createDevicePicks({
     projectId: "device-restart", db: null, chats, requestChatInput: null,
     session: (id) => ({ toolType: "codex-chat", laneId: "lane-1", orchestrationParentSessionId: id === helper ? main : null }),
-    accountSettings: null, accountUserId: () => null, repoScope: () => null, selfKey: () => null,
+    accountSettings: null, selfKey: () => null,
     computers: async () => [], cloudStatus: async () => null, ownCloud: async () => ({ linux: null, mac: null }),
     androidHere: async () => null, iphonePlaces: async () => [], analytics: null, warn: () => {},
   });
@@ -43,15 +42,10 @@ it("rejects conflicting helper switches without storing a hidden fallback", asyn
   expect(chats.getDeviceSources({ sessionId: helper }).sources.ios).toBeUndefined();
 });
 
-it("masks inherited and personal routes under Ask me while leaving ordinary app work alone", async () => {
-  const { main, helper, chats } = await conversation();
-  for (const kind of ["ios", "android"] as const) {
-    await chats.setDeviceSource({ sessionId: main, kind, source: studio });
-    chats.setChatDevicePick(main, kind, ask);
-    await expect(chats.setDeviceSource({ sessionId: helper, kind, source: studio })).rejects.toThrow(/Ask me/);
-  }
-  for (const kind of ["app", "screen"] as const) await chats.setDeviceSource({ sessionId: helper, kind, source: studio });
-  chats.setChatDevicePick(main, "mac", ask);
-  expect(chats.getDeviceSources({ sessionId: helper, kind: "mac" }).sources).toEqual({});
-  expect(chats.getDeviceSources({ sessionId: helper }).sources).toMatchObject({ app: studio, screen: studio });
+it("keeps agent-selected routes separate from permission across restarts", async () => {
+  const { main, helper, chats, restart } = await conversation();
+  await chats.setDeviceSource({ sessionId: main, kind: "ios", source: studio });
+  const after = restart();
+  expect(after.chats.getDeviceSources({ sessionId: helper }).sources.ios).toMatchObject(studio);
+  expect(after.picks.approvedPeers({ chatSessionId: helper, laneId: "lane-1", kind: "ios" })).toEqual([]);
 });

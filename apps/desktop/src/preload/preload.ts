@@ -64,7 +64,6 @@ import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from
 import type { LaneComputer, LaneFollowResult, LaneMovedEvent } from "../shared/laneComputer";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
 import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../shared/devicePicks";
-import type { DeviceDefaultSetArgs, DeviceDefaultsPanel } from "../shared/deviceDefaults";
 import type {
   LaneShareAcceptResult,
   LaneShareApproveResult,
@@ -6851,19 +6850,6 @@ function bindEvent<Payload>(channel: string) {
   };
 }
 
-const deviceDefaults = {
-  async getDeviceDefaults(args: { kind: DevicePickKind }, pin?: OpenProjectBinding | null): Promise<DeviceDefaultsPanel> {
-    const answer = await callPinnedOrBoundRuntimeActionIfBound<DeviceDefaultsPanel>(pin, "chat", "getDeviceDefaults", { args });
-    if (!answer.handled) throw new Error("Open a project to read device defaults.");
-    return answer.result;
-  },
-  async setDeviceDefault(args: DeviceDefaultSetArgs, pin?: OpenProjectBinding | null): Promise<DeviceDefaultsPanel> {
-    const answer = await callPinnedOrBoundRuntimeActionIfBound<DeviceDefaultsPanel>(pin, "chat", "setDeviceDefault", { args });
-    if (!answer.handled) throw new Error("Open a project to save a device default.");
-    return answer.result;
-  },
-};
-
 // The bridge object is checked against the declared `Window["ade"]` contract so
 // a preload signature that drifts from global.d.ts — a missing `pin` parameter,
 // most of all — is a compile error instead of a renderer that silently talks to
@@ -10459,7 +10445,6 @@ const adeBridge = {
     },
   },
   agentChat: {
-    ...deviceDefaults,
     list: async (
       args: AgentChatListArgs = {},
       pin?: OpenProjectBinding | null,

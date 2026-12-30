@@ -224,21 +224,14 @@ Classify affected behavior across **Windows**, **macOS**, **Linux/headless**,
 not applicable with a concrete reason; do not use one desktop run as proof for
 the matrix.
 
-**Another machine before "unverified".** This machine's OS is not a reason to
-leave a host unproven. Before you record a host as unverified, external proof
-or waiting on the owner, list the account's machines and devices (`daex
-machines list --projects --capabilities --text`, `daex devices --text`). On a
-`healthy` own computer that has this project and `checks: auto`, run a normal
-`--machine` shell check directly and say what ran where; ask first (`daex chat
-ask`, naming the machine and why) only when a shell check hits a
-`busy`/low-resource machine, `checks: ask`, `--clone`, heavy work, or opens
-windows there (skills **daex-cli-control-plane**, **daex-computer-use**).
-For device checks, honor a named trusted computer (`daex devices use
-"ios@Mac Studio"` or `--machine` for one action). Reuse valid picks for
-retries and helpers. Let DAEX handle Ask me, ambiguity and approvals.
-On `device_pick_cooling` or `answerWait.state = cooling`, tell them once
-you'll wait and continue other work until DAEX wakes the chat. Leave for the
-person only what needs their hands (a keypress no DAEX surface can make, such
+**Another machine before "unverified".** When a check cannot run here,
+inspect `daex machines list --projects --capabilities --text` and
+`daex devices --text`. Follow **daex-computer-use** `references/other-machines.md`.
+Within the person's limits, prefer an approved personal machine before
+separately approved DAEX Cloud. Reassess for each job and keep the active
+session on the same machine through retries and cleanup. Use `--machine`
+for routing and say what ran where. Explain any missing permission before
+asking. Leave for the person only what needs their hands (a keypress no DAEX surface can make, such
 as a global shortcut on a Mac; a permission or password prompt; a clean-host
 install), as a short concrete list. The evidence rules below apply to that run
 unchanged.
@@ -603,8 +596,8 @@ Step 5: Validate what you touched (REQUIRED whenever `apps/ios/` changed — Git
   identified, run the full `ADETests` target and note any uncovered area in the
   report.
 - On Windows or Linux, follow **Another machine before "unverified"**: use
-  `daex apple` on the selected Mac. Without a saved pick, use a trusted
-  `healthy` Mac with `checks: auto` when DAEX allows it. If no Mac is reachable,
+  `daex apple` on the selected Mac. Reuse valid chat approval for checks on
+  that personal Mac, including checks by helpers. If no permitted Mac can run it,
   report Mobile validation as `blocked — iOS changes not compiled on a Mac`,
   never PASS.
 
@@ -636,8 +629,8 @@ files and even when marked `already equal`, plus any changed iPhone or Web scree
   - **Desktop:** `daex app-control` (skill `daex-app-control`).
   - **Hosted Web:** `ade-web` + `daex-browser` (or hosted webclient via
     `daex-browser`).
-  - **Native iPhone:** `daex apple` on the lane's simulator (skill `daex-apple`;
-    keep the saved Mac and wait on load instead of re-asking).
+  - **Native iPhone:** `daex apple` on the lane's simulator (skill `daex-apple`,
+    keep the active session and follow DAEX’s wait instruction on load).
 - Attach every capture to the proof drawer (`daex proof attach` or surface
   `proof` command), inspect each image (`daex proof review`), and fix what is
   wrong before attaching final proof.

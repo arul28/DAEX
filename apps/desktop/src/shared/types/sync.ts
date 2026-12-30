@@ -3684,8 +3684,6 @@ export type SyncRemoteCommandAction =
   | "chat.setDeviceSource"
   | "chat.getDevicePick"
   | "chat.setDevicePick"
-  | "chat.getDeviceDefaults"
-  | "chat.setDeviceDefault"
   | "chat.handoff"
   | "chat.startSideChat"
   | "chat.endSideChat"

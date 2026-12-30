@@ -7,7 +7,7 @@ description: "Android app emulator (`daex android`): find/create lane emulator, 
 
 Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`, no `--socket`) on this lane's device only. Never run raw `emulator`, `avdmanager`, `adb kill-server`, `adb emu kill`, or `adb reboot` (read-only `adb -s <serial>` is fine). Never restart adb, accept SDK licences, delete files/caches for disk space, force disk checks, or create a cloud computer. Ask the user to resolve unauthorized devices or before `start --force`.
 
-**Where it runs** — “Run Android on my Windows PC” means `daex devices use "android@Windows PC"` for a unique trusted match, or `--machine "Windows PC"` for one command. Reuse valid picks across builds, tests and helpers. Let DAEX ask once for ambiguity, Ask me or required approval. Continue other work while pending. Closing keeps an existing valid choice. After No, wait for a retry or new choice through DAEX. On `device_pick_cooling`, tell them once you'll wait and resume there when DAEX wakes the chat. If the computer can't do the job, use `daex devices ask android --change --why "<reason>"`. Never switch just because it's busy.
+Follow **daex-computer-use** `references/other-machines.md` when choosing a machine. Route a requested personal computer with `--machine "Windows PC"` and stay with that emulator through proof and cleanup. On `device_pick_cooling`, explain the wait once and continue other work until DAEX wakes the chat.
 
 ## Golden Loop
 1. **Check & boot** (`status` → missing SDK: report `sdk status`; `none`: `device-create --profile medium_phone` or `device-attach`; `off`: `start`; then `launch --gradle` or `install --apk`).

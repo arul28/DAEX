@@ -15,7 +15,6 @@ import {
 import { BRAND } from "../../../../shared/brand";
 import { THIS_MACHINE_ID } from "../../../../shared/machineIdentity";
 import { formatBytes } from "../../../lib/format";
-import { isWebClientMode } from "../../../lib/webClientMode";
 import { publicAssetUrl } from "../../../lib/publicAssetUrl";
 import { useAppStore } from "../../../state/appStore";
 import { useAndroidMachinePreferences } from "../../android/useAndroidMachinePreferences";
@@ -165,7 +164,6 @@ export function SimulatorsPage() {
   const scope = useSettingsMachineScope();
   const { openMachine, openTab } = useSettingsMachines();
   const here = scope.isThisMachine;
-  const web = isWebClientMode();
 
   const apple = useAppStore((s) => s.appleDevice);
   const setApple = useAppStore((s) => s.setAppleDevicePreferences);
@@ -305,14 +303,14 @@ export function SimulatorsPage() {
       <SettingsMore title={here ? "Installed on this computer" : `Installed on ${scope.machineName}`}>
         <ModernRow
           title="Xcode and iPhone simulators"
-          hint="The default computer and simulator, the Xcode it uses, your simulators, iOS versions, build data, and how much space they take."
+          hint="The Xcode it uses, the default simulator, your simulators, iOS versions, build data, and how much space they take."
           control={<OpenButton label="Open Xcode and iPhone simulators" onClick={openPage("apple")} />}
         />
         {showsAndroidTools ? (
           <ModernRow
-            title={web ? "Android emulators" : "Android SDK and emulators"}
-            hint={web ? "The default computer for Android work." : "The default computer, the Android SDK, what an emulator still needs, and your Android phones."}
-            control={<OpenButton label={web ? "Open Android emulators" : "Open Android SDK and emulators"} onClick={openPage("android")} />}
+            title="Android SDK and emulators"
+            hint="The Android SDK, what an emulator still needs, and your Android phones."
+            control={<OpenButton label="Open Android SDK and emulators" onClick={openPage("android")} />}
           />
         ) : null}
       </SettingsMore>

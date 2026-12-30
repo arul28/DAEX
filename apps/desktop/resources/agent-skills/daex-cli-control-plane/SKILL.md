@@ -27,34 +27,30 @@ to inspect or control an existing DAEX-owned terminal session.
 
 ## Wrong operating system or missing hardware?
 
-When a check needs a system or hardware this machine does not have (Mac
-window behaviour from Windows, a Windows installer from a Mac, an iPhone build
-with no Mac), do not stop at "cannot be verified from here". Look first:
+For each job, honor the person's machine limits and prefer this computer
+when safe and capable. If it lacks the OS, hardware or capacity, check
+available machines before calling the work blocked.
 
 ```bash
 daex machines list --projects --capabilities --text  # online machines, live load, checks policy, projects & capabilities
 daex devices --text                                  # simulators, emulators, screens, live load & per-machine capabilities
 ```
 
-Run a normal check on a healthy computer the person owns that has this project
-(`daex shell start --machine "<name>"` syncs unpushed commits, dirty edits, and
-files created on the runner automatically in both directions).
-Say what ran where. For shell checks, ask first and explain why if it is busy,
-low on memory or battery, has `checks: ask`, needs `--clone`, or the work is
-heavy or opens windows. See `references/machines.md`.
+Prefer an approved personal computer before separately approved DAEX Cloud
+(**daex-cloud**). Use `--machine "<name>"` for explicit routing. A normal
+check on a healthy personal machine with this project and `checks: auto`
+can proceed. A valid chat approval for checks on a personal Mac extends to
+later checks there by this chat and its helpers. Reassess between jobs
+and keep the active session on its machine.
+`daex shell start --machine "<name>"` syncs unpushed edits both ways.
+Say what ran where. See `references/machines.md`.
 
-For iPhone, Android and Mac apps, follow the person's explicit choice.
-“Try the simulator on my Mac Studio” means `daex devices use "ios@Mac Studio"`
-when that uniquely identifies a trusted Mac, or `--machine "Mac Studio"` for
-one action. Reuse valid choices across commands and helpers. Let DAEX ask
-once for ambiguity, Ask me or required approval. Closing grants nothing.
-After No wait for an explicit retry or new choice. On `device_pick_cooling`
-or `answerWait.state = cooling`, tell them once you'll wait, continue other
-work and resume there when DAEX wakes the chat. Don't poll or switch on
-your own. See **daex-computer-use** `references/other-machines.md`.
-
-None fits: the lists end with what this account can run on DAEX Cloud. Read
-**daex-cloud**. DAEX's card asks about credits, so don't ask in chat.
+Explain what requires permission before asking, such as competing builds,
+low battery, a missing checkout, a visible window or `checks: ask` without
+a covering approval. Never infer sensitive access or spending from a name.
+If the only allowed machine is unavailable, report why without a card.
+See **daex-computer-use** `references/other-machines.md` for decisions,
+waits and cleanup.
 
 ## Detail files
 
@@ -320,19 +316,12 @@ or PR, or edits that collide. Put small parts together before you add lanes.
 Agents in one lane share its Apple device: let one agent drive it and hand that
 agent the device work (see daex-apple).
 
-**Where a new lane goes.** Where the user said. Else to the cheapest place that
-fits, also when you run on DAEX Cloud. Before you make one, run
-`daex machines list --projects --text`: each computer's system, load and projects.
-
-1. **The user's own computers**, this one included: they cost nothing, and one
-   can hold several lanes. One fits when it is online, has the project and the
-   right system, is not busy or low on memory, and will stay on for the work
-   (not a laptop on a low battery). No load shown means unknown: prefer an
-   online one that shows it; if none does, take one that is online. When `checks`
-   says `ask`, or the project needs `--clone`, ask the user once first.
-2. **DAEX Cloud**, when none of them fits, at the smallest size that does
-   (**daex-cloud**). DAEX's card asks the user, so don't ask in chat. A cloud
-   computer holds one lane: a second never goes on the one you run on.
+**Where a new lane goes.** Apply the same machine limits. Check the project,
+system and capacity with `daex machines list --projects --text`. Prefer this
+computer if suitable, then another approved personal computer that can stay
+online for the work. Explain any need to clone or request access first.
+For separately approved DAEX Cloud work choose the smallest size that fits
+(**daex-cloud**). Each cloud lane needs its own computer.
 
 ```bash
 daex new chat --machine "Mac mini" --lane auto --lane-name fix-login --provider <p> --model <id> --prompt "<task>"   # no --machine: this computer

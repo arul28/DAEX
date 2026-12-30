@@ -7,18 +7,15 @@ description: "Expo/React Native: create Expo or SwiftUI app offline in milliseco
 
 DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
-**Did the person already agree to a way to get builds?** Use it again with no
-plan, card or question. An install link: `daex apple share --dry-run`, then
+**Did the person already agree to a way to get builds?** Reuse it
+within existing permissions. An install link: `daex apple share --dry-run`, then
 `daex apple share` (**daex-apple**, "How the person gets a build"). Only
 TestFlight always needs `plan ship --ask` and their Send for each upload.
 
-For simulator work, follow **daex-apple**. “Preview on my Mac Studio” means
-`daex devices use "ios@Mac Studio"` for a unique trusted match or
-`--machine "Mac Studio"` for one action. Inspect `daex expo plan preview --text`
-from the app folder. Reuse valid choices across commands and helpers. Keep
-the returned machine, lane and path. Add `--ask` only for a needed decision
-or approval. On exit 3 follow the command's instructions. Use Jest or Vitest
-for Expo tests.
+For simulator work, follow **daex-apple**. Inspect `daex expo plan preview --text`
+from the app folder. Route with `--machine` and keep Metro and the simulator
+together through retries and proof. Preserve the returned lane and path.
+On exit 3 follow the plan's instructions. Use Jest or Vitest for Expo tests.
 
 For "send it to a friend", the install link (AppDrop) works for anyone with an
 iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
@@ -110,8 +107,8 @@ adding `--phone` when the person only might want it on their phone.
 
 ## Preview on the DAEX Cloud iPhone or another Mac
 
-Keep the chosen computer. A request for a specific computer doesn't approve
-a new charge. Let DAEX collect any required consent.
+Follow **daex-computer-use** `references/other-machines.md` for machine
+choice and **daex-cloud** for separate Cloud approval.
 
 - **DAEX Cloud iPhone:** `daex expo preview --machine cloud --text` gives Fast
   Refresh over a tunnel on both kinds of phone. It opens Expo Go, or for custom
@@ -121,8 +118,9 @@ a new charge. Let DAEX collect any required consent.
   build runner. An app with a committed `ios/` must have it: run `npx expo install
   expo-dev-client`, or use the Release launch below. Install dependencies
   locally first. Omit Mac-only `--install` on cloud. Check `daex expo status
-  --machine cloud`, close with `daex expo stop --machine cloud`, and stop the
-  phone with `daex apple stop --machine cloud` when done. For the Release app with
+  --machine cloud`, stop your own unused preview with `daex expo stop --machine cloud`,
+  and stop the phone with `daex apple stop --machine cloud` only if you
+  started it and nobody else needs it. For the Release app with
   no dev server, run `daex apple launch --machine cloud --configuration Release`
   (the build uses credits, then the phone does). See **daex-apple**
   (`references/cloud-iphone.md`).
