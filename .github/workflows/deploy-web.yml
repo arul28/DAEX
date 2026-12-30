@@ -295,8 +295,14 @@ jobs:
           exit 1
 
   webclient:
-    needs: changes
-    if: needs.changes.outputs.webclient == 'true' || github.event_name == 'workflow_dispatch'
+    # The client reads connection preferences and retained CLI launches from
+    # the directory. Don't publish it ahead of a required directory update.
+    needs: [changes, account-directory]
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' &&
+          (needs.changes.outputs.webclient == 'true' || github.event_name == 'workflow_dispatch') &&
+          (needs.account-directory.result == 'success' ||
+           (needs.changes.outputs.account-directory == 'false' && github.event_name != 'workflow_dispatch')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
