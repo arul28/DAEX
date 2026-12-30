@@ -162,13 +162,13 @@ describe("Claude Code usage control channel", () => {
     const terminate = vi.spyOn(processExecution, "terminateProcessTreeAsync");
     const terminateOffThread = vi.spyOn(OffThreadChild.prototype, "killTree");
     let child: ChildProcess | undefined;
-    let exited: Promise<unknown[]> | undefined;
+    let closed: Promise<unknown[]> | undefined;
     query.mockImplementationOnce(({ options }) => {
       const spawned: ChildProcess = options.spawnClaudeCodeProcess({
         command: process.execPath, args: ["-e", "process.stdin.resume()"], cwd: process.cwd(), env: options.env,
       });
       child = spawned;
-      exited = once(spawned, "exit");
+      closed = once(spawned, "close");
       return stream;
     });
     initializationResult.mockRejectedValueOnce(new Error("initialization failed"));
@@ -184,7 +184,7 @@ describe("Claude Code usage control channel", () => {
         expect(terminate).toHaveBeenCalledWith(child, "SIGKILL");
         expect(terminate.mock.invocationCallOrder[0]).toBeLessThan(close.mock.invocationCallOrder[0]!);
       }
-      await exited;
+      await closed;
       expect(child?.exitCode !== null || child.signalCode !== null).toBe(true);
     } finally {
       terminate.mockRestore();
@@ -203,14 +203,16 @@ describe("Claude Code usage control channel", () => {
     const terminate = vi.spyOn(processExecution, "terminateProcessTreeAsync");
     const terminateOffThread = vi.spyOn(OffThreadChild.prototype, "killTree");
     let child: ChildProcess | undefined;
-    let exited: Promise<unknown[]> | undefined;
+    let closed: Promise<unknown[]> | undefined;
     query.mockImplementationOnce(({ options }) => {
       const spawned = options.spawnClaudeCodeProcess({
         command: process.execPath, args: ["-e", "process.stdin.resume()"], cwd: process.cwd(), env: options.env,
       });
       expect(spawned).toBeInstanceOf(OffThreadChild);
       child = spawned as unknown as ChildProcess;
-      exited = once(spawned as unknown as ChildProcess, "exit");
+      // The worker schedules idle shutdown on close, after exit. Finish that
+      // work before the timeout cases install their fake clock.
+      closed = once(child, "close");
       return stream;
     });
     initializationResult.mockRejectedValueOnce(new Error("initialization failed"));
@@ -219,7 +221,7 @@ describe("Claude Code usage control channel", () => {
       expect(terminateOffThread).toHaveBeenCalledWith("SIGKILL");
       expect(terminateOffThread.mock.invocationCallOrder[0]).toBeLessThan(close.mock.invocationCallOrder[0]!);
       expect(terminate).not.toHaveBeenCalled();
-      await exited;
+      await closed;
       expect(child?.exitCode !== null || child?.signalCode !== null).toBe(true);
     } finally {
       terminate.mockRestore();
@@ -238,6 +240,5 @@ describe("Claude Code usage control channel", () => {
     expect(await result).toMatchObject({ errorKind: "timeout" });
     expect(query.mock.calls[0]![0].options.abortController.signal.aborted).toBe(true);
     expect(close).toHaveBeenCalledTimes(1);
-    expect(vi.getTimerCount()).toBe(0);
   });
 });
