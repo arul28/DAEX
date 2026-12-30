@@ -1136,7 +1136,8 @@ function MultiLaneRowDetails({
               })}
             </div>
           ) : null}
-          {risk.recovery !== "none" ? (
+          {risk.recovery !== "none"
+            && !(risk.recovery === "no_copy" && risk.reasons.every((reason) => reason.kind === "remote_branch")) ? (
             <div className="lane-del-recovery-inline">
               {risk.recovery === "no_copy" ? (
                 <>
@@ -1790,4 +1791,155 @@ export function laneDeleteLabel(plan: LaneDeletePlan): string {
   const lanes = plan.picked.filter((row) => isLane(row));
   if (lanes.length === 1 && !hasLane(lanes[0]!)) return "Delete computer";
   return lanes.length > 1 ? `Delete ${lanes.length} lanes` : "Delete lane";
+}
+
+type BulkRemoteTarget = {
+  row: LaneDeleteRow;
+  branch: LaneDeleteBranchInfo;
+};
+
+type BulkRemoteSummary = {
+  eligible: BulkRemoteTarget[];
+  selected: BulkRemoteTarget[];
+  hostKind: "github" | "daex" | "other";
+  hostLabel: string;
+  openPrNumbers: number[];
+};
+
+/** Collects all toggleable remote branch targets across ticked, non-done rows. */
+export function summarizeBulkRemoteBranches(plan: LaneDeletePlan): BulkRemoteSummary {
+  const eligible: BulkRemoteTarget[] = [];
+  const selected: BulkRemoteTarget[] = [];
+  const hostKinds = new Set<"github" | "daex" | "other">();
+  const openPrSet = new Set<number>();
+
+  for (const row of plan.rows) {
+    if (!row.ticked || row.target.leadDetails?.done) continue;
+    const isCloud = row.target.place.kind === "cloud" || row.target.place.kind === "gone";
+    if (row.target.place.kind !== "local" && !isCloud) continue;
+    const remoteMeta = remoteDeleteMeta(row);
+    if (remoteMeta.isLocalOnly) continue;
+    const branches = effectiveBranchesForRow(row);
+    for (const branch of branches) {
+      if (branch.isProtected || branch.otherLaneNames.length > 0 || branch.otherLanesUnchecked) continue;
+      const available = branch.isLaneBranch
+        ? row.choices.githubBranch.fixed == null && (isCloud ? branch.existsRemote !== false : branch.existsRemote === true)
+        : branch.existsRemote === true;
+      if (!available) continue;
+      const entry: BulkRemoteTarget = { row, branch };
+      eligible.push(entry);
+      if (isBranchSelected(row, plan, branch, "remote")) {
+        selected.push(entry);
+      }
+      if (remoteMeta.isGithub) hostKinds.add("github");
+      else if (row.work?.remoteHostKind === "daex") hostKinds.add("daex");
+      else hostKinds.add("other");
+      if (branch.isLaneBranch) {
+        for (const pr of row.openPrs) openPrSet.add(pr.githubPrNumber);
+      }
+    }
+  }
+
+  const hostKind: BulkRemoteSummary["hostKind"] = hostKinds.size === 1
+    ? [...hostKinds][0]!
+    : hostKinds.size === 0
+      ? "github"
+      : "other";
+  const hostLabel = hostKind === "github" ? "GitHub" : hostKind === "daex" ? BRAND.NAME : "remote";
+  return {
+    eligible,
+    selected,
+    hostKind,
+    hostLabel,
+    openPrNumbers: [...openPrSet].sort((a, b) => a - b),
+  };
+}
+
+/** Human-readable fragment for footer summaries, e.g. "18 GitHub branches", or null when none selected. */
+export function formatSelectedRemoteBranchesSummary(plan: LaneDeletePlan): string | null {
+  const { selected, hostKind, hostLabel } = summarizeBulkRemoteBranches(plan);
+  if (selected.length === 0) return null;
+  const noun = selected.length === 1 ? "branch" : "branches";
+  return hostKind === "other"
+    ? `${selected.length} remote ${noun}`
+    : `${selected.length} ${hostLabel} ${noun}`;
+}
+
+/** Pinned bulk remote-branch toggle strip rendered directly above the dialog footer. */
+export function LaneDeleteBulkRemoteBar({
+  plan,
+  disabled = false,
+}: {
+  plan: LaneDeletePlan;
+  disabled?: boolean;
+}) {
+  const { eligible, selected, hostKind, hostLabel, openPrNumbers } = summarizeBulkRemoteBranches(plan);
+  if (eligible.length === 0) return null;
+
+  const allSelected = selected.length === eligible.length;
+  const someSelected = selected.length > 0;
+  const indeterminate = someSelected && !allSelected;
+
+  const handleToggle = (next: boolean) => {
+    plan.setChoice("githubBranch", next);
+    if (next) {
+      // Keep lane branches that are shared with another lane or unverified off when bulk-enabling.
+      for (const row of plan.rows) {
+        if (!row.ticked || row.target.leadDetails?.done) continue;
+        const primary = effectiveBranchesForRow(row).find((b) => b.isLaneBranch);
+        if (primary && (primary.otherLaneNames.length > 0 || primary.otherLanesUnchecked)) {
+          plan.setChoice("githubBranch", false, row.target.key);
+        }
+      }
+    }
+    for (const { row, branch } of eligible) {
+      if (!branch.isLaneBranch) {
+        plan.setExtraBranch(row.target.key, branch.name, "remote", next);
+      }
+    }
+  };
+
+  const labelText = hostKind === "other"
+    ? (eligible.length === 1 ? "Delete remote branch" : "Delete remote branches")
+    : eligible.length === 1
+      ? `Delete branch on ${hostLabel}`
+      : `Delete branches on ${hostLabel}`;
+
+  const countText = someSelected
+    ? `${selected.length} of ${eligible.length}`
+    : `${eligible.length} eligible`;
+
+  const prWarning = openPrNumbers.length === 1
+    ? `Closes PR #${openPrNumbers[0]}`
+    : openPrNumbers.length > 1
+      ? `Closes ${openPrNumbers.length} open PRs`
+      : null;
+
+  return (
+    <div
+      className="lane-del-bulk-remote"
+      data-selected={someSelected ? "true" : undefined}
+      data-disabled={disabled ? "true" : undefined}
+      data-testid="lane-delete-bulk-remote-bar"
+    >
+      <label className="lane-del-bulk-remote-toggle">
+        <DeleteCheck
+          checked={allSelected}
+          indeterminate={indeterminate}
+          disabled={disabled}
+          ariaLabel={`${labelText} (${countText})`}
+          onChange={handleToggle}
+        />
+        <span className="lane-del-bulk-remote-icon" data-selected={someSelected ? "true" : undefined} aria-hidden>
+          {hostKind === "github" ? <GithubLogo size={14} weight="fill" /> : <Cloud size={14} weight="duotone" />}
+        </span>
+        <span className="lane-del-bulk-remote-label">{labelText}</span>
+        <span className="lane-del-bulk-remote-count">{countText}</span>
+      </label>
+      <div className="lane-del-bulk-remote-meta">
+        {prWarning ? <span className="lane-del-pill" data-tone="warn">{prWarning}</span> : null}
+        <span className="lane-del-pill" data-tone={someSelected ? "crit" : "muted"}>Permanent</span>
+      </div>
+    </div>
+  );
 }

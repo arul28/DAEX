@@ -3,7 +3,13 @@ import type { ReactNode } from "react";
 import { useAppStoreApi } from "../../../state/appStore";
 import { useLatestCallback } from "../../../lib/stableIdentity";
 import { Dialog, openDialog } from "../../ui/dialog";
-import { LaneDeleteFooterStatus, LaneDeleteForm, laneDeleteLabel } from "./LaneDeleteForm";
+import {
+  formatSelectedRemoteBranchesSummary,
+  LaneDeleteBulkRemoteBar,
+  LaneDeleteFooterStatus,
+  LaneDeleteForm,
+  laneDeleteLabel,
+} from "./LaneDeleteForm";
 import { useLaneDelete, type LaneDeleteChoices, type LaneDeletePick, type LaneDeleteTarget } from "./laneDeletePlan";
 import {
   laneDeleteStoreInFront,
@@ -42,6 +48,12 @@ function LaneDeleteDialog({ targets, initial, note, borrowedWarning, onClose, on
 }) {
   const plan = useLaneDelete({ targets, active: true, initial });
   const only = targets.length === 1 ? targets[0]! : null;
+  const isMulti = targets.length > 1;
+  const pickedLaneCount = plan.picked.filter((row) => row.target.place.kind !== "chats").length;
+  const remoteSummary = isMulti ? formatSelectedRemoteBranchesSummary(plan) : null;
+  const multiSummary = isMulti && pickedLaneCount > 0
+    ? `Deletes ${pickedLaneCount} ${pickedLaneCount === 1 ? "lane" : "lanes"}${remoteSummary ? `, ${remoteSummary}` : ""}`
+    : null;
   return (
     <Dialog
       open
@@ -49,9 +61,10 @@ function LaneDeleteDialog({ targets, initial, note, borrowedWarning, onClose, on
       title={only ? `Delete ${only.laneName}?` : `Delete ${targets.length} lanes?`}
       icon={<Trash size={16} weight="duotone" />}
       tone="error"
-      width={targets.length > 1 ? 640 : 580}
+      width={isMulti ? 640 : 580}
       testId="lane-delete-dialog"
-      footerStart={<LaneDeleteFooterStatus plan={plan} />}
+      footerTop={isMulti ? <LaneDeleteBulkRemoteBar plan={plan} /> : undefined}
+      footerStart={<LaneDeleteFooterStatus plan={plan} summaryText={multiSummary} />}
       actions={[
         { label: laneDeleteLabel(plan), variant: "solid", disabled: plan.blocked != null, onClick: () => onConfirm(plan.picks()) },
         { label: "Cancel", variant: "secondary", onClick: onClose },

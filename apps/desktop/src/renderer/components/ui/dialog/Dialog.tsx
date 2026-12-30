@@ -125,6 +125,8 @@ export type DialogProps = {
   footer?: ReactNode;
   /** Content left of the footer actions (a hint, a checkbox). */
   footerStart?: ReactNode;
+  /** Pinned strip directly above the footer actions, outside the scrollable body. */
+  footerTop?: ReactNode;
   /** Pad the body (default true). */
   bodyPadding?: boolean;
   /** Let the body scroll when it overflows (default true). */
@@ -223,6 +225,7 @@ export function Dialog({
   actions,
   footer,
   footerStart,
+  footerTop,
   bodyPadding = true,
   scrollBody = true,
   bodyStyle,
@@ -491,6 +494,11 @@ export function Dialog({
                 }}
               >
                 {children}
+              </div>
+            ) : null}
+            {footerTop ? (
+              <div data-ph-mask="" style={{ flexShrink: 0 }}>
+                {footerTop}
               </div>
             ) : null}
             {hasFooter ? (
