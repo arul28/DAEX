@@ -149,6 +149,10 @@ struct WorkChatTranscriptGeometry: Equatable {
   let distanceFromTop: CGFloat
   let distanceFromBottom: CGFloat
   let contentFitsViewport: Bool
+  /// The height available for scrolling above the last screen, in screens.
+  /// Nil until the collection has real bounds and measured content.
+  let scrollbackScreens: CGFloat?
+  let pullingPastTop: Bool
 }
 
 // MARK: - Cell environment
@@ -441,6 +445,10 @@ final class WorkChatTranscriptScroller {
   /// outside a scroll frame (continuing an automatic history pull that landed
   /// no rows, and therefore produced no layout pass to observe).
   var currentGeometry: WorkChatTranscriptGeometry? { controller?.currentGeometry }
+
+  func requestGeometry() {
+    controller?.publishGeometry()
+  }
 
   func scrollToLatest(animated: Bool, reason: String) {
     controller?.drainPendingRows(forScroll: true)
@@ -1566,6 +1574,9 @@ final class WorkChatTranscriptController: UIViewController {
     lastChangedRowIds = Set(changedRowIds)
     schedulePremeasure()
     onRowsApplied?(nextIds.count)
+    // A prepend on a short thread need not move the offset. Give paging a
+    // post-apply measurement even when UIKit emits no scroll event.
+    publishGeometry()
   }
 
   /// Margin of rows past each visible edge that may hold a prefetched cell.

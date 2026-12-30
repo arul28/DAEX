@@ -305,6 +305,10 @@ Use `--machine <name> --project <project>` to target a specific remote checkout.
 
 A chat can be woken when a terminal prints something new instead of polling.
 
+Run quick checks directly. For a remote job, start it once and watch its terminal ID on the target machine. Wrapping the remote launch in a local command watch creates a second shell.
+
+DAEX archives an agent's `terminal watch --command` shell ten minutes after it ends, once all watches finish. The terminal ID, exit status and log remain available in Archive. This only applies to new shells started by an agent's watch. Pinned shells and shells you typed in stay out of automatic archiving. The machine-local `watched_command_cleanup` table records new launches separately from App Control's deletion policy.
+
 - `pty/terminalWatchService.ts`, `terminalWatchOutput.ts`, `shared/terminalWatch.ts`; wired in the brain's `bootstrap.ts` and desktop `main.ts`.
 - One `onData` subscription while any watch exists; per chunk it only appends.
 - Wakes after 3 s of quiet (20 s max). Pure paint, no `match`, or a repeat excerpt does not wake. Excerpt ~4 KB; ≤ 64 KB kept between wakes.

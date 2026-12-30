@@ -936,7 +936,7 @@ actor ChatThreadEngine {
       isStreaming: isStreaming
     )
     let windowStart = presentationWindowStart()
-    var next = makeWorkTimelinePresentation(
+    let next = makeWorkTimelinePresentation(
       timeline: presented,
       visibleCount: visibleTimelineCount,
       assistantPreviewCache: assistantPreviewCache,
@@ -944,33 +944,10 @@ actor ChatThreadEngine {
       lead: lead,
       expandedTurnIds: overlays.expandedTurnIds,
       toolActivity: toolActivity,
-      windowStart: windowStart
+      windowStart: windowStart,
+      previous: presentation
     )
     visibleTimelineCount = max(visibleTimelineCount, next.visibleCount)
-    // Older history landed above the window: grow the window by what was
-    // prepended so the rows on screen stay the rows on screen.
-    let timelineDelta = next.timelineCount - presentation.timelineCount
-    if timelineDelta > 0,
-       presentation.timelineFirstId != nil,
-       presentation.timelineLastId != nil,
-       presentation.timelineLastId == next.timelineLastId,
-       presentation.timelineFirstId != next.timelineFirstId {
-      visibleTimelineCount = workTimelineVisibleCountAfterHistoryPrepend(
-        currentVisibleCount: visibleTimelineCount,
-        prependedCount: timelineDelta
-      )
-      next = makeWorkTimelinePresentation(
-        timeline: presented,
-        visibleCount: visibleTimelineCount,
-        assistantPreviewCache: assistantPreviewCache,
-        streamingAssistantMessageId: streamingAssistantMessageId,
-        lead: lead,
-        expandedTurnIds: overlays.expandedTurnIds,
-        toolActivity: toolActivity,
-        windowStart: windowStart
-      )
-      visibleTimelineCount = max(visibleTimelineCount, next.visibleCount)
-    }
     presentation = next
     let openingRowId = openingPlace?.rowId
     if !next.renderEntries.isEmpty, let place = openingPlace {

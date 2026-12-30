@@ -2377,7 +2377,7 @@ export function createSessionService({
     return true;
   };
 
-  const agentShells = createAgentShellCleanup({ db, deleteSession });
+  const agentShells = createAgentShellCleanup({ db, deleteSession, archiveSession });
 
   const settledAtMs = (sessionId: string): number | null => {
     const row = db.get<{ settledAt: string | null }>(

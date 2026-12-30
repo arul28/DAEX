@@ -73,7 +73,8 @@ export type TerminalWatchServiceDeps = {
     /** Resolves a terminal id, PTY id or a chat's active shell, and refuses chat rows. */
     readTerminal: (args: ChatTerminalReadArgs) => Promise<ChatTerminalReadResult>;
     hasLivePty: (sessionId: string) => boolean;
-    create?: (args: PtyCreateArgs) => Promise<{ ptyId: string; sessionId: string }>;
+    create?: (args: PtyCreateArgs, internal?: { watchedCommand?: boolean }) => Promise<{ ptyId: string; sessionId: string }>;
+    holdAgentShell?: (sessionId: string) => () => void;
     dispose?: (args: { ptyId: string; sessionId?: string }) => unknown;
   };
   sessionService: {
@@ -112,6 +113,7 @@ type FinalReason = Extract<TerminalWatchStopReason, "terminal_exited" | "expired
 
 type Watch = {
   id: string;
+  releaseShell?: () => void;
   chatSessionId: string;
   terminalId: string;
   terminalTitle: string;
@@ -269,6 +271,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     watch.inFlightRemotePayload = null;
     watch.inFlightPendingSnapshot = null;
     watches.delete(watch.id);
+    watch.releaseShell?.();
     publishPresence();
     const set = byTerminal.get(watch.terminalId);
     set?.delete(watch);
@@ -846,6 +849,8 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     const startedAtMs = now();
     const watch: Watch = {
       id: randomUUID(),
+      // Even after exit, delivery may be waiting for a busy chat to go idle.
+      releaseShell: deps.ptyService.holdAgentShell?.(input.terminalId),
       chatSessionId: input.chatSessionId,
       terminalId: input.terminalId,
       terminalTitle: input.title,
@@ -994,7 +999,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
             tracked: true,
             cols: 120,
             rows: 36,
-          });
+          }, { watchedCommand: args.armedBy === "agent" });
           try {
             return arm({
               chatSessionId,
@@ -1094,6 +1099,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     dispose(): void {
       disposed = true;
       for (const watch of [...watches.values()]) {
+        watch.releaseShell?.();
         clearTimer(watch, "quietTimer");
         clearTimer(watch, "maxTimer");
         clearTimer(watch, "heldTimer");

@@ -66,7 +66,10 @@ struct OlderRowsReveal {
   let firstRowId: String?
   let rowCount: Int
 
-  init(visibleCount: Int, renderEntries: [WorkTimelineRenderEntry]) {
+  let prefilling: Bool
+
+  init(visibleCount: Int, renderEntries: [WorkTimelineRenderEntry], prefilling: Bool = false) {
+    self.prefilling = prefilling
     self.visibleCount = visibleCount
     firstRowId = renderEntries.first?.id
     rowCount = renderEntries.count
@@ -583,6 +586,9 @@ private struct CloudLaneAutoConnect: View {
 /// Cap on back-to-back older pages that add no rows, so a transcript of one
 /// enormous turn cannot pull its whole history in one burst.
 let workChatOlderHistoryEmptyPageChainLimit = 8
+/// Passive reads per open, including pages that contained only background
+/// work. A reader can always ask for more, even in a very large Lead.
+let workChatHistoryPrefillLimit = 3
 
 func workChatShouldRequestOlderHistory(
   distanceFromTop: CGFloat,
@@ -1536,6 +1542,7 @@ struct WorkChatSessionView: View, Equatable {
   @State var olderHistoryLoadInFlight = false
   @State var olderHistoryLoadError: String?
   @State var olderHistoryTriggerArmed = true
+  @State var olderHistoryPrefillCount = 0
   /// Consecutive older pages that added no timeline rows (see
   /// `requestEarlierTimelineEntries`).
   @State var olderHistoryEmptyPageChain = 0
@@ -4942,7 +4949,8 @@ struct WorkChatSessionView: View, Equatable {
       distanceFromBottom: geometry.distanceFromBottom,
       contentFitsViewport: geometry.contentFitsViewport
     )
-    requestOlderHistoryIfScrolledNearTop(distanceFromTop: geometry.distanceFromTop)
+    requestOlderHistoryIfScrolledNearTop(geometry)
+    prefillShortTranscriptIfNeeded(geometry)
     if sponsoredChatShowsCards {
       sponsoredSlot.update(
         distanceFromBottom: geometry.distanceFromBottom,
@@ -5314,9 +5322,31 @@ struct WorkChatSessionView: View, Equatable {
     max(0, scrollViewportHeight - transcriptTopInset - transcriptBottomInset)
   }
 
+  /// The first slice can be hundreds of KB of tool events and a single
+  /// visible reply. Wait for measured rows, then use the normal disk-first
+  /// pager until the conversation fills the screen. In a Lead, keep another
+  /// screen and a half ready for the first swipe. A saved reading position
+  /// and a manual scroll continue to use the regular anchored paging path.
+  @MainActor
+  private func prefillShortTranscriptIfNeeded(_ geometry: WorkChatTranscriptGeometry) {
+    guard olderHistoryPrefillCount < workChatHistoryPrefillLimit,
+          isNearBottom, !geometry.pullingPastTop, !transcriptScroller.awaitsRows,
+          let screens = geometry.scrollbackScreens,
+          geometry.contentFitsViewport || (thread.overlays.summary.isLead && screens < 1.5),
+          transcriptLoadState == .idle, visibleTranscriptRowCount > 0,
+          canPageOlderHistoryNow, canRevealOrRequestOlderHistory,
+          !olderHistoryLoadInFlight, olderRevealRequested == nil,
+          olderHistoryLoadError == nil, !olderHistoryEmptyPageChainLimitReached,
+          !olderHistoryAwaitingHostSnapshot, olderHistoryTriggerArmed
+    else { return }
+    olderHistoryPrefillCount += 1
+    requestEarlierTimelineEntries(prefilling: true)
+  }
+
   /// Older-history scroll-back trigger, driven by the shared scroll sample.
   @MainActor
-  private func requestOlderHistoryIfScrolledNearTop(distanceFromTop: CGFloat) {
+  private func requestOlderHistoryIfScrolledNearTop(_ geometry: WorkChatTranscriptGeometry) {
+    let distanceFromTop = geometry.distanceFromTop
     // About one and a half screens before the top, so a fling never runs into
     // the edge of what is shown and a host page has time to arrive. It re-arms
     // the same distance further out.
@@ -5337,13 +5367,10 @@ struct WorkChatSessionView: View, Equatable {
         olderHistoryLoadError = nil
       }
     }
-    // Revealing buffered history is scroll-back, and a reader glued to the live
-    // tail is not scrolling back. Without this the first geometry frames — which
-    // report the top, and a content height that trivially "fits", because the
-    // opening pin has not landed and the transcript has one row in it — spent
-    // the whole buffered page before anything was on screen. A transcript too
-    // short to scroll continues through `continueAutomaticOlderHistoryIfNeeded`.
-    guard !isNearBottom, !transcriptScroller.awaitsRows else { return }
+    // Pulling a short conversation down leaves it at the bottom as well as
+    // the top. The reader can still page back without sending a message.
+    guard !isNearBottom || geometry.pullingPastTop, !transcriptScroller.awaitsRows,
+          canPageOlderHistoryNow, !olderHistoryAwaitingHostSnapshot else { return }
     guard workChatShouldRequestOlderHistory(
       distanceFromTop: distanceFromTop,
       triggerArmed: olderHistoryTriggerArmed,
@@ -5371,6 +5398,7 @@ struct WorkChatSessionView: View, Equatable {
           try? await Task.sleep(nanoseconds: 600_000_000)
           guard !Task.isCancelled,
                 canRequestOlderTranscriptHistory,
+                olderHistoryPrefillCount == 0,
                 !olderHistoryLoadInFlight,
                 let onLoadOlderTranscript
           else { return }
@@ -5482,6 +5510,7 @@ struct WorkChatSessionView: View, Equatable {
           olderHistoryLoadError = nil
           olderHistoryAutomaticContinuationPending = false
           olderHistoryEmptyPageChain = 0
+          olderHistoryPrefillCount = 0
           olderHistoryEmptyPageChainLimitReached = false
           olderHistoryAwaitingHostSnapshot = false
           olderHistoryTriggerArmed = true
@@ -5580,6 +5609,8 @@ struct WorkChatSessionView: View, Equatable {
     guard let frame else { return }
     if olderHistoryAwaitingHostSnapshot, frame.hostSnapshotReceived {
       olderHistoryAwaitingHostSnapshot = false
+      olderHistoryTriggerArmed = true
+      transcriptScroller.requestGeometry()
     }
     if pendingReplyJumpAwaitingHostSnapshot, frame.hostSnapshotReceived {
       pendingReplyJumpAwaitingHostSnapshot = false
@@ -5602,6 +5633,10 @@ struct WorkChatSessionView: View, Equatable {
         "hidden": hiddenTimelineCount,
         "hasMore": frame.hasOlderHistory,
       ])
+      if requested.prefilling {
+        transcriptScroller.requestGeometry()
+        return
+      }
       // Revealed rows that added nothing above (they joined a folded turn)
       // leave the reader parked at the top: continue, capped.
       if rowsAdded <= 0,
@@ -6865,7 +6900,11 @@ private struct WorkChatComposerDraftInput: View {
       // No send-mode hint under the draft: the mode lives in "Stop and send
       // settings", and the line only took room from the prompt.
       hint: nil,
-      onFold: applyFold,
+      onFold: { intent in
+        // The card's simultaneous drag also sees swipes inside the results.
+        guard !suggestionController.isVisible, suggestionController.editingSegment == nil else { return }
+        applyFold(intent)
+      },
       accessory: {
         sendFailureRow
 
@@ -6997,6 +7036,7 @@ private struct WorkChatComposerDraftInput: View {
       suggestionController.bindModels(to: next, using: syncService)
     }
     .onChange(of: laneId) { _, _ in configureSuggestionController() }
+    .onChange(of: sessionId) { _, _ in configureSuggestionController() }
     .onChange(of: chatSummary.offersSideChat) { _, _ in configureSuggestionController() }
     .workChatAttachmentPicker(
       isPresented: $presentedPicker.isPresenting(.photos),

@@ -2629,10 +2629,14 @@ struct WorkLeadTurns: Equatable {
   private(set) var liveCandidate: String?
 
   init(_ transcript: [WorkChatEnvelope], hasOlderHistory: Bool = false) {
+    self.init(sortedTranscript: sortedWorkChatEnvelopes(transcript), hasOlderHistory: hasOlderHistory)
+  }
+
+  init(sortedTranscript: [WorkChatEnvelope], hasOlderHistory: Bool) {
     var personal = Set<String>()
     var seen = Set<String>()
     var deferredActivity = Set<String>()
-    for envelope in sortedWorkChatEnvelopes(transcript) {
+    for envelope in sortedTranscript {
       let id: String?
       if case .subagentResult = envelope.event {
         id = normalizedWorkTurnId(envelope.userMessageTurnId)

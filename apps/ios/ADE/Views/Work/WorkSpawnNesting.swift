@@ -607,22 +607,25 @@ private func workAttachedShellPlacement(
     nestedChildToRootParentId: nestedChildToRootParentId,
     rosterById: rosterById
   ) else { return .topLevel }
-  guard let parent = rosterById[parentId] else {
-    // Mirror desktop's paginated Work page: a quiet shell whose owner has not
-    // loaded yet is noise, not a row. A working/asking one stays reachable.
-    if session.toolType == "shell",
-      !workIsNotDone(session, summary: chatSummaries[session.id], now: now) {
-      return .listedElsewhere
+  let parent = rosterById[parentId]
+  if session.toolType != "shell" {
+    // Attached agent CLIs keep their existing Work rows.
+    guard parent != nil else { return .topLevel }
+    if !workIsArchivedAttachedShell(session), workIsNotDone(session, summary: chatSummaries[session.id], now: now) {
+      return .topLevel
     }
-    return .topLevel
+    return .filed(parentId: parentId)
   }
-  // iPhone has no shell drawer: a live, failed or input-blocked shell keeps a
-  // row of its own so its terminal, output and actions stay reachable. Quiet
-  // shells stay filed/hidden until the chat's own surface lists them.
-  if !workIsArchivedAttachedShell(session),
-    workIsNotDone(session, summary: chatSummaries[session.id], now: now) {
-    return .topLevel
+  if workIsArchivedAttachedShell(session) { return .listedElsewhere }
+  // Chat Info lists the command history, including for a shelf Lead.
+  // Never promote a failed run just because its chat paged out.
+  let phase = workCanonicalSessionState(session: session, summary: chatSummaries[session.id], now: now).phase
+  if phase == .needsYou || session.pinned { return .topLevel }
+  guard let parent else {
+    return phase == .running || phase == .starting ? .topLevel : .listedElsewhere
   }
+  // A CLI owner has no Chat Info. Its live terminals need their own rows.
+  if !isWorkChatToolType(parent.toolType) { return .topLevel }
   return .filed(parentId: parentId)
 }
 
@@ -725,7 +728,7 @@ enum WorkNestedStatus: Int, Comparable {
   }
 }
 
-/// A chat's shell drawer: the attached shells rendered under its Work row.
+/// Attached shells grouped for Work list counts and lane ownership.
 struct WorkShellDrawer: Equatable, Identifiable {
   let children: [TerminalSessionSummary]
   let collapsedSectionId: String
@@ -738,10 +741,8 @@ struct WorkShellDrawer: Equatable, Identifiable {
   }
 }
 
-/// Attached shells without a Work-row drawer: live, failed and input-blocked
-/// ones stay top-level rows; quiet/archived ones file under a visible parent
-/// (hidden) and a quiet shell whose owner has not loaded also leaves the top
-/// level. Mirrors desktop `buildWorkNesting`.
+/// The Work list groups by visible root. Chat Info uses the direct owner
+/// instead, so a nested chat's commands stay with that chat.
 struct WorkAttachedShellFiling {
   var groupsByParentId: [String: WorkShellDrawer]
   var filedShellIds: Set<String>
@@ -1103,6 +1104,8 @@ struct WorkNestedSubagentMark: Hashable {
 /// so a child found here opens on its own machine. Holds only this chat's
 /// children, so churn elsewhere in the list leaves it equal.
 struct WorkChatChildRoster: Equatable {
+  /// Commands owned by this chat. Kept out of the agent and crew counts.
+  var shells: [TerminalSessionSummary] = []
   /// Reused when Chat Info adds lane rows. Never display these as children.
   var parentOnlySessions: [TerminalSessionSummary] = []
   var sharedChatIds: Set<String> = []
@@ -1230,7 +1233,14 @@ func workChatChildRoster(
   ).childrenByRootParentId[parentId] ?? []
   var childrenById = Dictionary(nested.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
   var filed = nested.filter { !isInOtherLane($0) }
+  var shells: [TerminalSessionSummary] = []
   for session in sessions where session.id != parentId && childrenById[session.id] == nil {
+    if session.toolType == "shell", session.chatSessionId != nil {
+      if !isArchived(session), parentage.chat(session.chatSessionId, namedBy: session)?.id == parentId {
+        shells.append(session)
+      }
+      continue
+    }
     let isShelfLead = isShelfLeadOfThisChat(session)
     guard isShelfLead || isCrew(session)
       || parentage.parent(of: session)?.id == parentId
@@ -1253,6 +1263,7 @@ func workChatChildRoster(
       && (isCrew($0) || parentage.parent(of: $0)?.id == parentId) }
     .sorted(by: workNestedChildSort)
   return WorkChatChildRoster(
+    shells: shells.sorted { workNestedChildSort($1, $0) },
     parentOnlySessions: parentOnlySessions,
     sharedChatIds: sharedChatIds,
     filed: filed,

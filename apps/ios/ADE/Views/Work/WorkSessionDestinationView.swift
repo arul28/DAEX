@@ -1182,6 +1182,9 @@ struct WorkSessionDestinationContent: View {
     for child in chatChildRoster.childrenById.values where seen.insert(child.id).inserted {
       combined.append(child)
     }
+    for shell in chatChildRoster.shells where seen.insert(shell.id).inserted {
+      combined.append(shell)
+    }
     for row in hydratedLaneSubagentSessions where seen.insert(row.id).inserted {
       combined.append(row)
     }
@@ -2907,7 +2910,11 @@ struct WorkSessionDestinationContent: View {
       accountFooter: chatAccountFooter,
       onSetGoal: chatInfoSetGoalAction,
       setGoalLockedReason: chatInfoSetGoalLockedReason,
-      teamEntry: chatInfoTeamEntry(sections: sections)
+      teamEntry: chatInfoTeamEntry(sections: sections),
+      shells: effectiveChatChildRoster.shells,
+      onOpenShell: { shell in
+        requestWorkNavigation(WorkSessionNavigationRequest(sessionId: shell.id, laneId: shell.laneId))
+      }
     )
     .task(id: sessionId) { await refreshCliScheduledWork() }
   }

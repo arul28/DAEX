@@ -727,8 +727,13 @@ host was reached.
   session, 8 s wait and retries; the host dedupes. Phone resizes are not
   authoritative. `features.rosterTerminal` serves terminals on a roster
   connection for any open project on that machine.
-- **Chats.** `chat_subscribe` with `sinceSeq`; first tail 256 KiB; `chat_history`
-  pages 256 KiB. Project chat subscriptions stay warm 120 s (max four). Frames
+- **Chats.** `chat_subscribe` with `sinceSeq` normally requests the latest 256 KiB.
+  The phone requests up to 600,000 bytes per older `chat_history` page. When a
+  conversation has a few visible rows, the phone tries up to three disk-first
+  reads to fill the screen. Leads also prefetch up to about a screen and a half
+  of scrollback because worker activity can occupy most of a page. Pulling down
+  can request older messages even when the whole conversation fits on screen.
+  Project chat subscriptions stay warm 120 s (max four). Frames
   decode off the main actor into `ChatThreadRegistry`, at most one frame per
   display frame. `chatLogV2` hosts get `sinceSequence` + `generation` resume; a
   different generation drops the chat's cache. When the brain moved to another
@@ -1006,6 +1011,10 @@ launches (connect, foreground, every 3 s on the Hub). See
 
 - Swipe down folds it and lowers the keyboard; no fold path scrolls the
   transcript (`workComposerFoldTransition`, `workComposerFoldGesture`).
+- Swiping within `@` results keeps the draft and keyboard open. The composer
+  loads the chat computer's model catalog on focus. Tapping within an unfinished
+  mention searches the whole word. A query such as `@neon high` filters the
+  models by the requested reasoning level and sets it on selection.
 - Send lowers the keyboard. Composer text views never change first responder
   inside `updateUIView`.
 - **Access picker** (`WorkRuntimeModes.swift`, one owner for Work's new chat,
@@ -1020,6 +1029,8 @@ launches (connect, foreground, every 3 s on the Hub). See
   (`workChatFileAttachmentMaxBytes` mirrors `MAX_CHAT_ATTACHMENT_BYTES`; change
   both). Personal chats are images-only. **Take Photo** (only where there is a
   camera) attaches a camera photo with the same downscale and JPEG steps.
+  When starting a chat on another computer, both the attachment picker and
+  Send check that computer's capabilities and connection.
 - **Dictation** (`Services/Dictation/`) transcribes on the phone with
   `SpeechTranscriber` in the phone's first supported preferred language, or the
   one picked in Settings › Voice › Dictation (`DictationLanguage`, saved on the
@@ -1097,11 +1108,11 @@ drift).
   (`workLeadThreads`, `remoteParentIs`): a chat whose parent names a computer that the phone
   does not know is never in it. A foreign parent reference also stays unplaced
   when the same chat id appears on another computer.
-- **Attached shells have no Work drawer on iPhone.** A running, failed, asking
-  or stale shell keeps its own Work row so its terminal and actions stay
-  reachable; quiet or archived shells stay filed under a loaded parent, and a
-  quiet shell whose owner has not loaded is hidden, matching desktop's paginated
-  Work list.
+- **Chat Info → Shells** lists the chat’s attached commands, newest first, including
+  commands from Leads. Tap a command to open its terminal. Pinned shells and shells
+  awaiting input also keep their own Work row. Standalone terminals remain in Work.
+  While the owner is missing from a roster page, live shells remain reachable and
+  finished commands stay out of the list.
 - **Takeover prompt:** the composer prompt is hidden when
   `orchestrationParentReachable == false` (a deleted or missing parent), and
   shown as before when an older host omits the field.

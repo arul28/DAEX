@@ -1251,7 +1251,7 @@ type PtyEntry = CliPromptDraft & {
   /** `userInputGeneration` at the last submitted line (Enter). */
   submittedInputGeneration: number;
   /**
-   * App Control started this shell and nobody has typed into it yet, so it is
+   * App Control or an agent command watch started this shell and nobody has typed into it yet, so it is
    * still a candidate for `agentShellCleanup`. Cleared on first typing.
    */
   agentShellCleanupCandidate: boolean;
@@ -10344,8 +10344,8 @@ export function createPtyService({
   };
 
   /**
-   * The user typed into a shell App Control started: it is theirs now, so the
-   * dead-shell cleanup must never delete or reuse it. Only the user write paths call
+   * The user typed into a managed shell: it is theirs now, so the
+   * cleanup must never delete, archive or reuse it. Only the user write paths call
    * this — an agent's own `writeTerminal` input does not claim the shell.
    */
   const claimAgentShellForUser = (entry: PtyEntry, data: string): void => {
@@ -10564,6 +10564,8 @@ export function createPtyService({
         connectionAdmission?: CliConnectionAdmission;
         /** Private sign-in PTY. Only an internal caller can set this. */
         authOnly?: boolean;
+        /** Only for shells spawned by an agent's terminal watch --command. */
+        watchedCommand?: boolean;
       } = {},
     ): Promise<PtyCreateResult> {
       if (internal.authOnly) {
@@ -11254,9 +11256,10 @@ export function createPtyService({
         // Listed as starting, not ended, until its terminal is registered below.
         launchingSessions.set(sessionId, Date.now());
         setRuntimeState(sessionId, "running");
-        if (args.launchedBy === "agent") {
+        if (internal.watchedCommand || args.launchedBy === "agent") {
           try {
-            sessionService.agentShells.markAgentLaunched(sessionId);
+            if (internal.watchedCommand) sessionService.agentShells.markWatchedCommand(sessionId, startedAt);
+            else sessionService.agentShells.markAgentLaunched(sessionId);
           } catch (error) {
             logger.warn("pty.agent_shell_mark_failed", { sessionId, error: String(error) });
           }
@@ -12508,7 +12511,7 @@ export function createPtyService({
         submittedInputGeneration: 0,
         // A relaunch in an ended App Control shell is the agent's again: its
         // exit sweeps and a keystroke still claims it for the user.
-        agentShellCleanupCandidate: (!existingSession || freshRun) && args.launchedBy === "agent",
+        agentShellCleanupCandidate: (!existingSession || freshRun) && (args.launchedBy === "agent" || internal.watchedCommand === true),
         terminalSnapshot: tracked ? createTerminalSnapshotMirror(cols, rows) : null,
         recentOutputChunks: [],
         recentOutputHead: 0,

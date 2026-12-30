@@ -23,6 +23,7 @@ extension WorkChatSessionView {
     olderHistoryLoadInFlight = false
     olderHistoryLoadError = nil
     olderHistoryTriggerArmed = true
+    olderHistoryPrefillCount = 0
     olderHistoryAutomaticContinuationPending = false
     olderRevealRequested = nil
     olderHistoryEmptyPageChain = 0
@@ -103,7 +104,8 @@ extension WorkChatSessionView {
   @MainActor
   func requestEarlierTimelineEntries(
     automatically: Bool = false,
-    allowImmediateHostSnapshotRetry: Bool = true
+    allowImmediateHostSnapshotRetry: Bool = true,
+    prefilling: Bool = false
   ) {
     guard !olderHistoryLoadInFlight else { return }
     olderHistoryAutomaticContinuationPending = false
@@ -118,13 +120,14 @@ extension WorkChatSessionView {
       let nextVisibleCount = (frame?.visibleTimelineCount ?? workTimelinePageSize) + workTimelinePageSize
       let currentEntries = ctoLive != nil ? visibleTimelineRenderEntries : timelinePresentation.renderEntries
       // Re-armed in `handleFrameApplied` once the revealed rows are on screen.
-      olderRevealRequested = OlderRowsReveal(visibleCount: nextVisibleCount, renderEntries: currentEntries)
+      olderRevealRequested = OlderRowsReveal(visibleCount: nextVisibleCount, renderEntries: currentEntries, prefilling: prefilling)
       thread.updateOverlays { $0.visibleTimelineCount = nextVisibleCount }
     }
     // Once the locally-buffered timeline is nearly exhausted, pull the next
     // older transcript page from the host so scroll-back continues through
     // the full history instead of stopping at the initial tail fetch.
     if canRequestOlderTranscriptHistory,
+       isLive || canPageOlderHistoryWhileOffline || frame?.diskHoldsOlderRows == true,
        hiddenTimelineCount <= workTimelinePageSize * 2,
        let onLoadOlderTranscript {
       olderHistoryLoadInFlight = true
@@ -164,7 +167,8 @@ extension WorkChatSessionView {
               if allowImmediateHostSnapshotRetry {
                 requestEarlierTimelineEntries(
                   automatically: automatically,
-                  allowImmediateHostSnapshotRetry: false
+                  allowImmediateHostSnapshotRetry: false,
+                  prefilling: prefilling
                 )
               } else {
                 olderHistoryEmptyPageChain = 0
@@ -182,6 +186,19 @@ extension WorkChatSessionView {
           case .noCursor:
             olderHistoryEmptyPageChain = 0
             olderHistoryEmptyPageChainLimitReached = true
+          }
+          return
+        }
+        // Passive warm-up has its own small budget. Remeasure before each
+        // read, even when a page yielded nothing but hidden tool activity.
+        // A reader asking for earlier messages can continue past that budget.
+        if prefilling {
+          if !addedVisibleEntries, !revealedBufferedEntries, result.hasMoreHistory {
+            if olderHistoryPrefillCount >= workChatHistoryPrefillLimit {
+              olderHistoryEmptyPageChainLimitReached = true
+            } else {
+              transcriptScroller.requestGeometry()
+            }
           }
           return
         }
