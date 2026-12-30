@@ -3041,7 +3041,16 @@ export function createSessionService({
       if (candidate && db.get(
         `select 1 from terminal_sessions s where s.id = ? and ${FINISHED_NESTED_SUBAGENT_SQL}`, [sessionId, activeIds],
       )) mapped.rolledUpSubagent = true;
-      if (parent) Object.assign(mapped, countNestedSubagents([mapped.id], activeIds).get(mapped.id));
+      if (parent) {
+        const counts = countNestedSubagents([mapped.id], activeIds).get(mapped.id);
+        Object.assign(mapped, counts);
+        // Unversioned detail patches reach both generations of client. Only a
+        // mixed subtree can have settled descendants behind a finished child.
+        if (!options && counts?.rolledUpSubagentCount && counts.settledSubagentCount) {
+          mapped.compactSettledSubagentCount = counts.settledSubagentCount;
+          mapped.settledSubagentCount = countNestedSubagents([mapped.id], null).get(mapped.id)?.settledSubagentCount;
+        }
+      }
       return mapped;
     },
 

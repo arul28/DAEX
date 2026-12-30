@@ -84,6 +84,13 @@ it("spends the parent history budget on content while preserving hint sequence b
   expect(older.hasMore).toBe(false);
   const prior = await readTranscriptHistoryPageBeforeSequence({ ...args, beforeSequence: 4, isVisible: () => true });
   expect(prior.envelopes.map((row) => row.sequence)).toEqual([2]);
+
+  const oversized = writeTranscript([
+    envelopeLine({ eventType: "text", sequence: 1, text: "older" }),
+    envelopeLine({ eventType: "activity", sequence: 2, text: "x".repeat(3 * 1024 * 1024) }),
+  ]);
+  const content = await readParentTranscriptPage({ ...args, beforeOffset: oversized.size });
+  expect(content.envelopes.map((row) => row.sequence)).toEqual([1]);
 });
 
 function writeTranscript(lines: string[]): { size: number; lineOffsets: number[] } {

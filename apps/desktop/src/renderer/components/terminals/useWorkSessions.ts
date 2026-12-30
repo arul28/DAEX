@@ -12,7 +12,7 @@ import {
   settledRoomFor,
 } from "../../../shared/sessionPagination";
 import { isChatLaunchPending } from "../../../shared/chatLaunch";
-import { isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
+import { isDisposedWorkShell, isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { BindingKeyMap, sameBindingKey } from "../../lib/pathUtils";
@@ -2865,12 +2865,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
       const hydratedLocal = hydratedLocalSessionsRef.current;
       const olderLocal = olderLocalRowsRef.current;
-      // An open settled tab pushed past the first-page cutoff when another chat
-      // settles must not be pruned as deleted before verifying it by ID.
+      // Roll-up can omit an open subagent even on a short page. Verify before pruning.
       const prevHostById = new Map(sessionsRef.current.map((session) => [session.id, session] as const));
       const openState = requestedStateKey ? appStore.getState().workViewByProject[requestedStateKey] : undefined;
       const openTabIdsToVerify: string[] = [];
-      if (openState && (pageWasFull || saturated)) {
+      if (openState) {
         const pageIds = new Set(rows.map((session) => session.id));
         const openCandidates = new Set<string>(openState.openItemIds);
         if (openState.activeItemId) openCandidates.add(openState.activeItemId);
@@ -2878,7 +2877,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         for (const openId of openCandidates) {
           if (pageIds.has(openId) || hydratedLocal.has(openId) || olderLocal.has(openId)) continue;
           const prevRow = prevHostById.get(openId);
-          if (!prevRow || (!prevRow.settledAt && !saturated) || prevRow.archivedAt) continue;
+          if (!prevRow || prevRow.archivedAt) continue;
+          if (prevRow.spawnKind !== "subagent" && !saturated && !(pageWasFull && prevRow.settledAt)) continue;
           touchLruMapEntry(hydratedLocal, openId, prevRow, MAX_HYDRATED_SESSIONS_PER_SCOPE);
           openTabIdsToVerify.push(openId);
         }
@@ -4034,7 +4034,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             }
             hostSessionMutationRevRef.current += 1;
             const previous = findKnownRow(changedId) ?? previousKnown;
-            if (!fresh || fresh.archivedAt) {
+            if (!fresh || fresh.archivedAt || isDisposedWorkShell(fresh)) {
               hydratedLocalSessionsRef.current.delete(changedId);
               updateRetainedRow(changedId, null);
               removeSessionListCacheRow(hostPin, changedId);

@@ -224,10 +224,13 @@ function parentPage(rows: ParentPageRow[], startOffset: number, pageBytes: numbe
 // Live hints carry no history content. Keep physical reads and the sequence
 // index lossless, including when the cursor itself refers to a hint.
 function isHistoryHint(envelope: AgentChatEventEnvelope): boolean {
-  return envelope.event.type === "activity" || envelope.event.type === "codex_moderation_metadata";
+  const event = envelope.event;
+  const type = event.type === "system_notice" && isOmittedHistoryRowNotice(envelope)
+    ? event.omittedRow?.eventType : event.type;
+  return type === "activity" || type === "codex_moderation_metadata";
 }
 
-function isParentHistoryRow(envelope: AgentChatEventEnvelope): boolean {
+export function isParentHistoryRow(envelope: AgentChatEventEnvelope): boolean {
   return isParentVisibleTranscriptEnvelope(envelope) && !isHistoryHint(envelope);
 }
 
@@ -859,7 +862,7 @@ export async function readTranscriptHistoryPageBeforeSequence(args: {
   while (page.hasMore && !hasUsableRow(page)) {
     const older = await readHistoryPage({ ...pageArgs, beforeOffset: page.startOffset }, { parseOmittedRow: false });
     const keep = older.envelopes.map((envelope) =>
-      (typeof envelope.sequence === "number" && isVisible(envelope)) || isOmittedHistoryRowNotice(envelope));
+      (typeof envelope.sequence === "number" || isOmittedHistoryRowNotice(envelope)) && isVisible(envelope));
     page = {
       envelopes: [...older.envelopes.filter((_, index) => keep[index]), ...page.envelopes],
       envelopeStartOffsets: [

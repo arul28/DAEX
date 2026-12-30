@@ -1876,7 +1876,7 @@ export async function createAdeRuntime(args: {
         logger.warn("sessions.closed_stranded_running", { ...stranded, reason });
       }
       const reconciledSessions = sessionService.reconcileStaleRunningSessions({
-        isRestingChat: ({ id }) => persistedChatIsResting(paths.chatSessionsDir, id),
+        isRestingChat: ({ id }) => persistedChatIsResting(paths.chatSessionsDir, id, logger),
         // A crashed brain's rows close now, not after the 2-minute grace, so
         // the restart sweep (3 s after start) continues its chats.
         ...processRegistry.staleSessionOwnerScope(),

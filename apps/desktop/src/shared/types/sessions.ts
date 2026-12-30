@@ -637,6 +637,8 @@ export type TerminalSessionSummary = {
   settledSubagentCount?: number;
   /** Quietly finished, unsettled children omitted from the Work roster. */
   rolledUpSubagentCount?: number;
+  /** Detail reads retain the legacy settled count for clients without finished roll-up. */
+  compactSettledSubagentCount?: number;
   /**
    * True when this parent row was pulled into a capped Work page only
    * to keep an active/in-page subagent nested (`rescueTruncatedSubagentParents`).
@@ -786,6 +788,12 @@ export type HiddenChatMarker = Pick<TerminalSessionSummary, "identityKey" | "bot
 export function hiddenChatMarker(chat: HiddenChatMarker): HiddenChatMarker | null {
   if (chat.identityKey) return { identityKey: chat.identityKey, ...(chat.botId ? { botId: chat.botId } : {}) };
   return chat.sideChatParentSessionId ? { sideChatParentSessionId: chat.sideChatParentSessionId } : null;
+}
+
+/** Match Work's compact list when applying an individual terminal update. */
+export function isDisposedWorkShell(row: TerminalSessionSummary): boolean {
+  return row.toolType === "shell" && row.status === "disposed" && Boolean(row.chatSessionId?.trim())
+    && !row.pinned && row.attentionRequestedAt == null && row.attentionSource !== "provider_structured";
 }
 
 /**

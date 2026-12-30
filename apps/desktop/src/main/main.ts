@@ -6703,7 +6703,7 @@ app.whenReady().then(async () => {
         logger.warn("sessions.closed_stranded_running", { ...stranded, reason });
       }
       const reconciledSessions = sessionService.reconcileStaleRunningSessions({
-        isRestingChat: ({ id }) => persistedChatIsResting(adePaths.chatSessionsDir, id),
+        isRestingChat: ({ id }) => persistedChatIsResting(adePaths.chatSessionsDir, id, logger),
         ...processRegistry.staleSessionOwnerScope(),
       });
       if (reconciledSessions > 0) {

@@ -1,5 +1,5 @@
 import type { OpenProjectBinding, RemoteRuntimeConnectionStatus, TerminalSessionSummary } from "../../shared/types";
-import { isHiddenFromWork, SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
+import { isDisposedWorkShell, isHiddenFromWork, SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { isSameLiveConnection } from "../../shared/remoteConnectionPhase";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { BindingKeyMap } from "../lib/pathUtils";
@@ -130,7 +130,7 @@ function patchSessions(
     // A terminal the CTO or a scout opened is never added; one held here for
     // its open tab is kept fresh (it is no sidebar row, `buildWorkNesting`).
     if (hidden && !isChatToolType(session.toolType) && !session.archivedAt && !currentIds.has(sessionId)) continue;
-    const keep = session && !session.archivedAt && !(hidden && isChatToolType(session.toolType)) ? session : null;
+    const keep = session && !session.archivedAt && !isDisposedWorkShell(session) && !(hidden && isChatToolType(session.toolType)) ? session : null;
     if (!keep) droppedIds.push(sessionId);
     if (keep && !currentIds.has(sessionId) && isChatToolType(keep.toolType)) {
       unlistedChats.push(keep);

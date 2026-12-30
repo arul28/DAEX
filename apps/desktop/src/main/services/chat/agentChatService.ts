@@ -2053,6 +2053,7 @@ import {
   CHAT_EVENT_HISTORY_PAGE_MAX_BYTES,
   computeTranscriptLineStartOffsets,
   omittedHistoryRowMayHoldMessage,
+  isParentHistoryRow,
   readParentTranscriptPage,
   readTranscriptHistoryPage,
   readEnvelopesBackToSequence,
@@ -24519,7 +24520,7 @@ export function createAgentChatService(args: {
     // Rows this page shows the client. The pager's sequence-cursor invariant
     // (a usable next cursor or `hasMore: false`) holds only if it judges rows
     // by this same predicate.
-    const visibleToClient = isParentVisibleTranscriptEnvelope;
+    const visibleToClient = isParentHistoryRow;
     const readPage = async (
       readPath: string,
     ): Promise<TranscriptHistoryPageRead | TranscriptHistoryNewerPageRead | TranscriptHistoryWindowRead> => {
@@ -30526,7 +30527,7 @@ export function createAgentChatService(args: {
     try {
       // Check at commit, including coalesced saves and invalidated runtimes:
       // a sibling may have started a turn since this copy last saw the chat.
-      if (targetPayload.turnState === "resting") {
+      if (targetPayload.turnState !== "running") {
         const disk = persistedStateFiles.read(targetManaged.metadataPath).value;
         const owner = normalizeChatRuntimeOwner(disk?.runtimeOwner);
         if (disk?.turnState === "running" && owner && chatRuntimeOwnershipDecision(owner).verdict !== "self") {
@@ -122764,6 +122765,7 @@ ${schedule.prompt}`
       for (const [id, managed] of managedSessions) {
         if (managed.deleted || managed.draftWarm) continue;
         if (managed.session.status === "active" || managed.turnAcceptedAt || pendingTurnStarts.has(id)
+          || managed.openTurn || managed.turnState === "running"
           || turnsShownBeforeRuntime.has(id) || sessionTurnCollectors.has(id)
           || hasOpenQuestion(managed) || managed.asyncQuestions.size || managed.openDeviceCards.size
           || hasRuntimeActiveWorkload(managed.runtime)

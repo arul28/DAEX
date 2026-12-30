@@ -643,6 +643,9 @@ describe("settle race matrix", () => {
     expect(legacy.find((row) => row.id === "parent")?.rolledUpSubagentCount).toBeUndefined();
     const root = service.list({ ...history, limit: 50 }).find((row) => row.id === "parent")!;
     expect(root).toMatchObject({ settledSubagentCount: 1, rolledUpSubagentCount: 1 });
+    const detail = service.get("parent")!;
+    expect(detail.settledSubagentCount).toBe(legacy.find((row) => row.id === "parent")?.settledSubagentCount);
+    expect(detail.compactSettledSubagentCount).toBe(root.settledSubagentCount);
     expect(nestedSubagentMark([], Date.now(), root.settledSubagentCount, root.rolledUpSubagentCount)?.count).toBe(2);
     create("zz-great");
     service.upsertSpawnLineage([{ ...lineage[0], isHidden: false }]);

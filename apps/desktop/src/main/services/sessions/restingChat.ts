@@ -3,7 +3,7 @@ import path from "node:path";
 
 /** Startup precedes chat hydration. Only trust the current primary snapshot:
  * a backup can predate the interrupted turn. */
-export function persistedChatIsResting(directory: string, id: string): boolean {
+export function persistedChatIsResting(directory: string, id: string, logger?: { warn: (event: string, data: Record<string, unknown>) => void }): boolean {
   if (!id || /[\\/:]/.test(id)) return false;
   try {
     const state = JSON.parse(fs.readFileSync(path.join(directory, id + ".json"), "utf8"));
@@ -14,7 +14,11 @@ export function persistedChatIsResting(directory: string, id: string): boolean {
       && !state.openTurn && !state.awaitingInput && !state.restartHeldStopTurnId
       && !state.fallbackChainState?.pendingMove && !state.deferredChildNotes?.length
       && !state.backgroundLossWakePending && !state.pendingSteers?.length;
-  } catch {
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") logger?.warn("sessions.rest_snapshot_unreadable", {
+      sessionId: id, code: code ?? (error instanceof SyntaxError ? "invalid_json" : "unknown"),
+    });
     return false;
   }
 }

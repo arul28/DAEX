@@ -451,7 +451,7 @@ export function useChatChildRoster(
   const localComputerResting = parentReach === "asleep";
   const localComputerDisconnected = parentReach === "disconnected";
   const localComputerAway = parentReach !== "awake";
-  const hostOmittedSubagentCount = (parentRow?.settledSubagentCount ?? 0) + (parentRow?.rolledUpSubagentCount ?? 0);
+  const hostOmittedSubagentCount = (parentRow?.compactSettledSubagentCount ?? parentRow?.settledSubagentCount ?? 0) + (parentRow?.rolledUpSubagentCount ?? 0);
   const resolvedLaneId = parentLaneId?.trim() || parentRow?.laneId?.trim() || null;
   const targetPin: OpenProjectBinding | null = scope.binding;
   // Hydrate the lane when the host reports omitted settled subagents OR when

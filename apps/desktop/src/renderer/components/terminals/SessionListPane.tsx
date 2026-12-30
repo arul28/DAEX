@@ -4321,7 +4321,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         ...cardOptions,
         subagentMark: stableSubagentMark(
           session.id,
-          nestedSubagentMark(subagents ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, session.settledSubagentCount, session.rolledUpSubagentCount),
+          nestedSubagentMark(subagents ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, session.compactSettledSubagentCount ?? session.settledSubagentCount, session.rolledUpSubagentCount),
         ),
       });
     };
@@ -6547,7 +6547,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       subagentMark: subs?.length || member.session.settledSubagentCount || member.session.rolledUpSubagentCount
         ? stableSubagentMark(
             member.session.id,
-            nestedSubagentMark(subs ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, member.session.settledSubagentCount, member.session.rolledUpSubagentCount),
+            nestedSubagentMark(subs ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, member.session.compactSettledSubagentCount ?? member.session.settledSubagentCount, member.session.rolledUpSubagentCount),
           )
         : null,
     });
