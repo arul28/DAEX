@@ -418,6 +418,12 @@ export function ProviderSignInControls({ descriptor, ctx }: { descriptor: Provid
   );
 }
 
+/** Only the model providers inside the provider (OpenCode), each with its own sign-in: an awake cloud computer's row. */
+export function ProviderCatalogBody({ descriptor, ctx }: { descriptor: ProviderDescriptor; ctx: ProvidersViewContext }) {
+  const SignInList = descriptor.SignIn;
+  return SignInList ? <div className="kit-card-body ade-pv-signin-body"><SignInList ctx={ctx} /></div> : null;
+}
+
 /**
  * Everything about the provider on the scope's computer: for Claude and Codex
  * how it picks among its accounts, the provider's own sign-in when it is not

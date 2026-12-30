@@ -34,8 +34,12 @@ import { cliPresetGateReason } from "../../../../desktop/src/shared/harnessPrese
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../../desktop/src/shared/types/apiCredentials";
 import { defaultProviderInstanceId } from "../../../../desktop/src/shared/types/providerInstances";
 import type { DetectedAuth } from "../../../../desktop/src/main/services/ai/authDetector";
+import { ADE_FREE_OPENCODE_PROVIDER_ID } from "../../../../desktop/src/shared/adeFreeModels";
 import { cloudSignInSpec } from "../../../../desktop/src/shared/cloudSignIns";
 import { isFreeModelId } from "../../../../desktop/src/shared/freeModels";
+import { decodeOpenCodeRegistryId } from "../../../../desktop/src/shared/modelRegistry";
+import { isOpenCodeHouseProvider } from "../../../../desktop/src/shared/opencodeProviders";
+import { isSafeIdentifier } from "../../../../desktop/src/shared/safeIdentifier";
 import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { cliOnlySubscriptionSentence } from "../../../../desktop/src/shared/cloudSignIns";
 export { cliOnlySubscriptionSentence } from "../../../../desktop/src/shared/cloudSignIns";
@@ -144,17 +148,29 @@ function hasCarriedPiSignIn(env: NodeJS.ProcessEnv, logger?: WarnLogger): boolea
   return Boolean(auth && Object.keys(auth).length > 0);
 }
 
-async function hasCarriedOpenCodeSignIn(env: NodeJS.ProcessEnv, logger?: WarnLogger): Promise<boolean> {
-  if (env !== process.env && !env.ADE_HOME?.trim() && !env.DAEX_HOME?.trim() && !envHomeDir(env)) return false;
+/** Only the named third-party integration in this computer's DAEX-owned store. */
+async function hasLocalOpenCodeAccount(source: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const id = source.toLowerCase();
+  if (!isSafeIdentifier(source) || isOpenCodeHouseProvider(id) || id === ADE_FREE_OPENCODE_PROVIDER_ID
+    || id === "default" || id === "daex" || id.startsWith("daex-")) return false;
+  // An injected environment without a store must never fall through to the host's home.
+  if (env !== process.env && !env.ADE_HOME?.trim() && !env.ADE_OPENCODE_XDG_ROOT?.trim()) return false;
   try {
-    const { readOpenCodeSignedInProviderIds, resolveAdeOpenCodeDbPath } = await import(
+    const { readOpenCodeCredentials, resolveAdeOpenCodeDbPath } = await import(
       "../../../../desktop/src/main/services/opencode/openCodeCredentials"
     );
-    return readOpenCodeSignedInProviderIds(resolveAdeOpenCodeDbPath(env)).length > 0;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-      logger?.warn("cloud_sign_in.opencode_read_failed", { error: errorText(error) });
+    // Active first, newest if unmarked. An unusable first row cannot promote a backup.
+    const account = readOpenCodeCredentials(resolveAdeOpenCodeDbPath(env)).find(row => row.integrationId === source);
+    if (!account?.type || account.methodId === "daex-removed") return false;
+    if (account.type === "external") {
+      if (!account.methodId) return false;
+      const { openCodeCloudReadiness } = await import("../../../../desktop/src/main/services/opencode/openCodeCloudReadiness");
+      return openCodeCloudReadiness(account.methodId, account.externalDetails).state === "ready";
     }
+    const { isHiddenGoogleAddonOAuth } = await import("../../../../desktop/src/main/services/opencode/openCodeAuthMethods");
+    return !isHiddenGoogleAddonOAuth(source, { type: account.type, id: account.methodId });
+  } catch {
+    // A thrown probe becomes "unknown" in the wait, which would let a queued message proceed.
     return false;
   }
 }
@@ -191,6 +207,17 @@ export function createProviderReady(
   logger?: WarnLogger,
 ): ProviderReady {
   return async (provider, options) => {
+    // A preset resolves its own source in launchPlan. Native models can arrive
+    // as registry IDs or as OpenCode's <provider>/<model> on resume.
+    const model = provider === "opencode" && !options?.presetId?.trim() ? options?.model?.trim() : undefined;
+    const openCodeSource = model
+      ? decodeOpenCodeRegistryId(model)?.openCodeProviderId ?? model.match(/^([^/]+)\//)?.[1]
+      : undefined;
+    // No Console selection reaches this branch. A sign-in or a default key
+    // cannot authorize either paid plan, even on a continued Chat or CLI.
+    if (openCodeSource && isOpenCodeHouseProvider(openCodeSource.trim().toLowerCase()) && !isFreeModelId(model)) {
+      return { kind: "failed", error: "Choose a Console key and plan in OpenCode before continuing." };
+    }
     let instanceId = options?.instanceId?.trim();
     const native = nativeKeyProvider(provider);
     const selected = options?.credentialId?.trim();
@@ -383,8 +410,8 @@ export function createProviderReady(
       return spec && isBaseTarget && loginEnv[spec.env]?.trim() ? "ready" : "missing";
     }
     if (blocked) return refusal;
-    if (await tryStoredKey()) return "ready";
-    if (spec && isBaseTarget && env[spec.env]?.trim()) {
+    if (!openCodeSource && await tryStoredKey()) return "ready";
+    if (spec && isBaseTarget && (!openCodeSource || openCodeSource === spec.id) && env[spec.env]?.trim()) {
       return "ready";
     }
     // An agent CLI not downloaded yet: its sign-in on disk (a shared one, a saved key) still reads.
@@ -394,10 +421,13 @@ export function createProviderReady(
       if (status) return !status.authenticated ? "missing" : status.verified ? "ready" : "unknown";
     }
     const auth = await detectAuth({ force: options?.fresh === true, skipCliAuthProbe: true });
-    // The standard OpenCode and Pi routes can also use a carried login.
+    // OpenCode sign-ins stay on their computer. Pi can still use a carried login.
     if (row?.accountSignIn === "openrouter") {
-      if (auth.some((entry) => entry.type === "api-key" || entry.type === "openrouter")) return "ready";
-      if (provider === "opencode" && (await hasCarriedOpenCodeSignIn(env, logger))) return "ready";
+      if (auth.some(entry => entry.type === "api-key"
+        ? !openCodeSource || entry.provider === openCodeSource
+        : entry.type === "openrouter" && (!openCodeSource || openCodeSource === "openrouter"))) return "ready";
+      if (openCodeSource && !model?.endsWith("/") && isBaseTarget && !explicit && !options?.cloudKeyVersion
+        && await hasLocalOpenCodeAccount(openCodeSource, env)) return "ready";
       if (provider === "pi" && hasCarriedPiSignIn(env, logger)) return "ready";
       return "missing";
     }

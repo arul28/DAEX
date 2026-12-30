@@ -1,10 +1,6 @@
 /**
- * OpenCode's own services, as ADE names and connects them.
- *
- * OpenCode 2.0 calls its model service "OpenCode Console"; users know it as
- * Zen, and the Console is only the account behind it. OpenCode Go has no
- * sign-in of its own: it comes with the opencode.ai account sign-in on the
- * `opencode` provider (`opencode auth login opencode`).
+ * Zen Free needs no credentials. Paid Zen and Go have separate models and
+ * billing, and can use the same explicitly selected Console key.
  */
 
 export const OPENCODE_HOUSE_PROVIDER_IDS = ["opencode", "opencode-go"] as const;

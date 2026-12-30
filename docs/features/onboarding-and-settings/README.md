@@ -290,7 +290,8 @@ Renderer components are under `renderer/components/`.
   `providers/accounts/` (Accounts panel), `providers/keys/` (API keys,
   OpenCode custom providers; field specs in `providerKeySpecs.ts`),
   `providers/ProviderContextPanel.tsx`, `PiProvidersPanel.tsx`,
-  `OAuthConnectModal.tsx`, `providers/SignInMethodRows.tsx`,
+  `providers/opencode/` (OpenCode's services, accounts and sign-ins),
+  `providers/SignInMethodRows.tsx`,
   `providers/cliTools.ts`.
 - Integrations: `integrations/` (`IntegrationsHome.tsx`,
   `ComposioAppPage.tsx`, `VendorMcpAppPage.tsx`, `MacAppDetailPage.tsx`,
@@ -1093,7 +1094,8 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
    with the computers it is on; its dropdown checklist puts it on a computer (for a
    one-login provider, that switches the computer to it) or signs it out there
    ("Signs in when it's back online" for an offline one).
-   Claude Code, Codex and Antigravity sign in separately on each computer.
+   Claude Code, Codex, Antigravity and the providers inside OpenCode sign in
+   separately on each computer.
    Choose the target above Accounts. Antigravity's Google login stays there,
    including on DAEX Cloud. Sign out on that computer to remove it.
    Under the rows, a shaded group lists the computers with no account, one row
@@ -1105,8 +1107,8 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
      with usage stay as they are.
    - Grok, Devin, Muse, Copilot, Droid, Kimi: DAEX's CLI sign-in sheet there
      (`switchAccount` when it is signed in with another account).
-   - OpenCode and Pi (one sign-in per model provider): that computer's Details,
-     where their list is.
+   - Pi (one sign-in per model provider): that computer's Details, where its
+     list is.
    - Antigravity uses `agy login` with a local browser callback on Desktop.
      Another computer, hosted Web, iOS and DAEX Cloud use a Google link and a
      code pasted into the sign-in sheet. Gemini Enterprise needs a local browser.
@@ -1158,10 +1160,11 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
   browser sign-in, [Antigravity](../chat/antigravity-provider.md#sign-in)
   through a local browser callback or a pasted code as above, Grok,
   Devin, Muse, Copilot, Droid and Kimi through `agentCliLoginRunner.ts`, Pi in
-  `PiProvidersPanel.tsx` (DAEX stores nothing typed into a Pi prompt), OpenCode
-  subscriptions in `OAuthConnectModal.tsx` (settles on
-  `onOpencodeOAuthStatus`, no polling; for another machine this computer
-  [takes the browser's way back](../remote-runtime/README.md#provider-sign-ins-on-another-machine)).
+  `PiProvidersPanel.tsx` (DAEX stores nothing typed into a Pi prompt).
+  For third-party accounts inside OpenCode, desktop listens for
+  `onOpencodeOAuthStatus` and can [forward a browser callback](../remote-runtime/README.md#provider-sign-ins-on-another-machine)
+  to the selected machine. DAEX Web and iPhone poll `ai.opencodeOAuthStatus`
+  and disable methods that require a local callback.
   For Antigravity on DAEX Cloud, you can also save a Gemini API key
   (`GEMINI_API_KEY`) under API keys. A Google login on the target takes priority.
   On DAEX Cloud, Qwen Code signs in with
@@ -1203,11 +1206,19 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
   Claude Code saves in `.claude.json` (shown `Claude <name>`, as Claude Code
   does), falling back to the subscription slug
   (`providerAccountIdentity.ts`).
-- **OpenCode** groups subscriptions, API provider keys, a searchable provider
-  list from models.dev, local model servers (LM Studio, Ollama) and custom
-  providers (`ai.customProviders`, `ai.customModelSlugs`). The opencode.ai
-  sign-in is copied to DAEX Cloud and other computers without its refresh
-  token ([OpenCode's sign-in](../ade-cloud/README.md#sign-ins-in-the-account-vault)).
+- **OpenCode** shows **Plans** for the selected computer. **Zen Free** needs
+  no sign-in. **Go** uses a subscription and **Zen** charges the Console
+  balance per use. **Connect OpenCode** opens instructions for adding a
+  Console key under **API keys**. One key can serve both paid options.
+  **Connected** means the account has a key. Check computer access and
+  selected models separately. DAEX cannot infer a Go subscription from
+  the key. DAEX Free Models are separate.
+- **Other providers** lists the model providers inside OpenCode. Each can
+  have several accounts on a computer, with one active across projects.
+  [Account changes](../chat/opencode-integration.md#accounts-and-cloud-logins)
+  that affect billing are blocked while the provider is in use. The page
+  also offers local model servers (LM Studio, Ollama) and custom providers
+  (`ai.customProviders`, `ai.customModelSlugs`).
 - **Background helpers** (names, idle status lines) use one cheap model per
   provider (`shared/backgroundUtilityModel.ts`): Haiku 5.5 low for Claude,
   GPT-6 Luna low for Codex, Composer 2.5 for Cursor, else the session's own
@@ -1220,8 +1231,8 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
 ### Provider accounts
 
 A machine can hold several Claude and several Codex logins. Each is a config
-directory selected at launch by `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Other
-providers have one identity per machine.
+directory selected at launch by `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
+OpenCode manages accounts per integration on that computer.
 
 Claude Code and Codex manage sign-in separately on each computer. For a remote
 computer or DAEX Cloud, choose it in Settings and finish `claude auth login` or

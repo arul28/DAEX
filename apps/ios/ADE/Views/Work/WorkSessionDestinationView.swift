@@ -2015,6 +2015,7 @@ struct WorkSessionDestinationContent: View {
           let settings = roster?.savedSettings, !settings.isEmpty,
           let saved = roster?.rosterChatSummary
     else { return summary }
+    let before = summary
     if settings["modelId"] != nil, let modelId = saved.modelId {
       summary.modelId = modelId
       if !saved.model.isEmpty { summary.model = saved.model }
@@ -2023,6 +2024,10 @@ struct WorkSessionDestinationContent: View {
     if settings["credentialId"] != nil { summary.credentialId = saved.credentialId }
     if settings["reasoningEffort"] != nil { summary.reasoningEffort = saved.reasoningEffort }
     if settings["fastMode"] != nil { summary.fastMode = saved.fastMode }
+    // The key state is about the model and payer it was read with.
+    if summary.modelId != before.modelId || summary.presetId != before.presetId || summary.credentialId != before.credentialId {
+      summary.openCodeRecovery = saved.openCodeRecovery
+    }
     return summary
   }
 
@@ -5107,6 +5112,7 @@ struct WorkSessionDestinationContent: View {
     actions.onDeleteThreadComment = deleteThreadCommentAction
     actions.onCreateThreadComment = createThreadCommentAction
     actions.crossMachineHandoffActions = crossMachineHandoffActions
+    actions.openCodeKey = openCodeKeyActions
     actions.crossMachineBatchMoveApprovalActions = crossMachineBatchMoveApprovalActions
     actions.onAttachIssue = personalChat || isCrossProject || isRemoteMachineChat
       || !showsLaneActions || sideChatParentSessionId != nil

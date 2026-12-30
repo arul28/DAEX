@@ -201,7 +201,7 @@ A substituted default is a real value that wins. The rule lives in
 | Codex | `thread/start` + `turn/start` args | `config.toml` | `null` reports `"default"`, a downgrade |
 | Droid | `createSession` / `updateSettings` | `~/.factory/settings.json` | `null` wedges Droid RPC for 30 s; never send |
 | Cursor | `local.sandboxOptions` | `~/.cursor/sandbox.json` | DAEX always sends `false` |
-| OpenCode | `OPENCODE_CONFIG` (generated) | user's `opencode.json` | a project `opencode.json` can override |
+| OpenCode | `OPENCODE_CONFIG` (generated) | user's `opencode.json` outside isolated profiles | isolated profiles for a selected account or Console key disable project config |
 
 ### Provider config homes
 
@@ -441,9 +441,10 @@ Ultrafast where offered. CLI: `-c service_tier="ultrafast"` with
 Agents `ade-plan`, `ade-edit`, `ade-full-auto` and the one-shot `ade-helper`
 (`openCodeConfig.ts`); see
 [OpenCode integration › Permissions and questions](./opencode-integration.md#permissions-and-questions).
-Telemetry: step sums from `step-finish` parts (`openCodeTurnUsage.ts`), cost from
-the provider, `servedModel` when the fast sibling served, account upstream from
-DAEX's `opencode.db`.
+`openCodeTurnUsage.ts` sums `step-finish` parts, records the provider's cost
+and sets `servedModel` when the fast sibling served. For Zen and Go, the
+served provider and model determine [billing](../onboarding-and-settings/usage-tracking.md#live-limits-beyond-claude-and-codex).
+Only third-party providers use account details from DAEX's `opencode.db`.
 
 ### Pi
 

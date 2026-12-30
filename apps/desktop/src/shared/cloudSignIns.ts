@@ -199,6 +199,7 @@ export const LEGACY_CLAUDE_SIGN_IN_KEY = "cloud-claude-token";
 
 export const CLAUDE_PASS_RETIRED = "Claude passes are retired. Sign in to Claude Code on each computer.";
 export const CODEX_LOGIN_CARRY_RETIRED = "Codex logins are no longer shared across computers. Sign in to Codex on each computer.";
+export const OPENCODE_LOGIN_CARRY_RETIRED = "OpenCode logins are no longer shared across computers. Sign in to OpenCode on each computer.";
 export const ANTIGRAVITY_LOGIN_CARRY_RETIRED = "Antigravity logins are no longer shared across computers. Sign in to Antigravity on each computer.";
 export const COPILOT_LOGIN_CARRY_RETIRED = "Copilot login copies are retired. Connect GitHub Copilot or use a fine-grained token.";
 export const PROXY_LOGIN_CARRY_RETIRED = "Subscription proxy logins are retired and no longer shared across computers.";
@@ -213,6 +214,11 @@ export function isRetiredClaudeSignIn(kind: string, key: string): boolean {
 /** Codex/ChatGPT subscription logins (`provider_login` `codex/...`) are retired. Saved OpenAI API keys (`integration`/`provider_api_key`) remain supported. */
 export function isRetiredCodexSignIn(kind: string, key: string): boolean {
   return kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("codex/");
+}
+
+/** Only the old OAuth copy. OpenCode's saved keys and Pi slots are separate. */
+export function isRetiredOpenCodeSignIn(kind: string, key: string): boolean {
+  return kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("opencode/");
 }
 
 export function isRetiredAntigravitySignIn(kind: string, key: string): boolean {
@@ -232,6 +238,7 @@ export function isRetiredProxySignIn(kind: string, key: string): boolean {
 /** These login copies must be discarded even when an older vault still returns their values. */
 export function isRetiredLoginCopy(kind: string, key: string): boolean {
   return isRetiredCodexSignIn(kind, key)
+    || isRetiredOpenCodeSignIn(kind, key)
     || isRetiredAntigravitySignIn(kind, key)
     || isRetiredCopilotSignIn(kind, key)
     || isRetiredProxySignIn(kind, key);

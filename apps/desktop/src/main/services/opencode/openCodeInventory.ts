@@ -1,3 +1,4 @@
+import { modelOnlyRunsInOpenCode } from "../../../shared/harnessRoutes";
 import { resolveAdeCacheFile } from "../shared/adeCacheFile";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -18,7 +19,7 @@ import {
   type OpenCodeFastRoute,
   type OpenCodeFastRoutes,
 } from "../../../shared/modelRegistry";
-import { openCodeProviderDisplayName } from "../../../shared/opencodeProviders";
+import { isOpenCodeHouseProvider, openCodeProviderDisplayName } from "../../../shared/opencodeProviders";
 import { compareTextInsensitive } from "../../../shared/formatting";
 import { isFreeModelId } from "../../../shared/freeModels";
 import { stableStringify } from "../shared/utils";
@@ -543,6 +544,7 @@ function fingerprintOpenCodeConfig(
   const ai = projectConfig.ai ?? {};
   // Hashed: the config holds API keys, and the fingerprint is written to disk.
   return sha256Hex(stableStringify({
+    consoleKeyOnly: true,
     apiKeys: ai.apiKeys ?? {},
     storedKeys: storedApiKeyProviderIds(),
     // Left out when there are none, so a cache from before API connections still matches.
@@ -847,6 +849,9 @@ function buildInventory(args: {
   const modelsByProvider = new Map<string, OpenCodeModelInfo[]>();
   for (const model of args.models) {
     if (model.enabled === false || !model.id?.trim() || !model.providerID?.trim()) continue;
+    // Paid plans are offered from registry listings only, with a marked Console
+    // key. An ambient integration must never advertise them as signed in.
+    if (isOpenCodeHouseProvider(model.providerID) && !modelOnlyRunsInOpenCode(model.providerID, model.id)) continue;
     const list = modelsByProvider.get(model.providerID) ?? [];
     list.push(model);
     modelsByProvider.set(model.providerID, list);
@@ -952,7 +957,11 @@ function buildInventory(args: {
   const addProvider = (id: string, name: string, envVars: string[] | undefined, hasConnection: boolean): void => {
     if (seen.has(id)) return;
     seen.add(id);
-    const credentialSource = resolveOpenCodeCredentialSource(args.projectConfig, id, envVars);
+    if (isOpenCodeHouseProvider(id)) {
+      hasConnection = false;
+      envVars = undefined;
+    }
+    const credentialSource = isOpenCodeHouseProvider(id) ? undefined : resolveOpenCodeCredentialSource(args.projectConfig, id, envVars);
     const count = modelCounts.get(id) ?? 0;
     providerInfos.push({
       id,

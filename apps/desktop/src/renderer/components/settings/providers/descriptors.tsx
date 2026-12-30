@@ -410,7 +410,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     // arbitrary. The count of connected providers is already in the message.
     credentialLine: () => null,
     SignIn: OpenCodeSignIn,
-    signInTitle: "Sign in to a model provider",
+    signInTitle: "Other providers",
     Body: OpenCodeBody,
   },
   // The four ACP providers. They are built from one shared table rather than

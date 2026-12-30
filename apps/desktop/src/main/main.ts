@@ -3305,6 +3305,7 @@ app.whenReady().then(async () => {
   const normalizeProjectRoot = (projectRoot: string) =>
     path.resolve(projectRoot);
   const projectContexts = new Map<string, AppContext>();
+  let openCodeRegistryReady = false;
   const projectInitPromises = new Map<string, Promise<AppContext>>();
   const closeContextPromises = new Map<string, Promise<void>>();
   const windowProjectRoots = new Map<number, string | null>();
@@ -7430,6 +7431,31 @@ app.whenReady().then(async () => {
 
     // ADE Free Models: one relay for every in-process project runtime.
     const { freeModelsRelayDepsFor, processFreeModelsRelay } = await import("./services/freeModels/freeModelsRelay");
+    // In-process desktop projects do not run the CLI's bootstrap. Share one
+    // registry here too, loading it only when an in-process project starts.
+    if (!openCodeRegistryReady) {
+      const [{ attachOpenCodePlanRegistry }, { createModelRegistryStore, createWorkerRegistryFetcher }] = await Promise.all([
+        import("./services/opencode/openCodeLaunchBinding"),
+        import("./services/router/modelRegistryStore"),
+      ]);
+      if (!openCodeRegistryReady) {
+        attachOpenCodePlanRegistry(createModelRegistryStore({
+          dir: path.join(machineAdeLayout.adeDir, "router"),
+          overrideFile: process.env.ADE_MODEL_REGISTRY_FILE?.trim() || null,
+          logger: localRuntimeLogger,
+          fetchSnapshot: createWorkerRegistryFetcher({
+            baseUrl: () => getSharedAccountDirectoryBaseUrl(),
+            getToken: async () => {
+              const auth = getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir });
+              const token = await requireSignedInAccountAccessToken(auth);
+              if (!token) throw new Error("Sign in to DAEX to refresh the OpenCode model list.");
+              return token;
+            },
+          }),
+        }));
+        openCodeRegistryReady = true;
+      }
+    }
     const agentChatService = createAgentChatService({
       projectHomeDir: settingsDir,
       listActivePrWatches: () => prService.chatWatchStore.activeBySession(),

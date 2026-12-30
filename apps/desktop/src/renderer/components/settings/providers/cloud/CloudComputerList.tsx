@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { CaretDown, CaretRight, Moon, Plus } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
 import { ADE_CLOUD_SIGNED_OUT_SENTENCE } from "../../../../../shared/adeCloudMachine";
@@ -37,8 +37,10 @@ import { MachineAccountsView, useMachineAccounts, useMachineProviderKeys } from 
 import { useAntigravitySignIn } from "../accounts/useAntigravitySignIn";
 import { ComputerMenuItem } from "../computers/ComputerMenus";
 import { CLOUD_COMPUTER_PLACE, KeyPlaceProvider, type ProviderKeyState } from "../keys/useAccountProviderKeys";
-import type { MachineFirstSettingsProvider } from "../providerPageModel";
+import { openCodeAccountsSummary, useOpenCodeAccounts } from "../opencode/OpenCodeAccounts";
+import type { MachineFirstPageProvider, MachineFirstSettingsProvider } from "../providerPageModel";
 import { CloudProviderSignInSheet, wakeUsesCredits } from "./CloudProviderSignInSheet";
+import { OpenCodeCloudKeys } from "./OpenCodeCloudKeys";
 
 /** On other tabs (`selected` false) only the count beside "DAEX Cloud" is needed: no clock, and no read of lanes that have no computer. */
 export function useProviderCloudLanes(selected: boolean) {
@@ -63,7 +65,9 @@ export function useProviderCloudLanes(selected: boolean) {
   };
 }
 
-type Provider = { provider: MachineFirstSettingsProvider; label: string };
+type Provider = { provider: MachineFirstPageProvider; label: string };
+/** A provider's sign-ins under the scope that is already set (`ProviderCatalogInScope`). */
+export type ProviderInScopeView = ComponentType<{ providerId: string }>;
 type LaneProps = Provider & {
   lane: DashLane;
   expanded: boolean;
@@ -72,6 +76,7 @@ type LaneProps = Provider & {
   onAutoStartConsumed?: () => void;
   /** The connection to this awake computer came up, or went away. */
   onConnected?: (pin: OpenProjectBinding, connected: boolean) => void;
+  InScope: ProviderInScopeView;
 };
 
 /** An awake computer that takes a connection. Every other row is only text: a read could wake it. */
@@ -138,7 +143,34 @@ function LaneGroup({ title, startOpen, children }: { title: string; startOpen: b
   );
 }
 
-export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: Provider & {
+/** The key every cloud computer shares. An account is signed in on one computer, so accounts are in its row. */
+function CloudKeyPanel({ provider, keys }: { provider: MachineFirstSettingsProvider; keys: ProviderKeyState }) {
+  const keySheet = useApiKeySheet(keys, BRAND.CLOUD_NAME);
+  const suggestion = useKeySuggestion(keys, provider, DAEX_CLOUD_WHERE_KEY);
+  return (
+    <>
+      {/* Only the key every cloud computer shares. An account is signed in on one computer, so accounts are in its row below. */}
+      <ProviderPanel title={`${BRAND.CLOUD_NAME} API key`} bodyStyle={{ gap: 10 }} actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}>
+        {keys.error ? (
+          <Banner layout="inline" model={{
+            id: "cloud-key-read", tone: "warning", title: keys.error,
+            actions: [keys.cloudReplacementId || keys.personalCloudAccess
+              ? { label: "Cloud key settings", variant: "secondary", onClick: keySheet.replace }
+              : { label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
+          }} />
+        ) : null}
+        <ApiKeyAccountCard keys={keys} inUse={keys.saved?.useForCloudChats === true} onSelect={null} onManage={keySheet.open} onReplace={keySheet.replace} />
+        {suggestion.shown ? <ApiKeySuggestionCard keys={keys} onDismiss={suggestion.dismiss} placeName={BRAND.CLOUD_NAME} onManage={keySheet.open} /> : null}
+        {keys.loading ? <p role="status">Checking for a saved key…</p>
+          : !keys.error && !keys.saved?.here && !suggestion.shown ? <p>Add a key to make it available on every cloud computer. New chats don't start on it unless you turn that on.</p> : null}
+      </ProviderPanel>
+      {keySheet.element}
+    </>
+  );
+}
+
+export function CloudComputerList({ provider, label, lanes, keys, onLanePin, InScope }: Provider & {
+  InScope: ProviderInScopeView;
   lanes: ReturnType<typeof useProviderCloudLanes>;
   /** The account's API key, as DAEX Cloud has it. */
   keys: ProviderKeyState;
@@ -153,8 +185,6 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
   const [autoStartKey, setAutoStartKey] = useState<string | null>(null);
   const [wakingKey, setWakingKey] = useState<string | null>(null);
   const [cloudSignInMachine, setCloudSignInMachine] = useState<CloudMachine | null>(null);
-  const keySheet = useApiKeySheet(keys, BRAND.CLOUD_NAME);
-  const suggestion = useKeySuggestion(keys, provider, DAEX_CLOUD_WHERE_KEY);
   if (!lanes.enabled) return <div className="kit-card ade-pv-machine-note">{ADE_CLOUD_SIGNED_OUT_SENTENCE}</div>;
 
   const canWakeToSignIn = (lane: DashLane) => isAntigravity
@@ -216,6 +246,7 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
           autoStartSignIn={autoStartKey === lane.key}
           onAutoStartConsumed={() => setAutoStartKey((current) => (current === lane.key ? null : current))}
           onConnected={onLanePin}
+          InScope={InScope}
         />
       );
     }
@@ -238,25 +269,10 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
   const moving = lanes.rows.filter((lane) => ![awake, asleep, gone].some((group) => group.includes(lane)));
   return (
     <div className="ade-pv-cloud-lanes">
-      {/* Copilot's list holds its accounts and its token. */}
-      {/* Only the key every cloud computer shares. An account is signed in on one computer, so accounts are in its row below. */}
-      {isCopilot ? <CopilotAccounts flow={cloudCopilot} keys={keys} mode="cloud" onChanged={() => invalidateAiDiscoveryCache()} /> : <ProviderPanel title={`${BRAND.CLOUD_NAME} API key`} bodyStyle={{ gap: 10 }}
-        actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}>
-        {keys.error ? (
-          <Banner layout="inline" model={{
-            id: "cloud-key-read", tone: "warning", title: keys.error,
-            actions: [keys.cloudReplacementId || keys.personalCloudAccess
-              ? { label: "Cloud key settings", variant: "secondary", onClick: keySheet.replace }
-              : { label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
-          }} />
-        ) : null}
-        <ApiKeyAccountCard keys={keys} inUse={keys.saved?.useForCloudChats === true} onSelect={null} onManage={keySheet.open} onReplace={keySheet.replace} />
-        {suggestion.shown ? <ApiKeySuggestionCard keys={keys} onDismiss={suggestion.dismiss} placeName={BRAND.CLOUD_NAME} onManage={keySheet.open} /> : null}
-        {keys.loading ? <p role="status">Checking for a saved key…</p>
-          : !keys.error && !keys.saved?.here && !suggestion.shown ? (
-            <p>Add a key to make it available on every cloud computer. New chats don't start on it unless you turn that on.</p>
-          ) : null}
-      </ProviderPanel>}
+      {provider === "opencode" ? <OpenCodeCloudKeys />
+        // Copilot's list holds its accounts and its token.
+        : provider === "copilot" ? <CopilotAccounts flow={cloudCopilot} keys={keys} mode="cloud" onChanged={() => invalidateAiDiscoveryCache()} />
+          : <CloudKeyPanel provider={provider} keys={keys} />}
 
       <header className="ade-pv-lanes-head">
         <h3>Cloud computers</h3>
@@ -276,7 +292,7 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
             <>{lanes.error} <button type="button" className="kit-btn" onClick={lanes.refresh}>Try again</button></>
           ) : isCopilot
             ? "No cloud computers yet."
-            : `No cloud computers yet. When you start a ${name} lane on ${BRAND.CLOUD_NAME}, you sign in there.`}
+            : `No cloud computers yet. When you start ${/^[aeiou]/iu.test(name) ? "an" : "a"} ${name} lane on ${BRAND.CLOUD_NAME}, you sign in there.`}
         </div>
       ) : null}
       {awake.map(row)}
@@ -285,7 +301,6 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
         <LaneGroup title={`Sleeping computers (${asleep.length})`} startOpen={false}>{asleep.map(row)}</LaneGroup>
       ) : null}
       {gone.length ? <LaneGroup title={`Other cloud lanes (${gone.length})`} startOpen={false}>{gone.map(row)}</LaneGroup> : null}
-      {keySheet.element}
       {cloudSignInMachine ? (
         <CloudProviderSignInSheet
           key={`antigravity:${cloudSignInMachine.instanceId}`}
@@ -400,9 +415,11 @@ function AwakeLane({ machineKey, onConnected, ...props }: LaneProps & { machineK
       <KeyPlaceProvider value={CLOUD_COMPUTER_PLACE}>
         {isProviderInstanceProvider(props.provider)
           ? <CloudAccounts {...props} provider={props.provider} />
-          : props.provider === "copilot"
-            ? <CloudCopilotLane {...props} />
-            : <CloudAntigravityLane {...props} />}
+          : props.provider === "opencode"
+            ? <CloudOpenCodeLane {...props} pin={connection.pin} />
+            : props.provider === "copilot"
+              ? <CloudCopilotLane {...props} />
+              : <CloudAntigravityLane {...props} />}
       </KeyPlaceProvider>
     </SettingsMachineScopeProvider>
   );
@@ -427,6 +444,28 @@ function CloudAccounts({ lane, provider, label, expanded, toggle, autoStartSignI
         <MachineAccountsView provider={provider} providerLabel={label} accounts={accounts} keys={keys}
           onAddOpened={autoStartSignIn ? onAutoStartConsumed : null} />
       ) : null}
+    </section>
+  );
+}
+
+/** An awake cloud computer's OpenCode: the sign-ins of the model providers inside it. They stay on that computer. */
+function CloudOpenCodeLane({ lane, provider, expanded, toggle, autoStartSignIn = false, onAutoStartConsumed, pin, InScope }: LaneProps & { pin: OpenProjectBinding | null }) {
+  const state = useOpenCodeAccounts(null, pin);
+  // Read again when the row closes: a sign-in may have changed it.
+  const { reload } = state;
+  const wasExpanded = useRef(expanded);
+  useEffect(() => {
+    if (wasExpanded.current && !expanded) void reload();
+    wasExpanded.current = expanded;
+  }, [expanded, reload]);
+  // OpenCode asks which model provider first, so "Add account" only opens the row.
+  useEffect(() => {
+    if (autoStartSignIn) onAutoStartConsumed?.();
+  }, [autoStartSignIn, onAutoStartConsumed]);
+  return (
+    <section className="kit-card ade-pv-awake">
+      <LaneRow lane={lane} summary={openCodeAccountsSummary(state)} expanded={expanded} toggle={toggle} />
+      {expanded ? <InScope providerId={provider} /> : null}
     </section>
   );
 }

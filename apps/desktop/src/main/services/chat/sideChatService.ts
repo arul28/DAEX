@@ -128,6 +128,8 @@ export type SideChatServiceDeps<
   runtimeMidTurn: (managed: TManaged) => boolean;
   activeTurnIdFor: (managed: TManaged) => string | null;
   hasLivePendingInput: (managed: TManaged) => boolean;
+  /** Inherit only a choice that still matches the side chat's model. */
+  openCodePinForSideChat: (parent: TManaged, modelId?: string | null) => import("../opencode/openCodeLaunchBinding").OpenCodeLaunchPin;
   /** The provider account the chat runs as, which its side chat keeps. */
   instanceIdOf: (managed: TManaged) => string | undefined;
   isUnattended: (managed: TManaged, actor?: AgentChatStartSideChatArgs["runtimeActor"]) => boolean;
@@ -432,6 +434,7 @@ export function createSideChatService<
     const created = await deps.createSession({
       laneId: parentSession.laneId,
       disableAutomaticApiKey: true,
+      ...(parentSession.provider === "opencode" ? deps.openCodePinForSideChat(parent, pickedModel?.modelId) : {}),
       ...(deps.isUnattended(parent, runtimeActor) ? { inheritedUnattended: true as const } : {}),
       ...(runtimeActor ? { runtimeActor } : {}),
       provider: parentSession.provider,

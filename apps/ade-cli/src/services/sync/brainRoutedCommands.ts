@@ -280,7 +280,7 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
       pruneRecords();
       const cacheKey = `${projectId}\u0000${peer.metadata?.deviceId ?? ""}\u0000${commandId}`;
       const argsFingerprint = remoteCommandArgsFingerprint(payload.args ?? {});
-      const live = isLiveSessionCommand(action);
+      const live = isLiveSessionCommand(action, payload.args);
       const existing = live ? undefined : records.get(cacheKey);
       if (existing) {
         if (existing.action !== action || existing.argsFingerprint !== argsFingerprint) {

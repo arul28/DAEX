@@ -2021,7 +2021,7 @@ export type OpenCodeCloudLoginInfo = {
   /** The answers it was set up with (project, location, profile). Never secret. */
   details: Record<string, string>;
   readiness: OpenCodeCloudReadiness;
-  /** Saved to the ADE account, so every signed-in machine sets it up too. */
+  /** Older machines may have saved this reference to the account. New logins are local. */
   synced: boolean;
 };
 export type OpenCodeCloudReadiness =
@@ -2030,14 +2030,31 @@ export type OpenCodeCloudReadiness =
   | { state: "needs_login"; detail: string; command: string }
   /** ADE cannot check this kind of login. */
   | { state: "unknown" };
-export type OpenCodeAccountsResult = { accounts: OpenCodeAccount[] };
-export type OpenCodeAccountActionResult = { ok: boolean; error?: string };
-export type OpenCodeCloudConnectResult = { ok: boolean; accountId?: string; error?: string };
+/** DAEX session coordinates only. No provider session, command, output or credential. */
+export type OpenCodeAccountBlocker = {
+  providerId: string;
+  kind: "chat" | "cli";
+  sessionId: string;
+  label: string;
+  laneId?: string;
+  projectId?: string;
+};
+export type OpenCodeAccountsResult = {
+  accounts: OpenCodeAccount[];
+  blockers?: OpenCodeAccountBlocker[];
+  /** Old Console sign-ins are unusable. Only their provider names may be shown. */
+  legacyHouseOAuthProviderIds?: string[];
+};
+export type OpenCodeAccountActionResult = { ok: boolean; error?: string; blockers?: OpenCodeAccountBlocker[] };
+export type OpenCodeCloudConnectResult = OpenCodeAccountActionResult & { accountId?: string };
 export type OpenCodeProviderAuthMethods = Record<string, OpenCodeProviderAuthMethod[]>;
 export interface OpenCodeOAuthStartResult {
   url: string;
   method: "auto" | "code";
   instructions: string;
+  /** A refused start has no attempt, URL or instructions. */
+  error?: string;
+  blockers?: OpenCodeAccountBlocker[];
 }
 export interface OpenCodeOAuthStatusEvent {
   providerId: string;
@@ -2516,12 +2533,6 @@ export type AiChatConfig = {
    * takes over when its daily allowance is out. Lives in `local.yaml`.
    */
   smartDecisionsEnabled?: boolean;
-  /**
-   * Once OpenCode's free allowance is out, spend the user's own OpenCode Zen
-   * balance on Jev before the ADE bonus. Off unless set to true; needs a Zen
-   * sign-in on this machine.
-   */
-  jevZenCreditEnabled?: boolean;
   /**
    * The Smart decisions groups (`shared/jevSettings.ts`), each on unless set
    * to false and only asked while `smartDecisionsEnabled` is on: whether a

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { handleAccountVaultRoute, handleDirectoryLinearLeasePublish, MAX_ITEMS_PER_READ } from "../src/accountVault";
 import { assertDirectoryProvenance } from "../src/attention";
 import { WHERE_AS_BEFORE_KEY } from "../../account-directory/src/whereScope";
@@ -358,6 +358,7 @@ describe("account vault", () => {
       sealed({ kind: "provider_login", key: "codex/0123456789ab.base" }),
       sealed({ kind: "provider_login", key: "codex/0123456789ab/x.work" }),
       sealed({ kind: "provider_login", key: "proxy/0123456789ab.base" }),
+      sealed({ kind: "provider_login", key: "opencode/0123456789ab.base", refreshOwner: "dev-1" }),
     ];
     expect((await put(items)).status).toBe(400);
     const response = await call("PUT", "/attention/account/vault", { items, itemResults: true, sentAt: new Date().toISOString() });
@@ -372,12 +373,18 @@ describe("account vault", () => {
         { status: "rejected", reason: expect.stringContaining("no longer shared") },
         { status: "rejected", reason: expect.stringContaining("no longer shared") },
         { status: "rejected", reason: expect.stringContaining("retired") },
+        { status: "rejected", reason: expect.stringContaining("OpenCode") },
       ],
     });
     expect((await call("GET", "/attention/account/vault")).body.items).toEqual([]);
     // Saved OpenAI API keys for Codex remain accepted.
     const apiKeyItem = sealed({ kind: "integration", key: "cloud-key-codex", value: JSON.stringify({ v: 1, token: "sk-live-test", savedAt: 1 }) });
-    expect((await put([apiKeyItem])).status).toBe(200);
+    expect((await put([
+      apiKeyItem,
+      sealed({ kind: "provider_api_key", key: "opencode" }),
+      sealed({ kind: "integration", key: "opencode/0123456789ab.base" }),
+      sealed({ kind: "provider_login", key: "pi/0123456789ab.opencode" }),
+    ])).status).toBe(200);
   });
 
   it("answers each item on its own when asked, writing the good ones", async () => {
@@ -552,6 +559,35 @@ describe("account vault", () => {
     expect(one.body.item).toMatchObject({ key: "anthropic", value: "sk-live-abc123" });
     const missing = await call("GET", "/attention/account/vault/item?scope=all&kind=provider_key&key=other-account");
     expect(missing).toEqual({ status: 200, body: { ok: true, item: null } });
+  });
+
+  it("hides old OpenCode login copies from status and refuses to move or end them", async () => {
+    const key = "opencode/0123456789ab.base";
+    const ref = { scope: "all", kind: "provider_login", key };
+    // An existing row predates the write guard. Reads must never open it.
+    const prior = migratedDb(migrationFiles(path.join(__dirname, "../migrations")))();
+    env = { ...env, DB: d1Over(prior).DB } as never;
+    prior.prepare(`
+      insert into account_vault_items(user_id, scope_key, item_kind, item_key, ciphertext, updated_at, deleted)
+      values (?, 'all', 'provider_login', ?, 'v2.AAAA.BBBB', ?, 0)
+    `).run(USER, key, new Date().toISOString());
+    const decrypt = vi.spyOn(crypto.subtle, "decrypt");
+    try {
+      for (const change of [{ machine: "cloud", on: true }, { end: true }]) {
+        expect((await call("PUT", "/attention/account/vault/where", { items: [ref], ...change })).status).toBe(400);
+      }
+      expect((await call("GET", "/attention/account/vault/keys?scope=all")).body.items).toEqual([]);
+      const named = await call("GET", `/attention/account/vault/item?scope=all&kind=provider_login&key=${encodeURIComponent(key)}`);
+      expect(named.body.item).toMatchObject({ key, value: null });
+      const { items } = (await call("GET", "/attention/account/vault")).body;
+      expect(items).toMatchObject([{ key, value: null }]);
+      expect(items).not.toHaveProperty("0.deleted");
+      expect(items).not.toHaveProperty("0.withheld");
+      expect(decrypt).not.toHaveBeenCalled();
+    } finally {
+      decrypt.mockRestore();
+      prior.close();
+    }
   });
 
   it.each(["antigravity", "codex"])("redacts retired %s logins without telling released desktops to sign out", async (provider) => {
@@ -847,6 +883,8 @@ describe("account vault", () => {
     const preserved: Array<[string, string]> = [
       ["provider_api_key", "openai"],
       ["provider_api_key", "anthropic"],
+      // OpenCode retirement must not purge or tombstone the legacy record.
+      ["provider_login", "opencode/0123456789ab.base"],
       ["integration", "cloud-key-codex"],
       ["integration", "api-connection/conn_1"],
       ["integration", "linear"],

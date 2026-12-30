@@ -319,6 +319,7 @@ export function createLaneShareMoveChat(deps: LaneShareMoveChatDeps) {
     const readOnly = laneShareMoveReadOnlyFields(provider);
     if (!readOnly) return { sessionId: null, note: noChat };
     const session = await deps.createSession({
+      disableAutomaticApiKey: true,
       laneId: lane.id,
       provider,
       model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,

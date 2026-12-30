@@ -12,20 +12,19 @@ import { isOpenCodeApiConnectionProviderId } from "../../../../../shared/apiConn
 import { useCloudModelCatalog } from "../../../../state/cloudModelCatalog";
 import { accountReadStamp, accountScope, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
 import { useAppStore } from "../../../../state/appStore";
-import { openExternalUrl } from "../../../../lib/openExternal";
 import { extractError } from "../../../../lib/format";
 import { Banner } from "../../../ui/notice";
-import { Dialog, confirmDialog } from "../../../ui/dialog";
 import { availableProviderDescriptors } from "../descriptors";
 import { ONLY_CLOUD, ProviderApiKeySheet } from "../keys/ProviderApiKeySheet";
 import { providerBrand } from "../providerBrand";
-import { isMachineFirstSettingsProvider } from "../providerPageModel";
+import { isMachineFirstPageProvider } from "../providerPageModel";
 import { nativeKeyProvider } from "../../../../../shared/types/apiCredentials";
 import { NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL } from "../providerSignInView";
 import { ProviderTileView, withApiKeysTile, type ProviderTileAction } from "../ProviderTileView";
 import { refreshCloudMachines, useCloudMachines, watchedCloudMachines, watchedCloudMachinesError } from "../../../remoteTargets/useCloudMachines";
 import { useHomeComposerDraftStore } from "../../../home/homeLayout";
 import { useLeaveSettingsForHome } from "../../useLeaveSettingsForHome";
+import { CloudKeyDialog } from "./CloudKeyDialog";
 import { cloudComputerForSignIn, CloudProviderSignInSheet, SignInAtFirstChatDialog } from "./CloudProviderSignInSheet";
 import { BRAND } from "../../../../../shared/brand";
 import "../../ProvidersSection.css";
@@ -49,14 +48,12 @@ type AccountSignIns = Awaited<ReturnType<AccountCloudLaunchesBridge["signIns"]>>
  * none; one that signs in only in ADE desktop says so. Every provider keeps its
  * tile when the account server can't be reached.
  *
- * `onOpenAccounts`: a computer of the person's own is connected, so the
- * machine-first providers open its accounts, and no tile starts a sign-in on (or wakes) a cloud
+ * `onOpenAccounts`: a computer of the person's own is connected, so the providers
+ * that keep accounts on each computer open there, and no tile starts a sign-in on (or wakes) a cloud
  * computer in its place.
  */
-export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpenCode }: {
+export function AccountCloudProvidersPanel({ onOpenAccounts }: {
   onOpenAccounts?: (provider: string) => void;
-  openCodeOnly: boolean;
-  onOpenCode: () => void;
 }) {
   const navigate = useNavigate();
   const { catalog, error: catalogError, retry } = useCloudModelCatalog(true);
@@ -136,6 +133,19 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
       }
     };
   }, [reload]);
+
+  /** One write to the account's keys. Rejects with the reason, and the list is read again either way. */
+  const changeKey = async (write: (api: AccountCloudLaunchesBridge) => Promise<CloudAccountSignIns>) => {
+    const api = window.ade?.cloudLaunches;
+    if (!api) throw new Error(`Reload ${BRAND.NAME} Web to change this key.`);
+    const apply = beginChange();
+    try {
+      apply(await write(api));
+    } catch (failure) {
+      apply(null);
+      throw failure;
+    }
+  };
 
   const [editing, setEditing] = useState<string | null>(null);
   const computers = useCloudMachines(true, { settle: false });
@@ -226,10 +236,8 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
       <section className="ade-pvl" id="ai-providers" data-settings-anchor="ai-providers" data-place="ade-cloud">
         <header className="ade-pvl-head">
           <span className="ade-pvl-summary">
-            {openCodeOnly
-              ? "OpenCode can use your API keys or an OpenRouter key."
-              : onOpenAccounts
-              ? `Claude Code, Codex, and Antigravity use the sign-ins on your computers. GitHub Copilot accounts work on your computers and ${BRAND.CLOUD_NAME}. API keys saved here are available on ${BRAND.CLOUD_NAME}.`
+            {onOpenAccounts
+              ? `Claude Code, Codex, Antigravity and OpenCode use the sign-ins on your computers. GitHub Copilot accounts work on your computers and ${BRAND.CLOUD_NAME}. API keys saved here are available on ${BRAND.CLOUD_NAME}.`
               : sharingOff
                 ? `Sign-in sharing with ${BRAND.CLOUD_NAME} is off, so provider sign-ins stay on each computer. Saved API keys still work.`
                 : "Sign in once here, or when you start a chat. Your next cloud chats use the same account."}
@@ -275,12 +283,12 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
         <div className="ade-pvl-grid">
           {withApiKeysTile(tiles.map(({ descriptor, signIn: saved, tile }) => {
             const openCode = descriptor.id === "opencode";
-            if (openCodeOnly && !openCode) return null;
             const brand = providerBrand(descriptor.id);
             const edit = tile.key && saved ? () => setEditing(descriptor.id) : undefined;
-            const accounts = onOpenAccounts && isMachineFirstSettingsProvider(descriptor.id) ? () => onOpenAccounts(descriptor.id) : undefined;
-            const action: ProviderTileAction | null = openCode && edit
-              ? { kind: "button", label: saved?.saved ? "Edit OpenRouter" : "OpenRouter", aria: saved?.saved ? "Edit OpenRouter key" : "Add OpenRouter key", run: edit }
+            const accounts = onOpenAccounts && isMachineFirstPageProvider(descriptor.id) ? () => onOpenAccounts(descriptor.id) : undefined;
+            const action: ProviderTileAction | null = openCode
+              // Its keys are on the API keys page, and an older OpenRouter key on its DAEX Cloud page and on Pi.
+              ? null
               : (accounts || hasOwnKey(descriptor.id)) && edit && saved?.saved
               // The tile opens the accounts/machine-first page, so the saved key needs its own way in.
               ? { kind: "button", label: `Manage ${keyWord(descriptor.id)}`, aria: `Manage your ${descriptor.label} ${keyWord(descriptor.id)}`, run: edit }
@@ -299,11 +307,9 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
                 facts={[{ text: tile.fact }]}
                 accent={brand.neutral ? "var(--color-fg)" : brand.accent}
                 action={action}
-                onOpen={openCode && !openCodeOnly
-                  ? onOpenCode
-                  : accounts ?? (isMachineFirstSettingsProvider(descriptor.id)
-                    ? () => navigate(settingsRouteFor(`agents.provider.${descriptor.id}`, "cloud"))
-                    : edit)}
+                onOpen={accounts ?? (isMachineFirstPageProvider(descriptor.id)
+                  ? () => navigate(settingsRouteFor(`agents.provider.${descriptor.id}`, "cloud"))
+                  : edit)}
                 wrapFacts
               />
             );
@@ -343,11 +349,15 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
           onClose={() => setEditing(null)}
         />
       ) : edited?.signIn ? (
-        <ProviderKeyDialog
+        <CloudKeyDialog
           key={edited.descriptor.id}
           label={edited.descriptor.label}
-          signIn={edited.signIn}
-          beginChange={beginChange}
+          keyName={edited.signIn.keyName}
+          keyUrl={edited.signIn.keyUrl}
+          saved={edited.signIn.saved}
+          description={`It saves to your account, so every cloud computer can use ${edited.descriptor.label}.`}
+          save={(key) => changeKey((api) => api.saveSignIn(edited.signIn!.id, key))}
+          remove={() => changeKey((api) => api.removeSignIn(edited.signIn!.id))}
           onClose={() => setEditing(null)}
         />
       ) : null}
@@ -373,7 +383,7 @@ function unlistedTile(listed: boolean, failed: boolean): AccountTile {
 /** A tile while a computer is connected: accounts are its own, and other sign-ins happen on it. */
 function connectedTile(provider: string, tile: AccountTile): AccountTile {
   if (tile.state === "connected") return tile;
-  if (isMachineFirstSettingsProvider(provider)) {
+  if (isMachineFirstPageProvider(provider)) {
     return {
       ...tile,
       state: "unknown",
@@ -396,12 +406,20 @@ function accountTile(
   const kind = provider.remoteSignIn;
   const ownKey = hasOwnKey(provider.provider);
   const key = kind === "api_key" || ownKey;
-  if (provider.provider === "opencode" && provider.models.some(model =>
-    isOpenCodeApiConnectionProviderId(model.id.split("/", 2)[1])
-  )) {
-    return { state: "connected", chipLabel: "API CONNECTED", chipTone: "ok",
-      fact: facts.signIn?.saved ? "API connections and OpenRouter key available" : "Uses shared API connections. OpenRouter is optional.",
-      key, signsIn: false };
+  if (provider.provider === "opencode") {
+    if (provider.models.some((model) => isOpenCodeApiConnectionProviderId(model.id.split("/", 2)[1]))) {
+      return { state: "connected", chipLabel: "Connected", chipTone: "ok", fact: "Uses your API keys", key: false, signsIn: false };
+    }
+    return {
+      state: "unknown",
+      chipLabel: null,
+      chipTone: undefined,
+      fact: facts.signIn?.saved
+        ? "OpenRouter key saved. Accounts stay on each cloud computer"
+        : "Zen Free needs no sign-in. Accounts stay on each cloud computer",
+      key: false,
+      signsIn: false,
+    };
   }
   if (facts.signIn?.saved && (key || !facts.sharingOff)) {
     return { state: "connected", chipLabel: ownKey ? (provider.provider === "copilot" ? "Token saved" : "Key saved") : SIGNED_IN_LABEL, chipTone: "ok", fact: ownKey ? `${facts.signIn.keyName} available for Cloud chats` : key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key, signsIn: false };
@@ -442,107 +460,9 @@ function accountTile(
     if (!facts.read) return { state: "checking", chipLabel: null, chipTone: undefined, fact: "Uses your own account", key, signsIn: false };
     return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: "Uses your own account", key, signsIn: true };
   }
-  if (provider.provider === "opencode") {
-    return { state: "unknown", chipLabel: null, chipTone: undefined, fact: "Use API connections or OpenRouter", key, signsIn: false };
-  }
   const fact = facts.signIn ? `Uses your ${facts.signIn.keyName}` : "Uses an API key";
   if (!facts.read) return { state: "checking", chipLabel: null, chipTone: undefined, fact, key, signsIn: false };
   return facts.vaultUnknown
     ? { state: "unknown", chipLabel: UNKNOWN_LABEL, chipTone: undefined, fact, key, signsIn: false }
     : { state: "sign-in", chipLabel: NOT_SIGNED_IN_LABEL, chipTone: "warn", fact, key, signsIn: false };
-}
-
-/** Add, replace or remove one provider's DAEX Cloud key. Codex, Antigravity and Copilot use `ProviderApiKeySheet`: their key can go to every computer. */
-function ProviderKeyDialog({
-  label,
-  signIn,
-  beginChange,
-  onClose,
-}: {
-  label: string;
-  signIn: CloudAccountSignIn;
-  /** Starts a change; call what it returns once, with the list the server sent back (null: the change failed). */
-  beginChange: () => (next: CloudAccountSignIns | null) => void;
-  onClose: () => void;
-}) {
-  const [value, setValue] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<{ title: string; detail: string } | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-
-  const change = async (title: string, write: (api: AccountCloudLaunchesBridge) => Promise<CloudAccountSignIns>) => {
-    const api = window.ade?.cloudLaunches;
-    if (!api || busy) return;
-    setBusy(true);
-    setError(null);
-    const apply = beginChange();
-    try {
-      apply(await write(api));
-      onClose();
-    } catch (failure) {
-      apply(null);
-      setError({ title, detail: extractError(failure) });
-      setBusy(false);
-    }
-  };
-  const save = () => {
-    const key = value.trim();
-    if (key) void change(`Couldn't save the key for ${label}`, (api) => api.saveSignIn(signIn.id, key));
-  };
-  const remove = async () => {
-    const ok = await confirmDialog({
-      title: `Remove your ${label} key?`,
-      message: `${BRAND.CLOUD_NAME} chats can't use this provider until you add a key again.`,
-      confirmLabel: "Remove",
-      destructive: true,
-    });
-    if (ok) await change(`Couldn't remove the key for ${label}`, (api) => api.removeSignIn(signIn.id));
-  };
-
-  return (
-    <Dialog
-      open
-      onOpenChange={(open) => { if (!open && !busy) onClose(); }}
-      title={signIn.saved ? `${label} key` : `Add your ${label} key`}
-      description={`It saves to your account, so every cloud computer can use ${label}.`}
-      size="sm"
-      initialFocusRef={inputRef}
-      footerStart={signIn.saved
-        ? <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" data-tone="crit" disabled={busy} onClick={() => void remove()}>Remove</button>
-        : signIn.keyUrl
-          ? <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={() => openExternalUrl(signIn.keyUrl)}>Get a key</button>
-          : undefined}
-      actions={[
-        { label: busy ? "Saving…" : signIn.saved ? "Replace key" : "Save key", onClick: save, disabled: busy || !value.trim() },
-        { label: "Cancel", onClick: onClose, disabled: busy },
-      ]}
-    >
-      <input
-        ref={inputRef}
-        className="kit-input w-full"
-        type="password"
-        disabled={busy}
-        autoComplete="off"
-        spellCheck={false}
-        placeholder={signIn.keyName}
-        aria-label={`${signIn.keyName} for ${label}`}
-        value={value}
-        onChange={(event) => setValue(event.target.value)}
-        onKeyDown={(event) => { if (event.key === "Enter") save(); }}
-      />
-      {error ? (
-        <Banner
-          layout="inline"
-          style={{ marginTop: 10 }}
-          model={{
-            id: "account-cloud-provider-key",
-            tone: "error",
-            title: error.title,
-            detail: error.detail,
-            report: { surface: "settings_providers_account_cloud", code: "cloud_sign_in_write_failed", technicalDetail: error.detail },
-          }}
-        />
-      ) : null}
-    </Dialog>
-  );
 }

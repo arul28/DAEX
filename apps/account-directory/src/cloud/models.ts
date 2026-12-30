@@ -101,8 +101,8 @@ const isFreeZenModel = (model: OpenCodeModel): boolean => modelOnlyRunsInOpenCod
 /**
  * Paid / subscription OpenCode models from the newest models.dev snapshot:
  * OpenCode Go (`opencode-go/*`) and paid OpenCode Zen (`opencode/*`, non-free).
- * Carried `opencode.ai` logins run both on DAEX Cloud computers, so web,
- * desktop and iPhone pickers can offer them before any computer exists. A
+ * The catalog describes both plans before a computer exists. Launch still
+ * requires an explicit, eligible Console key and model for that plan. A
  * `-fast` model stays a row of its own, as a running OpenCode lists it.
  */
 function openCodePaidDescriptors({ go, zen }: OpenCodeModels): ModelDescriptor[] {

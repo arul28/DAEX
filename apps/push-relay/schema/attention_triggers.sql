@@ -99,6 +99,7 @@ or (
   new.item_kind = 'provider_login'
   and (
     substr(new.item_key, 1, 6) = 'codex/'
+    or substr(new.item_key, 1, 9) = 'opencode/'
     or substr(new.item_key, 1, 12) = 'antigravity/'
   )
   and new.ciphertext <> ''
@@ -138,6 +139,7 @@ or (
   new.item_kind = 'provider_login'
   and (
     substr(new.item_key, 1, 6) = 'codex/'
+    or substr(new.item_key, 1, 9) = 'opencode/'
     or substr(new.item_key, 1, 12) = 'antigravity/'
   )
   and new.ciphertext <> ''

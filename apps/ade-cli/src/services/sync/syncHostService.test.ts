@@ -5624,7 +5624,9 @@ describe("sync host account authentication", () => {
       action: "respondToInput" as const,
       result: { ok: true },
     }));
+    const onRemoteUse = vi.fn();
     const handler = createBrainProjectActionsSyncHandler({
+      onRemoteUse,
       logger: createDiscoveryLogger(),
       projectCatalogProvider: {
         listProjects: vi.fn(async () => ({ projects: [] })),
@@ -5640,7 +5642,7 @@ describe("sync host account authentication", () => {
       personalChatScope: {
         capabilities: vi.fn(() => ({
           version: 1 as const,
-          actions: ["createScheduledWork" as const, "respondToInput" as const],
+          actions: ["createScheduledWork" as const, "respondToInput" as const, "updateSession" as const],
           pushEvents: true,
         })),
         call: personalCall, answerCloudTierRequest: vi.fn(),
@@ -5675,54 +5677,35 @@ describe("sync host account authentication", () => {
         return client;
       };
 
+      const command = (client: Awaited<ReturnType<typeof connectPaired>>, payload: SyncCommandPayload) => {
+        client.ws.send(encodeSyncEnvelope({ type: "command", requestId: payload.commandId, payload }));
+        return waitForEnvelope(client.envelopes, "command_result", payload.commandId);
+      };
       const viewer = await connectPaired(viewerPeer, viewerSecret, "viewer-hello");
-      viewer.ws.send(encodeSyncEnvelope({
-        type: "command",
-        requestId: "viewer-scheduled",
-        payload: {
-          commandId: "viewer-scheduled",
-          action: "personalChats.createScheduledWork",
-          args: { sessionId: "p-1", prompt: "run" },
-        } satisfies SyncCommandPayload,
-      }));
-      await expect(waitForEnvelope(viewer.envelopes, "command_result", "viewer-scheduled"))
-        .resolves.toMatchObject({ payload: { ok: false, error: { code: "forbidden_command" } } });
-      expect(personalCall).not.toHaveBeenCalled();
-
-      viewer.ws.send(encodeSyncEnvelope({
-        type: "command",
-        requestId: "viewer-respond",
-        payload: {
-          commandId: "viewer-respond",
-          action: "personalChats.respondToInput",
-          args: { sessionId: "p-1", itemId: "item-1", answer: "1" },
-        } satisfies SyncCommandPayload,
-      }));
-      await expect(waitForEnvelope(viewer.envelopes, "command_result", "viewer-respond"))
-        .resolves.toMatchObject({ payload: { ok: true, result: { ok: true } } });
-      expect(personalCall).toHaveBeenLastCalledWith(
-        "respondToInput",
-        { sessionId: "p-1", itemId: "item-1", answer: "1" },
-        undefined,
-      );
-
       const controller = await connectPaired(controllerPeer, controllerSecret, "controller-hello");
-      controller.ws.send(encodeSyncEnvelope({
-        type: "command",
-        requestId: "controller-respond",
-        payload: {
-          commandId: "controller-respond",
-          action: "personalChats.respondToInput",
-          args: { sessionId: "p-1", itemId: "item-1", answer: "1" },
-        } satisfies SyncCommandPayload,
-      }));
-      await expect(waitForEnvelope(controller.envelopes, "command_result", "controller-respond"))
-        .resolves.toMatchObject({ payload: { ok: true, result: { ok: true } } });
-      expect(personalCall).toHaveBeenLastCalledWith(
-        "respondToInput",
-        { sessionId: "p-1", itemId: "item-1", answer: "1" },
-        { userClient: true },
-      );
+      const denied = { payload: { ok: false, error: { code: "forbidden_command" } } };
+      await expect(command(viewer, {
+        commandId: "viewer-scheduled", action: "personalChats.createScheduledWork",
+        args: { sessionId: "p-1", prompt: "run" },
+      })).resolves.toMatchObject(denied);
+      for (const client of [viewer, controller]) {
+        await expect(command(client, {
+          commandId: "reconnect", action: "personalChats.updateSession",
+          args: { sessionId: "p-1", modelId: "opencode/opencode/model", openCodeReconnect: {} },
+        })).resolves.toMatchObject(denied);
+      }
+      expect(personalCall).not.toHaveBeenCalled();
+      expect(onRemoteUse).not.toHaveBeenCalled();
+
+      const answer = { sessionId: "p-1", itemId: "item-1", answer: "1" };
+      for (const client of [viewer, controller]) {
+        await expect(command(client, {
+          commandId: "respond", action: "personalChats.respondToInput", args: answer,
+        })).resolves.toMatchObject({ payload: { ok: true, result: { ok: true } } });
+        expect(personalCall).toHaveBeenLastCalledWith(
+          "respondToInput", answer, client === controller ? { userClient: true } : undefined,
+        );
+      }
     } finally {
       for (const client of clients) client.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -6817,10 +6800,11 @@ describe("CTO-gated Linear sync commands", () => {
         // service registers it. Their absence is exactly what feature
         // detection is for, so asserting them here would be asserting the fixture.
         if (action.startsWith("apple.") || action.startsWith("android.")) continue;
-        // Even the account list and sign-in status expose private GitHub identities.
-        const copilotAccount = action.startsWith("ai.copilotAccounts");
-        const viewerBlocked = copilotAccount || viewerBlockedActions.has(action);
-        const controllerAllowed = copilotAccount || controllerAllowedActions.has(action);
+        // Account lists and sign-in status can expose private identities.
+        const privateAccount = action.startsWith("ai.copilotAccounts") || action.startsWith("ai.opencode")
+          || action === "ai.setOpencodeProviderKey" || action === "ai.clearOpencodeProviderKey";
+        const viewerBlocked = privateAccount || viewerBlockedActions.has(action);
+        const controllerAllowed = privateAccount || controllerAllowedActions.has(action);
         // Optional actions answered by the runtime's own stores rather than a
         // project service are registered at runtime scope; the phone sees the
         // scope in the descriptor either way.
@@ -6831,11 +6815,8 @@ describe("CTO-gated Linear sync commands", () => {
           "cloud.read",
           "cloud.write",
           "cloud.respondExternalApproval",
-          // An agent's sign-in lands in the machine's home, never a project.
-          "ai.cliLoginStart",
-          "ai.cliLoginStatus",
-          "ai.cliLoginSubmitCode",
-          "ai.cliLoginCancel",
+          // Agent and OpenCode sign-ins are machine-local.
+          "ai.cliLoginStart", "ai.cliLoginStatus", "ai.cliLoginSubmitCode", "ai.cliLoginCancel",
           "ai.antigravitySignInStart",
           "ai.antigravitySignInStatus",
           "ai.antigravitySignInComplete",
@@ -6847,7 +6828,7 @@ describe("CTO-gated Linear sync commands", () => {
         // Provider accounts are machine-wide config homes, never a project's;
         // an update is the machine's.
         // The App Store Connect key is the account's too.
-        const scope = copilotAccount || RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
+        const scope = privateAccount || RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
           ? "runtime"
           : "project";
         // Policy shape varies (lifecycle mutations are additionally queueable);

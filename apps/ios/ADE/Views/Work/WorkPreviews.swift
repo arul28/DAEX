@@ -577,7 +577,8 @@ func workPreviewChatSessionView(
   hasOlderHistory: Bool = false,
   isLive: Bool = true,
   errorMessage: String? = nil,
-  onBackgroundCommand: (@MainActor (String) async -> Void)? = nil
+  onBackgroundCommand: (@MainActor (String) async -> Void)? = nil,
+  openCodeKey: WorkOpenCodeKeyActions? = nil
 ) -> WorkChatSessionView {
   var summary = WorkPreviewData.chatSummary
   if let provider {
@@ -631,6 +632,7 @@ func workPreviewChatSessionView(
     onSelectCopilotTiers: { _, _ in true }
   )
   if billingHold != nil { actions.onReviewCloudKey = {} }
+  actions.openCodeKey = openCodeKey
   var view = WorkChatSessionView(
     session: WorkChatSessionRenderContext(WorkPreviewData.terminalSession),
     chatSummaryContext: summaryContext,
@@ -2326,6 +2328,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case newChatFree = "new-chat-free"
   /// A new person's sign-in card before a send, with "Use a free model".
   case chatSignInFree = "chat-signin-free"
+  /// A paid OpenCode chat that needs a key. See `WorkOpenCodeKeyPreviewHost`.
+  case chatOpenCodeKey = "chat-opencode-key"
   /// The Hub's glass composer over a scrolling list; `-adePreviewFocusComposer`
   /// opens it. See `HubComposerPreviewHost` in `WorkNewChatScreen.swift`.
   case hubComposer = "hub-composer"
@@ -2415,6 +2419,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case accountDetail = "account-detail"
   case accountRemoveLogin = "account-remove-login"
   case accountsRemovedLogin = "accounts-removed-login"
+  case openCodeAccounts = "opencode-accounts"
   /// "Continue on another machine" with fixture machines and blockers. See
   /// `WorkCrossMachineHandoffPreviewHost`.
   case handoffSheet = "handoff-sheet"
@@ -2881,6 +2886,8 @@ struct ADEPreviewScreenHost: View {
       ProviderAccountsPreviewHost(screen: .removeLogin)
     case .accountsRemovedLogin:
       ProviderAccountsPreviewHost(screen: .removedLogin)
+    case .openCodeAccounts:
+      OpenCodeAccountsPreviewHost()
     case .chatScroll:
       WorkChatScrollBenchScreen(options: .fromLaunchArguments())
     case .chatInfo:
@@ -3138,6 +3145,8 @@ struct ADEPreviewScreenHost: View {
       WorkNewChatPreviewHost(freeModelsFixture: true)
     case .chatSignInFree:
       WorkFreeModelsSignInPreviewHost()
+    case .chatOpenCodeKey:
+      WorkOpenCodeKeyPreviewHost()
     case .hubComposer:
       HubComposerPreviewHost()
     case .personalNewChat:

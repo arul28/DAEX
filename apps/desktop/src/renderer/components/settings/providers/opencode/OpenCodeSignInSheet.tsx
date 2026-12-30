@@ -1,8 +1,7 @@
 /**
  * What an OpenCode sign-in shows inside a sign-in sheet, and the sheet itself
- * in the provider's own colors. `OAuthConnectModal` is this sheet alone;
- * `OpenCodeProviderDetailModal` runs the same sign-in in place, so there is
- * one sheet on screen and Cancel goes back to the provider.
+ * in the provider's own colors. `OpenCodeProviderDetailModal` runs the sign-in
+ * in place, so there is one sheet on screen and Cancel goes back to the provider.
  */
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { Globe } from "@phosphor-icons/react";
@@ -10,7 +9,6 @@ import { BRAND } from "../../../../../shared/brand";
 import { openCodeOAuthUrlReturnsToLocalhost } from "../../../../../shared/opencodeOAuth";
 import { isWebClientMode } from "../../../../lib/webClientMode";
 import type { DialogAction } from "../../../ui/dialog";
-import { useSignInApiKey } from "../keys/SignInApiKey";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
 import { formatSignInFailureReport } from "../providerDiagnosticsReport";
 import {
@@ -58,8 +56,6 @@ export function OpenCodeSheet({
 }) {
   const brand = useMemo(() => openCodeProviderBrand(providerId, providerName), [providerId, providerName]);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const { pin } = useSettingsMachineScope();
-  const key = useSignInApiKey("opencode", "OpenCode", pin, onClose);
   const shownKey = useRef(viewKey);
   useEffect(() => {
     if (shownKey.current === viewKey) return;
@@ -71,12 +67,10 @@ export function OpenCodeSheet({
     (root.querySelector<HTMLElement>("[data-sheet-focus]") ?? panel).focus({ preventScroll: true });
     root.querySelector(".ade-sis-body")?.scrollTo({ top: 0 });
   }, [viewKey]);
-  if (key.sheet) return key.sheet;
   return (
     <SignInSheetDialog
       providerId={providerId}
       brand={brand}
-      art={brand.artMark ? <span className="ade-oc-art" aria-hidden>{brand.artMark(148)}</span> : undefined}
       title={title}
       place={place}
       turn={turn}
@@ -84,7 +78,8 @@ export function OpenCodeSheet({
       closeLabel="Close"
       onClose={onClose}
       footerStatus={status}
-      actions={turn ? actions : [...key.actions, ...actions]}
+      // No "Use API key instead" here: the sheet's own row takes this provider's key.
+      actions={actions}
       rootRef={rootRef}
     >
       {children}
@@ -164,7 +159,7 @@ export function OpenCodeSignInBody({ signIn }: { signIn: OpenCodeSignIn }) {
       ) : null}
       {running ? <SignInAccountNote providerLabel={target.providerName} expectedAccount={null} /> : null}
       {running || stage === "done" ? (
-        <SignInSteps stage={stage === "done" ? "done" : stage === "waiting" ? "waiting" : "starting"} startHint="Getting OpenCode ready…">
+        <SignInSteps stage={stage === "done" ? "done" : stage === "waiting" ? "waiting" : "starting"}>
           <SignInCodePanel
             url={page?.url ?? null}
             deviceCode={page?.code ?? null}

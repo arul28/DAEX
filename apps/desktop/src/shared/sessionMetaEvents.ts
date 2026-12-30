@@ -18,7 +18,7 @@ export function isBareSessionMetaNudge(event: { type: string }): boolean {
 }
 
 /** The keys of the `session_meta_updated` that names a chat's model. */
-const SESSION_MODEL_META_KEYS = ["provider", "modelId", "presetId", "reasoningEffort"] as const;
+const SESSION_MODEL_META_KEYS = ["provider", "modelId", "presetId", "reasoningEffort", "fellBackToModelId", "openCodeRecovery"] as const;
 
 /**
  * True for a `session_meta_updated` that only names the chat's model, preset

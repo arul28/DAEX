@@ -12,9 +12,11 @@ import {
   ANTIGRAVITY_LOGIN_CARRY_RETIRED,
   CLAUDE_PASS_RETIRED,
   CODEX_LOGIN_CARRY_RETIRED,
+  OPENCODE_LOGIN_CARRY_RETIRED,
   PROXY_LOGIN_CARRY_RETIRED,
   isRetiredAntigravitySignIn,
   isRetiredCodexSignIn,
+  isRetiredOpenCodeSignIn,
   isRetiredProxySignIn,
 } from "../../../shared/cloudSignIns";
 import { isClaudePassKey, type ProviderLoginProvider, type ProviderLoginStatus } from "../../../shared/types/providerLogins";
@@ -92,6 +94,7 @@ export function createWrites(s: SyncShared) {
 
   /** A live key of the account: a carried sign-in (with its place), or a retired pass for removal. */
   function existingKey(vault: ProviderLoginVault, key: string): { provider: ProviderLoginProvider; slot: string | null; place: string; pass: boolean } {
+    if (isRetiredOpenCodeSignIn(PROVIDER_LOGIN_VAULT_KIND, key)) throw new Error(OPENCODE_LOGIN_CARRY_RETIRED);
     if (!liveSignInKeys(vault).has(key)) throw new Error("That sign-in is not in your account.");
     if (isClaudePassKey(key)) return { provider: "claude", slot: null, place: "claude", pass: true };
     const parsedKey = parseProviderLoginKey(key);

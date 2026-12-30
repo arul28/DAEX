@@ -201,6 +201,10 @@ export function resolveRouteSource(
   source: Extract<HarnessPresetSource, { kind: "key" } | { kind: "opencode" }>,
   deps: RouteLaunchDeps,
 ): ResolvedRouteSource | { unsupported: string; reasonCode?: RouteReasonCode } {
+  // Neither legacy source carries an explicit Console connection and revision.
+  if (isOpenCodeHouseSource(source.kind === "key" ? source.provider : source.providerId)) {
+    return { unsupported: "Choose an OpenCode Console key for paid Zen or Go in Settings." };
+  }
   if (source.kind === "key") {
     const provider = source.provider.trim();
     const credentialId = source.credentialId.trim();
@@ -228,8 +232,7 @@ export function resolveRouteSource(
     return { unsupported: "This preset names an unsafe OpenCode provider id." };
   }
   const name = openCodeSourceLabel(providerId);
-  // OpenCode's own login first; else the provider's key in ADE's key store. That key
-  // reaches every computer through the account, so a route saved on one works on all.
+  // Preserve third-party sign-in and default key behavior, including OpenRouter.
   const storedKey = () => (deps.getCredentialKey ?? getApiCredentialKey)(providerId, DEFAULT_API_CREDENTIAL_ID)?.trim() || null;
   const secret = (deps.readOpenCodeSecret ?? readOpenCodeLaunchSecret)(providerId)
     ?? ((key) => (key ? { token: key, expiresAt: null, orgId: null, methodType: "key" as const } : null))(storedKey());

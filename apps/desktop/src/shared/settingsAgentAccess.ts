@@ -100,7 +100,6 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     "agents.budget",
     "stats.usage",
     "chat.fast-mode",
-    "chat.jev-zen-credit",
   ],
   "agent-reach": [
     "projects.connections",

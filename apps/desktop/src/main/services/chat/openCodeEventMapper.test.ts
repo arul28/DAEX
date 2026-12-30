@@ -1,6 +1,6 @@
 import type { OpenCodeEvent } from "@opencode/client";
 import { describe, expect, it } from "vitest";
-import { createOpenCodeTurnMapper, openCodeUsageLimit } from "./openCodeEventMapper";
+import { createOpenCodeTurnMapper, mapOpenCodeMessagesToTranscript, openCodeUsageLimit } from "./openCodeEventMapper";
 
 function makeMapper() {
   return createOpenCodeTurnMapper({
@@ -17,7 +17,35 @@ function makeMapper() {
   });
 }
 
-describe("OpenCode turn mapper tool failures", () => {
+describe("OpenCode turn mapper", () => {
+  it("uses only completed HTTP fetches from Code Mode metadata in live and stored tool results", () => {
+    const mapper = makeMapper();
+    const metadata = {
+      toolCalls: [
+        { tool: "fetch", status: "completed", input: { method: "GET", url: "https://example.org/docs" } },
+        { tool: "fetch", status: "completed", input: { method: "GET", url: "https://example.org/docs#intro" } },
+        { tool: "fetch", status: "error", input: { method: "GET", url: "https://example.org/failed" } },
+        { tool: "fetch", status: "running", input: { method: "GET", url: "https://example.org/pending" } },
+        { tool: "fetch", status: "completed", input: { method: "GET", url: "opencode:///api/session" } },
+        { tool: "fetch", status: "completed", input: { method: "GET", url: "https://example.org/preview… [25 more chars]" } },
+        { tool: "other", status: "completed", input: { method: "GET", url: "https://example.org/other" } },
+      ],
+    };
+    const data = { id: "code", content: [{ type: "text", text: "done" }], metadata };
+    mapper.map({ type: "session.tool.input.started", data: { id: data.id, name: "execute" } } as OpenCodeEvent);
+    const live = mapper.map({ type: "session.tool.success", data } as unknown as OpenCodeEvent);
+    const stored = mapOpenCodeMessagesToTranscript("child", [{
+      type: "assistant", id: "msg", time: { created: 1 }, agent: "explore", model: { providerID: "test", id: "test" },
+      content: [{
+        type: "tool", id: data.id, name: "execute", time: { created: 1, completed: 2 },
+        state: { status: "completed", input: {}, content: [{ type: "text", text: "done" }], metadata },
+      }],
+    }]);
+    const result = { type: "tool_result", sources: [{ kind: "fetched_url", url: "https://example.org/docs" }] };
+    expect(live[0]?.event).toMatchObject(result);
+    expect(stored[1]?.message).toMatchObject(result);
+  });
+
   // A failed tool is the model's to read and carry on from: the failed row is
   // the whole report, and a chat-level `error` drew a turn-failure card over a
   // turn that kept going.

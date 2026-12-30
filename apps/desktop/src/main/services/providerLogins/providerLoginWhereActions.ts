@@ -22,12 +22,12 @@ import { BRAND } from "../../../shared/brand";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { setProviderOffHere } from "../ai/providerOffHere";
 import { isRecord } from "../shared/utils";
-import { ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED } from "../../../shared/cloudSignIns";
+import { ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, OPENCODE_LOGIN_CARRY_RETIRED } from "../../../shared/cloudSignIns";
 import { carryRow } from "./providerLoginCarry";
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
 import { readBackLoginHashes, removeLocalLogins, restoreLocalLoginFiles, snapshotLocalLoginFiles, type LocalLoginFileBackup } from "./providerLoginApply";
 import { countProviderLoginInUse, notifyProviderLoginPass, notifyProviderLoginsChanged } from "./providerLoginHooks";
-import { PROVIDER_LOGIN_VAULT_KIND, parseProviderLoginKey, readProviderLoginPayload, shortHash, type ProviderLoginMachine } from "./providerLoginPayload";
+import { PROVIDER_LOGIN_VAULT_KIND, parseProviderLoginKey, type ProviderLoginMachine } from "./providerLoginPayload";
 import type { ProviderLoginStateFile } from "./providerLoginState";
 import { OFF_MESSAGES, PROVIDER_NAMES, STABLE_AGE_MS, clearLocalSlotsForPlace, delay, type ProviderLoginVault, type SyncShared } from "./providerLoginSyncShared";
 import { STUCK_MESSAGES, loginRows, type TurnedOn, type WhereParts } from "./providerLoginWhere";
@@ -438,16 +438,6 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     return { result: "later_offline", message: `That computer ${on ? "signs in to" : "signs out of"} ${nameOf(provider)} when it is back on.` };
   }
 
-  /** How to end one copy's login at its provider; null when DAEX can't (another provider, an unreadable copy). */
-  function loginToEnd(provider: ProviderLoginProvider, copy: ReturnType<typeof readProviderLoginPayload>): { id: string; end: () => Promise<boolean> } | null {
-    if (provider === "opencode") {
-      const row = copy?.parts?.openCodeCredential;
-      const value = isRecord(row) && isRecord(row.value) ? row.value : null;
-      return value && deps.endOpenCodeLogin ? { id: shortHash(JSON.stringify(value)), end: () => deps.endOpenCodeLogin!(value) } : null;
-    }
-    return null;
-  }
-
   function loginChanged(provider: ProviderLoginProvider): void {
     noteProviderLoginChanged(provider);
   }
@@ -599,6 +589,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     /** "Use it on", before a sign-in here. */
     async chooseComputers(args: { provider: ProviderLoginProvider; where: WhereScope | null }): Promise<ProviderLoginStatus> {
       if (args.provider === "antigravity" && args.where) throw new Error(ANTIGRAVITY_LOGIN_CARRY_RETIRED);
+      if (args.provider === "opencode" && args.where) throw new Error(OPENCODE_LOGIN_CARRY_RETIRED);
       const accountUserId = deps.staticOff ? null : deps.accountUserId();
       if (!accountUserId) throw new Error(OFF_MESSAGES[deps.staticOff ?? "signed_out"]);
       await s.drainInFlight();
@@ -611,7 +602,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
 
     /**
      * End one account: every computer and DAEX Cloud removes its copy, the ones
-     * that are off when they return. DAEX also ends an OpenCode login at opencode.ai.
+     * that are off when they return. No upstream session is revoked.
      */
     async signOutEverywhere(args: { provider: ProviderLoginProvider; key: string; evenIfInUse?: boolean }): Promise<ProviderLoginStatus> {
       const { provider } = args;
@@ -625,29 +616,15 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       if (!keys.length) return await answer(failed("That sign-in is not in your account. Nothing changed."));
       const ask = args.evenIfInUse ? null : askInUse(provider, keys, state);
       if (ask) return await answer(ask);
-      // Read before the account drops them: ending a login takes its full copy.
-      const logins = keys.map((key) => loginToEnd(provider, readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, key))));
       const told = await setWhere(vault, keys, { end: true });
       if (told !== "ok") return await answer(failed(WHERE_FAILED[told]));
       const gone = await settle(vault, provider, noneHere(state, keys));
-      let ended = true;
-      const tried = new Set<string>();
-      for (const login of logins) {
-        if (login && tried.has(login.id)) continue;
-        if (login) tried.add(login.id);
-        ended = Boolean(login && await login.end().catch((error: unknown) => {
-          warn("provider_login.end_failed", error);
-          return false;
-        })) && ended;
-      }
-      deps.logger.info("provider_login.signed_out_everywhere", { provider, copies: keys.length, ended });
+      deps.logger.info("provider_login.signed_out_everywhere", { provider, copies: keys.length, ended: false });
       notifyProviderLoginsChanged();
       return await answer({
         result: gone ? "done" : "finishing",
-        ended,
-        message: ended
-          ? `Signed out of ${nameOf(provider)} everywhere.`
-          : `${BRAND.NAME} removes this ${nameOf(provider)} login from every computer. To end it at the provider too, use the provider's website.`,
+        ended: false,
+        message: `${BRAND.NAME} removes this ${nameOf(provider)} login from every computer. To end it at the provider too, use the provider's website.`,
       });
     },
   };

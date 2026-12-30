@@ -364,14 +364,16 @@ describe("account vault store", () => {
     const claudeKey = "claude-pass/0123456789ab";
     const codexKey = "codex/0123456789ab.base";
     const agyKey = "antigravity/0123456789ab.personal";
+    const openCodeKey = "opencode/0123456789ab.base";
     const codexExtraKey = "codex/0123456789ab/x.work";
     const kind = "provider_login";
     const at = "2026-09-16T00:00:00.000Z";
     const row = { value: "retired", updatedAt: at, writerDeviceId: null, refreshOwner: null };
     fs.writeFileSync(path.join(adeDir, "account-vault.json"), JSON.stringify({
-      version: 1, seqCounter: 5, accountUserId: USER, cursor: null,
+      version: 1, seqCounter: 6, accountUserId: USER, cursor: null,
       items: {
         ["all\u0000provider_login\u0000" + agyKey]: row,
+        ["all\u0000provider_login\u0000" + openCodeKey]: { ...row, withheld: true },
         ["all\u0000provider_login\u0000" + claudeKey]: row,
         "all\u0000integration\u0000cloud-claude-token": row,
         ["all\u0000provider_login\u0000" + codexKey]: row,
@@ -383,9 +385,16 @@ describe("account vault store", () => {
         { scope: "all", kind, key: codexKey, value: row.value, deleted: false, refreshOwner: null, seq: 3, parked: { reason: "refused", at } },
         { scope: "all", kind, key: codexExtraKey, value: row.value, deleted: false, refreshOwner: null, seq: 4 },
         { scope: "all", kind, key: agyKey, value: row.value, deleted: false, refreshOwner: null, seq: 5 },
+        { scope: "all", kind, key: openCodeKey, value: row.value, deleted: false, refreshOwner: "this-machine", seq: 6, parked: { reason: "refused", at } },
       ],
     }));
     const store = makeStore();
+    expect(store.get("all", kind, openCodeKey)).toBeNull();
+    expect(store.list("all").some((item) => item.key === openCodeKey)).toBe(false);
+    expect(store.set("all", kind, openCodeKey, "new")).toBe(false);
+    relay.putAccountVaultWhere = vi.fn(async () => "ok");
+    expect(await store.setWhere([{ scope: "all", kind, key: openCodeKey }], { machine: "laptop", on: true })).toBe("unsupported");
+    expect(relay.putAccountVaultWhere).not.toHaveBeenCalled();
     expect(store.get("all", kind, agyKey)).toBeNull();
     expect(store.set("all", kind, agyKey, "new")).toBe(false);
     expect(store.remove("all", kind, agyKey)).toBe(true);

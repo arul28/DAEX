@@ -519,6 +519,8 @@ import {
 import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { noteGuestTurnForGitTokens } from "../../desktop/src/main/services/github/githubShellShim";
 import { attachSharedModelRouter, createModelRouterService } from "../../desktop/src/main/services/router/modelRouterService";
+import { attachOpenCodePlanRegistry } from "../../desktop/src/main/services/opencode/openCodeLaunchBinding";
+import { openCodeProjectSessions, registerOpenCodeAccountSessions } from "../../desktop/src/main/services/opencode/openCodeAccountGuard";
 import { createModelRegistryStore, createWorkerRegistryFetcher } from "../../desktop/src/main/services/router/modelRegistryStore";
 import { createTeardownStack, type RuntimeDisposeReason } from "./services/runtime/startupTeardown";
 import {
@@ -2321,9 +2323,6 @@ export async function createAdeRuntime(args: {
     const jevService = createJevService({
       logger,
       isEnabled: (feature) => jevEnabled(projectConfigService.get().effective.ai?.chat, feature),
-      // Spending the user's own Zen balance is theirs to switch on: read the
-      // machine-local file only, never the shared layer (`ade.yaml`).
-      useZenCredit: () => projectConfigService.get().local.ai?.chat?.jevZenCreditEnabled === true,
       bonus: {
         baseUrl: () => getSharedAccountDirectoryBaseUrl(),
         accountToken: () => getAccountAccessToken(),
@@ -4003,24 +4002,26 @@ export async function createAdeRuntime(args: {
     // only), this brain's model catalog, and the ledger's quota windows, and
     // logs the route it would have picked for each subagent. It changes no
     // turn. `ADE_MODEL_ROUTER_SHADOW=0` turns the watching off.
+    const planRegistry = createModelRegistryStore({
+      dir: path.join(resolveMachineAdeLayout().adeDir, "router"),
+      overrideFile: process.env.ADE_MODEL_REGISTRY_FILE?.trim() || null,
+      logger,
+      fetchSnapshot: createWorkerRegistryFetcher({
+        baseUrl: () => getSharedAccountDirectoryBaseUrl(),
+        getToken: async () => {
+          const token = await getAccountAccessToken();
+          if (!token) throw new Error("not signed in");
+          return token;
+        },
+      }),
+    });
+    teardown.push(attachOpenCodePlanRegistry(planRegistry));
     const sharedModelRouter = attachSharedModelRouter({
       adeDir: resolveMachineAdeLayout().adeDir,
       modelSource: async (provider) => (await agentChatService?.getAvailableModels({ provider })) ?? [],
       create: (getAvailableModels) => createModelRouterService({
         usageDir: turnUsageLedger.store.dir,
-        registry: createModelRegistryStore({
-          dir: path.join(resolveMachineAdeLayout().adeDir, "router"),
-          overrideFile: process.env.ADE_MODEL_REGISTRY_FILE?.trim() || null,
-          logger,
-          fetchSnapshot: createWorkerRegistryFetcher({
-            baseUrl: () => getSharedAccountDirectoryBaseUrl(),
-            getToken: async () => {
-              const token = await getAccountAccessToken();
-              if (!token) throw new Error("not signed in");
-              return token;
-            },
-          }),
-        }),
+        registry: planRegistry,
         getAvailableModels,
         readTurns: (sinceMs) => turnUsageLedger.store.readTurns({ sinceMs }),
         readQuotaSamples: (sinceMs) => turnUsageLedger.store.readQuotaSamples({ sinceMs }),
@@ -4031,6 +4032,12 @@ export async function createAdeRuntime(args: {
     const modelRouter = sharedModelRouter.service;
 
     let agentChatService = headlessLinearServices.agentChatService as unknown as ReturnType<typeof createAgentChatService> | null;
+    // Each brain hosts multiple projects but they use one OpenCode account
+    // store. A switch in this project must also see work in the other ones.
+    teardown.push(registerOpenCodeAccountSessions(() => openCodeProjectSessions({
+      projectId: syncRuntimeOptions?.registryProjectId ?? projectId,
+      agentChatService, sessionService, ptyService,
+    })));
     /** The chat service below runs: what a client did to a sleeping computer's chats can be done to them now. */
     let savedEditsReady = false;
     /** Settles it as a client asked. One held back (a turn runs) throws, so the ask stays for the next pass. */

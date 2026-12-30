@@ -1005,6 +1005,7 @@ import {
   startOAuth as startOpenCodeOAuth,
   type OpenCodeAuthDeps,
 } from "../opencode/openCodeAuthService";
+import { openCodeProjectSessions } from "../opencode/openCodeAccountGuard";
 import {
   activateOpenCodeAccount,
   connectOpenCodeCloudLogin,
@@ -1028,7 +1029,7 @@ import {
   logoutCursorSdk,
 } from "../ai/cursorSdkAuth";
 import { getLastFetchedAt as getModelsDevLastFetchedAt, refreshNow as refreshModelsDevNow } from "../ai/modelsDevService";
-import { listHarnessRouteCatalog, probeOpenCodeKeyModelsInBackground } from "../chat/harnessRouteCatalog";
+import { listHarnessRouteCatalog } from "../chat/harnessRouteCatalog";
 import { testHarnessRoute } from "../chat/harnessRouteTest";
 import type { HarnessRouteCatalog, HarnessRouteTestResult } from "../../../shared/harnessRoutes";
 import type { createTestService } from "../tests/testService";
@@ -6775,6 +6776,7 @@ export function registerIpc({
       projectRoot,
       projectConfig: ctx.projectConfigService.getEffective(),
       logger: ctx.logger,
+      readAccountSessions: () => (getResourceUsageContexts?.() ?? [ctx]).flatMap(openCodeProjectSessions),
     };
   };
 
@@ -6799,7 +6801,7 @@ export function registerIpc({
   handle(
     IPC.aiOpencodeOAuthCancel,
     async (_event, arg: { providerId: string }): Promise<void> => {
-      cancelOpenCodeOAuth(arg);
+      await cancelOpenCodeOAuth(arg);
     },
   );
 
@@ -6808,7 +6810,7 @@ export function registerIpc({
     async (
       _event,
       arg: { providerId: string; key: string },
-    ): Promise<{ ok: boolean; error?: string }> => {
+    ): Promise<OpenCodeAccountActionResult> => {
       const ctx = getCtx();
       const result = await setOpenCodeProviderKey(buildOpenCodeAuthDeps(), arg);
       if (result.ok) {
@@ -6830,7 +6832,7 @@ export function registerIpc({
     async (
       _event,
       arg: { providerId: string },
-    ): Promise<{ ok: boolean; error?: string }> => {
+    ): Promise<OpenCodeAccountActionResult> => {
       const ctx = getCtx();
       const result = await clearOpenCodeProviderKey(buildOpenCodeAuthDeps(), arg);
       if (result.ok) {
@@ -6847,8 +6849,7 @@ export function registerIpc({
     },
   );
 
-  // OpenCode accounts. This path runs only without a brain, so there is no
-  // account store and cloud logins stay on this computer.
+  // OpenCode accounts stay local to the machine handling the action.
   const captureOpenCodeAccount = providerAccountAnalyticsCapture(productAnalyticsService, "desktop");
   const captureOpenCodeAccountOutcome = <T extends { ok: boolean }>(
     action: "account_created" | "account_signed_out" | "default_selected",
@@ -6972,17 +6973,7 @@ export function registerIpc({
     cancelCursorSdkLogin();
   });
 
-  handle(IPC.aiListHarnessRoutes, async (): Promise<HarnessRouteCatalog> => {
-    const catalog = listHarnessRouteCatalog();
-    // A key for OpenCode Go or Zen that came through the account has no models here yet.
-    try {
-      const deps = buildOpenCodeAuthDeps();
-      probeOpenCodeKeyModelsInBackground({ projectRoot: deps.projectRoot, projectConfig: deps.projectConfig, logger: deps.logger });
-    } catch {
-      // No project open: the next read with one tries again.
-    }
-    return catalog;
-  });
+  handle(IPC.aiListHarnessRoutes, async (): Promise<HarnessRouteCatalog> => listHarnessRouteCatalog());
 
   handle(
     IPC.aiTestHarnessRoute,
@@ -10748,6 +10739,7 @@ export function registerIpc({
   handle(IPC.agentChatUpdateSession, async (_event, arg: AgentChatUpdateSessionArgs) => {
     const { agentChatService } = ensureAgentChatContext();
     const args = withoutRendererRuntimeActor(arg);
+    if (args.openCodeReconnect !== undefined) return await agentChatService.updateSession(args);
     return await agentChatService.updateAgentCliSession(args) ?? await agentChatService.updateSession(args);
   });
 

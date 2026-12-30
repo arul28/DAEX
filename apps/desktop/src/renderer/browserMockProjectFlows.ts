@@ -245,7 +245,7 @@ function mockPublishCard(deps: { sessions: any[]; emitChatEvent: (sessionId: str
   }, 3_000);
 }
 
-/** `window.ade.cloudLaunches` for a new account: every provider, and no key saved. `?mockCloudSignIn=wait|fail|asleep` holds or fails a sign-in, or puts every computer to sleep on a size that uses credits. */
+/** `window.ade.cloudLaunches` for a new account: every provider, and no key saved. `?mockCloudSignIn=wait|fail|asleep` holds or fails a sign-in, or puts every computer to sleep on a size that uses credits. `?mockOpenRouter=1`: an OpenRouter key is saved. */
 function mockCloudLaunches() {
   const catalog: CloudModelCatalog = {
     version: "preview",
@@ -266,7 +266,7 @@ function mockCloudLaunches() {
     signIns: [
       key("antigravity", "Antigravity", ["antigravity"], "Gemini API key", "https://aistudio.google.com/apikey"),
       key("cursor", "Cursor", ["cursor"], "Cursor API key"),
-      key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key"),
+      { ...key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key"), saved: params.has("mockOpenRouter") },
       key("qwen", "Qwen Code", ["qwen"], "DashScope API key"),
     ],
     unknown: false,

@@ -134,6 +134,7 @@
 		2554B4A83C7C5C53AE3497E6 /* SettingsMachineDashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B035E7D1AF89EFD48713897B /* SettingsMachineDashboard.swift */; };
 		E2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift */; };
 		E2000000000000000000A620 /* SettingsProviderAccountSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A620 /* SettingsProviderAccountSignIn.swift */; };
+		E2000000000000000000A640 /* SettingsOpenCodeAccounts.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A640 /* SettingsOpenCodeAccounts.swift */; };
 		E5C0000000000000000C5001 /* SettingsProviderSignIns.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000C5001 /* SettingsProviderSignIns.swift */; };
 		E2000000000000000000A610 /* SettingsProviderAccounts.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A610 /* SettingsProviderAccounts.swift */; };
 		E2000000000000000000A611 /* SettingsProviderAccountSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A611 /* SettingsProviderAccountSettings.swift */; };
@@ -330,6 +331,7 @@
 		A9A1A9A1A9A1A9A1A9A1A914 /* WorkDevicePickLine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9A1A9A1A9A1A9A1A9A1A913 /* WorkDevicePickLine.swift */; };
 		E10000000000000000C0A7A1 /* WorkChatAccountNote.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000C0A7A1 /* WorkChatAccountNote.swift */; };
 		E10000000000000000C0A7B9 /* WorkProviderSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */; };
+		E10000000000000000C0A65C /* WorkOpenCodeKeyRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000C0A65C /* WorkOpenCodeKeyRecovery.swift */; };
 		E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */; };
 		E5C0000000000000000F7EE1 /* WorkFreeModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000F7EE1 /* WorkFreeModels.swift */; };
 		E5C0000000000000000F7EE2 /* WorkFreeModelsDayBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000F7EE2 /* WorkFreeModelsDayBar.swift */; };
@@ -986,6 +988,7 @@
 		B035E7D1AF89EFD48713897B /* SettingsMachineDashboard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachineDashboard.swift; path = ADE/Views/Settings/SettingsMachineDashboard.swift; sourceTree = "<group>"; };
 		D2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderAccountsPreviews.swift; path = ADE/Views/Settings/SettingsProviderAccountsPreviews.swift; sourceTree = "<group>"; };
 		D2000000000000000000A620 /* SettingsProviderAccountSignIn.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderAccountSignIn.swift; path = ADE/Views/Settings/SettingsProviderAccountSignIn.swift; sourceTree = "<group>"; };
+		D2000000000000000000A640 /* SettingsOpenCodeAccounts.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsOpenCodeAccounts.swift; path = ADE/Views/Settings/SettingsOpenCodeAccounts.swift; sourceTree = "<group>"; };
 		D5C0000000000000000C5001 /* SettingsProviderSignIns.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderSignIns.swift; path = ADE/Views/Settings/SettingsProviderSignIns.swift; sourceTree = "<group>"; };
 		D2000000000000000000A610 /* SettingsProviderAccounts.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderAccounts.swift; path = ADE/Views/Settings/SettingsProviderAccounts.swift; sourceTree = "<group>"; };
 		D2000000000000000000A611 /* SettingsProviderAccountSettings.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderAccountSettings.swift; path = ADE/Views/Settings/SettingsProviderAccountSettings.swift; sourceTree = "<group>"; };
@@ -1086,6 +1089,7 @@
 		A9A1A9A1A9A1A9A1A9A1A913 /* WorkDevicePickLine.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkDevicePickLine.swift; path = ADE/Views/Work/WorkDevicePickLine.swift; sourceTree = "<group>"; };
 		D10000000000000000C0A7A1 /* WorkChatAccountNote.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatAccountNote.swift; path = ADE/Views/Work/WorkChatAccountNote.swift; sourceTree = "<group>"; };
 		D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProviderSignIn.swift; path = ADE/Views/Work/WorkProviderSignIn.swift; sourceTree = "<group>"; };
+		D10000000000000000C0A65C /* WorkOpenCodeKeyRecovery.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkOpenCodeKeyRecovery.swift; path = ADE/Views/Work/WorkOpenCodeKeyRecovery.swift; sourceTree = "<group>"; };
 		D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProviderSignInSteps.swift; path = ADE/Views/Work/WorkProviderSignInSteps.swift; sourceTree = "<group>"; };
 		D5C0000000000000000F7EE1 /* WorkFreeModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkFreeModels.swift; path = ADE/Views/Work/WorkFreeModels.swift; sourceTree = "<group>"; };
 		D5C0000000000000000F7EE2 /* WorkFreeModelsDayBar.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkFreeModelsDayBar.swift; path = ADE/Views/Work/WorkFreeModelsDayBar.swift; sourceTree = "<group>"; };
@@ -2255,6 +2259,7 @@
 				A9A1A9A1A9A1A9A1A9A1A913 /* WorkDevicePickLine.swift */,
 				A9A1A9A1A9A1A9A1A9A1A905 /* WorkApplePhoneLinkCard.swift */,
 				D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */,
+				D10000000000000000C0A65C /* WorkOpenCodeKeyRecovery.swift */,
 				D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */,
 				D5C0000000000000000F7EE1 /* WorkFreeModels.swift */,
 				D5C0000000000000000F7EE2 /* WorkFreeModelsDayBar.swift */,
@@ -2395,6 +2400,7 @@
 				A1D000000000000000000003 /* SettingsMachineUpdates.swift */,
 				D2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift */,
 				D2000000000000000000A620 /* SettingsProviderAccountSignIn.swift */,
+				D2000000000000000000A640 /* SettingsOpenCodeAccounts.swift */,
 				D5C0000000000000000C5001 /* SettingsProviderSignIns.swift */,
 				D2000000000000000000A610 /* SettingsProviderAccounts.swift */,
 				D2000000000000000000A611 /* SettingsProviderAccountSettings.swift */,
@@ -3463,6 +3469,7 @@
 				2554B4A83C7C5C53AE3497E6 /* SettingsMachineDashboard.swift in Sources */,
 				E2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift in Sources */,
 				E2000000000000000000A620 /* SettingsProviderAccountSignIn.swift in Sources */,
+				E2000000000000000000A640 /* SettingsOpenCodeAccounts.swift in Sources */,
 				E5C0000000000000000C5001 /* SettingsProviderSignIns.swift in Sources */,
 				E2000000000000000000A610 /* SettingsProviderAccounts.swift in Sources */,
 				E2000000000000000000A611 /* SettingsProviderAccountSettings.swift in Sources */,
@@ -3687,6 +3694,7 @@
 				A9A1A9A1A9A1A9A1A9A1A914 /* WorkDevicePickLine.swift in Sources */,
 				A9A1A9A1A9A1A9A1A9A1A906 /* WorkApplePhoneLinkCard.swift in Sources */,
 				E10000000000000000C0A7B9 /* WorkProviderSignIn.swift in Sources */,
+				E10000000000000000C0A65C /* WorkOpenCodeKeyRecovery.swift in Sources */,
 				E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */,
 				E5C0000000000000000F7EE1 /* WorkFreeModels.swift in Sources */,
 				E5C0000000000000000F7EE2 /* WorkFreeModelsDayBar.swift in Sources */,

@@ -61,9 +61,11 @@ permission mode (chosen at launch, like every provider) and never a credential.
   only in Claude Code, through `CLAUDE_CONFIG_DIR`. A Codex account uses
   `CODEX_HOME` in Codex only.
 - `key`: a credential in the API-key store, by id.
-- `opencode`: a provider signed in inside OpenCode (Go, Zen, …), by OpenCode's
-  provider id. Its token is read from OpenCode's store at launch, in the main
-  process only.
+- `opencode` identifies a third-party provider inside OpenCode by provider
+  ID. The host checks that computer's sign-in or the provider's default
+  key at launch. A saved sign-in preset cannot authorize Go or paid Zen.
+  Both require an explicit [Console key selection](../chat/opencode-integration.md#accounts-and-cloud-logins).
+  Zen Free runs inside OpenCode without credentials.
 - `subscription` supports Grok, Kimi, Devin and Muse. Older Claude and Codex
   subscription routes are refused. Each computer signs in separately.
 
@@ -119,12 +121,12 @@ Grok, Kimi, Devin or Muse sign-in (`borrowedLogins.ts`).
 
 `resolveHarnessRoute` decides per harness + source + model:
 
-- **native**: a harness's own account, or an OpenCode sign-in inside OpenCode.
+- **native**: a harness's own account, or a third-party sign-in inside OpenCode.
 - **direct**: harness and model share a protocol (`anthropic`, `openai-chat`,
   `openai-responses`); the harness points straight at the source.
 - **proxy**: no shared protocol; CLIProxyAPI translates through one
-  `ade-<source>` upstream per source, addressed by prefix
-  (`ade-opencode-go/glm-5.3`). OpenAI goes through its Responses API (gpt-5.x
+  `ade-<source>` upstream per source, addressed by prefix.
+  OpenAI goes through its Responses API (gpt-5.x
   refuses the chat translation's `max_tokens`). Removing a key drops its
   upstream.
 - **impossible**, with a reason: Cursor, Copilot, Kimi and Pi run only on their
@@ -136,9 +138,6 @@ overridden by a saved **Test** verdict
 (`<adeHome>/cache/harness-route-probes.json`). Free-tier models are refused to
 outside clients; a Test that meets the refusal records it.
 
-- OpenCode Go needs a stable `x-opencode-session` header: Claude Code gets it
-  through `ANTHROPIC_CUSTOM_HEADERS`, Codex and Grok through `env_http_headers`;
-  Droid and Qwen go through the proxy.
 - **Every async launch entry calls `prepareHarnessLaunch`**: it starts the proxy
   only when missing, writes the upstream and waits (up to 5 s) until the proxy
   lists the model; a request right after a config write fails otherwise.

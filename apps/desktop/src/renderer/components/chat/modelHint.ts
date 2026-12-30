@@ -236,8 +236,8 @@ export function contextHintFor(args: {
     cheaper: false,
     direction: longer ? "up" : "down",
     reason: longer
-      ? "Jev's read of this prompt: it needs more room than the standard window"
-      : "Jev's read of this prompt: the standard window holds it, for less",
+      ? "This prompt needs more room than the standard window"
+      : "This prompt fits in the standard window, for less",
   };
 }
 
@@ -406,7 +406,7 @@ export function hintFromAnswer(args: {
   const { current, currentEffort } = args;
   const reason = args.fromHistory
     ? "From how you picked for similar new chats"
-    : "Jev's read of this prompt (no similar chats yet)";
+    : "From this prompt (no similar chats yet)";
 
   // A clearly small request: a cheaper model does it as well.
   const cheaper = cheaperChoice(args.answers, args.choices, choice, args.catalog, current);

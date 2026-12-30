@@ -6,7 +6,8 @@
  * a change in this one file.
  *
  * The rows are the P7 design's state table: T1–T12 for carried providers,
- * F1–F5 for fallback providers, C1 for Claude.
+ * F1–F5 for fallback providers, C1–C2 for the providers that keep their
+ * accounts on each computer (Claude, Codex, Antigravity, OpenCode).
  */
 import {
   type CloudSignInStatus,
@@ -311,7 +312,6 @@ function carriedTile(input: AdeCloudTileInput, row: ProviderLoginProviderStatus 
 /** Whether the reporting computer has its own login for a fallback provider (the P1 disk read). */
 function cloudLoginFor(provider: ProviderLoginProvider, ai: AiSettingsStatus | null): boolean | null {
   if (!ai) return null;
-  if (provider === "opencode") return (ai.opencodeProviders ?? []).some((entry) => entry.signedIn === true);
   const connections = ai.providerConnections as Partial<Record<string, { authAvailable?: boolean }>> | undefined;
   const connection = connections?.[provider];
   return connection ? connection.authAvailable === true : null;
@@ -342,6 +342,13 @@ function fallbackTile(input: AdeCloudTileInput): Omit<AdeCloudTile, "provider"> 
 export const CLAUDE_CLOUD_SIGN_IN = "Signs in on each cloud computer";
 export const CODEX_CLOUD_SIGN_IN = "Signs in on each cloud computer";
 export const ANTIGRAVITY_CLOUD_SIGN_IN = "Signs in on each cloud computer";
+const OPENCODE_CLOUD_SIGN_IN = "Zen Free needs no sign-in. Accounts stay on each cloud computer";
+const OPENCODE_CLOUD_KEY_SAVED = "OpenRouter key saved. Accounts stay on each cloud computer";
+
+/** The tile of a provider whose accounts stay on each cloud computer: it says that, and claims no sign-in. */
+export function isPerComputerTile(tile: Pick<AdeCloudTile, "row">): boolean {
+  return tile.row === "C1";
+}
 
 /** One provider's tile on ADE Cloud. */
 export function adeCloudTile(input: AdeCloudTileInput): AdeCloudTile {
@@ -357,6 +364,12 @@ export function adeCloudTile(input: AdeCloudTileInput): AdeCloudTile {
     if (provider === "antigravity") {
       if (hasSavedKey("antigravity", input.saved)) return savedKeyTile("C2");
       return { row: "C1", state: "unknown", chipLabel: ANTIGRAVITY_CLOUD_SIGN_IN, chipTone: undefined, facts: [], action: null };
+    }
+    if (provider === "opencode") {
+      // The switch for shared sign-ins and the logins an older version shared say nothing about it.
+      // One provider's key does not sign OpenCode in, so it is named and not called a sign-in.
+      const chipLabel = hasSavedKey("opencode", input.saved) ? OPENCODE_CLOUD_KEY_SAVED : OPENCODE_CLOUD_SIGN_IN;
+      return { row: "C1", state: "unknown", chipLabel, chipTone: undefined, facts: [], action: null };
     }
     if (!cloudSignInsOn(account)) return notSignedIn("T1", `Sign-ins are off for ${BRAND.CLOUD_NAME}`);
     if (accountUnreadable(account)) return unknown("T2", `Couldn't read your ${BRAND.NAME} account`);

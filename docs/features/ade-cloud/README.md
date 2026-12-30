@@ -2773,8 +2773,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   (`WhereScope`), and the push relay sends its value only to those. Off on one
   computer removes that computer's copy, after the account has the newest one,
   and frees the renewal for another computer. It never runs the logout of a
-  copied provider; only "Sign out everywhere" ends a login (OpenCode at
-  opencode.ai; the answer says when it could not). A login that is never copied
+  copied provider. Only "Sign out everywhere" ends a shared login. A login that is never copied
   (Claude's, Codex's, Antigravity's, a local Copilot CLI login, Muse's or a keyring login) signs out on
   its own computer (`ai/providerOwnSignOut.ts`). "Switch account" moves a
   working login aside and puts it back when the new sign-in does not finish
@@ -2832,12 +2831,15 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   account allowed on Cloud before a PAT enabled for automatic Cloud chats.
   New PATs default to all computers. Migration preserves the scope of older
   local-only and Cloud-only keys.
-- **OpenCode** (`providerLoginCarry.ts`, `openCodeCarryWriter.ts`): only the
-  opencode.ai credential travels, written through OpenCode's own API as an
-  access-only copy, and detached before it is removed, because OpenCode 2.6
-  revokes a removed login at the server; the computer that signed in renews
-  ahead of expiry (it makes OpenCode renew by loading an empty folder; checked
-  on 2.0.29 and 2.4.2).
+- **OpenCode** needs no sign-in for Zen Free. Go subscriptions and paid
+  Zen require a selected Console API key allowed on DAEX Cloud. A saved
+  OpenRouter key still works for both OpenCode and Pi, separately from
+  the Console key.
+  [Native accounts](../chat/opencode-integration.md#accounts-and-cloud-logins)
+  stay on each computer. The relay rejects writes and withholds values for
+  `provider_login` keys under `opencode/`. The account directory ignores
+  those rows when reporting sign-ins. The brain neither applies nor renews
+  them.
 - **Sign in from the web with no computer of your own**
   (`settings/providers/cloud/AccountCloudProvidersPanel.tsx`,
   `CloudProviderSignInSheet.tsx`): Grok, Droid, Devin and Kimi run their own

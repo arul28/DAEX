@@ -10,7 +10,7 @@ import type { CloudChatRecoveryReason } from "./CloudChatRecovery";
 // Older hosts could report an invalid key, ask for OAuth, then refuse the
 // retry as CLI-only. Remember the key still needs attention in that case.
 // Never inspect assistant text, tool output or another provider's turn.
-function lastFailure(events: readonly AgentChatEventEnvelope[], sessionId: string) {
+export function lastFailure(events: readonly AgentChatEventEnvelope[], sessionId: string) {
   let policy: { reason: "cli-only"; timestamp: string; reviewKey: boolean } | null = null;
   for (let i = events.length - 1; i >= Math.max(0, events.length - 80); i--) {
     if (events[i]!.sessionId !== sessionId) continue;

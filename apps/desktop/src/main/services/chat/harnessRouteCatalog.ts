@@ -1,8 +1,8 @@
 /**
  * Every model a harness could draw on outside its own sign-in.
  *
- * Sources are the machine's OpenCode sign-ins (OpenCode Go, Zen, and anything
- * signed in inside OpenCode) and its stored API keys. Model lists come from
+ * Sources are the machine's third-party OpenCode sign-ins and its stored
+ * API keys. Model lists come from
  * what ADE already knows — a key's own declared models, OpenCode's cached
  * inventory for the same provider, then the static registry — so listing never
  * spends a request. Routes are computed in the renderer from the pure
@@ -21,6 +21,7 @@ import {
   canonicalSourceProvider,
   endpointsForSource,
   harnessRouteSourceKey,
+  isOpenCodeHouseSource,
   KNOWN_SOURCE_ENDPOINTS,
   type HarnessRouteCatalog,
   type HarnessRouteModel,
@@ -35,10 +36,7 @@ import {
   readOpenCodeSignedInProviderIds,
   readOpenCodeSignedInSources,
 } from "../opencode/openCodeCredentials";
-import { lastOpenCodeDiscoveredLocalModels, listPersistedOpenCodeProviderModels, probeOpenCodeProviderInventory } from "../opencode/openCodeInventory";
-import { OPENCODE_HOUSE_PROVIDER_IDS } from "../../../shared/opencodeProviders";
-import { pinnedToolDownload } from "../../../../../ade-cli/src/services/tools/onDemand";
-import type { Logger } from "../logging/logger";
+import { listPersistedOpenCodeProviderModels } from "../opencode/openCodeInventory";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import {
@@ -104,52 +102,6 @@ function modelsForSource(
     }));
 }
 
-/**
- * OpenCode's own services (OpenCode Go, Zen) with a key in ADE's key store but no
- * model list yet: their models come only from ADE's OpenCode server, which never
- * ran on a computer whose key came through the account. Until a probe lists them,
- * the key's route has no models and is left out. The caller starts that probe.
- */
-export function openCodeKeysWithoutModels(): string[] {
-  try {
-    return OPENCODE_HOUSE_PROVIDER_IDS.filter((providerId) =>
-      listApiCredentials(providerId).length > 0 && listPersistedOpenCodeProviderModels(providerId).length === 0);
-  } catch {
-    return [];
-  }
-}
-
-let keyModelsProbe: Promise<unknown> | null = null;
-
-/**
- * Lists the models of `openCodeKeysWithoutModels` once, in the background, so
- * the next read of the catalog has their routes. One probe at a time; a failed
- * one is tried again at the next read. A computer that never ran OpenCode
- * (a new ADE Cloud computer whose OpenCode Go key came from the account)
- * gets ADE's pinned OpenCode first: the key is useless without it.
- */
-export function probeOpenCodeKeyModelsInBackground(deps: {
-  projectRoot: string;
-  projectConfig: Parameters<typeof probeOpenCodeProviderInventory>[0]["projectConfig"];
-  logger: Logger;
-}): void {
-  if (keyModelsProbe) return;
-  const missing = openCodeKeysWithoutModels();
-  if (missing.length === 0) return;
-  deps.logger.info("harness_routes.opencode_key_models_probe", { providers: missing });
-  keyModelsProbe = (pinnedToolDownload("opencode") ?? Promise.resolve()).then(() => probeOpenCodeProviderInventory({
-    projectRoot: deps.projectRoot,
-    projectConfig: deps.projectConfig,
-    logger: deps.logger,
-    force: true,
-    discoveredLocalModels: lastOpenCodeDiscoveredLocalModels(),
-  })).catch((error: unknown) => {
-    deps.logger.warn("harness_routes.opencode_key_models_probe_failed", { error: error instanceof Error ? error.message : String(error) });
-  }).finally(() => {
-    keyModelsProbe = null;
-  });
-}
-
 /** The whole catalog. Cheap: disk caches only, no network. */
 export function listHarnessRouteCatalog(deps: { adeHome?: string } = {}): HarnessRouteCatalog {
   const adeHome = deps.adeHome ?? resolveMachineAdeDir();
@@ -183,7 +135,7 @@ export function listHarnessRouteCatalog(deps: { adeHome?: string } = {}): Harnes
   }
   for (const credential of credentials) {
     const provider = credential.provider.trim().toLowerCase();
-    if (NON_ROUTABLE_KEY_PROVIDERS.has(provider)) continue;
+    if (isOpenCodeHouseSource(provider) || NON_ROUTABLE_KEY_PROVIDERS.has(provider)) continue;
     const endpoints = endpointsForSource({
       provider,
       baseUrl: credential.baseUrl,
@@ -287,11 +239,13 @@ export function isPresetSourceAvailableLocally(source: HarnessPresetSource): boo
     }
     if (source.kind === "opencode") {
       const providerId = source.providerId.trim();
-      // OpenCode's own login, or the provider's key in ADE's key store (the launch falls back to it).
+      // A legacy sign-in preset cannot pick a Console key on the user's behalf.
+      if (isOpenCodeHouseSource(providerId)) return false;
       return readOpenCodeSignedInProviderIds().includes(providerId)
         || listApiCredentials(providerId).some((entry) => entry.credentialId === DEFAULT_API_CREDENTIAL_ID);
     }
     if (source.kind === "key") {
+      if (isOpenCodeHouseSource(source.provider)) return false;
       return listApiCredentials(source.provider.trim()).some((entry) => entry.credentialId === source.credentialId.trim());
     }
   } catch {

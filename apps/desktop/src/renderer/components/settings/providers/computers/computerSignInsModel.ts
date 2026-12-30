@@ -170,7 +170,7 @@ export function computerWords(computer: SignInComputer): string {
 
 /** These sign in once on each computer: their login can't be copied. */
 export function signsInOnEach(provider: ProviderLoginProvider): boolean {
-  return provider === "claude" || provider === "codex" || provider === "antigravity" || provider === "copilot" || provider === "muse";
+  return provider === "claude" || provider === "codex" || provider === "antigravity" || provider === "opencode" || provider === "copilot" || provider === "muse";
 }
 
 /** More names than this read as a count. */
