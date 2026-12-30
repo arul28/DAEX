@@ -460,7 +460,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       if (primary === undefined) return unavailable();
       // Reset only the companion of the key actually written. An independent
       // computer key retains both its rejection and its billing preference.
-      const dedicated = await readOneItem(env, authorization, CLOUD_KEY_API_STORE_KIND, native + "#ade-cloud");
+      const dedicated = await readOneItem(env, authorization, CLOUD_KEY_API_STORE_KIND, native + "#ade-cloud", { forCloud: id === "copilot" });
       if (dedicated === undefined) return unavailable();
       const row = dedicated ?? primary;
       if (!row || row.value !== cleaned.key) return unavailable();
@@ -496,9 +496,10 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       for (const key of keys) if (!await deleteItem(env, authorization, PASS_KIND, key)) return unavailable();
       if (!await deleteItem(env, authorization, KEY_KIND, LEGACY_CLAUDE_SIGN_IN_KEY)) return unavailable();
     } else {
-      const held = await heldKeyOf(env, authorization, id);
+      const reader = { forCloud: id === "copilot" };
+      const held = await heldKeyOf(env, authorization, id, reader);
       if (held === undefined) return unavailable();
-      const store = apiStoreOf(env, authorization);
+      const store = apiStoreOf(env, authorization, reader);
       const rows = cloudKeyApiStoreRows(id);
       const cloudCopy = rows ? await store.read(rows.cloud) : null;
       if (cloudCopy === undefined) return unavailable();

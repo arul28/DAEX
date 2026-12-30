@@ -392,7 +392,7 @@ describe("Claude CLI launch sign-in", () => {
     expect(store.size).toBe(0);
   });
 
-  it.each([["codex", "openai"], ["antigravity", "antigravity-gemini"]] as const)(
+  it.each([["codex", "openai"], ["antigravity", "antigravity-gemini"], ["copilot", "copilot"]] as const)(
     "checks a separate %s Cloud key independently of a rejected computer key", async (id, native) => {
       const { store, rowId } = signInVault();
       const updatedAt = "2026-12-01T00:00:00.000Z";

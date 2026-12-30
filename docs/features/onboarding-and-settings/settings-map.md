@@ -66,8 +66,11 @@ AI sign-ins links here with the computer selected. For remote, Cloud and web
 sign-ins, Claude and Codex open a private terminal on the target. Antigravity
 uses a Google link and pasted code there and on iOS. GitHub Copilot uses
 multi-account GitHub OAuth (`DAEX for Copilot` and 1-click reuse of connected
-`DAEX for GitHub`) scoped via `WhereScope` across all computers and DAEX Cloud,
-plus an optional fine-grained `Copilot token` and a local device-code fallback.
+`DAEX for GitHub`). Each account has one switch for new chats on the computer
+shown, or on all of DAEX Cloud, and each place has its own default. Chats that
+run keep their account. The switch edits the account's `WhereScope`. One **Add
+account** button has every way in: GitHub, a fine-grained `Copilot token`, and
+on desktop and web a device-code sign-in for one computer.
 On local Desktop, Codex and Antigravity use a browser callback. Older DAEX Cloud
 Claude or Codex links select `?on=cloud`. Only awake cloud computers load
 account controls. Sleeping computers stay asleep. iOS also lets the person

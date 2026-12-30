@@ -1,6 +1,7 @@
 /** Cloud API keys may follow the account. Claude signs in separately on each computer. */
 import { CLAUDE_PASS_KEY_PREFIX, type ProviderLoginProvider } from "./types/providerLogins";
 import { BRAND } from "./brand";
+import { DAEX_CLOUD_WHERE_KEY, intersectWhereScopes, type WhereScope } from "./whereScope";
 
 /**
  * The sentence for a Claude or Codex subscription that Cloud Chat (an SDK
@@ -263,11 +264,20 @@ export const CLOUD_KEY_API_PROVIDER: Readonly<Record<string, string>> = {
 };
 
 /**
- * Gemini's default belongs to the computer even when its value matches the Cloud key.
+ * Gemini and Copilot defaults belong to the computer even when their value matches the Cloud key.
  * Always replace the dedicated row so removing it cannot uncover an older Cloud key.
  */
 export function cloudKeyUsesDedicatedRow(id: string): boolean {
-  return id === "antigravity";
+  return id === "antigravity" || id === "copilot";
+}
+
+/** These two legacy slots never granted a personal computer access, even before vault scopes existed. */
+export function copilotCloudKeyScope(kind: string, key: string, where?: WhereScope | null): WhereScope | null {
+  if ((kind === "integration" && key === "cloud-key-copilot")
+    || (kind === CLOUD_KEY_API_STORE_KIND && key === "copilot#ade-cloud")) {
+    return intersectWhereScopes({ mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] }, where);
+  }
+  return null;
 }
 
 /** The provider's own row and the row reserved for Cloud. */

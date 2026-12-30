@@ -5,11 +5,13 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { OpenProjectBinding } from "../../../../../shared/types";
-import type {
-  CopilotGithubAccountSummary,
-  CopilotMachineAccountsSnapshot,
+import {
+  toggleCopilotWhereTarget,
+  type CopilotGithubAccountsResponse,
+  type CopilotGithubAccountSummary,
+  type CopilotMachineAccountsSnapshot,
 } from "../../../../../shared/types/copilotAccounts";
-import type { WhereScope } from "../../../../../shared/whereScope";
+import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../../../shared/whereScope";
 import { openExternalUrl } from "../../../../lib/openExternal";
 import { isWebClientMode } from "../../../../lib/webClientMode";
 import { accountReadStamp, isAccountReadCurrent } from "../../../../state/accountScopedStorage";
@@ -30,13 +32,36 @@ export type CopilotAccountsFlow = {
   cancelSignIn: () => void;
   setWhere: (githubUserId: number, where: WhereScope) => Promise<boolean>;
   removeAccount: (githubUserId: number) => Promise<boolean>;
-  setDefault: (githubUserId: number | null) => Promise<boolean>;
+  /** New chats on one place (`targetKey`: a computer's key, or `DAEX_CLOUD_WHERE_KEY`). Chats that run keep their account. */
+  toggleEnabled: (account: CopilotGithubAccountSummary, targetKey: string, enabled: boolean, knownMachineKeys?: readonly string[]) => Promise<boolean>;
+  /** `isCloud`: the account-wide default for DAEX Cloud. Otherwise the pinned computer's own default. */
+  setDefault: (githubUserId: number | null, options?: { isCloud?: boolean }) => Promise<boolean>;
 };
 
-const changeListeners = new Set<() => void>();
+const changeListeners = new Set<() => Promise<void>>();
 
-export function announceCopilotAccountsChanged(): void {
-  for (const listener of changeListeners) listener();
+/** Settles when every open Copilot view has read its accounts again. */
+export async function announceCopilotAccountsChanged(): Promise<void> {
+  await Promise.all([...changeListeners].map((listener) => listener()));
+}
+
+/**
+ * A write answers for the account, not for a computer, so its `availableHere`
+ * is not this view's. Keep the one on screen until the next read.
+ */
+function applyWrite(
+  current: CopilotMachineAccountsSnapshot,
+  next: CopilotGithubAccountsResponse,
+): CopilotMachineAccountsSnapshot {
+  const here = new Map(current.accounts.map((account) => [account.githubUserId, account.availableHere]));
+  return {
+    ...current,
+    ...next,
+    accounts: next.accounts.map((account) => ({
+      ...account,
+      availableHere: here.get(account.githubUserId) ?? account.availableHere,
+    })),
+  };
 }
 
 export function copilotLoginSummary(snapshot: CopilotMachineAccountsSnapshot | null): string {
@@ -52,14 +77,22 @@ export function copilotLoginSummary(snapshot: CopilotMachineAccountsSnapshot | n
   return "Not signed in";
 }
 
+/** The account new chats on this computer start on: the chosen one, else the first that is on here. */
 export function activeCopilotDefault(
   accounts: readonly CopilotGithubAccountSummary[],
   defaultGithubUserId: number | null,
 ): CopilotGithubAccountSummary | null {
-  const activeHere = accounts.filter((account) => account.state === "active" && account.availableHere);
-  if (!activeHere.length) return null;
-  return (defaultGithubUserId != null ? activeHere.find((account) => account.githubUserId === defaultGithubUserId) : null)
-    ?? activeHere[0]!;
+  const usable = accounts.filter((account) => account.state === "active" && account.availableHere);
+  return usable.find((account) => account.githubUserId === defaultGithubUserId) ?? usable[0] ?? null;
+}
+
+/** The same for new chats on DAEX Cloud. */
+export function activeCopilotCloudDefault(
+  accounts: readonly CopilotGithubAccountSummary[],
+  defaultCloudGithubUserId: number | null,
+): CopilotGithubAccountSummary | null {
+  const usable = accounts.filter((account) => account.state === "active" && account.availableOnCloud);
+  return usable.find((account) => account.githubUserId === defaultCloudGithubUserId) ?? usable[0] ?? null;
 }
 
 export function useCopilotAccounts(options: {
@@ -124,7 +157,7 @@ export function useCopilotAccounts(options: {
 
   useEffect(() => {
     if (!enabled) return;
-    const listener = () => { void reload(true); };
+    const listener = () => reload(true);
     changeListeners.add(listener);
     return () => { changeListeners.delete(listener); };
   }, [enabled, reload]);
@@ -142,8 +175,7 @@ export function useCopilotAccounts(options: {
         if (res.status === "done") {
           setSigningIn(null);
           setError(null);
-          await reload(true);
-          announceCopilotAccountsChanged();
+          await announceCopilotAccountsChanged();
           onChangedRef.current?.();
           return;
         }
@@ -185,8 +217,7 @@ export function useCopilotAccounts(options: {
       if (!mountedRef.current) return;
       if (res.status === "done") {
         setError(null);
-        await reload(true);
-        announceCopilotAccountsChanged();
+        await announceCopilotAccountsChanged();
         onChangedRef.current?.();
       } else if (res.status === "failed" || res.status === "expired") {
         setError(res.status === "expired"
@@ -210,14 +241,14 @@ export function useCopilotAccounts(options: {
     try {
       const next = await api(pinRef.current);
       if (!mountedRef.current) return true;
-      setSnapshot((current) => current ? { ...current, ...next, accountReachable: true } : {
+      setSnapshot((current) => current ? { ...applyWrite(current, next), accountReachable: true } : {
         ...next,
         defaultGithubUserId: null,
         localCopilotLogin: null,
         localGhLogin: null,
         accountReachable: true,
       });
-      announceCopilotAccountsChanged();
+      await announceCopilotAccountsChanged();
       onChangedRef.current?.();
       return true;
     } catch (err) {
@@ -265,8 +296,8 @@ export function useCopilotAccounts(options: {
     try {
       const next = await api({ githubUserId, where }, pinRef.current);
       if (!mountedRef.current) return true;
-      setSnapshot((current) => current ? { ...current, ...next } : null);
-      announceCopilotAccountsChanged();
+      setSnapshot((current) => current ? applyWrite(current, next) : null);
+      await announceCopilotAccountsChanged();
       onChangedRef.current?.();
       return true;
     } catch (err) {
@@ -286,11 +317,10 @@ export function useCopilotAccounts(options: {
       const next = await api({ githubUserId }, pinRef.current);
       if (!mountedRef.current) return true;
       setSnapshot((current) => current ? {
-        ...current,
-        ...next,
+        ...applyWrite(current, next),
         defaultGithubUserId: current.defaultGithubUserId === githubUserId ? null : current.defaultGithubUserId,
       } : null);
-      announceCopilotAccountsChanged();
+      await announceCopilotAccountsChanged();
       onChangedRef.current?.();
       return true;
     } catch (err) {
@@ -301,16 +331,37 @@ export function useCopilotAccounts(options: {
     }
   }, [pinKey]);
 
-  const setDefault = useCallback(async (githubUserId: number | null): Promise<boolean> => {
+  const toggleEnabled = useCallback(async (
+    account: CopilotGithubAccountSummary,
+    targetKey: string,
+    enabled: boolean,
+    knownMachineKeys: readonly string[] = [],
+  ): Promise<boolean> => {
+    const { githubUserId } = account;
+    const field = targetKey === DAEX_CLOUD_WHERE_KEY ? "availableOnCloud" : "availableHere";
+    // The switch moves at once, and moves back if the write fails.
+    const show = (value: boolean) => setSnapshot((current) => current ? {
+      ...current,
+      accounts: current.accounts.map((entry) => entry.githubUserId === githubUserId ? { ...entry, [field]: value } : entry),
+    } : null);
+    show(enabled);
+    const saved = await setWhere(githubUserId, toggleCopilotWhereTarget(account.where, targetKey, enabled, knownMachineKeys));
+    if (!saved && mountedRef.current) show(!enabled);
+    return saved;
+  }, [setWhere]);
+
+  const setDefault = useCallback(async (githubUserId: number | null, options?: { isCloud?: boolean }): Promise<boolean> => {
+    const isCloud = options?.isCloud === true;
     const api = window.ade?.ai?.copilotAccountsSetDefault;
     if (!api) return false;
     setBusy(`default:${githubUserId ?? "auto"}`);
     setError(null);
     try {
-      const next = await api({ githubUserId }, pinRef.current);
+      const next = await api({ githubUserId, ...(isCloud ? { isCloud: true } : {}) }, pinRef.current);
       if (!mountedRef.current) return true;
-      setSnapshot(next);
-      announceCopilotAccountsChanged();
+      // The Cloud default is the account's, so its answer may know nothing of this computer.
+      setSnapshot((current) => isCloud && current ? { ...current, defaultCloudGithubUserId: githubUserId } : next);
+      await announceCopilotAccountsChanged();
       onChangedRef.current?.();
       return true;
     } catch (err) {
@@ -333,6 +384,7 @@ export function useCopilotAccounts(options: {
     cancelSignIn,
     setWhere,
     removeAccount,
+    toggleEnabled,
     setDefault,
   };
 }

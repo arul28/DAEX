@@ -526,11 +526,11 @@ function watchSession(chatId: string, session: Session): void {
 async function initialize(payload: CopilotSdkWorkerInit): Promise<unknown> {
   const sdk = await loadCopilotSdk();
   customRoute = customRouteFromEnv(payload.baseEnv);
-  const githubOptions: CopilotSdk.ClientGitHubOptions = payload.githubAuth?.mode === "token"
-    ? { token: payload.githubAuth.token, useLoggedInUser: false }
-    : payload.githubAuth?.mode === "session_provider"
-      ? { useLoggedInUser: false }
-      : { useLoggedInUser: true };
+  const githubOptions: CopilotSdk.ClientGitHubOptions = customRoute || payload.githubAuth?.mode === "none"
+    ? { useLoggedInUser: false }
+    : payload.githubAuth?.mode === "token"
+      ? { token: payload.githubAuth.token, useLoggedInUser: false }
+      : { useLoggedInUser: payload.githubAuth?.mode !== "session_provider" };
   client = new sdk.CopilotClient({
     // CLI-like tools and defaults; SDK 2 has no default mode, and 1.x behaved like this.
     mode: "coding-agent",

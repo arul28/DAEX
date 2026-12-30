@@ -98,7 +98,7 @@ function personalCloudAccess(account: Account, slot: CloudSlot) {
 function cloudReplacement(account: Account, rows: Awaited<ReturnType<typeof accountRows>>, provider: NativeKeyProvider) {
   const slot = cloudNativeKeySlot(rows, provider);
   if (!slot || provider === "anthropic") return null;
-  const legacyName = cloudSignInVaultKey(provider === "openai" ? "codex" : "antigravity");
+  const legacyName = cloudSignInVaultKey(provider === "openai" ? "codex" : provider === "copilot" ? "copilot" : "antigravity");
   const legacy = rows.find(row => row.kind === "integration" && row.key === legacyName);
   const meta = rows.find(row => row.kind === "integration" && row.key === slot.metadata);
   const revisions = [slot.dedicated, meta, legacy];

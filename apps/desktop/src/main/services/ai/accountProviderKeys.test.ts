@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { accountStoreOptions, createVaultMock } from "./apiKeyStore.testHarness";
+import type { AccountVaultItem, AccountVaultWriteOptions } from "../../../shared/types/accountVault";
 
 describe("dedicated Cloud provider keys", () => {
   let tempRoot: string;
@@ -16,6 +17,7 @@ describe("dedicated Cloud provider keys", () => {
     vi.stubEnv("OPENAI_API_KEY", "");
     vi.stubEnv("GEMINI_API_KEY", "");
     vi.stubEnv("GOOGLE_API_KEY", "");
+    vi.stubEnv("COPILOT_GITHUB_TOKEN", "");
   });
 
   afterEach(() => {
@@ -24,13 +26,83 @@ describe("dedicated Cloud provider keys", () => {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  it.each(["openai", "antigravity-gemini"] as const)("replaces only the reviewed %s Cloud slot and resets automatic billing", async provider => {
+  it("keeps pre-existing Copilot PATs local or Cloud-only through account migration and a later sync", async () => {
+    const store = await import("./apiKeyStore");
+    const { createAccountMigrationRunner } = await import("../account/accountMigrationRunner");
+    const rows: AccountVaultItem[] = [{
+      scope: "all", kind: "integration", key: "cloud-key-copilot", updatedAt: "old",
+      value: JSON.stringify({ v: 1, token: "cloud-pat" }),
+    }];
+    const vault = {
+      list: async () => ({ ok: true as const, value: rows }),
+      get: async () => ({ ok: true as const, value: null }),
+      set: async (scope: string, kind: string, key: string, value: string, options?: AccountVaultWriteOptions) => {
+        rows.push({ scope, kind, key, value, where: options?.where, updatedAt: "new" });
+        return { ok: true as const, value: null };
+      },
+    };
+    const options = accountStoreOptions(vault);
+    store.initApiKeyStore(tempRoot, { credentialStore: options.credentialStore });
+    store.storeApiKey("copilot", "personal-pat", { deviceOnly: true });
+    store.initApiKeyStore(tempRoot, options);
+    await new Promise<void>(resolve => {
+      const runner = createAccountMigrationRunner({
+        accountBridge: { status: () => ({ signedIn: true, userId: "owner", email: null, name: null, expiresAt: null }) },
+        accountVaultBridge: vault, getContexts: () => [], getLogger: () => ({}), getReceiptDir: () => tempRoot,
+        getAccountMigrationGeneration: () => 0, onMigrationSettled: () => resolve(),
+      });
+      expect(runner.start()).toBe(true);
+    });
+    expect(rows.filter(row => row.kind === "provider_api_key")).toMatchObject([{
+      key: "copilot#ade-cloud", value: "cloud-pat", where: { mode: "only", machines: ["__ade_cloud__"] },
+    }]);
+    // An older vault can return the same Cloud slot without any scope metadata.
+    delete rows[1]!.where;
+    await store.hydrateApiKeysFromVault();
+    expect(store.getApiCredentialKey("copilot", "ade-cloud")).toBeNull();
+    expect(store.getApiKey("copilot")).toBe("personal-pat");
+    expect(store.getApiKeyProvenance("copilot").source).toBe("device");
+  });
+
+  it("defaults a newly saved Copilot PAT to everywhere without enabling automatic Cloud billing", async () => {
+    const store = await import("./apiKeyStore");
+    const vault = createVaultMock("ready");
+    store.initApiKeyStore(tempRoot, accountStoreOptions(vault));
+    store.storeApiKey("copilot", "fresh-pat");
+    await vi.waitFor(() => expect(store.getApiKeyProvenance("copilot").source).toBe("account"));
+    expect(vault.set).toHaveBeenCalledWith("all", "provider_api_key", "copilot", "fresh-pat",
+      expect.objectContaining({ where: { mode: "everywhere", machines: [] } }));
+    expect(vault.set).toHaveBeenCalledWith("all", "integration", "native-key-summary-copilot",
+      expect.stringContaining('"useForCloudChats":false'), expect.anything());
+  });
+
+  it("does not publish a Copilot PAT adopted from local settings or echoed by a config save", async () => {
+    const store = await import("./apiKeyStore");
+    const vault = createVaultMock("ready");
+    store.initApiKeyStore(tempRoot, accountStoreOptions(vault));
+    expect(store.adoptPlaintextApiKey("copilot", "previous-pat")).toBe("stored");
+    store.saveOfferedApiKey("copilot", "previous-pat");
+    expect(store.getApiKey("copilot")).toBe("previous-pat");
+    expect(vault.list).not.toHaveBeenCalled();
+    expect(vault.set).not.toHaveBeenCalled();
+  });
+
+  it("shares a new Copilot PAT from an explicit config save only if the account has no key", async () => {
+    const store = await import("./apiKeyStore");
+    const vault = createVaultMock("ready");
+    store.initApiKeyStore(tempRoot, accountStoreOptions(vault));
+    store.saveOfferedApiKey("copilot", "new-config-pat");
+    await vi.waitFor(() => expect(vault.set).toHaveBeenCalledWith("all", "provider_api_key", "copilot", "new-config-pat",
+      expect.objectContaining({ where: { mode: "everywhere", machines: [] }, expectedRevision: "absent" })));
+  });
+
+  it.each(["openai", "antigravity-gemini", "copilot"] as const)("replaces only the reviewed %s Cloud slot and resets automatic billing", async provider => {
     const store = await import("./apiKeyStore");
     const keys = await import("./accountProviderKeys");
     const dedicated = provider + "#ade-cloud";
     const primaryMeta = "native-key-summary-" + provider;
     const meta = primaryMeta + "#ade-cloud";
-    const legacy = provider === "openai" ? "cloud-key-codex" : "cloud-key-antigravity";
+    const legacy = provider === "openai" ? "cloud-key-codex" : provider === "copilot" ? "cloud-key-copilot" : "cloud-key-antigravity";
     const previous = JSON.stringify({ useForCloudChats: true, keyVersion: "previous" });
     const values = new Map([[provider, "personal-key"], [primaryMeta, previous], [dedicated, "old-cloud-key"], [meta, previous], [legacy, "old-copy"]]);
     let owner = "owner";
@@ -112,7 +184,7 @@ describe("dedicated Cloud provider keys", () => {
     expect((await keys.listAccountProviderApiKeys())[0].cloudReplacementId).toBeUndefined();
   });
 
-  it.each(["openai", "antigravity-gemini"] as const)("uses and rejects only the selected %s Cloud generation, then honors revocation", async provider => {
+  it.each(["openai", "antigravity-gemini", "copilot"] as const)("uses and rejects only the selected %s Cloud generation, then honors revocation", async provider => {
     vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "1234abc567");
     const store = await import("./apiKeyStore");
     const keys = await import("./accountProviderKeys");

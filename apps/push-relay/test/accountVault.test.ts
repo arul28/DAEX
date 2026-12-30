@@ -63,7 +63,7 @@ describe("account vault", () => {
     ...over,
   });
 
-  it.each(["anthropic", "openai", "antigravity-gemini"])("withholds %s on separate machines and advances the revision only on replacement", async provider => {
+  it.each(["anthropic", "openai", "antigravity-gemini", "copilot"])("withholds %s on separate machines and advances the revision only on replacement", async provider => {
     const key = sealed({ key: provider, kind: "provider_api_key", where: { mode: "everywhere", machines: [] } });
     expect((await put([key])).status).toBe(200);
     const read = async (separate: boolean) => (await call("GET", "/attention/account/vault/item?scope=all&kind=provider_api_key&key=" + provider,
@@ -79,6 +79,44 @@ describe("account vault", () => {
     expect(await read(true)).toMatchObject({ value: key.value, keyRevision: first.keyRevision });
     await put([{ ...key, value: "new-key" }]);
     expect(await read(false)).not.toMatchObject({ keyRevision: first.keyRevision });
+  });
+
+  it("limits legacy Copilot slots to Cloud and respects narrower scopes", async () => {
+    const integration = sealed({ kind: "integration", key: "cloud-key-copilot", value: JSON.stringify({ v: 1, token: "cloud-pat" }) });
+    const dedicated = sealed({ kind: "provider_api_key", key: "copilot#ade-cloud" });
+    const shared = sealed({ kind: "provider_api_key", key: "copilot", value: "new-pat" });
+    expect((await put([integration, dedicated, shared])).status).toBe(200);
+    const read = async (cloud: boolean) => (await call("GET", "/attention/account/vault", undefined, USER, {
+      "x-ade-machine-key": "laptop", "x-ade-vault-where": "1", "x-ade-machine-kind": cloud ? "cloud" : "personal",
+    })).body.items;
+    const hidden = { value: null, withheld: true, where: { mode: "only", machines: ["__ade_cloud__"] } };
+    expect(await read(false)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: integration.key, ...hidden }),
+      expect.objectContaining({ key: dedicated.key, ...hidden }),
+      expect.objectContaining(shared),
+    ]));
+    expect(await read(true)).toEqual(expect.arrayContaining([integration, dedicated, shared].map(row => expect.objectContaining(row))));
+    await put([{ ...shared, value: "cloud-pat" }]);
+    expect(await read(false)).toContainEqual(expect.objectContaining({ key: shared.key, ...hidden }));
+    await put([{ ...shared, value: "cloud-pat", where: { mode: "everywhere", machines: [] } }]);
+    expect(await read(false)).toContainEqual(expect.objectContaining({ key: shared.key, value: "cloud-pat" }));
+    await put([{ ...dedicated, where: { mode: "only", machines: [] } }]);
+    expect(await read(true)).toContainEqual(expect.objectContaining({ key: dedicated.key, withheld: true, value: null }));
+  });
+
+  it.each(["rotate", "remove"])("keeps a Copilot mirror private when Cloud sign-in changes (%s)", async action => {
+    const legacy = sealed({ kind: "integration", key: "cloud-key-copilot", value: JSON.stringify({ v: 1, token: "old-pat" }) });
+    const mirror = sealed({ kind: "provider_api_key", key: "copilot", value: "old-pat" });
+    expect((await put([legacy, mirror])).status).toBe(200);
+    if (action === "rotate") {
+      expect((await put([{ ...legacy, value: JSON.stringify({ v: 1, token: "new-pat" }) }])).status).toBe(200);
+    } else {
+      expect((await call("DELETE", "/attention/account/vault/all/integration/cloud-key-copilot")).body.deleted).toBe(true);
+    }
+    const path = "/attention/account/vault/item?scope=all&kind=provider_api_key&key=copilot";
+    expect((await call("GET", path, undefined, USER, { "x-ade-vault-where": "1", "x-ade-machine-key": "laptop" })).body.item)
+      .toMatchObject({ value: null, withheld: true, where: { mode: "only", machines: ["__ade_cloud__"] } });
+    expect((await call("GET", path)).body.item).toMatchObject({ value: null, deleted: true });
   });
 
   it("round-trips a credential", async () => {

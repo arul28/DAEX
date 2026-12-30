@@ -751,7 +751,8 @@ describe("copilot chat runtime", () => {
     const route = credentialId
       ? vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
         status: "ready", provider: "copilot", presetId: null, model: "claude-long",
-        passthroughModelId: true, env: {},
+        passthroughModelId: true,
+        env: { COPILOT_PROVIDER_BASE_URL: "https://custom.test", COPILOT_PROVIDER_API_KEY: "custom-key", COPILOT_MODEL: "claude-long" },
       })
       : null;
     try {
@@ -767,6 +768,11 @@ describe("copilot chat runtime", () => {
       } as never);
       await harness.service.sendMessage({ sessionId: session.id, text: "open the runtime" });
       await waitFor(() => events.some((envelope) => envelope.event.type === "done"));
+      if (credentialId) {
+        expect(acquireCopilotSdkConnection).toHaveBeenCalledWith(expect.objectContaining({
+          githubAuth: { mode: "none" }, baseEnv: expect.objectContaining({ COPILOT_MODEL: "claude-long" }),
+        }));
+      }
       const pooled = mockState.copilotPooled;
       pooled.setModel.mockClear();
 

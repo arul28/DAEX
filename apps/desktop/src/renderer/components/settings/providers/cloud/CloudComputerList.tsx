@@ -31,7 +31,7 @@ import { ProviderPanel } from "../../providerSectionPrimitives";
 import { settingsMachineScope, SettingsMachineScopeProvider, useSettingsMachineScope, type SettingsMachineScope } from "../../SettingsMachineScope";
 import { AntigravityAccounts, antigravityLoginSummary, antigravityMethodOf } from "../accounts/AntigravityAccounts";
 import { CopilotAccounts } from "../accounts/CopilotAccounts";
-import { copilotLoginSummary, useCopilotAccounts } from "../accounts/useCopilotAccounts";
+import { activeCopilotCloudDefault, copilotLoginSummary, useCopilotAccounts } from "../accounts/useCopilotAccounts";
 import { AddApiKeyButton, ApiKeyAccountCard, ApiKeySuggestionCard, useApiKeySheet, useKeySuggestion } from "../accounts/ApiKeyAccountCard";
 import { MachineAccountsView, useMachineAccounts, useMachineProviderKeys } from "../accounts/ProviderAccountsPanel";
 import { useAntigravitySignIn } from "../accounts/useAntigravitySignIn";
@@ -157,6 +157,12 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
   const suggestion = useKeySuggestion(keys, provider, DAEX_CLOUD_WHERE_KEY);
   if (!lanes.enabled) return <div className="kit-card ade-pv-machine-note">{ADE_CLOUD_SIGNED_OUT_SENTENCE}</div>;
 
+  // Copilot adds its token from "Add account" above, so its panel is only for one that is saved or can't be read.
+  const showKeyPanel = !isCopilot || Boolean(keys.error) || keys.saved?.here === true || suggestion.shown;
+  // A Copilot chat takes a GitHub account before the token, on DAEX Cloud too.
+  const githubStartsChats = isCopilot
+    && activeCopilotCloudDefault(cloudCopilot.snapshot?.accounts ?? [], cloudCopilot.snapshot?.defaultCloudGithubUserId ?? null) !== null;
+
   const canWakeToSignIn = (lane: DashLane) => isAntigravity
     && lane.state === "asleep"
     && lane.machine != null
@@ -238,9 +244,10 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
   const moving = lanes.rows.filter((lane) => ![awake, asleep, gone].some((group) => group.includes(lane)));
   return (
     <div className="ade-pv-cloud-lanes">
-      {isCopilot ? <CopilotAccounts flow={cloudCopilot} keys={null} mode="cloud" onChanged={() => invalidateAiDiscoveryCache()} /> : null}
+      {isCopilot ? <CopilotAccounts flow={cloudCopilot} keys={keys} mode="cloud" onChanged={() => invalidateAiDiscoveryCache()} /> : null}
       {/* Only the key every cloud computer shares. An account is signed in on one computer, so accounts are in its row below. */}
-      <ProviderPanel title={isCopilot ? "Copilot token" : `${BRAND.CLOUD_NAME} API key`} bodyStyle={{ gap: 10 }} actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}>
+      {showKeyPanel ? <ProviderPanel title={isCopilot ? "Copilot token" : `${BRAND.CLOUD_NAME} API key`} bodyStyle={{ gap: 10 }}
+        actions={isCopilot ? undefined : <AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={keySheet.open} />}>
         {keys.error ? (
           <Banner layout="inline" model={{
             id: "cloud-key-read", tone: "warning", title: keys.error,
@@ -249,18 +256,13 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin }: P
               : { label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
           }} />
         ) : null}
-        <ApiKeyAccountCard keys={keys} inUse={keys.saved?.useForCloudChats === true} onSelect={null} onManage={keySheet.open} onReplace={keySheet.replace}
-          note={isCopilot ? "Uses your Copilot plan" : undefined} />
+        <ApiKeyAccountCard keys={keys} inUse={keys.saved?.useForCloudChats === true && !githubStartsChats} onSelect={null} onManage={keySheet.open} onReplace={keySheet.replace} />
         {suggestion.shown ? <ApiKeySuggestionCard keys={keys} onDismiss={suggestion.dismiss} placeName={BRAND.CLOUD_NAME} onManage={keySheet.open} /> : null}
-        {keys.loading ? <p role="status">{isCopilot ? "Checking for a saved token…" : "Checking for a saved key…"}</p>
+        {isCopilot ? null : keys.loading ? <p role="status">Checking for a saved key…</p>
           : !keys.error && !keys.saved?.here && !suggestion.shown ? (
-            <p>
-              {isCopilot
-                ? "Add a fine-grained Copilot token to make it available on every cloud computer. New chats don't start on it unless you turn that on."
-                : "Add a key to make it available on every cloud computer. New chats don't start on it unless you turn that on."}
-            </p>
+            <p>Add a key to make it available on every cloud computer. New chats don't start on it unless you turn that on.</p>
           ) : null}
-      </ProviderPanel>
+      </ProviderPanel> : null}
 
       <header className="ade-pv-lanes-head">
         <h3>Cloud computers</h3>

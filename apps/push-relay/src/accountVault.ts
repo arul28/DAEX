@@ -60,6 +60,7 @@ import {
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../account-directory/src/whereScope";
 import {
   ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED, COPILOT_LOGIN_CARRY_RETIRED, PROXY_LOGIN_CARRY_RETIRED,
+  copilotCloudKeyScope, parseCloudSignIn,
   isRetiredAntigravitySignIn, isRetiredClaudeSignIn, isRetiredCodexSignIn, isRetiredCopilotSignIn, isRetiredLoginCopy, isRetiredProxySignIn,
 } from "../../desktop/src/shared/cloudSignIns";
 import { reportRelayFailure } from "./sentry";
@@ -400,10 +401,19 @@ type VaultRowRecord = {
   deleted: number;
   where_scope: string | null;
   where_at: string | null;
+  copilot_cloud: string | null;
 };
 
-const VAULT_ROW_COLUMNS =
-  "scope_key, item_kind, item_key, ciphertext, updated_at, writer_device_id, refresh_owner, deleted, where_scope, where_at";
+// Read the legacy Cloud copy and the unscoped default in one snapshot. A
+// concurrent rotation must not make an older default appear unrestricted.
+const VAULT_ROW_COLUMNS = `
+  scope_key, item_kind, item_key, ciphertext, updated_at, writer_device_id, refresh_owner, deleted, where_scope, where_at,
+  case when scope_key = 'all' and item_kind = 'provider_api_key' and item_key = 'copilot'
+    and deleted = 0 and where_scope is null then (
+      select json_array(legacy.ciphertext, legacy.where_scope) from account_vault_items as legacy
+      where legacy.user_id = account_vault_items.user_id and legacy.scope_key = 'all'
+        and legacy.item_kind = 'integration' and legacy.item_key = 'cloud-key-copilot' and legacy.deleted = 0
+    ) end as copilot_cloud`;
 
 /** The account a stored sign-in names, and nothing else of it. */
 function accountNamed(value: string | null): AccountVaultRow["account"] {
@@ -416,13 +426,46 @@ function accountNamed(value: string | null): AccountVaultRow["account"] {
   }
 }
 
+/** Old Cloud editors also mirrored the PAT into an empty, unscoped default.
+ * Only an exact mirror inherits that restriction. A separately saved default
+ * or an explicit computer choice keeps its own scope. */
+async function vaultRowWhere(key: CryptoKey | null, userId: string, row: VaultRowRecord): Promise<WhereScope | null> {
+  const stored = storedWhere(row.where_scope);
+  if (!row.copilot_cloud) return copilotCloudKeyScope(row.item_kind, row.item_key, stored) ?? stored;
+  const closed = { mode: "only" as const, machines: [] };
+  if (!key) return closed;
+  const [ciphertext, where] = JSON.parse(row.copilot_cloud) as [string, string | null];
+  const [original, primary] = await Promise.all([
+    openValue(key, ciphertext, vaultItemAadV2(userId, "all", "integration", "cloud-key-copilot")),
+    openValue(key, row.ciphertext, vaultItemAadV2(userId, row.scope_key, row.item_kind, row.item_key)),
+  ]);
+  if (original === null || primary === null) return closed;
+  return parseCloudSignIn(original)?.token === primary
+    ? copilotCloudKeyScope("integration", "cloud-key-copilot", storedWhere(where))
+    : null;
+}
+
+/** Persist the mirror's existing restriction before rotation or removal
+ * erases the evidence. Never change a default edited since the comparison. */
+async function preserveCopilotMirrorScope(env: VaultEnv, userId: string, at: string): Promise<void> {
+  const row = await readVaultRow(env, userId, { scope: "all", kind: "provider_api_key", key: "copilot" });
+  if (!row?.copilot_cloud) return;
+  const where = await vaultRowWhere(await vaultKey(env), userId, row);
+  if (!where) return;
+  await env.DB.prepare(`
+    update account_vault_items set where_scope = ?, where_at = ?, updated_at = ${NEXT_UPDATED_AT}
+    where user_id = ? and scope_key = 'all' and item_kind = 'provider_api_key' and item_key = 'copilot'
+      and deleted = 0 and where_scope is null and updated_at = ?
+  `).bind(JSON.stringify(where), at, at, at, userId, row.updated_at).run();
+}
+
 /**
  * One row as `caller` may see it: the only place a value is opened for an
  * answer. A row that is not for the caller has no value. An app that does not
  * know the where hears a removal, so it never reads the empty value as damaged.
  */
 async function rowToVaultItem(key: CryptoKey, userId: string, row: VaultRowRecord, caller: VaultCaller): Promise<AccountVaultRow> {
-  const where = storedWhere(row.where_scope);
+  const where = await vaultRowWhere(key, userId, row);
   const restriction = where ?? (row.item_kind === "provider_api_key" ? { mode: "everywhere" as const, machines: [] } : null);
   const withheld = !row.deleted && restriction !== null
     && !whereAllowsMachine(restriction, caller.machineKey, caller.cloud, caller.keptSeparate);
@@ -745,6 +788,9 @@ async function handleWrite(
   }
 
   const updatedAt = new Date(clock.nowMs).toISOString();
+  if (parsed.some(write => write.scope === "all" && write.kind === "integration" && write.key === "cloud-key-copilot")) {
+    await preserveCopilotMirrorScope(env, userId, updatedAt);
+  }
   const sealedWrites = await Promise.all(
     parsed.map(async (write) => ({
       write,
@@ -806,6 +852,9 @@ async function handleDelete(
   const updatedAt = new Date(clock.nowMs).toISOString();
   let deleted = false;
   if (ifRevision !== VAULT_REVISION_ABSENT) {
+    if (scope === "all" && kind === "integration" && key === "cloud-key-copilot") {
+      await preserveCopilotMirrorScope(env, userId, updatedAt);
+    }
     const result = await env.DB.prepare(`
       update account_vault_items
       set deleted = 1, ciphertext = '', updated_at = ${NEXT_UPDATED_AT}, writer_device_id = ?, refresh_owner = null,
@@ -944,7 +993,7 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     for (const ref of refs) {
       const row = await readVaultRow(env, userId, ref);
       if (!row || row.deleted) continue;
-      const current = storedWhere(row.where_scope);
+      const current = await vaultRowWhere(row.copilot_cloud ? await vaultKey(env) : null, userId, row);
       const next = nextWhereFor(current, change);
       if (!next) continue;
       if (next.machines.length > MAX_WHERE_MACHINES) return json({ ok: false, error: "invalid where" }, { status: 400 });

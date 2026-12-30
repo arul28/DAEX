@@ -87,6 +87,23 @@ describe("account vault store", () => {
     }
   });
 
+  it("withholds legacy Copilot Cloud keys from a personal cache even on an unscoped pull", async () => {
+    const store = makeStore();
+    const at = "2026-09-16T00:00:00.000Z";
+    relay.getAccountVault.mockResolvedValueOnce({
+      items: [
+        { ...item("cloud-key-copilot", "legacy", at), kind: "integration" },
+        { ...item("copilot#ade-cloud", "cloud", at), kind: "provider_api_key" },
+        { ...item("copilot", "shared", at), kind: "provider_api_key" },
+      ], cursor: at, truncated: false,
+    });
+    expect(await store.sync()).toBe("ready");
+    expect(store.get("all", "integration", "cloud-key-copilot")).toBeNull();
+    expect(store.get("all", "provider_api_key", "copilot#ade-cloud")).toBeNull();
+    expect(store.get("all", "provider_api_key", "copilot")).toBe("shared");
+    expect(store.list("all").filter(row => row.withheld).map(row => row.key)).toEqual(["cloud-key-copilot", "copilot#ade-cloud"]);
+  });
+
   it("answers a read from the cache without touching the network", () => {
     const store = makeStore();
     store.set("all", "provider_key", "anthropic", "sk-live-abc");

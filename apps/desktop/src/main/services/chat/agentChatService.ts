@@ -88821,7 +88821,7 @@ export function createAgentChatService(args: {
     const credentialId = managed.session.credentialId?.trim() || undefined;
     const githubUserId = managed.session.githubUserId;
     const copilotAuth = usesCopilotCustomRoute
-      ? { kind: "local" as const }
+      ? { kind: "custom" as const }
       : await resolveCopilotSessionAuth({ env: baseEnv, githubUserId, credentialId, forExistingChat });
     if (copilotAuth.kind === "none" && (githubUserId != null || credentialId)) {
       throw new AdeExpectedError("The Copilot sign-in selected for this chat is unavailable. Reconnect it in Settings.", "user");
@@ -88830,7 +88830,7 @@ export function createAgentChatService(args: {
       ? { mode: "session_provider" as const, accountKey: `oauth:${copilotAuth.githubUserId}` }
       : copilotAuth.kind === "pat"
         ? { mode: "token" as const, token: copilotAuth.token }
-        : { mode: "logged_in" as const };
+        : copilotAuth.kind === "custom" ? { mode: "none" as const } : { mode: "logged_in" as const };
     const acquired = await acquireCopilotSdkConnection({ cliPath: executable.path, baseDirectory: home, baseEnv, githubAuth, logger });
     if (copilotAuth.kind === "oauth") {
       acquired.pooled.bridge.onGithubTokenRequest = async (chatId, _waiterId, rawReq) => {

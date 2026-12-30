@@ -1923,8 +1923,8 @@ struct CopilotGithubAccountSummary: Codable, Equatable, Identifiable {
   let state: String
   let reason: String?
   let whereScope: IntegrationWhereScope
-  let availableHere: Bool
-  let availableOnCloud: Bool
+  var availableHere: Bool
+  var availableOnCloud: Bool
   let createdAt: String
   let updatedAt: String
 
@@ -1948,6 +1948,33 @@ struct CopilotGithubAccountsResponse: Codable, Equatable {
   let accounts: [CopilotGithubAccountSummary]
   let reusableGithubApp: CopilotReusableGithubApp?
   let copilotAppConfigured: Bool
+  /// The account's choice for new Cloud chats. A server from before this field leaves it out.
+  let defaultCloudGithubUserId: Int?
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    accounts = try container.decode([CopilotGithubAccountSummary].self, forKey: .accounts)
+    reusableGithubApp = try container.decodeIfPresent(CopilotReusableGithubApp.self, forKey: .reusableGithubApp)
+    copilotAppConfigured = try container.decode(Bool.self, forKey: .copilotAppConfigured)
+    defaultCloudGithubUserId = (try? container.decodeIfPresent(Int.self, forKey: .defaultCloudGithubUserId)) ?? nil
+  }
+}
+
+extension IntegrationWhereScope {
+  /// Turns one place on or off and leaves every other computer, offline and
+  /// future ones too, as it is (`toggleCopilotWhereTarget` on the desktop).
+  func settingTarget(_ targetKey: String, enabled: Bool, knownMachineKeys: [String] = []) -> IntegrationWhereScope {
+    let key = targetKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !key.isEmpty else { return self }
+    let only = whereMode == .only
+    var listed = Set(machines)
+    if only == enabled { listed.insert(key) } else { listed.remove(key) }
+    var seen = Set<String>()
+    let ordered = (knownMachineKeys + [Self.cloudKey] + machines + [key])
+      .filter { listed.contains($0) && seen.insert($0).inserted }
+    // An empty "all except" list becomes "all computers" in the initializer.
+    return IntegrationWhereScope(whereMode: only ? .only : .except, machines: ordered)
+  }
 }
 
 private struct CopilotSignInStartAnswer: Decodable {
@@ -1968,6 +1995,11 @@ final class CopilotAccountsStore: ObservableObject {
   @Published private(set) var accounts: [CopilotGithubAccountSummary] = []
   @Published private(set) var reusableGithubApp: CopilotReusableGithubApp?
   @Published private(set) var copilotAppConfigured = true
+  @Published private(set) var defaultCloudGithubUserId: Int?
+  /// One computer's own default, from that computer. `machineDefaultKnown` is
+  /// false while it is away or too old to answer.
+  @Published private(set) var machineDefaultGithubUserId: Int?
+  @Published private(set) var machineDefaultKnown = false
   @Published private(set) var loading = false
   @Published private(set) var loaded = false
   @Published private(set) var busy = false
@@ -1990,13 +2022,13 @@ final class CopilotAccountsStore: ObservableObject {
       let encoded = machineKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? machineKey
       path += "?machineKey=\(encoded)"
     } else if isCloud {
-      path += "?isCloud=true"
+      path += "?isCloud=1"
     }
 
     do {
       let data = try await request("GET", path: path, body: nil)
       let decoded = try JSONDecoder().decode(CopilotGithubAccountsResponse.self, from: data)
-      apply(decoded)
+      apply(decoded, readHere: true)
       loaded = true
     } catch {
       errorMessage = error.localizedDescription
@@ -2086,6 +2118,91 @@ final class CopilotAccountsStore: ObservableObject {
     }
   }
 
+  /// The switch for new chats on one place: a computer's key, or
+  /// `IntegrationWhereScope.cloudKey`. Chats that run keep their account.
+  @discardableResult
+  func toggleTargetEnabled(
+    account: CopilotGithubAccountSummary,
+    targetKey: String,
+    enabled: Bool,
+    knownMachineKeys: [String]
+  ) async -> Bool {
+    guard !busy else { return false }
+    // The switch moves at once, and moves back if the write fails.
+    show(account.githubUserId, targetKey: targetKey, enabled: enabled)
+    let next = account.whereScope.settingTarget(targetKey, enabled: enabled, knownMachineKeys: knownMachineKeys)
+    let saved = await setWhere(githubUserId: account.githubUserId, whereScope: next)
+    if !saved { show(account.githubUserId, targetKey: targetKey, enabled: !enabled) }
+    return saved
+  }
+
+  private func show(_ githubUserId: Int, targetKey: String, enabled: Bool) {
+    guard let index = accounts.firstIndex(where: { $0.githubUserId == githubUserId }) else { return }
+    if targetKey == IntegrationWhereScope.cloudKey {
+      accounts[index].availableOnCloud = enabled
+    } else {
+      accounts[index].availableHere = enabled
+    }
+  }
+
+  /// The account new Cloud chats start on. Kept with the DAEX account, so it
+  /// never wakes a cloud computer.
+  @discardableResult
+  func setCloudDefault(githubUserId: Int?) async -> Bool {
+    guard !busy else { return false }
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+    do {
+      let data = try await request(
+        "PUT",
+        path: "github/copilot/default-cloud",
+        body: ["githubUserId": githubUserId ?? NSNull()]
+      )
+      apply(try JSONDecoder().decode(CopilotGithubAccountsResponse.self, from: data))
+      return true
+    } catch {
+      errorMessage = error.localizedDescription
+      return false
+    }
+  }
+
+  static func supportsMachineDefault(_ host: ProviderAccountsHost?) -> Bool {
+    guard let host, host.providerAccountsConnected, host.canChangeProviderAccounts else { return false }
+    return host.supportsProviderAccountsAction("ai.copilotAccountsList")
+      && host.supportsProviderAccountsAction("ai.copilotAccountsSetDefault")
+  }
+
+  /// Asks a connected computer for its default. `host` nil: no computer to ask.
+  func loadMachineDefault(using host: ProviderAccountsHost?) async {
+    guard let host, Self.supportsMachineDefault(host) else {
+      machineDefaultKnown = false
+      machineDefaultGithubUserId = nil
+      return
+    }
+    let answer = try? await host.runProviderAccountsCommand("ai.copilotAccountsList", args: [:]) as? [String: Any]
+    guard !Task.isCancelled else { return }
+    machineDefaultKnown = answer != nil
+    machineDefaultGithubUserId = (answer?["defaultGithubUserId"] as? NSNumber)?.intValue
+  }
+
+  @discardableResult
+  func setMachineDefault(githubUserId: Int, using host: ProviderAccountsHost) async -> Bool {
+    guard !busy else { return false }
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+    do {
+      _ = try await host.runProviderAccountsCommand("ai.copilotAccountsSetDefault", args: ["githubUserId": githubUserId])
+      machineDefaultKnown = true
+      machineDefaultGithubUserId = githubUserId
+      return true
+    } catch {
+      errorMessage = signInFailureMessage(error)
+      return false
+    }
+  }
+
   @discardableResult
   func disconnect(githubUserId: Int) async -> Bool {
     guard !busy else { return false }
@@ -2104,10 +2221,18 @@ final class CopilotAccountsStore: ObservableObject {
     }
   }
 
-  private func apply(_ response: CopilotGithubAccountsResponse) {
-    accounts = response.accounts
+  /// A write answers for the account, not for a computer, so its
+  /// `availableHere` is not this page's. Keep the one on screen until the next read.
+  private func apply(_ response: CopilotGithubAccountsResponse, readHere: Bool = false) {
+    let here = readHere ? [:] : Dictionary(accounts.map { ($0.githubUserId, $0.availableHere) }, uniquingKeysWith: { first, _ in first })
+    accounts = response.accounts.map { account in
+      var account = account
+      account.availableHere = here[account.githubUserId] ?? account.availableHere
+      return account
+    }
     reusableGithubApp = response.reusableGithubApp
     copilotAppConfigured = response.copilotAppConfigured
+    defaultCloudGithubUserId = response.defaultCloudGithubUserId
   }
 
   private func request(_ method: String, path: String, body: [String: Any]?) async throws -> Data {

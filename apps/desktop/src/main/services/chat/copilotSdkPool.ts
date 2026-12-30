@@ -35,6 +35,7 @@ import type {
 } from "./copilotSdkProtocol";
 import { COPILOT_PERSON_ATTRIBUTED_WAITERS, COPILOT_SDK_WAITERS, isCopilotAssistedAnswer, isCopilotPersonAnswer, type CopilotSdkWaiterType } from "./copilotSdkProtocol";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
+import { COPILOT_TOKEN_ENV_KEYS } from "../shared/providerConfigHomes";
 import { resolveCopilotSessionAuth } from "../ai/copilotAccountAuth";
 
 type Waiter = {
@@ -165,7 +166,7 @@ function poolKey(init: CopilotSdkWorkerInit): string {
     ? `token:${createHash("sha256").update(init.githubAuth.token).digest("hex").slice(0, 16)}`
     : init.githubAuth?.mode === "session_provider"
       ? `provider:${init.githubAuth.accountKey}`
-      : "logged_in";
+      : init.githubAuth?.mode ?? "logged_in";
   const envFingerprint = createHash("sha256")
     .update(Object.entries(init.baseEnv).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => `${key}=${value ?? ""}`).join("\0"))
     .digest("hex");
@@ -393,7 +394,7 @@ function installedCopilotRuntime(env: NodeJS.ProcessEnv): string {
 }
 
 async function resolveDefaultPoolGithubAuth(baseEnv: NodeJS.ProcessEnv): Promise<CopilotSdkGithubAuth> {
-  if (baseEnv.COPILOT_PROVIDER_BASE_URL?.trim()) return { mode: "logged_in" };
+  if (baseEnv.COPILOT_PROVIDER_BASE_URL?.trim()) return { mode: "none" };
   try {
     const resolved = await resolveCopilotSessionAuth({ env: baseEnv });
     if (resolved.kind === "oauth") {
@@ -411,11 +412,20 @@ async function resolveDefaultPoolGithubAuth(baseEnv: NodeJS.ProcessEnv): Promise
  * The runtime gets this env; ADE's pinned copy must not update itself.
  */
 function copilotRuntimeInit(args: { cliPath: string; baseDirectory: string; baseEnv: NodeJS.ProcessEnv; githubAuth?: CopilotSdkGithubAuth }): CopilotSdkWorkerInit {
+  const customRoute = Boolean(args.baseEnv.COPILOT_PROVIDER_BASE_URL?.trim());
+  const githubAuth = customRoute ? { mode: "none" as const } : args.githubAuth;
+  const baseEnv = { ...(customRoute ? args.baseEnv : withCopilotCarriedEnv(args.baseEnv)), ...pinnedToolSelfUpdateEnv("copilot") };
+  if (customRoute) {
+    // Keep native credentials out of both the worker process and its spawned CLI.
+    for (const name of Object.keys(baseEnv)) {
+      if (COPILOT_TOKEN_ENV_KEYS.some(key => key === name.toUpperCase())) delete baseEnv[name];
+    }
+  }
   return {
     cliPath: args.cliPath,
     baseDirectory: args.baseDirectory,
-    baseEnv: { ...withCopilotCarriedEnv(args.baseEnv), ...pinnedToolSelfUpdateEnv("copilot") },
-    ...(args.githubAuth ? { githubAuth: args.githubAuth } : {}),
+    baseEnv,
+    ...(githubAuth ? { githubAuth } : {}),
   };
 }
 

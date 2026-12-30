@@ -2094,6 +2094,21 @@ struct SettingsProviderDetailPage: View {
     return link
   }
 
+  private func cloudKeySection(
+    _ machines: [IntegrationMachineOption],
+    keys: AccountProviderKeysStore? = nil
+  ) -> SettingsCloudNativeApiKeySection {
+    SettingsCloudNativeApiKeySection(
+      syncService: syncService,
+      providerId: provider.id,
+      catalogProvider: provider.catalog,
+      accountKeyHost: accountApiKeyHost,
+      machineOptions: machines,
+      keys: keys,
+      onChanged: keysChanged
+    )
+  }
+
   @ViewBuilder
   private func machineDetails(_ account: ProviderAccountProvider?) -> some View {
     let selected = selectedComputer
@@ -2117,19 +2132,14 @@ struct SettingsProviderDetailPage: View {
           isCloudComputer: false,
           host: accountApiKeyHost,
           machineOptions: scopeMachines,
+          cloudTokenSection: { cloudKeySection(scopeMachines, keys: $0) },
           onChanged: keysChanged
         )
+      } else {
+        // The key's section sits ABOVE the cloud computers list for every upgraded provider,
+        // independent of catalog load. Copilot's is inside its accounts section.
+        cloudKeySection(scopeMachines)
       }
-      // Cloud API key / token section sits ABOVE the cloud computers list for all
-      // four upgraded providers (claude, codex, antigravity, copilot), independent of catalog load.
-      SettingsCloudNativeApiKeySection(
-        syncService: syncService,
-        providerId: provider.id,
-        catalogProvider: provider.catalog,
-        accountKeyHost: accountApiKeyHost,
-        machineOptions: scopeMachines,
-        onChanged: keysChanged
-      )
       SettingsProviderCloudComputers(
         syncService: syncService,
         provider: account,

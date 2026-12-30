@@ -13,6 +13,7 @@ import type {
 import type { AgentChatCopilotAutoTier, AgentChatCopilotContextTier } from "../../../shared/types/chat";
 
 export type CopilotSdkGithubAuth =
+  | { mode: "none" }
   | { mode: "logged_in" }
   | { mode: "token"; token: string }
   | { mode: "session_provider"; accountKey: string };

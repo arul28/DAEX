@@ -142,7 +142,7 @@ func cloudApiKeyCardState(
   return (
     "New chats",
     isCopilot
-      ? "Used for new Cloud chats instead of a GitHub sign-in. Uses your GitHub Copilot plan."
+      ? "Used for new Cloud chats when no GitHub account is on. Uses your GitHub Copilot plan."
       : isAntigravity
         ? "Used for new Cloud chats instead of a Google sign-in. Billed to your Gemini API account."
         : "Used for new Cloud chats instead of a subscription sign-in. Billed to your API account."
@@ -161,9 +161,9 @@ struct SettingsCloudNativeApiKeySection: View {
   let catalogProvider: CloudCatalogProvider?
   let accountKeyHost: ProviderAccountsHost?
   let machineOptions: [IntegrationMachineOption]
-  var onChanged: () -> Void = {}
+  var onChanged: () -> Void
 
-  @StateObject private var apiKeys = AccountProviderKeysStore()
+  @StateObject private var apiKeys: AccountProviderKeysStore
   @State private var keySheetMode: KeySheetMode?
   @State private var toast: ADEToastMessage?
 
@@ -176,6 +176,25 @@ struct SettingsCloudNativeApiKeySection: View {
       case .manage(let summary): return "manage:\(summary.id)"
       }
     }
+  }
+
+  /// `keys`: the page's own store, when another section reads the same key.
+  init(
+    syncService: SyncService,
+    providerId: String,
+    catalogProvider: CloudCatalogProvider?,
+    accountKeyHost: ProviderAccountsHost?,
+    machineOptions: [IntegrationMachineOption],
+    keys: AccountProviderKeysStore? = nil,
+    onChanged: @escaping () -> Void = {}
+  ) {
+    self.syncService = syncService
+    self.providerId = providerId
+    self.catalogProvider = catalogProvider
+    self.accountKeyHost = accountKeyHost
+    self.machineOptions = machineOptions
+    self.onChanged = onChanged
+    _apiKeys = StateObject(wrappedValue: keys ?? AccountProviderKeysStore())
   }
 
   private var nativeProvider: NativeApiKeyProvider? {
@@ -205,11 +224,11 @@ struct SettingsCloudNativeApiKeySection: View {
                   return nil
                 }(),
                 onSaved: { _ in
-                  toast = ADEToastMessage(text: "API key saved")
+                  toast = ADEToastMessage(text: isCopilot ? "Copilot token saved" : "API key saved")
                   onChanged()
                 },
                 onRemoved: {
-                  toast = ADEToastMessage(text: "API key removed")
+                  toast = ADEToastMessage(text: isCopilot ? "Copilot token removed" : "API key removed")
                   onChanged()
                 }
               )
@@ -238,15 +257,17 @@ struct SettingsCloudNativeApiKeySection: View {
     }
   }
 
-  static let title = "Cloud API key"
+  static func title(for providerId: String) -> String {
+    providerId == "copilot" ? "Copilot token" : "Cloud API key"
+  }
 
-  static let hint = "One key for all your cloud computers."
+  static func hint(for providerId: String) -> String {
+    providerId == "copilot" ? "One fine-grained token for all your cloud computers." : "One key for all your cloud computers."
+  }
 
   private var isCopilot: Bool { providerId == "copilot" }
-  private var sectionTitle: String { isCopilot ? "Copilot token" : Self.title }
-  private var sectionHint: String {
-    isCopilot ? "One fine-grained token for all your cloud computers." : Self.hint
-  }
+  private var sectionTitle: String { Self.title(for: providerId) }
+  private var sectionHint: String { Self.hint(for: providerId) }
 
   @ViewBuilder
   private func unifiedSection(_ nativeProvider: NativeApiKeyProvider, host: ProviderAccountsHost) -> some View {
@@ -701,8 +722,8 @@ struct SettingsCloudProviderAccess: View {
     // section holds only the key.
     let native = NativeApiKeyProvider(settingsProviderId: provider.provider)
     ADESettingsSection(
-      native == nil ? "\(Brand.cloudName) access" : SettingsCloudNativeApiKeySection.title,
-      hint: native == nil ? nil : SettingsCloudNativeApiKeySection.hint,
+      native == nil ? "\(Brand.cloudName) access" : SettingsCloudNativeApiKeySection.title(for: provider.provider),
+      hint: native == nil ? nil : SettingsCloudNativeApiKeySection.hint(for: provider.provider),
       symbol: native == nil ? nil : "key.fill",
       tint: .amber
     ) {
