@@ -11,11 +11,12 @@
  * it waits while a chat or a terminal runs on the provider. Those are listed
  * with a way to open each one.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowSquareOut,
   ArrowsClockwise,
   ChatCircle,
+  Check,
   CloudCheck,
   Copy,
   Key,
@@ -37,10 +38,10 @@ import { isOpenCodeHouseProvider } from "../../../../../shared/opencodeProviders
 import type { OpenProjectBinding } from "../../../../../shared/types";
 import { confirmDialog, promptDialog } from "../../../ui/dialog";
 import { Banner } from "../../../ui/notice/Banner";
-import { showToast } from "../../../app/toast/toastStore";
 import { openChatOnOtherMachine } from "../../../chat/CrossMachineHandoffBanner";
 import { remoteTargetMachineKeyNow } from "../../../../state/projectMachines";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
+import { useCopyToClipboard } from "../../../../hooks/useCopyToClipboard";
 import { copyTextToClipboard } from "../../../../lib/launchPromptClipboard";
 import { OpenCodePromptFields, SheetForm, promptDefaults, promptsMissing, visiblePrompts } from "./OpenCodePromptFields";
 import { cloudMethodName } from "./openCodeMethods";
@@ -246,7 +247,13 @@ export function OpenCodeBlockers({ blockers, providerName, machineName, checking
   );
 }
 
+/** An error shows above a list that can be scrolled out of its sight. */
+export function scrollToError(element: HTMLElement | null): void {
+  element?.scrollIntoView?.({ block: "nearest" });
+}
+
 function ReadinessLine({ account, machineName }: { account: OpenCodeAccount; machineName: string }) {
+  const { copy, copied } = useCopyToClipboard({ write: copyTextToClipboard });
   const readiness = account.cloud?.readiness;
   if (!readiness || readiness.state === "unknown") return null;
   if (readiness.state === "ready") {
@@ -265,14 +272,11 @@ function ReadinessLine({ account, machineName }: { account: OpenCodeAccount; mac
         className="kit-icon-btn ade-oc-acct-copy"
         aria-label={`Copy ${readiness.command}`}
         title="Copy"
-        onClick={() => {
-          void copyTextToClipboard(readiness.command).then((ok) => {
-            if (ok) showToast({ title: "Command copied", tone: "success" });
-          });
-        }}
+        onClick={() => void copy(readiness.command)}
       >
-        <Copy size={12} />
+        {copied ? <Check size={12} weight="bold" aria-hidden /> : <Copy size={12} aria-hidden />}
       </button>
+      <span className="sr-only" role="status">{copied ? "Command copied" : ""}</span>
     </div>
   );
 }
@@ -301,7 +305,7 @@ function AccountRow({
 }) {
   const name = openCodeAccountName(account, providerName);
   return (
-    <li className="ade-ways-row ade-oc-acct-row">
+    <li className="ade-ways-row ade-oc-acct-row" data-active={account.active || undefined} tabIndex={account.active ? -1 : undefined}>
       <span className="ade-ways-well" data-tone={account.active ? "ok" : "plain"} aria-hidden>
         {account.cloud ? <CloudCheck size={17} /> : account.kind === "api_key" ? <Key size={17} /> : <UserCircle size={18} />}
       </span>
@@ -387,6 +391,20 @@ export function OpenCodeAccountsSection({
   /** Read out, not drawn: "In use" moves to the new account, and a toast would cover the sheet's buttons. */
   const [spoken, setSpoken] = useState("");
   const held = openCodeBlockedReason(blockers);
+  /** The one in use is first, so a long list never hides who pays. */
+  const listed = useMemo(() => [...accounts].sort((a, b) => Number(b.active) - Number(a.active)), [accounts]);
+  const activeId = listed[0]?.active ? listed[0].id : null;
+  const listRef = useRef<HTMLUListElement | null>(null);
+  const shownActiveId = useRef(activeId);
+  useEffect(() => {
+    if (shownActiveId.current === activeId) return;
+    shownActiveId.current = activeId;
+    const row = activeId ? listRef.current?.querySelector<HTMLElement>("[data-active]") : null;
+    if (!row) return;
+    // The row moved to the top, and its "Use" button, which had the focus, is gone.
+    row.scrollIntoView?.({ block: "nearest" });
+    if (document.activeElement === document.body) row.focus({ preventScroll: true });
+  }, [activeId]);
 
   const run = useCallback(
     async (account: OpenCodeAccount, work: () => Promise<OpenCodeAccountActionResult>, done?: string) => {
@@ -502,18 +520,20 @@ export function OpenCodeAccountsSection({
         ) : null}
       </header>
       {shownError ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: `opencode-accounts-${providerId}`,
-            tone: "error",
-            title: shownError,
-            actions: [{ label: "Retry", onClick: () => { setActionError(null); void reload(); }, variant: "secondary" }],
-          }}
-        />
+        <div ref={scrollToError}>
+          <Banner
+            layout="inline"
+            model={{
+              id: `opencode-accounts-${providerId}`,
+              tone: "error",
+              title: shownError,
+              actions: [{ label: "Retry", onClick: () => { setActionError(null); void reload(); }, variant: "secondary" }],
+            }}
+          />
+        </div>
       ) : null}
-      <ul className="ade-ways-list">
-        {accounts.map((account) => (
+      <ul className="ade-ways-list" ref={listRef}>
+        {listed.map((account) => (
           <AccountRow
             key={account.id}
             account={account}

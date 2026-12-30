@@ -52,7 +52,6 @@ import { useHasActiveSignIn } from "./providers/signInTransport";
 import { useProviderComputers } from "./providers/computers/providerComputers";
 import { useAcpDiagnostics } from "./providers/useAcpDiagnostics";
 import {
-  apiKeyProviderLabel,
   apiKeySourcesOf,
   apiKeyStoreNoticeOf,
   buildLocalProviderDrafts,
@@ -481,27 +480,21 @@ function MachineProvidersSection({
     if (!result.ok) throw new Error(result.error || failure);
   }, [isThisMachine, machineName]);
 
+  // The provider's sheet shows how these two went. A toast would cover its buttons.
   const deleteApiKey = useCallback(async (provider: string) => {
-    try {
-      // This also removes the saved key, after it checks that no session uses
-      // it. `ai.deleteApiKey` skips that check, so it is never the way around an old computer.
-      await changeOpenCodeKey(
-        () => window.ade.ai.clearOpencodeProviderKey({ providerId: provider }, pinRef.current),
-        "OpenCode could not remove the provider key.",
-      );
-      invalidateAiDiscoveryCache();
-      showToast({ tone: "success", title: `${apiKeyProviderLabel(provider)} disconnected` });
-      setVerificationByProvider((prev) => {
-        const next = { ...prev };
-        delete next[provider];
-        return next;
-      });
-      await refreshStatus({ force: true, refreshOpenCodeInventory: true });
-    } catch (err) {
-      toastActionError("Couldn't disconnect", err);
-      // Re-throw so nested modals (detail overlay) can show the failure in-dialog.
-      throw err instanceof Error ? err : new Error(String(err));
-    }
+    // This also removes the saved key, after it checks that no session uses
+    // it. `ai.deleteApiKey` skips that check, so it is never the way around an old computer.
+    await changeOpenCodeKey(
+      () => window.ade.ai.clearOpencodeProviderKey({ providerId: provider }, pinRef.current),
+      "OpenCode could not remove the provider key.",
+    );
+    invalidateAiDiscoveryCache();
+    setVerificationByProvider((prev) => {
+      const next = { ...prev };
+      delete next[provider];
+      return next;
+    });
+    await refreshStatus({ force: true, refreshOpenCodeInventory: true });
   }, [changeOpenCodeKey, refreshStatus]);
 
   const verifyApiKey = useCallback(async (provider: string) => {
@@ -517,13 +510,6 @@ function MachineProvidersSection({
       invalidateAiDiscoveryCache();
       await refreshStatus({ force: true, refreshOpenCodeInventory: true });
       setVerificationByProvider((prev) => ({ ...prev, [provider]: result }));
-      if (result.ok) {
-        showToast({ tone: "success", title: `${provider} connection verified` });
-      } else {
-        showToast({ tone: "error", title: `${provider} verification failed`, message: result.message || undefined });
-      }
-    } catch (err) {
-      toastActionError("Couldn't verify the key", err);
     } finally {
       setVerifyingProvider(null);
     }
@@ -618,27 +604,16 @@ function MachineProvidersSection({
     }
   }, [refreshStatus]);
 
-  /** After an account inside OpenCode changed. It shows nothing by itself: the change says what it did. */
+  /** After an account inside OpenCode changed. It shows nothing by itself: the sheet says what changed. */
   const refreshOpenCodeAccounts = useCallback(async () => {
     // OpenCode's own sign-in check asks its server for the provider list again
     // on the page's machine (what the inventory refresh here did), drops the
     // renderer's caches, and records the verdict; the read after it is fresh.
     const check = await checkProviderSignIn("opencode", pinRef.current);
     setSignInChecks((prev) => ({ ...prev, opencode: check }));
-    const next = await refreshStatus({ force: true, silent: true });
+    await refreshStatus({ force: true, silent: true });
     void loadAuthMethods();
-    return next;
   }, [refreshStatus, loadAuthMethods]);
-
-  const handleSubscriptionConnected = useCallback(async (providerId: string, providerName: string) => {
-    const next = await refreshOpenCodeAccounts();
-    const modelCount = next?.opencodeProviders?.find((p) => p.id === providerId)?.modelCount;
-    showToast({
-      tone: "success",
-      title: `${providerName} connected`,
-      message: modelCount ? `${modelCount} model${modelCount === 1 ? "" : "s"} in OpenCode` : undefined,
-    });
-  }, [refreshOpenCodeAccounts]);
 
   const saveCustomModelSlugs = useCallback(async () => {
     const slugs = customModelSlugs.split(",").map((s) => s.trim()).filter(Boolean);
@@ -995,7 +970,6 @@ function MachineProvidersSection({
           verifying={verifyingProvider === detailProvider.id}
           authMethodsError={authMethodsError}
           onClose={() => setDetailProviderId(null)}
-          onConnected={() => void handleSubscriptionConnected(detailProvider.id, detailProvider.name)}
           onAccountsChanged={() => void refreshOpenCodeAccounts()}
           onRetryAuthMethods={() => void loadAuthMethods()}
           onSaveKey={async (key) => {
@@ -1009,7 +983,6 @@ function MachineProvidersSection({
               delete next[detailProvider.id];
               return next;
             });
-            showToast({ tone: "success", title: `${detailProvider.name} key saved` });
             await refreshStatus({ force: true, refreshOpenCodeInventory: true });
           }}
           onDeleteKey={async () => {

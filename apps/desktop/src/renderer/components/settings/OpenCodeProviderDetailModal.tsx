@@ -11,6 +11,7 @@ import {
   OpenCodeBlockers,
   OpenCodeCloudLoginForm,
   openCodeBlockedReason,
+  scrollToError,
   useOpenCodeAccounts,
   useOpenCodeCloudLogin,
 } from "./providers/opencode/OpenCodeAccounts";
@@ -175,7 +176,6 @@ export function OpenCodeProviderDetailModal({
   verifying,
   authMethodsError,
   onClose,
-  onConnected,
   onAccountsChanged,
   onRetryAuthMethods,
   onSaveKey,
@@ -189,9 +189,7 @@ export function OpenCodeProviderDetailModal({
   /** When set, OpenCode auth-method discovery failed (SuperGrok / ChatGPT OAuth may be missing). */
   authMethodsError?: string | null;
   onClose: () => void;
-  /** A new sign-in. */
-  onConnected: () => void;
-  /** A switch, a rename or a sign-out of an account that was there. */
+  /** A new sign-in, a switch, a rename or a sign-out of one account. */
   onAccountsChanged: () => void;
   onRetryAuthMethods?: () => void;
   onSaveKey: (key: string) => Promise<void>;
@@ -245,10 +243,12 @@ export function OpenCodeProviderDetailModal({
   const [editingKey, setEditingKey] = useState(!canSignIn && supportsKey && !hasKey);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Read out, not drawn: the sheet already shows the result, and a toast would cover its buttons. */
+  const [spoken, setSpoken] = useState("");
 
   const changed = () => {
     void reloadAccounts();
-    onConnected();
+    onAccountsChanged();
   };
   // Refused because a session started since the last read: go back to the list, which names it.
   const showBlockers = () => {
@@ -261,6 +261,7 @@ export function OpenCodeProviderDetailModal({
     pin,
     onAdded: () => {
       setView("home");
+      setSpoken(`${provider.name} connected`);
       changed();
     },
     onBlocked: showBlockers,
@@ -288,15 +289,26 @@ export function OpenCodeProviderDetailModal({
           confirmLabel: "Sign out",
           destructive: true,
         }).then((ok) => {
-      if (ok) void remove();
+      if (ok) void remove(what);
     });
   };
 
-  const remove = async () => {
-    setBusy(true);
+  const checkKey = async () => {
     setError(null);
     try {
+      await onVerifyKey();
+    } catch (err) {
+      setError(plainErrorText(err, `${BRAND.NAME} couldn't check that key.`));
+    }
+  };
+
+  const remove = async (what: "key" | "login") => {
+    setBusy(true);
+    setError(null);
+    setSpoken("");
+    try {
       await onDeleteKey();
+      setSpoken(what === "key" ? `${provider.name} key deleted` : `Signed out of ${provider.name}`);
       await reloadAccounts();
     } catch (err) {
       setError(plainErrorText(err, `${BRAND.NAME} couldn't remove that.`));
@@ -316,6 +328,7 @@ export function OpenCodeProviderDetailModal({
     onPick: (index) => {
       setEditingKey(false);
       if (signInTarget.methods[index]?.type === "cloud") {
+        setSpoken("");
         cloudLogin.open(index);
         setView("cloud");
       } else {
@@ -330,12 +343,14 @@ export function OpenCodeProviderDetailModal({
       envVars={envVars}
       replacing={hasKey}
       onSave={async (key) => {
+        setSpoken("");
         try {
           await onSaveKey(key);
         } catch (err) {
           void reloadAccounts();
           throw err;
         }
+        setSpoken(`${provider.name} key saved`);
         setEditingKey(false);
       }}
       onCancel={() => setEditingKey(false)}
@@ -405,7 +420,7 @@ export function OpenCodeProviderDetailModal({
             </div>
             <div className="ade-oc-acct-actions">
               {canVerify ? (
-                <button type="button" className="ade-sis-button ade-oc-acct-use" disabled={busy || verifying} onClick={() => void onVerifyKey()}>Check</button>
+                <button type="button" className="ade-sis-button ade-oc-acct-use" disabled={busy || verifying} onClick={() => void checkKey()}>Check</button>
               ) : null}
               {outsideKey ? null : (
                 <>
@@ -500,7 +515,7 @@ export function OpenCodeProviderDetailModal({
     ];
     body = (
       <div className="ade-oc-home">
-        {error ? <Banner layout="inline" model={{ id: "opencode-provider-error", tone: "error", title: error }} /> : null}
+        {error ? <div ref={scrollToError}><Banner layout="inline" model={{ id: "opencode-provider-error", tone: "error", title: error }} /></div> : null}
         {blockersList}
         {authMethodsError && !updateFirst && !hasOauth && !hasKey && (provider.connected || !supportsKey || SIGNS_IN_WITH_ACCOUNT.has(provider.id)) ? (
           <Banner
@@ -599,6 +614,7 @@ export function OpenCodeProviderDetailModal({
       onClose={onClose}
     >
       {body}
+      <span className="sr-only" role="status">{spoken}</span>
     </OpenCodeSheet>
   );
 }

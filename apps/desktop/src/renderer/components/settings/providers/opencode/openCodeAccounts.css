@@ -20,6 +20,8 @@
   gap: 12px;
   min-height: 58px;
   padding: 10px 10px 10px 12px;
+  /* Scrolled to, the first row keeps the "Accounts" line above it. */
+  scroll-margin-top: 48px;
 }
 .ade-oc-acct-name {
   display: -webkit-box;
