@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.160] - 2026-12-30
+
+DAEX 1.2.160 keeps every chat and CLI on the exact account or API key you picked, brings multi-account GitHub Copilot and clearer OpenCode billing across every client, and recovers interrupted DAEX Cloud CLI sign-ins cleanly.
+
+### New
+
+- Sign in with multiple GitHub accounts for GitHub Copilot across desktop, DAEX Web, iPhone and DAEX Cloud using the unified Add Account flow (#4287).
+- Separate OpenCode Zen Free from paid Console plans and per-computer accounts so free chats stay free and existing paid chats ask how you want to pay (#4288).
+- Bind chats, CLIs and DAEX Cloud launches to the exact account or API key you chose, and recover interrupted or timed-out Cloud CLI sign-ins on the same computer (#4290, #4296).
+- Toggle bulk GitHub branch deletion directly from the pinned Lanes actions (#4291).
+
+### Improved
+
+- DAEX Cloud recovery preserves chat and CLI history, lets you pick native CLI, Scout or automation billing routes, and checks key scope before handing off (#4278).
+- Connections stays responsive during slow sync reads without stacking requests and removes redundant update indicators (#4286, #4295).
+- Usage stats load without slowing down DAEX and skip duplicate history reads (#4282, #4284).
+- Lead startup checks skip ordinary chats for faster launches (#4294).
+- Approved simulator hosts are reused without repeated prompts (#4281).
+
+### Fixed
+
+- Keep account, API key and GitHub identity choices intact across reconnects, restores, forks, Copilot sessions and OpenCode recovery (#4290, #4296).
+- Keep unsaved edits in Files tied to their original local folder (#4289).
+- Keep active chats visible in Work and preserve subagent parents across pages (#4293).
+- Keep Work draft edits, attached images and personal New Chat or Browser dock drafts isolated and intact when saving or sending (#4270, #4272, #4273, #4275).
+- Reconnect remote Scout tools without requesting full history, and keep OpenCode helper transcripts and personal helper screenshots attached across restarts (#4276, #4277, #4279).
+- Explain missing key choices on older automation rules (#4283).
+- Keep the Mac Brain responsive while checking for a sync host, validate subagent transcript IDs, and keep Lead no-reply turns quiet (#4241, #4271, #4274).
+
+### iOS
+
+- Manage provider keys, GitHub Copilot accounts and OpenCode connections from iPhone, and recover retained DAEX Cloud CLI sign-ins directly from Work (#4287, #4288, #4290, #4296).
+- Keep queued messages in order behind older hosts, refresh expired computer metadata automatically, and keep drafts saved even when an attached picture cannot load (#4285, #4296).
+
 ## [1.2.159] - 2026-12-29
 
 DAEX 1.2.159 lets you choose which computers can use each provider key, speeds up Expo previews on DAEX Cloud iPhone and keeps chat drafts on the computer you picked.
@@ -3475,7 +3509,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.159...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.160...HEAD
+[1.2.160]: https://github.com/arul28/DAEX/compare/v1.2.159...v1.2.160
 [1.2.159]: https://github.com/arul28/DAEX/compare/v1.2.158...v1.2.159
 [1.2.158]: https://github.com/arul28/DAEX/compare/v1.2.157...v1.2.158
 [1.2.157]: https://github.com/arul28/DAEX/compare/v1.2.156...v1.2.157
