@@ -8733,6 +8733,28 @@ const defaultClaudeModel = (): string => {
 };
 const DEFAULT_CURSOR_MODEL = DEFAULT_CURSOR_DESCRIPTOR?.providerModelId ?? "auto";
 const DEFAULT_DROID_MODEL = DEFAULT_DROID_DESCRIPTOR?.providerModelId ?? "claude-sonnet-5";
+
+/** A Grok model named on a local Cursor create, including a Cursor-routed Grok id. */
+function grokDescriptorFromLaunchName(name: string): ModelDescriptor | undefined {
+  const trimmed = name.trim();
+  if (!trimmed) return undefined;
+  const direct = getModelById(trimmed) ?? resolveModelAlias(trimmed) ?? resolveModelDescriptorForProvider(trimmed, "grok");
+  if (direct && resolveProviderGroupForModel(direct) === "grok") return direct;
+  if (!trimmed.toLowerCase().startsWith("cursor/")) return undefined;
+  const bare = trimmed.slice(trimmed.indexOf("/") + 1).trim();
+  if (!bare) return undefined;
+  const routed = getModelById(bare) ?? resolveModelAlias(bare) ?? resolveModelDescriptorForProvider(bare, "grok");
+  return routed && resolveProviderGroupForModel(routed) === "grok" ? routed : undefined;
+}
+
+/** Cursor ids, including a bare name such as `composer-2.5` or the Cursor default `auto`. */
+function isCursorLaunchModelName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  if (trimmed === DEFAULT_CURSOR_MODEL || trimmed.toLowerCase().startsWith("cursor/")) return true;
+  const cursor = getModelById(`cursor/${trimmed}`) ?? resolveModelDescriptorForProvider(trimmed, "cursor");
+  return cursor?.family === "cursor";
+}
 const DEFAULT_MUSE_MODEL = getDefaultModelDescriptor("muse")?.providerModelId ?? "muse-spark-1.3";
 /**
  * Muse cuts a tool's transcript-visible output at its surface budget and keeps
@@ -74115,14 +74137,23 @@ export function createAgentChatService(args: {
     const remapLocalCursorChat = incomingProvider === "cursor" && keepCursorChat !== true && !existingCursorChat;
     const provider = remapLocalCursorChat ? "grok" : incomingProvider;
     const grokDefault = getDefaultModelDescriptor("grok");
-    const incomingCursorModel = (typeof incomingModelId === "string" && incomingModelId.startsWith("cursor/"))
-      || (typeof incomingModel === "string" && (incomingModel.startsWith("cursor/") || incomingModel === DEFAULT_CURSOR_MODEL));
-    const model = remapLocalCursorChat && incomingCursorModel
-      ? (grokDefault?.providerModelId ?? "grok-4.6")
-      : incomingModel;
-    const modelId = remapLocalCursorChat && incomingCursorModel
-      ? (grokDefault?.id ?? "xai/grok-4-6")
-      : incomingModelId;
+    const launchModelNames = [incomingModelId, incomingModel]
+      .filter((name): name is string => typeof name === "string" && name.trim().length > 0);
+    const incomingGrokModel = remapLocalCursorChat
+      ? launchModelNames.map(grokDescriptorFromLaunchName).find((row) => row != null)
+      : undefined;
+    const incomingCursorModel = remapLocalCursorChat && !incomingGrokModel
+      && launchModelNames.some(isCursorLaunchModelName);
+    const model = incomingGrokModel
+      ? incomingGrokModel.providerModelId
+      : remapLocalCursorChat && incomingCursorModel
+        ? (grokDefault?.providerModelId ?? "grok-4.6")
+        : incomingModel;
+    const modelId = incomingGrokModel
+      ? incomingGrokModel.id
+      : remapLocalCursorChat && incomingCursorModel
+        ? (grokDefault?.id ?? "xai/grok-4-6")
+        : incomingModelId;
     const restoringOpenCodeHistory = history?.openCodeHistory === true;
     const restoringCopilotRoute = history?.deletedRoute === "copilot";
     const restoringOpenCodeRoute = history?.deletedRoute === "opencode";

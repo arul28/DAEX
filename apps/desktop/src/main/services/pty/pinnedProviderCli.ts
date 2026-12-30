@@ -228,9 +228,11 @@ export function pinnedCliProviderForToolType(toolType: TerminalToolType | null |
     case "opencode-orchestrated":
     case "opencode-chat":
       return "opencode";
-    case "cursor":
     case "cursor-cli":
       return "grok";
+    case "cursor":
+      // Cursor chats, including Cloud SDK chats, do not run a CLI.
+      return null;
     case "droid":
     case "droid-chat":
       return "droid";

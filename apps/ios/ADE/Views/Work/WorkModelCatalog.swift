@@ -1057,9 +1057,10 @@ func workModelCatalogGroups(currentModelId: String, currentProvider: String) -> 
 
 private func workHideCursorCloudCatalog(
   _ groups: [WorkModelCatalogGroup],
-  currentProvider: String
+  currentProvider: String,
+  keepCursorFamily: Bool = false
 ) -> [WorkModelCatalogGroup] {
-  if Brand.grokBuildCloudVisible || currentProvider == "cursor" { return groups }
+  if Brand.grokBuildCloudVisible || currentProvider == "cursor" || keepCursorFamily { return groups }
   return groups.filter { $0.key != "cursor" }
 }
 
@@ -1069,14 +1070,15 @@ private func workHideCursorCloudCatalog(
 func workModelCatalogGroups(
   availableModelsByProvider: [String: [AgentChatModelInfo]],
   currentModelId: String,
-  currentProvider: String
+  currentProvider: String,
+  keepCursorFamily: Bool = false
 ) -> [WorkModelCatalogGroup] {
   let curatedGroups = workCuratedModelCatalogGroups()
   let curatedModelLookup = workCuratedModelLookup(from: curatedGroups)
 
   var groups: [WorkModelCatalogGroup] = []
   for groupKey in workModelGroupOrder {
-    if groupKey == "cursor" && !Brand.grokBuildCloudVisible && currentProvider != "cursor" { continue }
+    if groupKey == "cursor" && !Brand.grokBuildCloudVisible && currentProvider != "cursor" && !keepCursorFamily { continue }
     let availableModels = availableModelsByProvider[groupKey] ?? []
     guard !availableModels.isEmpty else { continue }
 
@@ -1129,7 +1131,8 @@ func workModelCatalogGroups(
       currentModelId: currentModelId,
       currentProvider: currentProvider
     ),
-    currentProvider: currentProvider
+    currentProvider: currentProvider,
+    keepCursorFamily: keepCursorFamily
   )
 }
 
@@ -1155,7 +1158,13 @@ func workModelCatalogGroups(cloudCatalog: CloudModelCatalog) -> [WorkModelCatalo
       )
     }
   }
-  return workModelCatalogGroups(availableModelsByProvider: byProvider, currentModelId: "", currentProvider: "")
+  // DAEX Cloud still offers the Cursor family. Local catalogs hide it while Cloud is off.
+  return workModelCatalogGroups(
+    availableModelsByProvider: byProvider,
+    currentModelId: "",
+    currentProvider: "",
+    keepCursorFamily: true
+  )
 }
 
 /// The models to offer for a chat whose DAEX Cloud computer can't be asked: it

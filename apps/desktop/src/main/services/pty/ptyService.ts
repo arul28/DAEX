@@ -2141,7 +2141,7 @@ function pinnedCliProviderForLaunch(
   // A new Cursor CLI row runs Grok. An old row still names `cursor-agent`, and
   // that binary is pinned separately so the resume does not fall through to PATH.
   const candidates = own
-    ? (toolType === "cursor-cli" || toolType === "cursor" ? [own, "cursor" as const] : [own])
+    ? (toolType === "cursor-cli" ? [own, "cursor" as const] : [own])
     : toolType == null || toolType === "shell" ? PINNED_CLI_PROVIDERS : [];
   for (const provider of candidates) {
     // Every name counts in a shell too: the chat's sign-in card can start
