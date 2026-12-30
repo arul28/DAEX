@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCopilotAccountClient } from "../../../shared/github/copilotAccountClient";
-import { configureCopilotAccountAuth, listCopilotOAuthAccounts, resolveCopilotSessionAuth } from "../ai/copilotAccountAuth";
+import { configureCopilotAccountAuth, invalidateCopilotAccountAuthCache, listCopilotOAuthAccounts, resolveCopilotSessionAuth } from "../ai/copilotAccountAuth";
 import { readCliLaunchSignIn } from "../pty/cliSignInGate";
 import * as sdkLoader from "../ai/copilotSdkLoader";
 import { setCopilotCarriedToken } from "../providerLogins/providerLoginCopilotEnv";
@@ -20,6 +20,45 @@ afterEach(() => {
 });
 
 describe("Copilot session authorization", () => {
+  it("keeps a running token provider on the latest project configuration only for the same DAEX sign-in", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => init?.method === "GET"
+      ? Response.json({ accounts: [{ githubUserId: 42, state: "active", availableHere: true }] })
+      : Response.json({ githubUserId: 42, accessToken: "current", useForSec: 7200 }));
+    const open = (user: string, bearer: string) => configureCopilotAccountAuth({
+      getAccountUserId: () => user, getBaseUrl: () => "https://account.test", getBearerToken: async () => bearer,
+      getMachineKey: () => " laptop ", isCloud: () => false, getAdeDir: () => null,
+    });
+    open("owner", "first");
+    const auth = await resolveCopilotSessionAuth({ githubUserId: 42, forExistingChat: true });
+    if (auth.kind !== "oauth") throw new Error("Expected a connected account");
+    open("owner", "second");
+    expect(await auth.acquireToken()).toMatchObject({ accessToken: "current" });
+    expect(fetch.mock.calls.at(-1)?.[1]?.headers).toMatchObject({ authorization: "Bearer second", "x-ade-machine-key": "laptop" });
+    invalidateCopilotAccountAuthCache();
+    fetch.mockImplementationOnce(async () => {
+      invalidateCopilotAccountAuthCache();
+      return Response.json({ githubUserId: 42, accessToken: "stale", useForSec: 7200 });
+    });
+    await expect(auth.acquireToken()).rejects.toMatchObject({ code: "cache_invalidated" });
+    expect(await auth.acquireToken()).toMatchObject({ accessToken: "current" });
+    open("other", "third");
+    await expect(auth.acquireToken()).rejects.toMatchObject({ code: "unauthorized" });
+  });
+
+  it("delivers both concurrent switch edits for the same account", async () => {
+    const edits: unknown[] = [];
+    const client = createCopilotAccountClient({
+      getBaseUrl: () => "https://account.test", getAccountUserId: () => "owner", getBearerToken: async () => "session",
+      fetchImpl: async (_, init) => {
+        edits.push(JSON.parse(String(init?.body)));
+        return Response.json({ accounts: [] });
+      },
+    });
+    const switches = ["first", "second"].map(targetKey => ({ targetKey, enabled: false }));
+    await Promise.all(switches.map(change => client.setWhere(42, change)));
+    expect(edits).toEqual(switches);
+  });
+
   it("isolates account lists, warm tokens and running workers across DAEX users sharing a GitHub ID", async () => {
     let owner: string | null = "first";
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => init?.method === "GET"

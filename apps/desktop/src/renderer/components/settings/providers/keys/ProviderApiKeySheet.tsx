@@ -14,6 +14,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ArrowSquareOut, Receipt } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
+import { classicCopilotTokenProblem } from "../../../../../shared/cloudSignIns";
 import type { OpenProjectBinding } from "../../../../../shared/types";
 import type { AccountProviderKeySummary, NativeKeyProvider } from "../../../../../shared/types/apiCredentials";
 import { DAEX_CLOUD_WHERE_KEY, DEFAULT_WHERE_SCOPE, type WhereScope } from "../../../../../shared/whereScope";
@@ -44,7 +45,9 @@ import "../signInMethods.css";
 export { ONLY_CLOUD };
 
 /** The host refuses these too; here the person reads why beside the field. */
-function keyProblem(key: string, label: string): string | null {
+function keyProblem(provider: ProviderKeyState["provider"], key: string, label: string): string | null {
+  const problem = classicCopilotTokenProblem(provider, key);
+  if (problem) return problem;
   if (key.length < 5) return "That key is too short.";
   if (/\s/.test(key)) return "A key has no spaces. Paste it again.";
   if (label.includes(key)) return "Don't put the key in its name.";
@@ -71,7 +74,7 @@ function CloudKeyReplacement({ keys, replacementId, access, onClose, onRepaired 
   const keyRef = useRef<HTMLInputElement>(null);
   const save = async () => {
     if (busy || !replacementId) return;
-    const problem = keyProblem(key.trim(), "");
+    const problem = keyProblem(keys.provider, key.trim(), "");
     if (problem) return setError(problem);
     setBusy(true);
     try {
@@ -241,7 +244,7 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
       }), onSaved, "That change could not be saved.");
       return;
     }
-    const problem = keyProblem(trimmed, label);
+    const problem = keyProblem(provider, trimmed, label);
     if (problem) {
       setError(problem);
       keyRef.current?.focus();

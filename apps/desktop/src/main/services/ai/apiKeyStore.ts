@@ -44,7 +44,7 @@ import {
   purgeOpenCodeApiConnections,
 } from "../opencode/openCodeApiConnections";
 import { BRAND } from "../../../shared/brand";
-import { copilotCloudKeyScope } from "../../../shared/cloudSignIns";
+import { classicCopilotTokenProblem, copilotCloudKeyScope } from "../../../shared/cloudSignIns";
 import { DEFAULT_WHERE_SCOPE } from "../../../shared/whereScope";
 
 
@@ -1327,6 +1327,10 @@ function storeApiCredentialIn(
 ): string {
   const normalizedProvider = normalizeProvider(args.provider);
   const normalizedKey = args.key.trim();
+  if (options.source !== "account" && !args.baseUrl?.trim()) {
+    const problem = classicCopilotTokenProblem(normalizedProvider, normalizedKey);
+    if (problem) throw new Error(problem);
+  }
   const normalizedCredentialId = args.credentialId === undefined
     ? generateCredentialId(args.label)
     : normalizeCredentialId(args.credentialId);

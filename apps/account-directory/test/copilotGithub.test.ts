@@ -20,9 +20,18 @@ import { openMigratedMemoryDb } from "./sqliteD1";
 
 function sqliteD1() {
   const db = openMigratedMemoryDb();
+  let afterGrantRead: (() => Promise<void>) | undefined;
   const statement = (sql: string, values: unknown[]) => ({
     bind: (...next: unknown[]) => statement(sql, next),
-    first: async <T>() => (db.prepare(sql).get(...values) ?? null) as T | null,
+    first: async <T>() => {
+      const snapshot = (db.prepare(sql).get(...values) ?? null) as T | null;
+      if (afterGrantRead && sql.includes("from copilot_github_grants")) {
+        const run = afterGrantRead;
+        afterGrantRead = undefined;
+        await run();
+      }
+      return snapshot;
+    },
     all: async <T>() => ({ results: db.prepare(sql).all(...values) as T[], success: true, meta: {} }),
     run: async () => {
       const changes = Number(db.prepare(sql).run(...values).changes);
@@ -31,6 +40,7 @@ function sqliteD1() {
   });
   return {
     raw: db,
+    afterNextGrantRead: (run: () => Promise<void>) => { afterGrantRead = run; },
     prepare: (sql: string) => statement(sql, []),
     batch: async (statements: Array<{ run: () => Promise<unknown> }>) => {
       db.exec("begin");
@@ -76,17 +86,23 @@ function createTestWorld() {
   const revokedTokens: string[] = [];
   let tokenFailure: number | null = null;
   let userFailure = false;
+  let onNextRotation: (() => Promise<void>) | undefined;
 
   const passThrough = globalThis.fetch;
   const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = String(input instanceof Request ? input.url : input);
     if (url === `${WEB}/login/oauth/access_token`) {
       if (tokenFailure) return Response.json({ error: tokenFailure === 400 ? "bad_refresh_token" : "busy" }, { status: tokenFailure });
-      issued += 1;
+      const sequence = ++issued;
+      if (onNextRotation) {
+        const run = onNextRotation;
+        onNextRotation = undefined;
+        await run();
+      }
       return Response.json({
-        access_token: `ghu_tok_${issued}`,
+        access_token: `ghu_tok_${sequence}`,
         expires_in: nextExpiresInSec,
-        refresh_token: `ghr_ref_${issued}`,
+        refresh_token: `ghr_ref_${sequence}`,
         refresh_token_expires_in: 180 * 86400,
       });
     }
@@ -120,8 +136,10 @@ function createTestWorld() {
     path: string,
     body?: Record<string, unknown>,
     userId = "user_1",
+    machineKey?: string,
   ) => {
     const headers: Record<string, string> = { ...(await authHeader(userId)) };
+    if (machineKey) headers["x-ade-machine-key"] = machineKey;
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const res = await handleCopilotGithubRequest(
       new Request(`${BASE}${path}`, {
@@ -206,6 +224,7 @@ function createTestWorld() {
     fetchSpy,
     revokedTokens,
     beginCopilot,
+    duringNextRotation: (run: () => Promise<void>) => { onNextRotation = run; },
     failTokens: (status: number) => { tokenFailure = status; },
     failUser: () => { userFailure = true; },
     setExpiresInSec: (sec: number) => { nextExpiresInSec = sec; },
@@ -295,6 +314,26 @@ describe("GitHub Copilot multi-account OAuth routes", () => {
       .rejects.toThrow("D1 temporarily unavailable");
   });
 
+  it.each(["disconnect", "reconnect"])("revokes an orphaned refresh after a concurrent %s", async operation => {
+    const w = createTestWorld();
+    const user = { id: 2002, login: "work" };
+    await w.connectCopilotApp("user_1", user);
+    w.db.raw.prepare("update copilot_github_grants set access_expires_at = ?").run(Date.now() + 60 * 60_000);
+    w.duringNextRotation(async () => {
+      if (operation === "disconnect") await w.callCopilot("DELETE", COPILOT_GITHUB_PATHS.accounts + "/2002");
+      else await w.connectCopilotApp("user_1", user);
+    });
+    const result = await w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 2002 });
+    expect(w.revokedTokens).toContain("ghu_tok_2");
+    if (operation === "disconnect") {
+      expect(result.status).toBe(404);
+      expect(result.body).not.toHaveProperty("accessToken");
+    } else {
+      expect(result.body).toMatchObject({ accessToken: "ghu_tok_3", generation: 2 });
+      expect(w.revokedTokens).not.toContain("ghu_tok_3");
+    }
+  });
+
   it("checks a rejected token and renews it before its nominal expiry", async () => {
     const w = createTestWorld();
     await w.connectCopilotApp("user_1", { id: 2002, login: "work-corp" });
@@ -305,6 +344,46 @@ describe("GitHub Copilot multi-account OAuth routes", () => {
     expect(renewed.body).toMatchObject({ generation: 2 });
     expect(renewed.body).not.toMatchObject({ accessToken: first.accessToken });
     expect((await token(digest)).body).toMatchObject({ generation: 2 });
+  });
+
+  it("binds token scope to the registered machine while allowing metadata queries for other computers", async () => {
+    const w = createTestWorld();
+    await w.connectCopilotApp("user_1", { id: 2002, login: "work" });
+    w.db.raw.exec(`
+      insert into machines (user_id, machine_key, name, created_at, last_seen_at) values ('user_1', 'personal', 'Laptop', 1, 1);
+      insert into cloud_computers (instance_id, user_id, machine_key, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
+      values ('instance', 'user_1', 'cloud', 'linux', 2, 8, 40, 1000, 'running', 1, 1);
+    `);
+    const token = (key: string, body: Record<string, unknown>) =>
+      w.callCopilot("POST", COPILOT_GITHUB_PATHS.token, { githubUserId: 2002, ...body }, "user_1", key);
+    expect((await token("personal", {})).status).toBe(200);
+    for (const body of [{ machineKey: "another" }, { isCloud: true }]) {
+      expect(await token("personal", body)).toMatchObject({ status: 403, body: { error: { code: "scope_excluded" } } });
+    }
+    await w.callCopilot("PUT", COPILOT_GITHUB_PATHS.accounts + "/2002/where", { where: { mode: "only", machines: ["__ade_cloud__"] } });
+    expect((await token("personal", {})).status).toBe(403);
+    expect((await token("cloud", { isCloud: false })).status).toBe(200);
+    expect((await w.callCopilot("GET", COPILOT_GITHUB_PATHS.accounts + "?isCloud=1", undefined, "user_1", "personal")).body)
+      .toMatchObject({ accounts: [{ availableHere: true }] });
+  });
+
+  it.each(["copilot_app", "github_app"])("merges concurrent switches on two computers for a %s account", async source => {
+    const w = createTestWorld();
+    const user = { id: 2002, login: "work" };
+    await (source === "copilot_app" ? w.connectCopilotApp : w.connectGithubApp)("user_1", user);
+    const path = COPILOT_GITHUB_PATHS.accounts + "/2002/where";
+    const knownMachineKeys = ["a", "b"];
+    const change = (targetKey: string, enabled: boolean) => w.callCopilot("PUT", path, { targetKey, enabled, knownMachineKeys });
+    // Let b commit while a is still holding the original scope (or no row
+    // for a virtual grant). The first writer must replay its edit on b's row.
+    w.db.afterNextGrantRead(async () => {
+      expect((await change("b", false)).status).toBe(200);
+    });
+    expect((await change("a", false)).status).toBe(200);
+    expect((await w.callCopilot("GET", COPILOT_GITHUB_PATHS.accounts)).body)
+      .toMatchObject({ accounts: [{ where: { mode: "except", machines: ["a", "b"] } }] });
+    expect((await change("a", true)).body).toMatchObject({ accounts: [{ where: { mode: "except", machines: ["b"] } }] });
+    expect((await w.callCopilot("PUT", path, { targetKey: "b", enabled: "false" })).status).toBe(400);
   });
 
   it("supports multiple GitHub accounts with server-side WhereScope and kept_separate enforcement", async () => {

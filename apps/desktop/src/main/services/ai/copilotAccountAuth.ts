@@ -24,7 +24,8 @@ import type {
   CopilotGithubSignInStartResponse,
   CopilotMachineAccountsSnapshot,
 } from "../../../shared/types/copilotAccounts";
-import type { WhereScope } from "../../../shared/whereScope";
+import { parseCopilotWhereChange } from "../../../shared/types/copilotAccounts";
+import { isRecord } from "../../../shared/guards";
 import { DEFAULT_API_CREDENTIAL_ID, cloudProviderKeyEligible, providerKeyEligible } from "../../../shared/types/apiCredentials";
 import {
   configureCopilotAccountAuth,
@@ -178,11 +179,12 @@ export async function listCopilotOAuthAccounts(options?: {
   if (!customScope && !options?.force && cachedAccounts && Date.now() - cachedAccounts.at < ACCOUNTS_CACHE_TTL_MS) {
     return cachedAccounts.data;
   }
+  const revision = client.cacheRevision;
   try {
     const data = await client.listAccounts(
       customScope ? { machineKey: options?.machineKey, isCloud: options?.isCloud } : undefined,
     );
-    if (getCopilotAccountClient() !== client) return null;
+    if (getCopilotAccountClient() !== client || revision !== client.cacheRevision) return null;
     if (!customScope) setCachedCopilotAccounts({ at: Date.now(), data });
     return data;
   } catch {
@@ -212,9 +214,10 @@ export async function getCopilotMachineAccountsSnapshot(options?: {
       accountReachable: false,
     };
   }
+  const revision = client.cacheRevision;
   try {
     const data = await client.listAccounts();
-    if (getCopilotAccountClient() !== client) throw new Error("The DAEX account changed.");
+    if (getCopilotAccountClient() !== client || revision !== client.cacheRevision) throw new Error("The DAEX account changed.");
     setCachedCopilotAccounts({ at: Date.now(), data });
     return {
       ...data,
@@ -267,13 +270,15 @@ export async function readCopilotGithubSignIn(signInId: string): Promise<Copilot
   return status;
 }
 
-export async function setCopilotGithubAccountWhere(
-  githubUserId: number,
-  where: WhereScope,
-): Promise<CopilotGithubAccountsResponse> {
+export async function setCopilotGithubAccountWhere(args: unknown): Promise<CopilotGithubAccountsResponse> {
+  if (!isRecord(args) || typeof args.githubUserId !== "number" || !Number.isSafeInteger(args.githubUserId) || args.githubUserId <= 0) {
+    throw new Error("Choose a GitHub account.");
+  }
+  const change = parseCopilotWhereChange(args);
+  if (!change) throw new Error("Choose where to use this account.");
   const client = getCopilotAccountClient();
   if (!client) throw new Error("Sign in to DAEX first.");
-  const next = await client.setWhere(githubUserId, where);
+  const next = await client.setWhere(args.githubUserId, change);
   setCachedCopilotAccounts(null);
   notifyProviderLoginsChanged();
   return next;
@@ -315,6 +320,7 @@ export async function resolveCopilotSessionAuth(options?: {
   githubUserId?: number | null;
   credentialId?: string | null;
   explicitPat?: boolean;
+  allowAutomaticPat?: boolean;
   forExistingChat?: boolean;
   env?: NodeJS.ProcessEnv;
 }): Promise<CopilotResolvedSessionAuth> {
@@ -363,6 +369,7 @@ export async function resolveCopilotSessionAuth(options?: {
   }
 
   // 5. Stored Fine-Grained PAT (only when automatic use is enabled and not rejected)
+  if (options?.allowAutomaticPat === false) return { kind: "none" };
   try {
     const { getApiCredentialKey, getApiCredentialSummary } = await import("./apiKeyStore");
     const summary = getApiCredentialSummary("copilot", DEFAULT_API_CREDENTIAL_ID);

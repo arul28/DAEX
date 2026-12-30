@@ -66,6 +66,43 @@ async function openCopilotChat(
 }
 
 describe("copilot chat runtime", () => {
+  it.each(["automatic", "disabled", "explicit"])("keeps the %s Copilot billing choice across a restart", async choice => {
+    vi.stubEnv("COPILOT_HOME", tmpHomeRoot);
+    vi.stubEnv("GH_CONFIG_DIR", tmpHomeRoot);
+    vi.stubEnv("COPILOT_GITHUB_TOKEN", "");
+    const keys = await import("../ai/apiKeyStore");
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+      provider: "copilot", credentialId: "default", label: "PAT", source: "store", createdAt: "", updatedAt: "",
+      useWhenSignedOut: true, useForCloudChats: true,
+    });
+    const key = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("stored-pat");
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    try {
+      const session = await service.createSession({
+        laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto",
+        disableAutomaticApiKey: choice !== "automatic", ...(choice === "explicit" ? { credentialId: "default" } : {}),
+      });
+      const sessionId = session.id;
+      await service.sendMessage({ sessionId, text: "hello" });
+      await waitFor(() => events.some(e => e.sessionId === sessionId && e.event.type === "done"));
+      const expected = choice === "disabled" ? { mode: "none" } : { mode: "token", token: "stored-pat" };
+      expect(vi.mocked(acquireCopilotSdkConnection).mock.calls.at(-1)?.[0].githubAuth).toEqual(expected);
+      expect(readPersistedChatState(sessionId).credentialId).toBe(choice === "disabled" ? undefined : "default");
+      service.forceDisposeAll();
+      const { service: reopened } = createService();
+      vi.mocked(acquireCopilotSdkConnection).mockClear();
+      await reopened.resumeSession({ sessionId });
+      await reopened.sendMessage({ sessionId, text: "again" });
+      await waitFor(() => vi.mocked(acquireCopilotSdkConnection).mock.calls.length > 0);
+      expect(vi.mocked(acquireCopilotSdkConnection).mock.calls.at(-1)?.[0].githubAuth).toEqual(expected);
+    } finally {
+      key.mockRestore();
+      summary.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("pins the chosen account on handoff to Copilot, inherits it on fork and drops it on switch away", async () => {
     const events: AgentChatEventEnvelope[] = [];
     const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });

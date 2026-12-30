@@ -430,7 +430,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
   if (request.method === "PUT") {
     const body = await readJson(request);
     if (!body) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
-    const cleaned = cleanCloudCloudKey(body.key);
+    const cleaned = cleanCloudCloudKey(body.key, id);
     if (!cleaned.ok) return fail("bad_request", cleaned.message, 400);
     // Codex formerly mirrored the Cloud key into an empty default slot.
     // Rotate that exact mirror in place. A different computer key stays

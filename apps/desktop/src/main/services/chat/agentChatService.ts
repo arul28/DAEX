@@ -7276,6 +7276,8 @@ type ForkLaneNaming = {
 };
 
 type ManagedChatSession = {
+  /** Only the first launch of an eligible new chat may choose a stored Copilot token. */
+  allowAutomaticCopilotPat?: boolean;
   /** The registry gaps this chat was last told about (a hash). Saved, so a restart does not write the same notice again. */
   mcpGapsTold?: string;
   deferredChildNotes?: DeferredChildNote[];
@@ -74246,6 +74248,8 @@ export function createAgentChatService(args: {
         : accountReservation?.instanceId;
 
     let managed: ManagedChatSession = {
+      allowAutomaticCopilotPat: effectiveProvider === "copilot" && mayPickKey && !trimmedPresetId
+        && !effectiveCredentialId && requestedGithubUserId == null && !requestedInstanceId?.trim(),
       session: {
         id: sessionId,
         laneId,
@@ -88831,6 +88835,7 @@ export function createAgentChatService(args: {
   };
 
   const startCopilotRuntime = async (managed: ManagedChatSession): Promise<CopilotRuntime> => {
+    const allowAutomaticPat = managed.allowAutomaticCopilotPat === true;
     if (managed.runtime) teardownRuntime(managed, managed.runtime.kind === "copilot" ? "restart" : "handle_close");
     const copilotDownload = chatPinnedToolDownload(managed, "copilot");
     if (copilotDownload) await copilotDownload;
@@ -88848,7 +88853,17 @@ export function createAgentChatService(args: {
     const githubUserId = managed.session.githubUserId;
     const copilotAuth = usesCopilotCustomRoute
       ? { kind: "custom" as const }
-      : await resolveCopilotSessionAuth({ env: baseEnv, githubUserId, credentialId, forExistingChat });
+      : await resolveCopilotSessionAuth({
+          env: baseEnv, githubUserId, credentialId, forExistingChat, allowAutomaticPat: allowAutomaticPat && !forExistingChat,
+        });
+    delete managed.allowAutomaticCopilotPat;
+    if (copilotAuth.kind === "pat" && !credentialId) {
+      // Bind before opening the worker so even a failed start retries the same billing route.
+      managed.session.credentialId = copilotAuth.credentialId;
+      if (!persistChatState(managed, { sync: true, callerHandlesFailure: true })) {
+        throw new Error("Couldn't save the Copilot token selection for this chat.");
+      }
+    }
     if (copilotAuth.kind === "none" && (githubUserId != null || credentialId)) {
       throw new AdeExpectedError("The Copilot sign-in selected for this chat is unavailable. Reconnect it in Settings.", "user");
     }
@@ -112552,7 +112567,10 @@ export function createAgentChatService(args: {
       // below, which any model switch needs.
       // Keep the thread being left before anything below tears its runtime
       // down or moves the chat to another account, so a move back resumes it.
-      if (providerChanged) parkOutgoingProviderThread(managed);
+      if (providerChanged) {
+        delete managed.allowAutomaticCopilotPat;
+        parkOutgoingProviderThread(managed);
+      }
       const { joinsPreset, leavesPreset } = route;
       const leavesCredential = route.leavesCredential || clearingCredential;
       const joinsCredential = Boolean(

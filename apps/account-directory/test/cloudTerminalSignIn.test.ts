@@ -392,6 +392,14 @@ describe("Claude CLI launch sign-in", () => {
     expect(store.size).toBe(0);
   });
 
+  it("refuses a classic Copilot token before writing Cloud credentials", async () => {
+    const { store } = signInVault();
+    const response = await harness.send(OWNER, "PUT", "/cloud/sign-ins/copilot", { key: " GHP_classic " });
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("fine-grained");
+    expect(store.size).toBe(0);
+  });
+
   it.each([["codex", "openai"], ["antigravity", "antigravity-gemini"], ["copilot", "copilot"]] as const)(
     "checks a separate %s Cloud key independently of a rejected computer key", async (id, native) => {
       const { store, rowId } = signInVault();

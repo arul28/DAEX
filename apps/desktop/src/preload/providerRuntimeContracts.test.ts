@@ -33,6 +33,9 @@ describe("preload provider runtime contracts", () => {
     await ai.copilotAccountsSignInStart!();
     await ai.copilotAccountsSignInRead!({ signInId: "test" });
     await ai.copilotAccountsSetWhere!({ githubUserId: 7, where: { mode: "only", machines: [] } });
+    const toggle = { githubUserId: 7, targetKey: "laptop", enabled: false, knownMachineKeys: ["laptop", "work"] };
+    await ai.copilotAccountsSetWhere!(toggle);
+    expect(invoke).toHaveBeenCalledWith(IPC.aiCopilotAccountsSetWhere, toggle);
     await ai.copilotAccountsRemove!({ githubUserId: 7 });
     await ai.copilotAccountsSetDefault!({ githubUserId: 7, isCloud: true }, remoteBinding);
     expect(invoke.mock.calls.map(([channel]) => channel)).toEqual(expect.arrayContaining([
@@ -40,6 +43,10 @@ describe("preload provider runtime contracts", () => {
       IPC.aiCopilotAccountsSignInRead, IPC.aiCopilotAccountsSetWhere, IPC.aiCopilotAccountsRemove, IPC.aiCopilotAccountsSetDefault,
     ]));
     expect(invoke.mock.calls.some(([channel]) => channel === IPC.remoteRuntimeCallAction)).toBe(false);
+    await ai.copilotAccountsSetWhere!(toggle, remoteBinding);
+    expect(invoke).toHaveBeenCalledWith(IPC.remoteRuntimeCallAction, expect.objectContaining({
+      request: { domain: "ai", action: "copilotAccountsSetWhere", args: toggle },
+    }));
     await ai.copilotAccountsList!({}, remoteBinding);
     expect(invoke).toHaveBeenCalledWith(IPC.remoteRuntimeCallAction, expect.objectContaining({ id: remoteBinding.targetId }));
   });

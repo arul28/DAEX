@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { OpenProjectBinding } from "../../../../../shared/types";
 import {
-  toggleCopilotWhereTarget,
+  type CopilotAccountsSetWhereArgs,
   type CopilotGithubAccountsResponse,
   type CopilotGithubAccountSummary,
   type CopilotMachineAccountsSnapshot,
@@ -299,15 +299,15 @@ export function useCopilotAccounts(options: {
     setSigningIn(null);
   }, [stopPolling]);
 
-  const setWhere = useCallback(async (githubUserId: number, where: WhereScope): Promise<boolean> => {
+  const updateWhere = useCallback(async (args: CopilotAccountsSetWhereArgs): Promise<boolean> => {
     const api = window.ade?.ai?.copilotAccountsSetWhere;
     if (!api) return false;
     const stamp = accountReadStamp();
     const startPinKey = pinRef.current?.key ?? "";
-    setBusy(`where:${githubUserId}`);
+    setBusy(`where:${args.githubUserId}`);
     setError(null);
     try {
-      const next = await api({ githubUserId, where }, pinRef.current);
+      const next = await api(args, pinRef.current);
       if (!isCurrentTarget(stamp, startPinKey)) return true;
       setSnapshot((current) => current ? applyWrite(current, next) : null);
       await announceCopilotAccountsChanged();
@@ -320,6 +320,9 @@ export function useCopilotAccounts(options: {
       if (isCurrentTarget(stamp, startPinKey)) setBusy(null);
     }
   }, [pinKey]);
+
+  const setWhere = useCallback((githubUserId: number, where: WhereScope) =>
+    updateWhere({ githubUserId, where }), [updateWhere]);
 
   const removeAccount = useCallback(async (githubUserId: number): Promise<boolean> => {
     const api = window.ade?.ai?.copilotAccountsRemove;
@@ -362,10 +365,10 @@ export function useCopilotAccounts(options: {
       accounts: current.accounts.map((entry) => entry.githubUserId === githubUserId ? { ...entry, [field]: value } : entry),
     } : null);
     show(enabled);
-    const saved = await setWhere(githubUserId, toggleCopilotWhereTarget(account.where, targetKey, enabled, knownMachineKeys));
+    const saved = await updateWhere({ githubUserId, targetKey, enabled, knownMachineKeys });
     if (!saved && isCurrentTarget(stamp, startPinKey)) show(!enabled);
     return saved;
-  }, [setWhere]);
+  }, [updateWhere]);
 
   const setDefault = useCallback(async (githubUserId: number | null, options?: { isCloud?: boolean }): Promise<boolean> => {
     const isCloud = options?.isCloud === true;

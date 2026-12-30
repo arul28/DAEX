@@ -4,7 +4,7 @@ import type {
   CopilotGithubSignInReadResponse,
   CopilotGithubSignInStartResponse,
 } from "../../../../account-directory/src/copilotGithub/contract";
-import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../whereScope";
+import { DAEX_CLOUD_WHERE_KEY, MAX_MACHINES_IN_LIST, type WhereScope } from "../whereScope";
 
 export type {
   CopilotGithubAccountsResponse,
@@ -34,10 +34,40 @@ export type CopilotAccountsSignInReadArgs = {
   signInId: string;
 };
 
-export type CopilotAccountsSetWhereArgs = {
-  githubUserId: number;
-  where: WhereScope;
+export type CopilotWhereTarget = {
+  targetKey: string;
+  enabled: boolean;
+  knownMachineKeys?: readonly string[];
 };
+
+export type CopilotAccountsSetWhereArgs = { githubUserId: number } & ({ where: WhereScope } | CopilotWhereTarget);
+
+export function parseCopilotWhere(raw: unknown): WhereScope | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const mode = obj.mode;
+  if (mode !== "everywhere" && mode !== "only" && mode !== "except") return null;
+  if (!Array.isArray(obj.machines) || obj.machines.length > MAX_MACHINES_IN_LIST) return null;
+  if (mode === "everywhere" && obj.machines.length > 0) return null;
+  if (!obj.machines.every((m) => typeof m === "string" && m.trim().length > 0 && m.trim() === m && m.length <= 128)) {
+    return null;
+  }
+  return { mode, machines: [...new Set<string>(obj.machines)] };
+}
+
+/** A switch carries just the intended edit. Only a full scope editor replaces the list. */
+export function parseCopilotWhereChange(raw: Record<string, unknown>): WhereScope | CopilotWhereTarget | null {
+  const { where, targetKey, enabled, knownMachineKeys } = raw;
+  if (where !== undefined) {
+    if (targetKey !== undefined || enabled !== undefined || knownMachineKeys !== undefined) return null;
+    return parseCopilotWhere(where);
+  }
+  const validKey = (key: unknown): key is string =>
+    typeof key === "string" && key.length > 0 && key.length <= 128 && key.trim() === key;
+  if (!validKey(targetKey) || typeof enabled !== "boolean") return null;
+  if (knownMachineKeys !== undefined && (!Array.isArray(knownMachineKeys) || !knownMachineKeys.every(validKey))) return null;
+  return { targetKey, enabled, knownMachineKeys };
+}
 
 export type CopilotAccountsRemoveArgs = {
   githubUserId: number;

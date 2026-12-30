@@ -64,6 +64,20 @@ describe("dedicated Cloud provider keys", () => {
     expect(store.getApiKeyProvenance("copilot").source).toBe("device");
   });
 
+  it("rejects classic Copilot tokens before any local save, account sync or Cloud rotation", async () => {
+    const store = await import("./apiKeyStore");
+    const keys = await import("./accountProviderKeys");
+    const vault = createVaultMock("ready");
+    store.initApiKeyStore(tempRoot, accountStoreOptions(vault));
+    const input = { provider: "copilot", key: " GhP_classic " };
+    await expect(keys.saveAccountProviderApiKey({ ...input, where: { mode: "everywhere", machines: [] } })).rejects.toThrow(/fine-grained/);
+    await expect(keys.saveAccountProviderApiKey({ ...input, credentialId: "cloud-only" })).rejects.toThrow(/fine-grained/);
+    expect(() => store.storeApiKey(input.provider, input.key)).toThrow(/fine-grained/);
+    expect(store.getApiKey("copilot")).toBeNull();
+    expect(vault.list).not.toHaveBeenCalled();
+    expect(vault.set).not.toHaveBeenCalled();
+  });
+
   it("defaults a newly saved Copilot PAT to everywhere without enabling automatic Cloud billing", async () => {
     const store = await import("./apiKeyStore");
     const vault = createVaultMock("ready");

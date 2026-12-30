@@ -970,7 +970,8 @@ export function createMiscNamespaces(
       const response = await accountClient.copilotGithubRequest({
         method: "PUT",
         path: `/github/copilot/accounts/${args.githubUserId}/where`,
-        body: { where: args.where },
+        body: "where" in args ? { where: args.where }
+          : { targetKey: args.targetKey, enabled: args.enabled, knownMachineKeys: args.knownMachineKeys },
       });
       if (response.status < 200 || response.status >= 300) {
         throw new Error((response.body as { error?: { message?: string } } | null)?.error?.message ?? "Could not update Copilot account scope.");

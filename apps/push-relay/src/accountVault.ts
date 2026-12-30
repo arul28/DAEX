@@ -440,7 +440,7 @@ async function copilotMirror(key: CryptoKey | null, userId: string, row: VaultRo
   // An unreadable value must be withheld, but is never proof of a match for deletion.
   if (original === null || primary === null) return undefined;
   if (!isLegacyCopilotMirror(parseCloudSignIn(original)?.token ?? null, primary, row.where_scope)) return null;
-  return { revision, where: copilotCloudKeyScope("integration", "cloud-key-copilot", storedWhere(where)) };
+  return { revision, token: primary, where: copilotCloudKeyScope("integration", "cloud-key-copilot", storedWhere(where)) };
 }
 
 async function vaultRowWhere(key: CryptoKey | null, userId: string, row: VaultRowRecord): Promise<WhereScope | null> {
@@ -450,19 +450,10 @@ async function vaultRowWhere(key: CryptoKey | null, userId: string, row: VaultRo
   return mirror === undefined ? { mode: "only", machines: [] } : mirror?.where ?? null;
 }
 
-/** Persist the mirror's existing restriction before rotation erases the evidence.
- * Never change a default edited since the comparison. */
-async function preserveCopilotMirrorScope(env: VaultEnv, userId: string, at: string): Promise<void> {
-  const row = await readVaultRow(env, userId, { scope: "all", kind: "provider_api_key", key: "copilot" });
-  if (!row?.copilot_cloud) return;
-  const where = await vaultRowWhere(await vaultKey(env), userId, row);
-  if (!where) return;
-  await env.DB.prepare(`
-    update account_vault_items set where_scope = ?, where_at = ?, updated_at = ${NEXT_UPDATED_AT}
-    where user_id = ? and scope_key = 'all' and item_kind = 'provider_api_key' and item_key = 'copilot'
-      and deleted = 0 and where_scope is null and updated_at = ?
-  `).bind(JSON.stringify(where), at, at, at, userId, row.updated_at).run();
-}
+const VAULT_TOMBSTONE = `
+  update account_vault_items
+  set deleted = 1, ciphertext = '', updated_at = ${NEXT_UPDATED_AT}, writer_device_id = ?, refresh_owner = null,
+    where_scope = null, where_at = null`;
 
 /**
  * One row as `caller` may see it: the only place a value is opened for an
@@ -793,9 +784,6 @@ async function handleWrite(
   }
 
   const updatedAt = new Date(clock.nowMs).toISOString();
-  if (parsed.some(write => write.scope === "all" && write.kind === "integration" && write.key === "cloud-key-copilot")) {
-    await preserveCopilotMirrorScope(env, userId, updatedAt);
-  }
   const sealedWrites = await Promise.all(
     parsed.map(async (write) => ({
       write,
@@ -804,10 +792,31 @@ async function handleWrite(
   );
   // Each check is its statement's own `where`: atomic per row, so a write
   // racing another machine's cannot slip between a read and a write.
-  const outcomes = await env.DB.batch(
-    sealedWrites.map(({ write, sealed }) =>
-      vaultWriteStatement(env, userId, write, sealed, updatedAt, writerDeviceId, itemResults, clock)),
-  );
+  const statements = sealedWrites.map(({ write, sealed }) =>
+    vaultWriteStatement(env, userId, write, sealed, updatedAt, writerDeviceId, itemResults, clock));
+  const rotations = sealedWrites.filter(({ write }) =>
+    write.scope === "all" && write.kind === "integration" && write.key === "cloud-key-copilot");
+  if (rotations.length) {
+    const primary = await readVaultRow(env, userId, { scope: "all", kind: "provider_api_key", key: "copilot" });
+    if (primary?.copilot_cloud) {
+      const mirror = await copilotMirror(key, userId, primary);
+      if (mirror === undefined) return vaultUnavailable();
+      if (mirror) {
+        for (const { write, sealed } of rotations) {
+          if (parseCloudSignIn(write.value)?.token === mirror.token) continue;
+          // Only retire the unchanged mirror if this exact freshly sealed
+          // replacement won the write in the same transaction.
+          statements.push(env.DB.prepare(`${VAULT_TOMBSTONE}
+            where user_id = ? and scope_key = 'all' and item_kind = 'provider_api_key' and item_key = 'copilot'
+              and deleted = 0 and where_scope is null and updated_at = ?
+              and exists (select 1 from account_vault_items where user_id = ? and scope_key = 'all'
+                and item_kind = 'integration' and item_key = 'cloud-key-copilot' and deleted = 0 and ciphertext = ?)
+          `).bind(updatedAt, updatedAt, writerDeviceId, userId, primary.updated_at, userId, sealed));
+        }
+      }
+    }
+  }
+  const outcomes = await env.DB.batch(statements);
 
   if (!itemResults) return json({ ok: true, written: parsed.length, updatedAt });
 
@@ -857,14 +866,10 @@ async function handleDelete(
   const updatedAt = new Date(clock.nowMs).toISOString();
   let deleted = false;
   if (ifRevision !== VAULT_REVISION_ABSENT) {
-    const tombstone = `
-      update account_vault_items
-      set deleted = 1, ciphertext = '', updated_at = ${NEXT_UPDATED_AT}, writer_device_id = ?, refresh_owner = null,
-        where_scope = null, where_at = null`;
     const eligible = `user_id = ? and scope_key = ? and item_kind = ? and item_key = ? and deleted = 0
       and (updated_at ${ifRevision === null ? "<=" : "="} ? or writer_device_id = ?)`;
     const match = [userId, scope, kind, key, ifRevision ?? threshold, deviceId];
-    const remove = env.DB.prepare(`${tombstone} where ${eligible}`).bind(updatedAt, updatedAt, deviceId, ...match);
+    const remove = env.DB.prepare(`${VAULT_TOMBSTONE} where ${eligible}`).bind(updatedAt, updatedAt, deviceId, ...match);
     let removeMirror: D1PreparedStatement | undefined;
     if (scope === "all" && kind === "integration" && key === "cloud-key-copilot") {
       const primary = await readVaultRow(env, userId, { scope, kind: "provider_api_key", key: "copilot" });
@@ -874,7 +879,7 @@ async function handleDelete(
         if (mirror) {
           // Check both revisions and the caller's delete condition in the same
           // transaction. A stale request must not delete a replacement PAT.
-          removeMirror = env.DB.prepare(`${tombstone}
+          removeMirror = env.DB.prepare(`${VAULT_TOMBSTONE}
             where user_id = ? and scope_key = 'all' and item_kind = 'provider_api_key' and item_key = 'copilot'
               and deleted = 0 and where_scope is null and updated_at = ?
               and exists (select 1 from account_vault_items where ${eligible} and updated_at = ?)

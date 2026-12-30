@@ -4157,13 +4157,9 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       if (result.status === "done") invalidateReadiness("copilot");
       return result;
     },
-    copilotAccountsSetWhere: async (args?: { githubUserId?: number; where?: import("../../../shared/whereScope").WhereScope }) => {
+    copilotAccountsSetWhere: async (args?: unknown) => {
       const { setCopilotGithubAccountWhere } = await import("../ai/copilotAccountAuth");
-      const githubUserId = typeof args?.githubUserId === "number" && Number.isSafeInteger(args.githubUserId) && args.githubUserId > 0
-        ? args.githubUserId
-        : null;
-      if (githubUserId == null || !args?.where) throw new Error("githubUserId and where are required.");
-      const result = await setCopilotGithubAccountWhere(githubUserId, args.where);
+      const result = await setCopilotGithubAccountWhere(args);
       invalidateReadiness("copilot");
       return result;
     },

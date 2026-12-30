@@ -6478,9 +6478,9 @@ export function registerIpc({
     if (result.status === "done") getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
     return result;
   });
-  handle(IPC.aiCopilotAccountsSetWhere, async (_event, arg: { githubUserId: number; where: import("../../../shared/whereScope").WhereScope }) => {
+  handle(IPC.aiCopilotAccountsSetWhere, async (_event, arg: unknown) => {
     const { setCopilotGithubAccountWhere } = await import("../ai/copilotAccountAuth");
-    const result = await setCopilotGithubAccountWhere(arg.githubUserId, arg.where);
+    const result = await setCopilotGithubAccountWhere(arg);
     getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
     return result;
   });

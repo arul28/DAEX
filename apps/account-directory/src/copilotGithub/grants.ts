@@ -1,9 +1,13 @@
 import {
   DEFAULT_WHERE_SCOPE,
-  MAX_MACHINES_IN_LIST,
   whereAllowsMachine,
   type WhereScope,
 } from "../../../desktop/src/shared/whereScope";
+import {
+  parseCopilotWhere,
+  toggleCopilotWhereTarget,
+  type CopilotWhereTarget,
+} from "../../../desktop/src/shared/types/copilotAccounts";
 import { sha256Hex } from "../../../worker-common/src/crypto";
 import { logGithubApp } from "../logging";
 import {
@@ -105,19 +109,6 @@ export const copilotSignInAad = (signInId: string, userId: string): string =>
 
 export const copilotSignInTokensAad = (signInId: string, userId: string): string =>
   `ade.copilot-github.v1:sign-in-tokens:${signInId}:${userId}`;
-
-export function parseCopilotWhere(raw: unknown): WhereScope | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  const mode = obj.mode;
-  if (mode !== "everywhere" && mode !== "only" && mode !== "except") return null;
-  if (!Array.isArray(obj.machines) || obj.machines.length > MAX_MACHINES_IN_LIST) return null;
-  if (mode === "everywhere" && obj.machines.length > 0) return null;
-  if (!obj.machines.every((m) => typeof m === "string" && m.trim().length > 0 && m.trim() === m && m.length <= 128)) {
-    return null;
-  }
-  return { mode, machines: [...new Set<string>(obj.machines)] };
-}
 
 function decodeStoredWhere(raw: string | null | undefined): WhereScope {
   if (!raw) return DEFAULT_WHERE_SCOPE;
@@ -320,7 +311,6 @@ export async function saveCopilotAppGrant(
       access_expires_at = excluded.access_expires_at,
       refresh_token_sealed = excluded.refresh_token_sealed,
       refresh_expires_at = excluded.refresh_expires_at,
-      where_json = excluded.where_json,
       state = 'active',
       state_reason = null,
       generation = excluded.generation,
@@ -377,30 +367,43 @@ export async function setCopilotAccountWhere(
   env: CopilotGithubEnv,
   userId: string,
   githubUserId: number,
-  where: WhereScope,
+  change: WhereScope | CopilotWhereTarget,
   now = Date.now(),
-): Promise<boolean> {
-  const whereJson = where.mode === "everywhere" ? null : JSON.stringify(where);
-  const existing = await env.DB.prepare(
-    "select github_user_id from copilot_github_grants where user_id = ? and github_user_id = ?",
-  ).bind(userId, githubUserId).first<{ github_user_id: number }>();
-  if (existing) {
-    await env.DB.prepare(
-      "update copilot_github_grants set where_json = ?, updated_at = ? where user_id = ? and github_user_id = ?",
-    ).bind(whereJson, now, userId, githubUserId).run();
-    return true;
+): Promise<boolean | "conflict" | "invalid"> {
+  const db = env.DB;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const existing = await db.prepare(
+      "select where_json, updated_at from copilot_github_grants where user_id = ? and github_user_id = ?",
+    ).bind(userId, githubUserId).first<Pick<CopilotGrantRow, "where_json" | "updated_at">>();
+    const where = "targetKey" in change
+      ? toggleCopilotWhereTarget(decodeStoredWhere(existing?.where_json), change.targetKey, change.enabled, change.knownMachineKeys)
+      : change;
+    // Never truncate an exclusion list or persist a scope that reads back as everywhere.
+    if (!parseCopilotWhere(where)) return "invalid";
+    const whereJson = where.mode === "everywhere" ? null : JSON.stringify(where);
+    if (existing) {
+      // Compare the scope too, since writes can share a millisecond. A lost
+      // race replays this one edit against the winner's scope.
+      const saved = await db.prepare(`
+        update copilot_github_grants set where_json = ?, updated_at = max(updated_at + 1, ?)
+        where user_id = ? and github_user_id = ? and where_json is ? and updated_at = ?
+      `).bind(whereJson, now, userId, githubUserId, existing.where_json, existing.updated_at).run();
+      if (saved.meta.changes === 1) return true;
+      continue;
+    }
+    // Two computers can materialize the same virtual GitHub grant at once.
+    const grant = await loadGithubAppGrant({ db, app: DAEX_GITHUB_APP }, userId);
+    if (!grant || grant.github_user_id !== githubUserId || (await readCopilotPreferences(db, userId))?.reuse_github_opt_out === 1) return false;
+    const inserted = await db.prepare(`
+      insert into copilot_github_grants (
+        user_id, github_user_id, github_login, source,
+        where_json, state, generation, created_at, updated_at
+      ) values (?, ?, ?, 'github_app', ?, ?, 1, ?, ?)
+      on conflict(user_id, github_user_id) do nothing
+    `).bind(userId, githubUserId, grant.github_login, whereJson, grant.state, grant.created_at, now).run();
+    if (inserted.meta.changes === 1) return true;
   }
-  // Virtual auto-upgraded `DAEX for GitHub` account: materialize it with the new scope.
-  const ghGrant = await loadGithubAppGrant({ db: env.DB, app: DAEX_GITHUB_APP }, userId);
-  const optedOut = (await readCopilotPreferences(env.DB, userId))?.reuse_github_opt_out === 1;
-  if (!ghGrant || optedOut || ghGrant.github_user_id !== githubUserId) return false;
-  await env.DB.prepare(`
-    insert into copilot_github_grants (
-      user_id, github_user_id, github_login, source,
-      where_json, state, generation, created_at, updated_at
-    ) values (?, ?, ?, 'github_app', ?, ?, 1, ?, ?)
-  `).bind(userId, ghGrant.github_user_id, ghGrant.github_login, whereJson, ghGrant.state, ghGrant.created_at, now).run();
-  return true;
+  return "conflict";
 }
 
 export async function removeCopilotAccount(
@@ -609,7 +612,7 @@ async function renewCopilotAppRow(
            generation = ?, lease_id = null, lease_until = null,
            refresh_not_before = null, refresh_failures = 0, last_rejected_check_at = null,
            updated_at = ?
-     where user_id = ? and github_user_id = ? and generation = ? and lease_id = ?
+     where user_id = ? and github_user_id = ? and generation = ? and lease_id = ? and state = 'active'
   `).bind(
     accessSealed,
     accessSha,
@@ -622,7 +625,37 @@ async function renewCopilotAppRow(
     row.github_user_id,
     row.generation,
     leaseId,
-  ).run();
+  ).run().catch(() => null);
+
+  // GitHub already rotated the chain. A missed lease or an ambiguous D1
+  // commit must never hand out a token for a disconnected or replaced grant.
+  const persisted = saved?.meta?.changes === 1;
+  if (!persisted) {
+    let current: CopilotGrantRow | null | undefined;
+    try {
+      current = await rt.db.prepare(
+        "select * from copilot_github_grants where user_id = ? and github_user_id = ?",
+      ).bind(row.user_id, row.github_user_id).first<CopilotGrantRow>();
+    } catch {
+      current = undefined;
+    }
+    if (current?.state === "active" && current.access_token_sha256 === accessSha) {
+      return { kind: "token", token: await serveCopilotAppRow(rt, current, doneAt), reason: "refreshed" };
+    }
+    if (!current || current.state !== "active" || current.generation !== row.generation
+      || !row.access_token_sha256 || current.access_token_sha256 !== row.access_token_sha256) {
+      const revoked = await deleteToken(rt.config, nextTokens.accessToken);
+      logGithubApp({ app: "copilot", event: "github_app.refresh_unpersisted_dropped",
+        userId: row.user_id, generation: nextGeneration, ownerKnown: current !== undefined, revoked });
+      if (current === null) return { kind: "not_connected" };
+      if (current?.state === "needs_reauth") return { kind: "needs_reauth", reason: current.state_reason ?? "bad_refresh_token" };
+      if (current?.source === "copilot_app" && current.generation > row.generation) {
+        return { kind: "token", token: await serveCopilotAppRow(rt, current, doneAt), reason: "current" };
+      }
+      return { kind: "unavailable", retryAfterSec: 15 };
+    }
+    logGithubApp({ app: "copilot", event: "github_app.refresh_unpersisted", userId: row.user_id, generation: nextGeneration });
+  }
 
   const token: CopilotServedToken = {
     accessToken: nextTokens.accessToken,
@@ -633,7 +666,7 @@ async function renewCopilotAppRow(
     source: "copilot_app",
     generation: nextGeneration,
   };
-  return { kind: "token", token, reason: (saved.meta?.changes ?? 0) === 1 ? "refreshed" : "unpersisted" };
+  return { kind: "token", token, reason: persisted ? "refreshed" : "unpersisted" };
 }
 
 /**

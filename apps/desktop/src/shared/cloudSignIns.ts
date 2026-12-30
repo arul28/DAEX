@@ -331,12 +331,17 @@ export async function unmirrorCloudKeyFromApiStore(store: CloudKeyApiStore, id: 
   return own !== held || (await store.remove(rows.own));
 }
 
-/**
- * A pasted key, trimmed, or why it can't be one. Formats change, so only what
- * can never be a key is refused: nothing, spaces inside, or a whole file.
- */
-export function cleanCloudCloudKey(raw: unknown): { ok: true; key: string } | { ok: false; message: string } {
+export function classicCopilotTokenProblem(provider: unknown, key: string): string | null {
+  return provider === "copilot" && /^ghp_/i.test(key.trim())
+    ? "Classic GitHub tokens (ghp_) don't work with Copilot. Use a fine-grained token (github_pat_) with the Copilot Requests permission."
+    : null;
+}
+
+/** Validate pasted credentials before saving them to the account. */
+export function cleanCloudCloudKey(raw: unknown, id: string): { ok: true; key: string } | { ok: false; message: string } {
   const key = typeof raw === "string" ? raw.trim() : "";
+  const problem = classicCopilotTokenProblem(id, key);
+  if (problem) return { ok: false, message: problem };
   if (!key) return { ok: false, message: "Paste the key first." };
   if (/\s/.test(key)) return { ok: false, message: "That has spaces in it. Paste only the key." };
   if (key.length < 8 || key.length > 4096) return { ok: false, message: "That doesn't look like a key. Paste only the key." };

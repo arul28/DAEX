@@ -26,9 +26,7 @@ let cachedAccounts: { at: number; data: CopilotGithubAccountsResponse } | null =
 
 export function configureCopilotAccountAuth(next: CopilotAccountAuthBridge | null): void {
   bridge = next;
-  accountUserId = null;
-  invalidateCopilotAccountAuthCache();
-  client = null;
+  syncAccountUserId();
 }
 
 export function invalidateCopilotAccountAuthCache(githubUserId?: number): void {
@@ -52,9 +50,13 @@ function syncAccountUserId(): string | null {
 
 export function getCopilotAccountClient(): CopilotAccountClient | null {
   if (syncAccountUserId() && bridge && !client) {
-    // A worker may keep its original client across a sign-out or bridge replacement.
+    // Projects share one client for this sign-in. A new project supplies fresh
+    // callbacks without detaching workers that already hold a token provider.
     const bound: CopilotAccountClient = createCopilotAccountClient({
-      ...bridge,
+      getBaseUrl: () => bridge?.getBaseUrl(),
+      getBearerToken: options => bridge?.getBearerToken(options) ?? Promise.resolve(null),
+      getMachineKey: () => bridge?.getMachineKey(),
+      isCloud: () => bridge?.isCloud() ?? false,
       getAccountUserId: (): string | null => {
         const current = syncAccountUserId();
         return client === bound ? current : null;

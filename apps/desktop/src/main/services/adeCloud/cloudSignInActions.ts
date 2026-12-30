@@ -67,7 +67,7 @@ export function buildCloudSignInActions(deps: {
       const id = signInId(args);
       const spec = cloudSignInSpec(id);
       if (spec?.method !== "key") throw new AdeExpectedError("Sign in to Claude Code on each computer.", "user");
-      const cleaned = cleanCloudCloudKey(args && typeof args === "object" ? (args as { key?: unknown }).key : undefined);
+      const cleaned = cleanCloudCloudKey(args && typeof args === "object" ? (args as { key?: unknown }).key : undefined, id);
       if (!cleaned.ok) throw new AdeExpectedError(cleaned.message, "user");
       if (!(await save(requireVaults(), id, cleaned.key))) {
         throw new Error(`${BRAND.NAME} couldn't save your ${spec.keyName} to your account. Try again.`);

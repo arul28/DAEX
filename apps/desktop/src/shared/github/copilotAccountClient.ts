@@ -20,6 +20,7 @@ import {
   type CopilotGithubTokenResponse,
 } from "../../../../account-directory/src/copilotGithub/contract";
 import { sha256Hex } from "./accountAppTokenClient";
+import type { CopilotWhereTarget } from "../types/copilotAccounts";
 import type { WhereScope } from "../whereScope";
 
 export type CopilotAccountClientDeps = {
@@ -58,18 +59,23 @@ export function createCopilotAccountClient(deps: CopilotAccountClientDeps) {
   const tokenCache = new Map<number, CachedToken>();
 
   let owner: string | null = null;
+  let cacheRevision = 0;
 
-  function requireAccount(expected?: string): string {
+  function requireAccount(expected?: { userId: string; revision: number }, checkRevision = true) {
     const userId = deps.getAccountUserId()?.trim() || null;
-    if (userId !== owner) tokenCache.clear();
+    if (owner && userId !== owner) clearCache();
     owner = userId;
-    if (!userId || (expected && userId !== expected)) {
+    if (!userId || (expected && userId !== expected.userId)) {
       throw new CopilotAccountClientError("unauthorized", "Sign in to DAEX first.", 401);
     }
-    return userId;
+    if (checkRevision && expected && expected.revision !== cacheRevision) {
+      throw new CopilotAccountClientError("cache_invalidated", "Copilot accounts changed. Try again.", 409);
+    }
+    return { userId, revision: cacheRevision };
   }
 
   function clearCache(githubUserId?: number): void {
+    cacheRevision++;
     if (githubUserId == null) tokenCache.clear();
     else tokenCache.delete(githubUserId);
   }
@@ -82,14 +88,19 @@ export function createCopilotAccountClient(deps: CopilotAccountClientDeps) {
     const base = deps.getBaseUrl()?.trim().replace(/\/+$/, "");
     if (!base) throw new CopilotAccountClientError("unavailable", "DAEX account service is not configured.", 503);
     const account = requireAccount();
+    // A second switch invalidates pending reads, but both edits must reach
+    // the server as long as they still belong to this sign-in.
+    const read = method === "GET" || path === COPILOT_GITHUB_PATHS.token;
     for (let retry = false; ; retry = true) {
       const bearer = await deps.getBearerToken(retry ? { forceRefresh: true } : undefined);
-      requireAccount(account);
+      requireAccount(account, read);
       if (!bearer) throw new CopilotAccountClientError("unauthorized", "Sign in to DAEX first.", 401);
       const headers: Record<string, string> = {
         authorization: `Bearer ${bearer}`,
         accept: "application/json",
       };
+      const machineKey = deps.getMachineKey?.()?.trim();
+      if (machineKey) headers["x-ade-machine-key"] = machineKey;
       if (body !== undefined) headers["content-type"] = "application/json";
       const response = await fetchFn(`${base}${path}`, {
         method,
@@ -98,14 +109,17 @@ export function createCopilotAccountClient(deps: CopilotAccountClientDeps) {
         signal: AbortSignal.timeout(30_000),
       });
       const parsed = await response.json().catch(() => null) as Record<string, unknown> | null;
-      requireAccount(account);
+      requireAccount(account, read);
       if (response.ok) return parsed as T;
       const err = parsed && typeof parsed.error === "object" && parsed.error !== null
         ? parsed.error as { code?: unknown; message?: unknown }
         : null;
-      const code = typeof err?.code === "string" ? err.code : `http_${response.status}`;
-      if (!retry && response.status === 401 && code === "unauthorized") continue;
-      const message = typeof err?.message === "string" ? err.message : `Request failed (${response.status}).`;
+      const topCode = typeof parsed?.code === "string" ? parsed.code : null;
+      const code = typeof err?.code === "string" ? err.code : topCode ?? `http_${response.status}`;
+      if (!retry && response.status === 401 && (code === "unauthorized" || code === "account_token_stale")) continue;
+      const message = typeof err?.message === "string"
+        ? err.message
+        : typeof parsed?.error === "string" ? parsed.error : `Request failed (${response.status}).`;
       throw new CopilotAccountClientError(code, message, response.status);
     }
   }
@@ -136,9 +150,10 @@ export function createCopilotAccountClient(deps: CopilotAccountClientDeps) {
     return requestJson<CopilotGithubSignInReadResponse>("GET", copilotGithubSignInPath(signInId));
   }
 
-  async function setWhere(githubUserId: number, where: WhereScope): Promise<CopilotGithubAccountsResponse> {
+  async function setWhere(githubUserId: number, change: WhereScope | CopilotWhereTarget): Promise<CopilotGithubAccountsResponse> {
     clearCache(githubUserId);
-    return requestJson<CopilotGithubAccountsResponse>("PUT", copilotGithubAccountWherePath(githubUserId), { where });
+    return requestJson<CopilotGithubAccountsResponse>("PUT", copilotGithubAccountWherePath(githubUserId),
+      "targetKey" in change ? change : { where: change });
   }
 
   async function setCloudDefault(githubUserId: number | null): Promise<CopilotGithubAccountsResponse> {
@@ -177,7 +192,7 @@ export function createCopilotAccountClient(deps: CopilotAccountClientDeps) {
       rejectedSha256 = await sha256Hex(cached.token.accessToken);
       requireAccount(account);
     }
-    const machineKey = deps.getMachineKey?.() ?? undefined;
+    const machineKey = deps.getMachineKey?.()?.trim() || undefined;
     const isCloud = deps.isCloud?.() === true;
     const token = await requestJson<CopilotGithubTokenResponse>("POST", COPILOT_GITHUB_PATHS.token, {
       ...(options?.githubUserId != null ? { githubUserId: options.githubUserId } : {}),
@@ -198,6 +213,7 @@ export function createCopilotAccountClient(deps: CopilotAccountClientDeps) {
   }
 
   return {
+    get cacheRevision() { return cacheRevision; },
     listAccounts,
     reuseGithub,
     startSignIn,

@@ -2136,6 +2136,10 @@ final class CopilotAccountsStore: ObservableObject {
 
   @discardableResult
   func setWhere(githubUserId: Int, whereScope: IntegrationWhereScope) async -> Bool {
+    await updateWhere(githubUserId: githubUserId, body: ["where": whereScope.json])
+  }
+
+  private func updateWhere(githubUserId: Int, body: [String: Any]) async -> Bool {
     guard !busy else { return false }
     busy = true
     errorMessage = nil
@@ -2144,7 +2148,7 @@ final class CopilotAccountsStore: ObservableObject {
       let data = try await request(
         "PUT",
         path: "github/copilot/accounts/\(githubUserId)/where",
-        body: ["where": whereScope.json]
+        body: body
       )
       let decoded = try JSONDecoder().decode(CopilotGithubAccountsResponse.self, from: data)
       apply(decoded)
@@ -2168,8 +2172,9 @@ final class CopilotAccountsStore: ObservableObject {
     guard !busy else { return false }
     // The switch moves at once, and moves back if the write fails.
     show(account.githubUserId, targetKey: targetKey, enabled: enabled)
-    let next = account.whereScope.settingTarget(targetKey, enabled: enabled, knownMachineKeys: knownMachineKeys)
-    let saved = await setWhere(githubUserId: account.githubUserId, whereScope: next)
+    let saved = await updateWhere(githubUserId: account.githubUserId, body: [
+      "targetKey": targetKey, "enabled": enabled, "knownMachineKeys": knownMachineKeys
+    ])
     if !saved { show(account.githubUserId, targetKey: targetKey, enabled: !enabled) }
     return saved
   }

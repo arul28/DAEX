@@ -1,5 +1,6 @@
+import { parseCopilotWhereChange } from "../../../desktop/src/shared/types/copilotAccounts";
 import { authenticate } from "../callerToken";
-import { refuseSignedOutMachine } from "../machineGrants";
+import { MACHINE_KEY_HEADER, refuseSignedOutMachine, requestMachineKey } from "../machineGrants";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { readClerkUser } from "../cloud/email";
 import { logGithubApp } from "../logging";
@@ -38,7 +39,6 @@ import {
   copilotSignInAad,
   copilotSignInTokensAad,
   listCopilotGithubAccounts,
-  parseCopilotWhere,
   removeCopilotAccount,
   reuseConnectedGithubAccount,
   saveCopilotAppGrant,
@@ -69,7 +69,7 @@ type CopilotSignInRow = {
   expires_at: number;
 };
 
-const ALLOWED_REQUEST_HEADERS = new Set(["authorization", "content-type", "x-ade-correlation-id"]);
+const ALLOWED_REQUEST_HEADERS = new Set(["authorization", "content-type", "x-ade-correlation-id", MACHINE_KEY_HEADER]);
 
 export function isCopilotGithubRequest(url: URL): boolean {
   return url.pathname === COPILOT_GITHUB_PATHS.root || url.pathname.startsWith(`${COPILOT_GITHUB_PATHS.root}/`);
@@ -405,6 +405,32 @@ async function handleCallbackPost(request: Request, env: CopilotGithubEnv): Prom
   return completeCallbackSave(rt, row, { id: row.github_user_id, login: row.github_login }, tokens, adeAccount);
 }
 
+/** An enrolled computer cannot change its billing or scope identity in the request body. */
+async function copilotTokenCaller(
+  request: Request, db: D1Database, userId: string, body: Record<string, unknown>,
+): Promise<{ machineKey?: string; isCloud: boolean } | null> {
+  const headerKey = requestMachineKey(request);
+  if (!headerKey) {
+    if (request.headers.has(MACHINE_KEY_HEADER)) return null;
+    return { machineKey: typeof body.machineKey === "string" ? body.machineKey.trim() || undefined : undefined, isCloud: body.isCloud === true };
+  }
+  if (body.machineKey !== undefined && body.machineKey !== headerKey) return null;
+  const registered = async (sql: string) => {
+    try {
+      return Boolean(await db.prepare(sql).bind(userId, headerKey).first());
+    } catch (error) {
+      // Small test directories may omit a registry. Operational errors must propagate.
+      if (/no such table/i.test(error instanceof Error ? error.message : String(error))) return false;
+      throw error;
+    }
+  };
+  if (await registered("select 1 from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null limit 1")) {
+    return { machineKey: headerKey, isCloud: true };
+  }
+  if (body.isCloud === true && await registered("select 1 from machines where user_id = ? and machine_key = ? limit 1")) return null;
+  return { machineKey: headerKey, isCloud: body.isCloud === true };
+}
+
 export async function handleCopilotGithubRequest(
   request: Request,
   env: CopilotGithubEnv,
@@ -497,12 +523,14 @@ export async function handleCopilotGithubRequest(
       if (!body || body === "too_large") {
         response = fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
       } else {
-        const where = parseCopilotWhere(body.where);
-        if (!where) {
+        const change = parseCopilotWhereChange(body);
+        const result = change ? await setCopilotAccountWhere(env, userId, route.githubUserId, change) : "invalid";
+        if (result === "invalid") {
           response = fail("bad_request", "Choose which computers can use this Copilot account.", 400);
+        } else if (result === "conflict") {
+          response = fail("conflict", "This account changed on another computer. Try again.", 409);
         } else {
-          const ok = await setCopilotAccountWhere(env, userId, route.githubUserId, where);
-          response = ok
+          response = result
             ? json(await listCopilotGithubAccounts(env, userId))
             : fail("not_found", "That Copilot GitHub account was not found.", 404);
         }
@@ -526,15 +554,14 @@ export async function handleCopilotGithubRequest(
           const githubUserId = typeof body.githubUserId === "number" && Number.isSafeInteger(body.githubUserId) && body.githubUserId > 0
             ? body.githubUserId
             : undefined;
-          const machineKey = typeof body.machineKey === "string" && body.machineKey.trim()
-            ? body.machineKey.trim()
-            : undefined;
-          const isCloud = body.isCloud === true;
+          const caller = await copilotTokenCaller(request, env.DB, userId, body);
           const rejectedSha256 = typeof body.rejectedSha256 === "string" && /^[0-9a-f]{64}$/i.test(body.rejectedSha256)
             ? body.rejectedSha256.toLowerCase()
             : undefined;
           const purpose = body.purpose === "existing_chat" ? "existing_chat" : "new_chat";
-          const outcome = await serveCopilotGithubToken(env, userId, { githubUserId, machineKey, isCloud, rejectedSha256, purpose }, now);
+          const outcome = caller
+            ? await serveCopilotGithubToken(env, userId, { githubUserId, ...caller, rejectedSha256, purpose }, now)
+            : { kind: "scope_excluded" as const };
           if (outcome.kind === "token") {
             const payload: CopilotGithubTokenResponse = {
               accessToken: outcome.token.accessToken,

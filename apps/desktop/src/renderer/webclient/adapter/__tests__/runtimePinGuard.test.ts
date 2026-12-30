@@ -159,6 +159,15 @@ describe("provider settings pin routing", () => {
     expect(copilotGithubRequest.mock.calls).toEqual(Array(3).fill([{ method: "GET", path: "/github/copilot/accounts?isCloud=1" }]));
   });
 
+  it("sends a single Copilot switch edit without replacing the whole scope", async () => {
+    const { infra } = namespaceFixture();
+    const copilotGithubRequest = vi.fn(async () => ({ status: 200, body: { accounts: [] } }));
+    const { ai } = createMiscNamespaces(infra, { copilotGithubRequest, getSnapshot: () => ({ machines: [] } as never) });
+    const change = { targetKey: "laptop", enabled: false, knownMachineKeys: ["laptop", "studio"] };
+    await ai.copilotAccountsSetWhere!({ githubUserId: 7, ...change });
+    expect(copilotGithubRequest).toHaveBeenCalledWith({ method: "PUT", path: "/github/copilot/accounts/7/where", body: change });
+  });
+
   it("scopes Copilot fallback reads to the pinned directory key even when its runtime is unavailable", async () => {
     const { infra } = namespaceFixture();
     Object.assign(infra.client, { listEnvironments: async () => [{ envId: OWN_ENV, hostDeviceId: "device-1" }] });

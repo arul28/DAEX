@@ -9617,16 +9617,7 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     return result;
   }, "runtime");
   register("ai.copilotAccountsSetWhere", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
-    const githubUserId = typeof payload.githubUserId === "number" && Number.isSafeInteger(payload.githubUserId) && payload.githubUserId > 0
-      ? payload.githubUserId
-      : null;
-    if (githubUserId == null || !payload.where || typeof payload.where !== "object") {
-      throw codedError("ai.copilotAccountsSetWhere requires githubUserId and where.", "invalid_args");
-    }
-    const result = await (await copilotAccounts()).setCopilotGithubAccountWhere(
-      githubUserId,
-      payload.where as import("../../../../desktop/src/shared/whereScope").WhereScope,
-    );
+    const result = await (await copilotAccounts()).setCopilotGithubAccountWhere(payload);
     invalidateReadinessAfterSignIn();
     return result;
   }, "runtime");

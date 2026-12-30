@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isCloudKeyVersion } from "../../../../../account-directory/src/cloud/contract";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { whereAllowsLocalMachine } from "../account/localMachineIdentity";
-import { cloudSignInVaultKey } from "../../../shared/cloudSignIns";
+import { classicCopilotTokenProblem, cloudSignInVaultKey } from "../../../shared/cloudSignIns";
 import { isRecord } from "../../../shared/guards";
 import { codedError } from "../../../shared/codedError";
 import { DAEX_CLOUD_WHERE_KEY, DEFAULT_WHERE_SCOPE, MAX_MACHINES_IN_LIST, whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
@@ -353,6 +353,10 @@ async function replaceCloudKey(input: Record<string, unknown>): Promise<AccountP
 }
 
 export async function saveAccountProviderApiKey(input: unknown): Promise<AccountProviderKeySummary> {
+  if (isRecord(input) && typeof input.key === "string") {
+    const problem = classicCopilotTokenProblem(input.provider, input.key);
+    if (problem) throw codedError(problem, "invalid_argument");
+  }
   if (isRecord(input) && input.credentialId === "cloud-only") return replaceCloudKey(input);
   const { provider, where, useWhenSignedOut, useForCloudChats } = checkedArgs(input);
   const key = isRecord(input) && typeof input.key === "string" ? input.key.trim() : "";
