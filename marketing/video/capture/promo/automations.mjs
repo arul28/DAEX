@@ -57,6 +57,47 @@ async function waitFor(app, text, tries = 80) {
   throw new Error(`missing text: ${text}`);
 }
 
+async function sidebarOpen(app) {
+  return app.evaluate(`(() => {
+    const rail = [...document.querySelectorAll("aside, nav, div")].find((el) => {
+      const t = (el.textContent || "").replace(/\\s+/g, " ");
+      const r = el.getBoundingClientRect();
+      return r.x < 8 && r.width > 180 && r.width < 520 && r.height > 280 && (/Active waits/.test(t) || /Price the paper shades/.test(t) || /Search, or label/.test(t) || /Merged/.test(t));
+    });
+    return Boolean(rail);
+  })()`);
+}
+
+async function setSidebar(app, open) {
+  for (let i = 0; i < 3; i += 1) {
+    const isOpen = await sidebarOpen(app);
+    if (isOpen === open) return;
+    await app.evaluate(`(() => {
+      const close = document.querySelector('button[aria-label="Close sidebar"]');
+      const toggle = document.querySelector('button[aria-label="Toggle sidebar"]');
+      (close || toggle)?.click();
+    })()`);
+    await wait(320);
+  }
+}
+
+async function hidePrRail(app) {
+  await app.evaluate(`(() => {
+    for (const label of ["Close panel", "Merge status", "Comment", "Add reaction"]) {
+      const btn = document.querySelector('[aria-label="' + label + '"]');
+      let node = btn;
+      for (let i = 0; i < 5 && node; i += 1) {
+        const r = node.getBoundingClientRect();
+        if (r.width > 36 && r.width < 90 && r.height > 180) {
+          node.style.setProperty("visibility", "hidden", "important");
+          break;
+        }
+        node = node.parentElement;
+      }
+    }
+  })()`);
+}
+
 async function hideNoise(app) {
   await app.evaluate(`(() => {
     const bad = /no longer tracked|Restored your unsaved|when a model runs out|Usage limit reached|Keep going when a model|Fork or brief|IN\\s*\\d+\\s*\\/\\s*OUT\\s*\\d+|\\bIN\\d+\\b|\\bOUT\\d+\\b/i;
@@ -152,13 +193,35 @@ async function clickText(app, pattern, maxLen = 48) {
   return hit;
 }
 
-async function record(app, dir, count, gapMs = 70) {
-  await fs.mkdir(dir, { recursive: true });
-  for (let i = 0; i < count; i += 1) {
-    await hideNoise(app);
-    await app.screenshot(path.join(dir, `${String(i).padStart(4, "0")}.png`));
-    if (gapMs) await wait(gapMs);
-  }
+async function liveContentCrop(app) {
+  const bits = await measure(app, `(() => {
+    const box = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.x, y: r.y, w: r.width, h: r.height };
+    };
+    const composer = [...document.querySelectorAll("textarea, [contenteditable=true]")].map((el) => el.getBoundingClientRect()).sort((a, b) => b.y - a.y)[0];
+    const limit = composer ? composer.y - 16 : window.innerHeight - 24;
+    const nodes = [...document.querySelectorAll("div, p, span, li, button")].filter((el) => {
+      const t = (el.textContent || "").replace(/\\s+/g, " ").trim();
+      const r = el.getBoundingClientRect();
+      if (r.width < 40 || r.height < 12 || r.height > 190 || r.bottom > limit || r.top < 48) return false;
+      if (r.x < 200) return false;
+      return /A review was submitted on PR|paper glow|Thought|Working|catalog\\/lanterns|dusk line|dusk card|previous tool/.test(t) && t.length < 640;
+    });
+    if (!nodes.length) return null;
+    let x1 = Infinity, y1 = Infinity, x2 = 0, y2 = 0;
+    for (const el of nodes) {
+      const r = el.getBoundingClientRect();
+      x1 = Math.min(x1, r.x);
+      y1 = Math.min(y1, r.y);
+      x2 = Math.max(x2, r.right);
+      y2 = Math.max(y2, r.bottom);
+    }
+    return { x: x1, y: y1, w: x2 - x1, h: y2 - y1, composerY: limit };
+  })()`);
+  if (!bits) return null;
+  return boxOf({ x: bits.x, y: bits.y, w: bits.w, h: bits.h }, 18);
 }
 
 const app = await startSession({ width, height, scale: 2 });
@@ -170,6 +233,7 @@ try {
 
   await app.open({ route: "/automations/templates", hide: HIDE, css: CSS, film: false, settleMs: 1800 });
   await waitFor(app, "Fix review comments");
+  if (cutName === "square") await setSidebar(app, false);
   await app.evaluate(`(() => {
     const btn = [...document.querySelectorAll("button")].find((el) => (el.textContent || "").includes("Fix review comments"));
     if (!btn) return;
@@ -204,6 +268,7 @@ try {
   await app.clickAt(reviewUse.x, reviewUse.y);
   await wait(900);
   await waitFor(app, "PR review submitted");
+  await setSidebar(app, true);
   await hideNoise(app);
   await app.screenshot(path.join(out, "builder.png"));
   manifest.crops.details = boxOf(await measure(app, `(() => {
@@ -288,6 +353,7 @@ try {
 
   await app.open({ route: "/prs", hide: HIDE, css: CSS, film: false, settleMs: 1600 });
   await waitFor(app, "Warm the lantern catalog");
+  await waitFor(app, "Merged");
   const prRow = await app.evaluate(`(() => {
     const hits = [...document.querySelectorAll("button, a, [role=button], div")].filter((el) => {
       const t = (el.textContent || "").trim();
@@ -306,6 +372,7 @@ try {
   await waitFor(app, "Requested changes");
   await closeReviewPopups(app);
   await hideNoise(app);
+  await hidePrRail(app);
   await app.screenshot(path.join(out, "pr.png"));
   const prBits = await measure(app, `(() => {
     const box = (el) => {
@@ -332,8 +399,8 @@ try {
   const titleTop = Math.min(prBits.title.y, prBits.meta?.y ?? prBits.title.y);
   const titleBottom = Math.max(prBits.title.y + prBits.title.h, (prBits.meta?.y ?? 0) + (prBits.meta?.h ?? 0));
   const reviewBottom = Math.max(prBits.review.y + prBits.review.h, (prBits.reply?.y ?? 0) + (prBits.reply?.h ?? 0));
-  manifest.crops.title = boxOf({ x: prBits.review.x, y: titleTop, w: prBits.review.w, h: titleBottom - titleTop }, 12);
-  manifest.crops.review = boxOf({ x: prBits.review.x, y: prBits.review.y, w: prBits.review.w, h: reviewBottom - prBits.review.y }, 10);
+  manifest.crops.title = boxOf({ x: prBits.review.x, y: titleTop, w: prBits.review.w, h: Math.max(prBits.title.h, titleBottom - titleTop) }, 12);
+  manifest.crops.review = boxOf(prBits.review, 12);
   manifest.parts.review = await saveShot(
     app,
     "review",
@@ -350,6 +417,7 @@ try {
     settleMs: 1800,
   });
   await waitFor(app, "paper glow");
+  await setSidebar(app, true);
   await app.tools.mouse("mouseMoved", Math.round(width * 0.72), Math.round(height * 0.42));
   await wait(200);
   const liveDir = path.join(out, "live");
@@ -365,10 +433,14 @@ try {
     { type: "text", text: "The dusk card now reads: \"Hand-folded paper, lit from inside, so the dusk lantern glows warm through the shade.\" I replied on Mira's thread with that change.", messageId: "live-m2", turnId },
   ];
   let frame = 0;
+  const liveCrops = [];
   const snapLive = async (hold = 3) => {
     for (let i = 0; i < hold; i += 1) {
       await hideNoise(app);
       await app.screenshot(path.join(liveDir, `${String(frame).padStart(4, "0")}.png`));
+      const crop = await liveContentCrop(app);
+      if (!crop) throw new Error(`live crop missing at frame ${frame}`);
+      liveCrops.push(crop);
       frame += 1;
       await wait(60);
     }
@@ -392,6 +464,7 @@ try {
     await snapLive(event.type === "tool_call" || event.type === "tool_result" ? 6 : 4);
   }
   manifest.frames.live = frame;
+  manifest.liveCrops = liveCrops;
   await app.screenshot(path.join(out, "live-end.png"));
   const liveBits = await measure(app, `(() => {
     const box = (el) => {
@@ -408,8 +481,8 @@ try {
       hits.sort((a, b) => a.getBoundingClientRect().width * a.getBoundingClientRect().height - b.getBoundingClientRect().width * b.getBoundingClientRect().height);
       return hits[0] || null;
     };
-    const bubble = smallest((t, r) => t.includes("A review was submitted on PR") && t.length < 520 && r.x > 240 && r.width < 820, 320);
-    const last = smallest((t, r) => t.includes("glows warm through the shade") && t.length < 420 && r.x > 240 && r.width < 860, 280);
+    const bubble = smallest((t, r) => t.includes("A review was submitted on PR") && t.length < 520 && r.x > 200 && r.width < 980, 320);
+    const last = smallest((t, r) => t.includes("glows warm through the shade") && t.length < 420 && r.x > 200 && r.width < 980, 280);
     const composer = [...document.querySelectorAll("textarea, [contenteditable=true]")].map((el) => el.getBoundingClientRect()).sort((a, b) => b.y - a.y)[0];
     return { bubble: box(bubble), last: box(last), composerY: composer ? composer.y : window.innerHeight - 80 };
   })()`);
@@ -417,8 +490,8 @@ try {
   const liveLeft = Math.min(liveBits.bubble.x, liveBits.last?.x ?? liveBits.bubble.x);
   const liveRight = Math.max(liveBits.bubble.x + liveBits.bubble.w, (liveBits.last?.x ?? 0) + (liveBits.last?.w ?? 0));
   const liveBottom = Math.min(liveBits.composerY - 12, Math.max(liveBits.bubble.y + liveBits.bubble.h, (liveBits.last?.y ?? 0) + (liveBits.last?.h ?? 0)) + 28);
-  const liveCrop = boxOf({ x: liveLeft, y: liveBits.bubble.y, w: liveRight - liveLeft, h: Math.max(280, liveBottom - liveBits.bubble.y) }, 16);
-  manifest.crops.thread = liveCrop;
+  const liveCrop = liveCrops[liveCrops.length - 1] || boxOf({ x: liveLeft, y: liveBits.bubble.y, w: liveRight - liveLeft, h: Math.max(180, liveBottom - liveBits.bubble.y) }, 16);
+  manifest.crops.thread = liveCrops[0] || liveCrop;
   manifest.crops.threadLate = liveCrop;
 
   await app.open({
@@ -430,6 +503,7 @@ try {
     settleMs: 1800,
   });
   await waitFor(app, "glows warm through the shade");
+  await setSidebar(app, true);
   await app.tools.mouse("mouseMoved", Math.round(width * 0.72), Math.round(height * 0.42));
   await wait(250);
   await hideNoise(app);
@@ -449,8 +523,8 @@ try {
       hits.sort((a, b) => a.getBoundingClientRect().width * a.getBoundingClientRect().height - b.getBoundingClientRect().width * b.getBoundingClientRect().height);
       return hits[0] || null;
     };
-    const bubble = smallest((t, r) => t.includes("A review was submitted on PR") && t.length < 520 && r.x > 240 && r.width < 820, 320);
-    const reply = smallest((t, r) => t.includes("glows warm through the shade") && t.length < 420 && r.x > 240 && r.width < 860, 260);
+    const bubble = smallest((t, r) => t.includes("A review was submitted on PR") && t.length < 520 && r.x > 200 && r.width < 980, 320);
+    const reply = smallest((t, r) => t.includes("glows warm through the shade") && t.length < 420 && r.x > 200 && r.width < 980, 260);
     return { bubble: box(bubble), reply: box(reply) };
   })()`);
   if (!payBits.bubble || !payBits.reply) throw new Error("payoff chat missing");

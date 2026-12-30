@@ -34,6 +34,7 @@ type View = { x: number; y: number; w: number; h: number; s: number };
 type Manifest = {
   width: number;
   frames: { type: number; live: number };
+  liveCrops?: Crop[];
   clicks: { useTemplate: { x: number; y: number }; name: { x: number; y: number } };
   crops: {
     template: Crop;
@@ -63,8 +64,8 @@ const Hook: React.FC<{ t: number; W: number; H: number; wide: boolean }> = ({ t,
   if (t > T.setup + 0.7) return null;
   const rise = tw(t, 0.05, 0.7, ease.out);
   const spots = wide
-    ? [{ x: 150, y: 620, s: 1.55, hue: "#ffb15a" }, { x: 860, y: 700, s: 1.25, hue: "#ffd27a" }, { x: 1460, y: 600, s: 1.5, hue: "#ff9a62" }]
-    : [{ x: 36, y: 680, s: 1.2, hue: "#ffb15a" }, { x: 430, y: 760, s: 1.05, hue: "#ffd27a" }, { x: 760, y: 690, s: 1.15, hue: "#ff9a62" }];
+    ? [{ x: 90, y: 430, s: 2.15, hue: "#ffb15a" }, { x: 820, y: 560, s: 1.85, hue: "#ffd27a" }, { x: 1480, y: 410, s: 2.05, hue: "#ff9a62" }]
+    : [{ x: 20, y: 520, s: 1.7, hue: "#ffb15a" }, { x: 390, y: 640, s: 1.5, hue: "#ffd27a" }, { x: 740, y: 530, s: 1.65, hue: "#ff9a62" }];
   return (
     <AbsoluteFill style={{ opacity: 1 - tw(t, T.setup, T.setup + 0.45, ease.in) }}>
       <SceneField name="violet" />
@@ -152,8 +153,10 @@ export const AutomationsAd: React.FC = () => {
           : `${cut}/builder-ready.png`;
   const setupCrop: Crop = t < T.click + 0.48 ? crops.template : t < T.trigger ? crops.details : crops.trigger;
   const setupView = fitCrop(setupCrop, W, H, L.wide);
-  const reviewView = fitCrop(crops.review, W, H, L.wide);
-  const threadCrop: Crop = liveLate ? crops.threadLate : crops.thread;
+  const reviewViews = fitStack([crops.title, crops.review], W, H, L.wide);
+  const rawThread: Crop = man.liveCrops?.[liveI] ?? (liveLate ? crops.threadLate : crops.thread);
+  const threadMaxH = L.wide ? 420 : 380;
+  const threadCrop: Crop = rawThread.h <= threadMaxH ? rawThread : { x: rawThread.x, y: rawThread.y + rawThread.h - threadMaxH, w: rawThread.w, h: threadMaxH };
   const threadView = fitCrop(threadCrop, W, H, L.wide);
   const payoffView = fitCrop(crops.payoff, W, H, L.wide);
 
@@ -190,7 +193,10 @@ export const AutomationsAd: React.FC = () => {
           <SceneField name="pink" />
           <Head t={t} {...head} lines={["The review starts the agent"]} inAt={T.review + 0.16} outAt={T.agent - 0.12} dot="#fff" />
           {t < T.agent ? (
-            <CropPic file={`${cut}/pr.png`} crop={crops.review} fullW={man.width} view={reviewView} radius={28} />
+            <>
+              <CropPic file={`${cut}/pr.png`} crop={crops.title} fullW={man.width} view={reviewViews[0]} radius={24} />
+              <CropPic file={`${cut}/pr.png`} crop={crops.review} fullW={man.width} view={reviewViews[1]} radius={24} />
+            </>
           ) : null}
 
           <CircleIn t={t} start={T.agent} dur={0.72} at={mid} w={W} h={H} lead={C.lilac} mask>
