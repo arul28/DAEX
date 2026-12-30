@@ -1,0 +1,4 @@
+{
+  "window": { "w": 1600, "h": 1000, "file": "window.png" },
+  "card": { "x": 574, "y": 732, "w": 935, "h": 245, "r": 18, "file": "card.png" }
+}

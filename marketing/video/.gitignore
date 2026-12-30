@@ -17,3 +17,7 @@ public/leads/
 !public/brand/icon-*.png
 !public/brand/letter-*.png
 !public/brand/mark-white.png
+# Promo batch: each video keeps its own captures under public/promo/<slug>/
+!public/promo/**/*.png
+!public/promo/**/*.jpg
+!public/promo/**/*.json
