@@ -728,7 +728,7 @@ enum WorkMentionConnection {
         } else if ConnectionHarness.allCases.contains(where: { $0.accountSource == source }) { return nil }
         if harness != .opencode, !ApiConnectionValidation.isValidModelId(modelId) { return nil }
       } else {
-        guard NativeApiKeyProvider(settingsProviderId: harness.rawValue)?.rawValue == source,
+        guard harness.nativeKeyProvider?.rawValue == source,
               id == "key:\(source):default",
               harness != .antigravity || workGeminiKeySupports(modelId) else { return nil }
       }

@@ -22096,7 +22096,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let cloudKeyVersion { args["cloudKeyVersion"] = cloudKeyVersion.value }
     if let version = connectionChoice?.connectionKeyVersion { args["connectionKeyVersion"] = version }
     if let selected = connectionChoice?.openCodeSelection { args["openCodeSelection"] = selected.wireFields }
-    if provider == "antigravity", connectionChoice?.selection.id == "account:google" { args["disableAutomaticApiKey"] = true }
+    if connectionChoice?.requiresCliLogin == true { args["disableAutomaticApiKey"] = true }
     // Full issue records: the host attaches them before the CLI spawns, so it
     // starts with ADE_LINEAR_* set.
     if !linearIssues.isEmpty {

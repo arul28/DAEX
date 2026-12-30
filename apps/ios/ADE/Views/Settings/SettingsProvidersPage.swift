@@ -2152,6 +2152,7 @@ struct SettingsProviderDetailPage: View {
         )
       } else if provider.id == "copilot" {
         CopilotAccountsSection(
+          syncService: syncService,
           machineName: Brand.cloudName,
           machineKey: nil,
           isCloudOverview: true,
@@ -2227,6 +2228,7 @@ struct SettingsProviderDetailPage: View {
         }
       } else if isCopilot {
         CopilotAccountsSection(
+          syncService: syncService,
           machineName: selected.name,
           machineKey: targetMachineKey,
           isCloudOverview: false,

@@ -127,7 +127,7 @@ func fallbackCloudCatalogProvider(for providerId: String) -> CloudCatalogProvide
 /// Derives the DAEX Cloud tab API key card's badge and status note. Cloud use is
 /// the key's own `useForCloudChats` opt-in, never the personal signed-out setting,
 /// and it doesn't depend on sign-ins: when on, new Cloud chats use the key even
-/// when signed in. A rejected key never shows `"New chats"`.
+/// when signed in. The Copilot token is only a fallback for missing logins.
 func cloudApiKeyCardState(
   availableOnCloud: Bool,
   isAntigravity: Bool,
@@ -136,16 +136,19 @@ func cloudApiKeyCardState(
   isRejected: Bool = false
 ) -> (activeBadge: String?, statusNote: String) {
   guard availableOnCloud, !isRejected else { return (nil, "") }
+  if isCopilot {
+    return (nil, useForCloudChats
+      ? "Used when no GitHub account is on. Uses your Copilot plan."
+      : "Off for new Cloud chats.")
+  }
   guard useForCloudChats else {
     return (nil, "Off for new Cloud chats. Explicit choices still work.")
   }
   return (
     "New chats",
-    isCopilot
-      ? "Used when no GitHub account is on. Uses your Copilot plan."
-      : isAntigravity
-        ? "Used for new Cloud chats instead of a Google sign-in. Billed to your Gemini API account."
-        : "Used for new Cloud chats instead of a subscription sign-in. Billed to your API account."
+    isAntigravity
+      ? "Used for new Cloud chats instead of a Google sign-in. Billed to your Gemini API account."
+      : "Used for new Cloud chats instead of a subscription sign-in. Billed to your API account."
   )
 }
 
@@ -439,12 +442,12 @@ struct SettingsCloudNativeApiKeySection: View {
               )
               // No "Make default" here: the setting under Manage is the one
               // place to say that new Cloud chats bill this key.
-              if let connections, connections.offered {
+              if let selection = choice.selection, let connections, connections.offered {
                 SettingsConnectionStrip(
                   connections: connections,
                   writer: writer,
                   syncService: syncService,
-                  id: choice.selection.id,
+                  id: selection.id,
                   name: summary.label,
                   role: choice.role,
                   taggedAbove: choice.badge != nil,
@@ -497,9 +500,9 @@ struct SettingsCloudNativeApiKeySection: View {
   /// The card's tag and note beside the account's own choices.
   private func ownKeyChoice(
     _ summary: AccountProviderKeySummary, provider: NativeApiKeyProvider, cardState: (activeBadge: String?, statusNote: String)
-  ) -> (selection: ConnectionSelection, badge: String?, note: String?, role: SettingsConnectionStrip.Role) {
+  ) -> (selection: ConnectionSelection?, badge: String?, note: String?, role: SettingsConnectionStrip.Role) {
+    if isCopilot { return (nil, nil, cardState.statusNote, .none) }
     let selection = ConnectionSelection.key(provider, keyVersion: summary.keyVersion)
-    if isCopilot { return (selection, cardState.activeBadge, cardState.statusNote, .none) }
     guard let connections, connections.offered, connections.lockedReason == nil else {
       return (selection, nil, nil, .none)
     }
@@ -701,6 +704,7 @@ struct SettingsProviderCloudComputers: View {
           }
         } else if isCopilot {
           CopilotAccountsSection(
+            syncService: syncService,
             machineName: name,
             machineKey: IntegrationWhereScope.cloudKey,
             isCloudOverview: false,

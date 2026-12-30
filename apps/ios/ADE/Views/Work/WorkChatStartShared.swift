@@ -23,6 +23,8 @@ enum WorkCloudChatRoute: Equatable {
     onCloud: Bool, provider: String, cli: Bool, modelCredential: String?,
     accountId: String? = nil, choseKey: Bool, choseGoogle: Bool
   ) -> String? {
+    // A catalog credential is never a request to select the Copilot token.
+    if provider == "copilot" { return nil }
     guard onCloud, ["claude", "codex", "antigravity"].contains(provider) else { return modelCredential }
     if cli || accountId != nil || (provider == "antigravity" && choseGoogle) {
       return modelCredential == "default" ? nil : modelCredential
@@ -321,6 +323,7 @@ struct WorkPayerOption: Identifiable, Hashable {
   var stop: WorkPayerBlock? { block?.kind == .mode ? nil : block }
 
   func supports(_ model: WorkModelOption) -> Bool {
+    if harness == .copilot, kind == .account { return model.credentialId == nil }
     if harness == .opencode, kind == .account {
       return model.apiConnectionName == nil && model.credentialId == nil
         && !workIsFreeModel(model.id) && selection.acceptsOpenCodeModel(model.id)
@@ -766,8 +769,7 @@ final class WorkPayerModel: ObservableObject {
     }
 
     // The harness's own API key: one saved key, billed apart from a plan.
-    if let provider = NativeApiKeyProvider(settingsProviderId: harness.rawValue) {
-      let label = provider == .openai ? "OpenAI API" : provider == .anthropic ? "Anthropic API" : "Gemini API"
+    if let (provider, label) = harness.nativeKey {
       var option = WorkPayerOption(harness: harness, kind: .key, selection: .key(provider, keyVersion: nil),
                                    sourceLabel: label, label: "\(label) key")
       switch nativeKey(provider, in: place) {
@@ -885,7 +887,9 @@ final class WorkPayerModel: ObservableObject {
   func change(to option: WorkPayerOption?, modelId: String) -> WorkPayerChange? {
     if option?.harness == .antigravity, option?.kind == .key, !workGeminiKeySupports(modelId) { return nil }
     if option == nil, WorkConsoleInventory.requiresPayer(modelId) || needsOpenCodeLogin(modelId) { return nil }
-    guard let openChat else { return option?.harness == .opencode ? nil : .model }
+    guard let openChat else {
+      return option?.harness == .opencode || option?.harness == .copilot ? nil : .model
+    }
     guard let option else { return openChat.onApiConnection ? .leavesPreset : .model }
     guard option.stop == nil else { return nil }
     if option.kind == .api {
@@ -910,6 +914,12 @@ final class WorkPayerModel: ObservableObject {
             current.kind == .account, current.stop == nil, current.selection == option.selection,
             option.selection.acceptsOpenCodeModel(modelId) else { return nil }
       return .openCodeSelection(option.selection)
+    }
+    // A bare Copilot chat can still be using its token fallback, even if
+    // the host named no credential yet. Always request GitHub explicitly.
+    if option.harness == .copilot {
+      guard option.kind == .account, option.selection == .account(.copilot, instanceId: "github") else { return nil }
+      return .connection(ChatSessionConnection(id: option.selection.id), target: .copilot)
     }
     // A default account on another agent is still an explicit payer choice.
     let same = openChat.selection.map {
@@ -999,7 +1009,7 @@ final class WorkPayerModel: ObservableObject {
 
   /// "Use API key · Billed separately": this one chat, on the key as it is now.
   func pickNativeKey(provider: String, modelId: String, cli: Bool) {
-    guard let harness = ConnectionHarness(rawValue: provider), let native = NativeApiKeyProvider(settingsProviderId: provider),
+    guard let harness = ConnectionHarness(rawValue: provider), let native = harness.nativeKeyProvider,
           let option = self.harness(harness, cli: cli)?.source(native.rawValue)?.options.first(where: { $0.kind == .key }),
           option.selection.keyVersion != nil else { return }
     pick(option, modelId: modelId, from: (provider, modelId))
@@ -1114,6 +1124,9 @@ final class WorkPayerModel: ObservableObject {
     guard !modelId.isEmpty else { return nil }
     let again = "Choose the account or key and model again in the model picker."
     let payer = current(provider: provider, modelId: modelId)
+    if provider == "copilot", let payer, payer.isKey || place?.signedIn != true || place?.machineKey == nil {
+      return WorkPayerProblem(message: again, fix: .pick)
+    }
     if provider == "antigravity", automaticKey || payer?.isKey == true, !workGeminiKeySupports(modelId) {
       return WorkPayerProblem(message: WorkGeminiKeyModelError.message, fix: .pick)
     }
@@ -1227,7 +1240,7 @@ final class WorkPayerModel: ObservableObject {
       accountId: payer?.accountId, choseKey: payer?.isKey == true, choseGoogle: payer?.isAccount == true
     )
     guard named == nil, payer == nil, onCloud, !cli, keyState == .automatic,
-          NativeApiKeyProvider(settingsProviderId: provider) != nil else { return named }
+          ConnectionHarness(rawValue: provider)?.nativeKeyProvider != nil else { return named }
     return "default"
   }
 
@@ -1258,7 +1271,7 @@ final class WorkPayerModel: ObservableObject {
       }
       return WorkPayerFields(instanceId: payer.accountId, disableAutomaticApiKey: true, connectionChoice: choice(payer.selection))
     }
-    if credentialId == "default", let cloudKeyVersion, let native = NativeApiKeyProvider(settingsProviderId: provider) {
+    if credentialId == "default", let cloudKeyVersion, let native = harness?.nativeKeyProvider {
       // The bare Cloud start pins the key shown at Send. Only a deliberate
       // picker choice above can send the one-chat credential override.
       return WorkPayerFields(

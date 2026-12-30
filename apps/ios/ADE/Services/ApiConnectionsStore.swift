@@ -26,6 +26,20 @@ enum ConnectionHarness: String, CaseIterable, Codable, Hashable, Identifiable, S
     case .opencode: return "opencode"
     }
   }
+
+  /// A selectable native billing key. Copilot's token is a sign-in fallback
+  /// only. External keys use their own versioned API connections.
+  var nativeKey: (provider: NativeApiKeyProvider, label: String)? {
+    switch self {
+    case .claude: return (.anthropic, "Anthropic API")
+    case .codex: return (.openai, "OpenAI API")
+    case .antigravity: return (.antigravityGemini, "Gemini API")
+    case .copilot, .opencode: return nil
+    }
+  }
+
+  var nativeKeyProvider: NativeApiKeyProvider? { nativeKey?.provider }
+  static let nativeKeyProviders = allCases.compactMap(\.nativeKeyProvider)
 }
 
 struct ConnectionTarget: Codable, Hashable, Sendable {
@@ -80,11 +94,15 @@ struct ConnectionSelection: Codable, Hashable, Sendable {
       let id = String(parts.source.dropFirst(5))
       return ConnectionRoute.validId(id) ? api(id, revision: connectionKeyVersion) : nil
     }
+    if harness == .copilot {
+      guard credentialId == nil, instanceId == nil, connectionKeyVersion == nil else { return nil }
+      return .account(.copilot, instanceId: harness.accountSource)
+    }
     if let credentialId = nonEmptyTrimmed(credentialId) {
-      guard let native = NativeApiKeyProvider(settingsProviderId: provider) else { return nil }
+      guard let native = harness.nativeKeyProvider else { return nil }
       return .key(native, credentialId: credentialId, keyVersion: connectionKeyVersion)
     }
-    if harness == .copilot || harness == .antigravity {
+    if harness == .antigravity {
       return .account(harness, instanceId: harness.accountSource)
     }
     return nonEmptyTrimmed(instanceId).map { .account(harness, instanceId: $0) }
@@ -173,7 +191,7 @@ struct ChatSessionConnection: Codable, Equatable, Sendable {
     guard ConnectionSelection.validId(id) else { return false }
     if id.hasPrefix("account:") { return keyVersion == nil }
     guard let keyVersion, ConnectionSelection.validKeyVersion(keyVersion) else { return false }
-    return NativeApiKeyProvider.allCases.contains { id == "key:\($0.rawValue):default" }
+    return ConnectionHarness.nativeKeyProviders.contains { id == "key:\($0.rawValue):default" }
   }
 }
 
@@ -325,13 +343,17 @@ enum ConnectionChange: Encodable, Equatable, Sendable {
     let target: ConnectionTarget
     switch self {
     case let .enabled(place, id, enabled):
+      guard !id.hasPrefix("key:copilot:") else {
+        throw CloudServerClient.Failure.server(400, message: "Manage the Copilot token under Accounts.")
+      }
       target = place
       try c.encode("enabled", forKey: .kind)
       try c.encode(id, forKey: .id)
       try c.encode(enabled, forKey: .enabled)
     case let .default(place, selection, forNewChats):
       let needsPin = selection.id.hasPrefix("api:") || (forNewChats && selection.id.hasPrefix("key:"))
-      guard selection.valid(for: place.harness), !needsPin || selection.keyVersion != nil else {
+      guard !selection.id.hasPrefix("key:copilot:"), selection.valid(for: place.harness),
+            !needsPin || selection.keyVersion != nil else {
         throw CloudServerClient.Failure.server(409, message: "Refresh the connection and choose it again.")
       }
       target = place
@@ -896,9 +918,18 @@ struct NewChatConnectionLaunch: Equatable {
       return off(item.connectionId)
     }
     guard selection?.id.hasPrefix("api:") != true, instanceId == nil || credentialId == nil else { return mismatch }
+    if harness == .copilot {
+      // A bare start can use the login fallback. A GitHub pick must explicitly
+      // disallow it, including for CLI and for a saved GitHub default.
+      guard credentialId == nil, cloudKeyVersion == nil, instanceId == nil else { return mismatch }
+      if let login = selection ?? preferences.preferred(target) {
+        guard login == .account(.copilot, instanceId: harness.accountSource), disableAutomaticApiKey else { return mismatch }
+      }
+      return off("account:\(harness.accountSource)")
+    }
     if credentialId == nil, cloudKeyVersion != nil || selection?.id.hasPrefix("key:") == true {
       guard target.isCloud, !cli, instanceId == nil, !disableAutomaticApiKey,
-            let native = NativeApiKeyProvider(settingsProviderId: provider),
+            let native = harness.nativeKeyProvider,
             let reviewed = CloudKeyVersion(cloudKeyVersion),
             cloudSignIns?.launchKeyState(provider) == .automatic,
             cloudSignIns?.launchKeyVersion(provider) == reviewed else { return mismatch }
@@ -910,7 +941,7 @@ struct NewChatConnectionLaunch: Equatable {
       return off(key.id)
     }
     if let credentialId {
-      guard let native = NativeApiKeyProvider(settingsProviderId: provider), credentialId == "default" else {
+      guard let native = harness.nativeKeyProvider, credentialId == "default" else {
         // Existing catalog credentials (including Pi and OpenCode) are not
         // native account slots and must never be reinterpreted as one.
         return choice == nil && cloudKeyVersion == nil ? nil : mismatch
@@ -940,7 +971,7 @@ struct NewChatConnectionLaunch: Equatable {
       guard harness != .claude, harness != .codex, selection.keyVersion == nil,
             selection.id == "account:\(harness.accountSource)" else { return mismatch }
       if let blocked = off(selection.id) { return blocked }
-    } else if harness == .copilot || harness == .antigravity {
+    } else if harness == .antigravity {
       if let blocked = off("account:\(harness.accountSource)") { return blocked }
     }
     // Antigravity signs in to Google on the destination computer, including

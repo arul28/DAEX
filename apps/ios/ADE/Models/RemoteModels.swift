@@ -2705,7 +2705,7 @@ extension AgentChatSessionSummary {
             (modelId ?? model).utf8.elementsEqual(route.model.utf8) else { throw mismatch }
     }
     if let cloudKeyVersion {
-      guard provider == requestedProvider, credentialId == "default", instanceId == nil,
+      guard provider == requestedProvider, provider != "copilot", credentialId == "default", instanceId == nil,
             presetId == nil, openCodeSelection == nil, connectionKeyVersion == cloudKeyVersion.value,
             (modelId ?? model).utf8.elementsEqual(requestedModel.utf8) else { throw mismatch }
     }
@@ -8251,7 +8251,7 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
     if let connection {
       guard let target, connection.isValid, cloudApiKey == nil, cloudKeyVersion == nil else { throw invalid }
       if let revision = connection.keyVersion {
-        guard let native = NativeApiKeyProvider(settingsProviderId: target.rawValue),
+        guard let native = target.nativeKeyProvider,
               connection.id == ConnectionSelection.key(native, keyVersion: revision).id,
               !isCloud || currentCloudVersion?.value == revision else { throw invalid }
       } else {

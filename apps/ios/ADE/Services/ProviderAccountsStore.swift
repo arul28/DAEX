@@ -580,8 +580,10 @@ extension ProviderAccountsHost {
       let chat = envelope["chat"] as? [String: Any]
       let cli = envelope["cli"] as? [String: Any]
       let controls = [envelope, chat?["create"] as? [String: Any], cli].compactMap { $0 }
+      let provider = envelope["provider"] as? String ?? payload["provider"] as? String
       let needsRoutes = controls.contains { fields in
         ConnectionRoute.isConnectionRoute(fields["presetId"] as? String)
+          || ((fields["provider"] as? String ?? provider) == "copilot" && fields["disableAutomaticApiKey"] as? Bool == true)
           || fields["connection"] != nil || fields["connectionKeyVersion"] != nil || fields["openCodeSelection"] != nil
       }
       // Versioned Cloud chat predates this feature. CLI key support does not.

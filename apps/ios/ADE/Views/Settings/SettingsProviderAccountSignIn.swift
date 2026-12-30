@@ -534,9 +534,10 @@ struct AccountProviderApiKeySheet: View {
                 ADESettingsSection("Cloud chats") {
                   ADESettingsRows {
                     ADESettingsToggleRow(
-                      title: "Default for new Cloud chats",
+                      title: provider == .copilot ? "Use this token when no GitHub account is signed in" : "Default for new Cloud chats",
                       hint: rejectedKey ? "Cloud chats can't use this key until it passes a test or you replace it."
                         : !replacing && openingKeyVersion == nil ? "Refresh or update the computer to confirm this key before turning this on."
+                        : provider == .copilot ? "Only new Cloud chats are affected. Uses your GitHub Copilot plan."
                         : "When on, new Cloud chats use this key even when you're signed in. When off, choose it for individual chats. \(provider.billingNote)",
                       isOn: $useForCloudChats,
                       disabled: busy || testing || (!replacing && (rejectedKey || openingKeyVersion == nil) && !useForCloudChats)
@@ -2174,6 +2175,7 @@ struct AntigravityComputerSection: View {
 /// Unified GitHub Copilot Accounts section for own computers, awake Cloud
 /// computers, and the top of the `DAEX Cloud` tab (zero-wake).
 struct CopilotAccountsSection: View {
+  let syncService: SyncService?
   let machineName: String
   let machineKey: String?
   let isCloudOverview: Bool
@@ -2191,6 +2193,8 @@ struct CopilotAccountsSection: View {
 
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   @StateObject private var copilotStore: CopilotAccountsStore
+  @ObservedObject private var savedKeys = ApiConnectionsStore.shared
+  @StateObject private var writer = SettingsConnectionWriter()
   @StateObject private var apiKeys = AccountProviderKeysStore()
   @State private var addOpen = false
   /// What was picked in the "Add account" sheet. It starts when that sheet is gone.
@@ -2201,6 +2205,7 @@ struct CopilotAccountsSection: View {
   @State private var toast: ADEToastMessage?
 
   init(
+    syncService: SyncService? = nil,
     machineName: String,
     machineKey: String?,
     isCloudOverview: Bool,
@@ -2213,6 +2218,7 @@ struct CopilotAccountsSection: View {
     onSummaryChange: ((String) -> Void)? = nil,
     onChanged: @escaping () -> Void = {}
   ) {
+    self.syncService = syncService
     self.machineName = machineName
     self.machineKey = machineKey
     self.isCloudOverview = isCloudOverview
@@ -2247,6 +2253,14 @@ struct CopilotAccountsSection: View {
   private var onCloud: Bool { isCloudOverview || isCloudComputer }
   private var targetKey: String? { onCloud ? IntegrationWhereScope.cloudKey : machineKey }
 
+  private var connections: SettingsAgentConnections {
+    SettingsAgentConnections(agent: .copilot, machineKey: targetKey, placeName: machineName, machines: machineOptions)
+  }
+
+  private var defaultsReady: Bool {
+    syncService == nil || AccountService.shared.identity == nil || savedKeys.unsupported || savedKeys.loaded
+  }
+
   private func isOn(_ account: CopilotGithubAccountSummary) -> Bool {
     onCloud ? account.availableOnCloud : account.availableHere
   }
@@ -2263,8 +2277,10 @@ struct CopilotAccountsSection: View {
     return (usable.first { $0.githubUserId == chosen } ?? usable.first)?.githubUserId
   }
 
-  private var canSetDefault: Bool {
-    usable.count > 1 && (onCloud || (copilotStore.machineDefaultKnown && CopilotAccountsStore.supportsMachineDefault(host)))
+  private func canSetDefault(_ choices: SettingsAgentConnections) -> Bool {
+    defaultsReady && !writer.saving && copilotStore.loaded && !copilotStore.loading
+      && (usable.count > 1 || choices.apiDefault != nil)
+      && (onCloud || (copilotStore.machineDefaultKnown && CopilotAccountsStore.supportsMachineDefault(host)))
   }
 
   private var tokenSummary: AccountProviderKeySummary? {
@@ -2273,6 +2289,8 @@ struct CopilotAccountsSection: View {
 
   private var activeSummaryLine: String {
     if copilotStore.loading && !copilotStore.loaded { return "Checking…" }
+    let choices = connections
+    if choices.apiDefault != nil { return choices.apiDefaultReady ? "API key" : "Check default key" }
     if usable.count > 1 { return "\(usable.count) accounts" }
     if let first = usable.first { return "@\(first.login)" }
     if let key = tokenSummary, key.availableHere {
@@ -2339,6 +2357,7 @@ struct CopilotAccountsSection: View {
   }
 
   var body: some View {
+    let choices = connections
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
       ADESettingsSection(
         "Accounts",
@@ -2358,6 +2377,9 @@ struct CopilotAccountsSection: View {
           .disabled(copilotStore.busy)
         }
       ) {
+        if let error = writer.error {
+          ADESettingsNotice(message: error, tone: .crit, dismiss: { writer.error = nil })
+        }
         if let error = copilotStore.errorMessage {
           if copilotStore.loaded {
             ADESettingsNotice(message: error, tone: .crit, dismiss: { copilotStore.errorMessage = nil })
@@ -2382,7 +2404,7 @@ struct CopilotAccountsSection: View {
             }
           }
           ForEach(copilotStore.accounts) { account in
-            accountRow(account)
+            accountRow(account, choices: choices)
           }
           if copilotStore.loaded, copilotStore.accounts.isEmpty, copilotStore.reusableGithubApp == nil {
             ADESettingsRow(
@@ -2493,10 +2515,11 @@ struct CopilotAccountsSection: View {
     }
   }
 
-  private func accountRow(_ account: CopilotGithubAccountSummary) -> some View {
+  private func accountRow(_ account: CopilotGithubAccountSummary, choices: SettingsAgentConnections) -> some View {
     let on = isOn(account)
     let name = streamerMode ? "@••••" : "@\(account.login)"
-    let isDefault = defaultAccountId == account.githubUserId
+    // A disabled, removed or replaced key still owns the saved default.
+    let isDefault = defaultsReady && choices.apiDefault == nil && defaultAccountId == account.githubUserId
     // "All computers" never reaches a computer that is kept separate, so the switch can't turn this on.
     let separateOff = !on && !onCloud && account.whereScope.needsExplicitName(for: machineKey, in: machineOptions)
     let detail = separateOff
@@ -2543,16 +2566,17 @@ struct CopilotAccountsSection: View {
         ))
         .labelsHidden()
         .tint(ADEColor.accent)
-        .disabled(copilotStore.busy || targetKey == nil || separateOff)
+        .disabled(copilotStore.busy || writer.saving || targetKey == nil || separateOff)
       }
       HStack(spacing: 14) {
         if account.needsReauth {
           Button("Reconnect") { connect(ephemeral: false) }
             .buttonStyle(ADEKitButtonStyle())
             .disabled(!copilotStore.copilotAppConfigured)
-        } else if on, !isDefault, canSetDefault {
-          Button("Set default") { setDefault(account) }
+        } else if on, !isDefault, usable.count > 1 || choices.apiDefault != nil {
+          Button("Set default") { setDefault(account, choices: choices) }
             .buttonStyle(ADEKitButtonStyle())
+            .disabled(!canSetDefault(choices))
         }
         Button { disconnectCandidate = account } label: {
           Text("Disconnect")
@@ -2563,15 +2587,19 @@ struct CopilotAccountsSection: View {
         }
         .buttonStyle(.plain)
       }
-      .disabled(copilotStore.busy)
+      .disabled(copilotStore.busy || writer.saving)
     }
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 11)
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
-  private func setDefault(_ account: CopilotGithubAccountSummary) {
+  private func setDefault(_ account: CopilotGithubAccountSummary, choices: SettingsAgentConnections) {
+    let owner = AccountService.shared.identity?.userId
     Task {
+      guard canSetDefault(choices), owner == AccountService.shared.identity?.userId,
+            connections.savedDefault == choices.savedDefault else { return }
+      writer.error = nil
       let saved: Bool
       if onCloud {
         saved = await copilotStore.setCloudDefault(githubUserId: account.githubUserId)
@@ -2580,10 +2608,20 @@ struct CopilotAccountsSection: View {
       } else {
         saved = false
       }
-      if saved {
-        ADEHaptics.success()
-        onChanged()
+      guard saved, owner == AccountService.shared.identity?.userId else { return }
+      // Save GitHub first. A failed account change must leave the key in
+      // place. Never clear a newer default, even on the same provider tab.
+      let confirmed = onCloud ? copilotStore.defaultCloudGithubUserId : copilotStore.machineDefaultGithubUserId
+      guard confirmed == account.githubUserId, defaultAccountId == confirmed, connections.savedDefault == choices.savedDefault else {
+        writer.error = "Couldn’t confirm the default for new chats. Check it again."
+        return
       }
+      if choices.apiDefault != nil {
+        await writer.clearSharedDefault(choices, using: syncService)
+        guard writer.error == nil else { return }
+      }
+      ADEHaptics.success()
+      onChanged()
     }
   }
 
@@ -2613,10 +2651,11 @@ struct CopilotAccountsSection: View {
           summary: summary,
           whereLabel: whereLabel,
           activeBadge: nil,
-          statusNote: usable.isEmpty ? "Uses your Copilot plan." : "Used when no GitHub account is on.",
+          statusNote: summary.useWhenSignedOut ? "Used when no GitHub account is on." : "Off for new chats.",
           canSelect: false,
           busy: apiKeys.busy,
           canManage: true,
+          showsManualOnly: false,
           onTestConnection: host.supportsProviderAccountsAction("ai.testProviderApiKey") ? {
             Task {
               if let result = await apiKeys.testProviderApiKey(provider: .copilot, using: host) {

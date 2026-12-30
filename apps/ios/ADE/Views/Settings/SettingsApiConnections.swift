@@ -553,7 +553,7 @@ private struct SettingsNativeApiKeysCard: View {
   var body: some View {
     ADESettingsSection("Built-in agent keys", hint: "Used directly by Claude Code, Codex and Antigravity.") {
       if let host, !keys.unsupported {
-        ForEach(NativeApiKeyProvider.allCases) { provider in
+        ForEach(ConnectionHarness.nativeKeyProviders) { provider in
           // A key that is there but can't be read is never offered as "Add".
           if keys.keys[provider]?.settingsIssue != nil, let problem = keys.keyReadError(for: provider) {
             ProviderKeyReadNotice(store: keys, provider: provider, host: host, message: problem)
@@ -566,7 +566,7 @@ private struct SettingsNativeApiKeysCard: View {
           if keys.loading && !keys.loaded && keys.keys.isEmpty {
             ADESettingsLoadingRow(title: "Loading saved keys…")
           } else {
-            ForEach(NativeApiKeyProvider.allCases) { provider in row(provider, host: host) }
+            ForEach(ConnectionHarness.nativeKeyProviders) { provider in row(provider, host: host) }
           }
         }
       } else {

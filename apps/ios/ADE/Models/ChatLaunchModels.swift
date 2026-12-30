@@ -629,6 +629,14 @@ struct NewChatConnectionChoice: Codable, Hashable, Sendable {
   let target: ConnectionTarget
   let selection: ConnectionSelection
 
+  /// These CLIs normally allow a fallback credential. A named login must
+  /// either use that sign-in or stop.
+  var requiresCliLogin: Bool {
+    let harness = target.harness
+    return (harness == .antigravity || harness == .copilot)
+      && selection == .account(harness, instanceId: harness.accountSource)
+  }
+
   var openCodeSelection: ConnectionSelection? {
     target.harness == .opencode && selection.isOpenCodeSelection ? selection : nil
   }

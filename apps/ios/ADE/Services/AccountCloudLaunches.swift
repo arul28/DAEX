@@ -446,7 +446,8 @@ final class AccountCloudLaunchStore: ObservableObject {
       if provider == "opencode", ApiConnectionValidation.openCodeConsoleModelSource(model.id) != nil { return false }
       // A catalog credential is not a new-chat billing preference. The
       // picker applies an opted-in native key separately with its version.
-      return cli || NativeApiKeyProvider(settingsProviderId: provider) == nil || model.credentialId == nil
+      if provider == "copilot" { return model.credentialId == nil }
+      return cli || ConnectionHarness(rawValue: provider)?.nativeKeyProvider == nil || model.credentialId == nil
     }
     if let saved = UserDefaults.standard.dictionary(forKey: Self.lastModelKey) as? [String: String],
        let provider = saved["provider"], let modelId = saved["modelId"],
@@ -703,7 +704,9 @@ final class AccountCloudLaunchStore: ObservableObject {
       controls["reasoningEffort"] = chat["effort"]
       if let version = connectionChoice?.connectionKeyVersion { controls["connectionKeyVersion"] = .string(version) }
       controls["openCodeSelection"] = create["openCodeSelection"]
-      if provider == "antigravity", connectionChoice?.selection.id == "account:google" { controls["disableAutomaticApiKey"] = .bool(true) }
+      if connectionChoice?.requiresCliLogin == true || (provider == "copilot" && connection.disableAutomaticApiKey) {
+        controls["disableAutomaticApiKey"] = .bool(true)
+      }
       if let presetId { controls["presetId"] = .string(presetId) }
       if let instanceId { controls["instanceId"] = .string(instanceId) }
       if let credentialId { controls["credentialId"] = .string(credentialId) }
@@ -985,6 +988,10 @@ final class AccountCloudLaunchStore: ObservableObject {
     }
 
     var needsCheck: Bool {
+      if start["provider"] == .string("copilot"), presetId == nil,
+         controls["disableAutomaticApiKey"] == .bool(true)
+           || ["credentialId", "connectionKeyVersion", "cloudKeyVersion", "expectedCloudKeyVersion"]
+             .contains(where: { start[$0] != nil || controls[$0] != nil }) { return true }
       if ambiguous || automaticKey || ConnectionRoute.isConnectionRoute(presetId)
           || controls["openCodeSelection"] != nil || controls["connectionKeyVersion"] != nil { return true }
       guard start["provider"] == .string("opencode"), case .string(let model)? = start["modelId"] else { return false }
@@ -998,6 +1005,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   private func connectionRetryIssue(_ saved: SavedConnectionStart?, original: NewChatConnectionLaunch?) -> String? {
     let changed = "The saved connection changed or is incomplete. Choose the account or key again."
     let expected = original?.choice?.selection.id.hasPrefix("api:") == true
+      || original?.choice?.selection.id == "account:github"
       || (original?.credentialId == nil && original?.cloudKeyVersion != nil)
     guard let saved, saved.needsCheck else { return expected ? changed : nil }
     let start = saved.start
@@ -1014,7 +1022,7 @@ final class AccountCloudLaunchStore: ObservableObject {
             return raw.utf8.elementsEqual(model.utf8)
           }) else { return changed }
     if saved.automaticKey {
-      guard let native = NativeApiKeyProvider(settingsProviderId: provider),
+      guard let native = harness.nativeKeyProvider,
             case .string(let version)? = start["expectedCloudKeyVersion"], CloudKeyVersion(version) != nil,
             controls["cloudKeyVersion"] == .string(version), controls["expectedCloudKeyVersion"] == nil,
             start["cloudKeyVersion"] == nil, start["disableAutomaticApiKey"] != .bool(true),
@@ -1042,6 +1050,11 @@ final class AccountCloudLaunchStore: ObservableObject {
             let row = ApiConnectionsStore.shared.connections.first(where: { $0.id == route.id }),
             row.revision == route.revision else { return changed }
       selection = row.selection
+    } else if harness == .copilot {
+      guard controls["disableAutomaticApiKey"] == .bool(true),
+            ["presetId", "connectionKeyVersion", "openCodeSelection"].allSatisfy({ start[$0] == nil && controls[$0] == nil })
+      else { return changed }
+      selection = .account(.copilot, instanceId: harness.accountSource)
     } else {
       guard harness == .opencode, case .string(let version)? = controls["connectionKeyVersion"] else { return changed }
       if model.hasPrefix("opencode/daex-") {
@@ -1063,7 +1076,7 @@ final class AccountCloudLaunchStore: ObservableObject {
         || original.presetId != saved.presetId || original.cli != saved.cli { return changed }
     return connectionIssue(NewChatConnectionLaunch(
       provider: provider, modelId: model, cli: saved.cli, presetId: saved.presetId, instanceId: nil, credentialId: nil,
-      cloudKeyVersion: nil, disableAutomaticApiKey: false, choice: choice
+      cloudKeyVersion: nil, disableAutomaticApiKey: controls["disableAutomaticApiKey"] == .bool(true), choice: choice
     ))
   }
 
