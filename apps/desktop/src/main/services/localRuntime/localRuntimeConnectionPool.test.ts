@@ -5,6 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -310,28 +311,50 @@ function restoreEnvVar(name: string, value: string | undefined): void {
   else process.env[name] = value;
 }
 
-/**
- * A socket that accepts and then answers nothing.
- *
- * This parks a connect inside its `initialize` handshake for as long as the
- * test needs — the same place a quit lands on a brain that is slow to answer,
- * and the only way to hold the pool mid-connect without stubbing it.
- */
-async function listenAnswerlessSocket(
+// Accepting a pipe doesn't mean the client has finished connecting. Park the
+// pool on the actual initialize request before testing disposal or draining.
+async function withPendingInitialize(
   socketPath: string,
-): Promise<{ accepted: net.Socket[]; close: () => Promise<void> }> {
+  pool: LocalRuntimeConnectionPool,
+  run: (connect: Promise<void>, socket: net.Socket) => Promise<void>,
+): Promise<void> {
   const accepted: net.Socket[] = [];
   const server = net.createServer((socket) => {
+    // The client may reset the pipe during teardown after readline detaches.
+    socket.on("error", () => {});
     accepted.push(socket);
   });
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-  return {
-    accepted,
-    close: async () => {
-      for (const socket of accepted) socket.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
-  };
+  server.listen(socketPath);
+  await once(server, "listening");
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timeout = setTimeout(() => controller.abort(), 5_000).unref();
+  try {
+    const handshake = async (): Promise<net.Socket> => {
+      const [socket] = await once(server, "connection", { signal }) as [net.Socket];
+      const lines = createInterface({ input: socket });
+      try {
+        const [line] = await once(lines, "line", { signal });
+        expect(JSON.parse(line).method).toBe("ade/initialize");
+        return socket;
+      } finally {
+        lines.close();
+      }
+    };
+    const request = handshake();
+    const connect = pool.ensureRunning();
+    const socket = await Promise.race([
+      request,
+      connect.then(() => { throw new Error("Connected before the test runtime answered"); }),
+    ]);
+    await run(connect, socket);
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+    pool.dispose();
+    for (const socket of accepted) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 /**
@@ -2324,8 +2347,6 @@ describe("local runtime connection pool", () => {
       debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(),
     } as never, { disableSync: true });
     let markerPath = "";
-    let accepted: net.Socket[] = [];
-    let closeServer: () => Promise<void> = async () => {};
 
     try {
       await withFakeRuntimeCli(
@@ -2336,21 +2357,9 @@ describe("local runtime connection pool", () => {
           markerPath = path.join(tempDir, "spawned");
           return `require("node:fs").writeFileSync(${JSON.stringify(markerPath)}, "spawned");\n`;
         },
-        async ({ socketPath }) => {
-          const server = await listenAnswerlessSocket(socketPath);
-          accepted = server.accepted;
-          closeServer = server.close;
-
-          const connect = pool.ensureRunning();
-          // The pool is now parked inside its `initialize` handshake. A timeout
-          // here means the endpoint is not connectable on this platform, not
-          // that the pool skipped the connect.
-          await vi.waitFor(() => {
-            expect(accepted.length).toBeGreaterThan(0);
-          }, { timeout: 5_000 });
-
+        ({ socketPath }) => withPendingInitialize(socketPath, pool, async (connect, socket) => {
           pool.dispose();
-          accepted[0]!.destroy();
+          socket.destroy();
 
           const failure = await connect.then(
             () => null,
@@ -2367,10 +2376,9 @@ describe("local runtime connection pool", () => {
           // The caller is still told the truth: the pool is gone.
           expect(failure).toBeInstanceOf(Error);
           expect((failure as Error).message).toBe("Local runtime connection pool is disposed.");
-        },
+        }),
       );
     } finally {
-      await closeServer();
       const leaked = (pool as unknown as { ownedRuntimeChild: ChildProcess | null }).ownedRuntimeChild;
       if (leaked) signalChildProcessTree(leaked, "SIGKILL");
       pool.dispose();
@@ -2381,26 +2389,13 @@ describe("local runtime connection pool", () => {
     const pool = new LocalRuntimeConnectionPool("1.2.3", {
       debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(),
     } as never, { disableSync: true });
-    let accepted: net.Socket[] = [];
-    let closeServer: () => Promise<void> = async () => {};
 
     try {
       await withFakeRuntimeCli(
         // Exits at once, so the parked attempt settles on its own terms the
         // moment the probe is released — no daemon to shut down afterwards.
         () => "process.exit(0);\n",
-        async ({ socketPath }) => {
-          const server = await listenAnswerlessSocket(socketPath);
-          accepted = server.accepted;
-          closeServer = server.close;
-
-          const connect = pool.ensureRunning();
-          // Parked in the same `initialize` handshake; a timeout here is an
-          // endpoint that is not connectable on this platform.
-          await vi.waitFor(() => {
-            expect(accepted.length).toBeGreaterThan(0);
-          }, { timeout: 5_000 });
-
+        ({ socketPath }) => withPendingInitialize(socketPath, pool, async (connect, socket) => {
           let drained = false;
           const drain = pool.drain({ timeoutMs: 5_000 }).then(() => {
             drained = true;
@@ -2411,14 +2406,13 @@ describe("local runtime connection pool", () => {
           await new Promise((resolve) => setImmediate(resolve));
           expect(drained).toBe(false);
 
-          accepted[0]!.destroy();
+          socket.destroy();
           await expect(connect).rejects.toThrow();
           await drain;
           expect(drained).toBe(true);
-        },
+        }),
       );
     } finally {
-      await closeServer();
       const leaked = (pool as unknown as { ownedRuntimeChild: ChildProcess | null }).ownedRuntimeChild;
       if (leaked) signalChildProcessTree(leaked, "SIGKILL");
       pool.dispose();
