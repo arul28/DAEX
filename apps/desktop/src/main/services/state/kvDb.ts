@@ -662,13 +662,16 @@ async function ensureCrrTablesYielding(db: DatabaseSyncType, logger?: Logger): P
       return clean;
     } catch (error) {
       if (!isSqliteBusyOrLockedError(error)) throw error;
+      logger?.warn("db.auto_vacuum_setup_deferred", {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
     await waitForPeerLockRetry();
   }
   return ensureCrrTables(db, logger);
 }
 
-function openRawDatabase(dbPath: string): DatabaseSyncType {
+function openRawDatabase(dbPath: string, logger?: Logger): DatabaseSyncType {
   reapRestoredDatabaseClosures();
   ensureParentDir(dbPath);
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -693,6 +696,23 @@ function openRawDatabase(dbPath: string): DatabaseSyncType {
     // the start for each nested statement. 2,800 inserts in a savepoint took
     // 40 s instead of 0.9 s, on the brain's main thread.
     db.exec("PRAGMA cache_size = -16384");
+    // Enable incremental auto-vacuum on brand-new empty databases so they never
+    // need a blocking one-time full VACUUM later to start reclaiming freed pages.
+    // Bounded to a short attempt timeout (matching `trySetSynchronousNormal`) so
+    // an exclusive lock held by a peer opener cannot freeze the event loop for 5s.
+    try {
+      withAttemptBusyTimeout(db, () => {
+        const pageCountRow = getRow<{ page_count?: number }>(db, "PRAGMA page_count");
+        if (Number(pageCountRow?.page_count ?? 0) === 0) {
+          db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+        }
+      });
+    } catch (error) {
+      if (!isSqliteBusyOrLockedError(error)) throw error;
+      logger?.warn("db.auto_vacuum_setup_deferred", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   } catch (error) {
     closeDatabase(db);
     throw error;
@@ -6122,7 +6142,7 @@ async function openKvDbOnce(
   const hasCrsqlite = extensionPath != null;
   const desiredSiteId = ensureLocalSiteIdFile(dbPath);
   const existedBeforeOpen = fs.existsSync(dbPath);
-  let db = openRawDatabase(dbPath);
+  let db = openRawDatabase(dbPath, logger);
   let crsqliteLoaded = false;
   const evidence: CrrOpenDiagnostics | null = !options.isWarmup && isPackagedSentryHost() && process.env.ADE_RUNTIME_PROFILE !== "embedded"
     && CRSQLITE_TARGETS.has(`${process.platform}-${process.arch}`)
@@ -6312,7 +6332,7 @@ async function openKvDbOnce(
       }
       if (retrofittedLegacyPrimaryKeySchema) {
         closeDatabase(db);
-        db = openRawDatabase(dbPath);
+        db = openRawDatabase(dbPath, logger);
         runStatement(db, "pragma foreign_keys = on");
         await ensureWalJournalMode(db, logger);
         crsqliteLoaded = false;
@@ -6332,7 +6352,7 @@ async function openKvDbOnce(
       }
       if (retrofittedForeignKeySchema) {
         closeDatabase(db);
-        db = openRawDatabase(dbPath);
+        db = openRawDatabase(dbPath, logger);
         runStatement(db, "pragma foreign_keys = on");
         await ensureWalJournalMode(db, logger);
         crsqliteLoaded = false;
@@ -6368,7 +6388,7 @@ async function openKvDbOnce(
 
       if (readCurrentSiteId(db) !== desiredSiteId) {
         closeDatabase(db);
-        db = openRawDatabase(dbPath);
+        db = openRawDatabase(dbPath, logger);
         runStatement(db, "pragma foreign_keys = on");
         await ensureWalJournalMode(db, logger);
         crsqliteLoaded = false;
@@ -6493,10 +6513,13 @@ async function openKvDbOnce(
     const fragmentation = pageCount > 0 ? freePagesBefore / pageCount : 0;
     const autoVacuum = Number(getRow<{ auto_vacuum: number }>(db, "pragma auto_vacuum")?.auto_vacuum ?? 0);
     const AUTO_VACUUM_INCREMENTAL = 2;
-    // Bounded per-call incremental budget: at most 25 chunks * 2,000 pages =
-    // 50k pages reclaimed without ever running a blocking full VACUUM again.
-    const INCREMENTAL_VACUUM_CHUNK_PAGES = 2_000;
-    const INCREMENTAL_VACUUM_MAX_ITERATIONS = 25;
+    // Bounded per-call incremental budget: smaller chunks + a wall-clock cap +
+    // a WAL growth guard so synchronous node:sqlite vacuuming cannot stall the
+    // main thread or balloon -wal when another process holds a read snapshot.
+    const INCREMENTAL_VACUUM_CHUNK_PAGES = 512;
+    const INCREMENTAL_VACUUM_MAX_ITERATIONS = 50;
+    const INCREMENTAL_VACUUM_MAX_MS = 100;
+    const INCREMENTAL_VACUUM_MAX_WAL_BYTES = 64 * 1024 * 1024;
     let itemsAffected = 0;
     let skippedReason: DbMaintenanceResult["skippedReason"] = null;
     let mode: "full" | "incremental" | "none" = "none";
@@ -6507,20 +6530,68 @@ async function openKvDbOnce(
       const pages = Number(getRow<{ page_count: number }>(db, "pragma page_count")?.page_count ?? 0);
       return pages > 0 ? freePages / pages : 0;
     };
+    const readWalBytes = (): number => {
+      try {
+        return fs.statSync(`${dbPath}-wal`).size;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return 0;
+        throw error;
+      }
+    };
+    // Never block the main thread for `busy_timeout` (5s) inside
+    // `wal_checkpoint(TRUNCATE)` when a read-only CLI worker pins a WAL
+    // snapshot: run a non-blocking PASSIVE checkpoint first, then try a
+    // zero-timeout TRUNCATE only if PASSIVE observed zero pinned frames.
+    const checkpointWalBestEffort = (): void => {
+      const passive = getRow<{ busy: number; log: number; checkpointed: number }>(
+        db,
+        "pragma wal_checkpoint(PASSIVE)",
+      );
+      if (
+        Number(passive?.busy ?? 1) === 0
+        && Number(passive?.log ?? -1) === Number(passive?.checkpointed ?? -2)
+        && readWalBytes() > 0
+      ) {
+        db.exec("PRAGMA busy_timeout = 0");
+        try {
+          getRow(db, "pragma wal_checkpoint(TRUNCATE)");
+        } catch (error) {
+          if (!isSqliteBusyOrLockedError(error)) throw error;
+          logger.warn("db.wal_checkpoint_truncate_deferred", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        } finally {
+          db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS}`);
+        }
+      }
+    };
 
     if (autoVacuum === AUTO_VACUUM_INCREMENTAL) {
       // Incremental auto-vacuum is already active: never run a blocking full
       // VACUUM again. Reclaim the freelist in bounded chunks until it drops
-      // below the threshold fraction or the per-call budget is exhausted.
+      // below the threshold fraction, the wall-clock/page budget is reached,
+      // or a pinned WAL exceeds its growth cap.
       if (freePagesBefore > 0) {
-        mode = "incremental";
+        // Flush any unpinned WAL written by preceding prunes/compactions before
+        // enforcing the pinned-WAL growth cap so iteration 0 is never starved.
+        if (readWalBytes() >= INCREMENTAL_VACUUM_MAX_WAL_BYTES) {
+          checkpointWalBestEffort();
+        }
         let freeNow = freePagesBefore;
+        let iterationsRun = 0;
+        const startedAt = Date.now();
         for (let iteration = 0; iteration < INCREMENTAL_VACUUM_MAX_ITERATIONS && freeNow > 0; iteration += 1) {
+          if (readWalBytes() >= INCREMENTAL_VACUUM_MAX_WAL_BYTES) break;
+          if (iteration > 0 && Date.now() - startedAt >= INCREMENTAL_VACUUM_MAX_MS) break;
           db.exec(`PRAGMA incremental_vacuum(${INCREMENTAL_VACUUM_CHUNK_PAGES})`);
+          iterationsRun += 1;
           freeNow = readFreePages();
           if (readFragmentation(freeNow) < threshold) break;
         }
-        itemsAffected = Math.max(0, freePagesBefore - freeNow);
+        if (iterationsRun > 0) {
+          mode = "incremental";
+          itemsAffected = Math.max(0, freePagesBefore - freeNow);
+        }
       } else {
         skippedReason = "below_threshold";
       }
@@ -6536,7 +6607,7 @@ async function openKvDbOnce(
       skippedReason = "below_threshold";
     }
 
-    getRow(db, "pragma wal_checkpoint(TRUNCATE)");
+    checkpointWalBestEffort();
     const afterBytes = sqliteFootprintBytes(dbPath);
     const bytesReclaimed = Math.max(0, beforeBytes - afterBytes);
     logger.info("db.maintenance_vacuum", {

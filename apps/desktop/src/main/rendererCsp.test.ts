@@ -68,15 +68,19 @@ describe("buildRendererCspPolicy", () => {
 
   it("drops inline script permission from packaged renderer policy", () => {
     const policy = buildRendererCspPolicy(false);
+    const scriptSrc = policy.split("; ").find((d) => d.startsWith("script-src ")) ?? "";
 
-    expect(policy).toContain("script-src 'self' daex-ui: file: app:");
-    expect(policy).not.toContain("script-src 'self' daex-ui: file: app: 'unsafe-inline'");
+    expect(scriptSrc).toBe("script-src 'self' daex-ui: file: app: 'wasm-unsafe-eval'");
+    expect(scriptSrc).not.toContain("'unsafe-inline'");
+    expect(scriptSrc).not.toContain("'unsafe-eval'");
   });
 
   it("keeps inline script permission only for Vite dev preambles", () => {
     const policy = buildRendererCspPolicy(true);
+    const scriptSrc = policy.split("; ").find((d) => d.startsWith("script-src ")) ?? "";
 
-    expect(policy).toContain("script-src 'self' http://localhost:* http://127.0.0.1:* 'unsafe-inline'");
+    expect(scriptSrc).toBe("script-src 'self' http://localhost:* http://127.0.0.1:* 'unsafe-inline' 'wasm-unsafe-eval'");
+    expect(scriptSrc).not.toContain("'unsafe-eval'");
   });
 
   it("frames built-in browser content from local servers and about:blank in packaged builds", () => {

@@ -196,7 +196,12 @@ export function createCtoMemoryArchive(args: { dir: string; logger?: Logger | nu
     const handle = new DatabaseSync(dbPath);
     try {
       handle.exec("PRAGMA busy_timeout = 5000");
+      const pageCount = handle.prepare("PRAGMA page_count").get() as { page_count?: number } | undefined;
+      if (Number(pageCount?.page_count ?? 0) === 0) {
+        handle.exec("PRAGMA auto_vacuum = INCREMENTAL");
+      }
       handle.exec("PRAGMA journal_mode = WAL");
+      handle.exec("PRAGMA synchronous = NORMAL");
       handle.exec(DDL);
       handle.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES ('schemaVersion', ?)").run(String(SCHEMA_VERSION));
       try {
