@@ -75,19 +75,20 @@ const mapPt = (rect: Rect, box: Box, x: number, y: number) => ({
 });
 
 const cutsOf = (wide: boolean, marks: Marks) => {
-  const pane: Rect = { x: marks.pane.x, y: marks.pane.y - 6, w: marks.pane.w, h: wide ? 422 : 406 };
-  const bar: Rect = { x: marks.pane.x, y: marks.pane.y - 4, w: marks.pane.w, h: 104 };
+  const pane: Rect = { x: marks.pane.x, y: marks.pane.y - 6, w: marks.pane.w, h: wide ? 508 : 492 };
+  const bar: Rect = { x: marks.pane.x, y: marks.pane.y - 4, w: marks.pane.w, h: wide ? 128 : 136 };
+  const chat: Rect = wide ? { x: 318, y: 486, w: 1026, h: 228 } : { x: 300, y: 548, w: 452, h: 200 };
   const composer: Rect = wide
-    ? { x: 348, y: 952, w: 1010, h: 116 }
-    : { x: 354, y: 1138, w: 412, h: 124 };
+    ? { x: 348, y: 948, w: 1010, h: 124 }
+    : { x: 348, y: 1130, w: 400, h: 140 };
   const reply: Rect = wide
-    ? { x: 336, y: 748, w: 748, h: 44 }
-    : { x: 340, y: 888, w: 430, h: 58 };
+    ? { x: 328, y: 742, w: 790, h: 54 }
+    : { x: 332, y: 880, w: 418, h: 72 };
   const picked: Rect = { x: marks.pane.x + 8, y: 286, w: marks.pane.w - 16, h: 228 };
   const changed: Rect = wide
     ? { x: marks.pane.x + 6, y: 248, w: marks.pane.w - 12, h: 292 }
     : { x: marks.pane.x + 6, y: 248, w: marks.pane.w - 12, h: 300 };
-  return { pane, bar, composer, reply, picked, changed };
+  return { pane, bar, chat, composer, reply, picked, changed };
 };
 
 export const BrowserPoint: React.FC = () => {
@@ -104,18 +105,21 @@ export const BrowserPoint: React.FC = () => {
   const cuts = cutsOf(wide, marks);
   const head = { cx: W / 2, cy: wide ? 78 : 86, size: wide ? 64 : 50 };
 
-  const paneSize = fit(cuts.pane, wide ? 1280 : 1000, wide ? 860 : 800);
-  const paneBox = place(W, wide ? 176 : 188, paneSize);
-  const barSize = fit(cuts.bar, wide ? 1680 : 1000, wide ? 280 : 260);
-  const barBox = place(W, wide ? 420 : 430, barSize);
-  const composerSize = fit(cuts.composer, wide ? 1720 : 980, wide ? 240 : 320);
-  const pickedSize = fit(cuts.picked, wide ? 1180 : 920, wide ? 280 : 300);
-  const pickedBox = place(W, wide ? 188 : 196, pickedSize);
-  const composerBox = place(W, pickedBox.y + pickedBox.h + (wide ? 36 : 28), composerSize);
-  const changedSize = fit(cuts.changed, wide ? 1360 : 1000, wide ? 700 : 620);
-  const changedBox = place(W, wide ? 176 : 188, changedSize);
-  const replySize = fit(cuts.reply, wide ? 1560 : 960, wide ? 120 : 200);
-  const replyBox = place(W, changedBox.y + changedBox.h + (wide ? 28 : 24), replySize);
+  const paneSize = fit(cuts.pane, wide ? 1320 : 1000, wide ? 868 : 812);
+  const paneBox = place(W, wide ? 168 : 180, paneSize);
+  const chatSize = fit(cuts.chat, wide ? 1840 : 1000, wide ? 400 : 430);
+  const barSize = fit(cuts.bar, wide ? 1760 : 1000, wide ? 360 : 300);
+  const loadTop = wide ? 168 : 188;
+  const chatBox = place(W, loadTop, chatSize);
+  const barBox = place(W, chatBox.y + chatBox.h + (wide ? 28 : 22), barSize);
+  const pickedSize = fit(cuts.picked, wide ? 1180 : 980, wide ? 480 : 430);
+  const pickedBox = place(W, wide ? 168 : 176, pickedSize);
+  const composerSize = fit(cuts.composer, wide ? 1840 : 1000, wide ? 250 : 310);
+  const composerBox = place(W, pickedBox.y + pickedBox.h + (wide ? 28 : 22), composerSize);
+  const changedSize = fit(cuts.changed, wide ? 1360 : 1000, wide ? 680 : 560);
+  const changedBox = place(W, wide ? 168 : 176, changedSize);
+  const replySize = fit(cuts.reply, wide ? 1680 : 980, wide ? 130 : 180);
+  const replyBox = place(W, changedBox.y + changedBox.h + (wide ? 24 : 20), replySize);
 
   const buy = marks.order;
   const buyOnPane = mapPt(cuts.pane, paneBox, buy.cx, buy.cy);
@@ -156,15 +160,27 @@ export const BrowserPoint: React.FC = () => {
   const updateKind = t < T.update + 0.25 ? "asked" : t < T.update + 1.7 ? "reply" : t < T.update + 2.0 ? "replied" : t < T.update + 2.8 ? "update" : "after";
   const storyKind = t < T.select ? openKind : t < T.ask ? selectKind : t < T.update ? askKind : updateKind;
   const chipOn = t >= T.select + 2.7;
-  const showPane = t >= T.open && t < T.ask && !chipOn;
-  const showPick = chipOn && t < T.update;
-  const showUpdate = t >= T.update && t < T.end + 0.2;
+  const loading = openKind === "empty" || openKind === "url";
   const composerIn = tw(t, T.select + 2.7, T.select + 3.2);
+  const pageChanged = t >= T.update + 2.0;
+
+  const pickAndAsk = (
+    <>
+      <Cutout marks={marks} rect={cuts.picked} box={pickedBox} radius={28}>
+        {frameOf(storyKind)}
+      </Cutout>
+      <div style={{ opacity: t < T.ask ? composerIn : 1, transform: `translateY(${t < T.ask ? (1 - composerIn) * 28 : 0}px)` }}>
+        <Cutout marks={marks} rect={cuts.composer} box={composerBox} radius={26}>
+          {frameOf(storyKind)}
+        </Cutout>
+      </div>
+    </>
+  );
 
   return (
     <AbsoluteFill style={{ background: ROOT_BG, WebkitFontSmoothing: "antialiased" }}>
       <SceneField name="violet" />
-      <Head t={t} {...head} lines={["Change the page", "by pointing at it."]} inAt={T.hook} outAt={T.open - 0.12} dot="#fff" />
+      <Head t={t} {...head} lines={["Change the shop", "from the chat."]} inAt={T.hook} outAt={T.open - 0.12} dot="#fff" />
       {t < T.open + 0.15 ? (
         <Cutout marks={marks} rect={cuts.pane} box={{ ...paneBox, y: paneBox.y + (1 - hookIn) * 80 }} radius={32}>
           <Still cut={cut} name="page-before.png" />
@@ -174,57 +190,56 @@ export const BrowserPoint: React.FC = () => {
 
       <CircleIn t={t} start={T.open} dur={0.72} at={{ x: W / 2, y: L.mid }} w={W} h={H} mask>
         <SceneField name="blue" />
-        <Head t={t} {...head} lines={["The shop opens", "beside your chat."]} inAt={T.open + 0.18} outAt={T.select - 0.12} dot="#fff" />
+        <Head t={t} {...head} lines={["Watch the shop open", "beside the chat."]} inAt={T.open + 0.18} outAt={T.select - 0.12} dot="#fff" />
+        {loading ? (
+          <>
+            <Cutout marks={marks} rect={cuts.chat} box={chatBox} radius={16}>
+              <Still cut={cut} name="page-before.png" />
+            </Cutout>
+            <Cutout marks={marks} rect={cuts.bar} box={barBox} radius={28}>
+              {frameOf(openKind)}
+            </Cutout>
+          </>
+        ) : (
+          <Cutout marks={marks} rect={cuts.pane} box={paneBox} radius={32}>
+            {frameOf(openKind)}
+          </Cutout>
+        )}
+
         <CircleIn t={t} start={T.select} dur={0.72} at={{ x: W / 2, y: L.mid }} w={W} h={H} mask>
           <SceneField name="pink" />
-          <Head t={t} {...head} lines={["The button you pick", "joins the message."]} inAt={T.select + 0.16} outAt={T.ask - 0.12} dot="#fff" />
+          <Head t={t} {...head} lines={["Point at the button", "you want changed."]} inAt={T.select + 0.16} outAt={T.ask - 0.12} dot="#fff" />
+          {!chipOn ? (
+            <Cutout marks={marks} rect={cuts.pane} box={paneBox} radius={32}>
+              {frameOf(selectKind)}
+            </Cutout>
+          ) : (
+            pickAndAsk
+          )}
+          {t > T.select + 0.7 && t < T.select + 1.7 ? <PromoCursor x={cur.x} y={cur.y} clickAge={clickInspect} /> : null}
+          {t > T.select + 1.7 && t < T.select + 3.15 ? <PromoCursor x={cur.x} y={cur.y} clickAge={clickSelect} /> : null}
+
           <CircleIn t={t} start={T.ask} dur={0.72} at={{ x: W / 2, y: L.mid }} w={W} h={H} mask>
             <SceneField name="green" />
-            <Head t={t} {...head} lines={["Ask once and", "the page can change."]} inAt={T.ask + 0.16} outAt={T.update - 0.12} dot="#fff" />
+            <Head t={t} {...head} lines={["Ask once and", "the page updates."]} inAt={T.ask + 0.16} outAt={T.update - 0.12} dot="#fff" />
+            {pickAndAsk}
+            {t > T.ask + 0.15 && t < T.update ? <PromoCursor x={cur.x} y={cur.y} clickAge={clickSend} /> : null}
+
             <CircleIn t={t} start={T.update} dur={0.72} at={{ x: W / 2, y: L.mid }} w={W} h={H} mask>
               <SceneField name="orange" />
-              <Head t={t} {...head} lines={["Order flowers is", "now on the page."]} inAt={T.update + 0.16} outAt={T.end - 0.1} dot="#fff" />
+              <Head t={t} {...head} lines={["See the change", "confirmed in chat."]} inAt={T.update + 0.16} outAt={T.update + 1.92} dot="#fff" />
+              <Head t={t} {...head} lines={["Order flowers is", "now on the page."]} inAt={T.update + 2.05} outAt={T.end - 0.1} dot="#fff" />
+              <Cutout marks={marks} rect={cuts.changed} box={changedBox} radius={28}>
+                {frameOf(updateKind)}
+              </Cutout>
+              {pageChanged || t >= T.update + 0.25 ? (
+                <Cutout marks={marks} rect={cuts.reply} box={replyBox} radius={22}>
+                  {frameOf(updateKind)}
+                </Cutout>
+              ) : null}
             </CircleIn>
           </CircleIn>
         </CircleIn>
-
-        {showPane && (storyKind === "empty" || storyKind === "url") ? (
-          <Cutout marks={marks} rect={cuts.bar} box={barBox} radius={28}>
-            {frameOf(storyKind)}
-          </Cutout>
-        ) : null}
-        {showPane && storyKind !== "empty" && storyKind !== "url" ? (
-          <Cutout marks={marks} rect={cuts.pane} box={paneBox} radius={32}>
-            {frameOf(storyKind)}
-          </Cutout>
-        ) : null}
-        {showPick ? (
-          <>
-            <Cutout marks={marks} rect={cuts.picked} box={pickedBox} radius={28}>
-              {frameOf(storyKind)}
-            </Cutout>
-            <div style={{ opacity: t < T.ask ? composerIn : 1, transform: `translateY(${t < T.ask ? (1 - composerIn) * 28 : 0}px)` }}>
-              <Cutout marks={marks} rect={cuts.composer} box={composerBox} radius={26}>
-                {frameOf(storyKind)}
-              </Cutout>
-            </div>
-          </>
-        ) : null}
-
-        {showUpdate ? (
-          <>
-            <Cutout marks={marks} rect={cuts.changed} box={changedBox} radius={28}>
-              {frameOf(updateKind)}
-            </Cutout>
-            <Cutout marks={marks} rect={cuts.reply} box={replyBox} radius={22}>
-              {frameOf(updateKind)}
-            </Cutout>
-          </>
-        ) : null}
-
-        {t > T.select + 0.7 && t < T.select + 1.7 ? <PromoCursor x={cur.x} y={cur.y} clickAge={clickInspect} /> : null}
-        {t > T.select + 1.7 && t < T.select + 3.15 ? <PromoCursor x={cur.x} y={cur.y} clickAge={clickSelect} /> : null}
-        {t > T.ask + 0.15 && t < T.update ? <PromoCursor x={cur.x} y={cur.y} clickAge={clickSend} /> : null}
       </CircleIn>
       <PromoEnd t={t} W={W} H={H} wide={wide} start={T.end} seconds={BROWSER_POINT_SECONDS} from={{ x: W / 2, y: L.mid }} handle="@daex_dev" />
     </AbsoluteFill>
