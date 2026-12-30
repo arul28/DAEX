@@ -847,8 +847,9 @@ private struct SettingsCloudProviderRow: View {
   }
   private var isCodex: Bool { provider.provider == "codex" }
   private var isAntigravity: Bool { provider.provider == "antigravity" }
-  /// The account sign-in stays on each computer, and a saved key is a second way.
-  private var takesOptionalKey: Bool { isCodex || isAntigravity }
+  private var isCopilot: Bool { provider.provider == "copilot" }
+  /// The account sign-in stays on each computer (or syncs via GitHub for Copilot), and a saved key/token is a second way.
+  private var takesOptionalKey: Bool { isCodex || isAntigravity || isCopilot }
   private var saved: Bool { signIn?.saved == true }
   private var title: String {
     if provider.provider == "opencode" { return "OpenRouter" }
@@ -861,7 +862,7 @@ private struct SettingsCloudProviderRow: View {
 
   private var status: (text: String, tone: ADEKitTone) {
     if takesOptionalKey {
-      if saved { return ("Key saved", .ok) }
+      if saved { return (isCopilot ? "Token saved" : "Key saved", .ok) }
       return (vaultUnknown ? "Not checked" : "Not added", .neutral)
     }
     if perComputer { return ("Per computer", .neutral) }
@@ -887,6 +888,11 @@ private struct SettingsCloudProviderRow: View {
         ? "Saved to your account and billed to your Gemini API account. A Google sign-in takes priority."
         : "Optional. Billed to your Gemini API."
     }
+    if isCopilot {
+      return saved
+        ? "Saved to your account. Used when no GitHub account is on. Uses your GitHub Copilot plan."
+        : "Optional fine-grained token (Copilot Requests permission only). Uses your GitHub Copilot plan."
+    }
     if perComputer { return "Not shared. Sign in on each cloud computer" }
     if hasConnection { return "Uses the API connections you share with \(Brand.cloudName). OpenRouter is optional." }
     if provider.provider == "opencode", !saved { return "Share an API connection or add an OpenRouter key." }
@@ -905,7 +911,7 @@ private struct SettingsCloudProviderRow: View {
     if takesOptionalKey, !saved, !editing, let signIn, !vaultUnknown {
       // Nothing saved: one compact row with its one action.
       ADESettingsRow(title: signIn.keyName, hint: line) {
-        Button("Add API key") { editing = true }
+        Button(isCopilot ? "Add token" : "Add API key") { editing = true }
           .buttonStyle(ADEKitButtonStyle())
       }
     } else {

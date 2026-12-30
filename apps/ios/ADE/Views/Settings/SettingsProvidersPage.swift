@@ -597,7 +597,8 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
         let models = count > 0 ? "\(count) model\(count == 1 ? "" : "s")" : nil
         let fact: String?
         if connected { fact = "API connected" }
-        else if saved { fact = "Key saved" }
+        else if saved { fact = entry.id == "copilot" ? "Token saved" : "Key saved" }
+        else if entry.id == "copilot" { fact = "GitHub sign-in" }
         else if item.remoteSignIn == "terminal" || item.remoteSignIn == "url_paste" || provider.isPerComputer { fact = "Per computer" }
         else if item.remoteSignIn == "desktop" { fact = "Desktop sign-in" }
         else if item.remoteSignIn == "api_key" { fact = "API key" }
