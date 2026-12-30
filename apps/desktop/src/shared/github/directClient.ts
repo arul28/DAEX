@@ -1334,10 +1334,10 @@ export function createGithubDirectClient(options: GithubDirectClientOptions) {
         const approvalsCount = reviewNodes.length > 0 || requiredApprovals != null
           ? reviewNodes.filter((n) => (str(n?.state) ?? "").trim().toUpperCase() === "APPROVED").length
           : null;
-        const hasMethodFlags =
+        const hasAllMethodFlags =
           typeof repository?.squashMergeAllowed === "boolean"
-          || typeof repository?.mergeCommitAllowed === "boolean"
-          || typeof repository?.rebaseMergeAllowed === "boolean";
+          && typeof repository?.mergeCommitAllowed === "boolean"
+          && typeof repository?.rebaseMergeAllowed === "boolean";
         const allowed: GithubDirectMergeMethod[] = [];
         if (repository?.squashMergeAllowed === true) allowed.push("squash");
         if (repository?.mergeCommitAllowed === true) allowed.push("merge");
@@ -1345,9 +1345,9 @@ export function createGithubDirectClient(options: GithubDirectClientOptions) {
         const autoMethodRaw = (str(pull.autoMergeRequest?.mergeMethod) ?? "").trim().toLowerCase();
         const autoMergeMethod: GithubDirectMergeMethod | null =
           autoMethodRaw === "squash" || autoMethodRaw === "merge" || autoMethodRaw === "rebase" ? autoMethodRaw : null;
-        const canBypass = typeof pull.viewerCanMergeAsAdmin === "boolean"
+        const canBypass: boolean | null = typeof pull.viewerCanMergeAsAdmin === "boolean"
           ? pull.viewerCanMergeAsAdmin
-          : (str(repository?.viewerPermission) ?? "").trim().toUpperCase() === "ADMIN";
+          : ((str(repository?.viewerPermission) ?? "").trim().toUpperCase() === "ADMIN" ? true : null);
         const state: GithubDirectPullMergeState = {
           nodeId: str(pull.id),
           mergeStateStatus,
@@ -1360,7 +1360,7 @@ export function createGithubDirectClient(options: GithubDirectClientOptions) {
           autoMergeAllowed: repository?.autoMergeAllowed === true,
           autoMergeEnabled: pull.autoMergeRequest != null,
           autoMergeMethod,
-          allowedMergeMethods: hasMethodFlags && allowed.length > 0 ? allowed : null,
+          allowedMergeMethods: hasAllMethodFlags && allowed.length > 0 ? allowed : null,
           inMergeQueue: pull.mergeQueueEntry != null,
         };
         return { ok: true, data: state };

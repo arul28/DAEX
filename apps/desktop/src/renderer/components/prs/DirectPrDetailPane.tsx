@@ -53,6 +53,12 @@ type DirectPrBundle = {
   reviews: GithubDirectReview[];
   comments: GithubDirectComment[];
   files: GithubDirectPullFile[];
+  truncated: {
+    checks: boolean;
+    reviews: boolean;
+    comments: boolean;
+    files: boolean;
+  };
 };
 
 const EMPTY_BUNDLE: DirectPrBundle = {
@@ -62,6 +68,12 @@ const EMPTY_BUNDLE: DirectPrBundle = {
   reviews: [],
   comments: [],
   files: [],
+  truncated: {
+    checks: false,
+    reviews: false,
+    comments: false,
+    files: false,
+  },
 };
 
 const formatTime = (epochMs: number) =>
@@ -186,7 +198,7 @@ function toPrStatus(
     approvalsCount: mergeState?.approvalsCount ?? null,
     requiredApprovals: mergeState?.requiredApprovals ?? null,
     mergeabilityComputing: mergeState?.mergeableUnknown === true || (mergeStateStatus === "unknown") || (mergeState == null && detail?.mergeable === null),
-    canBypass: mergeState?.canBypass,
+    canBypass: mergeState?.canBypass ?? undefined,
     headSha: mergeState?.headSha ?? detail?.headSha ?? pr.headSha ?? null,
     autoMergeAllowed: mergeState?.autoMergeAllowed,
     autoMergeEnabled: mergeState?.autoMergeEnabled,
@@ -359,6 +371,12 @@ export function DirectPrDetailPane({
         comments: commentsRes.ok ? commentsRes.data : (sameHead ? prev.comments : []),
         files: filesRes.ok ? filesRes.data : (sameHead ? prev.files : []),
         checks: checksRes && checksRes.ok ? checksRes.data : (sameHead ? prev.checks : null),
+        truncated: {
+          reviews: reviewsRes.ok ? reviewsRes.meta.truncated : (sameHead ? prev.truncated.reviews : false),
+          comments: commentsRes.ok ? commentsRes.meta.truncated : (sameHead ? prev.truncated.comments : false),
+          files: filesRes.ok ? filesRes.meta.truncated : (sameHead ? prev.truncated.files : false),
+          checks: checksRes && checksRes.ok ? checksRes.meta.truncated : (sameHead ? prev.truncated.checks : false),
+        },
       };
     });
     setLoading(false);
@@ -641,6 +659,7 @@ export function DirectPrDetailPane({
           {(["overview", "files", "checks"] as DirectTab[]).map((tab) => {
             const active = activeTab === tab;
             const count = tab === "files" ? bundle.files.length : tab === "checks" ? checkSummary.total : null;
+            const isTabTruncated = (tab === "files" && bundle.truncated.files) || (tab === "checks" && bundle.truncated.checks);
             return (
               <button
                 key={tab}
@@ -663,7 +682,7 @@ export function DirectPrDetailPane({
                 {tab}
                 {count != null && count > 0 ? (
                   <span className="rounded px-1.5 py-0.5 font-mono text-[10px]" style={{ background: fgTint(8) }}>
-                    {count}
+                    {isTabTruncated ? `${count}+` : count}
                   </span>
                 ) : null}
               </button>
@@ -688,6 +707,25 @@ export function DirectPrDetailPane({
                 tone: "warning",
                 title: "Some pull request details couldn't load.",
                 actions: [{ label: "Retry", onClick: () => void load({ force: true, silent: true }) }],
+              }}
+            />
+          </div>
+        ) : null}
+        {(bundle.truncated.files || bundle.truncated.reviews || bundle.truncated.comments || bundle.truncated.checks) && !loadError ? (
+          <div className="mb-3">
+            <Banner
+              layout="inline"
+              model={{
+                id: `direct-pr-truncated-${number}`,
+                tone: "info",
+                title: "Large pull request: showing the first 300 items for truncated sections.",
+                detail: [
+                  bundle.truncated.files ? "files" : null,
+                  bundle.truncated.checks ? "checks" : null,
+                  bundle.truncated.reviews ? "reviews" : null,
+                  bundle.truncated.comments ? "comments" : null,
+                ].filter(Boolean).join(", ") + " were truncated by the direct page limit.",
+                actions: [{ label: "Open on GitHub", onClick: () => openOnGithub(pr.githubUrl) }],
               }}
             />
           </div>

@@ -112,7 +112,7 @@ struct GitHubDirectPullMergeState: Equatable {
   let reviewDecision: PrReviewDecisionValue?
   let approvalsCount: Int?
   let requiredApprovals: Int?
-  let canBypass: Bool
+  let canBypass: Bool?
   let headSha: String?
   let autoMergeAllowed: Bool
   let autoMergeEnabled: Bool
@@ -1066,19 +1066,21 @@ query($owner:String!,$name:String!,$number:Int!){
       let approvalsCount: Int? = (!reviewNodes.isEmpty || requiredApprovals != nil)
         ? reviewNodes.filter { ($0["state"] as? String)?.uppercased() == "APPROVED" }.count
         : nil
-      let hasMethodFlags = repository["squashMergeAllowed"] is Bool
-        || repository["mergeCommitAllowed"] is Bool
-        || repository["rebaseMergeAllowed"] is Bool
+      let hasAllMethodFlags = repository["squashMergeAllowed"] is Bool
+        && repository["mergeCommitAllowed"] is Bool
+        && repository["rebaseMergeAllowed"] is Bool
       var allowed: [String] = []
       if repository["squashMergeAllowed"] as? Bool == true { allowed.append("squash") }
       if repository["mergeCommitAllowed"] as? Bool == true { allowed.append("merge") }
       if repository["rebaseMergeAllowed"] as? Bool == true { allowed.append("rebase") }
       let autoMethod = ((pull["autoMergeRequest"] as? [String: Any])?["mergeMethod"] as? String)?.lowercased()
-      let canBypass: Bool
+      let canBypass: Bool?
       if let explicit = pull["viewerCanMergeAsAdmin"] as? Bool {
         canBypass = explicit
+      } else if (repository["viewerPermission"] as? String)?.uppercased() == "ADMIN" {
+        canBypass = true
       } else {
-        canBypass = (repository["viewerPermission"] as? String)?.uppercased() == "ADMIN"
+        canBypass = nil
       }
       return .success(GitHubDirectPullMergeState(
         nodeId: pull["id"] as? String,
@@ -1092,7 +1094,7 @@ query($owner:String!,$name:String!,$number:Int!){
         autoMergeAllowed: repository["autoMergeAllowed"] as? Bool == true,
         autoMergeEnabled: pull["autoMergeRequest"] != nil && !(pull["autoMergeRequest"] is NSNull),
         autoMergeMethod: autoMethod,
-        allowedMergeMethods: hasMethodFlags && !allowed.isEmpty ? allowed : nil,
+        allowedMergeMethods: hasAllMethodFlags && !allowed.isEmpty ? allowed : nil,
         inMergeQueue: pull["mergeQueueEntry"] != nil && !(pull["mergeQueueEntry"] is NSNull)
       ))
     }

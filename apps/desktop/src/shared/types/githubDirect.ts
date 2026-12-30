@@ -149,7 +149,8 @@ export type GithubDirectPullMergeState = {
   reviewDecision: "approved" | "changes_requested" | "review_required" | null;
   approvalsCount: number | null;
   requiredApprovals: number | null;
-  canBypass: boolean;
+  /** Tri-state: `true` = can bypass, `false` = confirmed cannot bypass, `null` = unknown. */
+  canBypass: boolean | null;
   headSha: string | null;
   autoMergeAllowed: boolean;
   autoMergeEnabled: boolean;

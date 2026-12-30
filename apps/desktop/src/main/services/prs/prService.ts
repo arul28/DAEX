@@ -7678,7 +7678,7 @@ export function createPrService({
     reviewDecision: PrReviewDecision;
     requiredApprovals: number | null;
     approvalsCount: number | null;
-    canBypass: boolean;
+    canBypass: boolean | undefined;
     headSha: string | null;
     autoMergeAllowed: boolean;
     autoMergeEnabled: boolean;
@@ -7828,11 +7828,11 @@ export function createPrService({
         (node) => asString(node?.state).trim().toUpperCase() === "APPROVED",
       ).length;
 
-      const hasMethodFlags =
+      const hasAllMethodFlags =
         typeof repository?.squashMergeAllowed === "boolean"
-        || typeof repository?.mergeCommitAllowed === "boolean"
-        || typeof repository?.rebaseMergeAllowed === "boolean";
-      const allowedMergeMethods: MergeMethod[] | null = hasMethodFlags
+        && typeof repository?.mergeCommitAllowed === "boolean"
+        && typeof repository?.rebaseMergeAllowed === "boolean";
+      const allowedMergeMethods: MergeMethod[] | null = hasAllMethodFlags
         ? ([
             ...(repository?.squashMergeAllowed === true ? (["squash"] as const) : []),
             ...(repository?.mergeCommitAllowed === true ? (["merge"] as const) : []),
@@ -7841,11 +7841,12 @@ export function createPrService({
         : null;
       // Prefer GitHub's authoritative `viewerCanMergeAsAdmin`, which evaluates
       // BOTH classic branch protection AND repository ruleset bypass lists
-      // (including non-admin Maintain / custom roles / teams). Fall back to
-      // `viewerPermission === "ADMIN"` only when the field is absent.
-      const canBypass = typeof pull.viewerCanMergeAsAdmin === "boolean"
+      // (including non-admin Maintain / custom roles / teams). When absent or
+      // null, return `true` for classic admins and leave non-admins `undefined`
+      // (unknown) so non-admin ruleset bypass actors are never locked out.
+      const canBypass: boolean | undefined = typeof pull.viewerCanMergeAsAdmin === "boolean"
         ? pull.viewerCanMergeAsAdmin
-        : asString(repository?.viewerPermission).trim().toUpperCase() === "ADMIN";
+        : (asString(repository?.viewerPermission).trim().toUpperCase() === "ADMIN" ? true : undefined);
 
       return {
         mergeStateStatus: normalizeMergeStateStatus(pull.mergeStateStatus),
