@@ -999,11 +999,11 @@ describe("Claude subagents and built-in pins", () => {
       preset({
         harness: "opencode",
         model: "deepseek-v4.1-flash",
-        source: { kind: "key", provider: "opencode", credentialId: "work", label: "Work key" },
+        source: { kind: "key", provider: "acme", credentialId: "work", label: "Work key" },
         subagentModel: "kimi-k3",
         agentOverrides: { plan: "glm-5.3", generalPurpose: "qwen3.8-max" },
       }),
-      deps({ getCredentialSummary: () => credential({ provider: "opencode", baseUrl: "https://gw.example.com", models: ["deepseek-v4.1-flash"] }) }),
+      deps({ getCredentialSummary: () => credential({ provider: "acme", baseUrl: "https://acme.example/v1", models: ["deepseek-v4.1-flash"] }) }),
     );
     if (plan.status !== "ready") throw new Error("expected ready");
     expect(plan.subagent).toEqual({
