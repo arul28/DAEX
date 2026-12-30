@@ -19,6 +19,14 @@ private let cloudLaunchLog = Logger(subsystem: "com.ade.ios", category: "cloud-l
 
 // MARK: - Store
 
+struct CloudCliSignInTarget {
+  fileprivate let generation: Int
+  fileprivate let recovery: CloudCliRecovery
+  let host: ProviderAccountsHost
+  let projectId: String
+  let rootPath: String?
+}
+
 /// When a sign-in read or save started: the account and the sign-in revision
 /// then (`AccountCloudLaunchStore.signInsStamp()`).
 struct AccountSignInsStamp: Equatable {
@@ -107,7 +115,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     /// chat without it. The host's rule for its own launches
     /// (`chatLaunchCanStartAnyway`), read from the server's record.
     var canStartAnyway: Bool {
-      guard !isLane, startError == nil, answerLost == nil, let record, record.state == "failed",
+      guard !isLane, !retryRefused, startError == nil, answerLost == nil, let record, record.state == "failed",
             record.instanceId != nil, !record.computerGone, record.sessionId == nil else { return false }
       return record.stages.first { $0.status == "failed" }?.id == ChatLaunchStageId.environment.rawValue
     }
@@ -189,6 +197,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   private var pollGeneration = 0
   /// Bumped by `reset`: an answer to a read the last account made lands nowhere.
   private var accountGeneration = 0
+  @Published private(set) var submittedCliRecoveries: Set<String> = []
   /// The account generation whose ADE Cloud sign-ins were read: a read that
   /// failed or was cancelled leaves it behind, so the next load reads again.
   @Published private(set) var signInsReadGeneration: Int?
@@ -482,6 +491,7 @@ final class AccountCloudLaunchStore: ObservableObject {
         // by now. The full record (with its request) stays while neither changed.
         let known = entries[index].record
         let moved = known?.state != summary.state || (summary.instanceId != nil && known?.instanceId != summary.instanceId)
+          || known?.cliRecovery != summary.cliRecovery
         if moved, before[summary.launchId].map({ $0 == known }) ?? true {
           Self.take(summary, into: &entries[index])
         }
@@ -1332,6 +1342,50 @@ final class AccountCloudLaunchStore: ObservableObject {
     }
   }
 
+  private func canContinue(_ recovery: CloudCliRecovery, generation: Int, using sync: SyncService) -> Bool {
+    !Task.isCancelled && generation == accountGeneration && !submittedCliRecoveries.contains(recovery.launchId)
+      && entries.first(where: { $0.launchId == recovery.launchId && !$0.expired })?.record?.cliRecovery == recovery
+      && !isHidden(recovery.launchId) && !isReplaced(recovery.launchId, instances: sync.cloudServerInstances)
+  }
+
+  /// A cached failure cannot authorize a wake or a terminal. Recheck the
+  /// account's retained launch before both actions, including after a sign-in.
+  private func confirmCliRecovery(_ recovery: CloudCliRecovery, generation: Int, using sync: SyncService) async -> Bool {
+    guard canContinue(recovery, generation: generation, using: sync),
+          let client = await sync.cloudServerClient(), generation == accountGeneration,
+          let fresh = try? await client.launch(recovery.launchId),
+          canContinue(recovery, generation: generation, using: sync) else { return false }
+    guard fresh.cliRecovery == recovery else {
+      await refresh(recovery.launchId, using: sync)
+      return false
+    }
+    return true
+  }
+
+  func connectForCliSignIn(_ recovery: CloudCliRecovery, using sync: SyncService) async -> CloudCliSignInTarget? {
+    let generation = accountGeneration
+    guard await confirmCliRecovery(recovery, generation: generation, using: sync),
+          await sync.connectLaunchedCloudComputer(instanceId: recovery.instanceId, chatId: nil, origin: recovery.origin,
+            wake: true, wakeReason: .userButton, expectedCli: recovery) == .ready,
+          canContinue(recovery, generation: generation, using: sync),
+          let target = sync.cliRecoveryTarget(recovery) else { return nil }
+    return CloudCliSignInTarget(generation: generation, recovery: recovery, host: target.host,
+      projectId: target.project.projectId, rootPath: target.project.rootPath)
+  }
+
+  func continueSignedInCli(_ target: CloudCliSignInTarget, using sync: SyncService) async {
+    let recovery = target.recovery
+    guard await confirmCliRecovery(recovery, generation: target.generation, using: sync),
+          let current = sync.cliRecoveryTarget(recovery), current.host === target.host,
+          current.project.projectId == target.projectId, current.project.rootPath == target.rootPath,
+          submittedCliRecoveries.insert(recovery.launchId).inserted else { return }
+    // Even a lost reply can mean this prompt already ran. Only allow a
+    // read-only status check from this point, including on reopening Work.
+    try? await sync.continueCloudCli(recovery, target: target)
+    guard target.generation == accountGeneration else { return }
+    await refresh(recovery.launchId, using: sync)
+  }
+
   /// Reads one launch again now (after a sign-in step).
   func refresh(_ launchId: String, using sync: SyncService) async {
     let generation = accountGeneration
@@ -1656,6 +1710,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     signInsError = nil
     signInsReadGeneration = nil
     accountGeneration += 1
+    submittedCliRecoveries.removeAll()
     keyConfirmations.removeAll()
     catalog = nil
     catalogError = nil

@@ -131,6 +131,23 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   }
 }
 
+/// Only the account server can offer continuation of this unstarted CLI.
+/// Keep the plan, lane, machine and provider login fixed across sign-in.
+struct CloudCliRecovery: Hashable {
+  struct Login: Decodable, Hashable {
+    let provider: String
+    let providerInstanceId: String?
+  }
+  let launchId: String
+  let instanceId: String
+  let laneId: String
+  let machineKey: String
+  let origin: String
+  let modelId: String?
+  let login: Login
+  static let action = "chat.resumeCloudCliSignIn"
+}
+
 /// One launch (`CloudLaunchRecord`, or the summary `GET /cloud/launches?active=1` lists).
 struct CloudLaunchRecord: Decodable, Equatable {
   let launchId: String
@@ -147,6 +164,8 @@ struct CloudLaunchRecord: Decodable, Equatable {
   let sessionId: String?
   let error: String?
   let signIn: CloudLaunchSignIn?
+  let machineKey: String?
+  let retainedCliSignIn: CloudCliRecovery.Login?
   /// The chat's provider and model: on a summary, or in the record's request.
   let provider: String?
   let modelId: String?
@@ -194,7 +213,7 @@ struct CloudLaunchRecord: Decodable, Equatable {
 
   private enum CodingKeys: String, CodingKey {
     case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId, computerDeleted, computerDeletedBy
-    case os, mac, sizeId, shapeId, autoSize, autoSizeShape, snapshot
+    case os, mac, sizeId, shapeId, autoSize, autoSizeShape, snapshot, machineKey, retainedCliSignIn
   }
   private struct BotRef: Decodable { let botId: String? }
   private struct Approval: Decodable { let url: String? }
@@ -217,7 +236,10 @@ struct CloudLaunchRecord: Decodable, Equatable {
     let launch = c.lenient(Request.self, forKey: .request)
     let wireKind = c.lenient(String.self, forKey: .kind)
     let summaryProvider = c.lenient(String.self, forKey: .provider)
-    kind = launch?.cli != nil || (wireKind == "lane" && summaryProvider != nil) ? "cli" : wireKind
+    machineKey = nonEmptyTrimmed(c.lenient(String.self, forKey: .machineKey))
+    retainedCliSignIn = wireKind == "lane" && launch?.chat == nil
+      ? c.lenient(CloudCliRecovery.Login.self, forKey: .retainedCliSignIn) : nil
+    kind = launch?.cli != nil || (wireKind == "lane" && (summaryProvider != nil || retainedCliSignIn != nil)) ? "cli" : wireKind
     botId = c.lenient(BotRef.self, forKey: .bot)?.botId.flatMap { nonEmptyTrimmed($0) }
     projectOrigin = c.lenient(String.self, forKey: .projectOrigin)
     laneId = c.lenient(String.self, forKey: .laneId)
@@ -257,6 +279,18 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// Why the computer is bigger than the size asked for, in the server's words; nil when it isn't.
   var autoSizeNote: String? { autoSizeShape.flatMap { nonEmptyTrimmed($0.note) } ?? autoSize?.sentence }
 
+  var cliRecovery: CloudCliRecovery? {
+    guard let login = retainedCliSignIn, kind == "cli", state == "failed", os != "mac",
+          computerInUse == true, !computerGone, !agentBegan, sessionId == nil,
+          login.provider == provider, ["claude", "codex"].contains(login.provider),
+          login.providerInstanceId == nil || nonEmptyTrimmed(login.providerInstanceId) != nil,
+          let instanceId = nonEmptyTrimmed(instanceId), let laneId = nonEmptyTrimmed(laneId),
+          let machineKey, let projectOrigin = nonEmptyTrimmed(projectOrigin) else { return nil }
+    return CloudCliRecovery(launchId: launchId, instanceId: instanceId, laneId: laneId,
+      machineKey: machineKey.lowercased(), origin: AccountProject.normalizeCloudOrigin(projectOrigin),
+      modelId: modelId, login: login)
+  }
+
   /// Still on its way to a running chat.
   var inProgress: Bool {
     ["draft", "making", "joining", "needs_approval", "joined", "waiting_for_sign_in"].contains(state)
@@ -272,7 +306,7 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// Desktop `cloudLaunchAgentStarted`: the agent took its first message.
   var agentStarted: Bool { state == "done" || stages.contains { $0.id == "agent" && ($0.status == "done" || $0.status == "warning") } }
   /// Its agent had begun, on a computer that is gone or still there: no prompt runs twice, so it has no Retry.
-  var retryRefused: Bool { state == "failed" && agentBegan }
+  var retryRefused: Bool { state == "failed" && (agentBegan || retainedCliSignIn != nil) }
   /// Desktop `cloudLaunchAgentBegan`: the prompt may have reached the agent.
   var agentBegan: Bool { stages.contains { $0.id == "agent" && $0.status != "pending" && $0.status != "skipped" } }
   /// The computer runs it: a chat launch's chat, a lane launch's lane.
@@ -304,7 +338,7 @@ func cloudLaunchRetryRoute(held: CloudLaunchRecord, server: CloudLaunchRecord?) 
   if server.state == "draft" { return .server }
   if server.laneDeleted || server.state != "failed" { return .follow }
   if let before = held.instanceId, let now = server.instanceId, before != now { return .follow }
-  return server.agentBegan ? .refused : .server
+  return server.retryRefused ? .refused : .server
 }
 
 /// For all that a launch had to send when it ended with its computer (`LAUNCH_CHECK_THE_CHAT` on the desktop). It never

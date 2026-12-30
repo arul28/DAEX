@@ -2249,6 +2249,7 @@ extension SyncService {
     origin: String?,
     wake: Bool = false,
     wakeReason: CloudWakeReason = .userCommand,
+    expectedCli: CloudCliRecovery? = nil,
     onPhase: @escaping @MainActor (CloudLaunchConnectPhase) -> Void = { _ in }
   ) async -> CloudLaunchConnectOutcome {
     onPhase(.reading)
@@ -2262,6 +2263,16 @@ extension SyncService {
     }
     resolveCloudMachineKeys()
     let fleetKey = cloudFleetKey(accountMachineKey: accountKey)
+    // A fleet key can be resolved again during the pull. Check the exact
+    // instance the wake would reach before requesting any billable work.
+    if let expectedCli {
+      guard !Task.isCancelled, readAnswered, accountKey.lowercased() == expectedCli.machineKey,
+            let instance = cloudServerInstance(fleetKey: fleetKey), instance.id == expectedCli.instanceId,
+            !instance.isGone, instance.laneId == nil || instance.laneId == expectedCli.laneId,
+            AccountCloudLaunchStore.shared.entries.contains(where: { $0.record?.cliRecovery == expectedCli && !$0.expired }),
+            !AccountCloudLaunchStore.shared.isReplaced(expectedCli.launchId, instances: cloudServerInstances)
+      else { return .accountUnread }
+    }
     let launchProject = accountProject(forLaunchOrigin: origin)
     // The fleet never dials the workspace owner. A launch's computer is not
     // made the workspace owner by this build, so only a computer the person
@@ -2304,7 +2315,14 @@ extension SyncService {
         look.live = fleet.hasLink(fleetKey)
         look.reachesAccountKey = look.live && routeReaches(fleet.connection(for: fleetKey)?.liveAddress, accountMachineKey: accountKey)
       }
-      if look.live, look.reachesAccountKey, let chatId {
+      if look.live, look.reachesAccountKey, let expectedCli {
+        // A retained CLI has no session yet. Wait for the live roster to
+        // identify its original checkout before offering sign-in.
+        let listed = cliRecoveryTarget(expectedCli) != nil
+        look.chatListed = listed
+        look.chatInLiveRoster = listed
+        if listBy == nil { listBy = clock.now.advanced(by: Self.launchedChatListTimeout) }
+      } else if look.live, look.reachesAccountKey, let chatId {
         look.chatListed = projectLink
           ? localSession(id: chatId) != nil
           : listedRemoteChat(sessionId: chatId)?.repo.machineKey == fleetKey

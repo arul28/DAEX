@@ -10,6 +10,7 @@ struct ClaudeSignInCard<Content: View>: View {
   var machineName: String = Brand.cloudName
   var showsDescription = true
   var onClose: (() -> Void)? = nil
+  var heading: String? = nil
   @ViewBuilder let content: () -> Content
 
   private var label: String { provider == "codex" ? "Codex" : "Claude" }
@@ -18,7 +19,7 @@ struct ClaudeSignInCard<Content: View>: View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 9) {
         WorkProviderLogo(provider: provider, tint: providerTint(provider), size: 22)
-        Text("Sign in to \(label)").font(.subheadline.weight(.semibold))
+        Text(heading ?? "Sign in to \(label)").font(.subheadline.weight(.semibold))
         Spacer(minLength: 0)
         if let onClose {
           Button(action: onClose) {
@@ -40,6 +41,89 @@ struct ClaudeSignInCard<Content: View>: View {
       .padding(14)
     }
     .adeKitCard(padding: nil)
+  }
+}
+
+/// An expired sign-in has no reusable code. Only a person can wake the
+/// original computer, sign in there and then choose to run the saved prompt.
+struct CloudCliRecoveryCard: View {
+  let recovery: CloudCliRecovery
+  let sync: SyncService
+  @ObservedObject private var launches = AccountCloudLaunchStore.shared
+  @State private var target: CloudCliSignInTarget?
+  @State private var confirmWake = false
+  @State private var showLogin = false
+  @State private var verified = false
+  @State private var problem: String?
+  @State private var task: Task<Void, Never>?
+
+  private var submitted: Bool { launches.submittedCliRecoveries.contains(recovery.launchId) }
+  private var provider: String { recovery.login.provider }
+  private var heading: String? {
+    if submitted { return "Check the CLI" }
+    return verified ? "Signed in to \(provider == "codex" ? "Codex" : "Claude")" : nil
+  }
+
+  var body: some View {
+    ClaudeSignInCard(provider: provider, showsDescription: false, heading: heading) {
+      if submitted {
+        Text(task == nil ? "Couldn’t confirm whether the CLI started. Check Work before starting another session." : "Checking the CLI…")
+          .font(.footnote)
+        Button("Check status") {
+          task = Task {
+            await launches.refresh(recovery.launchId, using: sync)
+            task = nil
+          }
+        }
+      } else {
+        Text(verified ? "Continue your original request on this computer." : "Sign-in timed out before the CLI started. Your request is saved.")
+          .font(.footnote)
+        if let problem { Text(problem).font(.footnote).foregroundStyle(ADEColor.warning) }
+        Button(verified ? "Continue in CLI" : "Wake and sign in") {
+          if verified, let target {
+            task = Task {
+              await launches.continueSignedInCli(target, using: sync)
+              if !submitted {
+                verified = false
+                problem = "Couldn’t confirm the original launch. Check the lane before signing in again."
+              }
+              task = nil
+            }
+          } else {
+            confirmWake = true
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+        if task != nil { ProgressView().controlSize(.small) }
+      }
+    }
+    .disabled(task != nil)
+    .alert("Connect to the original computer?", isPresented: $confirmWake) {
+      Button("Cancel", role: .cancel) {}
+      Button("Connect and sign in") {
+        problem = nil
+        task = Task {
+          defer { task = nil }
+          guard let destination = await launches.connectForCliSignIn(recovery, using: sync) else {
+            problem = "Couldn’t verify the original computer or its support for CLI recovery. Check the lane and its DAEX version."
+            return
+          }
+          target = destination
+          showLogin = true
+        }
+      }
+    } message: {
+      Text("If asleep, this computer will wake and may use credits. You can review your request after signing in.")
+    }
+    .sheet(isPresented: $showLogin) {
+      if let target {
+        ClaudeTerminalSignInSheet(provider: provider, host: target.host, machineName: Brand.cloudName,
+          instanceId: recovery.login.providerInstanceId, allowApiKey: false, fallbackToDefaultAccount: false) { _ in
+          verified = true
+        }
+      }
+    }
+    .onDisappear { task?.cancel() }
   }
 }
 

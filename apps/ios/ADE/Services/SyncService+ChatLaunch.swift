@@ -483,6 +483,42 @@ extension SyncService {
     }
   }
 
+  /// Resolve from the live roster only. A computer can host multiple checkouts
+  /// of a repository, and a foreground project may change during sign-in.
+  func cliRecoveryTarget(_ recovery: CloudCliRecovery) -> (host: ProviderAccountsHost, project: RemoteRosterProject)? {
+    guard let instance = cloudServerInstances.first(where: { $0.id == recovery.instanceId }),
+          !instance.isGone, instance.machineKey?.lowercased() == recovery.machineKey,
+          instance.laneId == nil || instance.laneId == recovery.laneId,
+          let host = connectedProviderHost(instanceId: instance.id), host.providerAccountsConnected,
+          host.supportsProviderAccountsAction(CloudCliRecovery.action),
+          machineAllowsPhoneAction(CloudCliRecovery.action, onMachine: cloudFleetKey(accountMachineKey: recovery.machineKey)),
+          !recovery.origin.isEmpty else { return nil }
+    let roster = (host as? MachineConnection)?.rosterProjects ?? rosterProjects
+    let matches = roster.filter {
+      AccountProject.normalizeCloudOrigin($0.repoOriginUrl ?? "") == recovery.origin &&
+        $0.lanes.contains { $0.id == recovery.laneId }
+    }
+    guard matches.count == 1, let project = matches.first, nonEmptyTrimmed(project.projectId) != nil else { return nil }
+    return (host, project)
+  }
+
+  /// Never enqueue or retry after a lost reply. Only the account's status
+  /// endpoint can promote the saved row to an openable session.
+  func continueCloudCli(_ recovery: CloudCliRecovery, target: CloudCliSignInTarget) async throws {
+    guard !Task.isCancelled, let current = cliRecoveryTarget(recovery),
+          target.host === current.host, target.projectId == current.project.projectId,
+          target.rootPath == current.project.rootPath else { throw CancellationError() }
+    let args: [String: Any] = ["launchId": recovery.launchId, "instanceId": recovery.instanceId, "laneId": recovery.laneId]
+    if let link = current.host as? MachineConnection {
+      _ = try await link.sendCommand(action: CloudCliRecovery.action, args: args,
+        projectId: target.projectId, projectRootPath: target.rootPath, queueWhenOffline: false, disconnectOnTimeout: false)
+    } else if current.host === self {
+      _ = try await performCommandRequest(action: CloudCliRecovery.action, args: args,
+        disconnectOnTimeout: false, targetProjectId: target.projectId, targetProjectRootPath: target.rootPath,
+        fallbackToActiveProjectScope: false, isRouted: true)
+    }
+  }
+
   /// Delete the launch: the host removes the lane (local + remote branch,
   /// worktree) and the chat. A launch the host never saw is dropped locally.
   func cancelChatLaunch(launchId: String) async throws {

@@ -90,6 +90,7 @@ func workCloudLaunchStatusLine(_ entry: AccountCloudLaunchStore.Entry, providerL
     let ended = entry.isLane ? "Stopped" : "Cancelled"
     return entry.deleteOwed == nil ? ended : "\(ended) · \(Brand.cloudName) deletes its computer soon"
   }
+  if record?.cliRecovery != nil { return "Resume sign-in" }
   if entry.failed { return "Couldn't start" }
   if record?.state == "needs_approval" { return "Confirm the computer's sign-in" }
   if record?.state == "waiting_for_sign_in" { return "Sign in to \(providerLabel)" }
@@ -436,7 +437,7 @@ struct WorkCloudLaunchPendingScreen: View {
     .environment(\.workChatProvider, entry.shownProvider)
     .environment(\.workChatModelId, entry.shownModelId)
     .safeAreaInset(edge: .bottom, spacing: 0) {
-      if !entry.isLane {
+      if !entry.isLane, entry.record?.cliRecovery == nil {
         VStack(spacing: 0) {
           if let signIn = entry.record?.signIn,
              signIn.provider == "claude" || signIn.provider == "codex" || signIn.kind == "terminal" {
@@ -739,7 +740,11 @@ struct WorkCloudLaunchSetupCard: View {
         }
         .padding(.top, 8)
       }
-      if let note {
+      if let recovery = record?.cliRecovery {
+        CloudCliRecoveryCard(recovery: recovery, sync: syncService)
+          .id(recovery)
+          .padding(.top, 8)
+      } else if let note {
         Text(note)
           .font(.caption)
           .foregroundStyle(entry.failed && !entry.cancelled ? ADEColor.warning : ADEColor.textMuted)
@@ -885,6 +890,7 @@ struct WorkCloudLaunchSetupCard: View {
 
   private var title: String {
     if entry.laneDeleted { return chatLaunchLaneDeletedTitle }
+    if record?.cliRecovery != nil { return "Sign-in timed out" }
     if entry.isLane {
       if entry.cancelled { return "Computer stopped" }
       if entry.failed { return "Couldn't make the computer" }
