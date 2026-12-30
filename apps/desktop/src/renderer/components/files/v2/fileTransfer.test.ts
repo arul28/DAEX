@@ -258,11 +258,22 @@ describe("interrupted editor saves", () => {
     edit("remote draft", 2);
     registry.noteEdit("local-tab", "local", true);
     expect(registry.localDraftText("local-tab")).toBeNull();
+    edit("remote draft with local typing", 4);
+    registry.noteEdit("local-tab", "local");
+    expect(registry.localDraftText("local-tab")).toBeNull();
     edit("original", 1);
     registry.noteEdit("local-tab", "local", true);
-    edit("local draft", 4);
+    edit("local draft", 6);
     registry.noteEdit("local-tab", "local");
     expect(registry.localDraftText("local-tab")).toBe("local draft");
+    edit("local draft B", 7);
+    registry.noteEdit("local-tab", "local");
+    edit("local draft", 6);
+    registry.noteEdit("local-tab", "local", true);
+    expect(registry.localDraftText("local-tab")).toBe("local draft");
+    edit("local draft C", 9);
+    registry.noteEdit("local-tab", "local");
+    expect(registry.localDraftText("local-tab")).toBe("local draft C");
   });
 
   it("keeps Undo dirty after a lost reply and retries the latest draft only while its model lives", async () => {
