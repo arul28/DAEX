@@ -265,7 +265,7 @@ try {
 }
 
 // Narrower chat columns wrap the long lines, so the square cut can keep the type large.
-const narrow = await startSession({ width: 780, height: 780, scale: 2 });
+const narrow = await startSession({ width: 680, height: 780, scale: 2 });
 try {
   await narrow.open({
     route: "/work",
@@ -296,7 +296,7 @@ try {
 }
 
 // A fresh session keeps the transparent cutout. A second open drops that background.
-const narrowBuild = await startSession({ width: 780, height: 780, scale: 2 });
+const narrowBuild = await startSession({ width: 680, height: 780, scale: 2 });
 try {
   await narrowBuild.open({
     route: "/work",
@@ -486,6 +486,83 @@ try {
   console.log("asc", processing, testing);
 } finally {
   await asc.close();
+}
+
+// A narrower App Store Connect card keeps the same type, so the square cut can show it larger.
+const ascSquare = await startSession({ width: 700, height: 1200, scale: 2 });
+try {
+  await ascSquare.open({
+    route: "/settings",
+    params: { tab: "integrations", integration: "appstore" },
+    hide: HIDE,
+    film: false,
+    settleMs: 1400,
+  });
+  await ready(ascSquare, "Acme Shop");
+  await ready(ascSquare, "Testing");
+  await wait(500);
+  await nameStory(ascSquare);
+  await ascSquare.evaluate(`(() => { const el = [...document.querySelectorAll("article.ade-asch-app")].find((n) => n.querySelector("h3")?.textContent === "Harbor"); el?.scrollIntoView({ block: "center" }); })()`);
+  await wait(300);
+  await ascSquare.evaluate(`(() => {
+    const el = [...document.querySelectorAll("article.ade-asch-app")].find((n) => n.querySelector("h3")?.textContent === "Harbor");
+    if (!el) return;
+    const health = el.querySelector(".ade-asch-health");
+    if (health) {
+      health.dataset.tone = "warn";
+      health.lastChild.textContent = "Next step";
+    }
+    const rows = [...el.querySelectorAll(".ade-asch-state")];
+    const set = (label, detail, pill, tone) => {
+      const row = rows.find((r) => (r.querySelector(".ade-asch-state-label")?.textContent || "").includes(label));
+      if (!row) return;
+      const d = row.querySelector(".ade-asch-state-detail");
+      const p = row.querySelector(".ade-asch-pill");
+      if (d && detail) d.textContent = detail;
+      if (p) {
+        p.textContent = pill;
+        p.dataset.tone = tone;
+      }
+    };
+    set("TestFlight", null, "Processing", "info");
+    set("Latest build", "just now", "Processing", "info");
+  })()`);
+  await wait(200);
+  await ascSquare.evaluate(`(() => { const el = [...document.querySelectorAll("article.ade-asch-app")].find((n) => n.querySelector("h3")?.textContent === "Harbor"); el?.scrollIntoView({ block: "center" }); })()`);
+  await wait(200);
+  const processing = await ascSquare.isoStill(ascFinder, path.join(out, "asc-processingq.png"), 8);
+  await ascSquare.evaluate(`(() => {
+    const el = [...document.querySelectorAll("article.ade-asch-app")].find((n) => n.querySelector("h3")?.textContent === "Harbor");
+    if (!el) return;
+    const health = el.querySelector(".ade-asch-health");
+    if (health) {
+      health.dataset.tone = "ok";
+      health.lastChild.textContent = "All good";
+    }
+    const rows = [...el.querySelectorAll(".ade-asch-state")];
+    const set = (label, detail, pill, tone) => {
+      const row = rows.find((r) => (r.querySelector(".ade-asch-state-label")?.textContent || "").includes(label));
+      if (!row) return;
+      const d = row.querySelector(".ade-asch-state-detail");
+      const p = row.querySelector(".ade-asch-pill");
+      if (d && detail) d.textContent = detail;
+      if (p) {
+        p.textContent = pill;
+        p.dataset.tone = tone;
+      }
+    };
+    set("TestFlight", null, "Testing", "ok");
+    set("Latest build", "just now", "Ready", "ok");
+  })()`);
+  await wait(200);
+  await ascSquare.evaluate(`(() => { const el = [...document.querySelectorAll("article.ade-asch-app")].find((n) => n.querySelector("h3")?.textContent === "Harbor"); el?.scrollIntoView({ block: "center" }); })()`);
+  await wait(200);
+  const testing = await ascSquare.isoStill(ascFinder, path.join(out, "asc-testingq.png"), 8);
+  parts.processingSquare = { w: processing[2], h: processing[3], file: "asc-processingq.png" };
+  parts.testingSquare = { w: testing[2], h: testing[3], file: "asc-testingq.png" };
+  console.log("asc square", processing, testing);
+} finally {
+  await ascSquare.close();
 }
 
 await fs.writeFile(path.join(out, "parts.json"), JSON.stringify(parts, null, 2));

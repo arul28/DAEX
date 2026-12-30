@@ -28,7 +28,7 @@ const T = {
   click: 11.55,
   build: 13.35,
   working: 15.15,
-  sent: 17.55,
+  sent: 16.55,
   land: 20.15,
   end: 24.55,
 };
@@ -44,20 +44,21 @@ const PX = {
   rowq: { w: 786, h: 252 },
   send: { w: 351, h: 115 },
   context: { w: 1634, h: 127 },
-  contextq: { w: 836, h: 178 },
+  contextq: { w: 636, h: 230 },
   composer: { w: 1603, h: 187 },
   composerq: { w: 803, h: 233 },
   composerqShort: { w: 803, h: 187 },
   bubble: { w: 958, h: 116 },
-  bubbleq: { w: 690, h: 168 },
+  bubbleq: { w: 526, h: 220 },
   reply: { w: 1620, h: 67 },
-  replyq: { w: 828, h: 170 },
+  replyq: { w: 628, h: 170 },
   receipt: { w: 462, h: 62 },
   building: { w: 971, h: 67 },
-  buildingq: { w: 828, h: 119 },
+  buildingq: { w: 628, h: 119 },
   sent: { w: 1421, h: 67 },
-  sentq: { w: 828, h: 119 },
+  sentq: { w: 628, h: 170 },
   asc: { w: 963, h: 634 },
+  ascq: { w: 692, h: 542 },
 };
 
 const typeStep = (t: number) => {
@@ -67,6 +68,8 @@ const typeStep = (t: number) => {
 };
 
 const typeFile = (t: number, wide: boolean) => `${wide ? "type" : "typeq"}-${typeStep(t)}.png`;
+
+const showReplyContext = (t: number) => t >= T.reply && t < T.ship + 0.7;
 
 const Shot: React.FC<{ file: string; x: number; y: number; w: number; h: number; opacity?: number; radius?: number }> = ({
   file,
@@ -106,38 +109,37 @@ export const TestflightAd: React.FC = () => {
   const L = layoutOf(W, H);
   const wide = L.wide;
 
-  const hookCheck = fitW(wide ? PX.checklist : PX.checklistq, wide ? 1560 : 920);
-  const hookRow = fitW(wide ? PX.row : PX.rowq, wide ? 1560 : 920);
-  const hookGap = wide ? 28 : 22;
-  const hookTop = wide ? 268 : 292;
+  const hookCheck = fitW(wide ? PX.checklist : PX.checklistq, wide ? 1640 : 1000);
+  const hookRow = fitW(wide ? PX.row : PX.rowq, wide ? 1700 : 1048);
+  const hookGap = wide ? 26 : 18;
+  const hookTop = wide ? 236 : 196;
 
-  const chatW = wide ? 1680 : 980;
-  const contextBox = fitW(wide ? PX.context : PX.contextq, chatW);
+  const contextW = wide ? 1040 : 920;
+  const replyContextW = wide ? 860 : 860;
+  const contextBox = fitW(PX.contextq, showReplyContext(t) ? replyContextW : contextW);
   const typedStep = typeStep(t);
-  const composerSrc = wide ? PX.composer : typedStep >= 60 ? PX.composerq : PX.composerqShort;
-  const composerBox = fitW(composerSrc, chatW);
-  const bubbleBox = fitW(wide ? PX.bubble : PX.bubbleq, wide ? 1120 : 860);
-  const replyBox = fitW(wide ? PX.reply : PX.replyq, chatW);
-  const typeTop = wide ? 520 : 400;
-  const replyTop = wide ? 360 : 286;
+  const composerSrc = typedStep >= 60 ? PX.composerq : PX.composerqShort;
+  const composerBox = fitW(composerSrc, wide ? 1540 : 1040);
+  const bubbleBox = fitW(PX.bubbleq, wide ? 640 : 640);
+  const replyBox = fitW(PX.replyq, wide ? 940 : 900);
+  const typeTop = wide ? 168 : 268;
+  const replyTop = wide ? 156 : 174;
 
-  const planBox = fitW(PX.plan, 1320);
-  const planX = (W - planBox.w) / 2;
-  const planY = 178;
-  const planTwo = fitW(PX.plan2q, 940);
-  const sendBox = fitW(PX.send, wide ? 280 : 280);
-  const sendX = (W - sendBox.w) / 2;
-  const squareShipTop = 214;
-  const sendY = wide ? planY + planBox.h + 14 : squareShipTop + planTwo.h + 16;
+  const planTwo = fitW(PX.plan2q, wide ? 1240 : 1048);
+  const sendBox = fitW(PX.send, wide ? 400 : 400);
+  const planX = wide ? 128 : (W - planTwo.w) / 2;
+  const planY = wide ? 196 : 176;
+  const sendX = wide ? planX + planTwo.w + 40 : (W - sendBox.w) / 2;
+  const sendY = wide ? planY + (planTwo.h - sendBox.h) / 2 : planY + planTwo.h + 16;
 
-  const receiptBox = fitW(PX.receipt, wide ? 920 : 760);
-  const buildingBox = fitW(wide ? PX.building : PX.buildingq, wide ? 1420 : 1000);
-  const sentBox = fitW(wide ? PX.sent : PX.sentq, wide ? 1680 : 1000);
-  const buildTop = wide ? 470 : 400;
+  const receiptBox = fitW(PX.receipt, wide ? 1040 : 940);
+  const buildingBox = fitW(PX.buildingq, wide ? 1420 : 1040);
+  const sentBox = fitW(PX.sentq, wide ? 1420 : 1040);
+  const buildTop = wide ? 176 : 236;
 
-  const ascBox = fitW(PX.asc, wide ? 1280 : 1020);
+  const ascBox = fitW(wide ? PX.asc : PX.ascq, wide ? 1320 : 1020);
   const ascX = (W - ascBox.w) / 2;
-  const ascY = wide ? 214 : 268;
+  const ascY = wide ? 196 : 228;
 
   const hookIn = spr(t - 0.08, 1.7, 0.78);
   const chatIn = spr(t - T.chat - 0.18, 1.7, 0.76);
@@ -169,8 +171,8 @@ export const TestflightAd: React.FC = () => {
           <Head
             t={t}
             cx={W / 2}
-            cy={wide ? 118 : 128}
-            size={wide ? 68 : 52}
+            cy={wide ? 108 : 96}
+            size={wide ? 64 : 46}
             lines={wide ? ["Send your iPhone app to TestFlight.", "No Mac needed."] : ["Send your iPhone app", "to TestFlight.", "No Mac needed."]}
             inAt={T.hook}
             outAt={T.chat - 0.08}
@@ -186,8 +188,8 @@ export const TestflightAd: React.FC = () => {
         <Head
           t={t}
           cx={W / 2}
-          cy={wide ? 118 : 122}
-          size={wide ? 68 : 52}
+          cy={wide ? 96 : 100}
+          size={wide ? 64 : 50}
           lines={wide ? ["Ask once. Testers get the build."] : ["Ask once.", "Testers get the build."]}
           inAt={T.chat + 0.16}
           outAt={T.ship - 0.1}
@@ -196,7 +198,7 @@ export const TestflightAd: React.FC = () => {
         {showType ? (
           <>
             <Shot
-              file={wide ? "context.png" : "contextq.png"}
+              file="contextq.png"
               x={(W - contextBox.w) / 2}
               y={typeTop + (1 - chatIn) * 28}
               w={contextBox.w}
@@ -204,9 +206,9 @@ export const TestflightAd: React.FC = () => {
               opacity={chatIn}
             />
             <Shot
-              file={t < T.typed ? typeFile(t, wide) : wide ? "type-63.png" : "typeq-63.png"}
+              file={t < T.typed ? typeFile(t, false) : "typeq-63.png"}
               x={(W - composerBox.w) / 2}
-              y={typeTop + contextBox.h + 32 + (1 - chatIn) * 28}
+              y={typeTop + contextBox.h + 28 + (1 - chatIn) * 28}
               w={composerBox.w}
               h={composerBox.h}
               opacity={chatIn}
@@ -216,20 +218,20 @@ export const TestflightAd: React.FC = () => {
         ) : null}
         {showReply ? (
           <>
-            <Shot file={wide ? "context.png" : "contextq.png"} x={(W - contextBox.w) / 2} y={replyTop + (1 - replyIn) * 20} w={contextBox.w} h={contextBox.h} opacity={replyIn} />
+            <Shot file="contextq.png" x={(W - contextBox.w) / 2} y={replyTop + (1 - replyIn) * 20} w={contextBox.w} h={contextBox.h} opacity={replyIn} />
             <Shot
-              file={wide ? "bubble.png" : "bubbleq.png"}
-              x={W - (wide ? 140 : 56) - bubbleBox.w}
-              y={replyTop + contextBox.h + 28 + (1 - replyIn) * 20}
+              file="bubbleq.png"
+              x={W - (wide ? 160 : 48) - bubbleBox.w}
+              y={replyTop + contextBox.h + 16 + (1 - replyIn) * 20}
               w={bubbleBox.w}
               h={bubbleBox.h}
               opacity={replyIn}
               radius={24}
             />
             <Shot
-              file={wide ? "reply.png" : "replyq.png"}
+              file="replyq.png"
               x={(W - replyBox.w) / 2}
-              y={replyTop + contextBox.h + 28 + bubbleBox.h + 28 + (1 - replyIn) * 20}
+              y={replyTop + contextBox.h + 16 + bubbleBox.h + 16 + (1 - replyIn) * 20}
               w={replyBox.w}
               h={replyBox.h}
               opacity={replyIn}
@@ -242,20 +244,16 @@ export const TestflightAd: React.FC = () => {
           <Head
             t={t}
             cx={W / 2}
-            cy={wide ? 96 : 112}
-            size={wide ? 64 : 50}
-            lines={wide ? ["DAEX builds the signed app.", "No Mac needed."] : ["DAEX builds the signed app.", "No Mac needed."]}
+            cy={wide ? 92 : 96}
+            size={wide ? 60 : 48}
+            lines={wide ? ["DAEX builds it with no Mac."] : ["DAEX builds it", "with no Mac."]}
             inAt={T.ship + 0.14}
             outAt={T.build - 0.1}
             dot="#fff"
           />
           {showShip ? (
             <>
-              {wide ? (
-                <Shot file="plan.png" x={planX} y={planY + (1 - shipIn) * 32} w={planBox.w} h={planBox.h} opacity={shipIn} />
-              ) : (
-                <Shot file="plan2q.png" x={(W - planTwo.w) / 2} y={squareShipTop + (1 - shipIn) * 32} w={planTwo.w} h={planTwo.h} opacity={shipIn} />
-              )}
+              <Shot file="plan2q.png" x={planX} y={planY + (1 - shipIn) * 32} w={planTwo.w} h={planTwo.h} opacity={shipIn} />
               <Shot file="send.png" x={sendX} y={sendY + (1 - shipIn) * 32} w={sendBox.w} h={sendBox.h} opacity={shipIn} />
               {showPtr ? <PromoCursor x={cur.x} y={cur.y} clickAge={click} /> : null}
             </>
@@ -266,8 +264,8 @@ export const TestflightAd: React.FC = () => {
             <Head
               t={t}
               cx={W / 2}
-              cy={wide ? 118 : 122}
-              size={wide ? 68 : 52}
+              cy={wide ? 96 : 104}
+              size={wide ? 64 : 50}
               lines={wide ? ["Ship a signed build with no Mac."] : ["Ship a signed build", "with no Mac."]}
               inAt={T.build + 0.14}
               outAt={T.land - 0.1}
@@ -285,7 +283,7 @@ export const TestflightAd: React.FC = () => {
                 />
                 {t >= T.working ? (
                   <Shot
-                    file={wide ? "building.png" : "buildingq.png"}
+                    file="buildingq.png"
                     x={(W - buildingBox.w) / 2}
                     y={buildTop + receiptBox.h + 48 + (1 - lineIn) * 20}
                     w={buildingBox.w}
@@ -295,7 +293,7 @@ export const TestflightAd: React.FC = () => {
                 ) : null}
                 {t >= T.sent ? (
                   <Shot
-                    file={wide ? "sent.png" : "sentq.png"}
+                    file="sentq.png"
                     x={(W - sentBox.w) / 2}
                     y={buildTop + receiptBox.h + 48 + buildingBox.h + 40 + (1 - sentIn) * 20}
                     w={sentBox.w}
@@ -308,11 +306,11 @@ export const TestflightAd: React.FC = () => {
 
             <CircleIn t={t} start={T.land} dur={0.78} at={{ x: W / 2, y: L.mid }} w={W} h={H} mask>
               <SceneField name="green" />
-              <Head t={t} cx={W / 2} cy={wide ? 100 : 108} size={wide ? 68 : 52} lines={["Your testers get the build."]} inAt={T.land + 0.14} outAt={T.land + 1.55} dot="#fff" />
-              <Head t={t} cx={W / 2} cy={wide ? 100 : 108} size={wide ? 68 : 52} lines={["It lands in TestFlight."]} inAt={T.land + 1.72} outAt={T.end - 0.08} dot="#fff" />
+              <Head t={t} cx={W / 2} cy={wide ? 92 : 100} size={wide ? 64 : 50} lines={["Your testers get the build."]} inAt={T.land + 0.14} outAt={T.land + 1.55} dot="#fff" />
+              <Head t={t} cx={W / 2} cy={wide ? 92 : 100} size={wide ? 64 : 50} lines={["It lands in TestFlight."]} inAt={T.land + 1.72} outAt={T.end - 0.08} dot="#fff" />
               {t >= T.land && t < T.end + 0.45 ? (
                 <Shot
-                  file={t < T.land + 1.7 ? "asc-processing.png" : "asc-testing.png"}
+                  file={wide ? (t < T.land + 1.7 ? "asc-processing.png" : "asc-testing.png") : t < T.land + 1.7 ? "asc-processingq.png" : "asc-testingq.png"}
                   x={ascX}
                   y={ascY + (1 - landIn) * 36}
                   w={ascBox.w}
