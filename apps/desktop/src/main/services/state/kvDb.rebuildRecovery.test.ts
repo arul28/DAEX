@@ -530,6 +530,11 @@ describe("kvDb storage maintenance", () => {
 
   it("reclaims a fragmented file, activates incremental auto-vacuum, and skips a healthy file", async () => {
     const dbPath = makeDbPath();
+    // Seed a legacy pre-existing database with `auto_vacuum = NONE (0)` before
+    // opening via `openKvDb`, verifying the upgrade path (`0 -> full VACUUM -> 2 -> incremental`).
+    const legacySeed = new DatabaseSync(dbPath);
+    legacySeed.exec("PRAGMA auto_vacuum = NONE; CREATE TABLE legacy_seed(id INTEGER PRIMARY KEY);");
+    legacySeed.close();
     const logs: LogEntry[] = [];
     const db = await openKvDb(dbPath, createLogger(logs));
     closeLater(db);
@@ -610,7 +615,8 @@ describe("kvDb storage maintenance", () => {
       itemsAffected: 0,
       skippedReason: "below_threshold",
     });
-    expect(healthy.get<{ auto_vacuum: number }>("pragma auto_vacuum")?.auto_vacuum).toBe(0);
+    // Brand-new databases start in INCREMENTAL auto-vacuum mode (2) from day 1.
+    expect(healthy.get<{ auto_vacuum: number }>("pragma auto_vacuum")?.auto_vacuum).toBe(2);
     expect(healthy.maintenance?.vacuumIfFragmented(Number.NaN)).toEqual({
       itemsAffected: 0,
       bytesReclaimed: 0,

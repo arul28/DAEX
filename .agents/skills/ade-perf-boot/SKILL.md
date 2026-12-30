@@ -6,9 +6,9 @@ description: Performance patterns discovered for DAEX's cold launch and "main
   apps/desktop/src/main/main.ts, the App shell (apps/desktop/src/renderer/components/app/**),
   project bootstrap services (apps/desktop/src/main/services/projects/**, lanes/**),
   remote runtime services, or anything in the app's pre-tab boot path.
-  Append-only knowledge base populated by ade-autoresearch runs.
+  Append-only knowledge base populated by `/perf-pass` runs.
 metadata:
-  author: ade-autoresearch
+  author: perf-pass
   version: 0.1.0
   status: seed
 ---
@@ -29,7 +29,7 @@ This tab covers the code paths that run before any per-tab UI is mounted, plus t
 - **iOS / phone pairing** — pairing status, auth, etc.
 - **App shell chrome** — sidebar, header, route transitions (the AppShell wrapping all tabs).
 
-Use `ade-autoresearch boot` to run an optimization cycle against this surface.
+Use `/perf-pass` to run an optimization cycle against this surface.
 
 ## Scenarios this tab is benchmarked against
 
@@ -50,10 +50,10 @@ node scripts/run-perf-scenario.mjs boot.idle-welcome run-id --no-project
 
 ## Patterns
 
-_No patterns recorded yet — populated by the first `ade-autoresearch boot` run._
+_No patterns recorded yet — populated by `/perf-pass` runs._
 
 <!--
-Template for new entries (the autoresearch skill appends these — don't edit by hand):
+Template for new entries (append during `/perf-pass` runs):
 
 ### Pattern: <one-line name>
 - **Why it helped**: <bottleneck + metric delta>
