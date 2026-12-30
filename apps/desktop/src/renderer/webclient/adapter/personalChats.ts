@@ -105,7 +105,7 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
   const dropOldReads = (payloads: readonly unknown[]) => {
     const changed = payloads.some((payload) => {
       const event = (payload as Partial<SyncChatEventPayload> | null)?.event;
-      return event?.type === "session_meta_updated" && event.reasoningEffort !== undefined;
+      return event?.type === "session_meta_updated" && (event.reasoningEffort !== undefined || event.openCodeRecovery !== undefined);
     });
     if (changed) commands.invalidateCache(["personalChats.getSummary", "personalChats.list"]);
   };

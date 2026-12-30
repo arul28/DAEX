@@ -157,4 +157,155 @@ struct ProviderAccountsPreviewHost: View {
     }
   }
 }
+
+private func openCodePreviewLogin(_ id: String, _ provider: String, _ label: String, active: Bool = false) -> [String: Any] {
+  ["id": id, "providerId": provider, "label": label, "kind": "subscription", "active": active]
+}
+
+/// A computer's OpenCode accounts, kept in memory. It answers the commands of
+/// the real section and sheet. It has no network, and it returns no link that opens.
+@MainActor
+private final class OpenCodeAccountsPreviewMachine: ProviderAccountsHost {
+  let supportsProviderAccounts = true
+  let canChangeProviderAccounts = true
+  let providerAccountsConnected = true
+  func supportsProviderAccountsAction(_ action: String) -> Bool { true }
+
+  private var accounts: [[String: Any]] = [
+    openCodePreviewLogin("work", "openai", "Work", active: true),
+    openCodePreviewLogin("personal", "openai", "Personal"),
+    openCodePreviewLogin("long", "openai", "alexandra.montgomery-fitzgerald+openai-research@northwind-industries.example"),
+    openCodePreviewLogin("copilot-work", "github-copilot", "Work", active: true),
+    openCodePreviewLogin("copilot-personal", "github-copilot", "Personal"),
+  ]
+  private let blockers: [[String: Any]] = [
+    ["providerId": "github-copilot", "kind": "chat", "sessionId": "preview-chat", "label": "Fix the checkout total"],
+    ["providerId": "github-copilot", "kind": "cli", "sessionId": "preview-terminal", "label": "OpenCode CLI"],
+  ]
+  /// Status reads of each open sign-in.
+  private var polls: [String: Int] = [:]
+
+  private static let methods: [String: Any] = [
+    "openai": [
+      ["type": "oauth", "label": "ChatGPT Pro/Plus (headless)"],
+      // Shown dimmed: a phone can't finish it.
+      ["type": "oauth", "label": "ChatGPT Pro/Plus (browser)"],
+    ],
+    "xai": [["type": "oauth", "label": "xAI Grok OAuth (device code)"]],
+    "github-copilot": [["type": "oauth", "label": "Login with GitHub Copilot"]],
+    // Can be chosen, and then fails: its page comes back to the computer.
+    "acme-gateway": [["type": "oauth", "label": "Login with Acme Gateway"]],
+    "google-vertex": [[
+      "type": "cloud", "label": "Google Cloud login", "methodId": "google-adc",
+      "prompts": [
+        [
+          "type": "select", "key": "project", "message": "Google Cloud project",
+          "options": [["label": "acme-ml-prod", "value": "acme-ml-prod"], ["label": "acme-vision", "value": "acme-vision"]],
+        ],
+        ["type": "text", "key": "location", "message": "Location", "defaultValue": "global", "required": true],
+      ] as [[String: Any]],
+    ] as [String: Any]],
+  ]
+
+  func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
+    try await Task.sleep(nanoseconds: 300_000_000)
+    return answer(action, args)
+  }
+
+  private func answer(_ action: String, _ args: [String: Any]) -> [String: Any] {
+    let provider = args["providerId"] as? String ?? ""
+    let index = accounts.firstIndex { $0["id"] as? String == args["id"] as? String }
+    let held = blockers.filter { $0["providerId"] as? String == provider }
+    switch action {
+    case "ai.opencodeAccounts":
+      // The account in use is first, as OpenCode sends it.
+      let inUse = accounts.filter { $0["active"] as? Bool == true }
+      let others = accounts.filter { $0["active"] as? Bool != true }
+      return ["accounts": inUse + others, "blockers": blockers]
+    case "ai.opencodeAuthMethods":
+      return ["methods": Self.methods]
+    case "ai.getStatus":
+      return ["opencodeProviders": [["id": "google-vertex", "name": "Google Vertex AI"]]]
+    case "ai.opencodeAccountActivate":
+      guard let index else { break }
+      activate(index)
+      return ["ok": true]
+    case "ai.opencodeAccountRename":
+      guard let index, let label = args["label"] as? String else { break }
+      accounts[index]["label"] = label
+      return ["ok": true]
+    case "ai.opencodeAccountRemove":
+      guard let index else { break }
+      accounts.remove(at: index)
+      return ["ok": true]
+    case "ai.opencodeCloudConnect":
+      add(provider, label: args["label"] as? String ?? "", cloud: [
+        "methodId": "google-adc", "details": args["inputs"] as? [String: String] ?? [:], "readiness": ["state": "ready"],
+      ])
+      return ["ok": true]
+    case "ai.opencodeOAuthStart":
+      if !held.isEmpty { return ["url": "", "blockers": held] }
+      if provider == "acme-gateway" {
+        return ["url": "https://gateway.example/authorize?redirect_uri=http://localhost:1455/callback"]
+      }
+      polls[provider] = 0
+      return ["url": "", "instructions": "Enter code: WDJB-MJHT"]
+    case "ai.opencodeOAuthStatus":
+      guard let count = polls[provider] else { return ["state": "cancelled"] }
+      polls[provider] = count + 1
+      // About ten seconds, so there is time to look at the code or to cancel.
+      if count < 4 { return ["state": "pending"] }
+      polls[provider] = nil
+      add(provider, label: "oauth", cloud: nil)
+      return ["state": "connected"]
+    case "ai.opencodeOAuthCancel":
+      polls[provider] = nil
+      return ["ok": true]
+    default: break
+    }
+    return ["ok": false, "error": "The preview has no answer for this."]
+  }
+
+  private func add(_ provider: String, label: String, cloud: [String: Any]?) {
+    var account = openCodePreviewLogin(UUID().uuidString, provider, label)
+    account["cloud"] = cloud
+    accounts.append(account)
+    activate(accounts.count - 1)
+  }
+
+  private func activate(_ index: Int) {
+    let provider = accounts[index]["providerId"] as? String
+    for other in accounts.indices where accounts[other]["providerId"] as? String == provider {
+      accounts[other]["active"] = other == index
+    }
+  }
+}
+
+/// `-adePreviewScreen opencode-accounts` (+ `-adePreviewCloud`): the real OpenCode
+/// accounts and sign-in sheet of one computer, over a computer kept in memory.
+struct OpenCodeAccountsPreviewHost: View {
+  private let isCloud = ProcessInfo.processInfo.arguments.contains("-adePreviewCloud")
+  @State private var machine = OpenCodeAccountsPreviewMachine()
+  @State private var route: OpenCodeSignInRoute?
+
+  var body: some View {
+    NavigationStack {
+      ADESettingsPage(title: "OpenCode", showsBarTitle: false) {
+        Group {
+          OpenCodePageHeader()
+          OpenCodeComputerSection(
+            syncService: WorkPreviewData.syncService,
+            machineName: isCloud ? "checkout-redesign" : "Mac Studio",
+            host: machine,
+            isCloudComputer: isCloud,
+            route: $route,
+            onChanged: {}
+          )
+        }
+        .tint(SettingsProviderBrand.of("opencode").accent)
+      }
+    }
+    .sheet(item: $route) { OpenCodeSignInSheet(route: $0, syncService: WorkPreviewData.syncService) }
+  }
+}
 #endif

@@ -10,6 +10,8 @@ import type * as OnDemand from "../../../../../ade-cli/src/services/tools/onDema
 import type * as OffThreadSpawn from "../shared/offThreadSpawn";
 import type * as BinaryManager from "./openCodeBinaryManager";
 import { loadNodeSqlite } from "../projects/readOnlySqlite";
+import { createModelRegistryStore } from "../router/modelRegistryStore";
+import { attachOpenCodePlanRegistry, assertOpenCodePlanModel, resolveOpenCodeLaunchBinding } from "./openCodeLaunchBinding";
 import { resolveAdeOpenCodeIsolationPaths } from "../../../shared/opencodeDataHome";
 import { connectSentry, wasReportedToSentry, type SentryApi } from "../../../shared/sentry/capture";
 import { windowsPowerShellCommand } from "../shared/processExecution";
@@ -18,13 +20,19 @@ import {
   acquireOpenCodeServer,
   classifyOpenCodeLaunchFailure,
   OpenCodeLaunchError,
+  type OpenCodeServerLease,
   renderOpenCodeDiagnostic,
 } from "./openCodeServer";
 import {
   recoverManagedOpenCodeOrphans,
   writeManagedServerRecord,
 } from "./openCodeServerOrphans";
-import { applyOpenCodeSessionMode } from "./openCodeSession";
+import {
+  applyOpenCodeSessionMode,
+  OpenCodeResumeUnavailableError,
+  OpenCodeSessionInPersonalStoreError,
+  startOpenCodeChatSession,
+} from "./openCodeSession";
 import { buildOpenCodeConfig, openCodeProfileFor, openCodeSessionRulesFor, type OpenCodePermissionRule } from "./openCodeConfig";
 
 const spawnSyncMock = vi.hoisted(() => vi.fn());
@@ -469,6 +477,98 @@ describe("OpenCode server profiles and idle window", () => {
 });
 
 describe("OpenCode Console configuration", () => {
+  const registryTime = Date.UTC(2026, 2, 2);
+  const snapshot = {
+    schemaVersion: 1, generatedAt: new Date(registryTime).toISOString(), agents: [], models: [], prices: {},
+    listings: { opencode: { paid: {} }, "opencode-go": { paid: {} } },
+  };
+
+  it("requires a successful registry refresh before reusing an expired paid listing", async () => {
+    let now = registryTime;
+    const fetchSnapshot = vi.fn()
+      .mockResolvedValueOnce({ status: "ok", snapshot, etag: "v1" })
+      .mockResolvedValueOnce({ status: "error", message: "upstream failure" })
+      .mockResolvedValueOnce({ status: "not_modified" });
+    const store = createModelRegistryStore({ dir: adeHome, fetchSnapshot, nowMs: () => now });
+    const detach = attachOpenCodePlanRegistry(store);
+    try {
+      await assertOpenCodePlanModel("opencode", "paid");
+      await assertOpenCodePlanModel("opencode-go", "paid");
+      expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+      now += 12 * 3_600_000;
+      await expect(assertOpenCodePlanModel("opencode", "paid")).rejects.toThrow("check the OpenCode plan");
+      expect(store.getSnapshot()?.listings?.opencode).toHaveProperty("paid");
+      await expect(assertOpenCodePlanModel("opencode-go", "paid")).rejects.toThrow("check the OpenCode plan");
+      await expect(resolveOpenCodeLaunchBinding({
+        model: { providerID: "opencode", id: "big-pickle" }, pin: {}, sessionId: "zen-free", forNewSession: true,
+      })).resolves.toEqual({ opencode: { settings: { apiKey: "public" } } });
+      expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+      now += 9_999;
+      await expect(assertOpenCodePlanModel("opencode", "paid")).rejects.toThrow("check the OpenCode plan");
+      now += 1;
+      await store.refresh();
+      expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+      await Promise.all([assertOpenCodePlanModel("opencode", "paid"), assertOpenCodePlanModel("opencode-go", "paid")]);
+      expect(fetchSnapshot).toHaveBeenCalledTimes(3);
+      expect(fetchSnapshot).toHaveBeenLastCalledWith("v1");
+    } finally {
+      detach();
+    }
+  });
+
+  it("retries a failed forced plan check on a fresh snapshot and throttles only confirmed misses", async () => {
+    let now = registryTime;
+    const fetchSnapshot = vi.fn()
+      .mockResolvedValueOnce({ status: "ok", snapshot, etag: "v1" })
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ status: "not_modified" })
+      .mockResolvedValueOnce({
+        status: "ok", etag: "v2", snapshot: { ...snapshot, listings: { opencode: { paid: {}, added: {} } } },
+      })
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ status: "not_modified" });
+    const store = createModelRegistryStore({ dir: adeHome, fetchSnapshot, nowMs: () => now });
+    const detach = attachOpenCodePlanRegistry(store);
+    try {
+      await assertOpenCodePlanModel("opencode", "paid");
+      await Promise.all([
+        expect(assertOpenCodePlanModel("opencode", "added")).rejects.toThrow("check the OpenCode plan"),
+        expect(assertOpenCodePlanModel("opencode", "paid")).rejects.toThrow("check the OpenCode plan"),
+      ]);
+      now += 9_999;
+      await expect(assertOpenCodePlanModel("opencode", "another")).rejects.toThrow("check the OpenCode plan");
+      await expect(assertOpenCodePlanModel("opencode", "paid")).rejects.toThrow("check the OpenCode plan");
+      expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+      now += 1;
+      await assertOpenCodePlanModel("opencode", "paid");
+      expect(fetchSnapshot).toHaveBeenCalledTimes(3);
+      await assertOpenCodePlanModel("opencode", "added");
+      await expect(assertOpenCodePlanModel("opencode", "missing")).rejects.toThrow("check the OpenCode plan");
+      now += 10_000;
+      await expect(assertOpenCodePlanModel("opencode", "missing")).rejects.toThrow("unavailable");
+      await expect(assertOpenCodePlanModel("opencode-go", "another")).rejects.toThrow("unavailable");
+      expect(fetchSnapshot).toHaveBeenCalledTimes(6);
+      expect(fetchSnapshot).toHaveBeenLastCalledWith("v2");
+    } finally {
+      detach();
+    }
+  });
+
+  it.each(["invalid", "2026-02-30T00:00:00.000Z", "2099-01-01T00:00:00.000Z", 123])(
+    "requires revalidation of a paid listing with corrupt fetchedAt %j", async (fetchedAt) => {
+      fs.writeFileSync(path.join(adeHome, "registry.json"), JSON.stringify({ fetchedAt, snapshot, etag: "v1" }));
+      const fetchSnapshot = vi.fn().mockResolvedValue({ status: "error", message: "offline" });
+      const store = createModelRegistryStore({ dir: adeHome, fetchSnapshot, nowMs: () => registryTime });
+      const detach = attachOpenCodePlanRegistry(store);
+      try {
+        await expect(assertOpenCodePlanModel("opencode", "paid")).rejects.toThrow("check the OpenCode plan");
+        expect(fetchSnapshot).toHaveBeenCalledWith("v1");
+      } finally {
+        detach();
+      }
+    },
+  );
+
   it("excludes every spelling of the selected native account after merging providers", () => {
     const config = buildOpenCodeConfig({
       isolated: true,
@@ -510,6 +610,91 @@ describe("OpenCode Console configuration", () => {
       other: { settings: { apiKey: "unrelated" } },
       ...presetProviders,
     });
+  });
+});
+
+describe("OpenCode chat recovery", () => {
+  const args = {
+    config: { projectConfig: {} },
+    directory: "/workspace",
+    sessionId: "saved",
+    agent: "ade-plan",
+    model: { providerID: "opencode", id: "chosen" },
+    permissions: openCodeSessionRulesFor("plan"),
+    instructions: "Context",
+    environment: { TEST: "1" },
+    stopServerOnClose: true,
+  } satisfies Parameters<typeof startOpenCodeChatSession>[0];
+  const missing = { _tag: "SessionNotFoundError", sessionID: args.sessionId };
+
+  async function recoveryServer() {
+    const session = {
+      get: vi.fn().mockResolvedValue({ id: args.sessionId, agent: "ade-edit", metadata: { adeSurface: "chat" } }),
+      create: vi.fn().mockResolvedValue({ id: "fresh" }),
+      switchAgent: vi.fn(), switchModel: vi.fn(), update: vi.fn(), environment: vi.fn(),
+    };
+    const put = vi.fn();
+    const config = { get: vi.fn() };
+    const client = { session, config, experimental: { session: { instructions: { entry: { put } } } } };
+    const release = vi.fn();
+    const acquire = vi.spyOn(await import("./openCodeServer"), "acquireOpenCodeServer")
+      .mockResolvedValue({ client, release } as unknown as OpenCodeServerLease);
+    vi.spyOn(await import("./openCodeConfig"), "buildOpenCodeConfig").mockReturnValue({});
+    const personalStore = vi.spyOn(await import("./openCodeCredentials"), "readOpenCodeDb").mockReturnValue(false);
+    return { session, config, put, release, acquire, personalStore };
+  }
+
+  it("requires the original session for recovery and preserves the ordinary missing-session fallback", async () => {
+    const { session, release, acquire, personalStore } = await recoveryServer();
+    const strict = { ...args, requireExistingSession: true };
+    for (const sessionId of [undefined, null, "  "]) {
+      await expect(startOpenCodeChatSession({ ...strict, sessionId })).rejects.toBeInstanceOf(OpenCodeResumeUnavailableError);
+    }
+    expect(acquire).not.toHaveBeenCalled();
+    session.get.mockRejectedValue(missing);
+    await expect(startOpenCodeChatSession(strict)).rejects.toBeInstanceOf(OpenCodeResumeUnavailableError);
+    expect(release).toHaveBeenCalledWith({ stopIfUnused: true });
+    personalStore.mockReturnValueOnce(true);
+    await expect(startOpenCodeChatSession(strict)).rejects.toBeInstanceOf(OpenCodeSessionInPersonalStoreError);
+    expect(session.create).not.toHaveBeenCalled();
+
+    const fresh = await startOpenCodeChatSession(args);
+    expect(fresh).toMatchObject({ resumed: false, sessionId: "fresh" });
+    expect(session.create).toHaveBeenCalledWith(expect.objectContaining({
+      agent: args.agent, model: args.model, permissions: args.permissions,
+    }));
+    fresh.close();
+  });
+
+  it.each([true, false])("retries lookup and setup failures on the same thread (strict %s)", async (requireExistingSession) => {
+    const { session, config, put, release, personalStore } = await recoveryServer();
+    const request = { ...args, requireExistingSession };
+    for (const error of [
+      new Error("transport"), { _tag: "UnauthorizedError" }, { _tag: "LocationNotFoundError" }, { ...missing, sessionID: "other" },
+    ]) {
+      session.get.mockRejectedValueOnce(error);
+      await expect(startOpenCodeChatSession(request)).rejects.toBe(error);
+    }
+    session.get.mockResolvedValueOnce({ id: "other" });
+    await expect(startOpenCodeChatSession(request)).rejects.toThrow();
+    expect(session.update).not.toHaveBeenCalled();
+    session.get.mockResolvedValueOnce({ id: args.sessionId });
+    session.update.mockRejectedValueOnce(missing);
+    await expect(startOpenCodeChatSession(request)).rejects.toBe(missing);
+    config.get.mockRejectedValueOnce(missing);
+    await expect(startOpenCodeChatSession({ ...request, agent: null })).rejects.toBe(missing);
+    for (const operation of [session.switchAgent, session.switchModel, session.update, put, session.environment]) {
+      operation.mockRejectedValueOnce(missing);
+      await expect(startOpenCodeChatSession(request)).rejects.toBe(missing);
+    }
+    expect(personalStore).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(session.get.mock.calls.length);
+    const resumed = await startOpenCodeChatSession(request);
+    expect(resumed).toMatchObject({ resumed: true, sessionId: args.sessionId });
+    expect(session.switchModel).toHaveBeenCalledWith({ sessionID: args.sessionId, model: args.model });
+    expect(session.update).toHaveBeenCalledWith({ sessionID: args.sessionId, permissions: args.permissions });
+    expect(session.create).not.toHaveBeenCalled();
+    resumed.close();
   });
 });
 

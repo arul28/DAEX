@@ -433,6 +433,8 @@ struct ADESettingsRow<Control: View>: View {
   var sizesControlFirst = true
   /// 32 where the row shares a card with account rows, so their text lines up.
   var symbolSize: CGFloat = 28
+  /// Account names can differ only at the end. Allow those rows to wrap in full.
+  var titleLineLimit: Int? = 2
   /// Nil lets a hint that must be read in full wrap as far as it needs.
   var hintLineLimit: Int? = 3
   @ViewBuilder var control: () -> Control
@@ -446,7 +448,8 @@ struct ADESettingsRow<Control: View>: View {
         Text(title)
           .font(.system(size: 15))
           .foregroundStyle(titleColor)
-          .lineLimit(2)
+          .lineLimit(titleLineLimit)
+          .fixedSize(horizontal: false, vertical: titleLineLimit == nil)
         if let hint, !hint.isEmpty {
           Text(hint)
             .font(.system(size: 12.5))

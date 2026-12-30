@@ -1504,6 +1504,8 @@ export type SyncRosterChat = {
   /** That side chat is answering now. Omitted otherwise. */
   sideChatAnswering?: boolean | null;
   title?: string | null;
+  openCodeRecovery?: import("./chat").OpenCodeRecovery;
+  inheritedUnattended?: true;
   provider?: string | null;
   model?: string | null;
   toolType?: string | null; // distinguishes chat vs CLI rows

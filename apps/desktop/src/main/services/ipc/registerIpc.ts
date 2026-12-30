@@ -10698,6 +10698,7 @@ export function registerIpc({
   handle(IPC.agentChatUpdateSession, async (_event, arg: AgentChatUpdateSessionArgs) => {
     const { agentChatService } = ensureAgentChatContext();
     const args = withoutRendererRuntimeActor(arg);
+    if (args.openCodeReconnect !== undefined) return await agentChatService.updateSession(args);
     return await agentChatService.updateAgentCliSession(args) ?? await agentChatService.updateSession(args);
   });
 

@@ -244,7 +244,7 @@ import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
 import { applyBrowserMockAntigravitySignIn } from "./browserMockAntigravitySignIn";
 import { applyBrowserMockConnectCard } from "./browserMockConnectCard";
-import { applyBrowserMockOpenCodeSignIn } from "./browserMockOpenCodeSignIn";
+import { applyBrowserMockOpenCodeRecovery, applyBrowserMockOpenCodeSignIn, browserMockOpenCodeRecoveryEvents } from "./browserMockOpenCodeSignIn";
 import { applyBrowserMockTrackers } from "./browserMockTrackers";
 import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
 import { installBrowserMockScoutTexts } from "./browserMockScoutTexts";
@@ -5700,6 +5700,7 @@ function getMockChatTranscriptEvents(sessionId: string): any[] {
     ...browserMockAppStoreCardEvents(sessionId),
     ...browserMockCodexStallEvents(sessionId),
     ...browserMockResetNoticeEvents(sessionId),
+    ...browserMockOpenCodeRecoveryEvents(sessionId),
     ...browserMockSponsoredTurnEvents(sessionId),
     ...browserMockCtoSpawnEvents(sessionId, BROWSER_MOCK_CTO_SPAWNS),
     ...browserMockScoutChatPolishEvents(sessionId, BROWSER_MOCK_SCOUT_CHAT_POLISH),
@@ -6484,6 +6485,7 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
     instanceId: session.resumeMetadata?.instanceId ?? undefined,
     presetId: session.resumeMetadata?.presetId ?? undefined,
     credentialId: session.resumeMetadata?.credentialId ?? undefined,
+    openCodeRecovery: session.resumeMetadata?.openCodeRecovery ?? undefined,
     cursorModeSnapshot: session.resumeMetadata?.cursorModeSnapshot ?? undefined,
     cursorModeId: session.resumeMetadata?.cursorModeId ?? null,
     cursorConfigValues: session.resumeMetadata?.cursorConfigValues ?? null,
@@ -15423,6 +15425,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockProviderLogins(w.ade); // `?mockSignIns=`: ADE Cloud sign-ins
   applyBrowserMockComputerSignIns(w.ade); // `?mockWhere=`: sign-ins on each computer
   applyBrowserMockOpenCodeSignIn(w.ade); // `?mockOpenCode=1`: the providers inside OpenCode and their sign-ins
+  applyBrowserMockOpenCodeRecovery(w.ade, MOCK_SESSIONS); // `&mockOpenCodeRecovery=`: a chat that needs an OpenCode key
   applyBrowserMockConnectCard(w.ade); // `?mockConnect=`: how connecting from the chat card goes
   applyBrowserMockAntigravitySignIn(w.ade); // `?mockAntigravitySignIn=`: the Antigravity sign-in states
   applyBrowserMockTrackers(w.ade); // `?mockTracker=`: states of the Linear and Jira pages

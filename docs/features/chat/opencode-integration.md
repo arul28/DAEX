@@ -37,6 +37,11 @@ tagged source and published packages.
   A [saved connection can refresh at startup](https://github.com/anomalyco/opencode/blob/v2.7.0/packages/core/src/plugin/provider/opencode.ts#L239-L250)
   and take precedence over that key. The runtime must keep legacy Console
   credentials out of the server's active store before launch.
+- **Paid chats keep their history.** A native Zen or Go chat without a valid
+  payer stays readable. The host blocks sends until the user confirms a
+  Console key for the saved model and plan. Reconnect checks the original
+  session without prompting the model. A missing session requires a separate
+  fork decision. A failed lookup can be retried. Neither action sends a turn.
 - **Subagents wait for background work before reporting.** A shell marked
   `persistent: true` can keep running. Compaction keeps track of children
   and active jobs. The client events DAEX uses are unchanged.
@@ -151,6 +156,7 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 | `apps/desktop/src/main/services/opencode/openCodeAuthService.ts`, `openCodeInventory.ts` | Provider login via 2.0 integrations; model list with a disk cache. |
 | `apps/desktop/src/main/services/opencode/openCodeAccounts.ts`, `openCodeCredentials.ts`, `openCodeCloudReadiness.ts` | Local accounts, redacted credential summaries and profile readiness on the selected computer. |
 | `apps/desktop/src/main/services/opencode/openCodeAccountGuard.ts`, `openCodeLaunchBinding.ts` | Block conflicting account changes and check the active account or selected Console key at launch. |
+| `apps/desktop/src/main/services/opencode/openCodeChatRecovery.ts` | Derive the recovery state of a paid chat and validate the model, action and previous key revision on reconnect or fork. |
 | `apps/desktop/src/renderer/components/settings/OpenCodeProviderDetailModal.tsx`, `providers/opencode/` | Plans, Console key status, provider accounts and sign-in methods on desktop and web. |
 | `apps/ios/ADE/Views/Settings/SettingsOpenCodeAccounts.swift` | Plans and per-computer accounts on iPhone. |
 

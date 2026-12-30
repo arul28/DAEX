@@ -41,7 +41,7 @@ export type ConsoleKeyState = Record<OpenCodeHouseProviderId, ConsoleKeyUse> & {
 };
 
 /** The two fields of a Console key that a list from an older server lacks. */
-type ConsoleKeyRow = Pick<ApiConnection, "id" | "models" | "where"> & { openCodeConsole?: true; harnesses?: readonly string[] };
+export type ConsoleKeyRow = Pick<ApiConnection, "id" | "name" | "models" | "where" | "keyTail" | "revision"> & { openCodeConsole?: true; harnesses?: readonly string[] };
 
 const isConsoleKey = (row: ConsoleKeyRow) =>
   row.openCodeConsole === true && row.harnesses?.length === 1 && row.harnesses[0] === "opencode";
@@ -56,7 +56,7 @@ function paidService(modelId: string): OpenCodeHouseProviderId | null {
 }
 
 /** The connections that are off for new chats, for each computer and harness. */
-type OffTarget = { machineKey: string; harness: string; disabled: readonly string[] };
+export type OffTarget = { machineKey: string; harness: string; disabled: readonly string[] };
 
 /** Null for an answer that does not say: an older server or app has no preferences. */
 function offTargets(result: unknown): OffTarget[] | null {
@@ -121,6 +121,36 @@ async function load(): Promise<void> {
     off: offTargets(preferences),
     settled: true,
   });
+}
+
+export type ConsoleKeyList = { keys: readonly ConsoleKeyRow[]; off: readonly OffTarget[] };
+
+/**
+ * The account's Console keys as they are now, for a choice that decides who
+ * pays. Null when any part could not be read: an old list is no base for it.
+ */
+export async function readConsoleKeys(): Promise<ConsoleKeyList | null> {
+  const stamp = accountReadStamp();
+  const [list, preferences] = await Promise.all([readConnections({ action: "list" }), readConnections(PREFERENCES)]);
+  const off = offTargets(preferences);
+  if (!isAccountReadCurrent(stamp) || !Array.isArray(list?.connections) || !off) return null;
+  return { keys: (list.connections as ConsoleKeyRow[]).filter(isConsoleKey), off };
+}
+
+/** The keys that can pay for one exact model in a new choice on one computer, or why there are none. */
+export function consoleKeysForModel({ keys, off }: ConsoleKeyList, machine: WhereMachineOption, modelId: string): {
+  usable: ConsoleKeyRow[];
+  empty: "none" | "elsewhere" | "no-model" | "off" | null;
+} {
+  const here = keys.filter((key) => key.revision
+    && whereAllowsMachine(key.where, machine.key, machine.key === DAEX_CLOUD_WHERE_KEY, machine.keptSeparate));
+  const useful = here.filter((key) => key.models.includes(modelId));
+  const disabled = off.find((row) => row.machineKey === machine.key && row.harness === "opencode")?.disabled ?? [];
+  const usable = useful.filter((key) => !disabled.includes(`api:${key.id}`));
+  return {
+    usable,
+    empty: usable.length ? null : !keys.length ? "none" : !here.length ? "elsewhere" : !useful.length ? "no-model" : "off",
+  };
 }
 
 /**

@@ -31,6 +31,17 @@
  * `&mockOpenCodeWeb=1`: a provider opens as DAEX Web draws it. The page around
  * it stays the desktop's.
  *
+ * `&mockOpenCodeRecovery=reconnect|fork|rejected`: the chat `mock-session-codex-1`
+ * runs a paid Zen model on OpenCode, and it needs a key, a fork, or another key
+ * than the refused one. Open it with
+ * `/work?laneId=lane-auth&sessionId=mock-session-codex-1&mockOpenCode=1&mockOpenCodeRecovery=reconnect`.
+ *  - `&mockOpenCodeConsole=` says which keys it has: `=many` for three keys that
+ *    work, none for "Connect OpenCode", `=off`, `=error`, and `=1` for one key.
+ *  - `&mockOpenCodeRecoveryPlan=go`: the chat is on OpenCode Go (use `=ready` or `=many`).
+ *  - `&mockOpenCodeReconnect=fork|stale|replaced|slow`: the computer has no
+ *    session to reconnect, the plan has no such model, the key was replaced
+ *    after the list showed, or the answer takes eight seconds.
+ *
  * The DAEX Cloud tab with one awake computer and two that sleep:
  * `/settings?tab=agents&on=cloud&mockOpenCode=1&mockOpenCodeAccounts=many&mockOpenCodeConsole=1&mockSignIns=on&mockWhere=1&mockCloud=plus#ai-provider-opencode`
  * Add `&mockOpenCodeBlocked=1` for running sessions. Every computer in the
@@ -42,6 +53,7 @@ import type {
   OpenCodeOAuthStatusEvent,
   OpenCodeProviderAuthMethod,
 } from "../shared/types/config";
+import type { OpenCodeReconnect, OpenCodeRecovery } from "../shared/types/chat";
 import { DAEX_CLOUD_WHERE_KEY } from "../shared/whereScope";
 
 const INITIAL_SEARCH = typeof window === "undefined" ? "" : window.location.search;
@@ -231,6 +243,12 @@ const CONSOLE_KEY = {
   harnesses: ["opencode"], openCodeConsole: true,
 };
 
+const MANY_KEYS = [
+  { ...CONSOLE_KEY, name: "Personal" },
+  { ...CONSOLE_KEY, id: "6c2f0c7e-3a54-4c1b-9d0e-2f6a8c4d7e20", name: "Northwind team (billing: platform-engineering)", keyTail: "a93F" },
+  { ...CONSOLE_KEY, id: "7d3f0c7e-3a54-4c1b-9d0e-2f6a8c4d7e21", name: "Client: Umbrella", keyTail: "77Qx" },
+].map((row) => ({ ...row, models: [...row.models, "opencode/opencode-go/glm-5"] }));
+
 /** A sign-in that shows a code instead of coming back to this computer. */
 function showsCode(providerId: string, label: string): boolean {
   return /\bdevice\b/iu.test(label) || ["xai", "github-copilot"].includes(providerId);
@@ -259,13 +277,20 @@ export function applyBrowserMockOpenCodeSignIn(ade: any): void {
   const consoleMode = param("mockOpenCodeConsole");
   if (consoleMode !== null || param("mockApiConnections") === null) {
     const row = consoleMode === "ready" ? { ...CONSOLE_KEY, models: [...CONSOLE_KEY.models, "opencode/opencode-go/glm-5"] } : CONSOLE_KEY;
+    const replaced = param("mockOpenCodeReconnect") === "replaced";
+    let lists = 0;
     const accountCall = ade.adeCloud?.accountCall;
     ade.adeCloud = {
       ...ade.adeCloud,
       accountCall: async (call: { call: string; operation?: { action: string } }) => {
         const action = call.call === "apiConnections" ? call.operation?.action : null;
         if (action === "list" && consoleMode === "error") return { ok: false, error: "The account can't be reached." };
-        if (action === "list") return { ok: true, result: { connections: consoleMode === null ? [] : [row] } };
+        if (action === "list") {
+          lists += 1;
+          const rows = consoleMode === null ? [] : consoleMode === "many" ? MANY_KEYS : [row];
+          const revision = replaced && lists > 1 ? "2026-12-30T00:00:00.000Z" : CONSOLE_KEY.revision;
+          return { ok: true, result: { connections: rows.map((entry) => ({ ...entry, revision })) } };
+        }
         if (action !== "preferences") return accountCall?.(call);
         if (consoleMode === "unchecked") throw new Error("Unknown API connection request.");
         const computers = consoleMode === "off" ? (await ade.account?.listMachines?.())?.machines ?? [] : [];
@@ -439,5 +464,81 @@ export function applyBrowserMockOpenCodeSignIn(ade: any): void {
       });
       return { ok: true, accountId: id };
     },
+  };
+}
+
+const RECOVERY_CHAT = "mock-session-codex-1";
+const RECOVERY_FORK = "mock-opencode-fork";
+const recoveryMode = () => (param("mockOpenCode") === null ? null : param("mockOpenCodeRecovery"));
+
+/** The chat's saved turns, with the one OpenCode refused for `mockOpenCodeRecovery=rejected`.
+ *  Its fork has the same turns, marked as the computer marks the ones it copies. */
+export function browserMockOpenCodeRecoveryEvents(sessionId: string): any[] {
+  const fork = sessionId === RECOVERY_FORK;
+  if ((sessionId !== RECOVERY_CHAT && !fork) || recoveryMode() === null) return [];
+  const turnId = "mock-opencode-turn";
+  const events: Array<Record<string, unknown>> = [
+    { type: "user_message", text: "Add a retry to the import job, and keep the log short.", turnId },
+    { type: "text", itemId: "mock-opencode-text", text: "The import job now retries three times with a pause between them. Each retry writes one log line.", turnId },
+    { type: "done", turnId, status: "completed" },
+  ];
+  if (recoveryMode() === "rejected") {
+    events.push(
+      { type: "user_message", text: "Now add a test for it.", turnId: `${turnId}-2` },
+      { type: "error", message: "Invalid API key.", errorInfo: { category: "auth", provider: "opencode", credentialFailure: true }, turnId: `${turnId}-2` },
+      { type: "done", turnId: `${turnId}-2`, status: "failed" },
+    );
+  }
+  return events.map((event, index) => ({
+    sessionId, timestamp: new Date(RECOVERY_START + index * 20_000).toISOString(), sequence: 991_500 + index, event,
+    ...(fork ? { provenance: { providerOrigin: "handoff_fork", sourceSessionId: RECOVERY_CHAT, replayFork: true } } : {}),
+  }));
+}
+const RECOVERY_START = Date.now() - 10 * 60_000;
+
+export function applyBrowserMockOpenCodeRecovery(ade: any, sessions: any[]): void {
+  const mode = recoveryMode();
+  const chat = sessions.find((row) => row.id === RECOVERY_CHAT);
+  if (mode === null || !chat) return;
+  const go = param("mockOpenCodeRecoveryPlan") === "go";
+  const modelId = go ? "opencode/opencode-go/glm-5" : "opencode/opencode/claude-sonnet-4-5";
+  const recovery: OpenCodeRecovery = {
+    state: mode === "rejected" ? "connected" : mode === "fork" ? "fork" : "reconnect",
+    source: go ? "opencode-go" : "opencode",
+    modelId,
+    ...(mode === "rejected" ? { selectionId: `api:${CONSOLE_KEY.id}`, keyVersion: CONSOLE_KEY.revision } : {}),
+  };
+  Object.assign(chat, {
+    toolType: "opencode-chat", title: "Import job retries", goal: "Import job retries",
+    resumeMetadata: { ...chat.resumeMetadata, provider: "opencode", model: modelId, modelId, openCodeRecovery: recovery },
+  });
+  const answer = param("mockOpenCodeReconnect");
+  const { updateSession, handoff } = ade.agentChat;
+  const connected = ({ openCodeSelection: choice }: OpenCodeReconnect): OpenCodeRecovery =>
+    ({
+      state: "connected", source: recovery.source, modelId, selectionId: choice.id, keyVersion: choice.keyVersion,
+      reconnectedAt: new Date().toISOString(),
+    });
+  const wait = () => new Promise<void>((resolve) => { window.setTimeout(resolve, answer === "slow" ? 8_000 : 900); });
+  ade.agentChat.updateSession = async (args: { sessionId: string; openCodeReconnect?: OpenCodeReconnect }, pin: unknown) => {
+    if (!args.openCodeReconnect) return updateSession(args, pin);
+    await wait();
+    if (answer === "stale") throw new Error("This model is unavailable on the selected OpenCode plan. Refresh models and choose again.");
+    const openCodeRecovery = answer === "fork" ? { ...recovery, state: "fork" as const } : connected(args.openCodeReconnect);
+    chat.resumeMetadata = { ...chat.resumeMetadata, openCodeRecovery };
+    return { id: args.sessionId, laneId: chat.laneId, provider: "opencode", model: modelId, modelId, openCodeRecovery };
+  };
+  ade.agentChat.handoff = async (args: { sourceSessionId: string; openCodeReconnect?: OpenCodeReconnect }, pin: unknown) => {
+    if (!args.openCodeReconnect) return handoff(args, pin);
+    await wait();
+    const id = RECOVERY_FORK;
+    const openCodeRecovery = connected(args.openCodeReconnect);
+    if (!sessions.some((row) => row.id === id)) {
+      sessions.unshift({
+        ...chat, id, title: "Import job retries (fork)", startedAt: new Date().toISOString(),
+        resumeMetadata: { ...chat.resumeMetadata, targetId: id, openCodeRecovery },
+      });
+    }
+    return { session: { id, laneId: chat.laneId, provider: "opencode", model: modelId, modelId, openCodeRecovery }, usedFallbackSummary: false };
   };
 }

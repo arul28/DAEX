@@ -50,6 +50,20 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     expect(started).toHaveLength(0);
   });
 
+  it("checks the model's own OpenCode provider and keeps free models and Pi independent", async () => {
+    const empty = createProviderReady(async () => [], {});
+    expect(await empty("opencode", { model: "opencode/opencode/big-pickle" })).toBe("ready");
+    expect(await empty("opencode", { model: "opencode/ade-free/glm-5.3-flash" })).toBe("ready");
+    const ready = createProviderReady(async () => [
+      { type: "api-key", provider: "openai", key: "fixture", source: "env" },
+      { type: "openrouter", key: "fixture", source: "env" },
+    ], { OPENROUTER_API_KEY: "fixture" });
+    expect(await ready("opencode", { model: "opencode/anthropic/claude" })).toBe("missing");
+    expect(await ready("opencode", { model: "opencode/openai/gpt" })).toBe("ready");
+    expect(await ready("opencode", { model: "opencode/openrouter/vendor%2Fmodel" })).toBe("ready");
+    expect(await ready("pi", { model: "pi/model" })).toBe("ready");
+  });
+
   it("lets a saved API connection's launch go on when no project has bound the account's connections yet", async () => {
     const outcome = await waitForSignIn({
       logger,
@@ -728,6 +742,8 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     const started: Array<Record<string, any>> = [];
     const api = {
       launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+      savedChat: async () => null,
+      savedSession: async () => null,
       reportLaunchStages: async (_id: string, body: Record<string, any>) => {
         reports.push(body);
         return {};
@@ -757,6 +773,30 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     });
     return { reports, started };
   }
+
+  it.each([
+    { kind: "chat", continuing: false, modelId: "opencode/opencode/glm-5" },
+    { kind: "cli", continuing: false, modelId: "opencode/opencode-go/glm-5" },
+    { kind: "chat", continuing: true, modelId: "opencode-go/glm-5" },
+    { kind: "cli", continuing: true, modelId: "opencode/glm-5" },
+  ])("refuses unbound $modelId before sign-in or key fallback ($kind, continuing=$continuing)", async ({ kind, continuing, modelId }) => {
+    const keys = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
+    const lookup = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(null);
+    const detect = vi.fn(async () => []);
+    const ready = createProviderReady(detect, { OPENROUTER_API_KEY: "fixture", OPENCODE_API_KEY: "fixture" });
+    const { chat, ...request } = chatRequest("opencode");
+    const target = { ...chat, modelId };
+    const { started, reports } = await bootLaunch({
+      ...request, kind: kind === "cli" ? "lane" : "chat",
+      ...(kind === "cli" && !continuing ? { cli: target, launch: { kind, cli: {} } } : { chat: target }),
+      ...(continuing ? { continueChat: { machineKey: "machine-old", chatId: "chat-1", kind } } : {}),
+    }, ready);
+    expect(started).toHaveLength(0);
+    expect(reports.some(row => row.state === "waiting_for_sign_in")).toBe(false);
+    expect(reports).toContainEqual(expect.objectContaining({ state: "failed", error: expect.stringContaining("Console") }));
+    expect(lookup).not.toHaveBeenCalled();
+    expect(detect).not.toHaveBeenCalled();
+  });
 
   it.each(["same", "replacement", "unversioned"])("checks an explicit CLI worker key again after clone (%s)", async scenario => {
     const { chat, ...request } = chatRequest("claude");

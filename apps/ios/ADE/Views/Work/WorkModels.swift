@@ -3242,6 +3242,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var leadInternal = false
   /// True on explicit user-facing updates emitted by a Lead.
   var leadUserUpdate = false
+  /// True on a row that a fork copied from the original chat.
+  var isForkHistory = false
   /// The other person on a shared lane who wrote this user message (`metadata.author`).
   var userMessageGuestAuthorName: String? = nil
   var userMessageBotAuthor: WorkBotAuthor? = nil

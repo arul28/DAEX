@@ -52,6 +52,44 @@ extension SyncService {
     )
   }
 
+  // MARK: OpenCode key
+
+  /// Puts a paid OpenCode chat on the key the person confirmed: on this chat
+  /// (`chat.updateSession`), or on a new chat that has its history
+  /// (`chat.handoff`, `fork`). It carries only these fields and asks for no
+  /// answer from a model. It is never queued and never sent a second time: a
+  /// late or repeated request would change who pays without a new yes.
+  func confirmOpenCodeKey(
+    sessionId: String, modelId: String, choice: AgentChatOpenCodeReconnect, fork: Bool
+  ) async throws -> (chatId: String?, recovery: AgentChatOpenCodeRecovery?) {
+    try await wakeCloudComputerForChat(sessionId: sessionId)
+    let action = fork ? "chat.handoff" : "chat.updateSession"
+    try requireInvokableChatAction(action, sessionId: sessionId)
+    let scope = chatCommandScope(for: sessionId)
+    let raw = try await sendCommand(
+      action: action,
+      args: fork
+        ? ["sourceSessionId": sessionId, "targetModelId": modelId, "mode": "fork", "openCodeReconnect": choice.wireValue]
+        : ["sessionId": sessionId, "modelId": modelId, "openCodeReconnect": choice.wireValue],
+      timeoutNanoseconds: SyncRequestTimeout.chatSendTimeoutNanoseconds,
+      targetProjectId: scope.projectId,
+      targetProjectRootPath: scope.rootPath,
+      attemptedLiveFailurePolicy: .preserveForManualRetry,
+      queueWhenOffline: false
+    )
+    let answer = raw as? [String: Any]
+    if answer?["ok"] as? Bool == false {
+      throw NSError(domain: "ADE", code: 8, userInfo: [
+        NSLocalizedDescriptionKey: nonEmptyTrimmed(answer?["error"] as? String) ?? "The chat's computer didn't accept this key.",
+      ])
+    }
+    let session = fork ? answer?["session"] as? [String: Any] : answer
+    return (
+      nonEmptyTrimmed(session?["id"] as? String) ?? nonEmptyTrimmed(session?["sessionId"] as? String),
+      session?["openCodeRecovery"].flatMap { try? decode($0, as: AgentChatOpenCodeRecovery.self) }
+    )
+  }
+
   /// The machine that owns the chat decides whether an action is available,
   /// not the workspace owner: a chat on another machine routes its commands there
   /// (`chatCommandScope`), so checking the workspace owner's capabilities would

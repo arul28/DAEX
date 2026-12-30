@@ -60,7 +60,8 @@ function sameRules(a: readonly OpenCodeRule[] | undefined, b: readonly OpenCodeR
 
 /** The user's configured `default_agent` (the last config layer that sets one), else OpenCode's `build`. */
 async function openCodeDefaultAgent(client: OpenCodeClient, directory: string | undefined): Promise<string> {
-  const entries = await client.config.get(directory ? { location: { directory } } : undefined).catch(() => []);
+  // A failed read must be retried before switching away from the saved agent.
+  const entries = await client.config.get(directory ? { location: { directory } } : undefined);
   let agent = "build";
   for (const entry of entries) {
     const value = entry.type === "document" ? entry.info.default_agent?.trim() : undefined;
@@ -131,6 +132,17 @@ export class OpenCodeSessionInPersonalStoreError extends Error {
       + "Its transcript stays readable here; start a new chat to continue the work.",
     );
     this.name = "OpenCodeSessionInPersonalStoreError";
+  }
+}
+
+/** Recovery needs the original thread. Only the caller can offer a context fork. */
+export class OpenCodeResumeUnavailableError extends Error {
+  constructor(readonly sessionId: string | null = null) {
+    super(
+      "The original OpenCode session is unavailable on this computer. "
+      + "Fork with context to continue in a new chat. Your original chat stays intact.",
+    );
+    this.name = "OpenCodeResumeUnavailableError";
   }
 }
 
@@ -235,6 +247,23 @@ export async function applyOpenCodeSessionContext(
   }
 }
 
+/** Only a session.get miss for the requested ID permits the usual fresh start.
+ * A later failure updating the session must leave its pointer available for retry. */
+export async function lookupOpenCodeChatSession(client: OpenCodeClient, sessionId: string) {
+  let existing;
+  try {
+    existing = await client.session.get({ sessionID: sessionId });
+  } catch (error) {
+    if (!isOpenCodeNotFoundError(error)) throw error;
+    const missingId = (error as { sessionID?: unknown }).sessionID;
+    if (missingId !== undefined && missingId !== sessionId) throw error;
+    if (personalStoreHasSession(sessionId)) throw new OpenCodeSessionInPersonalStoreError(sessionId);
+    return null;
+  }
+  if (existing?.id !== sessionId) throw new Error("OpenCode returned an unexpected session. Try again.");
+  return existing;
+}
+
 export async function startOpenCodeChatSession(args: {
   config: BuildOpenCodeConfigArgs;
   directory: string;
@@ -249,6 +278,8 @@ export async function startOpenCodeChatSession(args: {
   title?: string | null;
   /** The chat's persisted OpenCode session id, when it has one. */
   sessionId?: string | null;
+  /** Require the original native session when recovering an existing chat. */
+  requireExistingSession?: boolean;
   instructions?: string | null;
   environment?: Record<string, string> | null;
   ownerKind?: OpenCodeServerOwnerKind;
@@ -263,6 +294,8 @@ export async function startOpenCodeChatSession(args: {
   /** Runs when the start waits for OpenCode to reach this machine. */
   onDownload?: () => void;
 }): Promise<OpenCodeSessionHandle> {
+  const persisted = args.sessionId?.trim();
+  if (args.requireExistingSession && !persisted) throw new OpenCodeResumeUnavailableError();
   await ensureOpenCodeAvailable(args.onDownload);
   await ensureOpenCodeApiConnectionsForLaunch(args.model, args.logger);
   const lease = await acquireOpenCodeServer({
@@ -293,10 +326,9 @@ export async function startOpenCodeChatSession(args: {
   });
 
   try {
-    const persisted = args.sessionId?.trim();
     if (persisted) {
-      try {
-        const existing = await client.session.get({ sessionID: persisted });
+      const existing = await lookupOpenCodeChatSession(client, persisted);
+      if (existing) {
         const handle = handleFor(existing.id, existing.title, true);
         // Sessions from before the marker, forks, and imports open here; mark
         // them so a terminal's `--continue` never takes them.
@@ -311,14 +343,9 @@ export async function startOpenCodeChatSession(args: {
         await applyOpenCodeSessionMode(client, existing, { agent: args.agent, model: args.model, rules: args.permissions });
         await applyOpenCodeSessionContext(handle, args);
         return handle;
-      } catch (error) {
-        // Only a confirmed "session missing" may fall through; anything else
-        // (transport, server restart) must surface, or the thread is stranded
-        // on a fresh empty session.
-        if (!isOpenCodeNotFoundError(error)) throw error;
-        if (personalStoreHasSession(persisted)) throw new OpenCodeSessionInPersonalStoreError(persisted);
-        args.logger?.warn("opencode.session_recreated_missing", { sessionId: persisted });
       }
+      if (args.requireExistingSession) throw new OpenCodeResumeUnavailableError(persisted);
+      args.logger?.warn("opencode.session_recreated_missing", { sessionId: persisted });
     }
     const title = args.title?.trim();
     const created = await client.session.create({

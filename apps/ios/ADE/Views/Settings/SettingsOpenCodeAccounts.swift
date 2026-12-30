@@ -158,6 +158,7 @@ struct OpenCodeSignInMethod: Decodable, Equatable {
   /// "Login with GitLab (OAuth)" reads "Sign in with GitLab".
   func plainLabel(providerName: String) -> String {
     let name = label
+      .replacingOccurrences(of: "(headless)", with: "(device code)", options: .caseInsensitive)
       .replacingOccurrences(
         of: #"\s*\((legacy|oauth|browser|external browser)\)"#, with: "", options: [.regularExpression, .caseInsensitive]
       )
@@ -510,6 +511,7 @@ struct OpenCodeSignInSheet: View {
 
   private var title: String {
     if signIn.phase == .done { return "Signed in" }
+    if form != nil { return providerName }
     return providerId == nil ? "Sign in to a provider" : "Sign in to \(providerName)"
   }
 
@@ -610,7 +612,7 @@ struct OpenCodeSignInSheet: View {
       ForEach(current.filter(works) + current.filter { !works($0) }, id: \.offset) { wayRow($0.element, index: $0.offset) }
     } footer: {
       if route.signedIn.contains(providerId ?? "") {
-        Text("The new account pays for \(providerName) on \(route.machineName) as soon as you sign in. The accounts you have stay saved, and you can switch back.")
+        Text("The new account will pay for \(providerName) on \(route.machineName). You can switch back.")
       } else {
         Text("The account stays on \(route.machineName), and it pays for \(providerName) in OpenCode there.")
       }
@@ -628,7 +630,7 @@ struct OpenCodeSignInSheet: View {
     let name = method.plainLabel(providerName: providerName)
     let repeated = methods.filter { $0.plainLabel(providerName: providerName) == name }.count > 1
     let line = !works
-      ? "Works in the \(Brand.name) desktop app. A phone can't finish it."
+      ? "Sign in from the \(Brand.name) desktop app."
       : method.type == "cloud"
         ? "Uses the \(openCodeCloudMethodName(method.methodId)) already on \(route.machineName). \(Brand.name) stores no key."
         : method.showsCode(providerId: providerId ?? "") ? "Gives you a code for the provider's page." : "Opens the provider's page in your browser."
@@ -830,15 +832,19 @@ private enum OpenCodeConsoleKeyUse {
 
 /// An account API connection, only what says if it is a Console key and where
 /// it works. The name and the address of a connection say nothing about that.
-private struct OpenCodeConsoleKeyRow: Decodable {
+struct OpenCodeConsoleKeyRow: Decodable, Equatable, Identifiable {
   let id: String
+  let name: String?
+  let keyTail: String?
+  /// Changes with each edit of the connection. A chat holds on to one revision.
+  let revision: String?
   let openCodeConsole: Bool?
   let harnesses: [String]?
   let models: [String]
   let whereScope: IntegrationWhereScope
 
   private enum CodingKeys: String, CodingKey {
-    case id, openCodeConsole, harnesses, models
+    case id, name, keyTail, revision, openCodeConsole, harnesses, models
     case whereScope = "where"
   }
 
@@ -848,7 +854,7 @@ private struct OpenCodeConsoleKeyRow: Decodable {
 private struct OpenCodeConsoleKeyList: Decodable { let connections: [OpenCodeConsoleKeyRow] }
 
 /// The connections that are off for new chats, for one computer and one harness.
-private struct OpenCodeOffTarget: Decodable {
+struct OpenCodeOffTarget: Decodable, Equatable {
   let machineKey: String
   let harness: String
   let disabled: [String]
@@ -857,6 +863,37 @@ private struct OpenCodeOffTarget: Decodable {
 private struct OpenCodeConnectionPreferences: Decodable {
   struct Document: Decodable { let targets: [OpenCodeOffTarget] }
   let preferences: Document
+}
+
+/// The keys that can pay for one exact model in one chat, or why there are none
+/// (desktop `consoleKeysForModel`).
+struct OpenCodeKeyChoices: Equatable {
+  enum Empty { case noKey, elsewhere, noModel, off }
+
+  let usable: [OpenCodeConsoleKeyRow]
+  let empty: Empty?
+
+  init(keys: [OpenCodeConsoleKeyRow], off: [OpenCodeOffTarget], on machine: IntegrationMachineOption, modelId: String) {
+    let here = keys.filter { nonEmptyTrimmed($0.revision) != nil && $0.whereScope.allowsMachine(machine) }
+    let useful = here.filter { $0.models.contains(modelId) }
+    let disabled = off.first { $0.machineKey == machine.key && $0.harness == "opencode" }?.disabled ?? []
+    usable = useful.filter { !disabled.contains("api:\($0.id)") }
+    empty = !usable.isEmpty ? nil : keys.isEmpty ? .noKey : here.isEmpty ? .elsewhere : useful.isEmpty ? .noModel : .off
+  }
+
+  /// Reads the account now. Nil when any part could not be read: an old list is
+  /// no base for a choice that decides who pays.
+  @MainActor
+  static func read(_ syncService: SyncService, on machine: IntegrationMachineOption, modelId: String) async -> Self? {
+    guard let owner = nonEmptyTrimmed(AccountService.shared.identity?.userId),
+          let client = await syncService.cloudServerClient() else { return nil }
+    async let listData = client.send("GET", "cloud/api-connections", timeout: 15)
+    async let offData = client.send("GET", "cloud/api-connections/preferences", timeout: 15)
+    guard let list = try? client.decode(OpenCodeConsoleKeyList.self, from: await listData),
+          let off = try? client.decode(OpenCodeConnectionPreferences.self, from: await offData),
+          !Task.isCancelled, AccountService.shared.identity?.userId == owner else { return nil }
+    return Self(keys: list.connections.filter(\.isConsoleKey), off: off.preferences.targets, on: machine, modelId: modelId)
+  }
 }
 
 /// The account's Console keys, for the plans on OpenCode's page.
@@ -1287,7 +1324,7 @@ struct OpenCodeComputerSection: View {
           Button("Add account") { openSignIn(providerId) }
             .buttonStyle(ADEKitButtonStyle())
             .disabled(!canChange || !holding.isEmpty)
-            .accessibilityLabel(holding.isEmpty ? "Add a \(label) account" : "Add a \(label) account. Stop the running sessions first.")
+            .accessibilityLabel(holding.isEmpty ? "Add account for \(label)" : "Add account for \(label). Stop the running sessions first.")
         }
       }
       .padding(.horizontal, ADEKit.inset)
@@ -1301,7 +1338,8 @@ struct OpenCodeComputerSection: View {
   private func loginRow(_ login: OpenCodeLogin, alone: Bool, held: Bool) -> some View {
     let title = shownName(login)
     return ADESettingsRow(
-      title: title, hint: loginHint(login), symbol: login.symbol, tint: login.active ? .green : .slate, hintLineLimit: nil
+      title: title, hint: loginHint(login), symbol: login.symbol, tint: login.active ? .green : .slate,
+      titleLineLimit: nil, hintLineLimit: nil
     ) {
       HStack(spacing: 8) {
         if login.active {

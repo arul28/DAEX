@@ -16,6 +16,10 @@ export type OpenCodeLaunchPin = {
   connectionKeyVersion?: string;
   /** A damaged persisted choice leaves the transcript readable but cannot authorize a fallback. */
   openCodePinInvalid?: true;
+  /** Per-chat holds are never copied by a new launch or a fork. */
+  openCodeRecoveryHold?: "reconnect" | "fork";
+  openCodeResumeRequired?: true;
+  openCodeReconnectedAt?: string;
 };
 
 const registries = new Set<ModelRegistryStore>();
@@ -29,17 +33,19 @@ export function attachOpenCodePlanRegistry(store: ModelRegistryStore): () => voi
  * do not establish that a model can still be bought on this plan. */
 export async function assertOpenCodePlanModel(source: OpenCodeHouseProviderId, modelId: string): Promise<void> {
   const store = registries.values().next().value;
-  await store?.refresh();
-  let listing = store?.getSnapshot()?.listings?.[source];
-  // Older snapshots contain only prices. Give a stale listing one bounded
-  // refresh without allowing arbitrary model names to trigger repeated pulls.
-  if (store && (!listing || !Object.hasOwn(listing, modelId))
-    && Date.now() - (lastListingRetry.get(store) ?? 0) >= 30 * 60_000) {
-    lastListingRetry.set(store, Date.now());
-    await store.refresh({ force: true });
-    listing = store.getSnapshot()?.listings?.[source];
+  const isListed = () => Object.hasOwn(store?.getSnapshot()?.listings?.[source] ?? {}, modelId);
+  // Decide up front so a due refresh or recovery never triggers a second
+  // pull for the same missing listing.
+  const lastRetry = store && lastListingRetry.get(store);
+  const force = (lastRetry === undefined || Date.now() - lastRetry >= 30 * 60_000) && !isListed();
+  // The router keeps a last-good snapshot for browsing offline. A failed
+  // refresh (including retry backoff) cannot confirm a paid model.
+  if (!store || (await store.refresh({ force, retryAfterFailureMs: 10_000 })).lastError !== null) {
+    throw new Error("DAEX couldn’t check the OpenCode plan. Check your connection and try again.");
   }
-  if (!listing || !Object.hasOwn(listing, modelId) || modelOnlyRunsInOpenCode(source, modelId)) {
+  const listed = isListed();
+  if (force && !listed) lastListingRetry.set(store, Date.now());
+  if (!listed || modelOnlyRunsInOpenCode(source, modelId)) {
     throw new Error("This model is unavailable on the selected OpenCode plan. Refresh models and choose again.");
   }
 }
@@ -80,11 +86,21 @@ export function openCodeLaunchPin(input: unknown): OpenCodeLaunchPin {
 
 /** Invalid billing metadata must not discard the rest of a saved session. */
 export function persistedOpenCodePin(input: unknown): OpenCodeLaunchPin {
+  let pin: OpenCodeLaunchPin;
   try {
-    return openCodeLaunchPin(input);
+    pin = openCodeLaunchPin(input);
   } catch {
-    return { openCodePinInvalid: true };
+    pin = { openCodePinInvalid: true };
   }
+  const saved = input as OpenCodeLaunchPin | null;
+  const hold = saved?.openCodeRecoveryHold;
+  if (hold === "fork" || hold === "reconnect") pin.openCodeRecoveryHold = hold;
+  if (saved?.openCodeResumeRequired === true) pin.openCodeResumeRequired = true;
+  const at = saved?.openCodeReconnectedAt;
+  if (typeof at === "string" && Number.isFinite(Date.parse(at)) && new Date(at).toISOString() === at) {
+    pin.openCodeReconnectedAt = at;
+  }
+  return pin;
 }
 
 /** A fork can keep its payer only within the same source and billing tier. */
@@ -100,6 +116,12 @@ type ConsoleLookup = (args: {
   connectionKeyVersion: string;
   model: string;
 }) => { key: string; openCodeConsole?: true } | null;
+
+export class OpenCodeConsoleKeyUnavailableError extends Error {
+  constructor() {
+    super("This OpenCode Console key changed or is no longer available here. Choose a key again.");
+  }
+}
 
 export async function resolveOpenCodeLaunchBinding(args: {
   model: OpenCodeModelRef | null;
@@ -133,11 +155,12 @@ export async function resolveOpenCodeLaunchBinding(args: {
   };
   if (!vault.scopedApiConnectionForLaunch) throw new Error("Update DAEX on this computer to use an OpenCode Console key.");
   const sync = await vault.syncOpenCodeApiConnections({ pullVault: true });
-  const connection = sync.ok && sync.pulled ? vault.scopedApiConnectionForLaunch({
+  if (!sync.ok || !sync.pulled) throw new Error("DAEX couldn’t check the OpenCode Console key. Check your connection and try again.");
+  const connection = vault.scopedApiConnectionForLaunch({
     harness: "opencode", openCodeSelection: { ...choice, id: `api:${choice.id.slice(4)}` },
     connectionKeyVersion: choice.keyVersion, model: encodeOpenCodeRegistryId(source, modelId),
-  }) : null;
-  if (!connection?.openCodeConsole || !connection.key?.trim()) throw new Error("The selected OpenCode Console key is unavailable.");
+  });
+  if (!connection?.openCodeConsole || !connection.key?.trim()) throw new OpenCodeConsoleKeyUnavailableError();
   const apiKey = connection.key;
   const endpoints = KNOWN_SOURCE_ENDPOINTS[source];
   const protocols = modelProtocols({ sourceProvider: source, modelId, endpoints });

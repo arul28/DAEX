@@ -137,7 +137,7 @@ export function useChatListGeneration(sessionId: string | null, pin: OpenProject
   return ref.current;
 }
 
-export type ChatActionWakeRowKey = "goal" | "side-chat" | "fallback-chain" | "account" | "schedule" | "proof";
+export type ChatActionWakeRowKey = "goal" | "side-chat" | "fallback-chain" | "account" | "schedule" | "proof" | "opencode-key";
 export type ChatActionRunContext = {
   livePin: OpenProjectBinding | null;
   woke: boolean;

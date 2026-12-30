@@ -1778,6 +1778,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
   envelope.doneQuiet = entry.doneQuiet
   envelope.leadInternal = entry.leadInternal
   envelope.leadUserUpdate = entry.leadUserUpdate
+  envelope.isForkHistory = entry.provenance?.providerOrigin == "handoff_fork"
   envelope.userMessageGuestAuthorName = entry.userMessageGuestAuthorName
   envelope.userMessageBotAuthor = entry.userMessageBotAuthor
   envelope.userMessageProvenance = entry.userMessageProvenance
