@@ -1509,12 +1509,17 @@ struct WorkNewChatScreen: View {
   /// ADE Cloud takes files through the account server, so it needs no
   /// connected machine; any other target stages them on its machine.
   private var attachmentsAvailable: Bool {
-    isCloudSelected || syncService.supportsViewerRemoteAction("chat.saveTempAttachment")
+    if isCloudSelected || copyFirst != nil { return true }
+    if let selectedMachineKey {
+      return machineFleet.connection(for: selectedMachineKey)?
+        .commandDescriptor(for: "chat.saveTempAttachment")?.policy.allowsPhone == true
+    }
+    return syncService.supportsViewerRemoteAction("chat.saveTempAttachment")
   }
 
   var canUploadAttachments: Bool {
     // Send asks for the copy first; its computer is checked once it is open.
-    isCloudSelected || copyFirst != nil || (attachmentsAvailable && syncService.canAskForLiveRequests())
+    isCloudSelected || copyFirst != nil || (attachmentsAvailable && selectedMachineLink.showsLive)
   }
 
   /// Fast mode only applies to in-app chat sessions on fast-tier models. The

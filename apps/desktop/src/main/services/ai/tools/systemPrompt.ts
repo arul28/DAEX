@@ -55,6 +55,8 @@ export type AdeRuntimeKind =
   | "pi-sdk"
   | "opencode";
 
+const commandWatchGuidance = "Run quick checks directly. Reuse a job’s terminal with `daex terminal watch <id>`. For remote jobs add `--machine <name>` to avoid a second local wrapper shell.";
+
 /**
  * The runtime block is paid on every chat by every provider, so it names each
  * capability in a line and leaves the manual to the **ade-cli-control-plane**
@@ -69,7 +71,7 @@ function buildAdeScheduledWorkGuidance(isNonGithub: boolean): string {
   const eventsClause = isNonGithub
     ? "for callbacks/events use `daex chat wait-event <event>` (see `daex chat events-list`)"
     : "for GitHub/Linear/callbacks use `daex chat wait-event <event>` (see `daex chat events-list`)";
-  return `**Waking this chat:** ${prClause}for same-session multi-minute commands use \`daex terminal watch --command "<cmd>"\` (output-based, does not survive a restart — verify exit status on wake), ${eventsClause}, and for a durable timer that survives restarts use \`daex chat scheduled-work create --in 12m --prompt "<task>" --text\`. End the turn after arming — never poll with \`sleep\` or background \`.output\` loops. Details: **daex-cli-control-plane**.`;
+  return `**Waking this chat:** ${prClause}for local same-session multi-minute commands use \`daex terminal watch --command "<cmd>"\` (output-based, does not survive a restart — verify exit status on wake), ${eventsClause}, and for a durable timer that survives restarts use \`daex chat scheduled-work create --in 12m --prompt "<task>" --text\`. End the turn after arming — never poll with \`sleep\` or background \`.output\` loops. ${commandWatchGuidance} Details: **daex-cli-control-plane**.`;
 }
 
 const openCodeBackgroundWorkGuidance = "**Background work:** `shell` with `background: true` and background subagents are fine: DAEX shows each job, keeps the session open, and wakes you when it ends. They stop if DAEX restarts, so for a wait that must survive a restart use `daex chat scheduled-work create`.";
@@ -125,7 +127,7 @@ function describeRuntime(runtime: AdeRuntimeKind, isNonGithub = false): string[]
       return [
         "**Runtime:** DAEX Work chat on the Claude Agent SDK.",
         describeSubagentRouting(runtime),
-        `**Wake-ups:** \`ScheduleWakeup\`, \`CronCreate\` and \`/loop\` use DAEX's durable scheduler (survives restarts). ${prClause}${isNonGithub ? "For" : "for"} same-session multi-minute builds/tests prefer \`daex terminal watch --command "<cmd>"\` (not background \`Bash\` + \`.output\` polling; verify exit status on wake), and end the turn after arming — never run \`sleep\` loops. Details: **daex-cli-control-plane**.`,
+        `**Wake-ups:** \`ScheduleWakeup\`, \`CronCreate\` and \`/loop\` use DAEX's durable scheduler (survives restarts). ${prClause}${isNonGithub ? "For" : "for"} local same-session multi-minute builds/tests prefer \`daex terminal watch --command "<cmd>"\` (not background \`Bash\` + \`.output\` polling; verify exit status on wake), and end the turn after arming — never run \`sleep\` loops. ${commandWatchGuidance} Details: **daex-cli-control-plane**.`,
       ];
     }
     case "claude-code-cli":

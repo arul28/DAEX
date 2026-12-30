@@ -229,8 +229,6 @@ final class ChatThreadEngineTests: XCTestCase {
       hasOlderHistory: hasOlder,
       tailStartOffset: tailStartOffset,
       cursorKind: tailStartOffset == nil ? nil : "byte",
-      turnActive: nil,
-      truncated: false,
       sessionFound: true,
       capturedAt: timestamp(0),
       hostSupportsChatLogV2: v2
@@ -468,10 +466,7 @@ final class ChatThreadEngineTests: XCTestCase {
       events: [approval(5, item: "approval-1"), text(99, "earlier", item: "msg-0", turn: "turn-1")],
       hasMore: false,
       startOffset: 0,
-      historyGeneration: 1,
-      sessionFound: true,
-      unavailable: false,
-      failureMessage: nil
+      historyGeneration: 1
     )))
     let pagedFrame = await engine.flush()
     XCTAssertEqual(pagedFrame?.pendingInputs.map(\.itemId), ["approval-1"])
@@ -918,6 +913,10 @@ final class ChatThreadEngineTests: XCTestCase {
     await store.flush()
 
     let engine = makeEngine(store: store)
+    var overlays = liveOverlays()
+    overlays.summary.isLead = true
+    overlays.visibleTimelineCount = 5
+    _ = await engine.setOverlays(overlays)
     await engine.loadCache(firstSliceEvents: 5, fullEvents: 5)
     let first = await engine.flush()
     XCTAssertEqual(messages(first).count, 5)
@@ -927,6 +926,15 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(added, 10)
     let frame = await engine.flush()
     XCTAssertEqual(messages(frame).count, 15)
+    XCTAssertEqual(frame?.presentation.timelineLastId, first?.presentation.timelineLastId)
+    XCTAssertEqual(frame?.presentation.visibleEntries.count, 15)
+
+    // A racing full cache read must not overwrite a fresher host row.
+    await engine.ingest(snapshot([user(20, "updated", turn: "t20")], hasOlder: true))
+    await engine.ingest(.cached(meta: nil, events: rows.map(stored)))
+    let reloaded = await engine.flush()
+    XCTAssertEqual(messages(reloaded).count, 20)
+    XCTAssertEqual(texts(reloaded).last, "user:updated")
   }
 
   /// A chat left up in its history opens on that row, although the row is past
@@ -1250,20 +1258,12 @@ extension ChatThreadEngineTests {
       ChatThreadSnapshotInput(
         sessionId: sessionId,
         events: [text(10, "mid-turn reply", turn: "t1")],
-        pinnedEvents: [],
-        pinnedEventsAuthoritative: false,
-        resumed: false,
-        resumeKind: nil,
-        gap: false,
-        historyGeneration: nil,
         hasOlderHistory: true,
         tailStartOffset: 5_000,
         cursorKind: "byte",
-        turnActive: nil,
         truncated: true,
         sessionFound: true,
-        capturedAt: timestamp(0),
-        hostSupportsChatLogV2: false
+        capturedAt: timestamp(0)
       ),
       key: key
     )

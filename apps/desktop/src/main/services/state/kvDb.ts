@@ -1555,6 +1555,7 @@ const LOCAL_ONLY_CRR_EXCLUDED_TABLES = new Set([
   // Which dead agent shells this machine may archive. It describes this
   // machine's own launches and typing, so a peer must never receive it.
   "agent_shell_cleanup",
+  "watched_command_cleanup",
   // Local-only index of session spawn lineage (parent id + spawnKind) so
   // settled-subagent rollup queries stay indexed in SQLite without changing
   // the CRR-replicated `terminal_sessions` schema.
@@ -4167,6 +4168,14 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
       launched_at text not null,
       user_input_at text,
       retired_reason text
+    )
+  `);
+  // These commands can only be archived. Keep them out of the App Control
+  // deletion ledger, including if this database is opened by an older app.
+  db.run(`
+    create table if not exists watched_command_cleanup (
+      session_id text primary key,
+      started_at text not null
     )
   `);
   // Machine-local index of session spawn lineage (orchestration parent +

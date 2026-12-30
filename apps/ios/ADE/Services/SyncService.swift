@@ -23397,7 +23397,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   private func chatModelsCacheKey(provider: String, project: SyncCatalogProject? = nil) -> String {
     let profile = activeHostProfile
-    let hostKey = profile?.hostIdentity
+    let hostKey = syncFleetParseMarkedProjectId(project?.id)?.machineKey
+      ?? profile?.hostIdentity
       ?? profile?.lastHostDeviceId
       ?? profile?.lastSuccessfulAddress
       ?? currentAddress
@@ -23445,20 +23446,24 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
-  func getModelRecents() async throws -> [String] {
+  func getModelRecents(project: SyncCatalogProject? = nil) async throws -> [String] {
     let payload = try await sendDecodableCommand(
       action: "modelPicker.getRecents",
       args: [:],
+      targetProjectId: project?.id,
+      targetProjectRootPath: project?.rootPath,
       as: ModelPickerRecents.self
     )
     return payload.recents
   }
 
   @discardableResult
-  func pushModelRecent(_ modelId: String) async throws -> [String] {
+  func pushModelRecent(_ modelId: String, project: SyncCatalogProject? = nil) async throws -> [String] {
     let payload = try await sendDecodableCommand(
       action: "modelPicker.pushRecent",
       args: ["modelId": modelId],
+      targetProjectId: project?.id,
+      targetProjectRootPath: project?.rootPath,
       as: ModelPickerRecents.self
     )
     return payload.recents
