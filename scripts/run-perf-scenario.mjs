@@ -16,13 +16,24 @@ import { existsSync, readFileSync, mkdirSync, mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  canAutoStartRuntime,
+  canConnectToSocket,
+  resolveDevSocketPath,
+  shutdownRuntime,
+} from "./dev-shared.mjs";
 
+const rawArgs = process.argv.slice(2);
 const positional = [];
 let noProject = false;
 let initialRoute = null;
-for (const arg of process.argv.slice(2)) {
+let socketArg = null;
+for (let i = 0; i < rawArgs.length; i++) {
+  const arg = rawArgs[i];
   if (arg === "--no-project") noProject = true;
   else if (arg.startsWith("--route=")) initialRoute = arg.slice("--route=".length);
+  else if (arg === "--socket") socketArg = rawArgs[++i] ?? null;
+  else if (arg.startsWith("--socket=")) socketArg = arg.slice("--socket=".length);
   else positional.push(arg);
 }
 const scenarioId = positional[0];
@@ -64,8 +75,13 @@ console.log(`[perf] summary → ${summaryPath}`);
 const tempPerfPassDir = noProject ? mkdtempSync(join(tmpdir(), "ade-perf-no-project-")) : null;
 const perfPassDir = tempPerfPassDir ?? process.env.ADE_PERF_PASS_DIR ?? join(homedir(), "Projects", "perf pass");
 
+const isolatedSocketPath = socketArg || explicitAdeHome
+  ? resolveDevSocketPath(socketArg ?? `/tmp/ade-runtime-perf-${runId}.sock`)
+  : null;
+
 const env = {
   ...process.env,
+  ...(explicitAdeHome ? { ADE_DEV_ALLOW_ALT_HOME: "1" } : {}),
   ADE_PERF_RUN_ID: runId,
   ADE_PERF_SCENARIO: scenarioId,
   ADE_PERF_PASS_DIR: perfPassDir,
@@ -75,9 +91,12 @@ const env = {
 };
 if (initialRoute) env.ADE_PERF_INITIAL_ROUTE = initialRoute;
 
+const devArgs = ["run", "dev:desktop", "--", "--project-root", perfPassDir];
+if (isolatedSocketPath) devArgs.push("--socket", isolatedSocketPath);
+
 const child = spawn(
   "npm",
-  ["run", "dev:desktop", "--", "--project-root", perfPassDir],
+  devArgs,
   {
     stdio: ["ignore", "inherit", "inherit"],
     env,
@@ -117,6 +136,15 @@ const cleanup = async (code) => {
     }
   } catch {
     // ignore
+  }
+  if (isolatedSocketPath && canAutoStartRuntime(isolatedSocketPath)) {
+    try {
+      if (await canConnectToSocket(isolatedSocketPath)) {
+        await shutdownRuntime(isolatedSocketPath);
+      }
+    } catch {
+      // ignore
+    }
   }
   await cleanupTempPerfPassDir();
   process.exit(code);

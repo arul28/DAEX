@@ -28,6 +28,7 @@ const args = {
   route: null,
   runId: null,
   projectRoot: null,
+  socket: null,
   noProject: false,
 };
 for (let i = 0; i < argv.length; i++) {
@@ -36,10 +37,12 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--route") args.route = argv[++i] ?? null;
   else if (a === "--run-id") args.runId = argv[++i] ?? null;
   else if (a === "--project") args.projectRoot = argv[++i] ?? null;
+  else if (a === "--socket") args.socket = argv[++i] ?? null;
+  else if (a.startsWith("--socket=")) args.socket = a.slice("--socket=".length);
   else if (a === "--no-project") args.noProject = true;
   else if (a === "--help" || a === "-h") {
-    console.log(`Usage: perf-launch.mjs --tab <name> [--run-id <id>] [--project <path>] [--no-project]
-       perf-launch.mjs --route /<path> [--run-id <id>] [--project <path>] [--no-project]`);
+    console.log(`Usage: perf-launch.mjs --tab <name> [--run-id <id>] [--project <path>] [--socket <path>] [--no-project]
+       perf-launch.mjs --route /<path> [--run-id <id>] [--project <path>] [--socket <path>] [--no-project]`);
     process.exit(0);
   }
 }
@@ -80,6 +83,7 @@ console.log(`[perf-launch] press Ctrl-C to quit`);
 
 const env = {
   ...process.env,
+  ...(explicitAdeHome ? { ADE_DEV_ALLOW_ALT_HOME: "1" } : {}),
   ADE_PERF_RUN_ID: runId,
   ADE_PERF_INITIAL_ROUTE: route,
   ADE_PERF_PASS_DIR: projectRoot,
@@ -95,10 +99,11 @@ delete env.ADE_PERF_SCENARIO;
  * it at spawn time (scripts/dev-shared.mjs `detachedDevRuntimeEnv` passes the
  * whole parent env). `ensureRuntime` reuses an already-listening, non-stale
  * daemon untouched — which is exactly how a perf run ends up with zero
- * `chatTextFlush` events. Stop it here so `dev:desktop` has to spawn a fresh
- * one under this run's environment.
+ * `chatTextFlush` events. When `ADE_HOME` is isolated (or `--socket` is passed),
+ * use an isolated per-run socket so we never touch the shared dev runtime.
  */
-const socketPath = resolveDevSocketPath();
+const explicitSocket = args.socket || (explicitAdeHome ? `/tmp/ade-runtime-perf-${runId}.sock` : null);
+const socketPath = resolveDevSocketPath(explicitSocket);
 if (!canAutoStartRuntime(socketPath)) {
   // A configured remote TCP endpoint is somebody else's daemon; the same
   // restriction `ensureRuntime` applies to auto-start applies to shutting one
@@ -119,9 +124,12 @@ if (!canAutoStartRuntime(socketPath)) {
   }
 }
 
+const devArgs = ["run", "dev:desktop", "--", "--project-root", projectRoot];
+if (explicitSocket) devArgs.push("--socket", socketPath);
+
 const child = spawn(
   "npm",
-  ["run", "dev:desktop", "--", "--project-root", projectRoot],
+  devArgs,
   {
     stdio: ["ignore", "inherit", "inherit"],
     env,
@@ -160,6 +168,15 @@ const stop = async (code) => {
     }
   } catch {
     // ignore
+  }
+  if (explicitSocket && canAutoStartRuntime(socketPath)) {
+    try {
+      if (await canConnectToSocket(socketPath)) {
+        await shutdownRuntime(socketPath);
+      }
+    } catch {
+      // ignore
+    }
   }
   await cleanupTempProjectRoot();
   process.exit(code);
