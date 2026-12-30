@@ -679,12 +679,16 @@ final class WorkPayerModel: ObservableObject {
       }
     }
     guard read == generation, !Task.isCancelled, owner == AccountService.shared.identity?.userId else { return }
-    guard let host, host.providerAccountsConnected else { return }
     // Cloud sign-ins say whether Cloud can use a key. The account list says
-    // whether the key exists but is scoped off Cloud.
-    if (!next.isCloud || host.supportsProviderAccountsAction("ai.listAccountProviderApiKeys")) {
-      await localKeys.load(using: host)
+    // whether the key exists but is scoped off Cloud. A missing host leaves
+    // that list unread, so the picker does not call the key absent.
+    if next.isCloud {
+      let keyHost = host?.providerAccountsConnected == true
+        && host?.supportsProviderAccountsAction("ai.listAccountProviderApiKeys") == true ? host : nil
+      await localKeys.load(using: keyHost)
     }
+    guard let host, host.providerAccountsConnected else { return }
+    if !next.isCloud { await localKeys.load(using: host) }
     // OpenCode's provider logins belong to this computer alone. Never let
     // another machine, a Cloud connection or a stale read supply them.
     func boundPersonalHost() -> Bool {
@@ -753,9 +757,12 @@ final class WorkPayerModel: ObservableObject {
         guard localKeys.loaded else {
           return reading || localKeys.loading ? .checking : .failed("Couldn’t check the \(provider.keyName).")
         }
-        if localKeys.unsupported { return .absent }
+        if localKeys.unsupported { return .failed("Couldn’t check the \(provider.keyName).") }
+        // summary(for:) hides a key the host could not read as one editable key.
+        if localKeys.keys[provider]?.settingsIssue != nil || localKeys.keyReadError(for: provider) != nil {
+          return .failed("Couldn’t check the \(provider.keyName).")
+        }
         if let key = localKeys.summary(for: provider)?.keyInUse(isCloud: true) {
-          if key.settingsIssue != nil { return .failed("Couldn’t check the \(provider.keyName).") }
           if !key.availableOnCloud { return .elsewhere }
           return .failed("Couldn’t check the \(provider.keyName).")
         }

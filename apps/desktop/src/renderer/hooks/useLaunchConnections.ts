@@ -97,14 +97,18 @@ async function readMachine(pin: OpenProjectBinding | null, personal: boolean): P
   ]);
   const missingHere = KEY_HARNESSES.some((harness) => {
     const provider = nativeKeyProvider(harness)!;
-    return result.keys[provider] === null;
+    const row = result.keys[provider];
+    // A failed local read stays unknown. An environment key is not the account key.
+    return row !== undefined && pickerKey(row).status === "absent";
   });
   if (missingHere && isAdeAvailable(credentials?.listAccount)) {
     try {
       const rows = await credentials!.listAccount(keyPin);
       result.accountKeys = Array.isArray(rows) ? rows : null;
+      if (result.accountKeys === null) result.failed = true;
     } catch {
       result.accountKeys = null;
+      result.failed = true;
     }
   }
   return result;
