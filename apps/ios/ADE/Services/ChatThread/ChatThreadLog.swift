@@ -24,6 +24,9 @@ extension ChatThreadEngine {
     var appended: [AgentChatEventEnvelope] = []
     let decoder = JSONDecoder()
     for stored in events {
+      // The full disk read overlaps the first paint and may overlap a
+      // live snapshot too. Existing sequences win, so skip decoding them.
+      guard !hasSequencedRow(at: stored.sequence) else { continue }
       guard let envelope = try? decoder.decode(AgentChatEventEnvelope.self, from: stored.payload) else { continue }
       let entry = LogEntry(envelope: envelope, raw: stored.payload, sequence: stored.sequence)
       // Disk never overrides what the host already delivered.

@@ -3908,6 +3908,9 @@ private enum WorkComposerModelChipsPreviewData {
         group("codex", "Codex", provider: "openai", [
           model("gpt-5.5-codex", "GPT-5.5 Codex", group: "codex", provider: "openai", family: "openai", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "medium"),
         ]),
+        group("antigravity", "Antigravity", provider: "antigravity", [
+          model("antigravity/gemini-4-neon", "Gemini 4 Neon", group: "antigravity", provider: "antigravity", family: "google", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "medium"),
+        ]),
         group("opencode", "OpenCode", provider: "opencode-go", [
           model("opencode/opencode-go/deepseek-v4.1-flash", "DeepSeek V4.1 Flash", group: "opencode", provider: "opencode-go", family: "deepseek", efforts: [], defaultEffort: nil),
         ]),
@@ -3916,6 +3919,8 @@ private enum WorkComposerModelChipsPreviewData {
       stale: false
     )
     WorkModelMentionDirectory.shared.record(catalog: catalog)
+    WorkPreviewData.syncService.seedPreviewChatModelCatalog(catalog)
+    SyncMenuSafePublisher.shared.service.seedPreviewChatModelCatalog(catalog)
     let key = WorkComposerDraftStore.chatKey(sessionId: WorkPreviewData.terminalSession.id)
     WorkComposerDraftStore.save(
       isTeam ? "" : "Let's do just 1 for now, including group c. U can use @model:claude-opus-5-5?effort=medium&perm=default ",

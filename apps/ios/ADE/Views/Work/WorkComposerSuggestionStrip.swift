@@ -7,6 +7,7 @@ import SwiftUI
 /// draft. Visibility follows the controller's trigger state, not focus.
 struct WorkComposerSuggestionStrip: View {
   @ObservedObject var controller: WorkComposerSuggestionController
+  @Environment(\.verticalSizeClass) private var verticalSizeClass
 
   /// Rows grouped by section, in the order the controller produced them. The
   /// `@` menu has several groups; `/` and `#` have one.
@@ -83,22 +84,25 @@ struct WorkComposerSuggestionStrip: View {
               if let id { proxy.scrollTo(id, anchor: .center) }
             }
           }
-          .scrollIndicators(.hidden)
-          .frame(maxHeight: 280)
+          .scrollDismissesKeyboard(.never)
+          .scrollBounceBehavior(.basedOnSize)
+          .scrollIndicators(.visible)
+          .defaultScrollAnchor(.top)
+          .id(controller.activeMatch?.query)
+          // Reserve room for the floating title, draft, controls and keyboard.
+          .frame(maxHeight: verticalSizeClass == .compact ? 124 : 176)
         }
       }
       .background(
         RoundedRectangle(cornerRadius: 16, style: .continuous)
-          .fill(ADEColor.glassBackground)
+          .fill(ADEColor.surfaceBackground)
       )
-      .glassEffect(in: .rect(cornerRadius: 16))
       .overlay(
         RoundedRectangle(cornerRadius: 16, style: .continuous)
           .stroke(ADEColor.glassBorder, lineWidth: 0.75)
       )
       .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-      .shadow(color: Color.black.opacity(0.10), radius: 12, y: 4)
-      .transition(.opacity.combined(with: .move(edge: .bottom)))
+      .transition(.opacity)
       .accessibilityIdentifier("Work.Chat.Composer.SuggestionStrip")
     } else if let chip = controller.editingModelChip, let segment = controller.editingSegment {
       WorkModelChipEditorBar(controller: controller, chip: chip, segment: segment)
@@ -152,20 +156,18 @@ struct WorkComposerSuggestionStrip: View {
       }
         .font(.caption2.weight(.semibold))
         .foregroundStyle(accent)
-      Text(title.uppercased())
-        .font(.caption2.weight(.bold))
-        .tracking(0.6)
-        .foregroundStyle(ADEColor.textMuted)
+      Text(title)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(ADEColor.textSecondary)
       Spacer(minLength: 0)
       if showsProgress {
         ProgressView().controlSize(.mini)
       }
     }
     .padding(.horizontal, 12)
-    .padding(.top, 8)
-    .padding(.bottom, 4)
+    .padding(.vertical, 6)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(.ultraThinMaterial)
+    .background(ADEColor.raisedBackground)
     .accessibilityAddTraits(.isHeader)
   }
 
@@ -216,8 +218,8 @@ struct WorkComposerSuggestionStrip: View {
               .accessibilityHidden(true)
             }
             Text(subtitle)
-              .font(.caption2)
-              .foregroundStyle(ADEColor.textMuted)
+              .font(.caption)
+              .foregroundStyle(ADEColor.textSecondary)
               .lineLimit(1)
               .truncationMode(.middle)
           }
@@ -229,7 +231,7 @@ struct WorkComposerSuggestionStrip: View {
           .font(.caption)
           .foregroundStyle(ADEColor.textMuted)
           .accessibilityHidden(true)
-      } else if let effort = entry?.defaultEffort {
+      } else if let effort = suggestion.modelEffort {
         let tint = Color(uiColor: WorkModelChipStyle.effortTint(effort, tiers: entry?.reasoningTiers ?? []))
         Text(WorkModelMentionDetector.effortLabel(effort))
           .font(.caption2.weight(.semibold))
@@ -269,14 +271,14 @@ struct WorkComposerSuggestionStrip: View {
         Text(suggestion.title)
           .font(suggestion.kind == .slash
             ? .footnote.weight(.semibold).monospaced()
-            : .footnote.weight(.semibold))
+            : .subheadline.weight(.medium))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
           .truncationMode(suggestion.section == .files ? .middle : .tail)
         if let subtitle = suggestion.subtitle, !subtitle.isEmpty {
           Text(subtitle)
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
             .lineLimit(1)
             .truncationMode(.middle)
         }
@@ -333,7 +335,7 @@ struct WorkComposerSuggestionStrip: View {
     case .commands: kind = "Command"
     }
     let subtitle = suggestion.subtitle.map { ", \($0)" } ?? ""
-    let effort = suggestion.modelBlocked ? nil : suggestion.modelId.flatMap { controller.modelDirectory.entry(for: $0)?.defaultEffort }
+    let effort = suggestion.modelBlocked ? nil : suggestion.modelEffort
     let thinking = effort.map { ", \(WorkModelMentionDetector.effortLabel($0)) thinking" } ?? ""
     return "\(kind): \(suggestion.title)\(subtitle)\(thinking)"
   }
