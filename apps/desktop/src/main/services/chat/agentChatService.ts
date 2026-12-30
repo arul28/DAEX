@@ -15119,7 +15119,7 @@ export type DevicePickHost = DeviceDefaultsApi & {
   /** A new turn can end a dismissal. No message content goes to the picker. */
   onPersonMessage(sessionId: string): void;
   rootOf(sessionId: string): string;
-  sourceChanged?(sessionId: string, kind: DevicePickKind): void;
+  sourceChanged?(sessionId: string, kind: DevicePickKind): Promise<void>;
   /** The person answered a device card whose asker a restart ended; "no" is a decline and "closed" is a dismissal. */
   answerAfterRestart(sessionId: string, request: PendingInputRequest, answers: Record<string, string[]> | "no" | "closed"): Promise<void>;
   /** What the small line's Change panel shows. */
@@ -79753,8 +79753,10 @@ export function createAgentChatService(args: {
     // Update the no-op guard only AFTER that durable flush succeeds. A retry
     // after ENOSPC must not be mistaken for an already-persisted card.
     cache.set(cardId, { fingerprint, createdAt });
-    // A line that became a record is followed at once by the new line.
+    // A source reset can retire a line without immediately posting another.
+    // Retain its history in the transcript, never as a current routing hint.
     if (pickKind && !card.devicePick?.past) managed.devicePickLines = { ...managed.devicePickLines, [pickKind]: { ...card, createdAt } };
+    else if (pickKind && managed.devicePickLines?.[pickKind]?.cardId === cardId) delete managed.devicePickLines[pickKind];
     persistChatState(managed);
   };
 
@@ -119883,7 +119885,7 @@ ${schedule.prompt}`
     // platform-neutral chat routes even if there is a default Mac.
     if (args?.kind === "mac") {
       const pick = devicePickHost?.pickFor(managed.session.id, "mac");
-      if (pick && pick.place !== "ask") {
+      if (pick) {
         const key = placeMachineKey(pick.place);
         if (key) sources.app = sources.screen = { kind: "machine", machineKey: key, machineName: pick.label, chosenAt: pick.at };
         else if (pick.place === DEVICE_PLACE_CLOUD_MAC) sources.app = sources.screen = { kind: "cloud", os: "mac", chosenAt: pick.at };
@@ -119900,16 +119902,21 @@ ${schedule.prompt}`
    * The chat's device choices with the person's picks over them: a pick is
    * where the work runs, whatever the agent chose with `daex devices use`.
    */
+  const parentDeviceSources = (managed: ReturnType<typeof deviceSourcesSession>) => {
+    const root = devicePickHost?.rootOf(managed.session.id);
+    return root && root !== managed.session.id ? deviceSourcesSession(root).state.deviceSources : null;
+  };
   const sourcesUnderPicks = (managed: ReturnType<typeof deviceSourcesSession>): ChatDeviceSources => {
     const sources: ChatDeviceSources = { ...(managed.state.deviceSources ?? {}) };
-    const root = devicePickHost?.rootOf(managed.session.id);
-    const parent = root && root !== managed.session.id ? deviceSourcesSession(root).state.deviceSources : null;
+    const parent = parentDeviceSources(managed);
     for (const kind of ["ios", "android"] as const) {
       // Follow a named personal machine across helpers. A borrowed Cloud
       // computer belongs to the chat that acquired it.
       if (parent?.[kind]?.kind === "machine") sources[kind] = parent[kind];
       const pick = devicePickHost?.pickFor(managed.session.id, kind);
-      if (!pick || pick.place === "ask") continue;
+      // Ask me masks any previous route, including an inherited one. Only
+      // a concrete answer can put a destination back in the dispatch path.
+      if (!pick) continue;
       const machineKey = placeMachineKey(pick.place);
       if (machineKey) sources[kind] = { kind: "machine", machineKey, machineName: pick.label, chosenAt: pick.at };
       else if (pick.place === DEVICE_PLACE_CLOUD_IPHONE) sources[kind] = { kind: "cloud", chosenAt: pick.at };
@@ -119943,7 +119950,7 @@ ${schedule.prompt}`
     });
   };
 
-  const setDeviceSource = (args: ChatSetDeviceSourceArgs | null | undefined): ChatDeviceSourcesResult => {
+  const setDeviceSource = async (args: ChatSetDeviceSourceArgs | null | undefined): Promise<ChatDeviceSourcesResult> => {
     const managed = deviceSourcesSession(args?.sessionId);
     const kind = args?.kind;
     if (!isDeviceKind(kind)) throw new Error("kind must be ios, android, screen or app.");
@@ -119963,12 +119970,22 @@ ${schedule.prompt}`
         : "source must be { kind: \"here\" }, { kind: \"machine\", machineKey, machineName } or { kind: \"cloud\" }.");
     }
     const before = managed.state.deviceSources?.[kind];
+    if (kind === "ios" || kind === "android") {
+      const pick = devicePickHost?.pickFor(managed.session.id, kind);
+      if (pick?.place === "ask") {
+        throw new AdeExpectedError(`Ask me is enabled. Run daex devices ask ${kind} before choosing a computer.`, "user");
+      }
+      const inherited = parentDeviceSources(managed)?.[kind];
+      if (!pick && inherited?.kind === "machine" && (chosen?.kind !== "machine" || chosen.machineKey !== inherited.machineKey)) {
+        throw new AdeExpectedError(`This helper follows the parent chat's ${kind} computer. Change the source in the parent chat.`, "user");
+      }
+    }
     managed.state.deviceSources = Object.keys(next).length ? next : null;
     managed.save();
-    if ((kind === "ios" || kind === "android") && (before?.kind !== chosen?.kind
+    if ((kind === "ios" || kind === "android") && (source?.kind === "here" || before?.kind !== chosen?.kind
       || (before?.kind === "machine" && chosen?.kind === "machine" && before.machineKey !== chosen.machineKey)
       || (before?.kind === "cloud" && chosen?.kind === "cloud" && before.os !== chosen.os))) {
-      devicePickHost?.sourceChanged?.(managed.session.id, kind);
+      await devicePickHost?.sourceChanged?.(managed.session.id, kind);
     }
     return { sessionId: managed.session.id, sources: sourcesUnderPicks(managed) };
   };

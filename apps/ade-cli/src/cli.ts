@@ -53292,6 +53292,11 @@ async function runCli(
   }
   // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its machine as `<chat> --machine <pinned machine>`.
   const parsed = await routedFromForeignChatId(extractMachineTargeting(chosen));
+  if (parsed.options.macApp && !hasHelpFlag(parsed.command) && parsed.command[1] !== "help") {
+    if (parsed.options.allMachines || (!parsed.options.machine && process.platform !== "darwin")) {
+      throw new CliUsageError("Mac app work needs one Mac. Use daex devices ask mac to choose one in this chat, or pass --machine <Mac>.");
+    }
+  }
   await applyAccountProjectSelector(parsed.options);
   return await withShellScopeFor(parsed.options, async () => {
     if (isChatLocateCommand(parsed.command)) return await runChatLocate(parsed);

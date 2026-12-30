@@ -957,9 +957,9 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       remember(lines, key, line);
       void (async () => {
         if (record) await chats.postLine(id, record);
-        await chats.postLine(id, line);
+        if (lines.get(key) === line) await chats.postLine(id, line);
       })().catch((error: unknown) => {
-        lines.delete(key);
+        if (lines.get(key) === line) lines.delete(key);
         deps.warn("device_pick.line_failed", { error: error instanceof Error ? error.message : String(error) });
       });
     }
@@ -1231,12 +1231,21 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
 
   const host: DevicePickHost = {
     rootOf: store.rootOf,
-    sourceChanged: (sessionId, kind) => {
+    sourceChanged: async (sessionId, kind) => {
       const key = keyOf(store.rootOf(sessionId), kind);
       remember(cancelledAt, key, ++generation);
       stopWait(key);
-      // Do not treat a previous automatic route as the newly selected one.
-      if (lines.get(key)?.devicePick?.scope == null) remember(lines, key, null);
+      // The last automatic route may exist only on disk after a restart.
+      // Retire the root and caller's lines without erasing their history.
+      const retiring: Promise<void>[] = [];
+      for (const id of new Set([store.rootOf(sessionId), sessionId])) {
+        const line = lineOf(id, kind);
+        const used = line?.devicePick;
+        if (!line || !used || used.scope != null || used.past) continue;
+        remember(lines, keyOf(id, kind), null);
+        retiring.push(chats.postLine(id, writeLine(line.cardId, { ...used, next: null, past: true })));
+      }
+      await Promise.all(retiring);
     },
     ...createDeviceDefaults(deps),
     cancelPeerWaits,

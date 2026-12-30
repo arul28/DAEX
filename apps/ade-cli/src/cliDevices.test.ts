@@ -23,6 +23,7 @@ const ROSTER = [
   { machineKey: "k-here", name: "This cloud computer", online: true, isThisMachine: true, platform: "darwin" },
   { machineKey: "k-studio", name: "Studio", online: true, platform: "darwin" },
   { machineKey: "k-mini", name: "Mini", online: true, platform: "darwin" },
+  { machineKey: "k-pc", name: "Office PC", online: true, platform: "win32" },
   { machineKey: "k-other-cloud", name: "Other lane", online: true, platform: "darwin" },
 ];
 
@@ -187,10 +188,16 @@ it("uses the Mac source only on explicit Mac work and consumes routing flags on 
   expect((await route("app", "launch", "--", "npm", "start", "--mac-app")).options.machine).toBeFalsy();
   const status = (...flags: string[]) => runCli(["--socket", socketPath, "--project-root", dir, "app-control", "status", "--mac-app", ...flags, "--json"]);
   await status();
-  await status("--here");
+  if (process.platform === "darwin") await status("--here");
+  else await expect(status("--here")).rejects.toThrow(/one Mac/);
+  await expect(status("--machine", "Office PC")).rejects.toThrow(/verify.*Mac/);
   await status("--machine", "Mini");
   await expect(status("--here", "--machine", "Studio")).rejects.toThrow(/--here/);
-  expect(deviceCalls).toMatchObject([{ args: { machine: "k-studio" } }, { args: { machine: null } }, { args: { machine: "k-mini" } }]);
+  expect(deviceCalls).toMatchObject([
+    { args: { machine: "k-studio" } },
+    ...(process.platform === "darwin" ? [{ args: { machine: null } }] : []),
+    { args: { machine: "k-mini" } },
+  ]);
   for (const { args } of deviceCalls) expect(args).not.toHaveProperty("macApp");
 });
 

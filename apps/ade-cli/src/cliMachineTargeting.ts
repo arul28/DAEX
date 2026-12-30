@@ -1112,6 +1112,9 @@ export async function createMachineRemoteConnection(
         if (options.deviceMachineKey && selected?.machineKey !== options.deviceMachineKey) {
           throw new CliUsageError("Could not confirm the saved computer on this account. Check the device choice before running this command.");
         }
+        if (options.macApp && neededSystemOfPlatform(selected?.platform) !== "mac") {
+          throw new CliUsageError("Could not verify the selected computer is a Mac. Use daex devices ask mac or pass --machine <Mac>.");
+        }
         if (!selected) return;
         // Keep every step of this operation on the computer we checked, even
         // if its display name changes between the sync and the device call.
@@ -2020,7 +2023,7 @@ export async function createMachineRemoteConnection(
         return await socketClient.request(method, params);
       }
       // Also cover proof, folder and setup calls that precede the device action.
-      if (options.deviceMachineKey) await assertNotCloudLaneForRemoteWork();
+      if (options.deviceMachineKey || options.macApp) await assertNotCloudLaneForRemoteWork();
       if (method === "ade/actions/call" && params?.name === "ingest_computer_use_artifacts") {
         return await fileRemoteCapturesHere(params);
       }

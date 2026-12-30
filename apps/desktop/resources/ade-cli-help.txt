@@ -2326,6 +2326,9 @@ App Control
   attach to the same app; DAEX keeps the session and turns captures into chat
   context. Aliases: `daex app` and `daex electron`.
 
+  For a Mac app, pass --mac-app on launch and each follow-up before any --.
+  Use --here or --machine <name> to override the chat's Mac for one command.
+
   Each lane has its own session. --lane defaults to ADE_LANE_ID and --chat-session
   to ADE_CHAT_SESSION_ID. With neither, a call made from inside a lane worktree
   is bound to that lane; anywhere else it is refused. "launch" or "connect" on
