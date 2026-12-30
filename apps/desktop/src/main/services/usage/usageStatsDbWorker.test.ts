@@ -18,7 +18,7 @@ function seedProject(db: AdeDb, id: string, root: string) {
           values (?, ?, 'Synthetic', 'main', ?, ?)`, [id, root, at(1), at(8)]);
 }
 
-describe("daily project usage on disk", () => {
+describe("project usage on disk", () => {
   let root: string;
   let dbPath: string;
   let db: AdeDb;
@@ -200,6 +200,69 @@ describe("daily project usage on disk", () => {
     } finally {
       service.dispose();
       sibling.close();
+    }
+  });
+
+  it("reads interactive project usage off-thread on WAL and retains local stats before WAL is enabled", async () => {
+    db.run(`insert into ai_usage_log(id, timestamp, feature, provider, input_tokens, duration_ms, success)
+            values ('interactive', ?, 'chat', 'claude', 42, 200, 1)`, [at(8)]);
+    db.run(`insert into usage_events(id, project_id, client_surface, action, feature, occurred_at)
+            values ('interactive-event', 'p', 'desktop', 'chat.send', 'chat', ?)`, [at(8)]);
+    expect(fs.statSync(dbPath + "-wal").size).toBeGreaterThan(0);
+
+    const service = createUsageTrackingService({
+      logger,
+      dependencies: {
+        scanClaudeLogs: async () => [],
+        scanGitHubStats: async () => { throw new Error("offline"); },
+      },
+    });
+    const scope = service.attachProjectScope({ key: "interactive", db, dailyDatabase: { dbPath, projectId: "p" } });
+    try {
+      const pending = scope.getAdeUsageStats({ ...range, scope: "project" });
+      const concurrent = scope.getAdeUsageStats({ ...range, scope: "project" });
+      expect(hasActiveUsageStatsWorker(dbPath)).toBe(true);
+      const stats = await pending;
+      expect(hasActiveUsageStatsWorker(dbPath)).toBe(false);
+      expect((await concurrent).summary).toEqual(stats.summary);
+      expect(stats.summary).toMatchObject({ trackedAdeTokens: 42, totalInteractions: 1 });
+
+      expect(db.all<{ journal_mode: string }>("PRAGMA journal_mode = DELETE")[0]?.journal_mode).toBe("delete");
+      db.run(`insert into usage_events(id, project_id, client_surface, action, feature, occurred_at)
+              values ('non-wal-event', 'p', 'desktop', 'chat.send', 'chat', ?)`, [at(8)]);
+      const localStats = await scope.getAdeUsageStats({ since: range.since, until: range.until, scope: "project" });
+      expect(hasActiveUsageStatsWorker(dbPath)).toBe(false);
+      expect(localStats.summary).toMatchObject({ trackedAdeTokens: 42, totalInteractions: 2 });
+      expect(db.all<{ journal_mode: string }>("PRAGMA journal_mode")[0]?.journal_mode).toBe("delete");
+    } finally {
+      scope.dispose();
+      service.dispose();
+    }
+  });
+
+  it("cancels queued distinct interactive ranges on scope disposal with AbortError and releases SQLite", async () => {
+    const service = createUsageTrackingService({
+      logger,
+      dependencies: {
+        scanClaudeLogs: async () => [],
+        scanGitHubStats: async () => { throw new Error("offline"); },
+      },
+    });
+    const scope = service.attachProjectScope({ key: "queued", db, dailyDatabase: { dbPath, projectId: "p" } });
+    const priorRange = { since: at(7, 0), until: new Date(2026, 6, 7, 23, 59, 59, 999).toISOString() };
+    try {
+      const first = scope.getAdeUsageStats({ ...range, scope: "project" });
+      const queued = scope.getAdeUsageStats({ ...priorRange, scope: "project" });
+      expect(hasActiveUsageStatsWorker(dbPath)).toBe(true);
+      scope.dispose();
+      const [firstResult, queuedResult] = await Promise.allSettled([first, queued]);
+      expect(firstResult).toMatchObject({ status: "rejected", reason: { name: "AbortError" } });
+      expect(queuedResult).toMatchObject({ status: "rejected", reason: { name: "AbortError" } });
+      expect(hasActiveUsageStatsWorker(dbPath)).toBe(false);
+      expect(db.all<{ journal_mode: string }>("PRAGMA journal_mode = DELETE")[0]?.journal_mode).toBe("delete");
+    } finally {
+      scope.dispose();
+      service.dispose();
     }
   });
 });

@@ -196,7 +196,7 @@ import {
   readActivityDatabaseId,
   type AdeDatabaseUsageStats,
 } from "./usageStatsStore";
-import type { DailyUsageDatabase, DailyUsageRead } from "./usageStatsDbWorker";
+import type { DailyUsageDatabase } from "./usageStatsDbWorker";
 import {
   scanUsageLedgersInWorker,
   type UsageLedgerScanResult,
@@ -3403,7 +3403,7 @@ export type UsageTrackingProjectScopeInput = {
   logger?: Logger;
   captureAnalytics?: (input: ProductAnalyticsCapture) => void;
   /** Receives every snapshot the shared tracker publishes. */
-  onUpdate?: (snapshot: UsageSnapshot) => void;
+  onUpdate?: (snapshot: UsageSnapshot, serializeSnapshot?: () => string) => void;
   /** The providers this project has switched off in Settings, read at each poll. */
   disabledProviders?: () => ReadonlySet<string>;
 };
@@ -3952,10 +3952,10 @@ export function createUsageTrackingService({
     db: AdeDb | null;
     logger: Logger;
     captureAnalytics?: (input: ProductAnalyticsCapture) => void;
-    onUpdate?: (snapshot: UsageSnapshot) => void;
+    onUpdate?: UsageTrackingProjectScopeInput["onUpdate"];
     disabledProviders?: () => ReadonlySet<string>;
     rollupStore: AccountUsageRollupStore;
-    dailyReads: AbortController;
+    databaseReads: AbortController;
   };
 
   const makeScope = (input: UsageTrackingProjectScopeInput): AttachedScope => {
@@ -3963,7 +3963,7 @@ export function createUsageTrackingService({
     const scopeDb = input.db ?? null;
     return {
       key: input.key,
-      dailyReads: new AbortController(),
+      databaseReads: new AbortController(),
       projectRoot: input.projectRoot ?? null,
       db: scopeDb,
       logger: scopeLogger,
@@ -4498,12 +4498,16 @@ export function createUsageTrackingService({
   function emitUpdate(snapshot: UsageSnapshot): void {
     if (disposed) return;
     const view = quotaForDisplay(snapshot);
+    // Each project publishes the same view in its own event envelope. Share
+    // the encoding only within this dispatch, including during nested updates.
+    let json: string | undefined;
+    const serializeSnapshot = () => (json ??= JSON.stringify(view));
     // Constructor `onUpdate` lives on `defaultScope`. Attached project scopes
     // add their own. One loop, so a host cannot observe a snapshot the others
     // did not receive.
     for (const scope of allScopes()) {
       try {
-        scope.onUpdate?.(view);
+        scope.onUpdate?.(view, serializeSnapshot);
       } catch {
         // Never crash on callback error
       }
@@ -6440,7 +6444,7 @@ export function createUsageTrackingService({
   async function getAdeUsageStats(
     args: GetAdeUsageStatsArgs = {},
     forScope: AttachedScope = defaultScope,
-    dailyRead?: DailyUsageRead,
+    readDatabase?: (range: ResolvedAdeUsageRange) => Promise<AdeDatabaseUsageStats | null>,
   ): Promise<AdeUsageStats> {
     const nowMs = Date.now();
     const scope = normalizeScope(args.scope);
@@ -6471,12 +6475,17 @@ export function createUsageTrackingService({
     if (providerNeedsRefresh || githubNeedsRefresh) {
       refreshStatsInBackground(range, { provider: providerNeedsRefresh, github: githubNeedsRefresh }, exactRange, forScope);
     }
+    const databaseStats = readDatabase
+      ? await readDatabase(range)
+      : collectDatabaseStatsForRange(range, forScope.db);
+    if (readDatabase) {
+      serviceAbortController.signal.throwIfAborted();
+      forScope.databaseReads.signal.throwIfAborted();
+    }
     const stats = collectAdeUsageStats({
       snapshot,
       githubStats: githubCached,
-      databaseStats: dailyRead && forScope.db
-        ? await collectAdeDatabaseUsageStatsAsync(forScope.db, range, { ...dailyRead, logger: forScope.logger })
-        : collectDatabaseStatsForRange(range, forScope.db),
+      databaseStats,
       args,
       nowMs,
     });
@@ -6762,10 +6771,30 @@ export function createUsageTrackingService({
 
   function attachProjectScope(input: UsageTrackingProjectScopeInput) {
     const scope = makeScope(input);
-    attachedScopes.get(scope.key)?.dailyReads.abort();
+    attachedScopes.get(scope.key)?.databaseReads.abort();
     attachedScopes.set(scope.key, scope);
-    const dailySignal = AbortSignal.any([serviceAbortController.signal, scope.dailyReads.signal]);
-    const dailyDatabase = input.dailyDatabase;
+    const readSignal = AbortSignal.any([serviceAbortController.signal, scope.databaseReads.signal]);
+    const { dailyDatabase } = input;
+    const { db } = scope;
+    const readStats = db && dailyDatabase
+      ? (range: ResolvedAdeUsageRange, interactive = false) => collectAdeDatabaseUsageStatsAsync(db, range, {
+        ...dailyDatabase, signal: readSignal, logger: scope.logger, interactive,
+      })
+      : undefined;
+
+    // Share only the SQL snapshot. Provider costs, GitHub and account rollups
+    // still belong to each request. Daily reporting always gets a cold read.
+    const pending = new Map<string, Promise<AdeDatabaseUsageStats | null>>();
+    const readInteractive = readStats && !dependencies?.collectDatabaseStats
+      ? (range: ResolvedAdeUsageRange) => {
+        const key = JSON.stringify([range.since, range.until]);
+        const existing = pending.get(key);
+        if (existing) return existing;
+        const read = readStats(range, true).finally(() => pending.delete(key));
+        pending.set(key, read);
+        return read;
+      }
+      : undefined;
     let detached = false;
 
     const scopeStop = (): void => {
@@ -6784,16 +6813,15 @@ export function createUsageTrackingService({
       noteQuotaDemand,
       consumeResetCredit,
       consumeOwnResetCredit,
-      getAdeUsageStats: (args: GetAdeUsageStatsArgs = {}) => getAdeUsageStats(args, scope),
-      // Only the completed-day report pays for a separate SQLite reader.
+      getAdeUsageStats: (args: GetAdeUsageStatsArgs = {}) => getAdeUsageStats(args, scope, readInteractive),
       getDailyProjectUsageStats: async (until: string) => {
-        dailySignal.throwIfAborted();
+        readSignal.throwIfAborted();
         const stats = await getAdeUsageStats(
           { preset: "today", until, scope: "project" },
           scope,
-          dailyDatabase ? { ...dailyDatabase, signal: dailySignal } : undefined,
+          readStats,
         );
-        dailySignal.throwIfAborted();
+        readSignal.throwIfAborted();
         return stats;
       },
       getTurnUsageSummary: (args: GetTurnUsageSummaryArgs = {}) => getTurnUsageSummary(args, scope),
@@ -6822,7 +6850,7 @@ export function createUsageTrackingService({
       dispose: (): void => {
         if (detached) return;
         detached = true;
-        scope.dailyReads.abort();
+        scope.databaseReads.abort();
         scopeStop();
         if (attachedScopes.get(scope.key) === scope) attachedScopes.delete(scope.key);
         const rootKey = scopeRootKey(scope.projectRoot);
