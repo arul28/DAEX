@@ -73437,6 +73437,9 @@ export function createAgentChatService(args: {
     credentialId: requestedCredentialId,
     openCodeSelection,
     openCodePinInvalid,
+    openCodeRecoveryHold,
+    openCodeResumeRequired,
+    openCodeReconnectedAt,
     connectionKeyVersion,
     disableAutomaticApiKey,
     cloudKeyVersion,
@@ -73817,6 +73820,7 @@ export function createAgentChatService(args: {
 
     const openCodePin = (restoringOpenCodeHistory ? persistedOpenCodePin : openCodeLaunchPin)({
       openCodeSelection, openCodePinInvalid, connectionKeyVersion,
+      openCodeRecoveryHold, openCodeResumeRequired, openCodeReconnectedAt,
     });
     if (openCodeSelection && (effectiveProvider !== "opencode" || trimmedPresetId || requestedCredentialId?.trim())) {
       throw new AdeExpectedError("Choose a single OpenCode connection for this chat.", "user");
