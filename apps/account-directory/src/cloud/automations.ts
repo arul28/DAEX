@@ -197,8 +197,22 @@ function parseTrigger(value: unknown): CloudAutomationTrigger | string {
   return "DAEX Cloud runs a rule on a schedule, a custom webhook or Run now. Other triggers run on one of your computers.";
 }
 
-/** The registration's body as one, or the sentence that says what's wrong. */
+const KEY_REQUIRED = "Choose Use key for this automation or pick a different model. Cloud automations cannot run on Claude or ChatGPT subscriptions.";
+
+function needsKeyChoice(spec: CloudAutomationSpec): boolean {
+  const { provider, credentialId } = spec.chat;
+  return (provider === "claude" || provider === "codex") && credentialId !== "default";
+}
+
 export function parseRegistration(body: Record<string, unknown>): CloudAutomationRegistration | string {
+  const registration = parseRule(body);
+  if (typeof registration === "string") return registration;
+  return registration.enabled && needsKeyChoice(registration.spec) ? KEY_REQUIRED : registration;
+}
+
+// Rules saved before Cloud required an explicit key can still be read.
+// Check permission to run separately, including for manual and queued starts.
+function parseRule(body: Record<string, unknown>): CloudAutomationRegistration | string {
   const ruleVersion = multilineShortString(body.ruleVersion, 64);
   if (!ruleVersion) return "A registration needs the rule's version.";
   if (typeof body.enabled !== "boolean") return "A registration says whether the rule is on.";
@@ -230,9 +244,6 @@ export function parseRegistration(body: Record<string, unknown>): CloudAutomatio
   if (!provider || !modelId || !permissions || effort === undefined || !prompt?.trim()) return "A rule on DAEX Cloud needs its model, permissions and prompt.";
   if (chat?.credentialId != null && (chat.credentialId !== "default" || !["claude", "codex", "antigravity"].includes(provider))) {
     return "Choose a supported Cloud API key for this automation.";
-  }
-  if (body.enabled && (provider === "claude" || provider === "codex") && chat?.credentialId !== "default") {
-    return "Choose Use key for this automation or pick a different model. Cloud automations cannot run on Claude or ChatGPT subscriptions.";
   }
   // Room for the trigger's own text the server adds.
   if (prompt.length > CLOUD_LAUNCH_MAX_PROMPT_CHARS - MAX_TRIGGER_BODY_CHARS - 2_000) return "This rule's prompt is too long for DAEX Cloud.";
@@ -281,11 +292,14 @@ function specOf(row: RuleRow): CloudAutomationSpec | null {
     return null;
   }
   const checked = parsed && typeof parsed === "object"
-    ? parseRegistration({ ruleVersion: row.rule_version, enabled: row.enabled === 1, spec: parsed })
+    ? parseRule({ ruleVersion: row.rule_version, enabled: row.enabled === 1, spec: parsed })
     : "not an object";
   if (typeof checked === "string") {
     reportCloudFailure("cloud.automation_spec_unreadable", { ruleId: row.rule_id, error: "shape" });
     return null;
+  }
+  if (checked.enabled && needsKeyChoice(checked.spec)) {
+    reportCloudFailure("cloud.automation_spec_unreadable", { ruleId: row.rule_id, code: "key_required" });
   }
   return checked.spec;
 }
@@ -735,6 +749,7 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
   const { now } = deps;
   const spec = specOf(rule);
   if (!spec) return failRun(env, { rule }, run.run_id, "DAEX Cloud can't read this rule. Change it and save it on one of your computers.", now);
+  if (needsKeyChoice(spec)) return failRun(env, { rule }, run.run_id, KEY_REQUIRED, now);
   if (isAdeFreeModelId(spec.chat.modelId)) return failRun(env, { rule }, run.run_id, FREE_MODEL_AUTOMATION_REFUSAL, now, { email: true });
   const origin = await cloneOriginOf(env.DB, rule.user_id, spec.project.origin) ?? spec.project.origin;
   if (!GIT_ORIGIN.test(origin) && rule.git_ok === 0 && rule.repo_visibility === "private") {
@@ -1143,17 +1158,19 @@ export async function handleAutomationDelivery(request: Request, env: RelayEnv, 
     summary: `${method} delivery`,
     body,
     method,
-    fields: spec ? bodyFieldsFor(spec.chat.prompt, fullBody) : {},
     firedAt: Number.isFinite(receivedAt) ? receivedAt : now,
     deliveryId,
   };
   const answer = (run: RunRow) => json({ runId: run.run_id, state: run.state }, 202);
-  if (rule.enabled !== 1 || !webhook) {
+  if (rule.enabled !== 1 || !spec || !webhook) {
     return answer(await recordSkipped(env, rule, facts, rule.paused_reason === "storm" ? "The rule is paused." : "The rule is off.", now));
   }
   if (webhook.maxAgeMinutes && now - facts.firedAt > webhook.maxAgeMinutes * 60_000) {
     return answer(await recordSkipped(env, rule, facts, `The relay held it longer than the rule's ${webhook.maxAgeMinutes} minutes.`, now));
   }
+  // Skip before queuing so an unapproved delivery never stores its body.
+  if (needsKeyChoice(spec)) return answer(await recordSkipped(env, rule, facts, KEY_REQUIRED, now));
+  facts.fields = bodyFieldsFor(spec.chat.prompt, fullBody);
   // While the rule is still moving here from a computer, the delivery waits for the handover's end.
   return answer(await triggerRun(env, rule, facts, deps, rule.starts_at > now ? { notBefore: rule.starts_at } : {}));
 }

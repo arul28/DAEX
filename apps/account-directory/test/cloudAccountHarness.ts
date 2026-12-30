@@ -1,3 +1,4 @@
+import { encodeConnectionRoute } from "../../desktop/src/shared/connectionRoute";
 import { vi } from "vitest";
 import { MOVE_RECEIVED_COMMAND, MOVE_SERVED_COMMAND, MOVE_STILL_HELD_COMMAND } from "../src/cloud/computerCommands";
 import { runCloudMinuteCron } from "../src/cloud/cron";
@@ -303,4 +304,28 @@ export function landBeforeIn(data: Harness, match: RegExp, run: () => Promise<un
       return db.batch(statements);
     },
   } as unknown as D1Database;
+}
+
+/** Saved chat revision and, for restore tests, a relay that initially serves a replacement key. */
+export function savedChatConnection(kind: string, relay?: Harness) {
+  const id = "50cc47e6-7c15-45e1-aac9-27c28692c32a";
+  const generic = kind.startsWith("opencode-");
+  const model = generic ? `opencode/daex-${id}/vendor%2Fmodel` : kind === "direct" ? "vendor/model" : "opencode/opencode-go/model-one";
+  const provider = kind === "direct" ? "claude" : "opencode";
+  const presetId = encodeConnectionRoute({ harness: "claude", id, revision: "r1", model });
+  const consoleRoute = { openCodeSelection: { id: "api:" + id, source: "opencode-go", keyVersion: "r1" }, connectionKeyVersion: "r1" };
+  const settings = generic ? { modelId: model, connectionKeyVersion: "r1" } : kind === "direct" ? { presetId } : consoleRoute;
+  const row = {
+    id, revision: "r2", harnesses: [provider], keyTail: "1234", headerNames: [], models: [generic ? "vendor/model" : model],
+    where: { mode: "everywhere", machines: [] },
+    ...(kind !== "console" ? { format: generic ? "chat" : "anthropic", baseUrl: "https://api.example.test" }
+      : { openCodeConsole: true, format: "chat", baseUrl: "https://opencode.ai/inference/openai/v1" }),
+  };
+  if (relay) Object.assign(relay.env, {
+    PUSH_RELAY_URL: "https://relay.test",
+    ACTIVITY_RELAY: { fetch: async (input: RequestInfo | URL) => Response.json(
+      new URL(String(input)).pathname.endsWith("/api-connections") ? { connections: [row] } : {},
+    ) },
+  });
+  return { generic, model, provider, presetId, consoleRoute, settings, row };
 }

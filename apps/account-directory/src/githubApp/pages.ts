@@ -33,8 +33,8 @@ function page(document: string, status: number, csp: string = PAGE_CSP): Respons
   });
 }
 
-/** Which sign-in a page is about: the DAEX GitHub App, or DAEX Upstream's own (`GithubSignInApp`). */
-type PageUse = "app" | "upstream";
+/** Which sign-in a page is about: the DAEX GitHub App, DAEX Upstream, or DAEX for Copilot. */
+type PageUse = "app" | "upstream" | "copilot";
 
 const GITHUB_LABEL = "GitHub account";
 const ADE_LABEL = "DAEX account";
@@ -67,7 +67,11 @@ export function confirmPage(input: {
   const approval = input.approvalPending ? `<p class="note">${APPROVAL_PENDING_NOTE}</p>` : "";
   const formAction = ["'self'", input.returnTarget].filter(Boolean).join(" ");
   const document = brandDocument({
-    title: input.use === "upstream" ? "Connect GitHub to DAEX Upstream?" : "Connect GitHub to DAEX?",
+    title: input.use === "upstream"
+      ? "Connect GitHub to DAEX Upstream?"
+      : input.use === "copilot"
+        ? "Connect GitHub Copilot to DAEX?"
+        : "Connect GitHub to DAEX?",
     // Without a verified email the page cannot name the ADE account, so it
     // sends the person to ADE to check which account is signed in.
     card: `<p class="sub">${identity.adeAccount
@@ -100,16 +104,22 @@ const REQUEST_SENT_NOTE = "Your organization's owners need to approve DAEX for G
 
 /** Desktop and CLI: the grant is saved. `replacedLogin`: the account was connected to another GitHub user before. */
 export function connectedPage(identity: PageIdentity, replacedLogin: string | null, approvalPending = false, use: PageUse = "app"): Response {
-  const disconnect = use === "upstream" ? "disconnect GitHub on any Upstream issue in DAEX" : "disconnect GitHub in DAEX Settings";
+  const disconnect = use === "upstream"
+    ? "disconnect GitHub on any Upstream issue in DAEX"
+    : use === "copilot"
+      ? "disconnect this Copilot account in DAEX Settings"
+      : "disconnect GitHub in DAEX Settings";
   const replaced = replacedLogin && replacedLogin.toLowerCase() !== identity.githubLogin.toLowerCase()
     ? `<p class="note">This replaced GitHub @${escapeHtml(replacedLogin)}. If you did not want that, ${disconnect} and connect again.</p>`
     : "";
   const approval = approvalPending ? `<p class="note">${APPROVAL_PENDING_NOTE}</p>` : "";
   const document = brandDocument({
-    title: "GitHub is connected",
+    title: use === "copilot" ? "GitHub Copilot is connected" : "GitHub is connected",
     card: `<p class="sub">${use === "upstream"
       ? "Your agent can now open Upstream pull requests from your GitHub account."
-      : "DAEX can use GitHub for you on every device where you use this DAEX account."}</p>
+      : use === "copilot"
+        ? "DAEX can now use this GitHub account for Copilot across your computers and DAEX Cloud."
+        : "DAEX can use GitHub for you on every device where you use this DAEX account."}</p>
 ${identityChain({
     github: { label: GITHUB_LABEL, value: `@${identity.githubLogin}` },
     ade: { label: ADE_LABEL, value: identity.adeAccount ?? "Your DAEX account", dim: !identity.adeAccount },

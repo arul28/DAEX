@@ -1,25 +1,49 @@
-# A device on another machine
+# Choosing a machine for work
 
-You can use any device on any of the person's machines: an iPhone simulator,
-an Android emulator, a screen (Mac, Windows or Linux Desktop), an app under
-App Control.
+Apply the person's instructions to the whole job, including shells, builds,
+devices, apps, proof and helpers. Read the current request in context. Never
+scan chat history for machine names or approval.
 
-**iPhone and Android checks on your own local computers ($0).** Start with the device command or `daex apple plan preview --ask`. DAEX can use a verified, healthy computer with `checks: auto` and shows a quiet **Change** line. The first decision can still ask about a busy computer, disabled automatic checks, or cost.
+- “My Mac Studio is fine for this” expresses intent to use that Mac within
+  existing permissions. Match it to one trusted machine. A passing mention
+  or quoted example alone selects nothing.
+- “Only X” rules out every other machine. If X is unavailable, report the
+  actual reason and stop that work. Never offer a picker or fallback card.
+  “Allow any machines” removes location restrictions within existing permissions.
+- Otherwise prefer this computer when safe and capable, then a personal
+  computer the person allows. Consider DAEX Cloud last with separate approval
+  (**daex-cloud**). Reassess capability, load and permissions between jobs.
+  Keep an active run on the same machine and device through retries, proof
+  and cleanup. Give helpers the same target and slot.
+- Use `--machine "<name>"` for explicit routing. A chat approval for checks
+  on a personal Mac covers later checks on that Mac in this chat and its
+  helpers while valid. It neither fixes the destination for unrelated jobs
+  nor changes the account's automatic checks policy. Never bypass security
+  or infer permission for sensitive access, publishing or a price.
 
-**A saved computer is busy.** If load alone blocks it, keep that choice. Tell the person once that you'll wait and that they can ask for other options. On `device_pick_cooling` or `answerWait.state = cooling`, continue other work. DAEX wakes the chat to retry there. If they ask to switch, run `daex devices ask ios --change --why "The selected computer is busy"` (use `android` for Android). Closing that optional picker keeps the original wait. A No or Stop ends it. Don't open another card while one is pending. Mac desktop access, lost permissions, unavailable computers and paid work retain their own checks.
+## When a decision is needed
 
-**Remote shells (`daex shell start --machine`) and other actions:** a normal check on a `healthy` own computer that has the project runs with no question; say what ran where. When to ask first: daex-cli-control-plane, "Wrong operating system or missing hardware?". Put any step that needs their hands there (see **Limits** below) in the same question; for App Control let DAEX's card ask.
+Check the facts first. For example, “This PC lacks Xcode. Mac Studio has it,
+but a build there would compete with two running builds.” Explain the impact
+before requesting the missing permission. Use `daex devices ask ios` (also
+`android` or `mac`) only for a real device decision, such as two matching Macs.
+For a requested change, include `--change --why "<reason>"`. Let DAEX handle
+required approvals once. Never ask again in chat or reroute around a refusal.
 
-## Find a device, pick it once
+Continue unrelated work while a card is pending. Closing grants nothing new.
+After **No**, stop. Only if the person explicitly asks to retry, check `daex devices current --text`. For the same approved personal computer, run `daex devices use "ios@Mac Studio" --retry` with the actual iOS or Android device ID. This rechecks permission and load without a card. If refused, explain why and leave it stopped. Never retry automatically, change hosts or infer spending consent.
+On `device_pick_cooling` or `answerWait.state = cooling`, explain the wait
+once and resume there when DAEX wakes the chat. Don't poll or reopen the card.
+
+## Find a device
 
 ```bash
 daex devices --text                           # every device you can use, plus per-machine desktop capabilities
 daex devices --kind screen --text             # desktop screens + read-only viewing, input and streaming summary
 daex machines list --capabilities --text      # read-only per-machine capability summary (--json for structured fields)
 daex devices --kind ios --text                # only iPhones
-daex devices use "ios@MacBook Pro"            # this chat's iPhone is on the MacBook from now on
+daex apple status --machine "Mac Studio" --text  # inspect the requested Mac
 daex devices current --text                   # what this chat picked
-daex devices use ios@here                     # back to this machine
 ```
 
 ### Check desktop capabilities before acting (read-only)
@@ -51,16 +75,22 @@ screen --text` (or `daex devices --json`) or `daex machines list --capabilities
   capability is `unknown`.
 
 A device id is `<kind>@<source>`. Kinds: `ios`, `android`, `screen`, `app`.
-The source is `here`, another machine's name or key, or `cloud` (DAEX Cloud iPhone for `ios@cloud`, or a borrowed DAEX Cloud runner shared by this lane for `app@cloud`, `screen@cloud`, `android@cloud`, and `ios@cloud --os mac` — personal/non-lane chats stay chat-owned; optional `--os linux|mac` and `--size small|medium|large|xlarge` — never target individual cloud-lane VMs, and never auto-start paid cloud compute without the person's ask or `@DAEX Cloud` tag). Each row says what the
+The source is `here`, another machine's name or key, or `cloud`. After Cloud
+approval, `ios@cloud` targets the DAEX Cloud iPhone. A borrowed runner
+supports `app@cloud`, `screen@cloud`, `android@cloud` and `ios@cloud --os mac`.
+Never target individual cloud lane machines. See **daex-cloud** for runner
+sizes and sharing.
+
+Each row says what the
 device needs first ("SDK missing there", "repository missing there: use
 --clone"). A machine that did not answer (asleep) is listed as such. Listing starts
 and copies nothing. An `ios` row is never the Mac's already-booted simulator:
 `daex apple start` there gives this chat's lane its own (or attaches one,
 `--udid <udid>`), and `daex apple status` describes that one.
 
-After `use`, the plain commands (`daex apple launch`, `daex apple tap …`,
-`daex apple screenshot`) act on that device. The choice survives a restart.
-For one command only, name the machine: `daex apple screenshot --machine "MacBook Pro"`.
+For a deliberate chat-wide device choice, `daex devices use "ios@Mac Studio"`
+persists across restarts. For a particular job use `--machine` and keep the
+same target for follow-up actions, e.g. `daex apple screenshot --machine "Mac Studio"`.
 (`--device` on `daex apple` and `daex android` still picks which simulator or
 emulator, by name; it does not take an id.)
 `--machine-project` picks the project there.
@@ -95,20 +125,18 @@ A build or boot there can take minutes. The command waits (as long as it would
 on that machine, plus a minute) and prints `still running …` every 30 s. Do
 not run it again while it waits.
 
-When your turn ends, DAEX releases what you hold there (the device's claim,
-the screen's input). The simulator or emulator stays on for your next turn.
-Turn it off with `daex apple stop` or `daex android stop` (add `--machine
-<name>` if you did not pick it with `use`).
-`daex shell clean --machine <name>` deletes your code there and everything it
-held: its simulator session, emulator, screen and app. It names each folder it
-deleted (in every checkout of the repository there), or says nothing was there.
+Turn end releases input and device claims. A running device can still be in
+use. When finished, stop only resources you started and nobody else needs.
+Keep the original machine and slot for cleanup. Use `daex apple stop`,
+`daex android stop`, `daex screen stop` or `daex app-control stop` as
+appropriate. Check shared runner use before `daex cloud runner stop`.
 
-A chat you started and that is done can leave code there too. Delete it by its
-id (`workCopy.laneId` in that chat's `--machine` answers):
-`daex shell clean remote-work-<id> --machine <name>`. Only that chat, a chat
-above it, or the person may. Work nobody pushed and a copy where a command still
-runs stay, each named with the reason, and the command exits 1. `--force`
-deletes unpushed work too.
+`daex shell clean --machine <name>` removes remote code and its sessions.
+Reserve it for a confirmed disposable copy. Verify ownership, synced work
+and idle status first. To target a finished helper's copy, use its returned
+`workCopy.laneId` with `daex shell clean remote-work-<id> --machine <name>`.
+Report anything DAEX kept. Never force cleanup or delete a shared workspace
+just because a job ended.
 
 ## Limits
 
@@ -163,13 +191,10 @@ that machine sees "Driven by an agent on <your machine>" and can end your
 session; stop it yourself when done. `daex screen lease` and `daex screen start --shared` are refused
 there; use the default input.
 
-For more than a few commands there, start a subagent on that machine
-(`daex chat create --machine …`, see daex-cli-control-plane). Let one agent
-drive a device; other agents hand it work.
+Let one agent drive a device at a time. Helpers can use the same session in turn.
 
 ## DAEX Cloud iPhone
 
-For any iOS/iPadOS work across local Macs, peer Macs, or the DAEX Cloud iPhone
-(`ios@cloud`), start with `daex apple plan preview --ask --text` so DAEX picks
-a free Mac when available and asks cleanly before spending credits. See
-**daex-apple** (`references/cloud-iphone.md`) and **daex-expo** for details.
+Use `daex apple plan preview --text` to inspect routes. Use `--ask` only for a
+needed decision or approval. See **daex-apple** (`references/cloud-iphone.md`)
+and **daex-expo** for details.

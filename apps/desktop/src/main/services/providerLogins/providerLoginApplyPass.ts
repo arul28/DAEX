@@ -12,8 +12,8 @@ import { legacyCloudCodexKeyHash } from "../adeCloud/cloudSignInBoot";
  * where this computer has no sign-in of its own for that provider. It never
  * replaces a local sign-in (a collision is logged once), never writes a
  * saved ADE Cloud key or an env variable, and never takes this computer's
- * own copy back. Claude signs in on each computer. DAEX also never copies a GitHub
- * credential (Copilot's GitHub CLI login).
+ * own copy back. Claude signs in on each computer. Copilot resolves OAuth
+ * and fine-grained PATs separately from provider login sync.
  *
  * On any computer, a copy that has already expired and that nothing here can
  * renew is not written (`deadHere`): the status says "expired" and names the
@@ -58,9 +58,7 @@ import { PROVIDER_LOGIN_VAULT_KIND, isOriginOf, loginContentHash, parseProviderL
 import type { ProviderLoginStateFile } from "./providerLoginState";
 import {
   OVERWRITE_SAFE,
-  GITHUB_LOGIN_KEY_ID,
   SAVED_KEYS,
-  accountGithubLogin,
   clearLocalSlotsForPlace,
   isAppliedShadowedByOsStore,
   isForChosenComputers,
@@ -101,13 +99,13 @@ type ApplyPolicy = {
   ownCopy: boolean;
   /** The full copy of a renewing sign-in this computer took the renewal over for. */
   renewal: boolean;
-  /** Copilot's token in the launch helper (G1). */
+  /** Maintain the legacy Cloud key in the Copilot launch helper. */
   copilot: boolean;
 };
 
 const CLOUD_COMPUTER_POLICY: ApplyPolicy = { down: false, takes: () => true, savedKeysAndEnv: true, ownCopy: true, renewal: true, copilot: true };
 /**
- * Never down: Claude, Antigravity, Codex and legacy proxy logins (never carried), and Copilot (a GitHub credential).
+ * These providers keep their CLI logins on the computer that signed in.
  */
 const NEVER_DOWN: ReadonlySet<ProviderLoginProvider> = new Set(["claude", "codex", "antigravity", "copilot", "proxy"]);
 const OWN_COMPUTER_POLICY: ApplyPolicy = {
@@ -239,7 +237,7 @@ export function createApplyPass(s: SyncShared) {
     }
     state.applied = left;
     state.env = {};
-    // Copilot's token lives only in the launch helper (G1).
+    // Clear any legacy Copilot key left in the launch helper.
     setCopilotCarriedToken(null);
     for (const provider of providers) afterApplyChange(provider);
   }
@@ -291,7 +289,6 @@ export function createApplyPass(s: SyncShared) {
   /** The words for a pick in "Switched to <label>." (step 3d): the account's email, else the computer the sign-in came from. */
   function pickLabel(vault: ProviderLoginVault, key: string): string {
     if (key === "key") return "your saved key";
-    if (key === GITHUB_LOGIN_KEY_ID) return "your GitHub login";
     const row = vault.list(ACCOUNT_SCOPE_ALL).find((entry) => entry.kind === PROVIDER_LOGIN_VAULT_KIND && entry.key === key);
     const meta = row && !row.deleted ? metaFor(vault, row) : null;
     const email = meta?.account?.email?.trim();
@@ -343,7 +340,7 @@ export function createApplyPass(s: SyncShared) {
     // A native key belongs to one chosen chat. Never install it in a shared
     // login file or process environment, even if new chats default to it.
     // Reconciliation below retires only unchanged copies from older versions.
-    if (id === "codex" || id === "antigravity" || id === "claude") return null;
+    if (id === "codex" || id === "antigravity" || id === "claude" || id === "copilot") return null;
     return readCloudKeyToken(id, (kind, key) => vault.get(ACCOUNT_SCOPE_ALL, kind, key));
   }
 
@@ -456,10 +453,6 @@ export function createApplyPass(s: SyncShared) {
       if (wants.has(spec.provider)) continue;
       const token = savedKeyToken(spec.id, vault);
       if (token) wants.set(spec.provider, keyWant(spec.provider, spec.provider, spec.id, token));
-    }
-    if (setting.enabled && !wants.has("copilot")) {
-      const token = accountGithubLogin(vault);
-      if (token) wants.set("copilot", keyWant("copilot", "copilot", GITHUB_LOGIN_KEY_ID, token));
     }
     return wants;
   }
@@ -672,11 +665,9 @@ export function createApplyPass(s: SyncShared) {
   }
 
   /**
-   * Copilot's place on a cloud computer (G1): no file and no env variable.
-   * The token in use (the saved key, else the account's GitHub login) goes into
-   * the launch helper, which gives it only to Copilot processes at start.
-   * The applied entry keeps the source and hash only. True when the token in
-   * use here changed (Copilot restarts when idle).
+   * Maintain or clear a legacy Copilot key in the Cloud launch helper.
+   * The applied entry records only the source and hash. A change causes
+   * Copilot to restart when idle. OAuth grants never pass through here.
    */
   function applyCopilot(
     vault: ProviderLoginVault,
@@ -687,7 +678,7 @@ export function createApplyPass(s: SyncShared) {
     pickedBefore: string | null,
     noteSwitch: (provider: string, before: string | null, after: string) => void,
   ): boolean {
-    const token = want?.kind === "key" ? want.token : want ? copilotTokenOf(vault, want.key) : null;
+    const token = want?.kind === "key" ? want.token : null;
     if (!want || !token) {
       applyStates.set(place, { state: want ? "failed" : "none", key: want ? (want.kind === "key" ? "key" : want.key) : null });
       if (want) deps.logger.warn("provider_login.apply_failed", { provider: "copilot", place, reason: "nothing_to_write", code: null });
@@ -699,10 +690,9 @@ export function createApplyPass(s: SyncShared) {
       }
       return hadToken || Boolean(have);
     }
-    const github = want.kind === "key" && want.id === GITHUB_LOGIN_KEY_ID;
-    const pick = github ? GITHUB_LOGIN_KEY_ID : want.kind === "key" ? "key" : want.key;
+    const pick = want.kind === "key" ? "key" : want.key;
     const source = want.kind === "key" ? savedKeySource(want.id) : want.key;
-    applyStates.set(place, { state: want.kind === "key" && !github ? "key" : "applied", key: pick });
+    applyStates.set(place, { state: want.kind === "key" ? "key" : "applied", key: pick });
     const fresh = copilotCarriedHash() !== want.contentHash;
     if (!fresh && have?.source === source && have.contentHash === want.contentHash) return false;
     setCopilotCarriedToken({ token, hash: want.contentHash });
@@ -711,13 +701,6 @@ export function createApplyPass(s: SyncShared) {
     noteSwitch("copilot", pickedBefore, pick);
     deps.logger.info("provider_login.applied", { provider: "copilot", place, key: pick, accessOnly: false, renewalSafe: true });
     return fresh;
-  }
-
-  /** The GitHub token a carried Copilot sign-in holds (`parts.githubToken`), or null. Never logged. */
-  function copilotTokenOf(vault: ProviderLoginVault, key: string): string | null {
-    const payload = readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, key));
-    const token = payload?.provider === "copilot" ? payload.parts?.githubToken : null;
-    return typeof token === "string" && token ? token : null;
   }
 
   /**
@@ -847,7 +830,7 @@ export function createApplyPass(s: SyncShared) {
       }
       const pickedBefore = applyStates.get(place)?.key ?? (have ? (isSavedKeySource(have.source) ? "key" : have.source) : null);
       if (provider === "copilot") {
-        // A GitHub credential never comes down to an own computer.
+        // Local Copilot and GitHub CLI logins never sync down.
         if (policy.copilot && applyCopilot(vault, state, place, want, have, pickedBefore, noteSwitch)) changed.add(provider);
         continue;
       }
@@ -1000,7 +983,7 @@ export function createApplyPass(s: SyncShared) {
       for (const spec of SAVED_KEYS) {
         if (!savedKeyMatchesEnvPass(spec)) continue;
         const want = spec.provider ? wants.get(spec.provider) : null;
-        // Copilot's key never goes into the brain's env: the launch helper gives it to Copilot processes only (G1 Q3).
+        // Keep Copilot keys out of the brain's environment.
         // An old value apply set here leaves.
         // Qwen's key is only in Qwen's settings.json (`applyQwenKey`): never in the brain's env.
         const token = spec.id === "copilot" || spec.id === "qwen"

@@ -22,6 +22,7 @@ import type {
 } from "../../../shared/types/chat";
 import type {
   CopilotSdkAgentMode,
+  CopilotSdkGithubAuth,
   CopilotSlashCommandInfo,
   CopilotSlashCommandResult,
   CopilotSdkSessionConfig,
@@ -34,7 +35,8 @@ import type {
 } from "./copilotSdkProtocol";
 import { COPILOT_PERSON_ATTRIBUTED_WAITERS, COPILOT_SDK_WAITERS, isCopilotAssistedAnswer, isCopilotPersonAnswer, type CopilotSdkWaiterType } from "./copilotSdkProtocol";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
-import { withoutCopilotTokens } from "../shared/providerConfigHomes";
+import { readEnvCaseInsensitive, withoutCopilotTokens } from "../shared/providerConfigHomes";
+import { resolveCopilotSessionAuth } from "../ai/copilotAccountAuth";
 
 type Waiter = {
   resolve: (value: unknown) => void;
@@ -68,6 +70,8 @@ export type CopilotSdkBridge = {
   onElicitationRequest: ((chatId: string, waiterId: string, request: unknown) => Promise<unknown>) | null;
   /** A shell command's password prompt. The answer it resolves to is a secret: never log it. */
   onShellAuthRequest: ((chatId: string, waiterId: string, request: unknown) => Promise<unknown>) | null;
+  /** Runtime requesting initial or refreshed rotating GitHub OAuth token. Never log the answer. */
+  onGithubTokenRequest: ((chatId: string, waiterId: string, request: unknown) => Promise<unknown>) | null;
   /** Copilot withdrew that prompt (the command ended or timed out). */
   onShellAuthCancelled: ((chatId: string, waiterId: string) => void) | null;
 };
@@ -80,6 +84,7 @@ const WAITER_HANDLERS = {
   auto_mode_switch_request: "onAutoModeSwitchRequest",
   elicitation_request: "onElicitationRequest",
   shell_auth_request: "onShellAuthRequest",
+  github_token_request: "onGithubTokenRequest",
 } as const satisfies Record<CopilotSdkWaiterType, keyof CopilotSdkBridge>;
 
 export type CopilotSdkPooled = {
@@ -157,10 +162,15 @@ export function copilotModelUnavailableMessage(text: unknown): string | null {
 }
 
 function poolKey(init: CopilotSdkWorkerInit): string {
+  const authFingerprint = init.githubAuth?.mode === "token"
+    ? `token:${createHash("sha256").update(init.githubAuth.token).digest("hex").slice(0, 16)}`
+    : init.githubAuth?.mode === "session_provider"
+      ? `provider:${init.githubAuth.accountKey}`
+      : init.githubAuth?.mode ?? "logged_in";
   const envFingerprint = createHash("sha256")
     .update(Object.entries(init.baseEnv).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => `${key}=${value ?? ""}`).join("\0"))
     .digest("hex");
-  return `${init.cliPath}\0${init.baseDirectory}\0${envFingerprint}`;
+  return `${init.cliPath}\0${init.baseDirectory}\0${authFingerprint}\0${envFingerprint}`;
 }
 
 /** `promise`, or a rejection with `message` once `ms` pass. */
@@ -193,7 +203,7 @@ async function create(init: CopilotSdkWorkerInit, logger?: Logger, initLimitMs?:
       if (error) onError?.(normalizeSendError(error));
     });
   };
-  const bridge: CopilotSdkBridge = { onEvent: null, onWorkerExit: null, onPermissionRequest: null, onExitPlanRequest: null, onUserInputRequest: null, onMcpAuthRequest: null, onAutoModeSwitchRequest: null, onElicitationRequest: null, onShellAuthRequest: null, onShellAuthCancelled: null };
+  const bridge: CopilotSdkBridge = { onEvent: null, onWorkerExit: null, onPermissionRequest: null, onExitPlanRequest: null, onUserInputRequest: null, onMcpAuthRequest: null, onAutoModeSwitchRequest: null, onElicitationRequest: null, onShellAuthRequest: null, onGithubTokenRequest: null, onShellAuthCancelled: null };
   const rejectAll = (error: Error) => {
     for (const waiter of waiters.values()) {
       if (waiter.timer) clearTimeout(waiter.timer);
@@ -360,7 +370,8 @@ type CopilotAccountCall = { env: NodeJS.ProcessEnv; baseDirectory: string; logge
 export async function readCopilotCurrentAuth(args: CopilotAccountCall): Promise<unknown> {
   const cliPath = installedCopilotRuntime(args.env);
   await fs.promises.rm(path.join(copilotCacheHome(args.env), "copilot-user-cache.json"), { force: true }).catch(() => undefined);
-  const pooled = await create(copilotRuntimeInit({ cliPath, baseDirectory: args.baseDirectory, baseEnv: args.env }), args.logger);
+  const githubAuth = await resolveDefaultPoolGithubAuth(args.env, args.logger);
+  const pooled = await create(copilotRuntimeInit({ cliPath, baseDirectory: args.baseDirectory, baseEnv: args.env, githubAuth }), args.logger);
   try {
     return await pooled.currentAuth();
   } finally {
@@ -382,17 +393,36 @@ function installedCopilotRuntime(env: NodeJS.ProcessEnv): string {
   return executable.path;
 }
 
+async function resolveDefaultPoolGithubAuth(baseEnv: NodeJS.ProcessEnv, logger?: Logger): Promise<CopilotSdkGithubAuth> {
+  if (readEnvCaseInsensitive(baseEnv, "COPILOT_PROVIDER_BASE_URL")?.trim()) return { mode: "none" };
+  try {
+    const resolved = await resolveCopilotSessionAuth({ env: baseEnv });
+    if (resolved.kind === "oauth") {
+      const tok = await resolved.acquireToken();
+      return { mode: "token", token: tok.accessToken };
+    }
+    if (resolved.kind === "pat") return { mode: "token", token: resolved.token };
+    if (resolved.kind === "local") return { mode: "logged_in" };
+  } catch {
+    logger?.warn("copilot.pool_account_lookup_failed");
+  }
+  return { mode: "none" };
+}
+
 /**
- * The runtime gets this env; ADE's pinned copy must not update itself. On a
- * cloud computer the account's Copilot token joins it here, and only here
- * (before the pool key, so a new token gets a new worker).
+ * The runtime gets this env; ADE's pinned copy must not update itself.
  */
-function copilotRuntimeInit(args: { cliPath: string; baseDirectory: string; baseEnv: NodeJS.ProcessEnv }) {
-  // A custom provider supplies its own key. Do not reload the machine's GitHub login.
-  const env = args.baseEnv.COPILOT_PROVIDER_BASE_URL?.trim()
-    ? withoutCopilotTokens(args.baseEnv)
-    : withCopilotCarriedEnv(args.baseEnv);
-  return { cliPath: args.cliPath, baseDirectory: args.baseDirectory, baseEnv: { ...env, ...pinnedToolSelfUpdateEnv("copilot") } };
+function copilotRuntimeInit(args: { cliPath: string; baseDirectory: string; baseEnv: NodeJS.ProcessEnv; githubAuth?: CopilotSdkGithubAuth }): CopilotSdkWorkerInit {
+  const customRoute = Boolean(readEnvCaseInsensitive(args.baseEnv, "COPILOT_PROVIDER_BASE_URL")?.trim());
+  const githubAuth = customRoute ? { mode: "none" as const } : args.githubAuth;
+  const env = githubAuth?.mode === "logged_in" ? withCopilotCarriedEnv(args.baseEnv) : withoutCopilotTokens(args.baseEnv);
+  const baseEnv = { ...env, ...pinnedToolSelfUpdateEnv("copilot") };
+  return {
+    cliPath: args.cliPath,
+    baseDirectory: args.baseDirectory,
+    baseEnv,
+    ...(githubAuth ? { githubAuth } : {}),
+  };
 }
 
 /**
@@ -427,11 +457,13 @@ export async function acquireCopilotSdkConnection(args: {
   cliPath: string;
   baseDirectory: string;
   baseEnv: NodeJS.ProcessEnv;
+  githubAuth?: CopilotSdkGithubAuth;
   logger?: Logger;
   /** Dispose a new worker whose runtime has not answered `init` by then. */
   initLimitMs?: number;
 }): Promise<{ pooled: CopilotSdkPooled; generation: number; poolKey: string }> {
-  const init = copilotRuntimeInit(args);
+  const githubAuth = args.githubAuth ?? await resolveDefaultPoolGithubAuth(args.baseEnv, args.logger);
+  const init = copilotRuntimeInit({ ...args, githubAuth });
   const key = poolKey(init);
   for (let staleInitRetries = 0; ; staleInitRetries += 1) {
     const active = pools.get(key);

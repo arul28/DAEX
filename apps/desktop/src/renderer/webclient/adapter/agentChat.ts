@@ -1,5 +1,6 @@
 import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../../../shared/chatEventWait";
 import { browserAttachmentUploader, supportsChunkedUploads } from "./attachmentUpload";
+import { readStagedImageInChunks } from "./attachmentDownload";
 import type { DeletedChatListResult, DeletedChatRemoveResult, DeletedChatReopenResult } from "../../../shared/types/deletedChats";
 import type { AgentCliTypeArgs, AgentCliTypeResult, ExternalSessionDetail, ResolveLaneBranchVarsResult } from "../../../shared/types";
 import type { ChatMentionSuggestResult } from "../../../shared/types/chatMentions";
@@ -1126,11 +1127,24 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       guardPin("getImageDataUrl", pin);
       // Chat attachments live in `.ade/attachments`, outside the artifact
       // file-request jail. Use the chat command that owns those paths instead.
-      return await callLargeRead<{ dataUrl: string }>("chat.getImageDataUrl", { path }, () => {
-        // Reject, never `{ dataUrl: "" }`: the attachment reader caches a
-        // resolved answer, so an empty one would outlive the reconnect.
-        throw new Error(`Image previews are unavailable on the connected ${BRAND.NAME} host.`);
-      });
+      const project = state.getProjectId();
+      const environment = client.getStatus().selectedEnvId;
+      const epoch = client.getLinkEpoch();
+      try {
+        return await callLargeRead<{ dataUrl: string }>("chat.getImageDataUrl", { path }, () => {
+          // Reject, never `{ dataUrl: "" }`: the attachment reader caches a
+          // resolved answer, so an empty one would outlive the reconnect.
+          throw new Error(`Image previews are unavailable on the connected ${BRAND.NAME} host.`);
+        });
+      } catch (error) {
+        if (!(error instanceof Error) || !("code" in error) || error.code !== "result_too_large"
+          || !commands.hasAction("chat.getAttachmentChunk")) throw error;
+        return readStagedImageInChunks(commands, path, () => {
+          guardPin("getImageDataUrl", pin);
+          if (!project || project !== state.getProjectId() || epoch !== client.getLinkEpoch()
+            || environment !== client.getStatus().selectedEnvId) throw new Error("Image download interrupted.");
+        });
+      }
     },
     resolveSmartLinkPreview: (args: unknown) => {
       const record = asRecord(args);

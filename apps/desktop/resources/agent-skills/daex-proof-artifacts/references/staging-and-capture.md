@@ -20,7 +20,7 @@ The capture command takes everything on screen and removes nothing for you:
 
 ## 3. Per-surface capture & recording commands
 
-For Apple, start from `daex apple plan preview --ask`, launch and verify the screen with `apple snapshot` on the exact target (stop on blank/wrong app), keep `--machine` / `--slot` flags, and review that capture's own artifact ID.
+For Apple, keep the active session and its `--machine` and `--slot` flags. For a new session follow **daex-apple**. Verify the screen with `apple snapshot` before capture, stop on a blank screen or the wrong app, and review that capture’s own artifact ID.
 
 ```bash
 # Mac iOS Simulator (note: `--out <path>` without `--caption` is scratch!)

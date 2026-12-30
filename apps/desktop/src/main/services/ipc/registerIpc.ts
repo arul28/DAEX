@@ -6456,6 +6456,47 @@ export function registerIpc({
     return cancelAntigravitySignIn(arg);
   });
 
+  // GitHub Copilot multi-account OAuth on this machine (delegates account
+  // calls to `account-directory` without waking any other computer).
+  handle(IPC.aiCopilotAccountsList, async (_event, arg?: { force?: boolean }) => {
+    const { getCopilotMachineAccountsSnapshot } = await import("../ai/copilotAccountAuth");
+    return getCopilotMachineAccountsSnapshot({ force: arg?.force === true });
+  });
+  handle(IPC.aiCopilotAccountsReuseGithub, async () => {
+    const { reuseConnectedGithubForCopilot } = await import("../ai/copilotAccountAuth");
+    const result = await reuseConnectedGithubForCopilot();
+    getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
+    return result;
+  });
+  handle(IPC.aiCopilotAccountsSignInStart, async (_event, arg?: { client?: "desktop" | "web" | "ios" | "cli"; returnTo?: string }) => {
+    const { startCopilotGithubSignIn } = await import("../ai/copilotAccountAuth");
+    return startCopilotGithubSignIn(arg?.client ?? "desktop", arg?.returnTo);
+  });
+  handle(IPC.aiCopilotAccountsSignInRead, async (_event, arg: { signInId: string }) => {
+    const { readCopilotGithubSignIn } = await import("../ai/copilotAccountAuth");
+    const result = await readCopilotGithubSignIn(arg.signInId);
+    if (result.status === "done") getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
+    return result;
+  });
+  handle(IPC.aiCopilotAccountsSetWhere, async (_event, arg: unknown) => {
+    const { setCopilotGithubAccountWhere } = await import("../ai/copilotAccountAuth");
+    const result = await setCopilotGithubAccountWhere(arg);
+    getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
+    return result;
+  });
+  handle(IPC.aiCopilotAccountsRemove, async (_event, arg: { githubUserId: number }) => {
+    const { removeCopilotGithubAccount } = await import("../ai/copilotAccountAuth");
+    const result = await removeCopilotGithubAccount(arg.githubUserId);
+    getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
+    return result;
+  });
+  handle(IPC.aiCopilotAccountsSetDefault, async (_event, arg: import("../../../shared/types/copilotAccounts").CopilotAccountsSetDefaultArgs) => {
+    const { setCopilotAccountsDefault } = await import("../ai/copilotAccountAuth");
+    const result = await setCopilotAccountsDefault(arg);
+    getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
+    return result;
+  });
+
   // The unpinned route for an agent CLI's sign-in (Grok, Devin, Muse,
   // Copilot, Droid, Kimi) on this machine; a pinned call goes to the owning
   // machine's `ai.cliLogin*` actions.
@@ -10176,7 +10217,7 @@ export function registerIpc({
     _event,
     arg: DraftClaimArgs,
   ): Promise<DraftEntry | null> => {
-    return claimDraft(ensureDbContext().db, arg?.id ?? "");
+    return claimDraft(ensureDbContext().db, arg?.id ?? "", arg?.expectedUpdatedAt);
   });
 
   handle(IPC.agentChatDraftsSendNow, async (

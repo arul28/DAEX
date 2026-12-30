@@ -7,10 +7,13 @@ import {
   waitForEvent,
 } from "./agentChatService.testHarness";
 import { createDefaultLeadConfig } from "../../../shared/lead";
+import type { AgentChatEvent } from "../../../shared/types/chat";
 import { ACTIVE_PR_WATCHES_READ_FAILED } from "../prs/prChatWatchStore";
 import { externalChatContext, readExternalParentWake, rememberExternalChat, setExternalParentRouter } from "./externalChats";
 import { CHILD_REPORT_MAX_CHARS, boundChildReport, childReportCutNote } from "./childReportText";
 import { leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn } from "./leadQuietTurn";
+import { collapseChatTranscriptEvents, filterVisibleTranscriptRows, groupChatTranscriptRows } from "../../../renderer/components/chat/chatTranscriptRows";
+import { leadTranscriptRows } from "../../../renderer/components/leads/leadTranscriptFolds";
 import { describe, expect, it, vi } from "vitest";
 
 function eventsOf(events: AgentChatEventEnvelope[], sessionId: string, type: string): Array<any> {
@@ -1120,6 +1123,126 @@ describe("bounded child reports and self-declared quiet Lead turns", () => {
     expect(reopened.reopened).toBe(true);
     step(reopened, { type: "text", text: "No reply needed — all green." });
     expect(leadWakeEndsQuiet(reopened, () => true)).toBe(false);
+  });
+
+  it("keeps a background wake quiet when a compound command ending in no-reply exits, through the transcript fold", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const lead = await service.createSession({
+      laneId: "lane-1",
+      provider: "codex",
+      model: "gpt-5.4",
+      title: "Codex lead",
+      lead: createDefaultLeadConfig({ seed: "codex-lead-quiet" }),
+    });
+    const compound = [
+      'ps -axo pid,pcpu,command | rg "lane" || echo "NO_LEFTOVER_LANE_PROCS"',
+      'daex ledger record "lane stuck" --key lane',
+      `daex chat no-reply --session ${lead.id}`,
+    ].join("\n");
+
+    await service.messageSession({
+      sessionId: lead.id,
+      kind: "wake",
+      text: "A background wake with nothing new.",
+      metadata: { scheduledWake: { scheduleId: "wake-quiet", kind: "wakeup", firedAt: new Date().toISOString(), reason: "Check" } },
+    });
+    const started = await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id
+      && env.event.type === "status"
+      && env.event.turnStatus === "started"
+      && typeof env.event.turnId === "string"
+      && env.event.turnId.length > 0);
+    const turnId = (started.event as Extract<AgentChatEvent, { type: "status" }>).turnId!;
+    const item = { id: "cmd-invoke", type: "commandExecution", command: compound, cwd: "/repo", status: "inProgress" };
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/started", params: { turnId, item } });
+    await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id && env.event.type === "command" && env.event.itemId === item.id);
+
+    expect(service.markLeadTurnSilent({ sessionId: lead.id, fromShell: true })).toEqual({ silent: true });
+
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: { turnId, item: { ...item, status: "completed", exitCode: 0, aggregatedOutput: "NO_LEFTOVER_LANE_PROCS" } },
+    });
+    // A second quiet command while the turn is already silent also ends quietly.
+    const followUp = { ...item, id: "cmd-follow-up", command: 'ps -axo pid,command; daex chat no-reply --session chat-1' };
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/started", params: { turnId, item: { ...followUp, status: "inProgress" } } });
+    await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id && env.event.type === "command" && env.event.itemId === followUp.id);
+    expect(service.markLeadTurnSilent({ sessionId: lead.id, fromShell: true })).toEqual({ silent: true });
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: { turnId, item: { ...followUp, status: "completed", exitCode: 0 } },
+    });
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0",
+      method: "item/agentMessage/delta",
+      params: { turnId, delta: "Checked the lane list; nothing to report." },
+    });
+    await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id && env.event.type === "text" && env.event.text.includes("nothing to report"));
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "completed" } } });
+    const done = await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id && env.event.type === "done");
+
+    expect((done.event as Extract<AgentChatEvent, { type: "done" }>).quiet).toBe(true);
+    const closing = eventsOf(events, lead.id, "text").find((event) => event.text.includes("nothing to report"));
+    expect(closing?.metadata?.leadInternal).toBe(true);
+
+    // The renderer's Lead transcript fold hides the whole quiet turn, closing text included.
+    const history = events.filter((env) => env.sessionId === lead.id);
+    const rows = groupChatTranscriptRows(filterVisibleTranscriptRows(collapseChatTranscriptEvents(history)), []);
+    const shown = leadTranscriptRows(rows);
+    expect(shown.some((row) => row.event.type === "text" && (row.event as { text?: string }).text?.includes("nothing to report"))).toBe(false);
+    expect(shown.some((row) => row.event.type === "done")).toBe(false);
+
+    // A Lead's direct noReply tool call must not be credited to a running shell
+    // command whose trailing no-reply may never run when tests fail.
+    await service.messageSession({
+      sessionId: lead.id,
+      kind: "wake",
+      text: "Another background wake.",
+      metadata: { scheduledWake: { scheduleId: "wake-direct-tool", kind: "wakeup", firedAt: new Date().toISOString(), reason: "Check" } },
+    });
+    const secondStarted = await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id
+      && env.event.type === "status"
+      && env.event.turnStatus === "started"
+      && typeof env.event.turnId === "string"
+      && env.event.turnId.length > 0
+      && env.event.turnId !== turnId);
+    const secondTurnId = (secondStarted.event as Extract<AgentChatEvent, { type: "status" }>).turnId!;
+    const secondItem = {
+      id: "cmd-direct-tool",
+      type: "commandExecution",
+      command: `npm test && daex chat no-reply --session ${lead.id}`,
+      cwd: "/repo",
+      status: "inProgress",
+    };
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/started", params: { turnId: secondTurnId, item: secondItem } });
+    await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id && env.event.type === "command" && env.event.itemId === secondItem.id);
+    expect(service.endCtoTurnQuietly({ sessionId: lead.id }).quiet).toBe(true);
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0",
+      method: "item/completed",
+      params: { turnId: secondTurnId, item: { ...secondItem, status: "completed", exitCode: 1 } },
+    });
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0",
+      method: "item/agentMessage/delta",
+      params: { turnId: secondTurnId, delta: "Tests failed; please check." },
+    });
+    await waitForEvent(events, (env): env is AgentChatEventEnvelope =>
+      env.sessionId === lead.id && env.event.type === "text" && env.event.text.includes("Tests failed; please check."));
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: secondTurnId, status: "completed" } } });
+    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(2));
+    expect(eventsOf(events, lead.id, "done")[1]!.quiet).not.toBe(true);
+    const failureText = eventsOf(events, lead.id, "text").find((event) => event.text.includes("Tests failed; please check."));
+    expect(failureText?.metadata?.leadInternal).not.toBe(true);
   });
 });
 

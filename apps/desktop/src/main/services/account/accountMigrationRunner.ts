@@ -5,6 +5,7 @@ import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/pro
 import type { AccountVaultBridge } from "./accountVaultBridge";
 import type { AccountBridge } from "./accountBridge";
 import type { AccountStoreResult, AccountStoreWriteOptions } from "../../../shared/types/accountStore";
+import { ACCOUNT_VAULT_NO_REVISION, type AccountVaultWriteOptions } from "../../../shared/types/accountVault";
 import {
   runAccountMigration,
   type AccountMigrationSourceResult,
@@ -158,10 +159,12 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
     kind: string,
     key: string,
     value: string,
+    writeOptions?: Pick<AccountVaultWriteOptions, "where" | "expectedRevision">,
   ) => {
     if (!isCurrent()) return null;
     const saved = await options.accountVaultBridge.set(scope, kind, key, value, {
       expectedAccountUserId,
+      ...writeOptions,
     });
     return isCurrent() ? saved : null;
   };
@@ -192,6 +195,12 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
     let moved = 0;
     let skipped = 0;
     for (const [provider, value] of Object.entries(keys)) {
+      // A device-owned Copilot PAT predates the account sharing choice. Only
+      // an explicit save can opt it into the vault, even on first sign-in.
+      if (provider === "copilot") {
+        skipped += 1;
+        continue;
+      }
       const existing = await options.accountVaultBridge.get("all", "provider_api_key", provider);
       if (!existing.ok) return { moved, skipped, complete: false };
       if (existing.value !== null || present.has(provider)) {
@@ -227,7 +236,7 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
     isCurrent: () => boolean,
     expectedAccountUserId: string,
   ): Promise<AccountMigrationSourceResult> => {
-    const [{ savedKeyTokenOf }, { CLOUD_KEY_API_PROVIDER, cloudKeyUsesDedicatedRow }] = await Promise.all([
+    const [{ savedKeyTokenOf }, { CLOUD_KEY_API_PROVIDER, cloudKeyUsesDedicatedRow, copilotCloudKeyScope }] = await Promise.all([
       import("../providerLogins/providerLoginSyncShared"),
       import("../../../shared/cloudSignIns"),
     ]);
@@ -250,6 +259,15 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
       const id = item.key.slice("cloud-key-".length);
       const provider = CLOUD_KEY_API_PROVIDER[id];
       if (!provider) continue;
+      const cloudKey = `${provider}#ade-cloud`;
+      const cloudRow = rows.get(cloudKey);
+      const restricted = copilotCloudKeyScope(item.kind, item.key, item.where);
+      // Never revive a removed Cloud PAT or replace a newer, withheld or
+      // more tightly scoped copy with the legacy integration's value.
+      if (restricted && (cloudRow || item.withheld || !restricted.machines.length)) {
+        skipped += 1;
+        continue;
+      }
       const raw = await read("integration", item.key, item.value);
       if (raw === undefined) return { moved, skipped, complete: false };
       const token = savedKeyTokenOf(raw);
@@ -258,8 +276,6 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
       const own = dedicated ? undefined : rows.get(provider);
       const ownValue = own && !own.deleted ? await read("provider_api_key", provider, own.value) : null;
       if (ownValue === undefined) return { moved, skipped, complete: false };
-      const cloudKey = `${provider}#ade-cloud`;
-      const cloudRow = rows.get(cloudKey);
       const cloudValue = cloudRow && !cloudRow.deleted ? await read("provider_api_key", cloudKey, cloudRow.value) : null;
       if (cloudValue === undefined) return { moved, skipped, complete: false };
       if (ownValue?.trim() === token || cloudValue?.trim() === token) {
@@ -268,7 +284,8 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
       }
       // An empty provider row takes the key, never one a person removed (its tombstone stays theirs).
       const target = !dedicated && !own ? provider : cloudKey;
-      const saved = await setVaultItem(isCurrent, expectedAccountUserId, "all", "provider_api_key", target, token);
+      const saved = await setVaultItem(isCurrent, expectedAccountUserId, "all", "provider_api_key", target, token,
+        restricted ? { where: restricted, expectedRevision: ACCOUNT_VAULT_NO_REVISION } : undefined);
       if (!saved?.ok) return { moved, skipped, complete: false };
       moved += 1;
     }

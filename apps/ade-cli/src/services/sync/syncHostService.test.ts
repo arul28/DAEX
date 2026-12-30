@@ -6817,8 +6817,10 @@ describe("CTO-gated Linear sync commands", () => {
         // service registers it. Their absence is exactly what feature
         // detection is for, so asserting them here would be asserting the fixture.
         if (action.startsWith("apple.") || action.startsWith("android.")) continue;
-        const viewerBlocked = viewerBlockedActions.has(action);
-        const controllerAllowed = controllerAllowedActions.has(action);
+        // Even the account list and sign-in status expose private GitHub identities.
+        const copilotAccount = action.startsWith("ai.copilotAccounts");
+        const viewerBlocked = copilotAccount || viewerBlockedActions.has(action);
+        const controllerAllowed = copilotAccount || controllerAllowedActions.has(action);
         // Optional actions answered by the runtime's own stores rather than a
         // project service are registered at runtime scope; the phone sees the
         // scope in the descriptor either way.
@@ -6845,7 +6847,7 @@ describe("CTO-gated Linear sync commands", () => {
         // Provider accounts are machine-wide config homes, never a project's;
         // an update is the machine's.
         // The App Store Connect key is the account's too.
-        const scope = RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
+        const scope = copilotAccount || RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
           ? "runtime"
           : "project";
         // Policy shape varies (lifecycle mutations are additionally queueable);

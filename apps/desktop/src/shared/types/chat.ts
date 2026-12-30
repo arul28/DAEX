@@ -4058,6 +4058,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   /** Muse Code MSP session id (UUIDv7) used for `session/resume` and CLI handoff. */
   museSessionId?: string | null;
   droidPermissionMode?: AgentChatDroidPermissionMode;
+  /** Copilot GitHub OAuth account for this chat. Use credentialId for a PAT instead. */
+  githubUserId?: number;
   copilotPermissionMode?: AgentChatCopilotPermissionMode;
   copilotContextTier?: AgentChatCopilotContextTier;
   copilotAutoTier?: AgentChatCopilotAutoTier | null;
@@ -4340,6 +4342,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   /** Muse Code MSP session id (UUIDv7) used for `session/resume` and CLI handoff. */
   museSessionId?: string | null;
   droidPermissionMode?: AgentChatDroidPermissionMode;
+  /** Copilot GitHub OAuth account for this chat. Use credentialId for a PAT instead. */
+  githubUserId?: number;
   copilotPermissionMode?: AgentChatCopilotPermissionMode;
   copilotContextTier?: AgentChatCopilotContextTier;
   copilotAutoTier?: AgentChatCopilotAutoTier | null;
@@ -5488,6 +5492,8 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   /** Muse Code MSP session id (UUIDv7) used for `session/resume` and CLI handoff. */
   museSessionId?: string | null;
   droidPermissionMode?: AgentChatDroidPermissionMode;
+  /** Copilot GitHub OAuth account for this chat. Use credentialId for a PAT instead. */
+  githubUserId?: number;
   copilotPermissionMode?: AgentChatCopilotPermissionMode;
   copilotContextTier?: AgentChatCopilotContextTier;
   copilotAutoTier?: AgentChatCopilotAutoTier | null;
@@ -5851,7 +5857,7 @@ export function providerSupportsCrossMachineHandoffFork(provider: string | null 
 /** A chat exists even though the host could not confirm the first dispatch. */
 export const CLI_HANDOFF_CREATED_WARNING = "The handoff created a chat. Check it in Work before sending again.";
 
-export type AgentChatHandoffArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
+export type AgentChatHandoffArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface" | "githubUserId"> & {
   sourceSessionId: string;
   targetModelId: ModelId;
   /** A person's explicit choice for this CLI handoff. Free models carry no payer. */
@@ -9150,7 +9156,10 @@ export type DraftDeleteArgs = DraftIdArgs;
  * and only the caller that wins the claim is allowed to fill its composer, so
  * two machines can never both hold the same text.
  */
-export type DraftClaimArgs = DraftIdArgs;
+export type DraftClaimArgs = DraftIdArgs & {
+  /** Optional optimistic guard for clients that read attachments before claiming. */
+  expectedUpdatedAt?: string;
+};
 
 /** Deliver a draft immediately, optionally guarded on the version the caller saw. */
 export type DraftSendNowArgs = DraftIdArgs & {

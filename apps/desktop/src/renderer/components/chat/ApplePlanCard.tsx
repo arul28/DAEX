@@ -555,7 +555,7 @@ export function ApplePlanComposer({
   // Without a session provider, "ade" and "acp" identify only the transport.
   const chatAsker = usePromptCardAsker(family === "ade" || family === "acp" ? null : family);
   const asker = where?.helper ? { name: where.askerName ?? "A helper", face: <Robot size={15} weight="duotone" aria-hidden /> } : chatAsker;
-  const [scope, setScope] = useState<DevicePickScope>(where?.defaultScope ?? "chat");
+  const [scope, setScope] = useState<DevicePickScope>(!where || where.scopes.includes("chat") ? "chat" : where.defaultScope);
   const checkAgain = card.options.find((opt) => opt.id === "check-again") ?? null;
   // "Check again" and the checklist's fixes are not places to run the app:
   // each lives beside the line it helps.
@@ -762,7 +762,7 @@ export function ApplePlanComposer({
           {where ? "No" : "Not now"}
         </button>
         {where ? (
-          setupOnly ? null : <RememberScope scopes={where.scopes} value={scope} onPick={setScope} disabled={responding} />
+          setupOnly || where.scopes.every((entry) => entry === "chat") ? null : <RememberScope scopes={where.scopes} value={scope} onPick={setScope} disabled={responding} />
         ) : card.canRemember && !setupOnly ? (
           <label className="ade-apple-plan-remember ade-pc-push">
             <input type="checkbox" checked={rememberChoice} disabled={responding} data-testid="apple-plan-remember"

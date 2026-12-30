@@ -44,6 +44,8 @@ import {
   purgeOpenCodeApiConnections,
 } from "../opencode/openCodeApiConnections";
 import { BRAND } from "../../../shared/brand";
+import { classicCopilotTokenProblem, copilotCloudKeyScope } from "../../../shared/cloudSignIns";
+import { DEFAULT_WHERE_SCOPE } from "../../../shared/whereScope";
 
 
 // electron.safeStorage is only available inside an Electron main process.
@@ -494,7 +496,7 @@ function buildCredentialSummary(
     createdAt: previous?.createdAt ?? new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     maskedTail: maskCredentialKey(key),
-    ...(["anthropic", "openai", "antigravity-gemini"].includes(provider)
+    ...(["anthropic", "openai", "antigravity-gemini", "copilot"].includes(provider)
       ? { keyVersion: randomBytes(16).toString("hex"), useWhenSignedOut: previous?.useWhenSignedOut !== false,
           rejectedAt: null, rejectedReason: null } : {}),
   };
@@ -1325,6 +1327,10 @@ function storeApiCredentialIn(
 ): string {
   const normalizedProvider = normalizeProvider(args.provider);
   const normalizedKey = args.key.trim();
+  if (options.source !== "account" && !args.baseUrl?.trim()) {
+    const problem = classicCopilotTokenProblem(normalizedProvider, normalizedKey);
+    if (problem) throw new Error(problem);
+  }
   const normalizedCredentialId = args.credentialId === undefined
     ? generateCredentialId(args.label)
     : normalizeCredentialId(args.credentialId);
@@ -1362,7 +1368,7 @@ function storeApiCredentialIn(
 
   const currentUserId = getAccountUserId?.()?.trim() || null;
   const mirroredNativeKey = scope === projectScope && !args.deviceOnly && currentUserId
-    && (storageKey === "anthropic" || storageKey === "openai" || storageKey === "antigravity-gemini")
+    && (storageKey === "anthropic" || storageKey === "openai" || storageKey === "antigravity-gemini" || storageKey === "copilot")
     && resolveAccountVault("set", storageKey);
   // A legacy save stays device-owned until its destination has been checked.
   const source = options.source === "account" ? "account" : "device";
@@ -1414,11 +1420,13 @@ function storeApiCredentialIn(
         if (!current()) return { ok: true };
         const rows = await vault.list("all");
         if (!rows.ok || !current()) return rows.ok ? { ok: true } : rows;
-        const existing = rows.value.find(row => row.scope === "all" && row.kind === "provider_api_key"
-          && row.key === storageKey && !row.deleted);
+        const prior = rows.value.find(row => row.scope === "all" && row.kind === "provider_api_key" && row.key === storageKey);
+        const existing = prior?.deleted ? undefined : prior;
         if (existing?.withheld || !whereAllowsLocalMachine(existing?.where)) return { ok: true };
         const written = await vault.set("all", "provider_api_key", storageKey, normalizedKey, {
           ...options, ...(existing?.revision ? { expectedRevision: existing.revision } : {}),
+          ...(storageKey === "copilot" && !existing
+            ? { where: DEFAULT_WHERE_SCOPE, expectedRevision: prior?.revision ?? ACCOUNT_VAULT_NO_REVISION } : {}),
         });
         if (!written.ok || !current()) return written;
         setProvenance(projectScope, storageKey, { source: "account", accountUserId: currentUserId });
@@ -1741,7 +1749,7 @@ export function currentProviderKeyAccount() {
  * fences both copies. Keep the secret, opt-in and test result on the same slot.
  */
 export function cloudNativeKeySlot(rows: readonly AccountVaultItem[], provider: string) {
-  if (provider !== "openai" && provider !== "antigravity-gemini") return null;
+  if (provider !== "openai" && provider !== "antigravity-gemini" && provider !== "copilot") return null;
   const live = (kind: string, key: string) => rows.find(row =>
     row.scope === "all" && row.kind === kind && row.key === key && !row.deleted);
   const dedicated = live("provider_api_key", provider + "#ade-cloud");
@@ -1791,7 +1799,7 @@ export async function hydrateApiKeysFromVault(options: { replacing?: string; man
     if (desktopVault && item.key !== managed) continue;
     let parsed = parseCredentialStorageKey(item.key);
     if (onCloud && parsed && (parsed.credentialId === "ade-cloud" || parsed.credentialId === "default")
-      && (parsed.provider === "openai" || parsed.provider === "antigravity-gemini")) {
+      && (parsed.provider === "openai" || parsed.provider === "antigravity-gemini" || parsed.provider === "copilot")) {
       const slot = cloudNativeKeySlot(listed.value, parsed.provider);
       // A tombstone must revoke an old Cloud-only copy, but never erase a
       // live unified replacement that was hydrated earlier in the same pass.
@@ -1806,7 +1814,8 @@ export async function hydrateApiKeysFromVault(options: { replacing?: string; man
     if (getAccountUserId?.()?.trim() !== accountUserId) return { collisions };
     if (item.where && !isAccountVaultItemUploaded(item)) continue;
     const slot = onCloud ? cloudNativeKeySlot(listed.value, storageKey) : null;
-    if (item.deleted || item.withheld || slot?.blocked || !whereAllowsLocalMachine(item.where)) {
+    const where = copilotCloudKeyScope(item.kind, item.key, item.where) ?? item.where;
+    if (item.deleted || item.withheld || slot?.blocked || !whereAllowsLocalMachine(where)) {
       // Account deletion applies only to the account-owned copy; a device-only
       // credential with the same name belongs to this machine.
       ensureStore(projectScope);
@@ -1843,7 +1852,7 @@ export async function hydrateApiKeysFromVault(options: { replacing?: string; man
 
     try {
       let settings: ProviderKeySettings | null = null;
-      if (["anthropic", "openai", "antigravity-gemini"].includes(storageKey)) {
+      if (["anthropic", "openai", "antigravity-gemini", "copilot"].includes(storageKey)) {
         const companion = slot?.readMetadata ?? providerKeyMetadataKey(storageKey);
         const meta = await vault.get("all", "integration", companion);
         if (getAccountUserId?.()?.trim() !== accountUserId) return { collisions };
@@ -1961,6 +1970,7 @@ async function copyAdoptedApiKeyToVault(storageKey: string, value: string): Prom
     const saved = await vault.set("all", "provider_api_key", storageKey, value, {
       expectedAccountUserId: accountUserId,
       expectedRevision: ACCOUNT_VAULT_NO_REVISION,
+      ...(storageKey === "copilot" ? { where: DEFAULT_WHERE_SCOPE } : {}),
     });
     if (!saved.ok && !("stale" in saved && saved.stale)) logVaultFailure("adopt", storageKey, saved);
   } catch (error) {
@@ -1983,6 +1993,7 @@ async function copyAdoptedApiKeyToVault(storageKey: string, value: string): Prom
  * - No default credential: saved as the default, device-only, then read back
  *   from the persistent store. A signed-in machine then copies it to the
  *   account vault when the account has none (`copyAdoptedApiKeyToVault`).
+ *   Legacy Copilot PATs keep their device-only scope.
  *
  * The caller removes its copy only after `stored` or `already_stored`.
  */
@@ -2009,7 +2020,7 @@ export function adoptPlaintextApiKey(provider: string, key: string): PlaintextAp
     });
     return "failed";
   }
-  void copyAdoptedApiKeyToVault(storageKey, value);
+  if (storageKey !== "copilot") void copyAdoptedApiKeyToVault(storageKey, value);
   return "stored";
 }
 
@@ -2023,6 +2034,11 @@ export function adoptPlaintextApiKey(provider: string, key: string): PlaintextAp
  */
 export function saveOfferedApiKey(provider: string, key: string): void {
   const outcome = adoptPlaintextApiKey(provider, key);
+  if (outcome === "stored" && normalizeProvider(provider) === "copilot") {
+    // A new, explicit config save can share the key. An echo of a migrated
+    // device key ("already_stored") leaves it on this computer.
+    void copyAdoptedApiKeyToVault("copilot", key.trim());
+  }
   if (outcome === "stored" || outcome === "already_stored") return;
   if (outcome === "conflict") {
     storeApiKey(provider, key);

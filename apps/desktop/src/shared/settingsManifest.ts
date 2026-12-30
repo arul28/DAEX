@@ -1644,7 +1644,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "agents",
     anchor: "ai-provider-copilot",
     scope: "machine",
-    web: "hidden",
+    web: "machine",
     group: "Connections",
   },
   {
@@ -2740,7 +2740,7 @@ export function claudeMachineParam(id: string, isCloudComputer?: CloudComputerTe
 export function settingsEntryPath(entry: SettingEntry, machineId?: string, isCloudComputer?: CloudComputerTest): `/${string}` {
   // A card on a computer's own page needs a computer; the list has no such card.
   const id = machineId ?? (entry.onMachinePage ? THIS_MACHINE_ID : null);
-  if ((entry.id === "agents.provider.claude" || entry.id === "agents.provider.codex" || entry.id === "agents.provider.antigravity") && id) {
+  if ((entry.id === "agents.provider.claude" || entry.id === "agents.provider.codex" || entry.id === "agents.provider.antigravity" || entry.id === "agents.provider.copilot") && id) {
     return `/settings?tab=agents&on=${encodeURIComponent(claudeMachineParam(id, isCloudComputer))}#${entry.anchor}`;
   }
   const machine = id && isMachineSelectableSettingsTab(entry.tab) ? `&machine=${encodeURIComponent(id)}` : "";

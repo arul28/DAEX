@@ -141,6 +141,51 @@ describe("provider settings pin routing", () => {
   const update = { patch: { claudeKeepChatHistory: true } };
   const claude = { provider: "claude" } as const;
 
+  it("uses Cloud scope for Cloud hosts and refuses an unresolved environment without querying the directory", async () => {
+    const { infra } = namespaceFixture();
+    Object.assign(infra.client, { listEnvironments: async () => [{ envId: "cloud-env", hostDeviceId: "device-2" }] });
+    const copilotGithubRequest = vi.fn(async () => ({ status: 200, body: { accounts: [] } }));
+    const { ai } = createMiscNamespaces(infra, {
+      copilotGithubRequest,
+      getSnapshot: () => ({ machines: [
+        { deviceId: "device-2", machineKey: "active", isCloud: true },
+        { machineKey: "resting", cloud: { state: "sleeping", stateAt: 1 } },
+      ] } as never),
+    });
+    for (const target of ["cloud-env", "cloud-saved:resting", ADE_CLOUD_MACHINE_ID]) {
+      await ai.copilotAccountsList!({}, remotePin(target, OWN_PROJECT));
+    }
+    await expect(ai.copilotAccountsList!({}, remotePin("unknown", OWN_PROJECT))).rejects.toMatchObject({ code: "host_unavailable" });
+    expect(copilotGithubRequest.mock.calls).toEqual(Array(3).fill([{ method: "GET", path: "/github/copilot/accounts?isCloud=1" }]));
+  });
+
+  it("sends a single Copilot switch edit without replacing the whole scope", async () => {
+    const { infra } = namespaceFixture();
+    const copilotGithubRequest = vi.fn(async () => ({ status: 200, body: { accounts: [] } }));
+    const { ai } = createMiscNamespaces(infra, { copilotGithubRequest, getSnapshot: () => ({ machines: [] } as never) });
+    const change = { targetKey: "laptop", enabled: false, knownMachineKeys: ["laptop", "studio"] };
+    await ai.copilotAccountsSetWhere!({ githubUserId: 7, ...change });
+    expect(copilotGithubRequest).toHaveBeenCalledWith({ method: "PUT", path: "/github/copilot/accounts/7/where", body: change });
+  });
+
+  it("scopes Copilot fallback reads to the pinned directory key even when its runtime is unavailable", async () => {
+    const { infra } = namespaceFixture();
+    Object.assign(infra.client, { listEnvironments: async () => [{ envId: OWN_ENV, hostDeviceId: "device-1" }] });
+    const copilotGithubRequest = vi.fn(async () => ({ status: 200, body: { accounts: [] } }));
+    const { ai } = createMiscNamespaces(infra, {
+      copilotGithubRequest,
+      getSnapshot: () => ({ machines: [{ deviceId: "device-1", machineKey: "work/one+two" }] } as never),
+    });
+    await ai.copilotAccountsList!({}, machine);
+    await ai.copilotAccountsList!({}, remotePin("cloud-saved:resting/three", OWN_PROJECT));
+    await ai.copilotAccountsList!({}, null);
+    expect(copilotGithubRequest.mock.calls).toEqual([
+      [{ method: "GET", path: "/github/copilot/accounts?machineKey=work%2Fone%2Btwo" }],
+      [{ method: "GET", path: "/github/copilot/accounts?machineKey=resting%2Fthree" }],
+      [{ method: "GET", path: "/github/copilot/accounts?isCloud=1" }],
+    ]);
+  });
+
   it.each([OWN_PROJECT, null])("reads and updates the selected computer with project %s bound", async (projectId) => {
     const { infra, call } = namespaceFixture(OWN_ENV, projectId);
     const { ai } = createMiscNamespaces(infra);

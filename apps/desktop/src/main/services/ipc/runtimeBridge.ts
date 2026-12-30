@@ -17,7 +17,7 @@ import { resolveMovedProjectRoot } from "../../../../../ade-cli/src/services/pro
 import { thisMachineDisplayName } from "../../../../../ade-cli/src/services/sync/deviceRegistryService";
 import { accountProjectIdForCopy, localLinkOwnership } from "../../../../../ade-cli/src/services/projects/localLinkOwnership";
 import { isMachineScopeRootPath, MACHINE_SCOPE_ROOT_PATH } from "../../../shared/machineScope";
-import { BOTS_SCOPE_ROOT_PATH, isBotsScopeRootPath } from "../../../shared/botScreen";
+import { BOTS_SCOPE_PROJECT_ID, BOTS_SCOPE_ROOT_PATH, isBotsScopeRootPath } from "../../../shared/botScreen";
 import { LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE } from "../../../shared/localRuntimeRootRefusal";
 import type { DeeplinkOwnership } from "../../../shared/deeplinks";
 import path from "node:path";
@@ -2985,6 +2985,9 @@ export function registerRuntimeBridge({
       if (!projectId) throw new Error("Remote project id is required.");
       const target = requireRemoteTarget(id);
       const request = normalizeRuntimeStreamEventsRequest(arg?.request);
+      // Scouts expose only live tool events. Reopen the feed after a disconnect
+      // even when the pinned pump has stopped sending replay: false.
+      if (projectId === BOTS_SCOPE_PROJECT_ID) request.replay = false;
       // Keys stay on the pin's own id, so a release names the same stream; only
       // the machine is asked by the id it lists, found at each (re)subscribe.
       const bindingKey = remoteProjectBindingKey(id, projectId);

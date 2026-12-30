@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isCloudKeyVersion } from "../../../../../account-directory/src/cloud/contract";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { whereAllowsLocalMachine } from "../account/localMachineIdentity";
-import { cloudSignInVaultKey } from "../../../shared/cloudSignIns";
+import { classicCopilotTokenProblem, cloudSignInVaultKey } from "../../../shared/cloudSignIns";
 import { isRecord } from "../../../shared/guards";
 import { codedError } from "../../../shared/codedError";
 import { DAEX_CLOUD_WHERE_KEY, DEFAULT_WHERE_SCOPE, MAX_MACHINES_IN_LIST, whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
@@ -21,6 +21,7 @@ const labels = {
   anthropic: "Claude Code",
   openai: "Codex",
   "antigravity-gemini": "Antigravity",
+  copilot: "GitHub Copilot",
 };
 
 function isNative(provider: unknown): provider is NativeKeyProvider {
@@ -97,7 +98,7 @@ function personalCloudAccess(account: Account, slot: CloudSlot) {
 function cloudReplacement(account: Account, rows: Awaited<ReturnType<typeof accountRows>>, provider: NativeKeyProvider) {
   const slot = cloudNativeKeySlot(rows, provider);
   if (!slot || provider === "anthropic") return null;
-  const legacyName = cloudSignInVaultKey(provider === "openai" ? "codex" : "antigravity");
+  const legacyName = cloudSignInVaultKey(provider === "openai" ? "codex" : provider === "copilot" ? "copilot" : "antigravity");
   const legacy = rows.find(row => row.kind === "integration" && row.key === legacyName);
   const meta = rows.find(row => row.kind === "integration" && row.key === slot.metadata);
   const revisions = [slot.dedicated, meta, legacy];
@@ -213,15 +214,23 @@ async function changed(account: Account, provider: NativeKeyProvider, where: Whe
   }
   const { noteProviderLoginChanged } = await import("./providerLoginChanged");
   account.checkOwner();
-  noteProviderLoginChanged(provider === "anthropic" ? "claude" : provider === "openai" ? "codex" : "antigravity",
-    { refreshModels: false, restart: false });
+  noteProviderLoginChanged(
+    provider === "anthropic" ? "claude"
+      : provider === "openai" ? "codex"
+        : provider === "copilot" ? "copilot"
+          : "antigravity",
+    { refreshModels: false, restart: false },
+  );
   notifyProviderLoginsChanged();
   return summary;
 }
 
 /** A stale shared editor has no permission to remove a separate Cloud slot. */
 async function removeRows(account: Account, provider: NativeKeyProvider): Promise<boolean> {
-  const cloudId = provider === "openai" ? "codex" : provider === "antigravity-gemini" ? "antigravity" : null;
+  const cloudId = provider === "openai" ? "codex"
+    : provider === "antigravity-gemini" ? "antigravity"
+      : provider === "copilot" ? "copilot"
+        : null;
   const legacyKey = cloudId ? cloudSignInVaultKey(cloudId) : null;
   const rows = await accountRows(account);
   if (cloudNativeKeySlot(rows, provider)) throw staleKey();
@@ -344,6 +353,10 @@ async function replaceCloudKey(input: Record<string, unknown>): Promise<AccountP
 }
 
 export async function saveAccountProviderApiKey(input: unknown): Promise<AccountProviderKeySummary> {
+  if (isRecord(input) && typeof input.key === "string") {
+    const problem = classicCopilotTokenProblem(input.provider, input.key);
+    if (problem) throw codedError(problem, "invalid_argument");
+  }
   if (isRecord(input) && input.credentialId === "cloud-only") return replaceCloudKey(input);
   const { provider, where, useWhenSignedOut, useForCloudChats } = checkedArgs(input);
   const key = isRecord(input) && typeof input.key === "string" ? input.key.trim() : "";

@@ -5362,12 +5362,12 @@ function browserMockDevicePickEvents(sessionId: string, at: string, variant: str
   }
   const itemId = "mock-where-card";
   const helper = variant === "where-helper";
-  const scopes = ["chat", "lane", "project", "everywhere"] as const;
+  const scopes = ["chat"] as const;
   const card = {
     v: 1, planId: "where:mock", intent: "preview", question: BROWSER_MOCK_DEVICE_QUESTION[kind], options: BROWSER_MOCK_DEVICE_PLACES[kind],
     canRemember: true, rememberScopeLabel: "Use this next time", defaultSpendCapMinutes: 30,
     where: {
-      kind, scopes: [...scopes], defaultScope: kind === "mac" ? "chat" : "lane",
+      kind, scopes: [...scopes], defaultScope: "chat",
       reason: helper ? "Check the new sign-in screen on an iPhone" : "Open the Habit Tracker app",
       ...(helper ? { helper: true, askerName: "Sign-in tests", notice: `The price of ${BRAND.CLOUD_NAME} iPhone changed.` } : {}),
     },

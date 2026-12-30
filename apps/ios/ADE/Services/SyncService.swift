@@ -25154,6 +25154,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     attachments: [AgentChatFileRef] = [],
     provider: String? = nil,
     modelId: String? = nil,
+    model: String? = nil,
     originSessionId: String? = nil,
     schedule: DraftScheduleInput? = nil,
     targetProjectId: String? = nil,
@@ -25166,6 +25167,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     if let provider, !provider.isEmpty { args["provider"] = provider }
     if let modelId, !modelId.isEmpty { args["modelId"] = modelId }
+    if let model, !model.isEmpty { args["model"] = model }
     if let originSessionId, !originSessionId.isEmpty { args["originSessionId"] = originSessionId }
     if let schedule { args["schedule"] = schedule.args }
     return try await sendDecodableCommand(
@@ -25225,13 +25227,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// already taken.
   func claimDraft(
     id: String,
+    expectedUpdatedAt: String? = nil,
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> DraftEntry? {
-    try requireInvokableRemoteAction("chat.claimDraft", targetProjectId: targetProjectId)
+    let action = expectedUpdatedAt == nil ? "chat.claimDraft" : "chat.claimDraftGuarded"
+    try requireInvokableRemoteAction(action, targetProjectId: targetProjectId)
     return try await sendDecodableCommand(
-      action: "chat.claimDraft",
-      args: ["id": id],
+      action: action,
+      args: ["id": id, "expectedUpdatedAt": expectedUpdatedAt].compactMapValues { $0 },
       targetProjectId: targetProjectId,
       targetProjectRootPath: targetProjectRootPath,
       as: DraftEntry?.self
@@ -25253,6 +25257,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     attachments: [AgentChatFileRef] = [],
     provider: String? = nil,
     modelId: String? = nil,
+    model: String? = nil,
+    originSessionId: String?,
     schedule: DraftScheduleInput? = nil
   ) async throws -> DraftEntry {
     guard !isPersonalChatScope(sessionId: sessionId) else {
@@ -25268,7 +25274,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       attachments: attachments,
       provider: provider,
       modelId: modelId,
-      originSessionId: sessionId,
+      model: model,
+      originSessionId: originSessionId,
       schedule: schedule,
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
@@ -25302,11 +25309,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
-  func claimDraftForChat(sessionId: String, id: String) async throws -> DraftEntry? {
+  func claimDraftForChat(sessionId: String, id: String, expectedUpdatedAt: String? = nil) async throws -> DraftEntry? {
     if isPersonalChatScope(sessionId: sessionId) { return nil }
     let scope = chatCommandScope(for: sessionId)
     return try await claimDraft(
       id: id,
+      expectedUpdatedAt: expectedUpdatedAt,
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
@@ -25429,7 +25437,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> ChatAttachmentChunk {
-    try requireInvokableRemoteAction("chat.getAttachmentChunk")
     var projectId = targetProjectId
     var rootPath = targetProjectRootPath
     if let chatSessionId, !chatSessionId.isEmpty, projectId == nil, rootPath == nil {
@@ -25437,6 +25444,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       projectId = scope.projectId
       rootPath = scope.rootPath
     }
+    try requireInvokableRemoteAction("chat.getAttachmentChunk", targetProjectId: projectId)
     var args: [String: Any] = ["path": path, "offset": offset]
     if let length { args["length"] = length }
     return try await sendDecodableCommand(

@@ -30,7 +30,7 @@ import { TerminalSignInSheet } from "../TerminalSignInSheet";
 import { connectionKeyFor, providerSignIn } from "../providerSignInCommands";
 import type { ProviderTileAction } from "../ProviderTileView";
 import type { ProviderDescriptor } from "../types";
-import { COPILOT_REPO_LINE, accountUnreadable, type AdeCloudTile } from "./adeCloudSignInModel";
+import { accountUnreadable, type AdeCloudTile } from "./adeCloudSignInModel";
 import { confirmRemoveSignIn, confirmUseOnCloud, type RunWrite } from "./signInWrites";
 import {
   inUseCard,
@@ -68,7 +68,7 @@ export function AdeCloudProviderPage({
   busy: ReadonlySet<string>;
   runWrite: RunWrite;
   /** The view's switch write (it asks first for Copilot). */
-  setSwitch: (key: string, on: boolean, confirmOn: boolean) => Promise<boolean>;
+  setSwitch: (key: string, on: boolean) => Promise<boolean>;
   heldWrites: HeldWrites;
   /** The tile's own action (Sign in here, Re-check), for a page with no card. */
   tileAction: ProviderTileAction | null;
@@ -104,10 +104,9 @@ export function AdeCloudProviderPage({
   const switchCard = useCallback(async (card: SignInCardModel, next: boolean) => {
     setSwitching((current) => new Map(current).set(card.key, next));
     try {
-      // Every copy of the account (one per computer) switches with it. Copilot asks once,
-      // and a "no" leaves every copy as it was. A copy that fails says so and the rest go on.
-      for (const [index, key] of card.keys.entries()) {
-        if (!await setSwitch(key, next, provider === "copilot" && index === 0)) break;
+      // Every copy of the account (one per computer) switches with it.
+      for (const key of card.keys) {
+        if (!await setSwitch(key, next)) break;
       }
     } finally {
       setSwitching((current) => {
@@ -202,9 +201,7 @@ export function AdeCloudProviderPage({
               <NoSignInRow
                 text={accountUnreadable(account)
                   ? `${BRAND.NAME} couldn't read your ${BRAND.NAME} account.`
-                  : provider === "copilot"
-                    ? tile.state === "connected" ? "Copilot uses your GitHub login, from Settings › Integrations." : `No GitHub login in your ${BRAND.NAME} account yet.`
-                    : `No sign-in in your ${BRAND.NAME} account yet.`}
+                  : `No sign-in in your ${BRAND.NAME} account yet.`}
                 action={accountUnreadable(account) ? null : tileAction}
               />
             ) : (
@@ -243,7 +240,6 @@ export function AdeCloudProviderPage({
                 {showOlder ? "Hide older sign-ins" : `${olderCount} older ${olderCount === 1 ? "sign-in" : "sign-ins"}`}
               </button>
             ) : null}
-            {provider === "copilot" && cardCount > 0 ? <span style={noteStyle}>{COPILOT_REPO_LINE}</span> : null}
             {provider === "pi" ? <span style={noteStyle}>Pi's Claude sign-in stays on each computer.</span> : null}
           </div>
         </section>

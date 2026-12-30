@@ -132,7 +132,13 @@ xAI's coding agent. Click **Sign in** and enter the code Grok shows, or add an x
 
 ## GitHub Copilot
 
-To use your GitHub Copilot plan, click **Sign in** and approve the code GitHub shows. DAEX also reuses a GitHub token or a `gh` login on that computer. An old-style GitHub token (one starting with `ghp_`) does not work. On DAEX Cloud, save a fine-grained GitHub token with the **Copilot Requests** permission. In chat, you can also [choose an external API key](#connect-your-api-provider).
+Open **Settings > Providers > GitHub Copilot** and choose **Add account**. Sign in with GitHub or use a GitHub account you already connected to DAEX.
+
+You can add both work and personal accounts. Choose which accounts to use for new chats and set a default on each computer, including DAEX Cloud. Existing chats keep their account.
+
+If your organization blocks GitHub Apps, you can use a fine-grained GitHub token (`github_pat_…`) with only the **Copilot Requests** permission. Copilot doesn’t accept classic `ghp_` tokens. For a local sign-in, choose **More options** on the computer’s page. Existing local `copilot login` and `gh` sign-ins still work on that computer.
+
+In Chat, you can also [choose an external API key](#connect-your-api-provider). The API provider bills that key.
 
 ## Devin
 

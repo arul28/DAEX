@@ -32,6 +32,9 @@ renderer or iOS.
 | `apps/desktop/src/main/services/chat/sdkWorkerProcess.ts` | Hidden worker commands for the SEA runtime (`__ade-copilot-sdk-worker`, also Cursor, Droid, Pi). |
 | `apps/desktop/src/main/services/ai/acpExecutables.ts` | `resolveCopilotSdkRuntime` (chat runtime) and `resolveCopilotExecutable` (terminal `copilot-cli`). |
 | `apps/desktop/src/main/services/ai/copilotSdkLoader.ts` | Loads the SDK inside the worker only. |
+| `apps/desktop/src/main/services/ai/copilotAccountAuth.ts`, `copilotAccountConfig.ts` | Multi-account GitHub OAuth resolver (`DAEX for Copilot` + 1-click reuse of `DAEX for GitHub`), machine default selection, Fine-Grained PAT fallback. |
+| `apps/desktop/src/shared/github/copilotAccountClient.ts` | Isomorphic client for `/github/copilot/*` with in-memory token cache (> 62 min floor for SDK `tokenProvider`). |
+| `apps/account-directory/src/copilotGithub/` | Multi-account D1 grants (`0174_copilot_github_accounts.sql`), PKCE OAuth routes, 75-min refresh margin, server-side `WhereScope` + `kept_separate` enforcement. |
 | `apps/desktop/src/main/services/ai/providerConnectionStatus.ts` (`buildCopilotConnection`) | Settings/availability status from the SDK's live sign-in check. |
 | `apps/desktop/src/main/services/ai/providerTaskRunner.ts` | One-shot tasks (titles, summaries) on a utility session. |
 | `apps/desktop/src/main/services/usage/extraProviderQuota.ts`, `providerQuotaParsers.ts` | Premium-request quota. |
@@ -116,12 +119,18 @@ renderer or iOS.
   sends the saved model ID to that endpoint. The pool removes GitHub tokens
   from the environment and skips carried credentials. The worker sets
   `github.useLoggedInUser` to false. The Copilot CLI cannot use this route.
-- For a GitHub plan the runtime checks `COPILOT_GITHUB_TOKEN`,
-  `GH_TOKEN`, `GITHUB_TOKEN`, stored `copilot login`, then `gh auth`.
-- Sign-in runs the pinned CLI's `copilot login --device-code` in a private PTY
-  (`agentCliLoginRunner.ts`) and shows GitHub's code. Only the exit after
-  approval counts (Copilot rewrites `config.json` when login starts).
-  `config.json` is JSONC (`parseCopilotLoggedInUsers`).
+- **Multi-account GitHub OAuth (`DAEX for Copilot` + `DAEX for GitHub` reuse):**
+  - Users sign in once via the zero-permission `DAEX for Copilot` GitHub App (`Iv23lifid2BvKkmAL4V0`) or enable their already-connected `DAEX for GitHub` account in one click across all computers and DAEX Cloud, governed by server-side `WhereScope` and `kept_separate`.
+  - Per-target on/off switches (`toggleCopilotWhereTarget`) control new chats only; existing/resumed chats keep running via per-chat `githubUserId` + `POST /github/copilot/token` `{ purpose: "existing_chat" }`. Each computer keeps its own local default and DAEX Cloud persists `defaultCloudGithubUserId` (`PUT /github/copilot/default-cloud`).
+  - Disconnecting a reused `DAEX for GitHub` account opts out of Copilot reuse without touching Git/PR access, and offers a 1-click "Use connected GitHub" button to re-enable it.
+  - Chat sessions use SDK 2's per-session `github.tokenProvider` (`useLoggedInUser: false`) so multiple GitHub accounts (e.g. Personal + Work Enterprise) run isolated without touching `~/.copilot` or getting hijacked by ambient `GH_TOKEN`/`GITHUB_TOKEN` env vars. When no auth is enabled for a target (`kind: "none"`) or on an explicit custom BYOK route (`COPILOT_PROVIDER_BASE_URL`), SDK workers and tracked CLI terminals pass `githubAuth: { mode: "none" }` (`useLoggedInUser: false`) and strip `COPILOT_TOKEN_ENV_KEYS` so ambient/carried tokens never leak or bypass off toggles.
+  - `account-directory` refreshes expiring `ghu_` tokens proactively at 75 minutes remaining (`COPILOT_GITHUB_TOKEN_MARGIN_MS`), safely above the Copilot SDK's 1-hour `tokenProvider` minimum, uses atomic conditional `UPDATE` on OAuth confirm, and revokes replaced/cancelled/expired tokens at GitHub.
+- **Secondary Fine-Grained PAT (`Copilot token`):**
+  - Optional fine-grained PAT (`github_pat_…`, `Copilot Requests` permission only) managed through the unified `#4260` scoped key contract (`NativeKeyProvider = "copilot"`, `COPILOT_GITHUB_TOKEN`, `WhereScope`, `useWhenSignedOut`, `useForCloudChats`, `Test connection` against `/copilot_internal/user` consuming zero premium requests, `keyVersion`-guarded rejection). Newly added Copilot PATs default to syncing everywhere; pre-existing local-only, Cloud-only, and legacy mirrored PATs preserve their restricted scope and delete cleanly without broadening access. Classic `ghp_` tokens are immediately rejected.
+  - On DAEX Cloud, active Copilot GitHub OAuth accounts take precedence over an automatic `useForCloudChats` PAT (unless the user explicitly selected `credentialId`), and deleting a key is non-waking (`ai.removeApiCredential` in `NON_WAKING_CLOUD_WRITES`).
+- **Local fallback & legacy carry retirement:**
+  - Unmatched local `copilot login` (`~/.copilot/config.json` JSONC) and local `gh auth` still work locally on that computer, and matching usernames merge into the OAuth card. Legacy vault carry (`provider_login` `copilot/...`) and `gh` CLI OAuth reuse on Cloud are retired.
+  - Local device-code sign-in (`copilot login --device-code` via `agentCliLoginRunner.ts`) stays available under collapsed "More options" in the unified `+ Add account` dialog for orgs that block third-party GitHub Apps.
 - Status is `client.getAuthStatus()` on every refresh (no session, no MCP). The
   disk check is a fallback only when the probe fails.
 - **Auto-only plans** get an empty model list; DAEX offers `github-copilot/auto`

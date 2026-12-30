@@ -24,6 +24,7 @@ export const ACCOUNT_SOURCE: Record<MachineFirstSettingsProvider, { id: string; 
   claude: { id: "claude", label: "Claude subscriptions" },
   codex: { id: "chatgpt", label: "ChatGPT subscriptions" },
   antigravity: { id: "google", label: "Google" },
+  copilot: { id: "github", label: "GitHub" },
 };
 
 /** The source tab of a tool's own API key. The id is the key's provider. */
@@ -31,6 +32,7 @@ export const KEY_SOURCE_LABEL: Record<NativeKeyProvider, string> = {
   anthropic: "Anthropic API",
   openai: "OpenAI API",
   "antigravity-gemini": "Gemini API",
+  copilot: "Copilot token",
 };
 
 export const GOOGLE_ACCOUNT_ID: ConnectionId = "account:google";

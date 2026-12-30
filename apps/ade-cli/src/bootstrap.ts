@@ -1602,8 +1602,8 @@ export async function createAdeRuntime(args: {
     // Screencast frames reach live viewers but are never kept for replay.
     const eventBuffer = createEventBuffer(undefined, { isTransient: isHighVolumeRuntimeEvent });
 
-    function pushEvent(category: BufferedEvent["category"], payload: Record<string, unknown>): void {
-      eventBuffer.push({ timestamp: new Date().toISOString(), category, payload });
+    function pushEvent(category: BufferedEvent["category"], payload: Record<string, unknown>, serializePayload?: () => string): void {
+      eventBuffer.push({ timestamp: new Date().toISOString(), category, payload }, serializePayload);
     }
 
     let conflictServiceRef: ReturnType<typeof createConflictService> | null = null;
@@ -6202,8 +6202,9 @@ export async function createAdeRuntime(args: {
         projectRoot,
         logger,
         disabledProviders: () => disabledProviderSet(projectConfigService.getEffective().ai),
-        onUpdate: (snapshot) => {
-          pushEvent("runtime", { type: "usage", snapshot });
+        onUpdate: (snapshot, serializeSnapshot) => {
+          pushEvent("runtime", { type: "usage", snapshot },
+            serializeSnapshot ? () => `{"type":"usage","snapshot":${serializeSnapshot()}}` : undefined);
           // A chat waiting out a usage limit may resume early on this reading.
           agentChatService?.noteUsageSnapshot?.(snapshot);
           // A shared poller can publish before boot finishes. Failed boot drains synchronously.

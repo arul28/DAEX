@@ -2353,6 +2353,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// Settings › Integrations ("Connect apps") with fixture connected apps.
   case settingsIntegrations = "settings-integrations"
   case settingsApiConnections = "settings-api-connections"
+  /// Settings › Providers › GitHub Copilot with fixture accounts (active default, second account, off, expired).
+  case settingsCopilotAccounts = "settings-copilot-accounts"
   /// One machine's page. See `SettingsMachinesPreviewHost`.
   case settingsMachinePage = "settings-machine-page"
   /// A machine page whose last connect failed: one status, one action.
@@ -2569,6 +2571,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// "Where should iPhone work run?": asked by the chat and by a helper, for
   /// Android and a Mac app; the small line, its Change sheet, and a closed card.
   case applePlanWhere = "apple-plan-where"
+  /// Five places with the paid cloud iPhone picked; and the same where only this chat can keep the pick.
+  case applePlanWhereCrowded = "apple-plan-where-crowded"
+  case applePlanWhereChatOnly = "apple-plan-where-chat-only"
   case applePlanWhereHelper = "apple-plan-where-helper"
   case applePlanWhereAndroid = "apple-plan-where-android"
   case applePlanWhereMac = "apple-plan-where-mac"
@@ -2799,6 +2804,8 @@ struct ADEPreviewScreenHost: View {
           AccountService.shared.seedPreviewSignedIn(SettingsAccountPreviewData.identity)
           AccountCloudLaunchStore.shared.seedPreview(catalog: CloudNoComputerFixtureData.freeCatalog, catalogError: nil, entries: [])
         }
+    case .settingsCopilotAccounts:
+      CopilotAccountsPreviewHost()
     case .settingsSpendCap:
       SpendCapPreviewHost()
     case .settingsAppearance:
@@ -3375,6 +3382,8 @@ struct ADEPreviewScreenHost: View {
     case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
     case .applePlanLink: WorkApplePhoneLinkPreview()
     case .applePlanWhere: WorkApplePlanCardPreview(variant: "where")
+    case .applePlanWhereCrowded: WorkApplePlanCardPreview(variant: "where-crowded", picked: "cloud-iphone")
+    case .applePlanWhereChatOnly: WorkApplePlanCardPreview(variant: "where-chat-only", picked: "cloud-iphone")
     case .applePlanWhereHelper: WorkApplePlanCardPreview(variant: "where-helper")
     case .applePlanWhereAndroid: WorkApplePlanCardPreview(variant: "where-android")
     case .applePlanWhereMac: WorkApplePlanCardPreview(variant: "where-mac")
@@ -6362,7 +6371,16 @@ struct HubComposerPreviewHost: View {
 /// (`WorkApplePlanCardFixtures`), through the real parser and strip.
 struct WorkApplePlanCardPreview: View {
   let variant: String
-  var expired = false
+  let expired: Bool
+
+  /// `picked`: the place the person has already tapped.
+  init(variant: String, expired: Bool = false, picked: String? = nil) {
+    self.variant = variant
+    self.expired = expired
+    guard let picked, let planId = WorkApplePlanCardFixtures.card(variant)["planId"] as? String else { return }
+    let key = WorkApplePlanPicks.key(requestId: "apple-plan-1", planId: planId)
+    if WorkApplePlanPicks.kept[key] == nil { WorkApplePlanPicks.kept[key] = .init(optionId: picked, remember: nil) }
+  }
 
   var body: some View {
     let (question, detail) = WorkApplePlanCardFixtures.detailText(variant)
@@ -7658,6 +7676,100 @@ struct WorkChatErrorAndReconnectingPreviewHarness: View {
       .padding(.vertical, 16)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+}
+
+private struct CopilotAccountsPreviewHost: View {
+  private let store: CopilotAccountsStore
+
+  init() {
+    let seeded = CopilotAccountsStore()
+    seeded.seedPreview(
+      accounts: [
+        CopilotGithubAccountSummary(
+          githubUserId: 101,
+          login: "maya-dev",
+          source: "github_app",
+          state: "active",
+          reason: nil,
+          whereScope: IntegrationWhereScope(whereMode: .everywhere, machines: []),
+          availableHere: true,
+          availableOnCloud: true,
+          createdAt: "2026-12-20T00:00:00Z",
+          updatedAt: "2026-12-29T00:00:00Z"
+        ),
+        CopilotGithubAccountSummary(
+          githubUserId: 102,
+          login: "enterprise-platform-engineering-bot-2026",
+          source: "copilot_app",
+          state: "active",
+          reason: nil,
+          whereScope: IntegrationWhereScope(whereMode: .everywhere, machines: []),
+          availableHere: true,
+          availableOnCloud: true,
+          createdAt: "2026-12-21T00:00:00Z",
+          updatedAt: "2026-12-29T00:00:00Z"
+        ),
+        CopilotGithubAccountSummary(
+          githubUserId: 103,
+          login: "sandbox-ci-user",
+          source: "copilot_app",
+          state: "active",
+          reason: nil,
+          whereScope: IntegrationWhereScope(whereMode: .except, machines: [IntegrationWhereScope.cloudKey]),
+          availableHere: true,
+          availableOnCloud: false,
+          createdAt: "2026-12-22T00:00:00Z",
+          updatedAt: "2026-12-29T00:00:00Z"
+        ),
+        CopilotGithubAccountSummary(
+          githubUserId: 104,
+          login: "legacy-team-account",
+          source: "copilot_app",
+          state: "needs_reauth",
+          reason: "token_revoked",
+          whereScope: IntegrationWhereScope(whereMode: .everywhere, machines: []),
+          availableHere: true,
+          availableOnCloud: true,
+          createdAt: "2026-12-10T00:00:00Z",
+          updatedAt: "2026-12-29T00:00:00Z"
+        )
+      ],
+      defaultCloudGithubUserId: 101,
+      machineDefaultGithubUserId: 101,
+      machineDefaultKnown: true,
+      copilotAppConfigured: true
+    )
+    self.store = seeded
+  }
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
+          SettingsProviderHeroBanner(
+            providerId: "copilot",
+            title: "GitHub Copilot",
+            subtitle: Brand.cloudName
+          )
+          CopilotAccountsSection(
+            machineName: Brand.cloudName,
+            machineKey: nil,
+            isCloudOverview: true,
+            isCloudComputer: false,
+            host: nil,
+            machineOptions: [],
+            previewStore: store
+          )
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 32)
+      }
+      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .navigationTitle("GitHub Copilot")
+      .navigationBarTitleDisplayMode(.inline)
+    }
   }
 }
 

@@ -19,7 +19,7 @@ import { rejectionText, useAccountProviderKeys, WHOLE_CLOUD_PLACE, type KeyPlace
 import type { MachineFirstSettingsProvider } from "../providerPageModel";
 import { ConnectionRow, type ConnectionRowContext } from "./ConnectionRow";
 
-const NATIVE_MARK: Record<MachineFirstSettingsProvider, string> = { claude: "anthropic", codex: "openai", antigravity: "gemini" };
+const NATIVE_MARK: Record<MachineFirstSettingsProvider, string> = { claude: "anthropic", codex: "openai", antigravity: "gemini", copilot: "github-copilot" };
 
 /** DAEX Web with no computer of the person's own reads the key as DAEX Cloud has it. Decided once: a reconnect must not reload an open sheet. */
 function useNativeKeyPlace(): { wholeCloud: boolean; place: KeyPlace; settled: boolean } {

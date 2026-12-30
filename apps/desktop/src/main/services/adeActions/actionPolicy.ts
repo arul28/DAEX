@@ -87,7 +87,14 @@ const USER_SETTING_WRITES = {
   budget: { actions: ["updateConfig"], entryId: "agents.budget" },
   // An agent CLI's sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi) is the
   // person's, from that provider's Settings page; no agent starts one.
-  ai: { actions: ["cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel"], entryId: "agents.providers" },
+  ai: {
+    actions: [
+      "cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel",
+      "copilotAccountsReuseGithub", "copilotAccountsSignInStart", "copilotAccountsSetWhere",
+      "copilotAccountsRemove", "copilotAccountsSetDefault",
+    ],
+    entryId: "agents.providers",
+  },
   analytics: { actions: ["setEnabled"], entryId: null },
   // A provider sign-in kept for new cloud machines is the person's; no agent
   // saves a key or signs a provider in for them.
@@ -1353,6 +1360,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "listDrafts",
     "getDraft",
     "createDraft",
+    "createDraftWithImages",
     "updateDraft",
     "deleteDraft",
     "claimDraft",
@@ -1481,6 +1489,13 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "antigravitySignInStart",
     "antigravitySignInComplete",
     "antigravitySignInCancel",
+    "copilotAccountsList",
+    "copilotAccountsReuseGithub",
+    "copilotAccountsSignInStart",
+    "copilotAccountsSignInRead",
+    "copilotAccountsSetWhere",
+    "copilotAccountsRemove",
+    "copilotAccountsSetDefault",
     "cliLoginStart",
     "cliLoginStatus",
     "cliLoginSubmitCode",

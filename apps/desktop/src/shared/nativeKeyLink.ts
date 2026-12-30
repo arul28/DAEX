@@ -5,7 +5,8 @@ import type { NativeKeyProvider } from "./types/apiCredentials";
 import type { WhereScope } from "./whereScope";
 
 export type NativeKeyRef = {
-  provider: NativeKeyProvider | "openrouter";
+  // A Copilot PAT authenticates GitHub. It cannot be linked to another endpoint.
+  provider: Exclude<NativeKeyProvider, "copilot"> | "openrouter";
   credentialId: string;
   /** Account, vault slot and encrypted key revision, bound together by the relay. */
   revision: string;
