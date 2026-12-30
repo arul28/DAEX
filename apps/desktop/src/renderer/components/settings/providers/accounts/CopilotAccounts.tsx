@@ -112,6 +112,8 @@ export function CopilotAccounts({
 
   const keyHere = keys?.saved?.here === true;
   const environmentKey = keys?.environment[0] ?? null;
+  const hasListedRows = accounts.length > 0
+    || Boolean(snap?.reusableGithubApp || unmatchedLocal || unmatchedGh || keyHere || suggestion.shown || (!isCloudView && !keyHere && environmentKey));
   const patInUse = !activeOAuth
     && !unmatchedLocal
     && !unmatchedGh
@@ -234,11 +236,22 @@ export function CopilotAccounts({
         ) : null}
 
         {/* With nothing listed, an error that can be closed would leave an empty box. */}
-        {flow.error && !snap ? (
+        {flow.error && !hasListedRows ? (
           <div className="ade-cpa-failed" role="alert">
             <WarningCircle size={15} weight="fill" aria-hidden />
             <span>{flow.error}</span>
-            <button type="button" className="kit-btn" data-size="sm" disabled={flow.loading} onClick={() => void flow.reload(true)}>Try again</button>
+            <button
+              type="button"
+              className="kit-btn"
+              data-size="sm"
+              disabled={flow.loading}
+              onClick={() => {
+                void flow.reload(true);
+                if (keys?.error) void keys.reload();
+              }}
+            >
+              Try again
+            </button>
           </div>
         ) : flow.error ? (
           <Banner
@@ -275,7 +288,7 @@ export function CopilotAccounts({
           </div>
         ) : null}
 
-        {keys?.error ? (
+        {keys?.error && (!flow.error || hasListedRows || (isCloudView && (keys.cloudReplacementId || keys.personalCloudAccess))) ? (
           <Banner
             layout="inline"
             model={{
