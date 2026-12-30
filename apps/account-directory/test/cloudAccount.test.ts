@@ -5516,7 +5516,15 @@ describe("ADE Cloud automations", () => {
     const put = (useKey: boolean) => register("keyed", {
       spec: { ...rule, chat: { ...chat, ...(useKey ? { credentialId: "default" } : {}) } },
     });
-    expect((await put(false)).status).toBe(400);
+    const rejected = await put(false);
+    expect(rejected.status).toBe(400);
+    const { error } = await rejected.json() as { error: { message: string } };
+    // Simulate an enabled rule stored before Cloud required a key selection.
+    expect((await register("legacy", { enabled: false, spec: { ...rule, chat } })).status).toBe(200);
+    harness.exec("update cloud_automations set enabled = 1 where rule_id = 'legacy'");
+    const refused = await harness.send(OWNER, "POST", "/cloud/automations/legacy/run");
+    expect(await refused.json()).toMatchObject({ state: "failed", reason: error.message, instanceId: null });
+    expect(harness.rows("select run_id from cloud_automation_runs where started_at is not null")).toHaveLength(0);
     expect((await put(true)).status).toBe(400);
     expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(0);
     const relay = (harness.env as CloudEnv & { ACTIVITY_RELAY: { fetch: typeof fetch } }).ACTIVITY_RELAY;
@@ -5626,6 +5634,19 @@ describe("ADE Cloud automations", () => {
     const again = await deliver(delivery);
     expect((await again.json() as { runId: string }).runId).toBe((await first.json() as { runId: string }).runId);
     expect(runs("hooked")).toHaveLength(1);
+
+    // A legacy rule awaiting a key must not queue a delivery behind the live run.
+    harness.exec("update cloud_automations set spec_json = json_set(spec_json, '$.chat.provider', 'claude', '$.chat.modelId', 'claude-sonnet') where rule_id = 'hooked'");
+    const rule = spec([{ kind: "webhook", hookId: "hook-abcdef12" }]);
+    const rejected = await register("hooked", { spec: { ...rule, chat: { ...rule.chat, provider: "claude", modelId: "claude-sonnet" } } });
+    expect(rejected.status).toBe(400);
+    const { error } = await rejected.json() as { error: { message: string } };
+    const eventId = crypto.randomUUID();
+    const second = JSON.stringify({ eventId, body: "private delivery" });
+    const skipped = await deliver(second);
+    expect(await skipped.json()).toMatchObject({ state: "skipped" });
+    expect(harness.row("select state, reason, trigger_json from cloud_automation_runs where delivery_id = ?", eventId))
+      .toEqual({ state: "skipped", reason: error.message, trigger_json: null });
   });
 
   it.each<[string, string, string, string, string | null]>([
