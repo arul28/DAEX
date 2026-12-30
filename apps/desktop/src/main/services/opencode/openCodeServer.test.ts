@@ -16,6 +16,9 @@ import { resolveAdeOpenCodeIsolationPaths } from "../../../shared/opencodeDataHo
 import { connectSentry, wasReportedToSentry, type SentryApi } from "../../../shared/sentry/capture";
 import { windowsPowerShellCommand } from "../shared/processExecution";
 import * as hostRuntimeEnv from "../shared/hostRuntimeEnv";
+import * as openCodeServer from "./openCodeServer";
+import * as openCodeConfig from "./openCodeConfig";
+import * as openCodeCredentials from "./openCodeCredentials";
 import {
   acquireOpenCodeServer,
   classifyOpenCodeLaunchFailure,
@@ -34,6 +37,12 @@ import {
   startOpenCodeChatSession,
 } from "./openCodeSession";
 import { buildOpenCodeConfig, openCodeProfileFor, openCodeSessionRulesFor, type OpenCodePermissionRule } from "./openCodeConfig";
+
+// The child below only emits a listen line. It never binds a port, so its
+// catalog must be simulated too, including when the idle clock is advanced.
+vi.mock("@opencode/client", () => ({
+  OpenCode: { make: () => ({ plugin: { list: async () => ({ data: [{ id: "fixture" }] }) } }) },
+}));
 
 const spawnSyncMock = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => ({
@@ -82,9 +91,12 @@ beforeEach(() => {
   process.env.HOME = path.join(adeHome, "home");
   fs.mkdirSync(process.env.HOME, { recursive: true });
   vi.spyOn(os, "homedir").mockReturnValue(process.env.HOME);
-  liveServer = true;
   resolveOpenCodeBinaryPathMock.mockReset();
   resolveOpenCodeBinaryPathMock.mockReturnValue("C:\\ADE\\opencode.exe");
+});
+
+function mockWindowsProcesses() {
+  liveServer = true;
   spawnSyncMock.mockReset();
   spawnSyncMock.mockImplementation((command: string) => {
     if (String(command).toLowerCase().includes("powershell")) {
@@ -117,7 +129,7 @@ beforeEach(() => {
     }
     return true;
   }) as typeof process.kill);
-});
+}
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -131,6 +143,8 @@ afterEach(() => {
 });
 
 describe("OpenCode server diagnostics", () => {
+  beforeEach(mockWindowsProcesses);
+
   it("preserves actionable port and install failures for callers", () => {
     const portFailure = Object.assign(new Error("listen EADDRINUSE"), { code: "EADDRINUSE" });
     const diagnostic = classifyOpenCodeLaunchFailure(portFailure, {
@@ -320,6 +334,8 @@ describe("OpenCode server diagnostics", () => {
 });
 
 describe("OpenCode server profiles and idle window", () => {
+  beforeEach(mockWindowsProcesses);
+
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -627,7 +643,7 @@ describe("OpenCode chat recovery", () => {
   } satisfies Parameters<typeof startOpenCodeChatSession>[0];
   const missing = { _tag: "SessionNotFoundError", sessionID: args.sessionId };
 
-  async function recoveryServer() {
+  function recoveryServer() {
     const session = {
       get: vi.fn().mockResolvedValue({ id: args.sessionId, agent: "ade-edit", metadata: { adeSurface: "chat" } }),
       create: vi.fn().mockResolvedValue({ id: "fresh" }),
@@ -637,15 +653,15 @@ describe("OpenCode chat recovery", () => {
     const config = { get: vi.fn() };
     const client = { session, config, experimental: { session: { instructions: { entry: { put } } } } };
     const release = vi.fn();
-    const acquire = vi.spyOn(await import("./openCodeServer"), "acquireOpenCodeServer")
+    const acquire = vi.spyOn(openCodeServer, "acquireOpenCodeServer")
       .mockResolvedValue({ client, release } as unknown as OpenCodeServerLease);
-    vi.spyOn(await import("./openCodeConfig"), "buildOpenCodeConfig").mockReturnValue({});
-    const personalStore = vi.spyOn(await import("./openCodeCredentials"), "readOpenCodeDb").mockReturnValue(false);
+    vi.spyOn(openCodeConfig, "buildOpenCodeConfig").mockReturnValue({});
+    const personalStore = vi.spyOn(openCodeCredentials, "readOpenCodeDb").mockReturnValue(false);
     return { session, config, put, release, acquire, personalStore };
   }
 
   it("refuses Config before starting an isolated chat or changing its saved session", async () => {
-    const { acquire } = await recoveryServer();
+    const { acquire } = recoveryServer();
     for (const config of [
       { projectConfig: {}, isolated: true },
       { projectConfig: {}, nativeAccount: { source: "openai", id: "account:chosen" } },
@@ -659,7 +675,7 @@ describe("OpenCode chat recovery", () => {
   });
 
   it("requires the original session for recovery and preserves the ordinary missing-session fallback", async () => {
-    const { session, release, acquire, personalStore } = await recoveryServer();
+    const { session, release, acquire, personalStore } = recoveryServer();
     const strict = { ...args, requireExistingSession: true };
     for (const sessionId of [undefined, null, "  "]) {
       await expect(startOpenCodeChatSession({ ...strict, sessionId })).rejects.toBeInstanceOf(OpenCodeResumeUnavailableError);
@@ -681,7 +697,7 @@ describe("OpenCode chat recovery", () => {
   });
 
   it.each([true, false])("retries lookup and setup failures on the same thread (strict %s)", async (requireExistingSession) => {
-    const { session, config, put, release, personalStore } = await recoveryServer();
+    const { session, config, put, release, personalStore } = recoveryServer();
     const request = { ...args, requireExistingSession };
     for (const error of [
       new Error("transport"), { _tag: "UnauthorizedError" }, { _tag: "LocationNotFoundError" }, { ...missing, sessionID: "other" },
