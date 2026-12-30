@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { readCliLaunchSignIn } from "../../../../desktop/src/main/services/pty/cliSignInGate";
 import { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } from "../providerInstances/providerInstanceStore";
 import { runCloudBootLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
@@ -134,6 +135,63 @@ describe("Cloud boot sign-in wait contracts", () => {
     resetSharedProviderInstanceStoresForTests();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("lets a queued OpenCode message use only its integration's current account on the target computer", async () => {
+    const { resolveAdeOpenCodeDbPath } = await import("../../../../desktop/src/main/services/opencode/openCodeCredentials");
+    const env = { ADE_HOME: dir };
+    const dbPath = resolveAdeOpenCodeDbPath(env);
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const db = new (loadNodeSqlite().DatabaseSync)(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE credential (id TEXT, integration_id TEXT, label TEXT, method_id TEXT, value TEXT, active INTEGER, time_updated INTEGER);
+        INSERT INTO credential VALUES
+          ('current', 'anthropic', NULL, NULL, '{"type":"oauth"}', 1, 1),
+          ('unmarked', 'openrouter', NULL, NULL, '{"type":"key"}', 0, 1),
+          ('removed', 'openai', NULL, NULL, '{"type":"oauth","methodID":"daex-removed"}', 1, 1),
+          ('backup', 'openai', NULL, NULL, '{"type":"oauth"}', 0, 2),
+          ('hidden', 'google', NULL, NULL, '{"type":"oauth"}', 1, 1),
+          ('unknown', 'other', NULL, NULL, '{}', 1, 1);
+      `);
+    } finally {
+      db.close();
+    }
+    const providerReady = createProviderReady(async () => [], env);
+    const show = vi.fn(async () => true);
+    const waitForProviderLoginSync = vi.fn(async () => {});
+    for (const model of ["opencode/anthropic/claude", "anthropic/claude", "openrouter/vendor/model"]) {
+      const result = await waitForSignIn({ logger, providerReady, waitForProviderLoginSync }, "opencode",
+        { show, logMeta: {} }, async () => { throw new Error("unexpected wait"); }, model);
+      expect(result).toEqual({ kind: "ready", waited: false });
+    }
+    expect(show).not.toHaveBeenCalled();
+    expect(waitForProviderLoginSync).not.toHaveBeenCalled();
+    const useStoredKey = vi.fn();
+    for (const model of ["opencode/mistral/model", "openai/gpt", "google/gemini", "other/model"]) {
+      expect(await providerReady("opencode", { model, useStoredKey })).toBe("missing");
+    }
+    expect(useStoredKey).not.toHaveBeenCalled();
+  });
+
+  it("keeps missing and unreadable native stores signed out and skips the store for other routes", async () => {
+    const credentials = await import("../../../../desktop/src/main/services/opencode/openCodeCredentials");
+    const env = { ADE_HOME: dir, HOME: dir };
+    const ready = createProviderReady(async () => [], env);
+    const dbPath = credentials.resolveAdeOpenCodeDbPath(env);
+    expect(await ready("opencode", { model: "anthropic/claude" })).toBe("missing");
+    expect(fs.existsSync(dbPath)).toBe(false);
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    fs.writeFileSync(dbPath, "unreadable fixture");
+    expect(await ready("opencode", { model: "opencode/anthropic/claude" })).toBe("missing");
+
+    const read = vi.spyOn(credentials, "readOpenCodeCredentials");
+    for (const model of [undefined, "default", "opencode/opencode/glm-5", "opencode-go/glm-5", "opencode/big-pickle",
+      "opencode/ade-free/glm-5.3-flash", "daex-retired-opencode/model", "opencode/daex-11111111-1111-4111-8111-111111111111/gpt"]) {
+      await ready("opencode", { model });
+    }
+    expect(await ready("pi", { model: "anthropic/claude" })).toBe("missing");
+    expect(read).not.toHaveBeenCalled();
   });
 
   it("requires a matching agy method or Google login before starting native Cloud Chat", async () => {
