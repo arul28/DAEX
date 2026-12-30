@@ -1,0 +1,71 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Moss</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; background: #0c1712; color: #f3fff6; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; }
+    .phone { min-height: 100%; padding: 54px 20px 28px; background:
+      radial-gradient(90% 50% at 80% -10%, rgba(120, 220, 160, 0.28), transparent 55%),
+      radial-gradient(80% 40% at 10% 0%, rgba(70, 140, 110, 0.35), transparent 50%),
+      linear-gradient(180deg, #143024 0%, #0c1712 42%, #0a1410 100%); }
+    .status { position: absolute; top: 16px; left: 24px; right: 24px; display: flex; justify-content: space-between; font-size: 15px; font-weight: 650; letter-spacing: -0.02em; }
+    .kicker { margin-top: 10px; color: rgba(232, 255, 239, 0.62); font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase; }
+    h1 { margin: 4px 0 6px; font-size: 40px; letter-spacing: -0.05em; }
+    .sub { margin: 0 0 18px; color: rgba(232, 255, 239, 0.7); font-size: 16px; }
+    @media (max-width: 360px) {
+      .phone { padding: 48px 14px 20px; }
+      h1 { font-size: 32px; }
+      .sub { font-size: 14px; }
+      .name { font-size: 18px; }
+      .meta { font-size: 13px; }
+    }
+    .card { display: flex; align-items: center; gap: 14px; background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.08); border-radius: 24px; padding: 14px; margin-bottom: 12px; }
+    .art { width: 62px; height: 62px; border-radius: 20px; flex: none; }
+    .fern { background: radial-gradient(circle at 30% 30%, #d7ffd8, #3ea86a 55%, #1d6a40); }
+    .pothos { background: radial-gradient(circle at 30% 30%, #e7ffb0, #7cb342 55%, #33691e); }
+    .snake { background: radial-gradient(circle at 30% 30%, #c8f5d4, #2e7d57 55%, #164c34); }
+    .name { font-size: 20px; font-weight: 680; letter-spacing: -0.03em; }
+    .meta { margin-top: 3px; color: rgba(232, 255, 239, 0.68); font-size: 14px; }
+    .grow { flex: 1; min-width: 0; }
+    .pill { border-radius: 999px; padding: 6px 10px; font-size: 12px; font-weight: 750; }
+    .ok { background: #b7f0c8; color: #123222; }
+    .due { background: #ffe08a; color: #3a2a05; }
+    .hero { height: 210px; border-radius: 28px; margin: 8px 0 16px; background:
+      radial-gradient(circle at 50% 70%, #7ddea0 0%, #2f8a55 38%, #143324 70%);
+      box-shadow: inset 0 -40px 60px rgba(0,0,0,0.25); position: relative; overflow: hidden; }
+    .hero:after { content: ""; position: absolute; left: 50%; bottom: 18px; width: 86px; height: 120px; margin-left: -43px; border-radius: 50% 50% 40% 40%; background: linear-gradient(180deg, #d9ffe4, #49b56f); }
+    .back { color: #b7f0c8; font-size: 16px; font-weight: 600; }
+    .water { margin-top: 16px; width: 100%; border: 0; border-radius: 18px; padding: 16px; background: #8be0a8; color: #102418; font-size: 18px; font-weight: 750; }
+    .note { margin-top: 14px; padding: 14px 16px; border-radius: 18px; background: rgba(255,255,255,0.07); color: rgba(243,255,246,0.86); font-size: 15px; line-height: 1.4; }
+    .flash { animation: flash 0.7s ease; }
+    @keyframes flash { from { filter: brightness(1.45); } to { filter: none; } }
+  </style>
+</head>
+<body>
+  <div class="status"><span>9:41</span><span>LTE</span></div>
+  <div class="phone" id="app"></div>
+  <script>
+    const screen = new URLSearchParams(location.search).get("screen") || "home";
+    const reminder = screen === "refresh" ? "8:00 am" : "6:00 pm";
+    const home = `
+      <div class="kicker">Today</div>
+      <h1>Moss</h1>
+      <p class="sub">Reminder at ${reminder}.</p>
+      <div class="card ${screen === "refresh" ? "flash" : ""}"><div class="art fern"></div><div class="grow"><div class="name">Fern</div><div class="meta">${reminder}</div></div><div class="pill due">Due</div></div>
+      <div class="card"><div class="art pothos"></div><div class="grow"><div class="name">Pothos</div><div class="meta">Happy this week</div></div><div class="pill ok">OK</div></div>
+      <div class="card"><div class="art snake"></div><div class="grow"><div class="name">Snake plant</div><div class="meta">Soil is dry</div></div><div class="pill due">Water</div></div>`;
+    const fern = `
+      <div class="back">Moss</div>
+      <div class="hero"></div>
+      <h1>Fern</h1>
+      <p class="sub">Last watered yesterday. Next reminder at ${reminder}.</p>
+      <button class="water">Mark watered</button>
+      <div class="note">Keep Fern in bright shade. Check the soil before the evening reminder.</div>`;
+    document.getElementById("app").innerHTML = screen === "fern" ? fern : home;
+  </script>
+</body>
+</html>
