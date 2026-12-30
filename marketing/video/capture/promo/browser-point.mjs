@@ -393,13 +393,13 @@ try {
       for (const el of document.body.querySelectorAll("*")) {
         if (el.closest("[data-testid='browser-toolbar-row']") || el.closest("[data-pollen-page]")) continue;
         const t = (el.textContent || "").trim();
-        if (/^Working/.test(t) && t.length < 28) {
+        if (/^Working/.test(t) && t.length < 28 && !window.__pollenShowWorking) {
           el.setAttribute("data-pollen-hide", "1");
           continue;
         }
         const usage = /\\bran\\s+\\d/.test(t) || /\\b\\d{4,}\\b/.test(t) && t.length < 80;
         if (!needles.some((n) => t.includes(n)) && !usage) continue;
-        if (t.includes("Make the Buy button") || t.includes("The Buy button now says") || t.includes("Open the Pollen shop") || t.includes("beside this chat")) continue;
+        if (t.includes("Make this button orange") || t.includes("The button is orange") || t.includes("Open the Pollen shop") || t.includes("beside this chat") || t.includes("localhost:5173")) continue;
         if (el.children.length > 4) continue;
         const r = el.getBoundingClientRect();
         if (r.width < 24 || r.height < 10 || r.height > 320) continue;
@@ -521,7 +521,7 @@ try {
   await clickRect(app, urlBox);
   await wait(120);
   await burst(app, "url", 1, 0);
-  const urlText = "pollen.shop";
+  const urlText = "localhost:5173";
   for (let i = 0; i < urlText.length; i += 1) {
     await app.tools.typeChar(urlText[i]);
     await wait(40);
@@ -638,7 +638,7 @@ try {
   marks.composer = composer;
   await clickRect(app, composer);
   await wait(150);
-  const ask = "Make the Buy button say Order flowers.";
+  const ask = "Make this button orange and say Order flowers";
   await burst(app, "ask", 1, 0);
   for (let i = 0; i < ask.length; i += 1) {
     await app.tools.typeChar(ask[i]);
@@ -657,8 +657,13 @@ try {
   const sessionId = await app.evaluate(`new URLSearchParams(location.search).get("sessionId") || "demo-chat-search"`);
   marks.sessionId = sessionId;
   const turnId = "pollen-turn";
-  const reply = "The Buy button now says Order flowers, and the hero says the bouquets are ready the same day.";
+  const reply = "The button is orange and says Order flowers.";
+  await app.evaluate(`window.__pollenShowWorking = true`);
   await app.evaluate(`window.__adeMockEmitChatEvent(${JSON.stringify(sessionId)}, { type: "status", turnStatus: "started", turnId: ${JSON.stringify(turnId)} })`);
+  await app.evaluate(`document.querySelectorAll("[data-pollen-hide]").forEach((el) => { if (/^Working/.test((el.textContent || "").trim())) el.removeAttribute("data-pollen-hide"); })`);
+  await wait(280);
+  await shot(app, "working.png");
+  await burst(app, "work", 8, 70);
   await burst(app, "reply", 1, 0);
   for (let i = 0; i < reply.length; i += 8) {
     const piece = reply.slice(i, i + 8);
@@ -669,7 +674,7 @@ try {
   await app.evaluate(`window.__adeMockEmitChatEvent(${JSON.stringify(sessionId)}, { type: "status", turnStatus: "completed", turnId: "pollen-turn" })`);
   await app.evaluate(`window.__adeMockEmitChatEvent(${JSON.stringify(sessionId)}, { type: "done", turnId: "pollen-turn", status: "completed" })`);
   await wait(400);
-  const replyShown = await app.evaluate(`document.body.innerText.includes("The Buy button now says Order flowers")`);
+  const replyShown = await app.evaluate(`document.body.innerText.includes("The button is orange and says Order flowers")`);
   if (!replyShown) {
     await shot(app, "debug-reply.png");
     throw new Error("Reply did not appear in the chat");
@@ -678,10 +683,10 @@ try {
 
   await app.evaluate(`window.__pollenBrowser.apply("after")`);
   await wait(250);
-  const updated = await app.evaluate(`(() => { const el = document.querySelector('[data-pick="order"]'); const r = el?.getBoundingClientRect(); return { text: el?.textContent || "", h: r?.height || 0 }; })()`);
-  if (!updated.text.includes("Order flowers") || updated.h < 20) {
+  const updated = await app.evaluate(`(() => { const el = document.querySelector('[data-pick="order"]'); const r = el?.getBoundingClientRect(); const hero = document.querySelector('[data-pick="hero"]')?.textContent || ""; return { text: el?.textContent || "", h: r?.height || 0, hero, bg: el ? getComputedStyle(el).backgroundColor : "" }; })()`);
+  if (!updated.text.includes("Order flowers") || updated.h < 20 || !updated.hero.includes("Flowers for the week")) {
     await shot(app, "debug-update.png");
-    throw new Error("Page did not update: " + updated);
+    throw new Error("Page did not update: " + JSON.stringify(updated));
   }
   await burst(app, "update", 8, 70);
   await shot(app, "page-after.png");

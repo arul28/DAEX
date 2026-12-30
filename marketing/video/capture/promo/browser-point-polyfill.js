@@ -77,22 +77,37 @@
   const emit = (event) => { window.__pollenEmits = (window.__pollenEmits || 0) + 1; window.__pollenListeners = listeners.size; for (const listener of listeners) listener(event); };
   const push = () => emit({ type: "status", status: status() });
 
+  const bloom = (kind) => {
+    if (kind === "rose") {
+      return `<svg viewBox="0 0 88 88" width="72" height="72" aria-hidden="true"><circle cx="44" cy="44" r="40" fill="#f3d5d0"/><circle cx="44" cy="46" r="22" fill="#d4536a"/><circle cx="44" cy="46" r="13" fill="#f08aa0"/><circle cx="44" cy="46" r="6" fill="#8f2d45"/><path d="M44 68c-8 8-18 10-24 8 8-2 14-8 16-16" fill="#3f7a45"/><path d="M46 68c8 7 18 9 24 6-8-1-14-7-16-15" fill="#2f6438"/></svg>`;
+    }
+    if (kind === "ranunculus") {
+      return `<svg viewBox="0 0 88 88" width="72" height="72" aria-hidden="true"><circle cx="44" cy="44" r="40" fill="#f7efe4"/><circle cx="44" cy="44" r="24" fill="#fff"/><circle cx="44" cy="44" r="16" fill="#f4e4c8"/><circle cx="44" cy="44" r="8" fill="#e2b15a"/><path d="M30 62c6 10 16 14 28 12-8-4-12-10-14-18" fill="#4d8a4a"/></svg>`;
+    }
+    return `<svg viewBox="0 0 88 88" width="72" height="72" aria-hidden="true"><circle cx="44" cy="44" r="40" fill="#e4eed8"/><path d="M28 58c8-22 18-34 32-40-6 14-8 28-4 42" fill="none" stroke="#3f6b38" stroke-width="3"/><ellipse cx="34" cy="40" rx="10" ry="5" transform="rotate(-30 34 40)" fill="#6a9a4e"/><ellipse cx="50" cy="32" rx="10" ry="5" transform="rotate(18 50 32)" fill="#7eae58"/><ellipse cx="42" cy="50" rx="11" ry="5" transform="rotate(-8 42 50)" fill="#5b8a42"/><circle cx="56" cy="48" r="4" fill="#3d4a28"/><circle cx="48" cy="56" r="3.5" fill="#2f3a1e"/></svg>`;
+  };
+
   const pageHtml = () => {
     const after = state.look === "after";
     const viewW = viewport()?.getBoundingClientRect().width || 0;
     const narrow = Boolean(state.emulation && state.emulation.mobile) || (viewW > 0 && viewW < 760);
-    return `<div data-pollen-page style="height:100%;overflow:auto;background:${after ? "#fff6ee" : "#f4f1ea"};color:#1c1915;font-family:Geist,ui-sans-serif,system-ui,sans-serif;">
-      <div style="display:flex;align-items:center;justify-content:space-between;padding:${narrow ? "14px 16px" : "18px 28px"};border-bottom:1px solid rgba(28,25,21,.08);">
-        <div data-pick="brand" style="font-weight:650;letter-spacing:-.03em;font-size:${narrow ? "18px" : "22px"};">Pollen</div>
-        <div style="display:flex;gap:${narrow ? "10px" : "14px"};font-size:13px;color:#6b645c;flex-wrap:wrap;justify-content:flex-end;"><span>Bouquets</span><span>Plants</span><span>Visit</span></div>
+    const cards = [
+      { name: "Garden roses", kind: "rose", note: "Hand-tied, market fresh" },
+      { name: "White ranunculus", kind: "ranunculus", note: "Soft petals, pale stems" },
+      { name: "Olive branches", kind: "olive", note: "Cut this morning" },
+    ];
+    return `<div data-pollen-page style="height:100%;overflow:auto;background:#f4f1ea;color:#1c1915;font-family:Geist,ui-sans-serif,system-ui,sans-serif;">
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:${narrow ? "16px 18px" : "18px 28px"};border-bottom:1px solid rgba(28,25,21,.08);">
+        <div data-pick="brand" style="font-weight:650;letter-spacing:-.03em;font-size:${narrow ? "22px" : "24px"};">Pollen</div>
+        <div style="display:flex;gap:${narrow ? "12px" : "14px"};font-size:${narrow ? "15px" : "14px"};color:#6b645c;flex-wrap:wrap;justify-content:flex-end;"><span>Bouquets</span><span>Plants</span><span>Visit</span></div>
       </div>
-      <div style="padding:${narrow ? "22px 16px 28px" : "36px 32px 40px"};">
-        <div data-pick="kicker" style="font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:${after ? "#c45c26" : "#8a8178"};">${after ? "Same day, before 6" : "Neighborhood flowers"}</div>
-        <h1 data-pick="hero" style="margin:10px 0 12px;font-size:${narrow ? "32px" : "46px"};line-height:1.02;letter-spacing:-.04em;font-weight:650;">${after ? "Same-day bouquets, ready by noon." : "Flowers for the week."}</h1>
-        <p data-pick="lede" style="margin:0 0 22px;max-width:42ch;font-size:${narrow ? "14px" : "16px"};line-height:1.45;color:#5c564e;">${after ? "Cut this morning. Order before noon and it is ready for pickup, or at the door." : "Hand-tied bunches from the morning market. Walk in, or order ahead."}</p>
-        <button data-pick="order" style="appearance:none;border:0;border-radius:999px;padding:${narrow ? "12px 18px" : "14px 22px"};font:650 15px Geist,sans-serif;cursor:pointer;background:${after ? "#e25b2a" : "#2c2926"};color:#fff;">${after ? "Order flowers" : "Buy"}</button>
-        <div style="display:grid;grid-template-columns:${narrow ? "1fr" : "1fr 1fr 1fr"};gap:12px;margin-top:28px;">
-          ${["Garden roses","White ranunculus","Olive branches"].map((name, i) => `<div data-pick="card-${i}" style="border-radius:16px;padding:14px;background:${after ? "#ffe8d6" : "#fff"};box-shadow:inset 0 0 0 1px rgba(28,25,21,.08);"><div style="height:${narrow ? "54px" : "72px"};border-radius:12px;background:${after ? ["#f0a36a","#f6d7c3","#d7e3c4"][i] : ["#e7e1d6","#ddd6c8","#d3cbbd"][i]};"></div><div style="margin-top:10px;font-weight:600;font-size:14px;">${name}</div></div>`).join("")}
+      <div style="padding:${narrow ? "22px 18px 28px" : "32px 28px 36px"};">
+        <div data-pick="kicker" style="font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:#8a8178;">Neighborhood flowers</div>
+        <h1 data-pick="hero" style="margin:10px 0 12px;font-size:${narrow ? "34px" : "42px"};line-height:1.04;letter-spacing:-.04em;font-weight:650;">Flowers for the week.</h1>
+        <p data-pick="lede" style="margin:0 0 20px;max-width:42ch;font-size:${narrow ? "16px" : "17px"};line-height:1.45;color:#5c564e;">Hand-tied bunches from the morning market. Walk in, or order ahead.</p>
+        <button data-pick="order" style="appearance:none;border:0;border-radius:999px;padding:${narrow ? "13px 20px" : "14px 22px"};font:650 ${narrow ? "16px" : "17px"} Geist,sans-serif;cursor:pointer;background:${after ? "#e25b2a" : "#2c2926"};color:#fff;">${after ? "Order flowers" : "Buy"}</button>
+        <div style="display:grid;grid-template-columns:1fr;gap:10px;margin-top:22px;">
+          ${cards.map((card, i) => `<div data-pick="card-${i}" style="display:flex;align-items:center;gap:14px;border-radius:18px;padding:10px 14px;background:#fff;box-shadow:inset 0 0 0 1px rgba(28,25,21,.08);">${bloom(card.kind)}<div><div style="font-weight:650;font-size:${narrow ? "16px" : "17px"};">${card.name}</div><div style="margin-top:3px;font-size:13px;color:#6b645c;">${card.note}</div></div></div>`).join("")}
         </div>
       </div>
     </div>`;

@@ -16,7 +16,7 @@ import counts from "./counts.json";
 import squareMarks from "../../../../public/promo/browser-point/square/marks.json";
 import wideMarks from "../../../../public/promo/browser-point/wide/marks.json";
 
-/** Point at the shop page, ask for the change, and watch the page update. */
+/** Point at the shop page, ask for the change, and watch the button update. */
 export const BROWSER_POINT_SECONDS = 26.6;
 
 const T = {
@@ -72,48 +72,24 @@ const mapPt = (rect: Rect, box: Box, x: number, y: number) => ({
   y: box.y + ((y - rect.y) / rect.h) * box.h,
 });
 
-const cutsOf = (wide: boolean) => {
-  const shop: Rect = wide ? { x: 1358, y: 162, w: 550, h: 292 } : { x: 768, y: 162, w: 500, h: 292 };
-  const shopTall: Rect = wide ? { x: 1358, y: 162, w: 550, h: 430 } : { x: 768, y: 162, w: 500, h: 444 };
-  const shopShift: Rect = wide ? { x: 1358, y: 162, w: 550, h: 296 } : { x: 768, y: 162, w: 500, h: 296 };
-  const shopAfter: Rect = wide ? { x: 1358, y: 162, w: 550, h: 342 } : { x: 768, y: 162, w: 500, h: 358 };
-  const shopAfterTall: Rect = wide ? { x: 1358, y: 162, w: 550, h: 478 } : { x: 768, y: 162, w: 500, h: 478 };
-  const browser: Rect = wide ? { x: 1348, y: 78, w: 572, h: 376 } : { x: 758, y: 78, w: 512, h: 376 };
-  const browserShift: Rect = wide ? { x: 1348, y: 108, w: 572, h: 382 } : { x: 758, y: 108, w: 512, h: 382 };
-  const chrome: Rect = wide ? { x: 1348, y: 78, w: 572, h: 96 } : { x: 758, y: 78, w: 512, h: 96 };
-  const toolbar: Rect = wide ? { x: 1348, y: 110, w: 572, h: 48 } : { x: 758, y: 110, w: 512, h: 48 };
-  const emptyNote: Rect = wide ? { x: 1496, y: 556, w: 268, h: 108 } : { x: 888, y: 656, w: 268, h: 108 };
-  const bubble: Rect = wide ? { x: 1056, y: 502, w: 282, h: 66 } : { x: 496, y: 616, w: 250, h: 68 };
-  const agent: Rect = wide ? { x: 340, y: 574, w: 336, h: 36 } : { x: 340, y: 688, w: 300, h: 32 };
-  const composer: Rect = wide ? { x: 348, y: 958, w: 984, h: 108 } : { x: 348, y: 1134, w: 396, h: 132 };
-  const composerAsk: Rect = wide ? { x: 348, y: 956, w: 520, h: 70 } : composer;
-  const reply: Rect = wide ? { x: 328, y: 738, w: 780, h: 64 } : { x: 328, y: 872, w: 424, h: 86 };
-  return { shop, shopTall, shopShift, shopAfter, shopAfterTall, browser, browserShift, chrome, toolbar, emptyNote, bubble, agent, composer, composerAsk, reply };
+const fitBox = (rect: Rect, x: number, y: number, maxW: number, maxH: number): Box => {
+  const w = Math.min(maxW, maxH * (rect.w / rect.h));
+  return boxOf(rect, x, y, w);
 };
 
-/** Browser chrome plus the empty-page note, so the open beat is one card. */
-const EmptyBrowser: React.FC<{
-  marks: Marks;
-  chrome: Rect;
-  note: Rect;
-  box: Box;
-  childrenChrome: React.ReactNode;
-  childrenNote: React.ReactNode;
-}> = ({ marks, chrome, note, box, childrenChrome, childrenNote }) => {
-  const chromeBox = boxOf(chrome, 0, 0, box.w);
-  const noteMaxH = Math.max(80, box.h - chromeBox.h - 36);
-  const noteW = Math.min(box.w - 40, noteMaxH * (note.w / note.h), Math.max(note.w * 3.8, box.w * 0.9));
-  const noteBox = boxOf(note, Math.round((box.w - noteW) / 2), chromeBox.h + Math.round((box.h - chromeBox.h - note.h * (noteW / note.w)) / 2), noteW);
-  return (
-    <div style={{ position: "absolute", left: box.x, top: box.y, width: box.w, height: box.h, overflow: "hidden", borderRadius: 32, background: "#121218", boxShadow: "0 36px 80px -28px rgba(12, 4, 40, 0.55)" }}>
-      <Cutout marks={marks} rect={chrome} box={chromeBox} radius={0}>
-        {childrenChrome}
-      </Cutout>
-      <Cutout marks={marks} rect={note} box={noteBox} radius={22}>
-        {childrenNote}
-      </Cutout>
-    </div>
-  );
+const cutsOf = (wide: boolean, marks: Marks) => {
+  const pane = marks.pane ?? (wide ? { x: 1348, y: 72, w: 572, h: 780 } : { x: 758, y: 72, w: 522, h: 780 });
+  const browser: Rect = { x: pane.x, y: pane.y, w: pane.w, h: 768 };
+  const browserShort: Rect = { x: pane.x, y: pane.y, w: pane.w, h: wide ? 620 : 640 };
+  const bubble: Rect = wide ? { x: 1052, y: 498, w: 290, h: 72 } : { x: 492, y: 616, w: 256, h: 70 };
+  const agent: Rect = wide ? { x: 340, y: 574, w: 336, h: 38 } : { x: 340, y: 688, w: 300, h: 34 };
+  const composer: Rect = wide ? { x: 322, y: 948, w: 1010, h: 124 } : { x: 328, y: 1128, w: 430, h: 140 };
+  const askLine: Rect = { x: 340, y: 954, w: 590, h: 56 };
+  const sendBtn: Rect = { x: 1262, y: 1008, w: 58, h: 58 };
+  const reply: Rect = wide ? { x: 328, y: 732, w: 400, h: 78 } : { x: 336, y: 884, w: 330, h: 40 };
+  const work: Rect = wide ? { x: 328, y: 744, w: 280, h: 64 } : { x: 332, y: 884, w: 280, h: 52 };
+  const askBubble: Rect = wide ? { x: 848, y: 676, w: 490, h: 74 } : { x: 408, y: 788, w: 340, h: 96 };
+  return { browser, browserShort, bubble, agent, composer, reply, work, askBubble, askLine, sendBtn };
 };
 
 export const BrowserPoint: React.FC = () => {
@@ -127,106 +103,106 @@ export const BrowserPoint: React.FC = () => {
   const cut = wide ? "wide" : "square";
   const marks = (wide ? wideMarks : squareMarks) as Marks;
   const n = (wide ? counts.wide : counts.square) as CutCounts;
-  const cuts = cutsOf(wide);
-  const head = { cx: W / 2, cy: wide ? 68 : 78, size: wide ? 58 : 46 };
+  const cuts = cutsOf(wide, marks);
+  const margin = wide ? 48 : 40;
+  const head = { cx: W / 2, cy: wide ? 110 : 128, size: wide ? 90 : 72 };
+  const stageTop = wide ? 206 : 248;
+  const stageBottom = H - (wide ? 40 : 36);
+  const stageH = stageBottom - stageTop;
+  const gap = 28;
 
-  const hookRect = wide ? cuts.shop : cuts.shopTall;
-  const hookTop = wide ? 176 : 188;
-  const hookW = Math.min(wide ? 1540 : 1000, (H - hookTop - 24) * (hookRect.w / hookRect.h));
-  const hookBox = boxOf(hookRect, centerX(W, hookW), hookTop, hookW);
+  const hookBox = fitBox(cuts.browser, 0, stageTop, W - margin * 2, stageH);
+  hookBox.x = centerX(W, hookBox.w);
 
-  const chatBubbleW = wide ? 680 : 780;
-  const chatAgentW = wide ? 700 : 820;
-  const openBubbleBox = boxOf(cuts.bubble, wide ? 40 : centerX(W, chatBubbleW), wide ? 188 : 168, chatBubbleW);
-  const openAgentBox = boxOf(cuts.agent, wide ? 40 : centerX(W, chatAgentW), openBubbleBox.y + openBubbleBox.h + 22, chatAgentW);
-  const chatRight = wide ? 40 + Math.max(chatBubbleW, chatAgentW) : 0;
-  const emptyCard: Box = wide
-    ? { x: chatRight + 28, y: 176, w: W - (chatRight + 28) - 24, h: 868 }
-    : { x: 40, y: openAgentBox.y + openAgentBox.h + 28, w: 1000, h: Math.min(560, H - (openAgentBox.y + openAgentBox.h + 52)) };
-  const openShopTop = wide ? 160 : openAgentBox.y + openAgentBox.h + 16;
-  const openShopMaxH = H - openShopTop - 20;
-  const openShopRect = wide ? cuts.shopTall : cuts.shop;
-  const openShopMaxW = wide ? W - (40 + chatAgentW + 36) - 24 : 1000;
-  const openShopW = Math.min(openShopMaxW, openShopMaxH * (openShopRect.w / openShopRect.h));
-  const openShopBox = boxOf(openShopRect, wide ? W - openShopW - 24 : centerX(W, openShopW), openShopTop, openShopW);
-  const openChatShift = wide ? Math.max(0, Math.round((openShopBox.h - (openAgentBox.y + openAgentBox.h - openBubbleBox.y)) / 2) - 8) : 0;
-  const openBubblePlaced = { ...openBubbleBox, y: openBubbleBox.y + openChatShift };
-  const openAgentPlaced = { ...openAgentBox, y: openAgentBox.y + openChatShift };
-  const loadChatShift = wide ? Math.max(0, Math.round((emptyCard.h - (openAgentBox.y + openAgentBox.h - openBubbleBox.y)) / 2) - 24) : 0;
-  const loadBubbleBox = { ...openBubbleBox, y: openBubbleBox.y + loadChatShift };
-  const loadAgentBox = { ...openAgentBox, y: openAgentBox.y + loadChatShift };
+  const openBrowserBox = fitBox(cuts.browser, 0, stageTop, W - margin * 2, stageH);
+  openBrowserBox.x = W - margin - openBrowserBox.w;
+  const chatW = Math.max(280, Math.round(openBrowserBox.x - gap - margin));
+  const openBubbleBox = boxOf(cuts.bubble, margin, 0, chatW);
+  const openAgentBox = boxOf(cuts.agent, margin, 0, chatW);
+  const chatStackH = openBubbleBox.h + 18 + openAgentBox.h;
+  const chatTop = stageTop + Math.max(0, Math.round((openBrowserBox.h - chatStackH) / 2));
+  const openBubblePlaced = { ...openBubbleBox, y: chatTop };
+  const openAgentPlaced = { ...openAgentBox, y: chatTop + openBubbleBox.h + 18 };
 
-  const composerRect = wide ? cuts.composerAsk : cuts.composer;
-  const composerW = wide ? 1420 : 1000;
-  const composerBoxH = composerRect.h * (composerW / composerRect.w);
-  const sendSize = wide ? 112 : 0;
-  const askGroupW = wide ? composerW + 28 + sendSize : composerW;
-  const askTop = wide ? 148 : 164;
-  const askShopMaxH = H - askTop - composerBoxH - 36;
-  const askShopW = Math.min(wide ? 1480 : 1000, askShopMaxH * (cuts.shopShift.w / cuts.shopShift.h));
-  const askShopBox = boxOf(cuts.shopShift, centerX(W, askShopW), askTop, askShopW);
-  const composerY = Math.min(askShopBox.y + askShopBox.h + 16, H - 22 - composerBoxH);
-  const composerBox = boxOf(composerRect, wide ? centerX(W, askGroupW) : centerX(W, composerW), composerY, composerW);
-  const sendRect: Rect = {
-    x: marks.send.x - 10,
-    y: marks.send.y - 10,
-    w: marks.send.w + 20,
-    h: marks.send.h + 20,
-  };
-  const sendBox: Box = {
-    x: composerBox.x + composerBox.w + 28,
-    y: composerBox.y + Math.round((composerBox.h - sendSize) / 2),
-    w: sendSize,
-    h: sendSize,
-  };
+  const sideBrowser = fitBox(cuts.browser, margin, stageTop, W - margin * 2, stageH);
+  const askBrowserBox = wide
+    ? sideBrowser
+    : (() => {
+        const box = fitBox(cuts.browserShort, 0, stageTop, W - margin * 2, stageH - 168);
+        box.x = centerX(W, box.w);
+        return box;
+      })();
+  const composerW = wide ? Math.round(W - margin - (sideBrowser.x + sideBrowser.w + gap)) : 920;
+  const askColX = wide ? sideBrowser.x + sideBrowser.w + gap : 0;
+  const sendSize = 78;
+  const askLineW = wide ? composerW - 28 - sendSize - 40 : 0;
+  const askLineH = wide ? Math.round(cuts.askLine.h * (askLineW / cuts.askLine.w)) : 0;
+  const askCardH = 176;
+  const priorBubble = wide ? boxOf(cuts.bubble, askColX + composerW - Math.round(cuts.bubble.w * 2.15), 0, Math.round(cuts.bubble.w * 2.15)) : null;
+  const priorAgent = wide ? boxOf(cuts.agent, askColX, 0, Math.round(cuts.agent.w * 2.05)) : null;
+  const priorH = wide && priorBubble && priorAgent ? priorBubble.h + 16 + priorAgent.h : 0;
+  const askStackH = wide ? priorH + 22 + askCardH : 0;
+  const askStackTop = wide ? stageTop + Math.round((stageH - askStackH) / 2) : 0;
+  const priorBubblePlaced = priorBubble ? { ...priorBubble, y: askStackTop } : null;
+  const priorAgentPlaced = priorAgent && priorBubble ? { ...priorAgent, y: askStackTop + priorBubble.h + 16 } : null;
+  const askCardY = wide ? askStackTop + priorH + 22 : 0;
+  const composerBoxH = cuts.composer.h * (composerW / cuts.composer.w);
+  const composerBox = wide
+    ? { x: askColX, y: askCardY, w: composerW, h: askCardH }
+    : boxOf(cuts.composer, centerX(W, composerW), stageBottom - composerBoxH, composerW);
+  if (!wide) {
+    const room = composerBox.y - 18 - stageTop;
+    const fitted = fitBox(cuts.browserShort, 0, stageTop, W - margin * 2, room);
+    askBrowserBox.w = fitted.w;
+    askBrowserBox.h = fitted.h;
+    askBrowserBox.x = centerX(W, fitted.w);
+    askBrowserBox.y = stageTop;
+  }
 
-  const replyW = wide ? 1760 : 1000;
-  const replyBox = boxOf(cuts.reply, centerX(W, replyW), H - (wide ? 24 : 22) - cuts.reply.h * (replyW / cuts.reply.w), replyW);
-  const afterRect = wide ? cuts.shopAfter : cuts.shopAfterTall;
-  const afterTop = wide ? 146 : 164;
-  const afterRoom = replyBox.y - 14 - afterTop;
-  const afterFitW = Math.min(wide ? 1760 : 1000, afterRoom * (afterRect.w / afterRect.h));
-  const afterPayBox = boxOf(afterRect, centerX(W, afterFitW), afterTop, afterFitW);
-  const shiftRect = wide ? cuts.shopShift : cuts.shopTall;
-  const shiftW = Math.min(wide ? 1680 : 1000, (H - 28 - afterTop) * (shiftRect.w / shiftRect.h));
-  const shiftBox = boxOf(shiftRect, centerX(W, shiftW), afterTop, shiftW);
+  const sideCardW = wide ? composerW : W - margin * 2;
+  const replyBox = wide
+    ? boxOf(cuts.reply, sideBrowser.x + sideBrowser.w + gap, stageTop + Math.round((stageH - cuts.reply.h * (sideCardW / cuts.reply.w)) / 2), sideCardW)
+    : boxOf(cuts.reply, margin, stageBottom - cuts.reply.h * (sideCardW / cuts.reply.w), sideCardW);
+  const workBox = wide
+    ? boxOf(cuts.work, sideBrowser.x + sideBrowser.w + gap, stageTop + Math.round((stageH - cuts.work.h * (sideCardW / cuts.work.w)) / 2), sideCardW)
+    : boxOf(cuts.work, centerX(W, 760), stageBottom - cuts.work.h * (760 / cuts.work.w), 760);
+  const updateBrowserBox = wide
+    ? sideBrowser
+    : (() => {
+        const room = (t >= T.update + 1.15 ? replyBox.y : workBox.y) - 16 - stageTop;
+        const box = fitBox(cuts.browser, 0, stageTop, W - margin * 2, room);
+        box.x = centerX(W, box.w);
+        return box;
+      })();
 
-  const hookIn = tw(t, 0.05, 0.7);
-  const pickedOn = t >= T.select + 2.85;
-  const shifted = t >= T.select + 2.2;
+  const selectBrowserBox = (() => {
+    const box = fitBox(cuts.browser, 0, stageTop, W - margin * 2, stageH);
+    box.x = centerX(W, box.w);
+    return box;
+  })();
+
+  const working = t >= T.update + 0.2 && t < T.update + 1.45;
   const pageChanged = t >= T.update + 1.55;
   const replyOn = pageChanged;
   const composerIn = tw(t, T.select + 2.85, T.select + 3.25);
 
-  const buyOnShop = mapPt(hookRect, hookBox, marks.order.cx, marks.order.cy);
-  const inspectChromeW = wide ? 1680 : 1000;
-  const inspectChromeBox = boxOf(cuts.toolbar, centerX(W, inspectChromeW), wide ? 148 : 166, inspectChromeW);
-  const inspectShopRect = wide ? (shifted ? cuts.shopShift : cuts.shop) : cuts.shopTall;
-  const inspectShopTop = inspectChromeBox.y + inspectChromeBox.h + 16;
-  const inspectShopMaxH = H - inspectShopTop - 20;
-  const inspectShopW = Math.min(wide ? 1560 : 1000, inspectShopMaxH * (inspectShopRect.w / inspectShopRect.h));
-  const inspectShopBox = boxOf(inspectShopRect, centerX(W, inspectShopW), inspectShopTop, inspectShopW);
-  const inspectOnBar = mapPt(cuts.toolbar, inspectChromeBox, marks.inspect.cx, marks.inspect.cy);
-  const buyOnBrowser = mapPt(inspectShopRect, inspectShopBox, marks.order.cx, marks.order.cy);
-  const buyOnShift = mapPt(inspectShopRect, inspectShopBox, marks.order.cx, marks.order.cy);
+  const inspectOnBar = mapPt(cuts.browser, selectBrowserBox, marks.inspect.cx, marks.inspect.cy);
+  const buyOnSelect = mapPt(cuts.browser, selectBrowserBox, marks.order.cx, marks.order.cy);
   const sendAt = wide
-    ? { x: sendBox.x + sendBox.w / 2, y: sendBox.y + sendBox.h / 2 }
+    ? { x: composerBox.x + composerBox.w - 28 - sendSize / 2, y: composerBox.y + composerBox.h / 2 }
     : mapPt(cuts.composer, composerBox, marks.send.cx, marks.send.cy);
 
   const cur = pointer(t, [
     { t: 0, at: { x: W * 0.78, y: H - 36 } },
-    { t: 1.45, at: { x: buyOnShop.x, y: buyOnShop.y + (1 - hookIn) * 64 }, dur: 0.65 },
     { t: T.select + 0.95, at: inspectOnBar, dur: 0.45 },
-    { t: T.select + 1.85, at: buyOnBrowser, dur: 0.5 },
-    { t: T.select + 2.35, at: buyOnShift, dur: 0.28 },
+    { t: T.select + 1.85, at: buyOnSelect, dur: 0.5 },
     { t: T.ask + 0.4, at: sendAt, dur: 0.5 },
   ]);
-  const clickHook = t >= 2.15 ? ((t - 2.15) * 60) / 1.9 : null;
   const clickInspect = t >= T.select + 1.22 ? ((t - (T.select + 1.22)) * 60) / 1.9 : null;
   const clickSelect = t >= T.select + 2.15 ? ((t - (T.select + 2.15)) * 60) / 1.9 : null;
   const clickSend = t >= T.ask + 3.2 ? ((t - (T.ask + 3.2)) * 60) / 1.9 : null;
 
-  const frameOf = (kind: "empty" | "url" | "open" | "before" | "inspect" | "hover" | "select" | "selected" | "ask" | "asked" | "after") => {
+  const frameOf = (kind: "empty" | "url" | "open" | "before" | "inspect" | "hover" | "select" | "selected" | "ask" | "asked" | "work" | "after") => {
     if (kind === "empty") return <Still cut={cut} name={wide ? "browser-empty.png" : "url/000.jpg"} />;
     if (kind === "url") return <Burst cut={cut} name="url" count={n.url} t={t} start={T.open + 1.15} dur={1.2} />;
     if (kind === "open") return <Burst cut={cut} name="open" count={n.open} t={t} start={T.open + 2.45} dur={0.5} />;
@@ -237,29 +213,43 @@ export const BrowserPoint: React.FC = () => {
     if (kind === "selected") return <Still cut={cut} name="selected.png" />;
     if (kind === "ask") return <Burst cut={cut} name="ask" count={n.ask} t={t} start={T.ask + 0.4} dur={1.9} />;
     if (kind === "asked") return <Still cut={cut} name="asked.png" />;
+    if (kind === "work") return <Burst cut={cut} name="work" count={n.work} t={t} start={T.update + 0.2} dur={1.1} />;
     return <Still cut={cut} name="page-after.png" />;
   };
 
   const openKind = t < T.open + 1.15 ? "empty" : t < T.open + 2.45 ? "url" : t < T.open + 3.05 ? "open" : "before";
   const selectKind = t < T.select + 0.9 ? "before" : t < T.select + 1.6 ? "inspect" : t < T.select + 2.15 ? "hover" : t < T.select + 2.75 ? "select" : "selected";
   const askKind = t < T.ask + 0.4 ? "selected" : t < T.ask + 2.45 ? "ask" : "asked";
-  const loading = openKind === "empty" || openKind === "url";
-  const chatStill = openKind === "empty" ? (wide ? "browser-empty.png" : "url/000.jpg") : "page-before.png";
+  const chatStill = openKind === "empty" || openKind === "url" ? (wide ? "browser-empty.png" : "url/000.jpg") : "page-before.png";
 
   const askCard = (kind: "selected" | "ask" | "asked") => (
     <>
-      <Cutout marks={marks} rect={cuts.shopShift} box={askShopBox} radius={28}>
+      <Cutout marks={marks} rect={wide ? cuts.browser : cuts.browserShort} box={askBrowserBox} radius={28}>
         {frameOf(kind)}
       </Cutout>
       <div style={{ opacity: t < T.ask ? composerIn : 1 }}>
-        <Cutout marks={marks} rect={composerRect} box={composerBox} radius={28}>
-          {frameOf(kind)}
-        </Cutout>
-        {wide ? (
-          <Cutout marks={marks} rect={sendRect} box={sendBox} radius={56}>
+        {wide && priorBubblePlaced && priorAgentPlaced ? (
+          <>
+            <Cutout marks={marks} rect={cuts.bubble} box={priorBubblePlaced} radius={28}>
+              {frameOf(kind)}
+            </Cutout>
+            <Cutout marks={marks} rect={cuts.agent} box={priorAgentPlaced} radius={20}>
+              {frameOf(kind)}
+            </Cutout>
+            <div style={{ position: "absolute", left: composerBox.x, top: composerBox.y, width: composerBox.w, height: composerBox.h, borderRadius: 28, background: "#121218", boxShadow: "0 36px 80px -28px rgba(12, 4, 40, 0.55)", overflow: "hidden" }}>
+              <Cutout marks={marks} rect={cuts.askLine} box={{ x: 24, y: Math.round((askCardH - askLineH) / 2), w: askLineW, h: askLineH }} radius={16}>
+                {frameOf(kind)}
+              </Cutout>
+              <Cutout marks={marks} rect={cuts.sendBtn} box={{ x: composerBox.w - 28 - sendSize, y: Math.round((askCardH - sendSize) / 2), w: sendSize, h: sendSize }} radius={39}>
+                {frameOf(kind)}
+              </Cutout>
+            </div>
+          </>
+        ) : (
+          <Cutout marks={marks} rect={cuts.composer} box={composerBox} radius={28}>
             {frameOf(kind)}
           </Cutout>
-        ) : null}
+        )}
       </div>
     </>
   );
@@ -267,59 +257,42 @@ export const BrowserPoint: React.FC = () => {
   return (
     <AbsoluteFill style={{ background: ROOT_BG, WebkitFontSmoothing: "antialiased" }}>
       <SceneField name="violet" />
-      <Head t={t} {...head} lines={["Change the shop", "from chat"]} inAt={T.hook} outAt={T.open - 0.12} dot="#fff" />
+      <Head t={t} {...head} lines={wide ? ["Click what you want changed"] : ["Click what you", "want changed"]} inAt={T.hook} outAt={T.open - 0.12} dot="#fff" />
       {t < T.open + 0.12 ? (
-        <Cutout marks={marks} rect={hookRect} box={{ ...hookBox, y: hookBox.y + (1 - hookIn) * 72 }} radius={32}>
-          <Still cut={cut} name="page-before.png" />
+        <Cutout marks={marks} rect={cuts.browser} box={hookBox} radius={32}>
+          <Still cut={cut} name="selected.png" />
         </Cutout>
       ) : null}
-      {t > 1.1 && t < T.open ? <PromoCursor x={cur.x} y={cur.y} clickAge={clickHook} /> : null}
 
       <CircleIn t={t} start={T.open} dur={0.72} at={{ x: W / 2, y: L.mid }} w={W} h={H} mask>
         <SceneField name="blue" />
-        <Head t={t} {...head} lines={["Keep the shop", "beside the chat"]} inAt={T.open + 0.18} outAt={T.select - 0.12} dot="#fff" />
-        <Cutout marks={marks} rect={cuts.bubble} box={loading ? loadBubbleBox : openBubblePlaced} radius={28}>
+        <Head t={t} {...head} lines={wide ? ["Keep the shop beside the chat"] : ["Keep the shop", "beside the chat"]} inAt={T.open + 0.18} outAt={T.select - 0.12} dot="#fff" />
+        <Cutout marks={marks} rect={cuts.bubble} box={openBubblePlaced} radius={28}>
           <Still cut={cut} name={chatStill} />
         </Cutout>
-        <Cutout marks={marks} rect={cuts.agent} box={loading ? loadAgentBox : openAgentPlaced} radius={20}>
+        <Cutout marks={marks} rect={cuts.agent} box={openAgentPlaced} radius={20}>
           <Still cut={cut} name={chatStill} />
         </Cutout>
-        {loading ? (
-          <EmptyBrowser
-            marks={marks}
-            chrome={cuts.chrome}
-            note={cuts.emptyNote}
-            box={emptyCard}
-            childrenChrome={frameOf(openKind)}
-            childrenNote={frameOf(openKind === "url" ? "url" : "empty")}
-          />
-        ) : (
-          <Cutout marks={marks} rect={openShopRect} box={openShopBox} radius={28}>
-            {frameOf(openKind)}
-          </Cutout>
-        )}
+        <Cutout marks={marks} rect={cuts.browser} box={openBrowserBox} radius={28}>
+          {frameOf(openKind)}
+        </Cutout>
 
         <CircleIn t={t} start={T.select} dur={0.72} at={{ x: W / 2, y: L.mid }} w={W} h={H} mask>
           <SceneField name="pink" />
-          <Head t={t} {...head} lines={["Point at what", "you want changed"]} inAt={T.select + 0.16} outAt={T.ask - 0.12} dot="#fff" />
-          {pickedOn ? (
+          <Head t={t} {...head} lines={wide ? ["Point at what you want changed"] : ["Point at what", "you want changed"]} inAt={T.select + 0.16} outAt={T.ask - 0.12} dot="#fff" />
+          {t >= T.select + 2.85 ? (
             askCard("selected")
           ) : (
-            <>
-              <Cutout marks={marks} rect={cuts.toolbar} box={inspectChromeBox} radius={28}>
-                {frameOf(selectKind)}
-              </Cutout>
-              <Cutout marks={marks} rect={inspectShopRect} box={inspectShopBox} radius={28}>
-                {frameOf(selectKind)}
-              </Cutout>
-            </>
+            <Cutout marks={marks} rect={cuts.browser} box={selectBrowserBox} radius={28}>
+              {frameOf(selectKind)}
+            </Cutout>
           )}
           {t > T.select + 0.65 && t < T.select + 1.7 ? <PromoCursor x={cur.x} y={cur.y} clickAge={clickInspect} /> : null}
           {t > T.select + 1.7 && t < T.select + 2.8 ? <PromoCursor x={cur.x} y={cur.y} clickAge={clickSelect} /> : null}
 
           <CircleIn t={t} start={T.ask} dur={0.72} at={{ x: W / 2, y: L.mid }} w={W} h={H} mask>
             <SceneField name="green" />
-            <Head t={t} {...head} lines={["Ask once and", "the page changes"]} inAt={T.ask + 0.16} outAt={T.update - 0.12} dot="#fff" />
+            <Head t={t} {...head} lines={wide ? ["Ask once and the button changes"] : ["Ask once and", "the button changes"]} inAt={T.ask + 0.16} outAt={T.update - 0.12} dot="#fff" />
             {askCard(askKind === "selected" ? "selected" : askKind === "ask" ? "ask" : "asked")}
             {t > T.ask + 0.2 && t < T.update ? <PromoCursor x={cur.x} y={cur.y} clickAge={clickSend} /> : null}
 
@@ -328,14 +301,27 @@ export const BrowserPoint: React.FC = () => {
               <Head
                 t={t}
                 {...head}
-                lines={pageChanged ? ["Order flowers is", "now on the page"] : ["Your ask updates", "the live page"]}
+                lines={
+                  pageChanged
+                    ? wide
+                      ? ["The button now says Order flowers"]
+                      : ["The button now says", "Order flowers"]
+                    : wide
+                      ? ["The page is updating"]
+                      : ["The page is", "updating"]
+                }
                 inAt={pageChanged ? T.update + 1.6 : T.update + 0.16}
                 outAt={T.end - 0.1}
                 dot="#fff"
               />
-              <Cutout marks={marks} rect={pageChanged ? afterRect : shiftRect} box={pageChanged ? afterPayBox : shiftBox} radius={32}>
-                {frameOf(pageChanged ? "after" : "selected")}
+              <Cutout marks={marks} rect={cuts.browser} box={updateBrowserBox} radius={32}>
+                {pageChanged ? frameOf("after") : working ? frameOf("work") : frameOf("asked")}
               </Cutout>
+              {working ? (
+                <Cutout marks={marks} rect={cuts.work} box={workBox} radius={20}>
+                  <Still cut={cut} name="working.png" />
+                </Cutout>
+              ) : null}
               {replyOn ? (
                 <Cutout marks={marks} rect={cuts.reply} box={replyBox} radius={22}>
                   <Still cut={cut} name="page-after.png" />
