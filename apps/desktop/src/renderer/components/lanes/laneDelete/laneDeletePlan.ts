@@ -1008,21 +1008,7 @@ export function applyLaneDeleteChoice(
   key?: string,
 ): LaneDeleteChoiceStateMap {
   if (!key) {
-    let ownChanged = false;
-    const nextOwn: Record<string, Partial<LaneDeleteChoices>> = {};
-    for (const [rowKey, entry] of Object.entries(state.own)) {
-      if (choice in entry) {
-        ownChanged = true;
-        const { [choice]: _removed, ...rest } = entry;
-        if (Object.keys(rest).length > 0) nextOwn[rowKey] = rest;
-      } else {
-        nextOwn[rowKey] = entry;
-      }
-    }
-    return {
-      shared: { ...state.shared, [choice]: on },
-      own: ownChanged ? nextOwn : state.own,
-    };
+    return { shared: { ...state.shared, [choice]: on }, own: state.own };
   }
   return {
     shared: state.shared,

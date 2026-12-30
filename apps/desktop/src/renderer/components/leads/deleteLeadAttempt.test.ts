@@ -742,11 +742,10 @@ describe("Delete Lead preflight, stale-cache isolation, and partial-retry reconc
     );
     expect(choiceState.own["lane-1"]).toEqual({ keepChats: true });
 
-    // Bulk toggling a choice clears prior per-row overrides for that choice while keeping unrelated per-row overrides intact.
-    const withRemoteOverride = applyLaneDeleteChoice(choiceState, "githubBranch", false, "lane-1");
-    const afterBulkRemote = applyLaneDeleteChoice(withRemoteOverride, "githubBranch", true);
-    expect(afterBulkRemote.shared.githubBranch).toBe(true);
-    expect(afterBulkRemote.own["lane-1"]).toEqual({ keepChats: true });
+    // Updating a shared choice preserves explicit per-row overrides (for example cloud `keepChats`).
+    const afterSharedKeep = applyLaneDeleteChoice(choiceState, "keepChats", false);
+    expect(afterSharedKeep.shared.keepChats).toBe(false);
+    expect(afterSharedKeep.own["lane-1"]).toEqual({ keepChats: true });
 
     // Preflight rejects mismatch -> match switchback so stale confirmation for branch B cannot remove worktree now on A.
     const mismatchPick: LaneDeletePick = {

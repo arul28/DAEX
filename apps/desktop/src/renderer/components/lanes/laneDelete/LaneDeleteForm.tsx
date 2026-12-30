@@ -1137,7 +1137,9 @@ function MultiLaneRowDetails({
             </div>
           ) : null}
           {risk.recovery !== "none"
-            && !(risk.recovery === "no_copy" && risk.reasons.every((reason) => reason.kind === "remote_branch")) ? (
+            && !(risk.recovery === "no_copy"
+              && risk.reasons.length > 0
+              && risk.reasons.every((reason) => reason.kind === "remote_branch" && /^Permanently\b/.test(reason.text))) ? (
             <div className="lane-del-recovery-inline">
               {risk.recovery === "no_copy" ? (
                 <>
@@ -1806,12 +1808,33 @@ type BulkRemoteSummary = {
   openPrNumbers: number[];
 };
 
+function rowRemoteHostKind(row: LaneDeleteRow): "github" | "daex" | "other" {
+  const remoteMeta = remoteDeleteMeta(row);
+  if (remoteMeta.isGithub) return "github";
+  if (row.work?.remoteHostKind === "daex") return "daex";
+  return "other";
+}
+
+function summarizeRemoteHostKinds(hostKinds: ReadonlySet<"github" | "daex" | "other">): {
+  hostKind: "github" | "daex" | "other";
+  hostLabel: string;
+} {
+  const hostKind: "github" | "daex" | "other" = hostKinds.size === 1
+    ? [...hostKinds][0]!
+    : hostKinds.size === 0
+      ? "github"
+      : "other";
+  const hostLabel = hostKind === "github" ? "GitHub" : hostKind === "daex" ? BRAND.NAME : "remote";
+  return { hostKind, hostLabel };
+}
+
 /** Collects all toggleable remote branch targets across ticked, non-done rows. */
 export function summarizeBulkRemoteBranches(plan: LaneDeletePlan): BulkRemoteSummary {
   const eligible: BulkRemoteTarget[] = [];
   const selected: BulkRemoteTarget[] = [];
   const hostKinds = new Set<"github" | "daex" | "other">();
-  const openPrSet = new Set<number>();
+  const selectedPrSet = new Set<number>();
+  const eligiblePrSet = new Set<number>();
 
   for (const row of plan.rows) {
     if (!row.ticked || row.target.leadDetails?.done) continue;
@@ -1828,41 +1851,57 @@ export function summarizeBulkRemoteBranches(plan: LaneDeletePlan): BulkRemoteSum
       if (!available) continue;
       const entry: BulkRemoteTarget = { row, branch };
       eligible.push(entry);
-      if (isBranchSelected(row, plan, branch, "remote")) {
+      const isSelected = isBranchSelected(row, plan, branch, "remote");
+      if (isSelected) {
         selected.push(entry);
       }
-      if (remoteMeta.isGithub) hostKinds.add("github");
-      else if (row.work?.remoteHostKind === "daex") hostKinds.add("daex");
-      else hostKinds.add("other");
-      if (branch.isLaneBranch) {
-        for (const pr of row.openPrs) openPrSet.add(pr.githubPrNumber);
+      hostKinds.add(rowRemoteHostKind(row));
+      const matchingPrs = row.openPrs.filter((pr) => (
+        branch.isLaneBranch || branchName(pr.headBranch) === branch.name
+      ));
+      for (const pr of matchingPrs) {
+        eligiblePrSet.add(pr.githubPrNumber);
+        if (isSelected) selectedPrSet.add(pr.githubPrNumber);
       }
     }
   }
 
-  const hostKind: BulkRemoteSummary["hostKind"] = hostKinds.size === 1
-    ? [...hostKinds][0]!
-    : hostKinds.size === 0
-      ? "github"
-      : "other";
-  const hostLabel = hostKind === "github" ? "GitHub" : hostKind === "daex" ? BRAND.NAME : "remote";
+  const { hostKind, hostLabel } = summarizeRemoteHostKinds(hostKinds);
+  // When any branches are selected, show the PRs that will actually close; when none are selected, preview eligible PRs.
+  const openPrNumbers = [...(selected.length > 0 ? selectedPrSet : eligiblePrSet)].sort((a, b) => a - b);
   return {
     eligible,
     selected,
     hostKind,
     hostLabel,
-    openPrNumbers: [...openPrSet].sort((a, b) => a - b),
+    openPrNumbers,
   };
 }
 
-/** Human-readable fragment for footer summaries, e.g. "18 GitHub branches", or null when none selected. */
+/** Human-readable fragment for footer summaries covering ALL selected remote branches (including manual shared picks). */
 export function formatSelectedRemoteBranchesSummary(plan: LaneDeletePlan): string | null {
-  const { selected, hostKind, hostLabel } = summarizeBulkRemoteBranches(plan);
-  if (selected.length === 0) return null;
-  const noun = selected.length === 1 ? "branch" : "branches";
+  let count = 0;
+  const hostKinds = new Set<"github" | "daex" | "other">();
+  for (const row of plan.rows) {
+    if (!row.ticked || row.target.leadDetails?.done) continue;
+    const isCloud = row.target.place.kind === "cloud" || row.target.place.kind === "gone";
+    if (row.target.place.kind !== "local" && !isCloud) continue;
+    if (remoteDeleteMeta(row).isLocalOnly) continue;
+    const branches = effectiveBranchesForRow(row);
+    for (const branch of branches) {
+      if (branch.isProtected) continue;
+      if (isBranchSelected(row, plan, branch, "remote")) {
+        count += 1;
+        hostKinds.add(rowRemoteHostKind(row));
+      }
+    }
+  }
+  if (count === 0) return null;
+  const { hostKind, hostLabel } = summarizeRemoteHostKinds(hostKinds);
+  const noun = count === 1 ? "branch" : "branches";
   return hostKind === "other"
-    ? `${selected.length} remote ${noun}`
-    : `${selected.length} ${hostLabel} ${noun}`;
+    ? `${count} remote ${noun}`
+    : `${count} ${hostLabel} ${noun}`;
 }
 
 /** Pinned bulk remote-branch toggle strip rendered directly above the dialog footer. */
@@ -1881,20 +1920,29 @@ export function LaneDeleteBulkRemoteBar({
   const indeterminate = someSelected && !allSelected;
 
   const handleToggle = (next: boolean) => {
-    plan.setChoice("githubBranch", next);
-    if (next) {
-      // Keep lane branches that are shared with another lane or unverified off when bulk-enabling.
-      for (const row of plan.rows) {
-        if (!row.ticked || row.target.leadDetails?.done) continue;
-        const primary = effectiveBranchesForRow(row).find((b) => b.isLaneBranch);
-        if (primary && (primary.otherLaneNames.length > 0 || primary.otherLanesUnchecked)) {
-          plan.setChoice("githubBranch", false, row.target.key);
-        }
+    // Apply per-row so `shared.githubBranch` stays false and never leaks onto
+    // unticked, late-loaded, or shared/unverified lane branches.
+    for (const { row, branch } of eligible) {
+      if (branch.isLaneBranch) {
+        plan.setChoice("githubBranch", next, row.target.key);
+      } else {
+        plan.setExtraBranch(row.target.key, branch.name, "remote", next);
       }
     }
-    for (const { row, branch } of eligible) {
-      if (!branch.isLaneBranch) {
-        plan.setExtraBranch(row.target.key, branch.name, "remote", next);
+    if (!next) {
+      // Clear any stale remote selections left on unticked rows so re-ticking them
+      // after turning the bulk control off does not unexpectedly delete remote branches.
+      for (const row of plan.rows) {
+        if (row.ticked || row.target.leadDetails?.done) continue;
+        if (row.choices.githubBranch.on) {
+          plan.setChoice("githubBranch", false, row.target.key);
+        }
+        const extra = plan.extraBranches[row.target.key]?.remote;
+        if (extra) {
+          for (const [name, on] of Object.entries(extra)) {
+            if (on) plan.setExtraBranch(row.target.key, name, "remote", false);
+          }
+        }
       }
     }
   };
