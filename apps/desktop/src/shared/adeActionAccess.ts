@@ -220,7 +220,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "interruptWithQueueMode", "stopTask", "backgroundCommand", "messageSubagent", "controlSubagent", "restartSession", "armWait", "cancelWait", "createEventWait", "cancelEventWait", "armWebhook", "listWebhooks", "cancelWebhook",
       "holdBackgroundWork", "recoverTurn", "recoverCodexTurn", "resolveUnprocessedMessage", "reactToMessage",
       "recoverContinuity", "restoreCancelledQueue", "killDroidWorker", "launchCli",
-      "launchHeadless", "startLaunch", "cancelLaunch", "retryLaunch", "startLaunchNow",
+      "launchHeadless", "startLaunch", "cancelLaunch", "retryLaunch", "resumeCloudCliSignIn", "startLaunchNow",
       "queueLaunchMessage", "completeLaunchClient", "createScheduledWork", "armUpdateResume", "releaseChatRuntime",
       "createDraft", "updateDraft", "deleteDraft", "claimDraft", "sendDraftNow",
       "createThreadComment", "updateThreadComment", "deleteThreadComment", "messageSession",

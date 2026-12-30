@@ -512,6 +512,18 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
 }
 
 /** `chat.getLaunch` / `cancelLaunch` / `retryLaunch` / `startLaunchNow`. */
+export function parseResumeCloudCliSignInArgs(value: unknown) {
+  const record = requireRecord(value, "chat.resumeCloudCliSignIn");
+  if (Object.keys(record).some((key) => !["launchId", "instanceId", "laneId"].includes(key))) {
+    throw new Error("A sign-in can only continue the original CLI request.");
+  }
+  return {
+    launchId: requireString(record.launchId, "A launch is required."),
+    instanceId: requireString(record.instanceId, "A Cloud computer is required."),
+    laneId: requireString(record.laneId, "A lane is required."),
+  };
+}
+
 export function parseChatLaunchIdArgs(value: unknown, actionName: string): ChatLaunchIdArgs {
   const record = requireRecord(value, actionName);
   return { launchId: requireString(record.launchId, `${actionName} requires launchId.`) };

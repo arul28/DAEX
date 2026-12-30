@@ -3365,6 +3365,14 @@ and cloud automations send it with no computer. Routes:
   server's record, so every screen says the same. The stored error stays as
   it was for the sweeps. A launch the server says is cancelled, from any
   screen, ends as a cancel on the desktop too, never a failure with a Retry.
+  For a person’s Linux Claude or Codex subscription CLI that times out before
+  its terminal starts, the server instead directs them to Work. An eligible
+  launch stays visible until its original seven-day expiry. Opening it does
+  not wake the computer. **Wake and sign in** reconnects to that computer
+  after confirmation. **Continue in CLI** sends only the original launch,
+  lane and computer IDs. The host verifies the saved prompt and subscription,
+  then claims the unstarted launch once. Subsequent stage reports must carry
+  the claim revision. Ordinary Retry cannot allocate another computer for it.
   On the computer itself, a refused stage report makes its brain read the
   launch once; only a clear `cancelled` stops the start there. A finished lane
   stays with its branch and files, and so does its chat; its first message is

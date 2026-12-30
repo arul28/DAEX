@@ -856,6 +856,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { launchId: uuid }",
       example: "daex actions run chat.getLaunch --input-json '{\"launchId\":\"6f1c…\"}' --json",
     },
+    resumeCloudCliSignIn: {
+      description: "Continue a retained CLI after the owner signs in on its original Cloud computer.",
+      input: "object { launchId: uuid, instanceId: string, laneId: uuid }",
+      example: "Desktop only, from the original launch's sign-in card.",
+    },
     retryLaunch: {
       description: "Retry a failed new-lane launch from its first unfinished stage.",
       input: "object { launchId: uuid }",

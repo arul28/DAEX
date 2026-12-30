@@ -3,6 +3,7 @@ import type {
   ChatLaunchCompleteClientArgs,
   ChatLaunchEvent,
   ChatLaunchIdArgs,
+  ResumeCloudCliSignInArgs,
   ChatLaunchQueueMessageArgs,
   ChatLaunchSnapshot,
 } from "../../../shared/types";
@@ -59,6 +60,11 @@ export function createChatLaunchNamespace(infra: AdapterInfra): AdeNamespace<"ch
     cancel: async (args: ChatLaunchIdArgs, pin?: RuntimePinArg) => {
       guardPin("cancel", pin);
       return await call<ChatLaunchSnapshot | null>("chat.cancelLaunch", args, false);
+    },
+    resumeCloudCliSignIn: async (args: ResumeCloudCliSignInArgs, pin: RuntimePinArg) => {
+      if (pin?.kind !== "remote") throw new Error("Reconnect the original Cloud project.");
+      guardPin("resumeCloudCliSignIn", pin);
+      return await call<ChatLaunchSnapshot>("chat.resumeCloudCliSignIn", args, false);
     },
     retry: async (args: ChatLaunchIdArgs, pin?: RuntimePinArg) => {
       guardPin("retry", pin);

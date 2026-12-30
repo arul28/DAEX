@@ -284,6 +284,7 @@ import {
   parseChatLaunchArgs,
   parseChatLaunchCompleteClientArgs,
   parseChatLaunchIdArgs,
+  parseResumeCloudCliSignInArgs,
   parseChatLaunchQueueMessageArgs,
 } from "../chat/chatLaunchArgs";
 import { resolveLaneOverlayContext } from "../lanes/laneOverlayContext";
@@ -1457,6 +1458,7 @@ function buildChatDomainService(
       runtime.chatLaunchService?.get(parseChatLaunchIdArgs(args, "chat.getLaunch")) ?? null,
     listLaunches: () => runtime.chatLaunchService?.list() ?? [],
     cancelLaunch: (args?: unknown) => launches().cancel(parseChatLaunchIdArgs(args, "chat.cancelLaunch")),
+    resumeCloudCliSignIn: (args?: unknown) => launches().resumeCloudCliSignIn(parseResumeCloudCliSignInArgs(args)),
     retryLaunch: (args?: unknown) => launches().retry(parseChatLaunchIdArgs(args, "chat.retryLaunch")),
     startLaunchNow: (args?: unknown) => launches().startNow(parseChatLaunchIdArgs(args, "chat.startLaunchNow")),
     queueLaunchMessage: (args?: unknown) => launches().queueMessage(parseChatLaunchQueueMessageArgs(args)),

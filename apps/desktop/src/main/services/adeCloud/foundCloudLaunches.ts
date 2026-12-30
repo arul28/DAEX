@@ -10,6 +10,7 @@ import type {
   ChatLaunchQueueMessageArgs,
   ChatLaunchSnapshot,
   OpenProjectBinding,
+  ResumeCloudCliSignInArgs,
 } from "../../../shared/types";
 import { REMOTE_TARGET_NOT_FOUND_MESSAGE } from "../../../shared/types/remoteRuntime";
 import { createBackoffPoller } from "../../../renderer/lib/backoffPoller";
@@ -113,6 +114,7 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
     get: (args, pin) => onComputer("getLaunch", args, pin),
     cancel: (args, pin) => onComputer("cancelLaunch", args, pin),
     retry: (args, pin) => onComputer("retryLaunch", args, pin),
+    resumeCloudCliSignIn: (args, pin) => onComputer("resumeCloudCliSignIn", args, pin),
     startNow: (args, pin) => onComputer("startLaunchNow", args, pin),
     queueMessage: (args, pin) => onComputer("queueLaunchMessage", args, pin),
     completeClient: (args, pin) => onComputer("completeLaunchClient", args, pin),
@@ -198,7 +200,10 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
   });
 
   const look = async (projectOrigin: string): Promise<void> => {
-    if (await creator.getAccountToken().catch(() => null)) await host.find(projectPin(projectOrigin));
+    const asked = owner;
+    if (!await creator.getAccountToken().catch(() => null)) return;
+    checkAccount();
+    if (owner === asked) await host.find(projectPin(projectOrigin));
   };
 
   const { chatLaunch } = host;
@@ -224,6 +229,10 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
     get: (args: ChatLaunchIdArgs) => chatLaunch.get(args, noPin),
     cancel: (args: ChatLaunchCancelArgs) => chatLaunch.cancel(args, noPin),
     retry: (args: ChatLaunchIdArgs) => chatLaunch.retry(args, noPin),
+    resumeCloudCliSignIn: (args: ResumeCloudCliSignInArgs, pin: OpenProjectBinding) => {
+      checkAccount();
+      return chatLaunch.resumeCloudCliSignIn!(args, pin);
+    },
     startNow: (args: ChatLaunchIdArgs) => chatLaunch.startNow(args, noPin),
     queueMessage: (args: ChatLaunchQueueMessageArgs, localCopies: Record<string, string>) => chatLaunch.queueMessage(
       args,

@@ -5334,6 +5334,7 @@ export async function createAdeRuntime(args: {
       ? createChatLaunchService({
         launchesDir: path.join(paths.cacheDir, "chat-launches"),
         ptyService,
+        hasSession: sessionId => sessionService.get(sessionId) != null,
         logger,
         laneService,
         projectRoot,

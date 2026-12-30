@@ -1,11 +1,15 @@
 import { useState } from "react";
 import { useGatedReadEffect } from "../app/pageReadGate";
 import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_MAC_NAME } from "../../../shared/cloudMac";
-import { useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
+import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
+import { sameMachineKey } from "../../../shared/machineAddress";
+import { sameRepositoryNow } from "../../state/accountProjectListStore";
+import { accountReadStamp, accountScopeGeneration, isAccountReadCurrent, useAccountScope } from "../../state/accountScopedStorage";
+import { useAppStore } from "../../state/appStore";
+import { useAdeCloudLaneForBinding, useCloudLaneComputer } from "../../state/adeCloudLaneIndex";
 import { CircleNotch, GearSix, Lightning } from "@phosphor-icons/react";
-import type { CloudGitSummaryCounts } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudGitSummary, CloudGitSummaryCounts } from "../../../../../account-directory/src/cloud/contract";
 import type { OpenProjectBinding } from "../../../shared/types/core";
-import type { FileChange } from "../../../shared/types/git";
 import { savedAgoLabel } from "../../lib/adeCloudAccountRead";
 import {
   restingCloudMachineKey,
@@ -28,77 +32,79 @@ type RestingLaneRow = RestingCloudMachine & {
   binding?: OpenProjectBinding | null;
 };
 
+type Summary = CloudGitSummary | CloudGitSummaryCounts;
 type ReadState =
   | { status: "loading" }
-  | { status: "ready"; summary: CloudGitSummaryCounts | null; files: FileChange[] | null }
-  | { status: "failed"; message: string };
+  | { status: "ready"; summary: Summary | null }
+  | { status: "failed" };
 
-const KIND_LETTER: Record<FileChange["kind"], string> = {
-  modified: "M",
-  added: "A",
-  deleted: "D",
-  renamed: "R",
-  untracked: "U",
-  unknown: "?",
-};
-
-function messageOf(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : `${BRAND.NAME} couldn't read this lane from your ${BRAND.NAME} account.`;
-}
-
-/**
- * The lane's Git summary and changed files, as its computer last saved them.
- * Both come from the account: the overview has the "checked" time, and the
- * lane pin's change read is answered by the preload from the account while
- * the computer rests (`adeCloudRestingReads.ts`). One read when the lane
- * opens; no timer.
- */
-function useRestingLaneRead(row: RestingLaneRow): ReadState {
+/** Read only from the account. A resting pin may lack an origin or still name a live transport. */
+function useRestingLaneRead(row: RestingLaneRow, attempt: number): ReadState {
   const laneId = row.lane?.id ?? null;
-  const pin = row.binding ?? null;
-  const origin = pin?.kind === "remote" ? pin.gitOriginUrl ?? null : null;
-  const machineKey = restingCloudMachineKey(row);
-  const pinKey = pin?.key ?? null;
-  const [state, setState] = useState<ReadState>({ status: "loading" });
+  const computer = useCloudLaneComputer(laneId);
+  const machineKey = restingCloudMachineKey(row)
+    ?? (sameMachineKey(row.machineId, computer?.machineKey) ? computer?.machineKey : null);
+  const projectOrigin = normalizeGitRemoteIdentity(useAppStore((state) => state.projectBinding?.gitOriginUrl));
+  const origin = normalizeGitRemoteIdentity(row.binding?.gitOriginUrl) ?? projectOrigin ?? computer?.projectOrigin;
+  const owner = useAccountScope();
+  const key = JSON.stringify([
+    owner, accountScopeGeneration(), row.binding?.key, machineKey, laneId, origin, projectOrigin,
+    computer?.machineKey, computer?.instanceId, computer?.projectOrigin, attempt,
+  ]);
+  const [result, setResult] = useState<{ key: string; read: ReadState } | null>(null);
 
-  // Parked (Lanes behind another project): no read; it runs on the next show.
-  useGatedReadEffect(() => {
+  useGatedReadEffect(({ stillShown }) => {
     let cancelled = false;
-    setState({ status: "loading" });
-    const overviewFn = window.ade?.adeCloud?.projectOverview;
-    const summaryRead: Promise<CloudGitSummaryCounts | null> = origin && laneId && typeof overviewFn === "function"
-      ? overviewFn({ origin }).then((overview) =>
-          overview?.git.find((entry) => entry.laneId === laneId && (!machineKey || entry.machineKey === machineKey))
-          ?? overview?.git.find((entry) => entry.laneId === laneId)
-          ?? null)
-      : Promise.resolve(null);
-    const filesRead: Promise<FileChange[] | null> = laneId && pin
-      ? window.ade.diff.getChanges({ laneId }, pin).then((changes) => {
-          // A file both staged and unstaged is one changed file: listed and counted once.
-          const byPath = new Map<string, FileChange>();
-          for (const file of [...changes.staged, ...changes.unstaged]) if (!byPath.has(file.path)) byPath.set(file.path, file);
-          return [...byPath.values()];
-        })
-      : Promise.resolve(null);
-    void Promise.allSettled([summaryRead, filesRead]).then(([summary, files]) => {
-      if (cancelled) return;
-      if (summary.status === "rejected" && files.status === "rejected") {
-        setState({ status: "failed", message: messageOf(files.reason) });
+    const stamp = accountReadStamp();
+    const current = () => !cancelled && isAccountReadCurrent(stamp);
+    const publish = (read: ReadState) => {
+      if (current()) setResult({ key, read });
+    };
+    const failed = { status: "failed" } as const;
+    const read = async () => {
+      if (!owner || stamp.scope !== owner || !machineKey || !laneId || !origin
+        || (projectOrigin && !sameRepositoryNow(origin, projectOrigin))
+        || (computer?.machineKey && !sameMachineKey(machineKey, computer.machineKey))
+        || (computer?.projectOrigin && !sameRepositoryNow(origin, computer.projectOrigin))) {
+        publish(failed);
         return;
       }
-      setState({
-        status: "ready",
-        summary: summary.status === "fulfilled" ? summary.value : null,
-        files: files.status === "fulfilled" ? files.value : null,
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
-    // The pin's key names the lane's machine; a rebuilt pin with the same key reads nothing new.
-  }, [laneId, pinKey, origin, machineKey]);
+      const matches = (entry: Summary) => entry.laneId === laneId && sameMachineKey(entry.machineKey, machineKey)
+        && (!entry.instanceId || !computer || entry.instanceId === computer.instanceId)
+        && (!entry.projectKey || sameRepositoryNow(entry.projectKey, origin));
 
-  return state;
+      const cloud = window.ade?.adeCloud;
+      const answer = await cloud?.accountCall?.({ call: "gitSummary", machineKey, laneId }).catch(() => undefined);
+      if (!current()) return;
+      if (answer?.ok && answer.result) {
+        const summary = answer.result;
+        if (!matches(summary)) return publish(failed);
+        // A missing project key needs confirmation from the lane's computer or overview.
+        if (summary.projectKey || (computer?.projectOrigin && sameMachineKey(computer.machineKey, machineKey))) {
+          return publish({ status: "ready", summary });
+        }
+      }
+      if (!stillShown()) return;
+      const overview = await cloud?.projectOverview?.({ origin });
+      if (!current()) return;
+      if (!overview || !sameRepositoryNow(overview.origin, origin)) return publish(failed);
+      const counts = overview.git.find(matches);
+      if (counts) {
+        const direct = answer?.ok ? answer.result : null;
+        publish({ status: "ready", summary: direct?.checkedAt === counts.checkedAt ? direct : counts });
+        return;
+      }
+      // Only a confirmed miss is empty. An unavailable read or a mismatched lane is retryable.
+      const confirmed = answer?.ok && answer.result === null
+        && !overview.git.some((entry) => entry.laneId === laneId)
+        && overview.lanes.some((entry) => entry.laneId === laneId && sameMachineKey(entry.machineKey, machineKey));
+      publish(confirmed ? { status: "ready", summary: null } : failed);
+    };
+    void read().catch(() => publish(failed));
+    return () => { cancelled = true; };
+  }, [key]);
+
+  return result?.key === key ? result.read : { status: "loading" };
 }
 
 /**
@@ -124,7 +130,8 @@ export function RestingCloudLaneDetail({ laneName, machine, onManage }: {
   const signedOutId = lane?.signedOut ? lane.instanceId : null;
   const signingIn = useCloudLanePendingPower(signedOutId) === "waking";
   const waking = pressed || laneWake.state === "waking" || listWaking || signingIn;
-  const read = useRestingLaneRead(machine);
+  const [attempt, setAttempt] = useState(0);
+  const read = useRestingLaneRead(machine, attempt);
   // The person's own Wake to run (Start to run): Pricing v3 counts it as use.
   const wake = async () => {
     if (signedOutId) {
@@ -141,9 +148,19 @@ export function RestingCloudLaneDetail({ laneName, machine, onManage }: {
   };
 
   const summary = read.status === "ready" ? read.summary : null;
-  const files = read.status === "ready" ? read.files : null;
+  const files = summary && "changed" in summary ? summary.changed : [];
+  const count = summary && "changedCount" in summary ? summary.changedCount : files.length;
   const checked = summary ? savedAgoLabel(summary.checkedAt, "Checked") : null;
-  const listed = files ? files.slice(0, MAX_LISTED_FILES) : [];
+  const listed = files.slice(0, MAX_LISTED_FILES);
+  const retry = (
+    <button
+      type="button"
+      className="rounded-md border border-border/60 px-2 py-1 text-fg/85 hover:bg-fg/[0.05]"
+      onClick={() => setAttempt((value) => value + 1)}
+    >
+      Retry
+    </button>
+  );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="lane-detail-cloud-resting">
@@ -201,7 +218,10 @@ export function RestingCloudLaneDetail({ laneName, machine, onManage }: {
             Reading the lane from your {BRAND.NAME} account…
           </div>
         ) : read.status === "failed" ? (
-          <div className="text-[12px]" style={{ color: COLORS.textMuted }}>{read.message}</div>
+          <div className="flex items-center gap-2 text-[12px]" style={{ color: COLORS.textMuted }} role="alert">
+            {BRAND.NAME} couldn’t read the saved Git state for this lane.
+            {retry}
+          </div>
         ) : (
           <>
             {summary ? (
@@ -225,25 +245,31 @@ export function RestingCloudLaneDetail({ laneName, machine, onManage }: {
                 {BRAND.CLOUD_NAME} has no saved Git state for this lane yet.
               </div>
             )}
-            {files ? (
-              files.length === 0 ? (
-                <div className="text-[12px]" style={{ color: COLORS.textMuted }}>No uncommitted changes.</div>
+            {summary ? (
+              count === 0 ? (
+                <div className="text-[12px]" style={{ color: COLORS.textMuted }}>
+                  {summary.dirty || summary.truncated ? "Some changes weren’t saved in this summary." : "No uncommitted changes."}
+                </div>
               ) : (
                 <div className="flex flex-col" data-testid="lane-detail-cloud-files">
                   <div className="mb-1 text-[12px] font-medium" style={{ color: COLORS.textSecondary }}>
-                    {files.length === 1 ? "1 changed file" : `${files.length} changed files`}
+                    {summary.truncated ? "At least " : ""}{count === 1 ? "1 changed file" : `${count} changed files`}
                   </div>
                   {listed.map((file) => (
                     <div key={file.path} className="flex items-center gap-2 py-0.5 text-[12px]">
-                      <span className="w-3 shrink-0 text-center" style={{ color: COLORS.textDim }}>{KIND_LETTER[file.kind]}</span>
+                      <span className="w-3 shrink-0 text-center" style={{ color: COLORS.textDim }}>{file.status[0] ?? "?"}</span>
                       <span className="min-w-0 flex-1 truncate" style={{ color: COLORS.textPrimary }} title={file.path}>{file.path}</span>
-                      {file.additions ? <span style={{ color: COLORS.success }}>+{file.additions}</span> : null}
-                      {file.deletions ? <span style={{ color: COLORS.danger }}>−{file.deletions}</span> : null}
+                      {file.added ? <span style={{ color: COLORS.success }}>+{file.added}</span> : null}
+                      {file.removed ? <span style={{ color: COLORS.danger }}>−{file.removed}</span> : null}
                     </div>
                   ))}
-                  {files.length > listed.length ? (
+                  {"changedCount" in summary ? (
+                    <div className="flex items-center gap-2 text-[12px]" style={{ color: COLORS.textMuted }}>
+                      Couldn’t read the saved file list. {retry}
+                    </div>
+                  ) : count > listed.length || summary.truncated ? (
                     <div className="pt-1 text-[12px]" style={{ color: COLORS.textDim }}>
-                      {files.length - listed.length} more. {mac ? "Start the Mac" : "Wake the computer"} to see all of them.
+                      {summary.truncated ? "More changes." : `${count - listed.length} more.`} {mac ? "Start the Mac" : "Wake the computer"} to see all of them.
                     </div>
                   ) : null}
                 </div>

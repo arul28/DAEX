@@ -751,6 +751,31 @@ describe("createSyncRemoteCommandService", () => {
   // ---------------------------------------------------------------
 
   describe("execute — chat commands", () => {
+    it("only lets the live owner continue a kept CLI without replacing its launch settings", async () => {
+      const resumeCloudCliSignIn = vi.fn().mockRejectedValue(new Error("Not waiting for sign-in"));
+      const commands = createSyncRemoteCommandService({
+        laneService, prService, ptyService, sessionService, fileService, gitService, diffService,
+        agentChatService, conflictService, logger: createLogger() as any,
+        chatLaunchService: { resumeCloudCliSignIn } as any,
+      });
+      const action = "chat.resumeCloudCliSignIn";
+      const ids = { launchId: "launch", laneId: "lane", instanceId: "computer" };
+      const owner = { controller: true };
+      expect(commands.getPolicy(action)).toMatchObject({ queueable: false, viewerAllowed: false, controllerAllowed: true });
+      for (const peer of [
+        {}, { ...owner, readOnly: true },
+        { ...owner, machineDesktopPeer: { pairingRecord: null, deviceId: null, laneShareGuest: true } },
+      ]) {
+        await expect(commands.execute(makePayload(action, ids), peer)).rejects.toThrow();
+      }
+      for (const patch of [{ laneId: " " }, { instanceId: null }, { prompt: "replace" }, { credentialId: "default" }]) {
+        await expect(commands.execute(makePayload(action, { ...ids, ...patch }), owner)).rejects.toThrow();
+      }
+      expect(resumeCloudCliSignIn).not.toHaveBeenCalled();
+      await expect(commands.execute(makePayload(action, ids), owner)).rejects.toThrow("Not waiting for sign-in");
+      expect(resumeCloudCliSignIn.mock.calls).toEqual([[ids]]);
+    });
+
     it("keeps a CLI handoff's exact payer owner-only, including the capability check", async () => {
       const capabilities = makePayload("chat.getSessionCapabilities", { sessionId: "cli" });
       expect(service.getPolicy("chat.handoff")?.queueable).toBe(false);

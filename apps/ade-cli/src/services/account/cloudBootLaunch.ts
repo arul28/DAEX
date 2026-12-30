@@ -40,6 +40,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { allowsAutomaticCloudKey, cloudLaunchConnection, CLOUD_CONNECTION_MISMATCH, sameConsoleSelection } from "../../../../desktop/src/shared/cloudConnectionRoute";
 import { decodeConnectionRoute } from "../../../../desktop/src/shared/connectionRoute";
 import type { ConnectionSelection } from "../../../../desktop/src/shared/connectionPreferences";
@@ -77,7 +78,8 @@ import {
   readCloudLaunchFileIntents,
   readCloudLaunchUploadedFiles,
 } from "../../../../desktop/src/shared/cloudLaneLaunch";
-import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
+import type { ChatLaunchService, CloudCliSignInHost } from "../../../../desktop/src/main/services/chat/chatLaunchService";
+import type { ChatLaunchRecord } from "../../../../desktop/src/main/services/chat/chatLaunchRecords";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { repositoryLabel } from "../../../../desktop/src/shared/codeHost";
 import { DAEX_COMPUTER_NOT_REGISTERED_CODE, isCodedError, isDaexCredentialRefusal } from "../../../../desktop/src/shared/codedError";
@@ -166,7 +168,7 @@ export type CloudBootLaunchDeps = {
     /** Stops a launch the person cancelled on the server; its finished lane and its chat stay. */
     cancelKeepingLane?: (launchId: string) => Promise<unknown>;
     /** The first message waits (a few seconds at most) until `serverAnswered` settles. */
-    holdFirstMessage?: (launchId: string, serverAnswered: () => Promise<void>) => void;
+    holdFirstMessage?: ChatLaunchService["holdFirstMessage"];
     subscribe: (listener: (event: ChatLaunchEvent) => void) => () => void;
   }>;
   /** Signed in: let ADE Cloud sleep this computer when idle (its brain keeps it awake while it works), and name this machine on the computer (`ade_machine_key`). */
@@ -661,6 +663,46 @@ function underGrantedParent(args: ChatLaunchArgs, request: CloudServerLaunchRequ
       },
     },
   };
+}
+
+function launchFilesOf(request: CloudServerLaunchRequest) {
+  const fallbackIntents = readCloudLaunchFileIntents(request.launch);
+  const uploaded = request.chat?.attachments ?? request.cli?.attachments;
+  const rawLaunchFiles = uploaded?.length
+    ? uploaded
+    : readCloudLaunchUploadedFiles(request.launch);
+  return rawLaunchFiles.map((file, index) => (
+    file.intent === "user_prompt" || fallbackIntents[index] !== "user_prompt"
+      ? file
+      : { ...file, intent: "user_prompt" as const }
+  ));
+}
+
+async function expandLaunchPastes(request: CloudServerLaunchRequest, api: CloudApiClient, launchId: string) {
+  const launchFiles = launchFilesOf(request);
+  // Chat expands folded pastes on send. A CLI goes straight to the PTY,
+  // so expand from the uploaded bytes here, never a client-supplied path.
+  // Leave oversized pastes as files for CLIs that launch via argv.
+  const filesToStage: typeof launchFiles = [];
+  const pastes: string[] = [];
+  const pasteLabel = "Pasted text:\n";
+  let remaining = CLOUD_LAUNCH_MAX_PROMPT_CHARS - Buffer.byteLength(request.cli?.prompt ?? "");
+  for (const file of launchFiles) {
+    const size = file.sizeBytes + pasteLabel.length + 2;
+    if (request.cli && file.intent === "user_prompt" && !file.contentType.startsWith("image/") && size <= remaining) {
+      const bytes = Buffer.from(await api.readLaunchFile(launchId, file.fileId));
+      if (bytes.includes(0)) throw new Error("The pasted prompt is not plain text. Paste it again and retry.");
+      pastes.push(pasteLabel + bytes.toString("utf8"));
+      remaining -= size;
+    } else {
+      filesToStage.push(file);
+    }
+  }
+  if (request.cli && pastes.length) {
+    const text = request.cli.prompt;
+    return { filesToStage, prompt: (isProviderSlashCommandInput(text) ? [text, ...pastes] : [...pastes, text]).filter(Boolean).join("\n\n") };
+  }
+  return { filesToStage, prompt: request.cli?.prompt };
 }
 
 /**
@@ -1473,38 +1515,8 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
           if (primary) throw error;
         });
       }
-      const fallbackIntents = readCloudLaunchFileIntents(request.launch);
-      const uploaded = request.chat?.attachments ?? request.cli?.attachments;
-      const rawLaunchFiles = uploaded?.length
-        ? uploaded
-        : readCloudLaunchUploadedFiles(request.launch);
-      const launchFiles = rawLaunchFiles.map((file, index) => (
-        file.intent === "user_prompt" || fallbackIntents[index] !== "user_prompt"
-          ? file
-          : { ...file, intent: "user_prompt" as const }
-      ));
-      // Chat expands folded pastes on send. A CLI goes straight to the PTY,
-      // so expand from the uploaded bytes here, never a client-supplied path.
-      // Leave oversized pastes as files for CLIs that launch via argv.
-      const filesToStage: typeof launchFiles = [];
-      const pastes: string[] = [];
-      const pasteLabel = "Pasted text:\n";
-      let remaining = CLOUD_LAUNCH_MAX_PROMPT_CHARS - Buffer.byteLength(request.cli?.prompt ?? "");
-      for (const file of launchFiles) {
-        const size = file.sizeBytes + pasteLabel.length + 2;
-        if (request.cli && file.intent === "user_prompt" && !file.contentType.startsWith("image/") && size <= remaining) {
-          const bytes = Buffer.from(await api.readLaunchFile(launchId, file.fileId));
-          if (bytes.includes(0)) throw new Error("The pasted prompt is not plain text. Paste it again and retry.");
-          pastes.push(pasteLabel + bytes.toString("utf8"));
-          remaining -= size;
-        } else {
-          filesToStage.push(file);
-        }
-      }
-      if (request.cli && pastes.length) {
-        const text = request.cli.prompt;
-        request.cli.prompt = (isProviderSlashCommandInput(text) ? [text, ...pastes] : [...pastes, text]).filter(Boolean).join("\n\n");
-      }
+      const { filesToStage, prompt } = await expandLaunchPastes(request, api, launchId);
+      if (request.cli && prompt !== undefined) request.cli.prompt = prompt;
       const attachments = await saveCloudFiles(
         path.join(resolveProjectAdeDir(project.rootPath), "attachments", `launch-${launchId}`),
         filesToStage,
@@ -1668,12 +1680,19 @@ function stageReporter(deps: CloudBootLaunchDeps, onRefused?: () => Promise<void
       return false;
     }
     try {
-      await api.reportLaunchStages(launchId, { ...update, ...(update.stages ? { stages: update.stages.map(serverStage) } : {}) });
+      const result = await api.reportLaunchStages(launchId, { ...update, ...(update.stages ? { stages: update.stages.map(serverStage) } : {}) });
+      if (update.cliSignInResumedAt) {
+        return result.launchId === launchId && result.instanceId === deps.instanceId && result.laneId === update.laneId
+          && result.cliSignInResumedAt === update.cliSignInResumedAt && result.state === update.state
+          && (result.sessionId ?? null) === (update.sessionId ?? null);
+      }
       return true;
     } catch (error) {
       // The server's own no (a closed or finished launch) is final: sending it again changes nothing.
       const final = isFinalRefusal(error);
       logger.warn("cloud_boot_launch.report_failed", { launchId, final, error: errorText(error) });
+      // A refusal can't authorize a resumed opening or release queued input.
+      if (update.cliSignInResumedAt) return false;
       if (final) await onRefused?.();
       return final;
     }
@@ -1774,6 +1793,120 @@ function isEnvironmentCleanForSnapshot(stages: ReadonlyArray<{ id: string; statu
 }
 
 type FollowOutcome = { phase: ChatLaunchPhase | null; environmentClean: boolean };
+
+/** This hook belongs to one hand-off, including when a wake reattaches its
+ * follower. Only the original local record supplies the command and prompt. */
+function retainedCliSignInHost(deps: CloudBootLaunchDeps, projectId: string, acknowledged: () => number | undefined): CloudCliSignInHost {
+  const { instanceId, launchId } = deps;
+  const changed = () => new Error("The original Cloud CLI launch changed or is no longer available.");
+  const assertHost = () => {
+    const boot = readState(deps.stateFile, deps.logger);
+    if (!deps.account.isSignedIn() || boot?.phase !== "handed_off" || boot.launchId !== launchId
+      || boot.projectId !== projectId || boot.continueChat || boot.continuedSessionId) throw changed();
+  };
+  return {
+    instanceId,
+    claim: async (local, assertCurrent, projectRoot) => {
+      assertHost();
+      const api = deps.api();
+      if (!api || !deps.providerReady) throw changed();
+      const { snapshot, provider } = local;
+      const { laneId } = snapshot;
+      const status = await api.launchStatus(launchId);
+      const retained = status.retainedCliSignIn;
+      if (!status.request?.cli || !retained || retained.provider !== provider || (provider !== "claude" && provider !== "codex")
+        || status.state !== "failed" || status.cliSignInResumedAt !== undefined
+        || !Number.isSafeInteger(status.updatedAt) || status.updatedAt <= 0) throw changed();
+      const providerInstanceId = retained.providerInstanceId ?? defaultProviderInstanceId(provider);
+      const messageId = status.request.cli.messageId ?? launchId;
+      const serverPrompt = status.request.cli.prompt;
+      const files = launchFilesOf(status.request);
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(providerInstanceId)
+        || !messageId || typeof messageId !== "string"
+        || (local.cli?.instanceId != null && providerInstanceId !== local.cli.instanceId)) throw changed();
+
+      const checkRecord = (row: CloudLaunchRecord, resumed: boolean) => {
+        const request = row.request;
+        const cli = request?.cli;
+        const launch = request?.launch;
+        const agents = row.stages.filter(stage => stage.id === "agent");
+        if (row.launchId !== launchId || row.instanceId !== instanceId || row.laneId !== laneId || row.kind !== "lane"
+          || row.sessionId != null || !row.computerInUse || row.computerDeleted || row.computerDeletedBy || row.os === "mac"
+          || row.projectOrigin !== status.projectOrigin || row.createdAt !== status.createdAt
+          || agents.length !== 1 || agents[0]?.status !== (resumed ? "running" : "pending")
+          || (resumed && (row.state !== "running" || row.signIn || row.retainedCliSignIn))
+          || !request || request.launchId !== launchId || request.kind !== "lane" || request.os === "mac"
+          // The claim returns the stored request. For primary checkouts its
+          // reserved ID was the launch ID until the host reported the real lane.
+          || (request.lane.id !== laneId && !(resumed && request.checkoutMode === "primary" && request.lane.id === launchId))
+          || request.chat || request.continueChat || (request.madeBy && request.madeBy.kind !== "person")
+          || cloudLaunchIsUnattended(request) || launch?.parentGrant || launch?.chat
+          || (launch?.kind != null && launch.kind !== "cli") || (launch?.provider != null && launch.provider !== provider)
+          || !cli || cli.provider !== provider || cli.switchedFrom || cli.modelId !== snapshot.modelId
+          || cli.prompt !== serverPrompt || (cli.messageId ?? launchId) !== messageId
+          || !isDeepStrictEqual(launchFilesOf(request), files)
+          || (local.openingSubmit && (local.openingSubmit.origin !== "cloud" || local.openingSubmit.messageId !== messageId))) throw changed();
+        for (const source of [cli, launch, launch?.cli, local.cli]) {
+          if (source == null) continue;
+          if (typeof source !== "object" || Array.isArray(source)) throw changed();
+          const controls = source as Record<string, unknown>;
+          if ((controls.instanceId != null && controls.instanceId !== providerInstanceId)
+            || ["credentialId", "presetId", "presetSnapshot", "cloudKeyVersion", "connectionKeyVersion", "keyVersion",
+              "openCodeSelection", "connection", "preferApiKey", "automationId", "inheritedUnattended",
+              "orchestrationParentSessionId", "launchedBySessionId"].some(key => controls[key] != null)) throw changed();
+        }
+        const original = parseChatLaunchArgs(launchPayloadOf(launchId, row, request, [], []));
+        const links = snapshot.prompt.attachments.filter(file => file.type === "image-url");
+        if (!isDeepStrictEqual(original.attachments ?? [], links)) throw changed();
+        // Ignore object order and optional undefined fields lost on disk.
+        if (!original.cli || !local.cli || !isDeepStrictEqual(
+          JSON.parse(JSON.stringify(original.cli)), JSON.parse(JSON.stringify(local.cli)),
+        )) throw changed();
+      };
+      checkRecord(status, false);
+      // The server keeps the original text. The host saved any short pasted
+      // files inline and staged the other uploads in this launch's directory.
+      const { prompt, filesToStage } = await expandLaunchPastes(status.request, api, launchId);
+      const staged = snapshot.prompt.attachments.filter(file => file.type !== "image-url");
+      if (prompt !== snapshot.prompt.text || staged.length !== filesToStage.length) throw changed();
+      for (const [index, file] of filesToStage.entries()) {
+        const saved = staged[index];
+        if (!saved || !projectRoot || !/^[A-Za-z0-9_-]{1,64}$/.test(file.fileId)
+          || path.dirname(saved.path) !== path.join(resolveProjectAdeDir(projectRoot), "attachments", `launch-${launchId}`, `f-${file.fileId}`)
+          || saved.type !== (file.contentType.startsWith("image/") ? "image" : "file")) throw changed();
+        const stat = await fs.promises.lstat(saved.path).catch(() => null);
+        if (!stat?.isFile() || stat.size !== file.sizeBytes) throw changed();
+      }
+      const ready = async () => {
+        assertHost();
+        const state = await deps.providerReady!(provider, {
+          cli: true, fresh: true, model: snapshot.modelId, instanceId: providerInstanceId,
+          subscriptionOnly: true, projectRoot: snapshot.worktreePath,
+        });
+        if (state !== "ready") throw new Error("Finish signing in to the original CLI account on this Cloud computer first.");
+        assertHost();
+      };
+      await ready();
+      assertCurrent();
+      // Never infer a successful claim from a later GET. The response may
+      // have been lost, or a different host may have consumed the revision.
+      const claimed = await api.resumeCloudCliSignIn(launchId, { instanceId, laneId, expectedUpdatedAt: status.updatedAt });
+      checkRecord(claimed, true);
+      const revision = claimed.cliSignInResumedAt;
+      if (!revision || !Number.isSafeInteger(revision) || revision <= 0) throw changed();
+      return {
+        cliSignInResumedAt: revision, providerInstanceId, messageId,
+        verify: async () => {
+          if (acknowledged() !== revision) throw changed();
+          const current = await api.launchStatus(launchId);
+          if (current.cliSignInResumedAt !== revision) throw changed();
+          checkRecord(current, true);
+          await ready();
+        },
+      };
+    },
+  };
+}
 
 /**
  * Reports the brain's own launch until it ends: a write when a stage's status
@@ -1922,8 +2055,10 @@ async function follow(
     });
   };
   let continueFailed = false;
-  const send = async (snapshot: ChatLaunchSnapshot): Promise<boolean> => {
+  let acknowledgedCliStart: number | undefined;
+  const send = async (snapshot: ChatLaunchRecord["snapshot"]): Promise<boolean> => {
     const stages = stagesOf(snapshot);
+    const { cliSignInResumedAt } = snapshot;
     if (snapshot.phase === "completed") await joined;
     if (snapshot.phase === "completed" && pendingContinue) {
       if (await cancelledOnServer()) {
@@ -1960,27 +2095,32 @@ async function follow(
     const terminal = TERMINAL.has(snapshot.phase);
     // The checkout and chat can resolve independently of stage changes.
     const chatId = chatOf(snapshot);
-    const shape = `${reportShapeOf(snapshot.phase, stages)}|${snapshot.laneId ?? ""}${chatId ? "|chat" : ""}`;
+    const shape = `${reportShapeOf(snapshot.phase, stages)}|${snapshot.laneId ?? ""}${chatId ? "|chat" : ""}`
+      + (cliSignInResumedAt ? `|${cliSignInResumedAt}` : "");
     if (shape === last) return terminal;
     last = shape;
     const error = snapshot.phase === "cancelled" ? STOPPED_ON_COMPUTER : snapshot.phase === "failed" ? snapshot.error : null;
     const update: CloudLaunchStagesUpdate = {
       state: REPORTED_STATE[snapshot.phase] ?? "running",
       stages,
+      ...(cliSignInResumedAt ? { cliSignInResumedAt } : {}),
       ...(snapshot.laneId ? { laneId: snapshot.laneId } : {}),
       // Named only once the chat exists: the server then marks the first message sent and takes no more.
       ...(chatId ? { sessionId: chatId } : {}),
       ...(error ? { error } : {}),
     };
     if (!terminal) {
-      if (await (mergeProgress ? mergeProgress(update, reportRunning) : reportRunning(update))) sendQueued(snapshot);
+      if (await (mergeProgress && !cliSignInResumedAt ? mergeProgress(update, reportRunning) : reportRunning(update))) {
+        if (cliSignInResumedAt && !chatId) acknowledgedCliStart = cliSignInResumedAt;
+        sendQueued(snapshot);
+      }
       if (savedFailure) {
         save({ launchId, phase: "handed_off", projectId });
         savedFailure = false;
       }
       return false;
     }
-    if (await reportFinal(report, update, sleep)) {
+    if (await reportFinal(cliSignInResumedAt ? stageReporter(deps) : report, update, sleep)) {
       sendQueued(snapshot);
       // Failed: followed on after a restart too, for a Retry (one launch's state file, one write).
       save(snapshot.phase === "failed"
@@ -2037,7 +2177,7 @@ async function follow(
       );
     };
     // By then the queue holds the report that the agent starts. The server takes that or a cancel, never both.
-    launches.holdFirstMessage?.(launchId, () => queue);
+    launches.holdFirstMessage?.(launchId, () => queue, retainedCliSignInHost(deps, projectId, () => acknowledgedCliStart));
     unsubscribe = launches.subscribe((event) => {
       if (event.type === "launch-updated" && event.launch.launchId === launchId) onSnapshot(event.launch);
       if (event.type === "launch-removed" && event.launchId === launchId) gone();
@@ -2293,7 +2433,7 @@ async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string |
           start: service.start,
           get: async (launchId) => service.get({ launchId }),
           cancelKeepingLane: (launchId) => service.cancel({ launchId }, { keepLane: true }),
-          holdFirstMessage: (launchId, serverAnswered) => service.holdFirstMessage(launchId, serverAnswered),
+          holdFirstMessage: service.holdFirstMessage,
           subscribe: (listener) => service.subscribe(listener),
         };
       },

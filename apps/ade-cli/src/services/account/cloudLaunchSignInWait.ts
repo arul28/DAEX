@@ -104,6 +104,9 @@ export type LaunchRoute = {
 export type ProviderReady = (provider: string, options?: LaunchRoute & {
   fresh?: boolean;
   model?: string | null;
+  /** A retained Linux terminal can resume only on its verified subscription. */
+  subscriptionOnly?: boolean;
+  projectRoot?: string | null;
   /** Distinguish an independently selected key from the token left by a failed Google login. */
   onAntigravityKeyReady?: () => void;
 }) => Promise<ProviderReadiness>;
@@ -267,6 +270,34 @@ export function createProviderReady(
   logger?: WarnLogger,
 ): ProviderReady {
   return async (provider, options) => {
+    if (options?.subscriptionOnly) {
+      const id = options.instanceId;
+      if (!options.cli || !options.fresh || !id || (provider !== "claude" && provider !== "codex")
+        || options.credentialId || options.presetId || options.preferApiKey || options.cloudKeyVersion !== undefined
+        || options.connectionKeyVersion !== undefined || options.openCodeSelection !== undefined) return "missing";
+      const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
+      const account = getMachineProviderInstanceStore(env).get(id);
+      if (!account || account.id !== id || account.provider !== provider || account.ownLoginRemoved
+        || account.loginBroken || !account.configHome) return "missing";
+      // Never accept the general CLI gate's gateway, helper, environment key
+      // or a different default account as proof of the person's terminal login.
+      const { claudeRouteConfigured, probeSavedCodexLogin } = await import(
+        "../../../../desktop/src/main/services/ai/providerConnectionStatus"
+      );
+      if (provider === "claude") {
+        const loginEnv = { ...env, CLAUDE_CONFIG_DIR: account.configHome };
+        if (await claudeRouteConfigured(loginEnv, options.projectRoot ?? undefined)) return "missing";
+        const { readClaudeFileLogin } = await import("../../../../desktop/src/main/services/ai/providerCredentialSources");
+        return await readClaudeFileLogin(account.configHome) ? "ready" : "missing";
+      }
+      const loginEnv = { ...env, CODEX_HOME: account.configHome };
+      const { codexCustomProviderRouteConfiguredSync } = await import(
+        "../../../../desktop/src/main/services/ai/codexCustomProviderRoute"
+      );
+      if (codexCustomProviderRouteConfiguredSync(loginEnv)) return "missing";
+      const login = await probeSavedCodexLogin(loginEnv, { fresh: true, requireSubscriptionFile: true });
+      return login === "present" ? "ready" : "missing";
+    }
     if (options?.openCodeSelection !== undefined || options?.connectionKeyVersion !== undefined) {
       if (provider !== "opencode" || !options.model || !options.connectionKeyVersion || options.presetId
         || options.credentialId || options.instanceId || options.cloudKeyVersion !== undefined || options.preferApiKey) {
@@ -513,7 +544,7 @@ export function createProviderReady(
 
 /** Brain's standard `ProviderReady` wired to `detectAllAuth`, `detectCliAuthStatuses`, and Muse's read. */
 export function createBrainProviderReady(env: NodeJS.ProcessEnv = process.env, logger?: WarnLogger): ProviderReady {
-  return createProviderReady(
+  const ready = createProviderReady(
     async (options) => (await import("../../../../desktop/src/main/services/ai/authDetector")).detectAllAuth(undefined, options),
     env,
     // Each agent CLI's sign-in on disk, also before its first download, and Muse's own read.
@@ -529,6 +560,18 @@ export function createBrainProviderReady(env: NodeJS.ProcessEnv = process.env, l
     },
     logger,
   );
+  return async (provider, options) => {
+    const state = await ready(provider, options);
+    if (state === "ready" && options?.subscriptionOnly && options.instanceId) {
+      // Check this computer's new-session permissions before consuming a
+      // one-time claim. The PTY repeats admission at the spawn boundary.
+      const { assertNewSessionConnection } = await import(
+        "../../../../desktop/src/main/services/chat/sessionConnectionAdmission"
+      );
+      await assertNewSessionConnection({ provider, mode: "cli", instanceId: options.instanceId, model: options.model });
+    }
+    return state;
+  };
 }
 
 export type SignInWait =

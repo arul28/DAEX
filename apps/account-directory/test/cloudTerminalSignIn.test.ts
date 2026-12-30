@@ -4,8 +4,10 @@ import { encodeMentionConnection } from "../../desktop/src/shared/mentionConnect
 import { connectionPreferencesVaultKey, OPEN_CODE_CONSOLE_BASE_URL } from "../../desktop/src/shared/apiConnections";
 import { encodeOpenCodeRegistryId } from "../../desktop/src/shared/opencodeProviders";
 import { hasSavedCloudSignInKey } from "../src/cloud/accountSignIns";
-import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_RETRY, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS } from "../src/cloud/contract";
+import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_RETRY, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, type CloudLaunchRecord } from "../src/cloud/contract";
 import { SIGN_IN_ENDED_FREE_NOTE } from "../src/cloud/signInWait";
+import { failUnjoinedLaunches } from "../src/cloud/launches";
+import { createCloudProvider } from "../src/cloud/provider";
 import { buildCloudHarness, MINUTE, NOW, OWNER, seedAccount, type Harness } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
@@ -359,6 +361,106 @@ describe("Claude CLI launch sign-in", () => {
         }
         expect((await harness.send(OWNER, "PUT", url + "/stages", { state: "failed", error: "Clone failed" })).status).toBe(200);
       }
+    }
+  });
+
+  it.each(["host", "sweep", "legacy"] as const)("only the retained computer can claim an unstarted subscription CLI once after timeout (%s)", async how => {
+    const instanceId = "madenew12345";
+    const machineKey = "machine-1";
+    const headers = { "x-ade-instance": instanceId, "x-ade-machine-key": machineKey };
+    const read = async () => await (await harness.send(OWNER, "GET", path)).json() as CloudLaunchRecord;
+    expect((await harness.send(OWNER, "POST", path + "/messages", { messageId: "followup", text: "Also check this." })).status).toBe(201);
+    harness.exec("update cloud_computers set machine_key = ? where instance_id = ?", machineKey, instanceId);
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/use`, {})).status).toBe(200);
+    const stages = [{ id: "checkout", status: "done" }, { id: "agent", status: "pending" }];
+    expect((await harness.send(OWNER, "PUT", path + "/stages", {
+      state: "waiting_for_sign_in", stages: [...stages, { id: "sign_in", status: "running", detail: "Claude" }],
+      signIn: { provider: "claude", kind: "terminal", providerInstanceId: "claude-2", expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
+    })).status).toBe(200);
+    clock += CLOUD_SIGN_IN_WAIT_MS + CLOUD_SIGN_IN_END_GRACE_MS + MINUTE;
+    const timeout = { state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, stages };
+    if (how === "sweep") await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
+    else expect((await harness.send(OWNER, "PUT", path + "/stages", timeout)).status).toBe(200);
+    if (how === "legacy") {
+      harness.exec("update cloud_launches set error = ?, request_json = json_remove(request_json, '$._cliSignInAccount') where launch_id = ?", LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, id);
+    }
+    const stopped = await read();
+    const retainedCliSignIn = how === "legacy" ? { provider: "claude" } : { provider: "claude", providerInstanceId: "claude-2" };
+    expect(stopped).toMatchObject({ state: "failed", sessionId: null, signIn: null, instanceId, machineKey, retainedCliSignIn });
+    expect(await (await harness.send(OWNER, "GET", "/cloud/launches?active=1")).json())
+      .toMatchObject({ launches: [{ launchId: id, retainedCliSignIn, machineKey }] });
+    expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...request, retry: true })).status).toBe(409);
+    const args = { instanceId, laneId: request.lane.id, expectedUpdatedAt: stopped.updatedAt };
+    const claim = (override = {}, who = headers) => harness.send(OWNER, "POST", path + "/resume-cli-sign-in?direct_connections=1", { ...args, ...override }, who);
+    expect((await claim({}, { ...headers, "x-ade-machine-key": "other" })).status).toBe(409);
+    expect((await claim({ laneId: id })).status).toBe(409);
+    expect((await claim({ expectedUpdatedAt: stopped.updatedAt - 1 })).status).toBe(409);
+    expect((await claim({ credentialId: "default" })).status).toBe(400);
+    harness.exec("update cloud_computers set status = 'sleeping' where instance_id = ?", instanceId);
+    expect((await read()).retainedCliSignIn).toEqual(retainedCliSignIn);
+    expect((await claim()).status).toBe(409);
+    harness.exec("update cloud_computers set status = 'running' where instance_id = ?", instanceId);
+    clock += MINUTE;
+    const replies = await Promise.all([claim(), claim()]);
+    expect(replies.map(reply => reply.status).sort()).toEqual([200, 409]);
+    const resumed = await replies.find(reply => reply.ok)!.json() as CloudLaunchRecord;
+    expect(resumed).toMatchObject({ state: "running", launchId: id, instanceId, request: stopped.request, cliSignInResumedAt: clock });
+    expect(resumed.retainedCliSignIn).toBeUndefined();
+    expect((await harness.send(OWNER, "PUT", path + "/stages", timeout, headers)).status).toBe(409);
+    const running = { state: "running", stages: [{ id: "agent", status: "running" }], cliSignInResumedAt: clock };
+    expect((await harness.send(OWNER, "PUT", path + "/stages", running, headers)).status).toBe(200);
+    const done = { state: "done", stages: [{ id: "agent", status: "done" }], sessionId: id, cliSignInResumedAt: clock };
+    expect((await harness.send(OWNER, "PUT", path + "/stages", { ...done, sessionId: "wrong" }, headers)).status).toBe(409);
+    expect((await harness.send(OWNER, "PUT", path + "/stages", done, headers)).status).toBe(200);
+    expect(harness.row("select session_id, state from cloud_launch_messages where launch_id = ? and seq = 1", id)).toEqual({ state: "delivered", session_id: id });
+    expect(harness.row("select session_id, state from cloud_launch_messages where launch_id = ? and seq = 2", id)).toEqual({ state: "failed", session_id: null });
+    expect(harness.row("select sign_in_charged_at, sign_in_json from cloud_launches where launch_id = ?", id))
+      .toEqual({ sign_in_charged_at: null, sign_in_json: null });
+    expect((await claim()).status).toBe(409);
+    expect((await read()).state).toBe("done");
+  });
+
+  it("keeps only recoverable CLI timeouts in Work after a day, until the original request expires", async () => {
+    const instanceId = "madenew12345";
+    harness.exec("update cloud_computers set machine_key = 'original' where instance_id = ?", instanceId);
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/use`, {})).status).toBe(200);
+    const failed = await harness.send(OWNER, "PUT", path + "/stages", {
+      state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, stages: [{ id: "agent", status: "pending" }],
+    });
+    const saved = await failed.json() as CloudLaunchRecord;
+    const list = async () => await (await harness.send(OWNER, "GET", "/cloud/launches?active=1")).json();
+    clock = saved.expiresAt - 1;
+    expect(await list()).toMatchObject({ launches: [{ launchId: id, retainedCliSignIn: { provider: "claude" } }] });
+    harness.exec("update cloud_launches set error = 'Setup failed' where launch_id = ?", id);
+    expect(await list()).toEqual({ launches: [] });
+    harness.exec("update cloud_launches set error = ? where launch_id = ?", CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, id);
+    harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, instanceId);
+    expect(await list()).toEqual({ launches: [] });
+    harness.exec("update cloud_computers set deleted_at = null where instance_id = ?", instanceId);
+    clock = saved.expiresAt;
+    expect(await list()).toEqual({ launches: [] });
+    expect(await (await harness.send(OWNER, "GET", path)).json()).not.toHaveProperty("retainedCliSignIn");
+  });
+
+  it("offers only an intact, never-started subscription, with the exact saved Codex account", async () => {
+    const instanceId = "madenew12345";
+    harness.exec("update cloud_computers set machine_key = 'original' where instance_id = ?", instanceId);
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/use`, {})).status).toBe(200);
+    const { request: original } = await (await harness.send(OWNER, "GET", path)).json() as CloudLaunchRecord;
+    const codex = { ...original, cli: { ...original!.cli, provider: "codex", modelId: "gpt-5.5" },
+      launch: { ...launch, provider: "codex", modelId: "gpt-5.5", cli: { instanceId: "codex-2" } } };
+    for (const [saved, status, eligible] of [
+      [codex, "pending", true],
+      [codex, "running", false],
+      [{ ...codex, madeBy: { kind: "automation" } }, "pending", false],
+      [{ ...codex, launch: { ...codex.launch, cli: { credentialId: "default" } } }, "pending", false],
+      [{ ...codex, launch: { ...codex.launch, cli: { presetId: "work" } } }, "pending", false],
+      [{ ...codex, continueChat: { chatId: "saved" } }, "pending", false],
+    ] as const) {
+      harness.exec("update cloud_launches set state = 'failed', sign_in_json = null, error = ?, request_json = ?, stages_json = ? where launch_id = ?",
+        LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, JSON.stringify(saved), JSON.stringify([{ id: "agent", status }]), id);
+      const read = await (await harness.send(OWNER, "GET", path)).json() as CloudLaunchRecord;
+      expect(read.retainedCliSignIn).toEqual(eligible ? { provider: "codex", providerInstanceId: "codex-2" } : undefined);
     }
   });
 

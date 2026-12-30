@@ -495,6 +495,7 @@ import {
   parseChatLaunchArgs,
   parseChatLaunchCompleteClientArgs,
   parseChatLaunchIdArgs,
+  parseResumeCloudCliSignInArgs,
   parseChatLaunchQueueMessageArgs,
   parseCursorConfigValues,
 } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
@@ -6721,6 +6722,10 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.listLaunches", { viewerAllowed: true }, async () => args.chatLaunchService?.list() ?? []);
   register("chat.cancelLaunch", { viewerAllowed: true }, async (payload) =>
     requireChatLaunchService().cancel(parseChatLaunchIdArgs(payload, "chat.cancelLaunch")));
+  register("chat.resumeCloudCliSignIn", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload, context) => {
+    if (!canPickConnection(context)) throw new Error("Only the owner can continue this CLI after sign-in.");
+    return requireChatLaunchService().resumeCloudCliSignIn(parseResumeCloudCliSignInArgs(payload));
+  });
   register("chat.retryLaunch", { viewerAllowed: true }, async (payload) =>
     requireChatLaunchService().retry(parseChatLaunchIdArgs(payload, "chat.retryLaunch")));
   register("chat.startLaunchNow", { viewerAllowed: true }, async (payload) =>

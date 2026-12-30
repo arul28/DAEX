@@ -81,6 +81,7 @@ import type { CloudPlanId } from "./billingPaths";
  *   PUT    /cloud/launches/:launch/files/:file          { fileId, sizeBytes }   (raw body, before the start)
  *   GET    /cloud/launches/:launch                      CloudLaunchRecord   (the caller, and the computer once it signed in)
  *   PUT    /cloud/launches/:launch/stages               CloudLaunchRecord   (from the computer: CloudLaunchStagesUpdate)
+ *   POST   /cloud/launches/:launch/resume-cli-sign-in   CloudLaunchRecord   (original computer only, after a fresh subscription sign-in)
  *   GET    /cloud/launches/:launch/files/:file          the file's bytes   (from the computer)
  *   DELETE /cloud/launches/:launch                      CloudLaunchRecord   (cancel; deletes the computer before the agent starts)
  *   POST   /cloud/launches/:launch/join                 CloudLaunchJoinResult   NO account token: the computer's join code (CloudLaunchJoinRequest)
@@ -4517,6 +4518,10 @@ export const CLOUD_LAUNCH_MAX_STAGES = 16;
 
 export type CloudLaunchRecord = {
   launchId: string;
+  /** The original Linux computer can continue this unstarted CLI after a new, explicit sign-in. */
+  retainedCliSignIn?: { provider: "claude" | "codex"; providerInstanceId?: string };
+  /** Generation required on all stage reports after that computer claimed the launch. */
+  cliSignInResumedAt?: number;
   state: CloudLaunchState;
   /** `machine`: a computer that only joins the account (`CloudMachineLaunchRequest`); its `request` is null and `machine` says what it is. */
   kind: CloudLaunchKind | null;
@@ -5084,7 +5089,7 @@ export type CloudLaunchList = { launches: CloudLaunchSummary[] };
 export type CloudLaunchSummary = Pick<
   CloudLaunchRecord,
   "launchId" | "state" | "kind" | "projectOrigin" | "laneId" | "laneName" | "instanceId" | "approval" | "sessionId" | "error" | "createdAt" | "updatedAt"
-> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "computerDeleted" | "keptComputerId" | "snapshot" | "bot"> & {
+> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "computerDeleted" | "keptComputerId" | "snapshot" | "bot" | "retainedCliSignIn" | "machineKey"> & {
   /** The stage running now, or the last one (`CloudLaunchStage.id`). */
   stage: CloudLaunchStage | null;
   signIn: CloudLaunchSignIn | null;
@@ -5159,6 +5164,8 @@ export function isCloudKeyVersion(value: unknown): value is string {
 
 /** `PUT /cloud/launches/:launch/stages`, from the computer once signed in: a handful of writes per launch. */
 export type CloudLaunchStagesUpdate = {
+  /** Echo the generation returned when resuming a timed-out CLI. */
+  cliSignInResumedAt?: number;
   /** Confirm the native route before the first chat starts so retries keep it. */
   selectedKey?: { provider: string; credentialId: "default"; cloudKeyVersion: string };
   /** Actual checkout id reported by a primary-aware brain. */

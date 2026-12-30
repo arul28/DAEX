@@ -31,6 +31,7 @@ import type {
   LaneLinearIssue,
   LaneSummary,
   NewLaneDefaultsSnapshot,
+  ResumeCloudCliSignInArgs,
 } from "../../../shared/types";
 import type { LaneJiraIssue } from "../../../shared/types/jira";
 import type { AdeCardPayload } from "../../../shared/adeCard";
@@ -67,6 +68,8 @@ import { isDiskFullText, isLaneSetupOutOfMemoryText, LANE_SETUP_NO_ROOM_TO_SAVE_
 import {
   CLOUD_AUTO_SIZE_STEPS,
   CLOUD_LAUNCH_ENV,
+  CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
+  LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
   CLOUD_SNAPSHOT_ENV,
   cloudAutoSizeSentence,
   cloudAutoSizeStepTo,
@@ -290,6 +293,8 @@ export type ChatLaunchServiceDeps = {
   }) => void;
   /** Saved boot launch ID from `takeCloudLaunch` (since `takeCloudLaunch` deletes `ADE_LAUNCH_ID` from `process.env`). */
   cloudBootLaunchId?: () => string | null;
+  /** Includes ended terminals. Reusing a terminal ID could resume an unrelated run. */
+  hasSession?: (sessionId: string) => boolean;
   /** Override cloud snapshot state for unit tests; defaults from `cloudBootLaunchId` / `ADE_REPO_SNAPSHOT` for the matching cloud boot launch. */
   cloudSnapshotState?: (launchId: string) => CloudSnapshotAnalyticsValue;
   emit: (event: ChatLaunchEvent) => void;
@@ -299,6 +304,32 @@ export type ChatLaunchServiceDeps = {
 };
 
 type EnvironmentOutcome = "ok" | "failed" | "empty";
+type CloudCliSignInClaim = {
+  cliSignInResumedAt: number;
+  providerInstanceId: string;
+  messageId: string;
+  verify: () => Promise<void>;
+};
+/** Installed only by the follower of the original Cloud computer's launch. */
+export type CloudCliSignInHost = {
+  instanceId: string;
+  claim: (record: LaunchRecord, assertCurrent: () => void, projectRoot?: string) => Promise<CloudCliSignInClaim>;
+};
+function requiresCloudCliRecovery(record: LaunchRecord): boolean {
+  const { snapshot, cli } = record;
+  if (snapshot.cliSignInResumedAt !== undefined) return true;
+  if (snapshot.kind !== "cli" || (record.provider !== "claude" && record.provider !== "codex")
+    || !snapshot.stages.some(stage => stage.id === "computer")) return false;
+  if (snapshot.error === CLOUD_LAUNCH_SIGN_IN_TIMED_OUT || snapshot.error === LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT) return true;
+  // The server may have timed out while the computer slept. On reboot the
+  // local failure then says "interrupted". Only the server can authorize it.
+  return snapshot.phase === "failed" && snapshot.laneCreated && !snapshot.agentStarted
+    && !cli?.credentialId && !cli?.presetId && !cli?.inheritedUnattended
+    && snapshot.stages.some(stage => stage.id === "agent" && stage.status === "pending")
+    && snapshot.stages.every(stage => stage.id === "agent" || stage.status === "done"
+      || stage.status === "warning" || stage.status === "skipped");
+}
+
 /** A setup run that ran short of disk (`disk`) or memory (`memory`): the stage still runs while the host may make room. */
 type SetupShort = { short: "disk" | "memory"; steps: LaneEnvInitProgress["steps"]; error: string };
 
@@ -313,6 +344,8 @@ type LaunchRuntime = LaneSetupCardState & QueuedDeliveryState & {
   startNow: (() => void) | null;
   /** A DAEX Cloud start (`holdFirstMessage`): settles once the server answered that the agent starts. */
   serverAnswered: (() => Promise<void>) | null;
+  cloudCliSignIn?: CloudCliSignInHost;
+  resumingCli?: Promise<ChatLaunchSnapshot>;
   /** A disk grow is in flight for this launch's setup (its restart may come any moment): Start now waits. */
   growInFlight: boolean;
   /**
@@ -577,14 +610,16 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
   };
 
   /** Publish the record's current state. Every mutation funnels through here. */
-  const publish = (record: LaunchRecord, options: { persist?: boolean } = {}): void => {
+  const publish = (record: LaunchRecord, options: { persist?: boolean; requireSaved?: boolean } = {}): void => {
     // Disposed: the host is shutting down and the persisted record is what the
     // next start revives; late pipeline work must not emit or re-arm timers.
     if (disposed) return;
     const snapshot = record.snapshot;
     snapshot.sequence += 1;
     snapshot.updatedAt = nowIso();
-    if (options.persist !== false) store.persist(record);
+    if (options.persist !== false && !store.persist(record) && options.requireSaved) {
+      throw new Error("Could not save the Cloud CLI recovery on this computer.");
+    }
     emit({ type: "launch-updated", launch: cloneSnapshot(snapshot) });
     if (snapshot.laneCreated) settleLaneWaiters(snapshot.launchId, true);
     else if (
@@ -1504,7 +1539,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
   };
 
-  const runCliAgentStage = async (record: LaunchRecord): Promise<void> => {
+  const runCliAgentStage = async (record: LaunchRecord, recovery?: CloudCliSignInClaim): Promise<void> => {
     const { provider, snapshot, cli } = record;
     const pty = deps.ptyService;
     if (!pty || !isLaunchProfile(provider) || provider === "shell") throw new Error("Choose a CLI provider.");
@@ -1515,9 +1550,15 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
     noteCliBranchNamingSkipped(record);
     setStage(record, "agent", "running");
-    publish(record);
+    publish(record, { requireSaved: Boolean(recovery) });
     const runtime = runtimeFor(snapshot.launchId);
-    if (runtime.serverAnswered) await Promise.race([
+    if (recovery) {
+      // Never let the usual bounded first-message wait authorize a recovery.
+      await runtime.serverAnswered!();
+      assertActive(record);
+      await recovery.verify();
+      assertRetainedLane(record);
+    } else if (runtime.serverAnswered) await Promise.race([
       runtime.serverAnswered(),
       delay(FIRST_MESSAGE_HOLD_MS),
       new Promise((resolve) => runtime.abort.signal.addEventListener("abort", resolve, { once: true })),
@@ -1543,8 +1584,13 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       toolType: LAUNCH_PROFILE_TOOL_TYPE[provider],
       ...(stageOf(record, "environment")?.status === "running" ? { env: { DAEX_LANE_SETUP: "running" } } : {}),
       ...(record.laneConfig?.linearIssue ? { linearIssues: [record.laneConfig.linearIssue] } : {}),
-      runtimeCliLaunch: { permissionMode: "default", ...controls, provider, model: cli?.model ?? snapshot.modelId, initialPrompt },
+      runtimeCliLaunch: { permissionMode: "default", ...controls, provider, model: cli?.model ?? snapshot.modelId, initialPrompt,
+        ...(recovery ? { instanceId: recovery.providerInstanceId } : {}) },
     }, record.openingSubmit ? { openingSubmit: record.openingSubmit } : undefined);
+    if (recovery && result.sessionId !== snapshot.launchId) {
+      await pty.dispose({ sessionId: result.sessionId, ptyId: result.ptyId });
+      throw new Error("The CLI returned a different session. The opening will not be sent again.");
+    }
     if (runtime.abort.signal.aborted) {
       await pty.dispose({ sessionId: result.sessionId, ptyId: result.ptyId });
       throw new LaunchCancelledError();
@@ -1914,6 +1960,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       throw new Error(chatLaunchAlreadyStartedMessage(record.snapshot.kind));
     }
     const runtime = runtimeFor(launchId);
+    if (runtime.resumingCli && !keepLane) throw new Error("This Cloud CLI is already resuming.");
     const pipeline = runtime.pipeline;
     record.snapshot.phase = "cancelled";
     record.snapshot.error = null;
@@ -1983,14 +2030,83 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
   };
 
   /** A DAEX Cloud start: no first message before `serverAnswered` settles, so a cancel the computer hasn't heard of yet stops it. */
-  const holdFirstMessage = (launchId: string, serverAnswered: () => Promise<void>): void => {
-    if (records.has(launchId)) runtimeFor(launchId).serverAnswered = serverAnswered;
+  const holdFirstMessage = (launchId: string, serverAnswered: () => Promise<void>, host?: CloudCliSignInHost): void => {
+    if (!records.has(launchId)) return;
+    const runtime = runtimeFor(launchId);
+    runtime.serverAnswered = serverAnswered;
+    runtime.cloudCliSignIn = host;
+  };
+
+  const assertRetainedLane = (record: LaunchRecord): void => {
+    const { launchId, laneId, worktreePath } = record.snapshot;
+    const lane = deps.laneService.findLaneIdentity?.(laneId);
+    if (disposed || deps.cloudBootLaunchId?.() !== launchId || records.get(launchId) !== record
+      || !lane || lane.id !== laneId || !worktreePath || lane.worktreePath !== worktreePath
+      || deps.hasSession?.(launchId) !== false) {
+      throw new Error("The original Cloud lane is unavailable or the session already exists.");
+    }
+  };
+
+  const resumeCloudCliSignIn = async (args: ResumeCloudCliSignInArgs): Promise<ChatLaunchSnapshot> => {
+    const launchId = requireLaunchId(args?.launchId);
+    const record = records.get(launchId);
+    const runtime = runtimes.get(launchId);
+    const host = runtime?.cloudCliSignIn;
+    if (!record || !runtime || !host || !args.instanceId || args.instanceId !== host.instanceId
+      || args.launchId !== launchId || args.laneId !== record.snapshot.laneId) {
+      throw new Error("Reconnect to the original Cloud computer and lane to continue this CLI.");
+    }
+    if (runtime.resumingCli) return runtime.resumingCli;
+    const { snapshot } = record;
+    const assertCurrent = () => {
+      assertRetainedLane(record);
+      if (!deps.ptyService || runtime.pipeline || runtime.abort.signal.aborted || runtime.cloudCliSignIn !== host
+        || !runtime.serverAnswered || !requiresCloudCliRecovery(record) || snapshot.cliSignInResumedAt !== undefined
+        || snapshot.phase !== "failed" || !snapshot.laneCreated || snapshot.agentStarted || snapshot.sessionCreated
+        || snapshot.sessionId != null || record.messageSent || record.chat || record.roomMark
+        || snapshot.stages.filter(stage => stage.id === "agent").length !== 1 || stageOf(record, "agent")?.status !== "pending"
+        || snapshot.stages.some(stage => stage.id !== "agent" && ["pending", "running", "failed"].includes(stage.status))
+        || !store.matchesPersisted(record)) {
+        throw new Error("This Cloud CLI is no longer waiting for sign-in recovery.");
+      }
+    };
+    const resume = async () => {
+      assertCurrent();
+      const claim = await host.claim(record, assertCurrent, deps.projectRoot);
+      try {
+        assertCurrent();
+        // Never re-enter checkout, setup, or the original beforeAgent promise.
+        snapshot.cliSignInResumedAt = claim.cliSignInResumedAt;
+        runtime.beforeAgent = undefined;
+        record.openingSubmit = { origin: "cloud", messageId: claim.messageId };
+        snapshot.phase = "running";
+        snapshot.error = null;
+        snapshot.endedAt = null;
+        await runCliAgentStage(record, claim);
+        finishIfSettled(record);
+      } catch (error) {
+        if (!disposed && !runtime.abort.signal.aborted) {
+          // Even a conflicting terminal discovered during the claim consumes it.
+          snapshot.cliSignInResumedAt = claim.cliSignInResumedAt;
+          failLaunch(record, "agent", getErrorMessage(error));
+        }
+        throw error;
+      }
+      return cloneSnapshot(snapshot);
+    };
+    runtime.resumingCli = resume();
+    try {
+      return await runtime.resumingCli;
+    } finally {
+      runtime.resumingCli = undefined;
+    }
   };
 
   const retry = async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
     const record = records.get(requireLaunchId(args?.launchId));
     if (!record) return null;
     if (record.snapshot.phase !== "failed") return cloneSnapshot(record.snapshot);
+    if (requiresCloudCliRecovery(record)) throw new Error("This Cloud CLI cannot be retried. Check its sign-in in Work.");
     const runtime = runtimeFor(record.snapshot.launchId);
     if (runtime.abort.signal.aborted) runtime.abort = new AbortController();
     if (record.chat) record.chat.create.disableAutomaticApiKey = true;
@@ -2019,6 +2135,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
   const startNow =async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
     const record = records.get(requireLaunchId(args?.launchId));
     if (!record) return null;
+    if (requiresCloudCliRecovery(record)) return cloneSnapshot(record.snapshot);
     const environment = stageOf(record, "environment");
     if (!record.snapshot.laneCreated || !environment) return cloneSnapshot(record.snapshot);
     record.startNowRequested = true;
@@ -2144,7 +2261,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       reportedOutcomes.set(record.snapshot.launchId, reloadedPhase);
     }
     // A completed launch reloaded with undelivered queued messages resumes delivery.
-    if (record.snapshot.phase === "completed") void deliverQueuedMessages(record);
+    if (record.snapshot.phase === "completed") {
+      if (record.snapshot.cliSignInResumedAt) scheduleExpiry(record);
+      void deliverQueuedMessages(record);
+    }
     // Its chat may have started some other way since the launch failed.
     else void adoptIfChatStarted(record);
   }
@@ -2220,6 +2340,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     list,
     cancel,
     holdFirstMessage,
+    resumeCloudCliSignIn,
     retry,
     startNow,
     queueMessage,

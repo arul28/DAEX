@@ -6,7 +6,7 @@ import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shar
 import { readCliLaunchSignIn } from "../../../../desktop/src/main/services/pty/cliSignInGate";
 import { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } from "../providerInstances/providerInstanceStore";
 import { runCloudBootLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
-import { createProviderReady, waitForSignIn } from "./cloudLaunchSignInWait";
+import { createBrainProviderReady, createProviderReady, waitForSignIn } from "./cloudLaunchSignInWait";
 
 const KEY_VERSION = "a".repeat(32);
 const LAUNCH = "8a1b2c3d-4e5f-4a6b-9c7d-0e1f2a3b4c5d";
@@ -145,6 +145,7 @@ describe("Cloud boot sign-in wait contracts", () => {
   });
   afterEach(() => {
     resetSharedProviderInstanceStoresForTests();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -296,6 +297,31 @@ describe("Cloud boot sign-in wait contracts", () => {
     expect(result).toEqual({ kind: "ready", waited: true });
     expect(ids).toEqual([expect.any(String), ids[0]]);
     expect(cancel).toHaveBeenCalledWith(job.jobId, ids[0]);
+  });
+
+  it.each(["claude", "codex"] as const)("requires fresh subscription evidence in the exact retained %s home", async provider => {
+    const env = {
+      HOME: dir, ADE_HOME: dir, CODEX_HOME: path.join(dir, ".codex"), CLAUDE_CONFIG_DIR: path.join(dir, ".claude"),
+      DAEX_CLOUD_INSTANCE_ID: "cloudbox01",
+    };
+    vi.stubEnv("ADE_HOME", dir);
+    const store = getMachineProviderInstanceStore(env);
+    const named = store.create({ provider, label: "Other" }).instance;
+    const ready = createBrainProviderReady(env);
+    const check = (instanceId: string) => ready(provider, { cli: true, subscriptionOnly: true, fresh: true, instanceId });
+    const file = path.join(named.configHome, provider === "claude" ? ".credentials.json" : "auth.json");
+    fs.mkdirSync(named.configHome, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(provider === "claude"
+      ? { claudeAiOauth: { accessToken: "fixture" } } : { auth_mode: "chatgpt", tokens: { access_token: "fixture" } }));
+    expect(await check(named.id)).toBe("ready");
+    expect(await check(provider)).toBe("missing");
+    expect(await check("removed")).toBe("missing");
+    const gateway = path.join(named.configHome, provider === "claude" ? "settings.json" : "config.toml");
+    fs.writeFileSync(gateway, provider === "claude" ? JSON.stringify({ apiKeyHelper: "unused" }) : 'model_provider = "ollama"');
+    expect(await check(named.id)).toBe("missing");
+    fs.unlinkSync(gateway);
+    fs.writeFileSync(file, JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "fixture" }));
+    expect(await check(named.id)).toBe("missing");
   });
 
   it("never spends a stranded Cloud provisioning key on a Chat or CLI worker after restart", async () => {

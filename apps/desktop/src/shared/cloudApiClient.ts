@@ -1051,6 +1051,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       }),
     reportLaunchStages: (launchId: string, update: CloudLaunchStagesUpdate) =>
       request<CloudLaunchRecord>("PUT", `${launchPath(launchId)}/stages`, { body: update }),
+    /** The original computer claims the unstarted CLI once, after checking its own sign-in. */
+    resumeCloudCliSignIn: (launchId: string, args: { instanceId: string; laneId: string; expectedUpdatedAt: number }) =>
+      request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/resume-cli-sign-in`), {
+        body: args, headers: { [CLOUD_INSTANCE_HEADER]: args.instanceId },
+      }),
     /** From the computer: takes one queued message to send it (409 `message_taken` once another claim has it). */
     claimLaunchMessage: (launchId: string, messageId: string, claimId: string) =>
       request<CloudLaunchMessage>("POST", launchUrl(`${launchPath(launchId)}/messages/${encodeURIComponent(messageId)}/claim`), { body: { claimId } }),

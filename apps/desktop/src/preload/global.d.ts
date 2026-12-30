@@ -1037,6 +1037,7 @@ import type {
   ChatLaunchCompleteClientArgs,
   ChatLaunchEvent,
   ChatLaunchIdArgs,
+  ResumeCloudCliSignInArgs,
   ChatLaunchCancelArgs,
   ChatLaunchQueueMessageArgs,
   ChatLaunchSnapshot,
@@ -3211,6 +3212,7 @@ declare global {
         get: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         list: (pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot[]>;
         cancel: (args: ChatLaunchCancelArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
+        resumeCloudCliSignIn?: (args: ResumeCloudCliSignInArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot>;
         retry: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         startNow: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         queueMessage: (

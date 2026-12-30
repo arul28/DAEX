@@ -3757,6 +3757,7 @@ export type SyncRemoteCommandAction =
   | "chat.getLaunch"
   | "chat.listLaunches"
   | "chat.cancelLaunch"
+  | "chat.resumeCloudCliSignIn"
   | "chat.retryLaunch"
   | "chat.startLaunchNow"
   | "chat.queueLaunchMessage"

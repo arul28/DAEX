@@ -7,7 +7,7 @@ import type { LaneStart } from "../laneStart";
 import type { OpenProjectBinding } from "./core";
 import type { LeadChildReportMode, SessionLeadConfig } from "../lead";
 import type { SessionWorkGroup } from "../workGroups";
-import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo, CloudRemoteSignInKind } from "../../../../account-directory/src/cloud/contract";
+import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo, CloudLaunchRecord, CloudRemoteSignInKind } from "../../../../account-directory/src/cloud/contract";
 
 /**
  * A chat (or CLI session) launched into a lane that does not exist yet.
@@ -159,6 +159,10 @@ export type ChatLaunchCloudRefusal = {
  * runs on a machine that already exists.
  */
 export type ChatLaunchCloudState = {
+  /** Only the account service can confirm that the original request is still available on this computer. */
+  retainedCliSignIn?: CloudLaunchRecord["retainedCliSignIn"];
+  /** The CLI login this launch waited for. Kept after the short-lived sign-in code expires. */
+  cliSignInProvider?: "claude" | "codex";
   /** The Claude login finished ahead of setup. */
   claudeSignedIn?: boolean;
   /** The terminal sign-in provider that finished ahead of setup ("claude" or "codex"). */
@@ -558,6 +562,7 @@ export type ChatLaunchCloudTarget = {
   originUrl?: string | null;
 };
 
+export type ResumeCloudCliSignInArgs = { launchId: string; instanceId: string; laneId: string };
 export type ChatLaunchIdArgs = { launchId: string };
 
 /**

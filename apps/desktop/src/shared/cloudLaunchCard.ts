@@ -313,7 +313,7 @@ export function cloudLaunchRetryRoute(server: CloudLaunchRecord | null, cloud: P
   if (verdict === "unknown") return "refused";
   if (!server || server.state === "draft") return "server";
   if (verdict !== "failed") return "follow";
-  if (cloudLaunchAgentBegan(server)) return "refused";
+  if (server.retainedCliSignIn || cloudLaunchAgentBegan(server)) return "refused";
   return cloud.handedOff && server.instanceId && !cloudLaunchComputerGone(server) ? "computer" : "server";
 }
 
@@ -322,7 +322,20 @@ export function showCloudLaunchEndFacts(cloud: ChatLaunchCloudState, server: Clo
   const gone = cloudLaunchComputerGone(server);
   const retryRefused = server.state === "failed" && cloudLaunchAgentBegan(server);
   const by = server.computerDeletedBy ?? "other";
-  if ((cloud.computerGone ?? false) === gone && (!gone || cloud.computerDeletedBy === by) && (cloud.retryRefused ?? false) === retryRefused) return false;
+  const retained = !gone && !retryRefused && server.state === "failed" && server.instanceId
+    && (!cloud.instanceId || cloud.instanceId === server.instanceId) ? server.retainedCliSignIn : undefined;
+  const changed = JSON.stringify(cloud.retainedCliSignIn) !== JSON.stringify(retained)
+    || Boolean(retained && (cloud.instanceId !== server.instanceId || (server.machineKey && cloud.machineKey !== server.machineKey)
+      || cloud.cliSignInProvider !== retained.provider))
+    || Boolean(cloud.signIn && (server.state === "failed" || server.state === "cancelled"));
+  if (retained) {
+    cloud.instanceId = server.instanceId;
+    if (server.machineKey) cloud.machineKey = server.machineKey;
+    cloud.cliSignInProvider = retained.provider;
+    cloud.retainedCliSignIn = retained;
+  } else delete cloud.retainedCliSignIn;
+  if (server.state === "failed" || server.state === "cancelled") delete cloud.signIn;
+  if (!changed && (cloud.computerGone ?? false) === gone && (!gone || cloud.computerDeletedBy === by) && (cloud.retryRefused ?? false) === retryRefused) return false;
   cloud.retryRefused = retryRefused;
   if (gone) Object.assign(cloud, { computerGone: true, computerDeletedBy: by });
   else {
@@ -336,6 +349,16 @@ export function showCloudLaunchEndFacts(cloud: ChatLaunchCloudState, server: Clo
 export function cloudLaunchSetupFailed(server: CloudLaunchRecord): boolean {
   return server.state === "failed" && agentStatus(server) === "pending"
     && server.stages.some((stage) => stage.id === "environment" && stage.status === "failed");
+}
+
+/** A pending CLI has no terminal id. Keep its setup card in Work through sign-in and recovery. */
+export function isCloudCliSignInLaunch(snapshot: ChatLaunchSnapshot): boolean {
+  const cloud = snapshot.cloud;
+  if (snapshot.kind !== "cli" || !cloud?.instanceId || cloud.computerGone || cloud.retryRefused
+    || snapshot.sessionId || snapshot.agentStarted || snapshot.orchestrationParentSessionId
+    || snapshot.phase === "completed" || snapshot.phase === "cancelled") return false;
+  const provider = cloud.retainedCliSignIn?.provider ?? cloud.signIn?.provider ?? cloud.cliSignInProvider ?? cloud.signedInProvider;
+  return provider === "claude" || provider === "codex";
 }
 
 /** The launch waits in (or ended in) its provider sign-in step, which has no row of its own on the card. */
@@ -484,7 +507,7 @@ export function showCloudLaunchRecord(
     if (status !== "running") shown.settled = true;
   };
   /** One cloud fact of the card, present only while it has a value. */
-  const fact = <K extends "computerInUse" | "snapshot" | "signIn" | "claudeSignedIn" | "signedInProvider" | "approvalUrl">(key: K, value: ChatLaunchCloudState[K] | null) => {
+  const fact = <K extends "cliSignInProvider" | "computerInUse" | "snapshot" | "signIn" | "claudeSignedIn" | "signedInProvider" | "approvalUrl">(key: K, value: ChatLaunchCloudState[K] | null) => {
     if (JSON.stringify(cloud[key] ?? null) === JSON.stringify(value)) return;
     if (value == null) delete cloud[key];
     else cloud[key] = value;
@@ -494,6 +517,22 @@ export function showCloudLaunchRecord(
   const state = server.state;
   // Someone used the computer meanwhile (a terminal, another chat): the card's Cancel says that work goes too.
   fact("computerInUse", server.computerInUse === true ? true : null);
+  if (snapshot.kind === "cli") {
+    if (state === "failed" || state === "cancelled") {
+      if (showCloudLaunchEndFacts(cloud, server)) shown.changed = shown.settled = true;
+    } else if (cloud.retainedCliSignIn) {
+      delete cloud.retainedCliSignIn;
+      shown.changed = true;
+    }
+    const provider = server.retainedCliSignIn?.provider ?? server.request?.cli?.provider ?? server.signIn?.provider;
+    const login = reported.get(SIGN_IN_STAGE_ID);
+    if ((provider === "claude" || provider === "codex") && (server.signIn || login?.status === "failed"
+      || login?.status === "running" || (state === "failed" && server.endNote && server.computerInUse))) {
+      fact("cliSignInProvider", provider);
+    } else if (server.instanceId !== cloud.instanceId || state === "making") {
+      fact("cliSignInProvider", null);
+    }
+  }
   fact("snapshot", server.snapshot ?? null);
   // The person switched the chat's model/provider in its sign-in step: the launch shows the model that answers.
   // Only the shown model: a Retry still sends the first choice, and the server keeps the move.
@@ -528,7 +567,7 @@ export function showCloudLaunchRecord(
   const clone = reported.get("clone");
   show("clone", clone?.status === "done" ? "done" : "running", repositoryLabel(clone?.detail?.trim() || cloud.projectOrigin));
   // The computer waits for the chat's provider sign-in: the card shows the link and code.
-  const waiting = server.signIn ?? null;
+  const waiting = state === "waiting_for_sign_in" ? server.signIn ?? null : null;
   const login = reported.get(SIGN_IN_STAGE_ID);
   const doneLogin = !waiting && login?.status === "done" ? login.detail?.trim().toLowerCase() : null;
   const signedInProvider = doneLogin === "codex" ? "codex" : doneLogin === "claude" ? "claude" : null;
