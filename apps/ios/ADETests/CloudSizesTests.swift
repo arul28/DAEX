@@ -499,6 +499,46 @@ final class CloudSizesTests: XCTestCase {
     }
   }
 
+  /// A retained launch created before a repository rename remains listed under the renamed origin.
+  @MainActor
+  func testEntriesMatchRenamedRepositoryAliasAndResolvedOrigin() throws {
+    let store = AccountCloudLaunchStore()
+    let summaryJson = #"{"launchId":"l-rename","state":"failed","projectOrigin":"github.com/team/old"}"#
+    let summary = try JSONDecoder().decode(CloudLaunchRecord.self, from: Data(summaryJson.utf8))
+    var entry = AccountCloudLaunchStore.Entry(
+      launchId: "l-rename",
+      origin: "github.com/team/old",
+      prompt: "Resume",
+      record: summary,
+      kind: "lane",
+      laneId: "l-rename"
+    )
+    store.seedPreview(catalog: nil, catalogError: nil, entries: [entry])
+    let renamed = AccountProject(
+      id: "proj-1",
+      host: "github.com",
+      repoId: 42,
+      repoKey: "repo:github.com/team/new",
+      owner: "team",
+      name: "new",
+      defaultBranch: "main",
+      addedAt: 1,
+      removedAt: nil,
+      mergedInto: nil,
+      aliases: ["repo:github.com/team/old"],
+      copies: []
+    )
+    XCTAssertEqual(store.entries(forOrigin: "github.com/team/new", projects: [renamed]).map(\.launchId), ["l-rename"])
+    XCTAssertEqual(store.entries(forOrigin: "github.com/team/other", projects: [renamed]).count, 0)
+
+    let resolvedJson = #"{"launchId":"l-rename","state":"failed","projectOrigin":"github.com/team/new"}"#
+    let resolved = try JSONDecoder().decode(CloudLaunchRecord.self, from: Data(resolvedJson.utf8))
+    AccountCloudLaunchStore.take(resolved, into: &entry)
+    XCTAssertEqual(entry.origin, "github.com/team/new")
+    store.seedPreview(catalog: nil, catalogError: nil, entries: [entry])
+    XCTAssertEqual(store.entries(forOrigin: "github.com/team/new", projects: []).map(\.launchId), ["l-rename"])
+  }
+
   /// The server's answer decides a Retry, as on the desktop (`cloudLaunchRetryRoute`): no prompt runs twice.
   @MainActor func testARetryAsksTheServerWhereItGoes() throws {
     func record(_ state: String, instance: String? = "box-1", agent: String = "pending", gone: String? = nil, ended: Bool = true) throws -> CloudLaunchRecord {

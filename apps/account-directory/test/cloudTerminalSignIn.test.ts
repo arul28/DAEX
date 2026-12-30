@@ -1043,4 +1043,18 @@ describe("Claude CLI launch sign-in", () => {
     const read = await harness.send(OWNER, "GET", path);
     expect(await read.json()).toMatchObject({ state: "failed", signIn: null, endNote: SIGN_IN_ENDED_FREE_NOTE });
   });
+
+  it("fails the queued opening prompt on a primary checkout failure even if the computer row is absent", async () => {
+    const { instanceId } = await (await harness.send(OWNER, "GET", path)).json() as { instanceId: string };
+    harness.exec("update cloud_launches set lane_id = launch_id where launch_id = ?", id);
+    harness.exec("delete from cloud_computers where instance_id = ?", instanceId);
+    const ended = await harness.send(OWNER, "PUT", path + "/stages", {
+      state: "failed",
+      laneId: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32",
+      error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
+    });
+    expect(ended.status).toBe(200);
+    expect(harness.row("select state, error from cloud_launch_messages where launch_id = ? and seq = 1", id))
+      .toMatchObject({ state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT });
+  });
 });

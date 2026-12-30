@@ -248,11 +248,17 @@ final class AccountCloudLaunchStore: ObservableObject {
   private var activeReadsStarted = 0
   private static let lastModelKey = "ade.cloudChat.lastModel.v1"
 
-  func entries(forOrigin origin: String, instances: [CloudServerInstance] = []) -> [Entry] {
+  func entries(
+    forOrigin origin: String,
+    instances: [CloudServerInstance] = [],
+    projects: [AccountProject]? = nil
+  ) -> [Entry] {
     let key = AccountProject.normalizeCloudOrigin(origin)
     guard !key.isEmpty else { return [] }
+    let liveProjects = projects ?? AccountProjectStore.shared.liveProjects
     return entries.filter {
-      AccountProject.normalizeCloudOrigin($0.origin ?? "") == key
+      let entryOrigin = $0.record?.projectOrigin ?? $0.origin
+      return cloudSameRepository(entryOrigin, origin, projects: liveProjects)
         && $0.record?.state != "cancelled"
         && !$0.laneDeleted
         && !hiddenIds.contains($0.launchId)
@@ -1755,6 +1761,9 @@ final class AccountCloudLaunchStore: ObservableObject {
     }
     entry.expired = false
     entry.record = record
+    if let updatedOrigin = nonEmptyTrimmed(record.projectOrigin)?.lowercased() {
+      entry.origin = updatedOrigin
+    }
     if record.kind == "cli" { entry.kind = "cli" }
     guard let lost = entry.answerLost else { return }
     entry.answerLost = nil
