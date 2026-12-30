@@ -63,7 +63,11 @@ Paths are under `apps/desktop/src/`.
 ## Supported providers
 
 `AgentChatProvider` (`shared/types/chat.ts`) lists 13 providers plus an open
-string branch for discovered runtimes. Each has two surfaces: **chat** (DAEX
+string branch for discovered runtimes. User-facing copy names the local Cursor
+and Grok surfaces **Grok Build**. Frozen ids stay `cursor`, `grok`,
+`cursor-cli`, and `grok-acp`. Grok Build Cloud and Cursor Cloud stay in the
+code and stay hidden (`GROK_BUILD_CLOUD_VISIBLE` /
+`Brand.grokBuildCloudVisible`). Each provider has two surfaces: **chat** (DAEX
 drives an SDK or protocol and gets typed events) and **CLI** (the provider's own
 program in a DAEX terminal; profile in `LAUNCH_PROFILE_TOOL_TYPE`). CLI turn
 status comes from `main/services/pty/cliTurnSignals.ts` (a barrel over

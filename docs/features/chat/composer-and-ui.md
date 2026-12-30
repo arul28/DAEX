@@ -836,7 +836,10 @@ it.
   `GET /cloud/models?freeModels=1` (desktop and web fall back to the build's
   curated Antigravity rows if an older account-directory deploy omits them, and
   keep `cursor/auto` available for both chat and CLI regardless of this
-  computer's local Cursor catalog): the marker says this app knows free
+  computer's local Cursor catalog). An existing DAEX Cloud chat keeps that
+  Cursor family too, including while its computer is awake and the picker
+  reads that computer's catalog. A local chat hides the Cursor family unless
+  the open chat is already on a Cursor model. The marker says this app knows free
   models, so free rows come (`free: { source, badge }`); an app without it gets
   none, and DAEX Free Models rows come only while their switch reaches the
   account. The picker gets
