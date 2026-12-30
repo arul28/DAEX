@@ -852,6 +852,21 @@ describe("a restart that cuts off a managed subagent", () => {
       expect(run.wakes(second.events)).toBe(0);
     });
 
+    // A result card can arrive before the Lead finishes its turn. While the
+    // Lead is busy the next batch stays held, even as the fake clock advances.
+    const waitForSweep = async (
+      run: Awaited<ReturnType<typeof cutOff>>, events: AgentChatEventEnvelope[], children: number, turns: number,
+    ) => {
+      await waitForResults(run, events, children, 4_000);
+      await vi.advanceTimersByTimeAsync(LEAD_WAKE_BATCH_HOLD_MS);
+      await waitForFakeTimers(async () => {
+        await filesIdle();
+        const completed = events.filter(({ sessionId, event }) =>
+          sessionId === run.parentId && event.type === "status" && event.turnStatus === "completed");
+        expect(completed).toHaveLength(turns);
+      }, { realYield: true, stepMs: 10, steps: 4_000 });
+    };
+
     it("tells a Lead of its paused children in one wake per recovery sweep", async () => {
       const run = await cutOff({ children: 30, lead: true });
       run.host.paused = true;
@@ -861,19 +876,7 @@ describe("a restart that cuts off a managed subagent", () => {
       const startupDelay = 3_000;
       await vi.advanceTimersByTimeAsync(startupDelay);
       const firstSweepStartedAt = Date.now();
-      // A result card can arrive before the Lead finishes its turn. While the
-      // Lead is busy the next batch stays held, even as the fake clock advances.
-      const waitForSweep = async (children: number, turns: number) => {
-        await waitForResults(run, events, children, 4_000);
-        await vi.advanceTimersByTimeAsync(LEAD_WAKE_BATCH_HOLD_MS);
-        await waitForFakeTimers(async () => {
-          await filesIdle();
-          const completed = events.filter(({ sessionId, event }) =>
-            sessionId === run.parentId && event.type === "status" && event.turnStatus === "completed");
-          expect(completed).toHaveLength(turns);
-        }, { realYield: true, stepMs: 10, steps: 4_000 });
-      };
-      await waitForSweep(25, 1);
+      await waitForSweep(run, events, 25, 1);
       expect(run.wakes(events)).toBe(1);
       expect(run.reports(events)).toHaveLength(25);
 
@@ -881,7 +884,7 @@ describe("a restart that cuts off a managed subagent", () => {
       // its earliest start, then step through the remaining reads as above.
       const rescanDelay = Math.max(0, STALE_RUNNING_SESSION_RESCAN_DELAY_MS + 5_000 - startupDelay);
       await vi.advanceTimersByTimeAsync(Math.max(0, firstSweepStartedAt + rescanDelay - Date.now()));
-      await waitForSweep(30, 2);
+      await waitForSweep(run, events, 30, 2);
       await settle(60_000);
       expect(run.reports(events).sort()).toEqual(run.children.map((_, index) => `${index}:stopped`).sort());
       expect(childTurns(run, events)).toBe(0);
@@ -912,9 +915,8 @@ describe("a restart that cuts off a managed subagent", () => {
       expect(run.wakes(events)).toBe(0);
 
       await service.sendMessage({ sessionId: run.parentId, text: "Go on." });
-      // The restarted pass reads real files between fake immediates. Keep
-      // the Lead's gathering window open until all three children report.
-      await waitForResults(run, events, run.children.length, 4_000);
+      // Wait for both the person's turn and the wake carrying the reports.
+      await waitForSweep(run, events, run.children.length, 2);
       await settle(120_000);
       expect(run.reports(events).sort()).toEqual(["0:stopped", "1:stopped", "2:stopped"]);
       // The person's turn, and one wake for all three.

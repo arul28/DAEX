@@ -113424,7 +113424,15 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("Choose the model and its API connection together.", "user");
     }
     const requestedPreset = requestedDirect ?? (requestedPresetId ? readPresetLaunchTarget(requestedPresetId, resolveMachineAdeDir()) : null);
-    if (!explicitOpenCode && modelId && modelId === managed.session.modelId && !requestedPresetId && !policy.credentialId) assertOpenCodeSendReady(managed);
+    // Picking a different key for the current model (including its Fast ID)
+    // cannot replace a reconnect or fork that confirms the previous revision.
+    const checkOpenCodeRecovery = () => {
+      if (!modelId || requestedPresetId || policy.credentialId) return;
+      if (modelId === managed.session.modelId || (explicitOpenCode && modelId === recoveryFor(managed)?.modelId)) {
+        assertOpenCodeSendReady(managed);
+      }
+    };
+    checkOpenCodeRecovery();
     if (requestedPresetId && !requestedPreset?.model) {
       throw new Error(`Custom provider '${requestedPresetId}' is not on this machine. \`daex harness providers --text\` lists them.`);
     }
@@ -113908,6 +113916,7 @@ export function createAgentChatService(args: {
       || cannotChangePayer())) {
       throw new AdeExpectedError("This chat changed while checking the connection. Choose it again.", "user");
     }
+    if (explicitOpenCode) checkOpenCodeRecovery();
     if (openCodeChoice) assertNativeOpenCodeBinding(openCodeChoice, requestedModel?.descriptor?.id ?? modelId);
     if (openCodeSwitch && !openCodeInventoryRowAllowed(openCodeSwitch.openCodeProviderId, openCodeSwitch.openCodeModelId)) {
       throw new AdeExpectedError("The chat or the saved OpenCode key changed. Choose the connection again.", "user");
