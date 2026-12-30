@@ -22,6 +22,11 @@ absolute paths the user opened from the OS or dropped in, canonicalized with
 `realpath`, exposed as ephemeral `external` workspaces. A path inside a known
 workspace returns that workspace instead.
 
+`fileService.resolveWorkspace` rejects an unregistered `external-local:*` ID
+before looking up a lane. `closeCurrentProject` keeps the dormant context
+when the window stays bound to another project. When `replaceDormantContext`
+runs, it disposes the old file service to stop its watchers.
+
 ### Path safety primitives
 
 `apps/desktop/src/main/services/shared/utils.ts`: `resolvePathWithinRoot`

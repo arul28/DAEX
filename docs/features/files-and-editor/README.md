@@ -28,7 +28,7 @@ implementation; `main/services/files/` also serves the legacy IPC fallback.
 | `main/services/ipc/runtimeBridge.ts`, `remoteRuntime/runtimeRpcClient.ts`, `localRuntime/localRuntimeConnectionPool.ts` | Runtime routing and event streams for file actions. |
 | `shared/adeCloud/accountReader.ts`, `shared/adeCloud/binding.ts`, `shared/github/directClient.ts` | File reads from GitHub with no computer awake. |
 | `shared/types/files.ts`, `shared/editorTargets.ts`, `shared/types/git.ts` | File DTOs, editor catalog and Open-in resolution, diff shapes. |
-| `preload/preload.ts` | `window.ade.files` and `window.ade.diff`; every `files` method except `openExternalPath` takes a trailing pin (`callPinnedFileActionOr`). |
+| `preload/preload.ts` | `window.ade.files` and `window.ade.diff`. Lane file calls use `callPinnedFileActionOr`. External folders stay local. |
 
 Renderer (`renderer/components/files/`):
 
@@ -79,15 +79,16 @@ browses and edits the remote worktree.
 
 ## Which machine answers a file call
 
-A file lives on the machine that owns the lane. Every `window.ade.files.*`
-method takes an optional trailing machine pin:
+A lane file lives on the machine that owns the lane. Lane operations in
+`window.ade.files` take an optional trailing machine pin.
 
 - **Absent or `null`**: the tab's machine, with the project-transition guard.
 - **A binding**: that machine; no transition guard and no local IPC fallback.
 
 Reads and writes follow the pin, so a file of a chat on another machine opens
-fully editable without rebinding the window. Exceptions: `openExternalPath`
-takes no pin, and `external-local:*` workspaces drop one.
+fully editable without rebinding the window. On desktop, `openExternalPath`
+and `listOpenExternalWorkspaces` always use the local file service and take
+no pin. Calls for `external-local:*` workspaces ignore any supplied pin.
 
 A workspace id is a lane id, and lane ids sync, so an unpinned write while the
 workbench shows another machine would silently write here. The renderer binds
@@ -314,8 +315,8 @@ place whole, and a copy that stops is not rolled back:
 
 Nothing from `node:fs` or `node:path` reaches the renderer. Paths resolve in
 the runtime through `resolvePathWithinRoot` (refuses `..`, null bytes, `.git`).
-`files.openExternalPath` and the `files.*LocalSave*` / `files.revealLocalPath`
-channels are local only and take no pin; `revealLocalPath` only reveals paths
+`files.openExternalPath`, `files.listOpenExternalWorkspaces`, `files.*LocalSave*`
+and `files.revealLocalPath` run locally and take no pin. `revealLocalPath` only reveals paths
 saved by that sender in the current session. A pin from router
 state is untrusted: `FilesTab` accepts only a well-formed `OpenProjectBinding`.
 See [file-watcher-and-trust.md](./file-watcher-and-trust.md).

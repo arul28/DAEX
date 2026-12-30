@@ -9,11 +9,7 @@ import { INERT_ATTR } from "../../shared/inertAttr";
 import { createMonacoModelRegistry } from "../monacoModelRegistry";
 import { MonochromeFileIconsContext, resolveLanguageId } from "../filePresentation";
 import { FilesExplorer, type FilesExplorerContextMenuEvent } from "../FilesExplorer";
-import {
-  clearDirtyBuffersForWorkspace,
-  replaceDirtyBufferValuesForWorkspace,
-  setRemoteDirtyEditorCountForScope,
-} from "../../../lib/dirtyWorkspaceBuffers";
+import { registerDirtyEditors } from "../../../lib/dirtyWorkspaceBuffers";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { openCopyToResourceDialog } from "./copyToResourceStore";
 import {
@@ -322,7 +318,6 @@ function FilesWorkbenchOnCopy({
   const cachedWorkspaces = readCachedWorkspaces(projectCacheKey);
   const initialWorkspaceId = defaultFilesWorkspaceId(cachedWorkspaces, globalLaneId);
   const [listedWorkspaces, setWorkspaces] = useState<FilesWorkspace[]>(cachedWorkspaces);
-  const workspaces = useRowsWithoutUpstream(listedWorkspaces);
   const [workspacesLoaded, setWorkspacesLoaded] = useState<boolean>(cachedWorkspaces.length > 0);
   const [workspacesLoadError, setWorkspacesLoadError] = useState<string | null>(null);
   const [workspacesListedCacheKey, setWorkspacesListedCacheKey] = useState<string | null>(null);
@@ -330,7 +325,78 @@ function FilesWorkbenchOnCopy({
   // FULL_REFRESH_MIN_INTERVAL_MS by the watcher effect below.
   const [workspacesRefreshToken, setWorkspacesRefreshToken] = useState(0);
   const lastFullRefreshAtRef = useRef(0);
-  const [workspaceId, setWorkspaceId] = useState<string>(initialWorkspaceId);
+  const [selectedWorkspaceId, setWorkspaceId] = useState<string>(initialWorkspaceId);
+  const sessionKey = filesProjectSessionKey(projectRootPath);
+  const store = useEditorGroupsStore();
+  const groupsState = store.sessions[sessionKey] ?? EMPTY_GROUPS_STATE;
+  const allOpenTabs = useMemo(
+    () => Object.values(groupsState.groups).flatMap((g) => g.tabs),
+    [groupsState.groups],
+  );
+
+  // A restored tab or cached picker row names a folder, but only this
+  // desktop's current file service knows whether it is still open.
+  const externalIds = useMemo(() => {
+    const ids = new Set(listedWorkspaces.filter((ws) => ws.kind === "external").map((ws) => ws.id));
+    if (isExternalFilesWorkspaceId(selectedWorkspaceId)) ids.add(selectedWorkspaceId);
+    for (const tab of allOpenTabs) {
+      if (isExternalFilesWorkspaceId(tab.workspaceId)) ids.add(tab.workspaceId);
+    }
+    return [...ids].sort().join("\0");
+  }, [listedWorkspaces, allOpenTabs, selectedWorkspaceId]);
+  const [error, setError] = useState<string | null>(null);
+  // Only a new binding invalidates all known folders. A tab being parked,
+  // a roster refresh or an additional open must not unmount live editors.
+  const folderScope = useMemo(() => ({ boundBindingKey, projectBindingKey }), [boundBindingKey, projectBindingKey]);
+  const folderScopeRef = useRef(folderScope);
+  folderScopeRef.current = folderScope;
+  const openGeneration = useRef(0);
+  const [openVersion, setOpenVersion] = useState(0);
+  const [verified, setVerified] = useState<{
+    scope: typeof folderScope;
+    checked: string;
+    folders: FilesWorkspace[];
+  } | null>(null);
+  useEffect(() => {
+    if (!active || !externalIds) return;
+    let cancelled = false;
+    const stillCurrent = () => !cancelled && openVersion === openGeneration.current && folderScopeRef.current === folderScope;
+    const requested = externalIds.split("\0");
+    const lookup = window.ade.files.listOpenExternalWorkspaces;
+    const pending = lookup ? lookup(requested) : Promise.resolve([]);
+    void pending.then((folders) => {
+      if (!stillCurrent()) return;
+      setVerified({ scope: folderScope, checked: externalIds, folders });
+      // Keep tab IDs for recovery, but forget unregistered picker entries.
+      const missing = new Set(requested);
+      for (const folder of folders) missing.delete(folder.id);
+      if (missing.size) {
+        setWorkspaces((prev) => {
+          const next = prev.filter((ws) => !missing.has(ws.id));
+          if (next.length === prev.length) return prev;
+          writeCachedWorkspaces(projectCacheKey, next);
+          return next;
+        });
+      }
+    }, (err) => {
+      if (!stillCurrent()) return;
+      setError(formatFilesError(err));
+      setVerified({ scope: folderScope, checked: externalIds, folders: [] });
+    });
+    return () => { cancelled = true; };
+  }, [active, externalIds, folderScope, openVersion, projectCacheKey, workspacesRefreshToken]);
+  const currentFolders = verified?.scope === folderScope ? verified : null;
+  const checkingFolders = Boolean(externalIds) && currentFolders?.checked !== externalIds;
+  const roster = useMemo(() => {
+    if (!externalIds) return listedWorkspaces;
+    const host = listedWorkspaces.filter((ws) => ws.kind !== "external");
+    return currentFolders ? [...host, ...currentFolders.folders] : host;
+  }, [currentFolders, externalIds, listedWorkspaces]);
+  const workspaces = useRowsWithoutUpstream(roster);
+  const hasWorkspace = useCallback((id: string) =>
+    !isExternalFilesWorkspaceId(id) || workspaces.some((ws) => ws.id === id && ws.kind === "external"), [workspaces]);
+  // Keep the tab selected without directing tree actions at another folder.
+  const workspaceId = hasWorkspace(selectedWorkspaceId) ? selectedWorkspaceId : "";
   const workspace = useMemo(() => workspaces.find((w) => w.id === workspaceId) ?? null, [workspaces, workspaceId]);
   const rootPath = workspace?.rootPath ?? projectRootPath;
   // The web client has no Finder/Explorer of its own to reveal a path in.
@@ -344,7 +410,6 @@ function FilesWorkbenchOnCopy({
   );
   const branch = workspace?.branchRef?.replace("refs/heads/", "") ?? null;
   const theme: EditorThemeMode = useAppStore((s) => s.theme);
-  const sessionKey = filesProjectSessionKey(projectRootPath);
   const recentSessionKey = filesSessionKey(
     projectRootPath,
     recentScopeIdForWorkspace(workspace, globalLaneId),
@@ -376,7 +441,6 @@ function FilesWorkbenchOnCopy({
   const [dirtyTabIds, setDirtyTabIds] = useState<Set<string>>(new Set());
   const [dirtyBufferRevision, setDirtyBufferRevision] = useState(0);
   const [reloadTokensByTabId, setReloadTokensByTabId] = useState<Record<string, number>>({});
-  const [error, setError] = useState<string | null>(null);
   const [overlay, setOverlay] = useState<
     | null
     | { kind: "search" }
@@ -459,7 +523,7 @@ function FilesWorkbenchOnCopy({
     workspaceId,
     workspaceIdRef,
     projectCacheKey,
-    initialWorkspaceId,
+    initialWorkspaceId: workspaceId,
     onError: setError,
   });
   const rootPathRef = useRef(rootPath);
@@ -474,8 +538,6 @@ function FilesWorkbenchOnCopy({
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
 
-  const store = useEditorGroupsStore();
-  const groupsState = store.sessions[sessionKey] ?? EMPTY_GROUPS_STATE;
   const applyGroups = useCallback(
     (reducer: Parameters<typeof store.apply>[1]) => store.apply(sessionKey, reducer),
     [store, sessionKey],
@@ -525,10 +587,6 @@ function FilesWorkbenchOnCopy({
     void loadDirectoryPath(dirPath);
   }, [expanded, loadDirectoryPath, toggleDirectory]);
 
-  const allOpenTabs = useMemo(
-    () => Object.values(groupsState.groups).flatMap((g) => g.tabs),
-    [groupsState.groups],
-  );
   const openCount = allOpenTabs.length;
   // Canonical sorted key of watched workspace IDs so tab open/close/pin/reorder
   // within already-watched workspaces never tears down and recreates OS watchers.
@@ -536,13 +594,14 @@ function FilesWorkbenchOnCopy({
     const ids = new Set<string>();
     if (workspaceId) ids.add(workspaceId);
     for (const tab of allOpenTabs) {
-      if (tab.workspaceId) ids.add(tab.workspaceId);
+      if (tab.workspaceId && hasWorkspace(tab.workspaceId)) ids.add(tab.workspaceId);
     }
     return [...ids].sort().join("\0");
-  }, [allOpenTabs, workspaceId]);
+  }, [allOpenTabs, hasWorkspace, workspaceId]);
   const resolveTabContext = useCallback(
     (tab: EditorTab) => {
       const ws = workspaces.find((candidate) => candidate.id === tab.workspaceId);
+      if (!hasWorkspace(tab.workspaceId)) return null;
       const wsRoot = ws?.rootPath ?? projectRootPath;
       return {
         workspaceId: tab.workspaceId,
@@ -552,7 +611,7 @@ function FilesWorkbenchOnCopy({
         pathPin: ws?.kind === "external" ? localProjectBindingForRoot(ws.rootPath, ws.name) : projectBinding,
       };
     },
-    [isRemoteProject, projectBinding, projectRootPath, workspaces],
+    [hasWorkspace, isRemoteProject, projectBinding, projectRootPath, workspaces],
   );
 
   const migratedSessionsRef = useRef<string | null>(null);
@@ -898,48 +957,23 @@ function FilesWorkbenchOnCopy({
   }, [active, dirtyTabIds.size]);
 
   useEffect(() => {
-    // The dirty-buffer map is keyed by ABSOLUTE PATH with no machine in the key,
-    // and the main process reads it to serve agent file reads on THIS machine.
-    // While pinned, these buffers belong to another machine's disk — and one
-    // user's laptop and desktop routinely check the same repo out at the same
-    // absolute path, so publishing them would hand a local agent the remote
-    // machine's unsaved text and let it write that back. Nothing is published
-    // while a pin is active; the tabs stay editable and save over the wire as
-    // normal.
-    if (machinePin) return;
-    // Clearing the pin does not clear the roster in the same commit: `workspaces`
-    // still describes the machine we just left, so `resolveTabContext` would
-    // resolve a remote root — and when both machines check the repo out at the
-    // same absolute path, that root IS the local one. Wait until the roster has
-    // been re-listed for the machine this tab is actually bound to.
-    if (workspacesListedCacheKey !== projectCacheKey) return;
-    const dirtyByWorkspace = new Map<string, Array<{ path: string; content: string }>>();
-    for (const tabId of dirtyTabIds) {
-      const tab = allOpenTabs.find((candidate) => candidate.id === tabId);
-      if (!tab) continue;
-      const content = registryRef.current.getValue(tabId);
-      if (content == null) continue;
-      const ctx = resolveTabContext(tab);
-      const list = dirtyByWorkspace.get(ctx.rootPath) ?? [];
-      list.push({ path: tab.path, content });
-      dirtyByWorkspace.set(ctx.rootPath, list);
-    }
-    for (const [wsRoot, buffers] of dirtyByWorkspace) {
-      replaceDirtyBufferValuesForWorkspace(wsRoot, buffers);
-    }
-    return () => {
-      for (const wsRoot of dirtyByWorkspace.keys()) {
-        clearDirtyBuffersForWorkspace(wsRoot);
+    if (!dirtyTabIds.size) return;
+    // Remote copies can have the same absolute paths as this machine. Wait
+    // for the current roster after unpinning, and never use a project root as
+    // a substitute for a missing folder. Quit protection applies throughout.
+    const buffers: Array<{ rootPath: string; path: string; content: string }> = [];
+    if (!machinePin && !isRemoteProject && workspacesListedCacheKey === projectCacheKey) {
+      for (const tabId of dirtyTabIds) {
+        const tab = allOpenTabs.find((candidate) => candidate.id === tabId);
+        if (!tab) continue;
+        const ws = workspaces.find((candidate) => candidate.id === tab.workspaceId);
+        if (!ws?.rootPath.trim() || (ws.kind === "external") !== isExternalFilesWorkspaceId(tab.workspaceId)) continue;
+        const content = registryRef.current.getValue(tabId);
+        if (content != null) buffers.push({ rootPath: ws.rootPath, path: tab.path, content });
       }
-    };
-  }, [allOpenTabs, dirtyBufferRevision, dirtyTabIds, machinePin, projectCacheKey, resolveTabContext, workspacesListedCacheKey]);
-
-  useEffect(() => {
-    setRemoteDirtyEditorCountForScope(projectCacheKey, machinePin ? dirtyTabIds.size : 0);
-    return () => {
-      setRemoteDirtyEditorCountForScope(projectCacheKey, 0);
-    };
-  }, [dirtyTabIds.size, machinePin, projectCacheKey]);
+    }
+    return registerDirtyEditors(dirtyTabIds.size, buffers);
+  }, [allOpenTabs, dirtyBufferRevision, dirtyTabIds, isRemoteProject, machinePin, projectCacheKey, workspaces, workspacesListedCacheKey]);
 
   /* ---- Workspace resolution ---- */
   const stopWorkspaceRetryRef = useRef<(() => void) | null>(null);
@@ -1021,6 +1055,8 @@ function FilesWorkbenchOnCopy({
     // A file open waits for its own workspace to be selected. Following the
     // selected lane now would move away from it and strand the open.
     if (pendingWorkspaceOpenRef.current) return;
+    if (!laneChanged && !hasWorkspace(selectedWorkspaceId) &&
+        (checkingFolders || allOpenTabsRef.current.some((tab) => tab.workspaceId === selectedWorkspaceId))) return;
     // Likewise, an explicit navigation request with a machine pin is about to
     // resolve against that machine's roster — do not reset the pin back to local.
     if (
@@ -1081,7 +1117,7 @@ function FilesWorkbenchOnCopy({
 
   /* ---- File watching: refresh the tree on disk changes (debounced) ---- */
   useEffect(() => {
-    if (!active || !workspaceId) return;
+    if (!active || !watchedWorkspaceIdsKey) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const queuedParentPaths = new Set<string>();
     let rootRefreshQueued = false;
@@ -1283,10 +1319,15 @@ function FilesWorkbenchOnCopy({
       scheduleFlush();
     });
     const watchedIds = watchedWorkspaceIdsKey ? watchedWorkspaceIdsKey.split("\0") : [];
+    let stopped = false;
     for (const watchedId of watchedIds) {
-      void files.watchChanges({ workspaceId: watchedId, includeIgnored: true }).catch(() => {});
+      void files.watchChanges({ workspaceId: watchedId, includeIgnored: true }).catch(() => {
+        // The context can close between checking a folder and subscribing.
+        if (!stopped && isExternalFilesWorkspaceId(watchedId)) setWorkspacesRefreshToken((n) => n + 1);
+      });
     }
     return () => {
+      stopped = true;
       if (timer) clearTimeout(timer);
       if (fullRefreshTimer) clearTimeout(fullRefreshTimer);
       if (decorationsTimer) clearTimeout(decorationsTimer);
@@ -1393,7 +1434,16 @@ function FilesWorkbenchOnCopy({
     async (absolutePath: string, nonce: string, line?: number) => {
       try {
         const result = await window.ade.files.openExternalPath({ path: absolutePath });
+        if (folderScopeRef.current !== folderScope) return;
         if (result.workspace.kind === "external") {
+          // The explicit open is authoritative even if an older check of
+          // this very same ID is still in flight.
+          setOpenVersion(++openGeneration.current);
+          setVerified((prev) => ({
+            scope: folderScope,
+            checked: prev?.scope === folderScope ? prev.checked : "",
+            folders: mergeExternalWorkspaces([result.workspace], prev?.scope === folderScope ? prev.folders : []),
+          }));
           upsertWorkspace(result.workspace);
         }
         setWorkspaceId(result.workspace.id);
@@ -1405,10 +1455,10 @@ function FilesWorkbenchOnCopy({
           line,
         });
       } catch (err) {
-        setError(formatFilesError(err));
+        if (folderScopeRef.current === folderScope) setError(formatFilesError(err));
       }
     },
-    [upsertWorkspace],
+    [folderScope, upsertWorkspace],
   );
 
   useEffect(() => {
@@ -1628,7 +1678,13 @@ function FilesWorkbenchOnCopy({
   ]);
 
   useEffect(() => {
-    if (!active || !pendingWorkspaceOpen || workspaceId !== pendingWorkspaceOpen.workspaceId) return;
+    if (!active || !pendingWorkspaceOpen) return;
+    if (!checkingFolders && !hasWorkspace(pendingWorkspaceOpen.workspaceId)) {
+      setPendingWorkspaceOpen(null);
+      setError("Reopen this folder from your computer to access its files.");
+      return;
+    }
+    if (workspaceId !== pendingWorkspaceOpen.workspaceId) return;
     if (consumedWorkspaceOpenRef.current === pendingWorkspaceOpen) return;
     consumedWorkspaceOpenRef.current = pendingWorkspaceOpen;
     const pending = pendingWorkspaceOpen;
@@ -1655,7 +1711,7 @@ function FilesWorkbenchOnCopy({
     } else {
       void refreshRoot({ preserveLoadedChildren: false });
     }
-  }, [active, loadDirectoryPath, openFile, pendingWorkspaceOpen, refreshRoot, setExpanded, workspaceId]);
+  }, [active, checkingFolders, hasWorkspace, loadDirectoryPath, openFile, pendingWorkspaceOpen, refreshRoot, setExpanded, workspaceId]);
 
   /* ---- Group/tab handlers ---- */
   const handleCloseTab = useCallback(
@@ -1965,7 +2021,7 @@ function FilesWorkbenchOnCopy({
     [draggingTab, openExternalPathRequest],
   );
 
-  if (!workspaceId) {
+  if (!selectedWorkspaceId && !allOpenTabs.some((tab) => isExternalFilesWorkspaceId(tab.workspaceId))) {
     // Only call it "empty" once the workspace list has actually loaded; while it's
     // still in flight show a quiet loading state on the purple surface (no alarming
     // "No workspace available" flash). Repeat visits skip this entirely via the cache.
@@ -2084,7 +2140,9 @@ function FilesWorkbenchOnCopy({
         </div>
       ) : null}
       <div className="min-h-0 flex-1">
-        <FilesExplorer
+        {!workspaceId ? (
+          <p className="p-3 text-sm">{checkingFolders ? "Checking local folder…" : "Reopen this folder from your computer to access its files."}</p>
+        ) : <FilesExplorer
           flat={treeInSidebar}
           tree={tree}
           rootStatus={rootStatus}
@@ -2139,7 +2197,7 @@ function FilesWorkbenchOnCopy({
           onRenamePath={renamePath}
           onInlineRenameSettled={() => setInlineRename(null)}
           compact={embedded}
-        />
+        />}
       </div>
       {decorationsTruncated ? (
         <div
@@ -2298,7 +2356,7 @@ function FilesWorkbenchOnCopy({
                 files={files}
                 sessionKey={sessionKey}
                 state={groupsState}
-                explorerWorkspaceId={workspaceId}
+                explorerWorkspaceId={selectedWorkspaceId}
                 explorerLaneId={workspace?.laneId ?? null}
                 lanes={lanes}
                 tabScope={tabScope}
@@ -2306,6 +2364,7 @@ function FilesWorkbenchOnCopy({
                   const next = toggleFilesTabScope(projectRootPath);
                   setTabScope(next);
                 }}
+                checkingFolders={checkingFolders}
                 resolveTabContext={resolveTabContext}
                 theme={theme}
                 registry={registryRef.current}
@@ -2334,7 +2393,7 @@ function FilesWorkbenchOnCopy({
       <StatusBar
         activeTab={activeTab}
         activeFullPath={
-          activeTab ? joinDisplayPath(resolveTabContext(activeTab).rootPath, activeTab.path) : null
+          activeTab ? joinDisplayPath(resolveTabContext(activeTab)?.rootPath ?? "", activeTab.path) : null
         }
         branch={branch}
         groupCount={groupsState.groupOrder.length}
@@ -2344,10 +2403,10 @@ function FilesWorkbenchOnCopy({
 
       {treeInSidebar ? <ProjectSidebarSlot active={active}>{treeColumn}</ProjectSidebarSlot> : null}
 
-      {treeMenu ? (
+      {workspaceId && treeMenu ? (
         <ContextMenu x={treeMenu.x} y={treeMenu.y} items={treeMenuItems} onClose={() => setTreeMenu(null)} />
       ) : null}
-      {overlay?.kind === "search" ? (
+      {workspaceId && overlay?.kind === "search" ? (
         <FilesSearchPanel
           workspaceId={workspaceId}
           /* Searching a pinned machine's workspace has to run on that machine —
@@ -2367,7 +2426,7 @@ function FilesWorkbenchOnCopy({
           active={active}
         />
       ) : null}
-      {overlay?.kind === "create" ? (
+      {workspaceId && overlay?.kind === "create" ? (
         <CreatePromptModal
           kind={overlay.create}
           baseDir={overlay.baseDir}

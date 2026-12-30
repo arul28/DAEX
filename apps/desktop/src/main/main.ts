@@ -10142,6 +10142,12 @@ app.whenReady().then(async () => {
   const replaceDormantContext = (projectRoot = ""): void => {
     const previous = dormantContext as AppContext | undefined;
     if (previous) {
+      // Further stopWatching calls reach the replacement, not this service.
+      try {
+        previous.fileService?.dispose();
+      } catch (error) {
+        previous.logger.warn("files.dormant_dispose_failed", { name: error instanceof Error ? error.name : "unknown" });
+      }
       try {
         previous.usageTrackingService?.dispose();
       } catch {
@@ -11447,7 +11453,7 @@ app.whenReady().then(async () => {
       if (nextRoot == null && (activeProjectRoot === previousRoot || activeProjectRoot == null)) {
         setForegroundProject(firstOpenWindowProjectRoot());
       }
-      replaceDormantContext(previousRoot);
+      if (nextRoot == null) replaceDormantContext(previousRoot);
       scheduleProjectContextRebalance();
       return;
     }
