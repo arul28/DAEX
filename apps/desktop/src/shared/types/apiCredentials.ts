@@ -17,6 +17,17 @@ export type ProviderKeyTestResult =
   | { ok: true; kind: "ok"; keyVersion: string }
   | { ok: false; kind: "invalid" | "quota" | "network" | "error"; message: string; keyVersion?: string };
 
+/**
+ * What `?connect=` on Settings › Providers › API keys opens: the OpenCode
+ * Console editor, or the Add sheet of an agent's own key.
+ */
+export type ApiKeyConnectTarget = "opencode" | Exclude<NativeKeyProvider, "copilot">;
+const API_KEY_CONNECT_TARGETS: readonly ApiKeyConnectTarget[] = ["opencode", "anthropic", "openai", "antigravity-gemini"];
+
+export function parseApiKeyConnectTarget(value: string | null | undefined): ApiKeyConnectTarget | null {
+  return API_KEY_CONNECT_TARGETS.find((target) => target === value) ?? null;
+}
+
 export function nativeKeyProvider(provider: string): NativeKeyProvider | null {
   if (provider === "claude") return "anthropic";
   if (provider === "codex") return "openai";

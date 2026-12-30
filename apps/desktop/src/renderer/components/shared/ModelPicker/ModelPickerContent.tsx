@@ -106,8 +106,11 @@ import {
   type ModelPickerConnections,
   type PickerActiveConnection,
   type PickerBlock,
+  type PickerBlockKind,
   type PickerConnection,
   type PickerSource,
+  ADD_API_KEY_LABEL,
+  apiKeyFixTarget,
   OPENCODE_DAEX_FREE_TAB,
   OPENCODE_ZEN_FREE_TAB,
   withConsoleInventory,
@@ -115,6 +118,8 @@ import {
   orderOpenCodeTabs,
 } from "./pickerConnections";
 import { freeModelEntry, freeModelSourceLabel, isFreeModel } from "../../../../shared/freeModels";
+import type { ConnectionHarness, ConnectionId } from "../../../../shared/connectionPreferences";
+import { DAEX_CLOUD_WHERE_KEY } from "../../../../shared/whereScope";
 import { isOpenCodeApiConnectionProviderId, openCodeConsoleModelSource } from "../../../../shared/apiConnections";
 import {
   ADE_FREE_MODEL_MAKER_LABELS,
@@ -1936,6 +1941,22 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   const keyReplaced = (key: PickerConnection) => Boolean(activeConnection
     && activeConnection.harness === key.harness && activeConnection.id === key.id
     && activeConnection.keyVersion && key.keyVersion && activeConnection.keyVersion !== key.keyVersion);
+  // The picker closes first. A key opens its own sheet on the API keys page,
+  // for every computer; anything else opens the provider's Settings card.
+  const openFix = (harness: ConnectionHarness, source: string, kind: PickerBlockKind, id?: ConnectionId) => {
+    onRequestClose();
+    if (connections?.onFix) {
+      connections.onFix({ harness, source, kind, ...(id ? { id } : {}) });
+      return;
+    }
+    const connect = apiKeyFixTarget(harness, source, kind, id);
+    if (connect) {
+      navigateToAppTarget({
+        kind: "settings", entryId: "agents.api-connections", connect,
+        ...(connections?.machineKey === DAEX_CLOUD_WHERE_KEY ? { connectFor: "cloud" as const } : {}),
+      });
+    } else openSettingsLink(connectionSettingsEntry(harness), { pin: runtimePin });
+  };
   // Inspect the selected key on each tab. A different working key in
   // the same tab's menu cannot make its blocked selection usable.
   const noticeAlternative = (() => {
@@ -1947,22 +1968,33 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       if (!tab.hasAvailable || tab.blocked || !key?.keyVersion || key.blocked || key.kind === "account" || keyReplaced(key)) return false;
       return tab.models.some(model => !pickerRowBlock(model, harnessLaunchMode) && isAvailableForUse(model));
     });
-    const native = connectionNotice.block.kind === "mode"
-      ? keys.find(tab => tab.source?.kind === "key")
-      : undefined;
-    const tab = ready ?? native;
-    if (!tab) return null;
+    if (!ready) return null;
     return {
-      label: tab.label,
-      checkLabel: !ready && native?.source ? `Check ${native.source.label.replace(/ API$/, "")} key` : null,
+      label: ready.label,
       onShow: () => {
-        setActiveProviderTabKey(tab.key);
+        setActiveProviderTabKey(ready.key);
         focusSearch();
       },
     };
   })();
-  const checkKey = noticeAlternative?.checkLabel
-    ? { label: noticeAlternative.checkLabel, onClick: noticeAlternative.onShow } : null;
+  // A plan that can't chat here, and the agent's own key can't step in yet:
+  // the one thing that key needs (add it, check it, allow it here, turn it on).
+  const keyAction = (() => {
+    if (!pageView || shownSource?.kind !== "account" || connectionNotice?.block.kind !== "mode"
+      || noticeAlternative || choosingCli || connections?.loading || connections?.error) return null;
+    const { harness } = pageView;
+    const native = providerTabs.find(tab => tab.source?.kind === "key");
+    const block = native ? native.connection?.blocked ?? native.source?.blocked ?? null : null;
+    if (native?.source && block?.actionLabel && block.kind !== "checking") {
+      const source = native.source.id;
+      return { label: block.actionLabel, onClick: () => openFix(harness, source, block.kind, native.connection?.id) };
+    }
+    if (!native && pageView.addKey) {
+      const { provider } = pageView.addKey;
+      return { label: ADD_API_KEY_LABEL, onClick: () => openFix(harness, provider, "missing") };
+    }
+    return null;
+  })();
   // Search and Recents mix accounts. Re-read the exact row after a refresh
   // instead of offering the account selected on the underlying provider tab.
   const cliResult = (() => {
@@ -2000,12 +2032,10 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     ? () => {
         const { block, harness, source, connection } = connectionNotice;
         if (!harness || !source) return;
-        onRequestClose();
-        if (connections?.onFix) connections.onFix({ harness, source, kind: block.kind, ...(connection ? { id: connection.id } : {}) });
-        else if (connection?.needsSignIn && onOpenSignIn) onOpenSignIn(connectionHarnessFamily(harness));
-        else if (harness === "opencode" && !connection && block.kind === "missing" && (source === "opencode" || source === "opencode-go")) {
-          navigateToAppTarget({ kind: "settings", entryId: "agents.api-connections", connect: "opencode" });
-        } else openSettingsLink(connectionSettingsEntry(harness), { pin: runtimePin });
+        if (connection?.needsSignIn && onOpenSignIn && !connections?.onFix) {
+          onRequestClose();
+          onOpenSignIn(connectionHarnessFamily(harness));
+        } else openFix(harness, source, block.kind, connection?.id);
       }
     : undefined;
   // The key this chat uses (or the one selected in this open picker) was replaced.
@@ -2234,9 +2264,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
               }}
             />
           ) : null}
-          {/* The standard alternative says “Show …”. A key that needs
-              attention gets a separate check action alongside the CLI. */}
-          {checkKey && cliNotice && fixConnection ? (
+          {/* A ready key says “Use …”. A key that is missing or needs
+              attention gets its own action alongside the CLI. */}
+          {keyAction && cliNotice && fixConnection ? (
             <div role="status" data-model-picker-block="mode" className="mx-2.5 mb-2 shrink-0">
               <Banner
                 layout="inline"
@@ -2246,17 +2276,17 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                   report: false,
                   icon: <TerminalWindow size={14} aria-hidden />,
                   title: cliNotice.reason,
-                  actions: [checkKey, { label: cliNotice.actionLabel, onClick: fixConnection }],
+                  actions: [keyAction, { label: cliNotice.actionLabel, onClick: fixConnection }],
                 }}
               />
             </div>
           ) : connectionNotice ? (
             <ConnectionBlockNotice
-              block={checkKey
-                ? { ...connectionNotice.block, actionLabel: checkKey.label }
+              block={keyAction
+                ? { ...connectionNotice.block, actionLabel: keyAction.label }
                 : cliNotice ?? connectionNotice.block}
-              {...(checkKey ? { onFix: checkKey.onClick } : fixConnection ? { onFix: fixConnection } : {})}
-              alternative={checkKey ? null : noticeAlternative}
+              {...(keyAction ? { onFix: keyAction.onClick } : fixConnection ? { onFix: fixConnection } : {})}
+              alternative={keyAction ? null : noticeAlternative}
             />
           ) : null}
 

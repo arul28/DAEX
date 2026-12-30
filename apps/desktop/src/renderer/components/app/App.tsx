@@ -397,6 +397,7 @@ import type {
   ProjectFindForRepoResult,
   ProjectInfo,
 } from "../../../shared/types";
+import { parseApiKeyConnectTarget } from "../../../shared/types/apiCredentials";
 import { BRAND } from "../../../shared/brand";
 
 // Use path-based routes on http(s) (Vite in Chrome, Cursor Simple Browser, etc.).
@@ -2664,7 +2665,11 @@ function AppNavigationBridge() {
       // `ade://invite/<CODE>`: Settings › Account reads `invite` and fills its code box.
       const inviteCode = target.inviteCode?.trim();
       if (inviteCode) params.set("invite", inviteCode);
-      if (target.entryId === "agents.api-connections" && target.connect === "opencode") params.set("connect", target.connect);
+      const connect = target.entryId === "agents.api-connections" ? parseApiKeyConnectTarget(target.connect) : null;
+      if (connect) {
+        params.set("connect", connect);
+        if (target.connectFor === "cloud") params.set("for", "cloud");
+      }
       // A kept ADE Cloud lane: Settings › ADE Cloud opens its row.
       const cloudLaneId = target.cloudLaneId?.trim();
       if (cloudLaneId) params.set("lane", cloudLaneId);

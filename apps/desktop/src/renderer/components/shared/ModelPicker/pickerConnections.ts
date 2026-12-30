@@ -20,7 +20,7 @@ import {
 import { connectionSourceId, connectionSourceLabel, directConnectionReason } from "../../../../shared/connectionCompatibility";
 import { encodeConnectionRoute } from "../../../../shared/connectionRoute";
 import { sameNativeKey, type NativeKeySource } from "../../../../shared/nativeKeyLink";
-import type { NativeKeyProvider } from "../../../../shared/types/apiCredentials";
+import type { ApiKeyConnectTarget, NativeKeyProvider } from "../../../../shared/types/apiCredentials";
 import { DEFAULT_API_CREDENTIAL_ID, nativeKeyProvider } from "../../../../shared/types/apiCredentials";
 import { DAEX_CLOUD_WHERE_KEY, whereAllowsMachine } from "../../../../shared/whereScope";
 
@@ -87,6 +87,8 @@ export type PickerHarness = {
   preferred?: Readonly<Record<string, ConnectionSelection>>;
   /** OpenCode only: the paid plans with no Console key. A new chat there needs one, so their models are held. */
   missingPlans?: readonly PickerSource[];
+  /** The agent's own API key, when the account has none. Its tab is left out unless a choice still names it. */
+  addKey?: { provider: Exclude<NativeKeyProvider, "copilot">; label: string };
 };
 
 /** One OpenCode Console key can pay for either plan. They bill apart, so they never share a tab. */
@@ -221,7 +223,7 @@ const HARNESS_LABELS: Record<ConnectionHarness, string> = {
 
 type NativeSource = {
   account: { id: string; label: string; plan: string } | null;
-  key: { id: NativeKeyProvider; label: string } | null;
+  key: { id: Exclude<NativeKeyProvider, "copilot">; label: string } | null;
 };
 
 /** OpenCode's own sign-ins, Zen and Go keep their catalog tabs, so they have no entry here. */
@@ -253,6 +255,17 @@ export function connectionHarnessLabel(harness: ConnectionHarness): string {
   return HARNESS_LABELS[harness];
 }
 
+/**
+ * The API keys sheet that fixes a block: the OpenCode Console key, or the
+ * agent's own key. Null: the provider's Settings card (on/off lives there).
+ */
+export function apiKeyFixTarget(harness: ConnectionHarness, source: string, kind: PickerBlockKind, id?: ConnectionId): ApiKeyConnectTarget | null {
+  if (kind === "off") return null;
+  if (harness === "opencode") return !id && kind === "missing" && (source === "opencode" || source === "opencode-go") ? "opencode" : null;
+  const key = NATIVE_SOURCES[harness].key;
+  return key && source === key.id && (!id || id === `key:${key.id}:${DEFAULT_API_CREDENTIAL_ID}`) ? key.id : null;
+}
+
 /** The Settings card where the person can fix a block. */
 export function connectionSettingsEntry(harness: ConnectionHarness): string {
   return `agents.provider.${harness}`;
@@ -273,22 +286,30 @@ function accountBlock(harness: ConnectionHarness, cloud: boolean, mode: "chat" |
   return null;
 }
 
+export const ADD_API_KEY_LABEL = "Add API key";
+
+/** "Anthropic API" → "Anthropic": how a button names the provider of a key. */
+function keyProviderName(label: string): string {
+  return label.replace(/ API$/, "");
+}
+
 function keyBlock(key: PickerNativeKey | undefined, label: string, cloud: boolean): PickerBlock | null {
   const here = cloud ? `on ${BRAND.CLOUD_NAME}` : "on this computer";
+  const check = `Check ${keyProviderName(label)} key`;
   switch (key?.status) {
     case "saved":
     case "manual":
       return key.keyVersion ? null : {
         kind: "unsupported",
-        reason: `This computer can’t confirm the version of this ${label} key. Update DAEX and save the key again.`,
-        actionLabel: "Open settings",
+        reason: `This computer can’t confirm the version of this ${label} key. Update ${BRAND.NAME} and save the key again.`,
+        actionLabel: check,
       };
     case "rejected":
-      return { kind: "rejected", reason: `${label} key rejected.`, actionLabel: "Check key" };
+      return { kind: "rejected", reason: `${label} key rejected.`, actionLabel: check };
     case "elsewhere":
-      return { kind: "machine", reason: `This ${label} key isn’t available ${here}.`, actionLabel: "Open settings" };
+      return { kind: "machine", reason: `This ${label} key isn’t available ${here}.`, actionLabel: cloud ? `Allow on ${BRAND.CLOUD_NAME}` : "Allow on this computer" };
     case "absent":
-      return { kind: "missing", reason: `No ${label} key is saved.`, actionLabel: "Add key" };
+      return { kind: "missing", reason: `No ${label} key is saved.`, actionLabel: ADD_API_KEY_LABEL };
     case "unknown":
       return { kind: "checking", reason: `Couldn’t check the ${label} key.`, actionLabel: "Open settings" };
     default:
@@ -511,7 +532,10 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
       };
     };
     const preferred: Record<string, ConnectionSelection> = {};
-    const listed = sources.map((source): PickerSource => {
+    // The account read says there is no key. Not an unread one: that stays as "Checking…".
+    const addKey = native.key && !waiting && !input.loading && !input.error
+      && nativeKeys[native.key.id]?.status === "absent" ? native.key : null;
+    const listed = sources.flatMap((source): PickerSource[] => {
       const matchSource = (choice: ConnectionSelection | null | undefined) =>
         choice && choice.source === source.id && (source.kind === "account") === choice.id.startsWith("account:") ? choice : undefined;
       const saved = matchSource(preferredConnection(preferences, target, source.id));
@@ -527,9 +551,13 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
       const others = source.connections.filter((entry) =>
         entry.kind !== "key" || entry.blocked?.kind !== "missing" || pinnedIds.has(entry.id));
       const kept = others.length > 0 ? others : source.connections;
+      // No key and no choice names it: an empty tab says nothing that "Add API key" doesn't.
+      // A key a chat, the default or a saved choice still names keeps its tab and its reason.
+      if (addKey && source.kind === "key" && source.id === addKey.id
+        && kept.every((entry) => entry.kind === "key" && !pinnedIds.has(entry.id))) return [];
       if (saved ?? pinnedDefault) preferred[source.id] = (saved ?? pinnedDefault)!;
       const unread = waiting || input.loading || input.error || (source.kind === "account" && !accounts[harness]);
-      if (unread || pinnedIds.size === 0) return { ...source, connections: kept };
+      if (unread || pinnedIds.size === 0) return [{ ...source, connections: kept }];
       // A saved, default, or active choice is gone. Show that, so the tab does not open on another payer without a word.
       const missing: PickerConnection[] = [];
       for (const id of pinnedIds) {
@@ -537,7 +565,7 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
           missing.push(removedEntry(id, source.id, source.label, source.kind, source.blocked));
         }
       }
-      return missing.length > 0 ? { ...source, connections: [...kept, ...missing] } : { ...source, connections: kept };
+      return [missing.length > 0 ? { ...source, connections: [...kept, ...missing] } : { ...source, connections: kept }];
     });
     const consolePlanIds = new Set<string>(CONSOLE_PLANS);
     for (const pinned of [activeForHarness, defaultSelection]) {
@@ -574,13 +602,14 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
             ? { kind: "checking", reason: "Checking your saved keys…" }
             : input.error
               ? { kind: "checking", reason: "Couldn’t check your saved keys.", actionLabel: "Open settings" }
-              : { kind: "missing", reason: `New chats on ${label} need an OpenCode Console key. Add one in Settings.`, actionLabel: "Add key" }),
+              : { kind: "missing", reason: `New chats on ${label} need an OpenCode Console key.`, actionLabel: ADD_API_KEY_LABEL }),
         };
       })
       : [];
     harnesses[harness] = {
       harness, sources: listed, preferred, ...(defaultSelection ? { defaultSelection } : {}),
       ...(missingPlans.length > 0 ? { missingPlans } : {}),
+      ...(addKey ? { addKey: { provider: addKey.id, label: addKey.label } } : {}),
     };
   }
 

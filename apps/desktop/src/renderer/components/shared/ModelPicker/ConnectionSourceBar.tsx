@@ -120,7 +120,7 @@ export function ConnectionBlockNotice({
   alternative?: { label: string; onShow: () => void } | null;
 }) {
   const actions = [
-    ...(alternative ? [{ label: `Show ${alternative.label}`, onClick: alternative.onShow }] : []),
+    ...(alternative ? [{ label: `Use ${alternative.label}`, onClick: alternative.onShow }] : []),
     ...(block.actionLabel && onFix ? [{ label: block.actionLabel, onClick: onFix }] : []),
   ];
   return (

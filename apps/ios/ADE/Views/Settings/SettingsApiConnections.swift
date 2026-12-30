@@ -7,6 +7,10 @@ struct SettingsApiKeysPage: View {
   /// A live computer that can read the Claude Code, Codex and Antigravity keys.
   var keyHost: ProviderAccountsHost?
   var preset: SettingsApiProvider? = nil
+  /// Opens the Add (or Manage) sheet of an agent's own key once its keys are read.
+  var nativePreset: NativeApiKeyProvider? = nil
+  /// The key is for a DAEX Cloud chat: its sheet is about Cloud. The Cloud chats switch stays off.
+  var forCloud = false
   @ObservedObject private var account = AccountService.shared
   @State private var toast: ADEToastMessage?
 
@@ -15,7 +19,7 @@ struct SettingsApiKeysPage: View {
       Group {
         SettingsApiConnectionsCard(syncService: syncService, preset: preset, onToast: { toast = $0 })
         if account.identity != nil {
-          SettingsNativeApiKeysCard(syncService: syncService, host: keyHost, onToast: { toast = $0 })
+          SettingsNativeApiKeysCard(syncService: syncService, host: keyHost, preset: nativePreset, forCloud: forCloud, onToast: { toast = $0 })
         }
       }
       .id(account.identity?.userId)
@@ -540,10 +544,13 @@ private struct SettingsNativeApiKeysCard: View {
 
   let syncService: SyncService
   let host: ProviderAccountsHost?
+  var preset: NativeApiKeyProvider? = nil
+  var forCloud = false
   let onToast: (ADEToastMessage) -> Void
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   @StateObject private var keys = AccountProviderKeysStore()
   @State private var editing: Editing?
+  @State private var openedPreset = false
 
   private var hostToken: String {
     guard let host else { return "none" }
@@ -575,12 +582,16 @@ private struct SettingsNativeApiKeysCard: View {
         )
       }
     }
-    .task(id: hostToken) { await keys.load(using: host) }
+    .task(id: hostToken) {
+      await keys.load(using: host)
+      openPreset()
+    }
     .sheet(item: $editing) { edit in
       if let host {
         AccountProviderApiKeySheet(
           provider: edit.provider,
           host: host,
+          place: forCloud ? .init(name: Brand.cloudName, scopeKey: IntegrationWhereScope.cloudKey, isCloud: true) : .init(),
           machineOptions: integrationMachineOptions(account: AccountService.shared, syncService: syncService),
           store: keys,
           existing: edit.existing,
@@ -588,6 +599,19 @@ private struct SettingsNativeApiKeysCard: View {
           onRemoved: { onToast(ADEToastMessage(text: "API key removed")) }
         )
       }
+    }
+  }
+
+  /// Once: closing the sheet or reading the keys again must not reopen it.
+  /// A key that is there but can't be read is never offered as "Add".
+  private func openPreset() {
+    guard let preset, !openedPreset, editing == nil, let host, keys.loaded, !keys.unsupported,
+          keys.keys[preset]?.settingsIssue == nil else { return }
+    openedPreset = true
+    if keys.summary(for: preset)?.keyInUse(isCloud: true) != nil {
+      editing = Editing(provider: preset, existing: keys.summary(for: preset))
+    } else if keys.canAddKey(preset, using: host), host.canChangeProviderAccounts {
+      editing = Editing(provider: preset, existing: nil)
     }
   }
 

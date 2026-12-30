@@ -13960,6 +13960,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     // a stub that always returned the same two entries would make every one of
     // those interactions look broken in the Vite-only preview.
     apiCredentials: {
+      listAccount: async () => [],
       list: async (args?: ApiCredentialListArgs) =>
         mockApiCredentials.filter((row) => !args?.provider || row.provider === args.provider),
       get: async (args: ApiCredentialGetArgs) =>

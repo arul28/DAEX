@@ -270,6 +270,8 @@ struct WorkPayerBlock: Hashable {
   /// True when the action retries reading account machine metadata (`keptSeparate`) in place.
   var retriesMachineMetadata = false
 
+  static let addApiKey = "Add API key"
+
   /// The short form, for a row. The reason stands above the list.
   var note: String {
     switch kind {
@@ -374,6 +376,8 @@ struct WorkPayerHarness {
   /// What new chats start with here, if the person saved one in Settings.
   let defaultSelection: ConnectionSelection?
   let preferred: [String: ConnectionSelection]
+  /// The harness's own API key, when the account has none. Its tab is left out unless a choice still names it.
+  var addKey: NativeApiKeyProvider? = nil
 
   func source(_ id: String?) -> WorkPayerSource? { sources.first { $0.id == id } }
 
@@ -590,6 +594,8 @@ final class WorkPayerModel: ObservableObject {
   @Published private var accountsRead = false
   @Published private var openCodeLogins: [OpenCodeLogin] = []
   @Published private(set) var openCodeReadFailed = false
+  /// The computer the last read used. The API keys page reads the agents' own keys through it.
+  private(set) var keyHost: ProviderAccountsHost?
 
   private let localKeys = AccountProviderKeysStore()
   private let saved = ApiConnectionsStore.shared
@@ -656,6 +662,7 @@ final class WorkPayerModel: ObservableObject {
     }
     openCodeLogins = []
     openCodeReadFailed = next.signedIn && !next.isCloud
+    keyHost = host
     let owner = AccountService.shared.identity?.userId
     place = next
     generation &+= 1
@@ -867,29 +874,32 @@ final class WorkPayerModel: ObservableObject {
     }
 
     // The harness's own API key: one saved key, billed apart from a plan.
+    var addKey: NativeApiKeyProvider?
     if let (provider, label) = harness.nativeKey {
       var option = WorkPayerOption(harness: harness, kind: .key, selection: .key(provider, keyVersion: nil),
                                    sourceLabel: label, label: "\(label) key")
+      let check = "Check \(label.replacingOccurrences(of: " API", with: "")) key"
       switch nativeKey(provider, in: place) {
       case .checking:
         option.block = WorkPayerBlock(kind: .checking, reason: "Checking for a saved \(label) key…")
       case .failed(let reason):
         option.block = WorkPayerBlock(kind: .checking, reason: reason, actionLabel: "Open settings")
       case .absent:
-        option.block = WorkPayerBlock(
-          kind: .missing,
-          reason: place.isCloud ? "No \(label) key is available \(place.here)." : "No \(label) key is saved.",
-          actionLabel: place.isCloud ? "Open settings" : "Add key"
-        )
+        if waiting == nil { addKey = provider }
+        option.block = WorkPayerBlock(kind: .missing, reason: "No \(label) key is saved.", actionLabel: WorkPayerBlock.addApiKey)
       case .elsewhere:
-        option.block = WorkPayerBlock(kind: .machine, reason: "This \(label) key isn’t available \(place.here).", actionLabel: "Open settings")
+        option.block = WorkPayerBlock(
+          kind: .machine,
+          reason: "This \(label) key isn’t available \(place.here).",
+          actionLabel: place.isCloud ? "Allow on \(Brand.cloudName)" : "Allow on this computer"
+        )
       case .rejected:
-        option.block = WorkPayerBlock(kind: .rejected, reason: "The provider rejected this \(label) key. Check or replace it.", actionLabel: "Check key")
+        option.block = WorkPayerBlock(kind: .rejected, reason: "The provider rejected this \(label) key. Check or replace it.", actionLabel: check)
       case .unversioned:
         option.block = WorkPayerBlock(
           kind: .unsupported,
           reason: "\(place.isCloud ? Brand.cloudName : place.name) can’t confirm the version of this \(label) key. Update \(Brand.name) there and save the key again.",
-          actionLabel: "Open settings"
+          actionLabel: check
         )
       case .saved(let selection, let name, let tail, let manual):
         option = WorkPayerOption(
@@ -949,6 +959,7 @@ final class WorkPayerModel: ObservableObject {
     case .antigravity, .copilot: false
     }
     var preferred: [String: ConnectionSelection] = [:]
+    var unneeded: Set<String> = []
     for at in sources.indices {
       let source = sources[at]
       let savedChoice = preferences.preferred(target, source: source.id)
@@ -965,6 +976,13 @@ final class WorkPayerModel: ObservableObject {
       // Otherwise another key on its tab could appear selected.
       let others = source.options.filter { $0.block?.kind != .missing || keepIds.contains($0.selection.id) }
       if !others.isEmpty { sources[at].options = others }
+      // No key and no choice names it: "Add API key" says what an empty tab would.
+      // A key a chat, the default or a saved choice still names keeps its tab and its reason.
+      if source.kind == .key, source.id == addKey?.rawValue, keepIds.isEmpty,
+         sources[at].options.allSatisfy({ $0.kind == .key }) {
+        unneeded.insert(source.id)
+        continue
+      }
       let unread = waiting != nil || reading || (source.kind == .account && accountsUnread)
       guard !unread else { continue }
       for choice in [activeChoice, savedChoice, defaultForSource].compactMap({ $0 })
@@ -981,6 +999,7 @@ final class WorkPayerModel: ObservableObject {
         ))
       }
     }
+    sources.removeAll { $0.kind == .key && unneeded.contains($0.id) }
     if waiting == nil, !reading {
       let existingSourceIds = Set(sources.map(\.id))
       for choice in [active, defaultChoice].compactMap({ $0 })
@@ -1011,9 +1030,21 @@ final class WorkPayerModel: ObservableObject {
         }
       }
     }
+    // Desktop `missingPlans`: a paid OpenCode plan with no Console key still
+    // has a tab, so the person can add the key instead of finding nothing.
+    if harness == .opencode {
+      for (id, label) in [("opencode", "Zen pay-as-you-go"), ("opencode-go", "Go")]
+      where !sources.contains(where: { $0.id == id }) {
+        let block = waiting ?? (savedLoading
+          ? WorkPayerBlock(kind: .checking, reason: "Checking your saved keys…")
+          : savedFailure.map { WorkPayerBlock(kind: .checking, reason: $0, actionLabel: "Open settings") }
+            ?? WorkPayerBlock(kind: .missing, reason: "New chats on \(label) need an OpenCode Console key.", actionLabel: WorkPayerBlock.addApiKey))
+        sources.append(WorkPayerSource(id: id, label: label, kind: .api, options: [], block: block))
+      }
+    }
     return WorkPayerHarness(
       harness: harness, sources: sources, defaultSelection: defaultChoice,
-      preferred: preferred
+      preferred: preferred, addKey: addKey
     )
   }
 

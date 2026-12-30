@@ -7,6 +7,7 @@ import type { AppPackageChannel } from "../packageChannel";
 import type { FolderPresence } from "../projectFolderState";
 import type { ProjectStarterTemplate } from "../projectStarterTemplate";
 import type { UpdateTrack } from "../updateTrack";
+import type { ApiKeyConnectTarget } from "./apiCredentials";
 import type { AttentionItem } from "./attention";
 import type { ExternalSessionProvider } from "./externalSessions";
 import type {
@@ -931,7 +932,9 @@ export type AppNavigationTarget =
       /** The account project (`ap_…`) to open on Your projects. */
       settingsProjectId?: string | null;
       /** Open the account key editor for this provider, without selecting a key. */
-      connect?: "opencode";
+      connect?: ApiKeyConnectTarget;
+      /** The key is for a DAEX Cloud chat: its sheet shows the Cloud chats switch (off). */
+      connectFor?: "cloud";
       /**
        * An ADE Cloud invite code to fill in Settings › Account's code box
        * (`ade://invite/<CODE>`). The page gets it as `?invite=<CODE>`.

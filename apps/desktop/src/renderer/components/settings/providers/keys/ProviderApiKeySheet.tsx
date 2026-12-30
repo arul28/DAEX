@@ -199,8 +199,10 @@ function CloudKeyReplacement({ keys, replacementId, access, sameTarget, onClose,
   );
 }
 
-function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, onSaved, onRepaired, onDeleted, onClose, onCustomEndpoint }: {
+function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, showCloudChats = false, onSaved, onRepaired, onDeleted, onClose, onCustomEndpoint }: {
   keys: ProviderKeyState;
+  /** Opened for a DAEX Cloud chat: the Cloud chats switch shows on a computer too. It still starts off. */
+  showCloudChats?: boolean;
   /** Whether the account and the computer are still the ones of this render. */
   sameTarget: () => boolean;
   /** The place in a sentence: "this computer", a computer's name, DAEX Cloud. */
@@ -264,6 +266,8 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
       : existing && existing.where === null && !replacing ? `Replace the ${word} to change this.` : null;
   const automaticChanged = !automaticLocked && existing !== null && automatic !== existing.useWhenSignedOut;
   const onCloudPage = place.kind !== "computer";
+  const cloudSection = onCloudPage || showCloudChats;
+  const keptSeparate = scopes.machines.filter((entry) => entry.keptSeparate && entry.key !== place.whereKey).length;
   const reachesCloud = keys.cloudOnly || (keys.sharing && whereReachesCloud(where));
   const reachesComputers = where.mode !== "only" || where.machines.some((entry) => entry !== DAEX_CLOUD_WHERE_KEY);
   const rejectedKey = !replacing && Boolean(saved?.rejectedAt);
@@ -452,7 +456,7 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
                   ? `${BRAND.CLOUD_NAME} doesn't get it. Add it to the list to use the ${word} there.`
                   : where.mode === "only" ? `New personal computers won't get this ${word}.` : `New personal computers get this ${word} too.`}
               </span>
-              {!onCloudPage && reachesCloud ? (
+              {!cloudSection && reachesCloud ? (
                 <span className="ade-sif-hint">
                   {forCloudChats
                     ? `New Cloud chats start on this ${word}. Change that on this provider's ${BRAND.CLOUD_NAME} tab.`
@@ -468,16 +472,19 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
             <p className="ade-sif-hint">
               {checkingComputers ? "Checking your computers…"
                 : where.mode === "only" ? `You keep ${placeName} separate, so the key is saved for it alone.`
-                  : `Works on all your computers and ${BRAND.CLOUD_NAME}, also on new ones. ${onCloudPage ? "" : forCloudChats
+                  : `Works on all your computers and ${BRAND.CLOUD_NAME}, also on new ones. ${cloudSection ? "" : forCloudChats
                     ? `New Cloud chats start on it. Change that on this provider's ${BRAND.CLOUD_NAME} tab.`
                     : "New Cloud chats don't start on it."}`}
+              {where.mode === "everywhere" && keptSeparate > 0
+                ? ` ${keptSeparate === 1 ? "The computer you keep separate doesn't" : `The ${keptSeparate} computers you keep separate don't`} get it.`
+                : ""}
             </p>
           )
         ) : (
           <p className="ade-sif-hint">Saved on {placeName} only. To use it on more computers, sign in to {BRAND.NAME} there and install the latest version.</p>
         )}
 
-        {onCloudPage ? (
+        {cloudSection ? (
           <section className="ade-pv-keysheet-cloud" data-on={useForCloudChats || undefined}>
             <div className="ade-pv-keysheet-auto" data-blocked={cloudChatsLocked ? "true" : undefined}>
               <CloudLogo size={14} />
@@ -553,6 +560,8 @@ export type ProviderApiKeySheetProps = {
   defaultWhere?: WhereScope;
   /** The saved key as the caller last read it. The sheet reads it again and opens on what it finds. */
   existing?: AccountProviderKeySummary | null;
+  /** Opened for a DAEX Cloud chat: show the "Use this key for new Cloud chats" switch, off until the person turns it on. */
+  showCloudChats?: boolean;
   /**
    * After an add, a replace or a change: the key as the host saved it. The
    * person may have picked other computers, or turned off automatic use, so
@@ -575,7 +584,7 @@ export function ProviderApiKeySheet({ open, ...props }: ProviderApiKeySheetProps
   return open ? <OpenSheet key={target} {...props} sameTarget={sameTarget} /> : null;
 }
 
-function OpenSheet({ provider, pin = null, defaultWhere, existing = null, sameTarget, onSaved, onRepaired, onDeleted, onClose }: Omit<ProviderApiKeySheetProps, "open"> & { sameTarget: () => boolean }) {
+function OpenSheet({ provider, pin = null, defaultWhere, existing = null, showCloudChats, sameTarget, onSaved, onRepaired, onDeleted, onClose }: Omit<ProviderApiKeySheetProps, "open"> & { sameTarget: () => boolean }) {
   const scope = useSettingsMachineScope();
   const pagePlace = useKeyPlace();
   const samePin = (scope.pin?.key ?? null) === (pin?.key ?? null);
@@ -612,7 +621,7 @@ function OpenSheet({ provider, pin = null, defaultWhere, existing = null, sameTa
   const placeName = wholeCloud ? BRAND.CLOUD_NAME
     : samePin && !(scope.isThisMachine && isWebClientMode()) ? signInMachineWords(scope.isThisMachine, scope.machineName)
       : remote ? remote.runtimeName || remote.displayName : isWebClientMode() ? "the connected computer" : "this computer";
-  return <ApiKeySheetView keys={keys} placeName={placeName} sameTarget={sameTarget} onSaved={onSaved} onRepaired={onRepaired} onDeleted={onDeleted} onClose={onClose} />;
+  return <ApiKeySheetView keys={keys} placeName={placeName} sameTarget={sameTarget} showCloudChats={showCloudChats} onSaved={onSaved} onRepaired={onRepaired} onDeleted={onDeleted} onClose={onClose} />;
 }
 
 /** Another computer can take seconds to answer. A quick answer shows nothing in between. */

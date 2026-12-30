@@ -282,8 +282,16 @@ function mockCloudLaunches() {
   };
   const key = (id: "antigravity" | "cursor" | "openrouter" | "qwen", label: string, providers: string[], keyName: string, keyUrl: string | null = null): CloudAccountSignIns["signIns"][number] =>
     ({ id, label, providers, method: "key", keyName, keyUrl, saved: false, savedAt: null });
+  // Claude and Codex keys are read from this list. Without the consent fields
+  // the picker treats the key as unread, not as missing.
+  const agentKey = (id: "claude" | "codex", label: string, keyName: string): CloudAccountSignIns["signIns"][number] => ({
+    id, label, providers: [id], method: "key", keyName, keyUrl: null, saved: false, savedAt: null,
+    rejectedAt: null, eligibleForExplicitUse: false, eligibleForAutomaticUse: false, useForCloudChats: false,
+  });
   let signIns: CloudAccountSignIns = {
     signIns: [
+      agentKey("claude", "Claude", "Anthropic API key"),
+      agentKey("codex", "Codex", "OpenAI API key"),
       key("antigravity", "Antigravity", ["antigravity"], "Gemini API key", "https://aistudio.google.com/apikey"),
       key("cursor", "Cursor", ["cursor"], "Cursor API key"),
       { ...key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key"), saved: params.has("mockOpenRouter") },

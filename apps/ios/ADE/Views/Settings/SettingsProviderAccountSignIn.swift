@@ -310,6 +310,13 @@ struct AccountProviderApiKeySheet: View {
 
   private var isManaging: Bool { existing != nil }
 
+  /// "Every computer" never reaches one that is kept separate. Says so, after a space.
+  private var keptSeparateNote: String {
+    let count = machineOptions.filter { $0.keptSeparate && $0.key != place.scopeKey }.count
+    guard count > 0 else { return "" }
+    return count == 1 ? " The computer you keep separate doesn’t get it." : " The \(count) computers you keep separate don’t get it."
+  }
+
   /// "Every computer" leaves out one that is kept separate, so the list has to
   /// be read before a new key is saved from a computer's page.
   private var checkingComputers: Bool {
@@ -524,7 +531,7 @@ struct AccountProviderApiKeySheet: View {
                 ADESettingsNotice(
                   message: checkingComputers ? "Checking your computers…" : whereScope.whereMode == .only
                     ? "You keep \(place.name) separate, so the key is saved for it alone."
-                    : "Works on all your computers and \(Brand.cloudName), also on new ones.",
+                    : "Works on all your computers and \(Brand.cloudName), also on new ones.\(keptSeparateNote)",
                   tone: .neutral
                 )
               }

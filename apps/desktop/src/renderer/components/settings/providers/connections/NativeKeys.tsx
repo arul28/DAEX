@@ -121,8 +121,15 @@ export function NativeKeyRow({ keys, context, onLink, onManage }: {
 }
 
 /** `on`: the keys the person opened it from, so the sheet asks the same computer. Kept while it is open, also when the list moves to another. */
-export function NativeKeySheet({ provider, on, onClose }: { provider: NativeKeyProvider; on?: NativeKeys; onClose: () => void }) {
+export function NativeKeySheet({ provider, forCloud, on, onClose }: {
+  provider: NativeKeyProvider;
+  /** Opened for a DAEX Cloud chat: show the Cloud chats switch even from a computer. */
+  forCloud?: boolean;
+  on?: NativeKeys;
+  onClose: () => void;
+}) {
   const own = useNativeKeyPlace();
   const [{ wholeCloud, pin }] = useState(on ?? own);
-  return <ProviderApiKeySheet open provider={provider} pin={pin} defaultWhere={wholeCloud ? ONLY_CLOUD : undefined} onClose={onClose} />;
+  return <ProviderApiKeySheet open provider={provider} pin={pin} defaultWhere={wholeCloud ? ONLY_CLOUD : undefined}
+    showCloudChats={forCloud} onClose={onClose} />;
 }

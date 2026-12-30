@@ -77,6 +77,11 @@ account controls. Sleeping computers stay asleep. iOS also lets the person
 choose the target computer.
 
 **Providers → API keys** owns the [key list and editor](README.md#account-api-connections).
+A model picker **Add API key** opens this page with the matching sheet:
+`?connect=anthropic|openai|antigravity-gemini|opencode`, and `&for=cloud` when
+the chat is on DAEX Cloud. The new key goes to every computer and DAEX Cloud,
+except a computer kept separate. The Cloud chats switch stays off until the
+person turns it on.
 On desktop and web, **Manage** edits the key and **Access** changes which
 agents can use it for new chats on one computer. On iPhone, tap the key to
 edit it and use the provider page for the per-computer switch. The saved
