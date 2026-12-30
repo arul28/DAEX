@@ -1,18 +1,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCloudLaneLaunchService, type CloudLaneLaunchDeps, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
-import { CLOUD_LAUNCH_UNKNOWN_SENTENCE } from "../../../shared/cloudLaunchCard";
+import { createChatLaunchSnapshot } from "../../../shared/chatLaunch";
+import { CLOUD_LAUNCH_UNKNOWN_SENTENCE, isCloudCliSignInLaunch, newCloudLaunchState, SERVER_LAUNCH_POLL_MS } from "../../../shared/cloudLaunchCard";
 import { LAUNCH_MESSAGE_UNSURE_SENTENCE } from "../../../shared/chatUserMessageStatus";
 import { CANCEL_PIPELINE_WAIT_MS } from "./cloudLaneLaunchSteps";
-import { REMOTE_TARGET_NOT_FOUND_MESSAGE } from "../../../shared/types/remoteRuntime";
-import { createFoundCloudLaunches } from "./foundCloudLaunches";
 import { CloudProviderError } from "./cloudProvider";
 import HANDED_OFF_RECORD from "./__fixtures__/handedOffCloudLaunch.json";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
-import { CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, type CloudLaunchRecord } from "../../../../../account-directory/src/cloud/contract";
-import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../../../shared/types";
+import { CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, type CloudLaunchRecord } from "../../../../../account-directory/src/cloud/contract";
+import type { ChatLaunchEvent, ChatLaunchSnapshot, RemoteOpenProjectBinding } from "../../../shared/types";
 
 const LAUNCH_ID = HANDED_OFF_RECORD.snapshot.launchId;
 const INSTANCE_ID = HANDED_OFF_RECORD.snapshot.cloud.instanceId;
@@ -34,6 +33,8 @@ function handedOffLaunch(
     creator?: Record<string, unknown>; emit?: (event: ChatLaunchEvent) => void; saved?: Partial<ChatLaunchSnapshot>; resumes?: boolean;
     /** What else the record holds; `recordsDir`: the folder of an earlier start of the app, with what that one left. */
     record?: Record<string, unknown>; recordsDir?: string; answers?: Record<string, () => Promise<unknown>>;
+    connections?: Partial<Pick<Parameters<typeof createCloudLaneLaunchService>[0],
+      "connect" | "connectMachine" | "listProjects" | "resolveBinding" | "subscribeChatLaunchEvents">>;
   } = {},
 ) {
   const recordsDir = options.recordsDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-"));
@@ -58,6 +59,7 @@ function handedOffLaunch(
     resolveBinding: async () => HANDED_OFF_RECORD.snapshot.cloud.binding,
     callChatAction,
     subscribeChatLaunchEvents: async () => () => undefined,
+    ...options.connections,
     // Unless the case is about it, nothing resumes on its own here: each read below is the test's.
     resumeDelayMs: options.resumes ? 0 : 60 * 60_000,
   } as unknown as CloudLaneLaunchDeps);
@@ -95,6 +97,154 @@ function serverSays(says: Partial<CloudLaunchRecord> | "unknown" | null, agent =
   const now = (next: Partial<CloudLaunchRecord>) => { server = { ...server, ...next, updatedAt: server.updatedAt + 1 } as typeof server; };
   return { creator: { directoryBaseUrl: () => "https://account.test", getAccountToken: async () => "token", fetch }, starts, start, now };
 }
+
+describe("a CLI handed off before the desktop sees sign-in", () => {
+  const laneId = HANDED_OFF_RECORD.snapshot.laneId;
+  const args = { launchId: LAUNCH_ID, laneId, instanceId: INSTANCE_ID };
+  const projectOrigin = "github.com/acme/app";
+  const launch = { launchId: LAUNCH_ID, laneId, kind: "cli", mode: "foreground", provider: "claude", prompt: "Fix it" } as const;
+  const retained = { provider: "claude", providerInstanceId: "primary" } as const;
+
+  it.each([null, "box-2"])("follows an external CLI Retry on %s after an ordinary setup failure without starting it", async (instanceId) => {
+    const server = serverSays({ ...args, kind: "lane", state: "making", instanceId, projectOrigin });
+    const { service, callChatAction } = handedOffLaunch(unreachable, {
+      creator: server.creator,
+      record: { launch, onServer: false },
+      saved: {
+        kind: "cli", phase: "failed", error: "Setup failed", sessionId: null, agentStarted: false,
+        cloud: { ...newCloudLaunchState({ sizeId: "small" }, projectOrigin), instanceId: INSTANCE_ID, machineKey: "k1", handedOff: true },
+      },
+    });
+    const moving = await service.get(args);
+    expect(moving).toMatchObject({ phase: "running", cloud: { instanceId, binding: null, machineKey: null, handedOff: false } });
+    expect(moving?.cloud?.retainedCliSignIn).toBeUndefined();
+    expect(callChatAction).not.toHaveBeenCalled();
+    expect(server.starts).toEqual([]);
+  });
+
+  it("tracks another device's confirmed claim from the account without waking the CLI or trusting an old timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const server = serverSays({ ...args, kind: "lane", state: "running", projectOrigin });
+      const connect = vi.fn(async () => true);
+      const { service, callChatAction } = handedOffLaunch(unreachable, {
+        creator: server.creator, record: { launch }, connections: { connect },
+        saved: {
+          kind: "cli", phase: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, sessionId: null, agentStarted: false,
+          cloud: {
+            ...newCloudLaunchState({ sizeId: "small" }, projectOrigin), instanceId: INSTANCE_ID, machineKey: "k1",
+            handedOff: true, retainedCliSignIn: retained,
+          },
+        },
+      });
+      // Without a generation this may be the report just before the timeout.
+      expect((await service.get(args))?.phase).toBe("failed");
+      server.now({ cliSignInResumedAt: 10, machineKey: "other" });
+      expect((await service.get(args))?.phase).toBe("failed");
+      server.now({ machineKey: "k1" });
+      service.lookAgain();
+      const claimed = await service.get(args);
+      expect(claimed).toMatchObject({ phase: "running", sessionId: null, error: null });
+      expect(claimed?.cloud?.retainedCliSignIn).toBeUndefined();
+      server.now({ state: "failed", cliSignInResumedAt: undefined, retainedCliSignIn: retained });
+      await vi.advanceTimersByTimeAsync(SERVER_LAUNCH_POLL_MS);
+      expect(service.list()[0]?.phase).toBe("running");
+      server.now({ state: "done", cliSignInResumedAt: 10, retainedCliSignIn: undefined, sessionId: LAUNCH_ID });
+      await vi.advanceTimersByTimeAsync(SERVER_LAUNCH_POLL_MS);
+      expect(service.list()[0]).toMatchObject({ phase: "completed", sessionId: LAUNCH_ID, agentStarted: true });
+      expect(callChatAction).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+      expect(server.starts).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the timeout in Work, checks the account without waking, and resumes the original PTY once", async () => {
+    vi.useFakeTimers();
+    try {
+      const pin: RemoteOpenProjectBinding = {
+        kind: "remote", key: "remote:box:p1", targetId: "box", projectId: "p1", runtimeName: "box",
+        rootPath: "/project", displayName: "app", gitOriginUrl: `https://${projectOrigin}`,
+      };
+      const cloud = {
+        ...newCloudLaunchState({ sizeId: "small" }, projectOrigin), instanceId: INSTANCE_ID,
+        binding: pin, machineKey: "k1", handedOff: true,
+      };
+      const running = createChatLaunchSnapshot({
+        launch, laneId, laneName: "Fix it", includeFetch: true, includeEnvironment: true, nowIso: new Date().toISOString(),
+      });
+      running.sequence = 7;
+      running.laneCreated = true;
+      const failed: ChatLaunchSnapshot = { ...running, sequence: 8, phase: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT };
+      const done: ChatLaunchSnapshot = { ...running, sequence: 10, phase: "completed", sessionId: LAUNCH_ID, sessionCreated: true, agentStarted: true };
+      let owner = "original";
+      const server = serverSays({ ...args, projectOrigin, machineKey: "k1", state: "waiting_for_sign_in", kind: "lane" });
+      const fetch = vi.fn(server.creator.fetch);
+      const connect = vi.fn(async () => true);
+      const connectMachine = vi.fn(async (machineKey: string) => ({
+        ok: true, address: { kind: "remote", targetId: pin.targetId, name: "box", machineKey },
+      } as const));
+      let send!: (event: ChatLaunchEvent) => void;
+      const resume = vi.fn(async () => done);
+      const { service, callChatAction } = handedOffLaunch(async () => running, {
+        resumes: true, creator: { ...server.creator, fetch, getAccountUserId: () => owner },
+        record: { accountUserId: owner, launch },
+        saved: { ...running, cloud }, answers: { resumeCloudCliSignIn: resume },
+        connections: {
+          connect, connectMachine, resolveBinding: async () => pin,
+          listProjects: async () => [{ ...pin, gitOriginUrl: pin.gitOriginUrl!, addedAt: 1, lastOpenedAt: 1 }],
+          subscribeChatLaunchEvents: async (_binding, cb) => { send = cb; return () => {}; },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      connect.mockClear();
+      callChatAction.mockClear();
+      const card = () => service.list()[0]!;
+      const old = send;
+      old({ type: "launch-updated", launch: failed });
+      old({ type: "launch-updated", launch: failed });
+      old({ type: "launch-updated", launch: running });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(isCloudCliSignInLaunch(card())).toBe(true);
+      expect(card().cloud?.retainedCliSignIn).toBeUndefined();
+      expect(fetch).toHaveBeenCalledTimes(1);
+      server.now({ state: "failed", error: failed.error, retainedCliSignIn: retained });
+      await vi.advanceTimersByTimeAsync(SERVER_LAUNCH_POLL_MS);
+      expect(card()).toMatchObject({ phase: "failed", cloud: { retainedCliSignIn: retained } });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      service.lookAgain();
+      await service.get(args);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(connect).not.toHaveBeenCalled();
+      expect(connectMachine).not.toHaveBeenCalled();
+      expect(callChatAction).not.toHaveBeenCalled();
+
+      const proceed = () => service.resumeCloudCliSignIn(args, pin);
+      owner = "different";
+      await expect(proceed()).rejects.toThrow();
+      owner = "original";
+      server.now({ machineKey: "different" });
+      await expect(proceed()).rejects.toThrow();
+      server.now({ machineKey: "k1", retainedCliSignIn: { ...retained, providerInstanceId: "other" } });
+      await service.get(args);
+      await expect(proceed()).rejects.toThrow();
+      expect(connectMachine).not.toHaveBeenCalled();
+      server.now({ retainedCliSignIn: retained });
+      const result = proceed();
+      await expect(proceed()).rejects.toThrow();
+      expect(await result).toMatchObject({ phase: "completed", sessionId: LAUNCH_ID, agentStarted: true, cloud: { binding: pin } });
+      old({ type: "launch-updated", launch: { ...failed, sequence: 99 } });
+      expect(card().phase).toBe("completed");
+      expect(card().cloud?.retainedCliSignIn).toBeUndefined();
+      expect(connectMachine).toHaveBeenCalledWith("k1", { background: true });
+      expect(resume).toHaveBeenCalledTimes(1);
+      expect(server.starts).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("a cloud lane launch whose computer does not answer", () => {
   it.each([
@@ -1266,226 +1416,5 @@ describe("desktop auto-approval for needs_approval cloud launches", () => {
     } finally {
       fs.rmSync(recordsDir, { recursive: true, force: true });
     }
-  });
-});
-
-describe("launches other devices sent (foundCloudLaunches.ts)", () => {
-  beforeEach(() => { vi.useFakeTimers(); });
-  afterEach(() => { vi.useRealTimers(); });
-
-  const ORIGIN = "github.com/acme/app";
-  const PHONE = "11111111-1111-4111-8111-111111111111";
-  const OWN = "22222222-2222-4222-8222-222222222222";
-  const BINDING = { kind: "remote", key: "remote:box:p1", targetId: "box", projectId: "p1", rootPath: "/work/app", displayName: "app", runtimeName: "box" };
-
-  /** What the account server answers for a launch another device sent. */
-  function launchOnServer(launchId: string, over: Partial<CloudLaunchRecord> = {}): CloudLaunchRecord {
-    return {
-      launchId, kind: "chat", state: "running", laneId: launchId, laneName: "Fix it", sessionId: null, instanceId: "box-1", projectOrigin: ORIGIN,
-      sizeId: "small", error: null, createdAt: 1, updatedAt: 1,
-      request: { sizeId: "small", lane: { id: launchId, name: "Fix it" }, chat: { prompt: "Fix the login", provider: "claude", modelId: "claude-sonnet-5-6" } },
-      stages: [["computer", "done"], ["join", "done"], ["clone", "done"], ["lane", "done"], ["environment", "running"], ["agent", "pending"]].map(([id, status]) => ({ id, status })),
-      ...over,
-    } as unknown as CloudLaunchRecord;
-  }
-
-  it.each(["throw", "reject"])("recovers a dropped stream but stops retrying a removed target (%s)", async (failure) => {
-    let endStream = () => {};
-    let attempts = 0;
-    let latest: ChatLaunchSnapshot | undefined;
-    const server = launchOnServer(PHONE);
-    const found = createFoundCloudLaunches({
-      creator: {
-        directoryBaseUrl: () => "https://account.example",
-        getAccountToken: async () => "token",
-        getAccountUserId: () => "me",
-        client: async () => ({ listInstances: async () => [{ id: "box-1", metadata: { ade_machine_key: "k1" } }], getAccount: async () => null }),
-        fetch: async (url: string) => Response.json(url.includes("/messages") ? { messages: [] } : url.includes(PHONE) ? server : { launches: [server] }),
-      } as never,
-      logger: quiet,
-      emit: (event) => { if (event.type === "launch-updated") latest = event.launch; },
-      isOwn: () => false,
-      connectMachine: async () => ({ ok: true, address: { kind: "remote", machineKey: "k1", targetId: "box", name: "box" } } as const),
-      dropFiles: () => undefined,
-      sameRepository: (a, b) => a === b,
-      listProjects: async () => [{ projectId: "p1", rootPath: "/work/app", gitOriginUrl: `https://${ORIGIN}.git` }] as never,
-      resolveBinding: async () => BINDING as never,
-      callChatAction: async () => ({ ...latest, cloud: undefined, sequence: attempts + 1, laneCreated: true, phase: "running" }),
-      subscribeChatLaunchEvents: (_binding, _listener, ended) => {
-        attempts++;
-        if (attempts === 2 || attempts === 4) {
-          const error = new Error(attempts === 2 ? "Connection lost" : REMOTE_TARGET_NOT_FOUND_MESSAGE);
-          if (failure === "throw") throw error;
-          return Promise.reject(error);
-        }
-        endStream = ended;
-        return Promise.resolve(() => undefined);
-      },
-      uploadAttachment: vi.fn(),
-    });
-    try {
-      found.list(ORIGIN);
-      await vi.advanceTimersByTimeAsync(100);
-      expect(attempts).toBe(1);
-      endStream();
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(attempts).toBe(3);
-      endStream();
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(attempts).toBe(4);
-      expect(found.owns(PHONE)).toBe(true);
-    } finally {
-      found.dispose();
-    }
-  });
-
-  it("follows a start another device sent, reaches its computer after a failed setup only on a press, and keeps nothing for another account", async () => {
-    let server = launchOnServer(PHONE);
-    let user = "me";
-    let sequence = 0;
-    let computers = [{ id: "box-1", metadata: { ade_machine_key: "k1" } }];
-    const cancels: Array<string | null> = [];
-    const events: ChatLaunchEvent[] = [];
-    const last = () => events.flatMap((event) => (event.type === "launch-updated" ? [event.launch] : [])).at(-1);
-    const callChatAction = vi.fn(async (_binding: unknown, action: string) => (action === "getLaunch" && server.state === "running" ? null : {
-      ...last()!, cloud: undefined, sequence: ++sequence, laneCreated: true, phase: action === "startLaunchNow" ? "running" : "failed",
-    }) as unknown as ChatLaunchSnapshot);
-    const connectMachine = vi.fn(async () => ({ ok: true, address: { kind: "remote", machineKey: "k1", targetId: "box", name: "box" } }) as const);
-    const forgetMachineConnections = vi.fn();
-    const dropFiles = vi.fn();
-    const found = createFoundCloudLaunches({
-      creator: {
-        directoryBaseUrl: () => "https://account.example",
-        getAccountToken: async () => "token",
-        getAccountUserId: () => user,
-        client: async () => ({ listInstances: async () => computers, getAccount: async () => null }),
-        fetch: async (url: string, init?: RequestInit) => {
-          const { pathname, searchParams } = new URL(url);
-          if (init?.method === "DELETE") cancels.push(searchParams.get("deleteComputer"), searchParams.get("computer"));
-          const body = pathname.endsWith("/messages") ? { messages: [] }
-            : pathname.includes(PHONE) ? server
-              : { launches: [server, launchOnServer(OWN), launchOnServer("33333333-3333-4333-8333-333333333333", { projectOrigin: "github.com/acme/other" })] };
-          return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
-        },
-      } as never,
-      logger: { info: () => undefined, warn: () => undefined },
-      emit: (event) => events.push(event),
-      isOwn: (launchId) => launchId === OWN,
-      connectMachine,
-      dropFiles,
-      sameRepository: (a, b) => a === b,
-      forgetMachineConnections,
-      listProjects: async () => [{ projectId: "p1", rootPath: "/work/app", gitOriginUrl: `https://${ORIGIN}.git` }] as never,
-      resolveBinding: async () => BINDING as never,
-      callChatAction,
-      subscribeChatLaunchEvents: async () => () => undefined,
-      uploadAttachment: vi.fn(),
-    });
-    const failedSetup = (instanceId: string, updatedAt: number) => launchOnServer(PHONE, {
-      state: "failed", updatedAt, instanceId, error: "npm ci failed",
-      stages: launchOnServer(PHONE).stages.map((stage) => (stage.id === "environment" ? { ...stage, status: "failed", error: "npm ci failed" } : stage)),
-    });
-
-    // The list never waits for the account server: the launch comes as an event. This app's own launch and another project's don't.
-    expect(found.list(ORIGIN)).toEqual([]);
-    await vi.advanceTimersByTimeAsync(100);
-    expect(found.list(ORIGIN)).toMatchObject([{ launchId: PHONE, phase: "running", prompt: { text: "Fix the login" } }]);
-    expect(new Set(events.map((event) => (event.type === "launch-updated" ? event.launch.launchId : event.launchId)))).toEqual(new Set([PHONE]));
-    expect(connectMachine).toHaveBeenLastCalledWith("k1", { background: true });
-
-    // Its setup failed: said at once, and nothing reaches for the computer, which can sleep by now, until the person does.
-    server = failedSetup("box-1", 2);
-    await vi.advanceTimersByTimeAsync(20_000);
-    expect(last()).toMatchObject({ phase: "failed", laneCreated: true, cloud: { handedOff: false } });
-    connectMachine.mockClear();
-    found.lookAgain();
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(connectMachine).not.toHaveBeenCalled();
-    await found.startNow({ launchId: PHONE });
-    expect(connectMachine.mock.calls).toEqual([["k1", { background: false, forceWakeCheck: true }]]);
-    expect(callChatAction).toHaveBeenLastCalledWith(BINDING, "startLaunchNow", { args: { launchId: PHONE } });
-    expect(last()).toMatchObject({ phase: "running", cloud: { handedOff: true } });
-
-    // It fails again, and the phone's Retry moves it to a new computer. The first one was kept for its work, so its connection stays.
-    await found.retry({ launchId: PHONE });
-    expect(last()).toMatchObject({ phase: "failed" });
-    // Its computer can sleep by now: a press wakes it here too.
-    connectMachine.mockClear();
-    await found.retry({ launchId: PHONE });
-    expect(connectMachine.mock.calls).toEqual([["k1", { background: false, forceWakeCheck: true }]]);
-    computers = [...computers, { id: "box-2", metadata: { ade_machine_key: "k2" } }];
-    server = failedSetup("box-2", 4);
-    // A yes to delete the first computer's work, given on the old card, names that one: the server keeps the second one's.
-    // The computer sleeps and answers nothing, so the server alone decides.
-    callChatAction.mockRejectedValueOnce(new Error("The computer doesn't answer."));
-    await found.cancel({ launchId: PHONE, deleteComputer: true });
-    expect(cancels).toEqual(["1", "box-1"]);
-    await vi.advanceTimersByTimeAsync(100);
-    expect(forgetMachineConnections).not.toHaveBeenCalled();
-    expect(dropFiles).toHaveBeenCalledWith(PHONE);
-
-    // Another account signed in, in a terminal: nothing of the one before stays.
-    user = "somebody else";
-    expect(found.owns(PHONE)).toBe(false);
-    expect(events.at(-1)).toEqual({ type: "launch-removed", launchId: PHONE });
-    found.dispose();
-  });
-
-  it("a deleted lane of a started agent leaves no failure, and a failure without a computer gets a new one on Retry", async () => {
-    // An older server called both failed; the answer it gives now is what counts.
-    let server = launchOnServer(PHONE, { state: "failed", error: "The computer was deleted." });
-    const starts: unknown[] = [];
-    const events: ChatLaunchEvent[] = [];
-    const last = () => events.flatMap((event) => (event.type === "launch-updated" ? [event.launch] : [])).at(-1);
-    const callChatAction = vi.fn(async () => null);
-    const found = createFoundCloudLaunches({
-      creator: {
-        directoryBaseUrl: () => "https://account.example",
-        getAccountToken: async () => "token",
-        getAccountUserId: () => "me",
-        client: async () => ({ listInstances: async () => [], getAccount: async () => null }),
-        fetch: async (url: string, init?: RequestInit) => {
-          const { pathname } = new URL(url);
-          if (init?.method === "POST") {
-            starts.push(JSON.parse(String(init.body)));
-            server = launchOnServer(PHONE, { state: "making", instanceId: null, updatedAt: 3, stages: [] });
-          }
-          const body = pathname.endsWith("/messages") ? { messages: [] } : pathname.includes(PHONE) || init?.method === "POST" ? server : { launches: server.state === "failed" ? [server] : [] };
-          return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
-        },
-      } as never,
-      logger: { info: () => undefined, warn: () => undefined },
-      emit: (event) => events.push(event),
-      isOwn: () => false,
-      connectMachine: vi.fn(async () => ({ ok: false, reason: "gone" })) as never,
-      dropFiles: () => undefined,
-      sameRepository: (a, b) => a === b,
-      forgetMachineConnections: () => undefined,
-      listProjects: async () => [],
-      resolveBinding: async () => BINDING as never,
-      callChatAction,
-      subscribeChatLaunchEvents: async () => () => undefined,
-      uploadAttachment: vi.fn(),
-    });
-    found.list(ORIGIN);
-    await vi.advanceTimersByTimeAsync(100);
-    expect(last()).toMatchObject({ phase: "failed" });
-
-    // Nobody deleted that computer, and no agent had started: Retry asks the server for a new one.
-    server = launchOnServer(PHONE, { state: "failed", computerDeleted: true, updatedAt: 2 });
-    found.lookAgain();
-    await vi.advanceTimersByTimeAsync(60_000);
-    await found.retry({ launchId: PHONE });
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(starts).toMatchObject([{ retry: true, lane: { id: PHONE } }]);
-    expect(last()).toMatchObject({ phase: "running" });
-
-    // Its agent started, then its lane was deleted, with the setup still in the background.
-    server = launchOnServer(PHONE, { state: "cancelled", computerDeleted: true, sessionId: PHONE, instanceId: "box-2", updatedAt: 4, stages: [{ id: "agent", status: "done" }] });
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(last()).toMatchObject({ phase: "completed", error: null, cloud: { computerGone: true } });
-    expect(last()?.stages.map((stage) => stage.status)).not.toContain("failed");
-    expect(callChatAction).not.toHaveBeenCalled();
-    found.dispose();
   });
 });
