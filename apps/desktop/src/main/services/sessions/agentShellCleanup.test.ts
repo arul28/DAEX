@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import type { AdeDb as Db } from "../state/kvDb";
+import { createTerminalWatchService } from "../pty/terminalWatchService";
 import { writeCarriesTypedInput } from "./agentShellCleanup";
 import { createSessionService } from "./sessionService";
 
@@ -296,5 +297,71 @@ describe("relaunch eligibility", () => {
     if (typed) agentShells.markUserInput(id);
 
     expect(agentShells.canRelaunchIn(id, scope)).toBe(expected);
+  });
+});
+
+describe("watched command early exit", () => {
+  it("delivers exit wake and releases archive hold when a fast command exits before create resolves", async () => {
+    vi.useFakeTimers();
+    try {
+      const { db, service, agentShells } = await createHarness();
+      insertSession(db, { id: "chat-fast", toolType: "codex-chat", status: "running", endedAt: null });
+      let exitListener: ((event: { sessionId: string; exitCode: number | null; relaunching?: boolean }) => void) | null = null;
+      const wakes: Array<{ sessionId: string; terminalId: string | undefined; text: string }> = [];
+      let live = true;
+
+      const watchService = createTerminalWatchService({
+        ptyService: {
+          hasLivePty: () => live,
+          readTerminal: async () => ({ terminalId: "fast-cmd", data: "", nextSince: 0, totalChars: 0, truncated: false, status: "failed" as const, exitCode: 1 }),
+          onData: () => () => {},
+          onExit: (listener) => {
+            exitListener = listener;
+            return () => { if (exitListener === listener) exitListener = null; };
+          },
+          holdAgentShell: (sessionId) => agentShells.hold(sessionId),
+          create: async () => {
+            insertSession(db, { id: "fast-cmd", chatSessionId: "chat-fast", status: "failed", exitCode: 1, endedAt: NOW });
+            agentShells.markWatchedCommand("fast-cmd", NOW);
+            live = false;
+            // Exit fires before create() resolves (mirrors supervisedPtyHost early-exit replay).
+            exitListener?.({ sessionId: "fast-cmd", exitCode: 1 });
+            return { ptyId: "pty-fast", sessionId: "fast-cmd" };
+          },
+        },
+        sessionService: {
+          get: (id) => service.get(id),
+          onChanged: () => () => {},
+        },
+        messageSession: async (args) => {
+          wakes.push({
+            sessionId: args.sessionId,
+            terminalId: args.metadata?.terminalWatchWake?.terminalId,
+            text: args.text,
+          });
+        },
+        logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+      });
+
+      await watchService.watch({ chatSessionId: "chat-fast", command: "exit 1", armedBy: "agent" });
+      // Held while final wake is pending.
+      agentShells.sweep(NOW_MS + GRACE);
+      expect(service.get("fast-cmd")?.archivedAt).toBeNull();
+
+      // Advance past the 250ms exit flush delay; watch wakes chat, closes itself, and releases hold.
+      await vi.advanceTimersByTimeAsync(300);
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]!.sessionId).toBe("chat-fast");
+      expect(wakes[0]!.terminalId).toBe("fast-cmd");
+      expect(wakes[0]!.text).toContain("1");
+      expect(watchService.listWatches({ chatSessionId: "chat-fast" })).toEqual([]);
+
+      // Hold is released, so the 10-minute sweep archives the finished command.
+      agentShells.sweep(NOW_MS + GRACE);
+      expect(service.get("fast-cmd")?.archivedAt).not.toBeNull();
+      watchService.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

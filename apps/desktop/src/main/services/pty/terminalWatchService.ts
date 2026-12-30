@@ -198,7 +198,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
   };
   const byTerminal = new Map<string, Set<Watch>>();
   /** Shells a `command` watch is creating: output that lands before the id is known. */
-  const launchBuffers = new Set<Map<string, { chunks: string[]; chars: number }>>();
+  const launchBuffers = new Set<Map<string, { chunks: string[]; chars: number; exited?: { exitCode: number | null } }>>();
   let unsubscribeData: (() => void) | null = null;
   let unsubscribeExit: (() => void) | null = null;
   let unsubscribeSessions: (() => void) | null = null;
@@ -344,12 +344,11 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     for (const watch of set) appendOutput(watch, event.data);
   }
 
-  function onExit(event: Pick<PtyExitEvent, "sessionId" | "exitCode" | "relaunching">): void {
-    if (event.relaunching === true) return;
-    const set = byTerminal.get(event.sessionId);
+  function scheduleExitOnWatches(sessionId: string, exitCode: number | null): void {
+    const set = byTerminal.get(sessionId);
     if (!set) return;
     for (const watch of [...set]) {
-      watch.exitCode = event.exitCode;
+      watch.exitCode = exitCode;
       watch.finalReason = "terminal_exited";
       clearTimer(watch, "quietTimer");
       clearTimer(watch, "maxTimer");
@@ -360,6 +359,19 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
         void flush(watch);
       }, 250));
     }
+  }
+
+  function onExit(event: Pick<PtyExitEvent, "sessionId" | "exitCode" | "relaunching">): void {
+    if (event.relaunching === true) return;
+    for (const buffer of launchBuffers) {
+      let bucket = buffer.get(event.sessionId);
+      if (!bucket) {
+        bucket = { chunks: [], chars: 0 };
+        buffer.set(event.sessionId, bucket);
+      }
+      bucket.exited = { exitCode: event.exitCode };
+    }
+    scheduleExitOnWatches(event.sessionId, event.exitCode);
   }
 
   function onSessionChanged(event: TerminalSessionChangedEvent): void {
@@ -983,9 +995,9 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
         if (!laneId) throw new Error("The chat has no lane to start the command in. Pass --lane.");
         // Before the shell starts, so a refused watch leaves no process behind.
         assertCapacity(chatSessionId, null);
-        // Capture output from the first byte: the shell may print before the
-        // create call returns its id.
-        const buffer = new Map<string, { chunks: string[]; chars: number }>();
+        // Capture output and early exits from the first byte: a fast command
+        // may print and exit before the create call returns its id.
+        const buffer = new Map<string, { chunks: string[]; chars: number; exited?: { exitCode: number | null } }>();
         launchBuffers.add(buffer);
         syncSubscriptions();
         try {
@@ -1001,7 +1013,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
             rows: 36,
           }, { watchedCommand: args.armedBy === "agent" });
           try {
-            return arm({
+            const armed = arm({
               chatSessionId,
               terminalId: created.sessionId,
               title: command,
@@ -1010,6 +1022,16 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
               armedBy,
               initialOutput: buffer.get(created.sessionId)?.chunks ?? [],
             });
+            const recordedExit = buffer.get(created.sessionId)?.exited;
+            launchBuffers.delete(buffer);
+            if (recordedExit || !deps.ptyService.hasLivePty(created.sessionId)) {
+              const rowExit = deps.sessionService.get(created.sessionId)?.exitCode;
+              const exitCode = recordedExit
+                ? recordedExit.exitCode
+                : (typeof rowExit === "number" ? rowExit : null);
+              scheduleExitOnWatches(created.sessionId, exitCode);
+            }
+            return armed;
           } catch (error) {
             // The chat filled its watches while the shell started: a shell
             // running the command with nothing watching it is not what was

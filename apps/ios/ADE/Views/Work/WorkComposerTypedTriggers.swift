@@ -3002,7 +3002,9 @@ final class WorkComposerSuggestionController: ObservableObject {
   ) -> (rows: [WorkComposerSuggestion], bestScore: Int?) {
     // Every match: the `@` menu's Models section collapses to a few rows and
     // holds the rest behind its own "Show more".
-    // A trailing tier in "@neon high" selects only models that offer it.
+    // A trailing tier in "@neon high" selects models that offer it. Also check
+    // the full query so a model whose name ends in a tier word (e.g. "Qwen Max")
+    // is never hidden when another model offers that tier.
     let words = query.split(whereSeparator: \.isWhitespace)
     let tier = words.last?.lowercased() ?? ""
     let acceptedTiers = Set(directory.menuEntries.flatMap(\.reasoningTiers))
@@ -3013,7 +3015,7 @@ final class WorkComposerSuggestionController: ObservableObject {
       recentModelIds: directory.recentModelIds,
       limit: .max
     )
-    let rows = ranked.rows.map { entry in
+    func makeRow(_ entry: WorkModelMentionDirectory.Entry, effort: String?) -> WorkComposerSuggestion {
       WorkComposerSuggestion(
         id: "model:\(entry.modelId)",
         kind: .at,
@@ -3021,15 +3023,32 @@ final class WorkComposerSuggestionController: ObservableObject {
         subtitle: entry.subtitle,
         insertText: entry.isAvailable ? WorkModelMentionDetector.formatToken(
           modelId: entry.modelId,
-          effort: hasTier ? tier : entry.defaultEffort,
+          effort: effort,
           permission: WorkModelMentionDetector.defaultPermission(provider: entry.provider)
         ) : "",
         modelId: entry.modelId,
         modelBlocked: !entry.isAvailable,
-        modelEffort: hasTier ? tier : entry.defaultEffort
+        modelEffort: effort
       )
     }
-    return (rows, ranked.bestScore)
+    var rows = ranked.rows.map { makeRow($0, effort: hasTier ? tier : $0.defaultEffort) }
+    var bestScore = ranked.bestScore
+    if hasTier {
+      let fullRanked = WorkModelMentionDetector.rank(
+        directory.menuEntries,
+        query: query,
+        recentModelIds: directory.recentModelIds,
+        limit: .max
+      )
+      var seen = Set(rows.compactMap(\.modelId))
+      for entry in fullRanked.rows where seen.insert(entry.modelId).inserted {
+        rows.append(makeRow(entry, effort: entry.defaultEffort))
+      }
+      if let fullBest = fullRanked.bestScore {
+        bestScore = bestScore.map { max($0, fullBest) } ?? fullBest
+      }
+    }
+    return (rows, bestScore)
   }
 
   func bindModels(
@@ -5392,6 +5411,7 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
     private var placeholderLabel: UILabel?
     private var lastScannedText: String = ""
     private var lastTriggerExtendedSuffix = false
+    private var selectionGeneration = 0
     private let focusScheduler = WorkComposerFocusScheduler()
     fileprivate let measure = WorkComposerFieldMeasure()
 
@@ -5461,6 +5481,7 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
 
     func textViewDidChange(_ textView: UITextView) {
       if textView.markedTextRange == nil { engine.userDidEdit() }
+      selectionGeneration &+= 1
       lastScannedText = engine.scanningString() as String
       lastTriggerExtendedSuffix = false
       parent.cloudSuggestions?.updateCloudTargets(currentTrigger(in: textView, extendSuffix: false))
@@ -5474,12 +5495,15 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
     func textViewDidChangeSelection(_ textView: UITextView) {
       textView.typingAttributes = engine.baseAttributes
       guard parent.cloudSuggestions != nil, textView.isFirstResponder else { return }
+      // Capture edit vs caret-move synchronously before textViewDidChange can
+      // overwrite `lastScannedText`, and discard this Task if an edit lands.
+      let scanned = engine.scanningString() as String
+      let extendSuffix = scanned == lastScannedText
+      lastScannedText = scanned
+      let generation = selectionGeneration
       // A selection change can come from SwiftUI restoring the draft.
       Task { @MainActor [weak self] in
-        guard let self, let textView = self.textView else { return }
-        let scanned = self.engine.scanningString() as String
-        let extendSuffix = scanned == self.lastScannedText
-        self.lastScannedText = scanned
+        guard let self, self.selectionGeneration == generation, let textView = self.textView else { return }
         self.lastTriggerExtendedSuffix = extendSuffix
         self.parent.cloudSuggestions?.updateCloudTargets(self.currentTrigger(in: textView, extendSuffix: extendSuffix))
         self.engine.updateModelChipEditing()

@@ -1543,6 +1543,7 @@ struct WorkChatSessionView: View, Equatable {
   @State var olderHistoryLoadError: String?
   @State var olderHistoryTriggerArmed = true
   @State var olderHistoryPrefillCount = 0
+  @State var olderHistoryPullRetryConsumed = false
   /// Consecutive older pages that added no timeline rows (see
   /// `requestEarlierTimelineEntries`).
   @State var olderHistoryEmptyPageChain = 0
@@ -5369,10 +5370,14 @@ struct WorkChatSessionView: View, Equatable {
     }
     // Pulling a short conversation down leaves it at the bottom as well as
     // the top. The reader can still page back without sending a message, and
-    // a deliberate pull retires a prior load error even when the thread is too
-    // short to scroll past the re-arm distance.
-    if geometry.pullingPastTop, olderHistoryLoadError != nil {
+    // a fresh pull retires a prior load error and re-arms once per drag so a
+    // held pull cannot spin while offline.
+    if !geometry.pullingPastTop {
+      olderHistoryPullRetryConsumed = false
+    } else if !olderHistoryPullRetryConsumed, olderHistoryLoadError != nil {
+      olderHistoryPullRetryConsumed = true
       olderHistoryLoadError = nil
+      olderHistoryTriggerArmed = true
     }
     guard !isNearBottom || geometry.pullingPastTop, !transcriptScroller.awaitsRows,
           canPageOlderHistoryNow, !olderHistoryAwaitingHostSnapshot else { return }
@@ -5516,6 +5521,7 @@ struct WorkChatSessionView: View, Equatable {
           olderHistoryAutomaticContinuationPending = false
           olderHistoryEmptyPageChain = 0
           olderHistoryPrefillCount = 0
+          olderHistoryPullRetryConsumed = false
           olderHistoryEmptyPageChainLimitReached = false
           olderHistoryAwaitingHostSnapshot = false
           olderHistoryTriggerArmed = true
