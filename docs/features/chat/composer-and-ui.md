@@ -838,8 +838,9 @@ it.
   keep `cursor/auto` available for both chat and CLI regardless of this
   computer's local Cursor catalog). An existing DAEX Cloud chat keeps that
   Cursor family too, including while its computer is awake and the picker
-  reads that computer's catalog. A local chat hides the Cursor family unless
-  the open chat is already on a Cursor model. The marker says this app knows free
+  reads that computer's catalog. A handoff onto a DAEX Cloud computer keeps
+  that family as well. A local chat, and a handoff onto a local computer,
+  hide the Cursor family unless the open chat is already on a Cursor model. The marker says this app knows free
   models, so free rows come (`free: { source, badge }`); an app without it gets
   none, and DAEX Free Models rows come only while their switch reaches the
   account. The picker gets

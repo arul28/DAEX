@@ -254,6 +254,7 @@ struct WorkLocalHandoffSheet: View {
       }
       .sheet(isPresented: $modelPickerPresented) {
         let pickerTarget = workChatModelPickerTarget(syncService: syncService, sessionId: subject.sessionId)
+        let cloudChatKey = syncService.remoteChatMachineKey(sessionId: subject.sessionId) ?? syncService.workspaceMachineKey
         WorkModelPickerSheet(
           currentModelId: modelId,
           currentProvider: provider,
@@ -269,9 +270,7 @@ struct WorkLocalHandoffSheet: View {
             : nil,
           freeModelsMachine: pickerTarget.machine,
           catalogMachine: pickerTarget.machine,
-          existingCloudChat: syncService.isCloudFleetKey(
-            syncService.remoteChatMachineKey(sessionId: subject.sessionId) ?? syncService.workspaceMachineKey
-          ),
+          existingCloudChat: syncService.isCloudFleetKey(cloudChatKey) || syncService.isADECloudMachineKey(cloudChatKey),
           onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
             modelId = option.id
             provider = workNormalizedChatProvider(runtimeProvider)
@@ -572,6 +571,7 @@ struct WorkAutoHandoffSheet: View {
       .task { await load() }
       .sheet(isPresented: $modelPickerPresented) {
         let pickerTarget = workChatModelPickerTarget(syncService: syncService, sessionId: subject.sessionId)
+        let cloudChatKey = syncService.remoteChatMachineKey(sessionId: subject.sessionId) ?? syncService.workspaceMachineKey
         WorkModelPickerSheet(
           currentModelId: form.targetModelId,
           currentProvider: form.targetProvider.isEmpty ? subject.provider : form.targetProvider,
@@ -580,9 +580,7 @@ struct WorkAutoHandoffSheet: View {
           isBusy: false,
           freeModelsMachine: pickerTarget.machine,
           catalogMachine: pickerTarget.machine,
-          existingCloudChat: syncService.isCloudFleetKey(
-            syncService.remoteChatMachineKey(sessionId: subject.sessionId) ?? syncService.workspaceMachineKey
-          ),
+          existingCloudChat: syncService.isCloudFleetKey(cloudChatKey) || syncService.isADECloudMachineKey(cloudChatKey),
           onSelect: { option, pickedReasoning, runtimeProvider, _ in
             form.targetModelId = option.id
             form.targetProvider = workNormalizedChatProvider(runtimeProvider)
