@@ -6,7 +6,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import type { OpenCodeClient } from "@opencode/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type * as OnDemand from "../../../../../ade-cli/src/services/tools/onDemand";
+import * as onDemandTools from "../../../../../ade-cli/src/services/tools/onDemand";
 import type * as OffThreadSpawn from "../shared/offThreadSpawn";
 import type * as BinaryManager from "./openCodeBinaryManager";
 import { loadNodeSqlite } from "../projects/readOnlySqlite";
@@ -70,10 +70,6 @@ vi.mock("./openCodeBinaryManager", async (importOriginal) => ({
   ...(await importOriginal<typeof BinaryManager>()),
   resolveOpenCodeBinaryPath: () => resolveOpenCodeBinaryPathMock(),
 }));
-vi.mock("../../../../../ade-cli/src/services/tools/onDemand", async (importOriginal) => ({
-  ...(await importOriginal<typeof OnDemand>()),
-  pinnedToolDownload: () => null,
-}));
 
 let adeHome = "";
 let previousAdeHome: string | undefined;
@@ -82,6 +78,9 @@ let previousHome: string | undefined;
 let liveServer = true;
 
 beforeEach(() => {
+  // A partial mock's importOriginal loses the loader's cycle detection when
+  // cacheLookup -> install -> ledger -> onDemand reaches cacheLookup again.
+  vi.spyOn(onDemandTools, "pinnedToolDownload").mockReturnValue(null);
   adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-opencode-orphan-test-"));
   previousAdeHome = process.env.ADE_HOME;
   previousOpenCodeRoot = process.env.ADE_OPENCODE_XDG_ROOT;
