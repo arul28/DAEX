@@ -148,6 +148,11 @@ describe("picker connections", () => {
     expect(claude({ machineKey: CLOUD }).sources.map((entry) => entry.id)).toEqual(["claude"]);
     // An unread key is not a missing one.
     expect(claude({ nativeKeys: {} }).sources.map((entry) => entry.id)).toEqual(["claude", "anthropic"]);
+    // Saved on the account, scoped off this computer: keep the tab and Allow.
+    const elsewhere = claude({ nativeKeys: { anthropic: { status: "elsewhere" } } });
+    expect(elsewhere.addKey).toBeUndefined();
+    expect(elsewhere.sources.find((entry) => entry.id === "anthropic")?.connections[0]?.blocked)
+      .toMatchObject({ kind: "machine", actionLabel: "Allow on this computer" });
 
     const id = "key:anthropic:default" as const;
     const preferences = applyConnectionChange(emptyConnectionPreferences(), {

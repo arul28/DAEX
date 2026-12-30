@@ -680,7 +680,11 @@ final class WorkPayerModel: ObservableObject {
     }
     guard read == generation, !Task.isCancelled, owner == AccountService.shared.identity?.userId else { return }
     guard let host, host.providerAccountsConnected else { return }
-    if !next.isCloud { await localKeys.load(using: host) }
+    // Cloud sign-ins say whether Cloud can use a key. The account list says
+    // whether the key exists but is scoped off Cloud.
+    if (!next.isCloud || host.supportsProviderAccountsAction("ai.listAccountProviderApiKeys")) {
+      await localKeys.load(using: host)
+    }
     // OpenCode's provider logins belong to this computer alone. Never let
     // another machine, a Cloud connection or a stale read supply them.
     func boundPersonalHost() -> Bool {
@@ -744,7 +748,18 @@ final class WorkPayerModel: ObservableObject {
         guard let version = signIns.launchKeyVersion(provider.settingsProviderId) else { return .unversioned }
         return .saved(.key(provider, keyVersion: version.value), label: nil, tail: nil, manual: state == .explicit)
       case .rejected: return .rejected
-      case .absent: return .absent
+      case .absent:
+        // A key kept off Cloud is withheld from the sign-in list, so it looks unsaved.
+        guard localKeys.loaded else {
+          return reading || localKeys.loading ? .checking : .failed("Couldn’t check the \(provider.keyName).")
+        }
+        if localKeys.unsupported { return .absent }
+        if let key = localKeys.summary(for: provider)?.keyInUse(isCloud: true) {
+          if key.settingsIssue != nil { return .failed("Couldn’t check the \(provider.keyName).") }
+          if !key.availableOnCloud { return .elsewhere }
+          return .failed("Couldn’t check the \(provider.keyName).")
+        }
+        return .absent
       case .unknown: return .failed("Couldn’t check the \(provider.keyName).")
       }
     }

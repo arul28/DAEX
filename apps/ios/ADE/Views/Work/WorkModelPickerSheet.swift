@@ -1069,7 +1069,8 @@ struct WorkModelPickerSheet: View {
           keyHost: apiKeysHost,
           preset: request.console ? .openCodeConsole : nil,
           nativePreset: request.native,
-          forCloud: request.forCloud
+          forCloud: request.forCloud,
+          keyPlace: request.sheetPlace
         )
         .toolbar {
           ToolbarItem(placement: .cancellationAction) {
@@ -1655,14 +1656,14 @@ struct WorkModelPickerSheet: View {
     let block = shownPayer?.block ?? source.block
     guard block?.kind == .mode || block?.kind == .cliOnly else { return nil }
     if let key = page.sources.first(where: { $0.kind == .key }) {
-      let option = page.opening(key, active: activeSelection(page.harness))
+      // The agent's own key, not another key that shares its tab.
+      let option = key.options.first { $0.kind == .key }
       if let option, option.block == nil, option.selection.keyVersion != nil {
         return ("Use \(key.label)", { selectedProviderTabKey = Self.payerTab(key.id) })
       }
       if let option, let label = option.block?.actionLabel, option.block?.kind != .checking {
         return (label, { openPayerFix(page, source: key, option: option) })
       }
-      return nil
     }
     guard let provider = page.addKey else { return nil }
     return (WorkPayerBlock.addApiKey, { presentApiKeys(native: provider) })
@@ -1688,7 +1689,10 @@ struct WorkModelPickerSheet: View {
   }
 
   private func presentApiKeys(native: NativeApiKeyProvider? = nil, console: Bool = false) {
-    apiKeysRequest = WorkApiKeysRequest(native: native, console: console, forCloud: payers.place?.isCloud == true)
+    apiKeysRequest = WorkApiKeysRequest(
+      native: native, console: console, forCloud: payers.place?.isCloud == true,
+      placeName: payers.place?.name, scopeKey: payers.place?.machineKey
+    )
   }
 
   /// The account or key of the tab on screen, who it bills, and why it can't start a chat.
@@ -2521,7 +2525,14 @@ private struct WorkApiKeysRequest: Identifiable {
   var native: NativeApiKeyProvider?
   var console = false
   var forCloud = false
+  var placeName: String? = nil
+  var scopeKey: String? = nil
   var id: String { native?.rawValue ?? (console ? "opencode" : "keys") }
+  var sheetPlace: AccountProviderApiKeySheet.Place {
+    if forCloud { return .init(name: Brand.cloudName, scopeKey: IntegrationWhereScope.cloudKey, isCloud: true) }
+    guard let scopeKey else { return .init() }
+    return .init(name: placeName ?? "this computer", scopeKey: scopeKey, isCloud: false)
+  }
 }
 
 /// Under the source tabs: which account or key the rows start on, who it

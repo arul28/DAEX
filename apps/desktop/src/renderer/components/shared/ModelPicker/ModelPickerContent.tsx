@@ -1984,12 +1984,15 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       || noticeAlternative || choosingCli || connections?.loading || connections?.error) return null;
     const { harness } = pageView;
     const native = providerTabs.find(tab => tab.source?.kind === "key");
-    const block = native ? native.connection?.blocked ?? native.source?.blocked ?? null : null;
-    if (native?.source && block?.actionLabel && block.kind !== "checking") {
+    // The agent's own key, not another key that shares its tab.
+    const own = native?.source?.connections.find(entry => entry.kind === "key"
+      && entry.id === `key:${native.source!.id}:${DEFAULT_API_CREDENTIAL_ID}`) ?? null;
+    const block = own?.blocked ?? native?.source?.blocked ?? null;
+    if (native?.source && own && block?.actionLabel && block.kind !== "checking") {
       const source = native.source.id;
-      return { label: block.actionLabel, onClick: () => openFix(harness, source, block.kind, native.connection?.id) };
+      return { label: block.actionLabel, onClick: () => openFix(harness, source, block.kind, own.id) };
     }
-    if (!native && pageView.addKey) {
+    if (pageView.addKey && !own) {
       const { provider } = pageView.addKey;
       return { label: ADD_API_KEY_LABEL, onClick: () => openFix(harness, provider, "missing") };
     }

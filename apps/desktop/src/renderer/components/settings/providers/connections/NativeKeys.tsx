@@ -130,6 +130,9 @@ export function NativeKeySheet({ provider, forCloud, on, onClose }: {
 }) {
   const own = useNativeKeyPlace();
   const [{ wholeCloud, pin }] = useState(on ?? own);
-  return <ProviderApiKeySheet open provider={provider} pin={pin} defaultWhere={wholeCloud ? ONLY_CLOUD : undefined}
+  // A Cloud chat's key is the account's Cloud key: every computer and Cloud,
+  // and no automatic use on personal computers until the person says so.
+  const cloud = Boolean(forCloud) || wholeCloud;
+  return <ProviderApiKeySheet open provider={provider} pin={cloud ? null : pin} defaultWhere={cloud ? ONLY_CLOUD : undefined}
     showCloudChats={forCloud} onClose={onClose} />;
 }

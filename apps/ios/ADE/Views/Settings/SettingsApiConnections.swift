@@ -11,6 +11,8 @@ struct SettingsApiKeysPage: View {
   var nativePreset: NativeApiKeyProvider? = nil
   /// The key is for a DAEX Cloud chat: its sheet is about Cloud. The Cloud chats switch stays off.
   var forCloud = false
+  /// The computer or Cloud the picker was on, so Allow can add that place.
+  var keyPlace: AccountProviderApiKeySheet.Place? = nil
   @ObservedObject private var account = AccountService.shared
   @State private var toast: ADEToastMessage?
 
@@ -19,7 +21,7 @@ struct SettingsApiKeysPage: View {
       Group {
         SettingsApiConnectionsCard(syncService: syncService, preset: preset, onToast: { toast = $0 })
         if account.identity != nil {
-          SettingsNativeApiKeysCard(syncService: syncService, host: keyHost, preset: nativePreset, forCloud: forCloud, onToast: { toast = $0 })
+          SettingsNativeApiKeysCard(syncService: syncService, host: keyHost, preset: nativePreset, forCloud: forCloud, keyPlace: keyPlace, onToast: { toast = $0 })
         }
       }
       .id(account.identity?.userId)
@@ -546,6 +548,7 @@ private struct SettingsNativeApiKeysCard: View {
   let host: ProviderAccountsHost?
   var preset: NativeApiKeyProvider? = nil
   var forCloud = false
+  var keyPlace: AccountProviderApiKeySheet.Place? = nil
   let onToast: (ADEToastMessage) -> Void
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   @StateObject private var keys = AccountProviderKeysStore()
@@ -591,7 +594,9 @@ private struct SettingsNativeApiKeysCard: View {
         AccountProviderApiKeySheet(
           provider: edit.provider,
           host: host,
-          place: forCloud ? .init(name: Brand.cloudName, scopeKey: IntegrationWhereScope.cloudKey, isCloud: true) : .init(),
+          place: forCloud
+            ? .init(name: Brand.cloudName, scopeKey: IntegrationWhereScope.cloudKey, isCloud: true)
+            : (keyPlace ?? .init()),
           machineOptions: integrationMachineOptions(account: AccountService.shared, syncService: syncService),
           store: keys,
           existing: edit.existing,

@@ -5,6 +5,7 @@ import type { ConnectionHarness } from "../../shared/connectionPreferences";
 import {
   DEFAULT_API_CREDENTIAL_ID,
   nativeKeyProvider,
+  type AccountProviderKeySummary,
   type ApiCredentialSummary,
   type NativeKeyProvider,
 } from "../../shared/types/apiCredentials";
@@ -46,6 +47,12 @@ type MachineRead = {
   openCode?: OpenCodeAccount[];
   accounts: Partial<Record<ProviderInstanceProvider, ProviderInstance[]>>;
   keys: Partial<Record<NativeKeyProvider, ApiCredentialSummary | null>>;
+  /**
+   * Account keys, read only when this computer's store has none. A key scoped
+   * off this computer is missing from the store, not from the account.
+   * `null` means that account read failed.
+   */
+  accountKeys?: AccountProviderKeySummary[] | null;
   /** Something could not be read. What is missing above stays unknown, never "none". */
   failed: boolean;
 };
@@ -88,6 +95,18 @@ async function readMachine(pin: OpenProjectBinding | null, personal: boolean): P
       result.keys[provider] = rows.find((row) => row.provider === provider && row.credentialId === DEFAULT_API_CREDENTIAL_ID) ?? null;
     })) : []),
   ]);
+  const missingHere = KEY_HARNESSES.some((harness) => {
+    const provider = nativeKeyProvider(harness)!;
+    return result.keys[provider] === null;
+  });
+  if (missingHere && isAdeAvailable(credentials?.listAccount)) {
+    try {
+      const rows = await credentials!.listAccount(keyPin);
+      result.accountKeys = Array.isArray(rows) ? rows : null;
+    } catch {
+      result.accountKeys = null;
+    }
+  }
   return result;
 }
 
@@ -132,6 +151,28 @@ function pickerKey(row: ApiCredentialSummary | null): PickerNativeKey {
     ...(row.maskedTail ? { maskedTail: row.maskedTail } : {}),
     ...(row.keyVersion ? { keyVersion: row.keyVersion } : {}),
   };
+}
+
+/**
+ * The store drops a key this computer is not allowed to use. The account list
+ * still has it, so the picker can offer Allow instead of Add.
+ */
+function computerNativeKey(
+  row: ApiCredentialSummary | null | undefined,
+  provider: NativeKeyProvider,
+  accountKeys: AccountProviderKeySummary[] | null | undefined,
+): PickerNativeKey {
+  if (row === undefined) return { status: "unknown" };
+  const local = pickerKey(row);
+  if (local.status !== "absent") return local;
+  if (accountKeys === undefined) return local;
+  if (accountKeys === null) return { status: "unknown" };
+  const account = accountKeys.find((entry) => entry.provider === provider);
+  if (!account) return { status: "absent" };
+  if (account.settingsIssue) return { status: "unknown" };
+  if (!account.availableHere) return { status: "elsewhere" };
+  // The account says the key is here, but this computer's store does not have it yet.
+  return { status: "unknown" };
 }
 
 type AccountMachinesRead = {
@@ -341,8 +382,7 @@ export function useLaunchConnections({
         const keyVersion = keys?.versions?.[harness];
         nativeKeys[provider] = { status: keys?.[harness] ?? "unknown", ...(keyVersion ? { keyVersion } : {}) };
       } else if (machine) {
-        const row = machine.keys[provider];
-        nativeKeys[provider] = row === undefined ? { status: "unknown" } : pickerKey(row);
+        nativeKeys[provider] = computerNativeKey(machine.keys[provider], provider, machine.accountKeys);
       }
     }
     const choices = buildPickerConnections({
