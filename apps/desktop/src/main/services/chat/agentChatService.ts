@@ -98,6 +98,7 @@ import {
 } from "./deletedChats";
 import { discardKeptChatFiles, findKeptChatTranscript, keepDeletedChatFiles, keptChatRecordPath } from "./deletedChatFiles";
 import { agentCliDisplayName, agentCliRowTitle, createCliSessionLifecycle, isTrackedAgentCliRow, trackedCliIdentity, type CliSessionLifecycle } from "./cliSessionLifecycle";
+import { trackedCliResumeSelection } from "./trackedCliSelection";
 import { cliSessionRoute, readCliSessionRoute, type CliSessionRoute } from "../../../shared/cliSessionRoute";
 import {
   cliFreshReason,
@@ -815,7 +816,7 @@ import {
   type HarnessPresetLaunchPlan,
 } from "./harnessPresetLaunch";
 import { prepareHarnessLaunch } from "./harnessLaunchPrepare";
-import { decodeConnectionRoute, encodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
+import { decodeConnectionRoute, encodeConnectionRoute, isConnectionRoute, savedOpenCodeConnection } from "../../../shared/connectionRoute";
 import { apiConnectionSummary, openCodeConsoleModelSource } from "../../../shared/apiConnections";
 import { connectionSourceId } from "../../../shared/connectionCompatibility";
 import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId, isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
@@ -3695,6 +3696,25 @@ function savedOpenCodeModel(model?: string | null) {
     ? endpoint : null;
 }
 
+/** A same-computer handoff can keep a local OpenCode login. The portable
+ * Cloud copy deliberately cannot represent that login. Validate both saved
+ * identities using the same rules as reopening the terminal. */
+function openCodeCliHandoffRoute(row: TerminalSessionSummary) {
+  const saved = row.resumeMetadata;
+  const launch = saved?.launch;
+  if (saved?.openCodeSelection === undefined && launch?.openCodeSelection === undefined
+    && !(saved?.provider === "opencode" && (saved.connectionKeyVersion !== undefined
+      || launch?.connectionKeyVersion !== undefined || apiConnectionModel(launch?.model)))) return;
+  const selected = trackedCliResumeSelection("opencode", saved);
+  if (providerFromTool(row.toolType) !== "opencode" || saved?.provider !== "opencode" || !selected.model
+    || launch?.disableAutomaticApiKey || launch?.routeHomeId
+    || row.instanceId || row.credentialId || row.presetId || selected.instanceId || selected.credentialId || selected.presetId
+    || (!selected.openCodeSelection && !savedOpenCodeConnection(selected.model, selected.connectionKeyVersion))) {
+    throw new AdeExpectedError("Choose the original OpenCode account or key before handing off this CLI.", "user");
+  }
+  return { model: selected.model, openCodeSelection: selected.openCodeSelection, connectionKeyVersion: selected.connectionKeyVersion };
+}
+
 type SavedChatConnection = {
   credentialId?: string;
   presetId?: string;
@@ -3761,6 +3781,11 @@ async function verifyOpenCodeChatSwitch(session: AgentChatSession, descriptor: M
   return { ...target, keyVersion: version };
 }
 
+// Copilot PATs authenticate GitHub. They aren't selectable native billing keys.
+function versionedNativeKeyProvider(provider: string) {
+  return provider === "copilot" ? null : nativeKeyProvider(provider);
+}
+
 /** Only project a version from the same confirmed route. In particular, a
  * catalog refresh must never supply the revision for an older chat. */
 function chatConnectionReceipt(source: {
@@ -3789,7 +3814,7 @@ function chatConnectionReceipt(source: {
     }
     return version && savedOpenCodeModel(model) ? { connectionKeyVersion: version } : {};
   }
-  return version && source.openCodeSelection === undefined && nativeKeyProvider(source.provider)
+  return version && source.openCodeSelection === undefined && versionedNativeKeyProvider(source.provider)
     && source.credentialId === DEFAULT_API_CREDENTIAL_ID ? { connectionKeyVersion: version } : {};
 }
 
@@ -17842,7 +17867,7 @@ export function createAgentChatService(args: {
     implicit = false,
   ) => {
     if (version === undefined) return;
-    const vendor = nativeKeyProvider(route.provider);
+    const vendor = versionedNativeKeyProvider(route.provider);
     const key = vendor && !route.presetId && route.credentialId === DEFAULT_API_CREDENTIAL_ID
       ? newChatKeySummary(vendor) : null;
     if (!version || key?.source !== "store" || key.keyVersion !== version || key.rejectedAt || key.baseUrl
@@ -25747,6 +25772,7 @@ export function createAgentChatService(args: {
     const decision = decideParkedThreadReuse(parked, {
       provider,
       instanceId: parkedThreadAccountId(managed),
+      githubUserId: managed.session.githubUserId,
       presetId: managed.session.presetId?.trim() || null,
       credentialId: managed.session.credentialId?.trim() || null,
       routeKey: managed.session.connectionKeyVersion ?? parkedThreadRouteKey(provider, managed.session),
@@ -74186,7 +74212,7 @@ export function createAgentChatService(args: {
       || (selectedEndpoint && ((modelId || model) !== (resolvedModelId || normalizedModel)
         || (model && model !== (modelId || model))))
       || !(openCodeSelection || selectedEndpoint && !effectiveCredentialId
-        || nativeKeyProvider(effectiveProvider) && effectiveCredentialId === DEFAULT_API_CREDENTIAL_ID)
+        || versionedNativeKeyProvider(effectiveProvider) && effectiveCredentialId === DEFAULT_API_CREDENTIAL_ID)
     )) {
       throw new AdeExpectedError("Choose the API key and model together before starting this chat.", "user");
     }
@@ -74207,7 +74233,7 @@ export function createAgentChatService(args: {
     const implicitCloudKey = cloudKeyVersion !== undefined && requestedCredentialId == null;
     if (implicitCloudKey) {
       if (!mayPickKey || !isAdeCloudComputer() || !validChatKeyVersion(cloudKeyVersion)
-        || provider !== effectiveProvider || !nativeKeyProvider(effectiveProvider)
+        || provider !== effectiveProvider || !versionedNativeKeyProvider(effectiveProvider)
         || requestedInstanceId != null || requestedPresetId || requestedPresetSnapshot || openCodeSelection !== undefined) {
         throw new AdeExpectedError("Choose an available Cloud connection before starting this chat.", "user");
       }
@@ -75544,7 +75570,7 @@ export function createAgentChatService(args: {
   const automationOrigin = (args: Pick<AgentChatCreateArgs, "automationId" | "automationRunId">) =>
     args.automationId ? { automationId: args.automationId, automationRunId: args.automationRunId, surface: "automation" as const } : {};
 
-  type HandoffSignIn = { instanceId?: string; presetId?: string; credentialId?: string; cloudKeyVersion?: string };
+  type HandoffSignIn = SavedChatConnection & { instanceId?: string; cloudKeyVersion?: string };
 
   type HandoffControls = Pick<AgentChatCreateArgs, "permissionMode" | "reasoningEffort" | "fastMode">;
   type CliHandoffAttempt = { createdId?: string; brief?: AgentChatSession };
@@ -75678,8 +75704,10 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("No CLI conversation is available to fork. Choose a brief to start a chat from the terminal output.", "user");
     }
     const sourceRoute = cliSessionRoute(row);
-    if (sourceRoute.openCodeSelection || row.resumeMetadata?.openCodeSelection !== undefined) {
-      throw new AdeExpectedError("This computer can’t hand off a native OpenCode connection yet.", "user");
+    const openCodeRoute = openCodeCliHandoffRoute(row);
+    if (openCodeRoute && (attempt || choice || context.provider !== "opencode" || context.model !== openCodeRoute.model
+      || args.targetPresetId || args.githubUserId != null || (args.targetModelId?.trim() && args.targetModelId.trim() !== openCodeRoute.model))) {
+      throw new AdeExpectedError("Keep the CLI’s OpenCode model and connection for this handoff, or start a new chat.", "user");
     }
     const savedIds = [row.resumeMetadata?.presetId, row.resumeMetadata?.launch?.presetId, row.presetId];
     let directSource: ReturnType<typeof sessionConnectionRoute> = null;
@@ -75699,7 +75727,7 @@ export function createAgentChatService(args: {
       ? directHandoffPreset(directSource, args.targetModelId || directSource.model)
       : undefined;
     const direct = connectionDescriptor(directTargetId);
-    let targetDescriptor = direct ?? (requestedModelId
+    let targetDescriptor = openCodeRoute ? getModelById(openCodeRoute.model) : direct ?? (requestedModelId
       ? getModelById(requestedModelId) ?? resolveModelAlias(requestedModelId)
       : (context.provider ? await resolveContinuedSessionModel(context.provider, context.model) : null)
         ?? (context.provider ? getDefaultModelDescriptor(context.provider) : null)
@@ -75721,7 +75749,8 @@ export function createAgentChatService(args: {
     const requestedTargetLaneId = typeof args.targetLaneId === "string" ? args.targetLaneId.trim() : "";
     const targetLaneId = requestedTargetLaneId || row.laneId;
     const targetProvider = resolveProviderGroupForModel(targetDescriptor);
-    if (sourceRoute.requiresLocalKey) {
+    if ((sourceRoute.requiresLocalKey && !openCodeRoute)
+      || (openCodeRoute && (targetProvider !== "opencode" || targetDescriptor.id !== openCodeRoute.model))) {
       throw new AdeExpectedError("Choose an available connection for this CLI before handing it off.", "user");
     }
     const cloudCli = isAdeCloudComputer() && (context.provider === "codex" || context.provider === "claude");
@@ -75741,7 +75770,9 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("Choose Plan or Full access for this Codex handoff.", "user");
     }
     const codexPolicy = codexHandoff ? mapPermissionToCodex(args.permissionMode) : null;
-    const signIn: HandoffSignIn = direct ? { presetId: directTargetId }
+    const signIn: HandoffSignIn = openCodeRoute
+      ? { openCodeSelection: openCodeRoute.openCodeSelection, connectionKeyVersion: openCodeRoute.connectionKeyVersion }
+      : direct ? { presetId: directTargetId }
       : choice ? (choice.id.startsWith("key:") ? { credentialId: DEFAULT_API_CREDENTIAL_ID, cloudKeyVersion: choice.keyVersion } : {})
       : context.provider !== targetProvider || sourceRoute.presetId ? {}
       : sourceRoute.credentialId ? { credentialId: sourceRoute.credentialId }
@@ -75800,7 +75831,18 @@ export function createAgentChatService(args: {
     const targetModel = targetDescriptor.isCliWrapped ? targetDescriptor.providerModelId : targetDescriptor.id;
     // The transcript read, admission and first send can each yield. Check the
     // actual destination against the original choice at every commit point.
-    const recheckHandoff: HandoffTargetCheck | undefined = attempt ? (session) => {
+    const recheckHandoff: HandoffTargetCheck | undefined = openCodeRoute ? (session) => {
+      const current = sessionService.get(sourceId);
+      const route = current && openCodeCliHandoffRoute(current);
+      if (!current || current.archivedAt || current.startedAt !== sourceStartedAt || current.laneId !== sourceLaneId
+        || !route || route.model !== openCodeRoute.model || route.connectionKeyVersion !== openCodeRoute.connectionKeyVersion
+        || !sameConsoleSelection(route.openCodeSelection, openCodeRoute.openCodeSelection)
+        || session.provider !== "opencode" || session.modelId !== route.model || session.fellBackToModelId
+        || session.credentialId || session.presetId || session.instanceId || session.connectionKeyVersion !== route.connectionKeyVersion
+        || !sameConsoleSelection(session.openCodeSelection, route.openCodeSelection)) {
+        throw new AdeExpectedError("The OpenCode model or connection changed. Check the CLI before handing off.", "user");
+      }
+    } : attempt ? (session) => {
       recheckSource();
       recheckTarget?.();
       if (session.provider !== targetProvider || session.modelId !== args.targetModelId || session.model !== targetModel
