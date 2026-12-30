@@ -10,8 +10,29 @@ import { isDegradedSyncSnapshot, readLocalSyncStatus } from "../../lib/localSync
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { useProjectPageShown } from "../../lib/projectPageShown";
 import { BRAND } from "../../../shared/brand";
+import { captureError, wasReportedToSentry } from "../../../shared/sentry/capture";
 
 export type SyncConnections = ReturnType<typeof useSyncConnections>;
+
+// Polls, focus changes and sync events can all hit the same failure in a burst.
+let nextRefreshReportAt = 0;
+let suppressedRefreshErrors = 0;
+function reportBackgroundRefreshError(error: unknown): void {
+  if (wasReportedToSentry(error)) return;
+  const now = performance.now();
+  if (now < nextRefreshReportAt) {
+    suppressedRefreshErrors++;
+    return;
+  }
+  nextRefreshReportAt = now + 60_000;
+  captureError(error instanceof Error ? error : new Error("Background Connections refresh failed"), {
+    fingerprint: ["connections", "background_refresh"],
+    level: "warning",
+    handled: true,
+    extra: { suppressedRefreshErrors },
+  });
+  suppressedRefreshErrors = 0;
+}
 
 /** Display name for a machine snapshot, preferring its per-runtime name. */
 function machineDisplayName(status: SyncRoleSnapshot | null): string {
@@ -106,7 +127,7 @@ export function useSyncConnections() {
       // A forced read or page cleanup supersedes this request and its queue.
       if (pending.current === request) {
         pending.current = null;
-        if (request.again) void refresh().catch(() => {});
+        if (request.again) void refresh().catch(reportBackgroundRefreshError);
       }
     }
   }, []);
@@ -131,10 +152,10 @@ export function useSyncConnections() {
     })();
     const dispose = window.ade.sync.onEvent((event) => {
       if (event.type !== "sync-status" || cancelled) return;
-      void refresh().catch(() => {});
+      void refresh().catch(reportBackgroundRefreshError);
     });
     const refreshOnFocus = () => {
-      if (!cancelled) void refresh().catch(() => {});
+      if (!cancelled) void refresh().catch(reportBackgroundRefreshError);
     };
     window.addEventListener("focus", refreshOnFocus);
     return () => {
@@ -155,11 +176,11 @@ export function useSyncConnections() {
     // Only refresh immediately when the window itself returns from hidden;
     // the pageShown effect above already issues the forced read on page show.
     if (becameVisible) {
-      void refresh().catch(() => {});
+      void refresh().catch(reportBackgroundRefreshError);
     }
     const interval = window.setInterval(() => {
       // A timer tick carries no new information and needs no follow-up.
-      if (!pending.current) void refresh().catch(() => {});
+      if (!pending.current) void refresh().catch(reportBackgroundRefreshError);
     }, 5_000);
     return () => window.clearInterval(interval);
   }, [documentVisible, pageShown, refresh]);

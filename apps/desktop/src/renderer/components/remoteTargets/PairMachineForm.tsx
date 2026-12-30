@@ -13,6 +13,7 @@ import { stripElectronErrorWrapper } from "../../../shared/codedError";
 import { useAsyncAction } from "../../hooks/useAsyncAction";
 import type { RemoteRuntimeParsedPairingInput } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
+import { captureError, markReportedToSentry, wasReportedToSentry } from "../../../shared/sentry/capture";
 
 const fieldStyle: CSSProperties = {
   width: "100%",
@@ -75,8 +76,18 @@ export function PairMachineForm({
       if (cancelled) return;
       const name = isDegradedSyncSnapshot(status) ? "" : status.localDevice.name.trim();
       setDeviceName(name || "This computer");
-    }).catch(() => {
-      if (!cancelled) setDeviceName("This computer");
+    }).catch((error: unknown) => {
+      if (cancelled) return;
+      // The shared reader can replay the same rejection during backoff.
+      if (!wasReportedToSentry(error)) {
+        const eventId = captureError(error instanceof Error ? error : new Error("Pairing name lookup failed"), {
+          fingerprint: ["connections", "pairing_name"],
+          level: "warning",
+          handled: true,
+        });
+        if (eventId) markReportedToSentry(error);
+      }
+      setDeviceName("This computer");
     });
     return () => { cancelled = true; };
   }, []);
