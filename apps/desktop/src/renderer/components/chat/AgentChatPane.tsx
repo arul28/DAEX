@@ -28674,13 +28674,34 @@ function AgentChatPaneContent({
   // A new chat on ADE Cloud offers only the models ADE Cloud runs, each one to
   // pick (see `adeCloudProviderAuthStatus`), as Cursor Cloud narrows to its own.
   const adeCloudDraftAuthStatus = accountModelIds && !selectedSessionId ? adeCloudProviderAuthStatus : null;
+  // An awake DAEX Cloud chat reads that computer's runtime catalog. Keep the
+  // Cursor family there the same way a new draft and a resting chat already do.
+  // A borrowed Cloud runner on a local chat is not this chat's computer.
+  const chatOnDaexCloud = Boolean(
+    ownCloudInstanceId
+    || chatCloudComputer
+    || isCloudChatPin(chatRuntimePin)
+    || chatComputerResting
+  );
+  const daexCloudKeepsCursorFamily = Boolean(
+    accountModelIds
+    || chatOnDaexCloud
+    || (!selectedSessionId && adeCloudMode)
+  );
+  const currentChatKeepsCursorFamily = GROK_BUILD_CLOUD_VISIBLE
+    || daexCloudKeepsCursorFamily
+    || selectedSession?.provider === "cursor"
+    || resolveScopedModelDescriptor(selectedSessionModelId || modelId, modelCatalogScopeKey)?.family === "cursor";
+  const composerMentionModelIds = currentChatKeepsCursorFamily
+    ? handoffAvailableModelIds
+    : handoffAvailableModelIds.filter((id) => resolveScopedModelDescriptor(id, modelCatalogScopeKey)?.family !== "cursor");
   // The handoff's pickers offer the same models for the same reason.
   const restingHandoffPickerProps = restingModelsSource ? {
     modelsFromAccount: true,
     accountModels: restingModelsSource,
     catalogScopeKey: modelCatalogScopeKey,
     ...(restingModelIds ? { constrainToAvailableModelIds: true, skipRuntimeCatalogFilter: true, cursorAvailabilityMode: "all" as const } : {}),
-  } : {};
+  } : daexCloudKeepsCursorFamily ? { cursorAvailabilityMode: "all" as const } : {};
   // A side chat's picker lists only its provider's models (`modelProviderLock`).
   const composerConstrainModelSelection = modelSelectionConstrained || cursorCloudSessionActive || accountModelIds != null
     || modelProviderLock != null;
@@ -32230,11 +32251,11 @@ function AgentChatPaneContent({
             // it (or picking a non-cursor model another way) restores the full list.
             // With no list from the account yet, the picker shows every model this build knows.
             {...(composerModelsFromAccount && !accountModelIds && !composerConstrainModelSelection ? {} : { availableModelIds: composerAvailableModelIds })}
-            mentionModelIds={handoffAvailableModelIds}
+            mentionModelIds={composerMentionModelIds}
             catalogScopeKey={modelCatalogScopeKey}
             constrainModelSelection={composerConstrainModelSelection}
             skipRuntimeCatalogFilter={cursorCloudSessionActive || accountModelIds != null}
-            {...(accountModelIds ? { cursorAvailabilityMode: "all" as const } : {})}
+            {...(daexCloudKeepsCursorFamily ? { cursorAvailabilityMode: "all" as const } : {})}
             modelUnavailableMessage={cursorCloudSessionActive ? undefined : constrainedModelSelectionError ?? undefined}
             {...(adeCloudDraftAuthStatus
               ? { providerAuthStatus: adeCloudDraftAuthStatus, providerRuntimeMissing: NO_RUNTIME_MISSING }

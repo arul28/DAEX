@@ -49,6 +49,7 @@ import {
   type PermissionModeTone,
 } from "../shared/PermissionModePicker";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
+import { isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import { useFastModeEnabled } from "../../lib/fastModePolicy";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
 import {
@@ -609,6 +610,9 @@ export function CrossMachineHandoffModal({
           compact
           {...(modelIdsForMode ? { availableModelIds: modelIdsForMode } : {})}
           {...(mode === "fork" ? { filter: forkModelFilter } : {})}
+          {...(selectedMachine && isAdeCloudComputer({ machineKey: selectedMachine.machineKey })
+            ? { cursorAvailabilityMode: "all" as const }
+            : {})}
           {...(onOpenSignIn ? {
             onOpenSignIn: (family?: ProviderFamily) => onOpenSignIn(family, selectedMachineBinding),
           } : {})}

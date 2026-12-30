@@ -165,6 +165,7 @@ export function CloudSignInModelSwitcher({
         availableModelIds={availableModelIds}
         constrainToAvailableModelIds={true}
         skipRuntimeCatalogFilter={true}
+        cursorAvailabilityMode="all"
         offersAdeFreeModels={!cli}
         allowCliOnlyModels={cli}
         compact={true}
