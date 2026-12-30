@@ -87,6 +87,11 @@ export async function lastSave(
         where f.user_id = c.user_id and f.instance_id = c.instance_id
           and f.session_kind = 'cli' and f.provider = 'codex' and f.committed_at is not null
           and f.codex_cli_verified_key is not f.r2_key
+          and not exists (
+            select 1 from json_each(s.codex_cli_uploads) upload
+            where s.all_saved = 1 and json_extract(upload.value, '$.chat_id') = f.chat_id
+              and json_extract(upload.value, '$.r2_key') = f.r2_key
+          )
           -- The same computer may have registered under a new key. Only
           -- its later verified save of this same conversation replaces it.
           and not exists (

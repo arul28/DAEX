@@ -3,7 +3,6 @@ import { lstatSync, renameSync, type Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { verifiedCodexResumePath } from "../externalSessions/discoverCodex";
-import { pathsEqual } from "../shared/pathCompare";
 import { uuidV7TimestampMs } from "./codexSubagentUsage";
 import { CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED, crossMachineForkOversizeError } from "./crossMachineForkTransport";
 
@@ -255,9 +254,12 @@ export async function installPaginatedCodexFork(
   await fs.mkdir(home, { recursive: true, mode: 0o700 });
   let dir = await fs.realpath(home);
   for (const component of ["sessions", ...date]) {
-    dir = path.join(dir, component);
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    if (!pathsEqual(await fs.realpath(dir), dir)) throw incomplete();
+    const child = path.join(dir, component);
+    await fs.mkdir(child, { recursive: true, mode: 0o700 });
+    const actual = await fs.realpath(child);
+    // Keep the filesystem's casing, but never follow a link into another home.
+    if (actual !== child && (path.dirname(actual) !== dir || !(await fs.lstat(child)).isDirectory())) throw incomplete();
+    dir = actual;
   }
   const file = path.join(dir, "rollout-" + date.join("-") + "T" + time + "-" + id + ".jsonl");
   const staging = file + ".import";

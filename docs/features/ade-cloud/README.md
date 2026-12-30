@@ -1173,7 +1173,11 @@ for the current branch tips.
   Codex CLI and its conversations must be kept, cleanup checks each
   committed upload, including archived sessions. A complete save names
   its own upload in `cloud_fork_capsules.codex_cli_verified_key` (migration
-  0174). An older server cannot confirm it, so the computer retries next
+  0174). If you deleted a CLI, the computer confirms the deletion on
+  its next complete save. That confirmation covers only the saved upload.
+  A missing or archived session does not count as a deletion. Undoing a
+  deletion restores protection on the next save.
+  An older server cannot confirm it, so the computer retries next
   time. For an older save, update DAEX, wake the computer, restore any
   archived CLI and let it save again. Chat has a separate transcript
   it can replay.

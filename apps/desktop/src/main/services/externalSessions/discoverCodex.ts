@@ -760,12 +760,17 @@ export async function verifiedCodexResumePath(
   try {
     const file = await lookupCodexRollout(threadId, codexHome, { createdAt });
     if (!file || !matchesCodexLookup(path.basename(file), threadId)) return null;
-    const [root, actual, stat] = await Promise.all([
-      fs.promises.realpath(codexHome), fs.promises.realpath(file), fs.promises.lstat(file),
+    // The filesystem may spell this directory "Sessions". Use its real
+    // spelling without folding distinct account paths on case-sensitive disks.
+    const sessions = path.join(codexHome, "sessions");
+    const [root, actual, dir, stat] = await Promise.all([
+      fs.promises.realpath(sessions), fs.promises.realpath(file),
+      fs.promises.lstat(sessions), fs.promises.lstat(file),
     ]);
     // Accept a symlinked config home, never a file or folder redirected out of it.
-    const relative = path.relative(codexHome, file);
-    if (!stat.isFile() || !relative.startsWith(`sessions${path.sep}`) || path.join(root, relative) !== actual) return null;
+    if (!dir.isDirectory() || !stat.isFile()) return null;
+    const relative = path.relative(sessions, file);
+    if (relative.startsWith("..") || path.isAbsolute(relative) || path.join(root, relative) !== actual) return null;
     const prefix = await readCodexPrefix(actual, stat.size);
     return prefix && codexRolloutStartsWithThread(prefix, threadId) ? actual : null;
   } catch {

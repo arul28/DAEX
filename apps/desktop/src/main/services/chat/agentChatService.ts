@@ -77570,19 +77570,25 @@ export function createAgentChatService(args: {
     checkStopped();
   };
 
-  /**
-   * A moved CLI's move ended without anything reaching the destination: the
-   * CLI this move stopped starts again, resuming its conversation.
-   */
-  const restartCliAfterUnsentMove = (sessionId: string, record: Pick<AgentChatCrossMachineHandoffRecord, "handoffId" | "state">): void => {
-    if (cliStoppedByMove.get(sessionId) !== record.handoffId) return;
-    cliStoppedByMove.delete(sessionId);
-    if (record.state !== "failed" && record.state !== "cancelled") return;
-    // The destination may hold it (its capsule is kept for a reconciling retry).
-    if (crossMachineSource.outbox.read(record.handoffId)) return;
-    if (!ptyService?.resumeSession) return;
+  const cliRestartIssue = (sessionId: string, handoffId: string): string | null => {
+    if (cliStoppedByMove.get(sessionId) !== handoffId) return null;
     const row = cliMoveRow(sessionId);
-    if (row && cliMoveProvider(row) === "codex" && !cliMoveConfigHome("codex", recordedCliAccount(row) ?? "codex")) return;
+    return row && cliMoveProvider(row) === "codex" && !cliMoveConfigHome("codex", recordedCliAccount(row) ?? "codex")
+      ? "The Codex CLI is still stopped. Check its original account before resuming."
+      : null;
+  };
+
+  /** Resume only the CLI this unsent move stopped, on its own account. */
+  const restartCliAfterUnsentMove = (
+    sessionId: string,
+    record: Pick<AgentChatCrossMachineHandoffRecord, "handoffId" | "state" | "cliRestartBlocked">,
+  ): string | undefined => {
+    if (cliStoppedByMove.get(sessionId) !== record.handoffId) return;
+    const mayRestart = !record.cliRestartBlocked && (record.state === "failed" || record.state === "cancelled")
+      && !crossMachineSource.outbox.read(record.handoffId);
+    const issue = mayRestart ? cliRestartIssue(sessionId, record.handoffId) : null;
+    cliStoppedByMove.delete(sessionId);
+    if (!mayRestart || issue || !ptyService?.resumeSession) return issue ?? undefined;
     void ptyService.resumeSession({ sessionId }).then(() => {
       logger.info("agent_chat.cross_machine_cli_restarted_after_failed_move", { sessionId, handoffId: record.handoffId });
     }).catch((error) => {
@@ -80119,6 +80125,7 @@ export function createAgentChatService(args: {
         });
       });
     },
+    cliRestartIssue,
     noticeEnded: (sessionId, notice) => {
       if (cliMoveRow(sessionId)) {
         restartCliAfterUnsentMove(sessionId, notice.record);
@@ -120559,7 +120566,8 @@ ${schedule.prompt}`
       try {
         return await prepareCliCrossMachineMove(prepareArgs, cliRow);
       } catch (error) {
-        restartCliAfterUnsentMove(cliRow.id, { handoffId: prepareArgs.handoffId, state: "failed" });
+        const issue = restartCliAfterUnsentMove(cliRow.id, { handoffId: prepareArgs.handoffId, state: "failed" });
+        if (issue) throw new AdeExpectedError(`${issue}\n${getErrorMessage(error)}`, "user");
         throw error;
       }
     },

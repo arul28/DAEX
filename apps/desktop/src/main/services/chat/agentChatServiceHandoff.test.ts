@@ -279,6 +279,15 @@ async function startClaudeThread(service: { runSessionTurn: (args: { sessionId: 
 
 describe("createAgentChatService", () => {
   describe("handoffSession", () => {
+    function createCursorSource(service: ReturnType<typeof createService>["service"]) {
+      return service.createSession({
+        laneId: "lane-1",
+        provider: "cursor",
+        model: "composer-2",
+        modelId: "cursor/composer-2",
+      });
+    }
+
     it("forks a stopped child from saved history without reviving its old provider or changing the source", async () => {
       installRealTranscriptParser();
       const { service, sessionService, laneService } = createService();
@@ -988,12 +997,7 @@ describe("createAgentChatService", () => {
     it("forks a Cursor chat onto a fresh agent replaying the full source transcript", async () => {
       process.env.CURSOR_API_KEY = "cursor-test-key";
       const { service, aiIntegrationService } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       await service.sendMessage({
         sessionId: source.id,
         text: "Investigate the flaky migration test.",
@@ -1034,12 +1038,7 @@ describe("createAgentChatService", () => {
     it("forks a Cursor chat onto another provider by replaying the full transcript", async () => {
       process.env.CURSOR_API_KEY = "cursor-test-key";
       const { service, aiIntegrationService } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       await service.sendMessage({
         sessionId: source.id,
         text: "Keep the banner aligned with the composer.",
@@ -1068,12 +1067,7 @@ describe("createAgentChatService", () => {
       const CODEX_APP_SERVER_INPUT_MAX_CHARS = 1_048_576;
       installRealTranscriptParser();
       const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       writeTestTranscriptEnvelopes(source.id, [
         {
           sessionId: source.id,
@@ -1128,12 +1122,7 @@ describe("createAgentChatService", () => {
       const { service } = createService({
         onEvent: (event: AgentChatEventEnvelope) => events.push(event),
       });
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3].map((sequence) => ({
         sessionId: source.id,
         sequence,
@@ -1214,12 +1203,7 @@ describe("createAgentChatService", () => {
         onEvent: (event: AgentChatEventEnvelope) => events.push(event),
         onChatHandoffReplay,
       });
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3, 4].map((sequence) => ({
         sessionId: source.id,
         sequence,
@@ -1337,12 +1321,7 @@ describe("createAgentChatService", () => {
       const { service } = createService({
         onEvent: (event: AgentChatEventEnvelope) => events.push(event),
       });
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3, 4].map((sequence) => ({
         sessionId: source.id,
         sequence,
@@ -1438,12 +1417,7 @@ describe("createAgentChatService", () => {
       const { service } = createService({
         onEvent: (event: AgentChatEventEnvelope) => events.push(event),
       });
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3].map((sequence) => ({
         sessionId: source.id,
         sequence,
@@ -1566,12 +1540,7 @@ describe("createAgentChatService", () => {
       installRealTranscriptParser();
       const onChatHandoffReplay = vi.fn();
       const { service } = createService({ onChatHandoffReplay });
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       writeTestTranscriptEnvelopes(source.id, [{
         sessionId: source.id,
         sequence: 1,
@@ -1635,12 +1604,7 @@ describe("createAgentChatService", () => {
     it("refuses a handoff whose newest turn cannot fit the target model", async () => {
       installRealTranscriptParser();
       const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       writeTestTranscriptEnvelopes(source.id, [{
         sessionId: source.id,
         sequence: 1,
@@ -1705,12 +1669,7 @@ describe("createAgentChatService", () => {
         onEvent: (event: AgentChatEventEnvelope) => events.push(event),
         onChatHandoffReplay,
       });
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3, 4].map((sequence) => ({
         sessionId: source.id,
         sequence,
@@ -1826,12 +1785,7 @@ describe("createAgentChatService", () => {
       const { service } = createService({
         onEvent: (event: AgentChatEventEnvelope) => events.push(event),
       });
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3, 4].map((sequence) => ({
         sessionId: source.id,
         sequence,
@@ -1863,12 +1817,7 @@ describe("createAgentChatService", () => {
     it("restores the bounded replay when Codex rejects the first turn", async () => {
       installRealTranscriptParser();
       const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       writeTestTranscriptEnvelopes(source.id, [
         {
           sessionId: source.id,
@@ -1905,12 +1854,7 @@ describe("createAgentChatService", () => {
     it("blocks an overlapping Codex send before it can race replay restoration", async () => {
       installRealTranscriptParser();
       const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       writeTestTranscriptEnvelopes(source.id, [
         {
           sessionId: source.id,
@@ -1993,12 +1937,7 @@ describe("createAgentChatService", () => {
     it("gives a forked Cursor chat's first send the source conversation as context", async () => {
       process.env.CURSOR_API_KEY = "cursor-test-key";
       const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       await service.sendMessage({
         sessionId: source.id,
         text: "Investigate the flaky migration test.",
@@ -2032,12 +1971,7 @@ describe("createAgentChatService", () => {
     it("replays a forked transcript into a Cursor target exactly once, across a restart", async () => {
       process.env.CURSOR_API_KEY = "cursor-test-key";
       const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       await service.sendMessage({
         sessionId: source.id,
         text: "Replay this Cursor transcript exactly once.",
@@ -2078,12 +2012,7 @@ describe("createAgentChatService", () => {
     it("discloses truncation when a forked Cursor transcript exceeds the context window", async () => {
       process.env.CURSOR_API_KEY = "cursor-test-key";
       const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
+      const source = await createCursorSource(service);
       for (let index = 0; index < 6; index += 1) {
         await service.sendMessage({
           sessionId: source.id,
@@ -4513,6 +4442,46 @@ describe("createAgentChatService", () => {
       };
       return { accepted, transport };
     }
+
+    it("keeps a stopped CLI off the wrong account and reports it when a brief move fails", async () => {
+      installCleanCrossMachineGitFixture();
+      const { db, values } = handoffDb();
+      const { accepted, transport } = carriedWorkTransport({});
+      const resumeSession = vi.fn(async () => undefined);
+      const { service, sessionService } = createService({
+        db,
+        getLocalMachineKey: () => "machine-a",
+        crossMachineHandoffTransport: () => transport as any,
+        ptyService: {
+          getRuntimeState: () => "idle",
+          canAcceptScheduledTurn: () => true,
+          stopAndWaitForExit: async (id: string) => {
+            sessionService.end({ sessionId: id, status: "completed" });
+            return true;
+          },
+          resumeSession,
+          previewTerminal: async () => ({ transcript: "Current terminal" }),
+        },
+      });
+      try {
+        const sessionId = "cli-original-account-gone";
+        sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex", ptyId: "live" });
+        mockState.sessions.get(sessionId)!.resumeMetadata = { provider: "codex", instanceId: "removed" };
+        await service.startCrossMachineHandoff({
+          sourceSessionId: sessionId, machine: "Mac mini", mode: "brief", requestedBy: "user", targetModelId: "",
+        });
+        await vi.waitFor(() => {
+          expect(values.get(`agent-chat-cross-machine-move:v1:${sessionId}`)).toMatchObject({
+            record: { state: "failed", cliRestartBlocked: true, reason: expect.stringMatching(/original account/) },
+          });
+        });
+        expect(accepted).toHaveLength(0);
+        expect(sessionService.get(sessionId)?.status).toBe("completed");
+        expect(resumeSession).not.toHaveBeenCalled();
+      } finally {
+        service.forceDisposeAll();
+      }
+    });
 
     it("carries scheduled work on a single move and cancels only recreated jobs", async () => {
       installCleanCrossMachineGitFixture();

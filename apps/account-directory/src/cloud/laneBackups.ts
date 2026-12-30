@@ -76,6 +76,8 @@ const SHA = /^[0-9a-f]{40,64}$/;
 const KINDS: ReadonlySet<string> = new Set(["bundle", "patch"]);
 /** Most problems kept on the row. */
 export const BACKUP_MAX_PROBLEMS = 20;
+/** Additional histories beyond this limit remain protected. */
+const MAX_CLI_CONFIRMATIONS_PER_SAVE = 500;
 /** The account's backups in one list. */
 const LIST_LIMIT = 200;
 
@@ -728,6 +730,20 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
   // What the state on the row doesn't say (`cloud_computer_saves`): an older DAEX tells none of it, and then nothing counts on it.
   const lanesInUse = Array.isArray(body.lanesInUse) && body.lanesInUse.every((id): id is string => typeof id === "string" && ROW_ID.test(id)) ? body.lanesInUse : null;
   const allSaved = body.allSaved === true && state === "current";
+  // The first report asks only about this computer's unverified histories,
+  // including saves made under an older machine key. Anything outside the
+  // bounded reply stays protected. A missing answer never means deleted.
+  const uploads = state === "current" && !allSaved
+    ? (await env.DB.prepare(`
+        select chat_id, r2_key from cloud_fork_capsules
+        where user_id = ? and instance_id = ? and session_kind = 'cli' and provider = 'codex'
+          and committed_at is not null and codex_cli_verified_key is not r2_key
+        limit ?
+      `).bind(userId, computer.instance_id, MAX_CLI_CONFIRMATIONS_PER_SAVE).all<{ chat_id: string; r2_key: string }>()).results ?? []
+    : [];
+  const unverifiedCodexCliIds = [...new Set(uploads.map((upload) => upload.chat_id))];
+  const deleted = allSaved && Array.isArray(body.deletedCodexCliIds) && body.deletedCodexCliIds.length <= MAX_CLI_CONFIRMATIONS_PER_SAVE
+    && body.deletedCodexCliIds.every((id) => typeof id === "string" && ROW_ID.test(id)) ? body.deletedCodexCliIds : [];
   const archivedAt = typeof body.archivedAt === "number" && Number.isFinite(body.archivedAt) && body.archivedAt > 0 ? Math.min(body.archivedAt, now) : null;
   // A report comes from a computer that is awake: it no longer rests with any earlier report.
   await env.DB.batch([
@@ -741,10 +757,23 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
     ...(body.archivedAt !== undefined && computer.lane_id ? [laneRunnerArchiveStatement(
       env, userId, computer.lane_id, archivedAt !== null, now, { instanceId: computer.instance_id, reportId },
     )] : []),
+    // Pin the upload identities on the first report. Retries may only narrow
+    // that snapshot. A replacement that landed in between needs its own save.
     env.DB.prepare(`
-      insert into cloud_computer_saves (instance_id, user_id, report_id, all_saved, ignored_saved, lanes_in_use) values (?, ?, ?, ?, ?, ?)
-      on conflict (instance_id) do update set report_id = excluded.report_id, all_saved = excluded.all_saved, ignored_saved = excluded.ignored_saved, lanes_in_use = excluded.lanes_in_use
-    `).bind(computer.instance_id, userId, reportId, allSaved ? 1 : 0, body.ignoredSaved === true ? 1 : 0, lanesInUse && JSON.stringify(lanesInUse)),
+      insert into cloud_computer_saves (instance_id, user_id, report_id, all_saved, ignored_saved, lanes_in_use, codex_cli_uploads)
+      values (?, ?, ?, ?, ?, ?, ?)
+      on conflict (instance_id) do update set report_id = excluded.report_id, all_saved = excluded.all_saved,
+        ignored_saved = excluded.ignored_saved, lanes_in_use = excluded.lanes_in_use,
+        codex_cli_uploads = case
+          when cloud_computer_saves.report_id is not excluded.report_id then excluded.codex_cli_uploads
+          when excluded.all_saved = 0 then cloud_computer_saves.codex_cli_uploads
+          when ? is not null then (
+            select json_group_array(json(upload.value)) from json_each(cloud_computer_saves.codex_cli_uploads) upload
+            where json_extract(upload.value, '$.chat_id') in (select value from json_each(?))
+          )
+        end
+    `).bind(computer.instance_id, userId, reportId, allSaved ? 1 : 0, body.ignoredSaved === true ? 1 : 0,
+      lanesInUse && JSON.stringify(lanesInUse), uploads.length ? JSON.stringify(uploads) : null, deleted.length || null, JSON.stringify(deleted)),
     env.DB.prepare(`update cloud_computers set ignored_files_json = json_set(ignored_files_json, '$.copied', ${IGNORED_FILES_COPIED_SQL}) where instance_id = ? and ignored_files_json is not null`)
       .bind(computer.instance_id),
   ]);
@@ -759,7 +788,7 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
     stage: body.ignoredSaved === undefined ? "ignored_unspecified" : body.ignoredSaved === false ? "ignored_unconfirmed"
       : body.ignoredSaved === true ? "ignored_confirmed" : "unknown",
     ...(!body.complete && body.interrupted === true ? { interrupted: true } : {}) });
-  return json({ state } satisfies CloudBackupReportAnswer);
+  return json({ state, ...(unverifiedCodexCliIds.length ? { unverifiedCodexCliIds } : {}) } satisfies CloudBackupReportAnswer);
 }
 
 /**

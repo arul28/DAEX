@@ -6730,6 +6730,8 @@ export type AgentChatCrossMachineHandoffRecord = {
   updatedAt: string;
   /** Plain-sentence reason for `failed`, `cancelled` and `unknown`. */
   reason: string | null;
+  /** The failed move left its CLI stopped. Show the recovery reason immediately. */
+  cliRestartBlocked?: boolean;
   targetLaneId: string | null;
   targetSessionId: string | null;
   /** The destination's project id, so a client can open the chat on that machine and project. */

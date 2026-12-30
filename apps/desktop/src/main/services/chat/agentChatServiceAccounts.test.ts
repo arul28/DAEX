@@ -337,6 +337,9 @@ it("restores a paginated Codex fork after its parents disappear, excluding later
   const parent = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0022";
   const leaf = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0033";
   chat.threadId = leaf;
+  // This is the existing sessions folder on case-insensitive disks and a
+  // separate folder on case-sensitive disks. Both must restore and reopen.
+  fs.mkdirSync(path.join(home, "Sessions"), { recursive: true });
   const dir = path.join(home, "sessions", "2026", "12", "29");
   fs.mkdirSync(dir, { recursive: true });
   const file = (id: string) => path.join(dir, "rollout-2026-12-29T00-00-00-" + id + ".jsonl");

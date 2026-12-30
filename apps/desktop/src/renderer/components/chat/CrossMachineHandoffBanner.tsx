@@ -116,8 +116,8 @@ export function CrossMachineHandoffBanner({
   record: AgentChatCrossMachineHandoffRecord | null | undefined;
   /** The machine the chat runs on; every call goes to that brain. */
   runtimePin: OpenProjectBinding | null;
-  /** The brain's answer, applied before the live event arrives. */
-  onRecord: (next: AgentChatCrossMachineHandoffRecord | null) => void;
+  /** Chat applies the reply immediately. The CLI follows session row updates. */
+  onRecord?: (next: AgentChatCrossMachineHandoffRecord | null) => void;
   style?: CSSProperties;
 }) {
   const [busy, setBusy] = useState<BannerAction | null>(null);
@@ -187,7 +187,7 @@ export function CrossMachineHandoffBanner({
         brief: () => withChatPin(runtimePin, (chatPin) => api.retryCrossMachineHandoff({ ...session, asBrief: true }, chatPin)),
       };
       const next = await calls[action]();
-      onRecord(next);
+      onRecord?.(next);
     } catch (error) {
       showToast({
         tone: "warning",
@@ -316,13 +316,13 @@ export function CrossMachineHandoffBanner({
         // Amber, not red: the chat is fine here; only the move didn't happen.
         tone: "warning",
         title: `Couldn't move to ${machine}`,
-        detail: detailsOpen && record.reason
+        detail: (detailsOpen || record.cliRestartBlocked) && record.reason
           ? <span className="block whitespace-pre-wrap break-words">{record.reason}</span>
           : alreadyContinues ?? undefined,
         actions: [
           { label: "Retry", busy: busy === "retry", onClick: () => void run("retry") },
-          // Only a fork that failed while packing (no checkpoint yet): one
-          // that went further may have arrived, and blocks a new move.
+          // The source cleared the checkpoint only if it knows the fork
+          // never landed, including a refusal during preflight.
           ...(record.mode === "fork" && record.checkpoint == null
             ? [{
               label: "Send as brief instead",
@@ -343,7 +343,7 @@ export function CrossMachineHandoffBanner({
             disabled: Boolean(busy),
             onClick: () => void run("cancel"),
           },
-          ...(record.reason
+          ...(record.reason && !record.cliRestartBlocked
             ? [{
               label: detailsOpen ? "Hide details" : "Details",
               variant: "link" as const,

@@ -69,6 +69,7 @@ import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import { CliSessionWorkSurfaceHeader } from "./CliSessionWorkSurfaceHeader";
 import { CliActionsScope, CliActionsSidePane, CliCloudQueue, CliPromptDock, CliTerminalRegion, useCliHasPendingCards } from "./CliAgentPane";
 import { CliSignInSlot } from "./CliSignInSlot";
+import { CrossMachineHandoffBanner } from "../chat/CrossMachineHandoffBanner";
 import { WorkCliInputBox } from "./WorkCliInputBox";
 import { isTrackedAgentCliToolType } from "../../../shared/types";
 import {
@@ -123,6 +124,22 @@ function isAgentCliSession(session: TerminalSessionSummary): boolean {
     session.toolType
     && session.toolType !== "shell"
     && !isChatToolType(session.toolType),
+  );
+}
+
+/** A failed move can leave a CLI running again or stopped on its original account. */
+function CliMoveFailure({ session, runtimePin }: {
+  session: TerminalSessionSummary;
+  runtimePin?: OpenProjectBinding | null;
+}) {
+  const binding = useAppStore((state) => runtimePin ?? state.projectBinding);
+  return (
+    <CrossMachineHandoffBanner
+      key={session.crossMachineHandoff?.handoffId}
+      sessionId={session.id}
+      record={session.crossMachineHandoff}
+      runtimePin={binding}
+    />
   );
 }
 
@@ -736,6 +753,8 @@ function ClosedCliSessionSurface({
         onOpenFullView={onOpenFullView}
         runtimePin={runtimePin}
       />
+      {agentCli && session.crossMachineHandoff?.state === "failed"
+        ? <CliMoveFailure session={session} runtimePin={runtimePin} /> : null}
       <div className="relative flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-4 py-3">
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-fg/[0.06] pb-2">
           <div className="min-w-0 truncate text-[11px] text-muted-fg/60">
@@ -852,6 +871,8 @@ function CliSessionSurface({
         onOpenFullView={onOpenFullView}
         runtimePin={runtimePin}
       />
+      {inputBoxAvailable && session.crossMachineHandoff?.state === "failed"
+        ? <CliMoveFailure session={session} runtimePin={runtimePin} /> : null}
       <div className="relative flex min-h-0 flex-1 flex-col">
         <CliTerminalRegion key={session.id}>
           <TerminalView

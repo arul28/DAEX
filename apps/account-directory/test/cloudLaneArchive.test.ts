@@ -3,6 +3,7 @@ import { MOVE_STILL_HELD_COMMAND } from "../src/cloud/computerCommands";
 import { CLOUD_INSTANCE_HEADER } from "../src/cloud/contract";
 import { releaseLaneRunnerComputers, runDeleteAsks } from "../src/cloud/deleteAsks";
 import { deleteThroughGate } from "../src/cloud/deleteGate";
+import { lastSave } from "../src/cloud/deleteSave";
 import { failUnjoinedLaunches } from "../src/cloud/launches";
 import { archiveLaneRunners, cancelLaneRunnerCleanup, routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived, runLaneArchives } from "../src/cloud/laneArchive";
 import { markRestedWithBackups, routeLaneBackups } from "../src/cloud/laneBackups";
@@ -33,7 +34,7 @@ const provider = {
   deleteInstance: async (instanceId: string) => void deleted.push(instanceId),
 } as unknown as CloudProvider;
 
-type Told = { complete?: boolean; lanes?: unknown[]; allSaved?: boolean; ignoredSaved?: boolean; lanesInUse?: string[] };
+type Told = { complete?: boolean; lanes?: unknown[]; allSaved?: boolean; ignoredSaved?: boolean; lanesInUse?: string[]; deletedCodexCliIds?: string[] };
 const report = async (reportId: string, archivedAt: number | null, { lanes = [{ laneId: "lane-1", state: "clean" }], complete = true, ...told }: Told = {}) => {
   const url = new URL("https://directory.test/cloud/backups/report");
   const body = JSON.stringify({ instanceId: "abcde12345", reportId, complete, lanes, archivedAt, allSaved: true, ignoredSaved: true, lanesInUse: archivedAt == null ? ["lane-1"] : [], ...told });
@@ -173,7 +174,36 @@ it("archives a sleeping lane at once, and its computer goes only when its last s
   expect(await deleteSessionCopy(env, "user-1", "key-a", "second")).toBe(true);
   expect(await archive("lane-1", true)).toBe(200);
   expect(stays).toContain("Codex CLI");
-  exec("update cloud_fork_capsules set codex_cli_verified_key=r2_key where chat_id='second'");
+  // Only a positive local deletion in the current save releases this
+  // upload. A newer copy and a later save after Undo each restore the hold.
+  const firstSave = "c".repeat(32);
+  const asked = await report(firstSave, null, { allSaved: false });
+  expect(asked).toMatchObject({ unverifiedCodexCliIds: expect.arrayContaining(["second"]) });
+  const check = () => lastSave(env, "abcde12345", { chats: true, restingOnly: true });
+  const confirm = (id: string) => report(id, null, { deletedCodexCliIds: ["second"] });
+  await confirm(firstSave);
+  await rest(firstSave);
+  expect(await check()).toMatchObject({ ok: true });
+  exec("update cloud_fork_capsules set r2_key='replacement', committed_at=3 where chat_id='second'");
+  expect(await check()).toMatchObject({ ok: false });
+  // A delayed retry of the original final report must not clear the new upload.
+  await confirm(firstSave);
+  await rest(firstSave);
+  expect(await check()).toMatchObject({ ok: false });
+  const secondSave = "d".repeat(32);
+  await report(secondSave, null, { allSaved: false });
+  await confirm(secondSave);
+  await rest(secondSave);
+  expect(await check()).toMatchObject({ ok: true });
+  const afterUndo = "e".repeat(32);
+  await report(afterUndo, null, { allSaved: false });
+  await report(afterUndo, null);
+  await rest(afterUndo);
+  expect(await check()).toMatchObject({ ok: false });
+  const afterDelete = "f".repeat(32);
+  await report(afterDelete, null, { allSaved: false });
+  await confirm(afterDelete);
+  await rest(afterDelete);
   expect(await archive("lane-1", true)).toBe(200);
   expect([deleted, stays]).toEqual([["abcde12345"], undefined]);
   expect((await kept()).map(([laneId, at]) => [laneId, at != null])).toEqual([["lane-1", true]]);

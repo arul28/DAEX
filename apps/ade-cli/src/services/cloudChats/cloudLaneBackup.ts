@@ -674,6 +674,8 @@ export type LaneBackupRunDeps = {
    * when they are. Only then does the server let the computer of an archived lane go once it rests with this save.
    */
   onSaved?: (tell: () => Promise<void>) => void;
+  /** Recheck these unverified CLI ids at the final report, including retries after Undo. */
+  confirmedCliDeletes?: (ids: string[]) => string[];
   retryPauseMs?: number;
 };
 
@@ -1244,7 +1246,11 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       summary.state = answer.state;
       if (answer.state === "current") {
         deps.onSaved?.(async () => {
-          await twice(() => api.reportLaneBackups({ ...told, allSaved: true }));
+          await twice(() => {
+            const deletedCodexCliIds = answer.unverifiedCodexCliIds?.length
+              ? deps.confirmedCliDeletes?.(answer.unverifiedCodexCliIds) : undefined;
+            return api.reportLaneBackups({ ...told, allSaved: true, ...(deletedCodexCliIds?.length ? { deletedCodexCliIds } : {}) });
+          });
         });
       }
     }

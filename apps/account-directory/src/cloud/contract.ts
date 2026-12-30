@@ -3402,6 +3402,8 @@ export type CloudBackupReport = {
   lanesInUse?: string[];
   /** The save's last report: the chats, their history and the CLI and shell copies are on the account too, so an archived lane's computer may go (`laneArchive.ts`). */
   allSaved?: boolean;
+  /** Of the unverified CLIs the account asked about, those confirmed deleted in this save. */
+  deletedCodexCliIds?: string[];
 };
 /** A restore on the destination computer, separate from putting the lane back in the list. */
 export const CLOUD_RESTORE_RESULTS = [
@@ -3411,7 +3413,7 @@ export const CLOUD_RESTORE_RESULTS = [
 ] as const;
 export type CloudRestoreResult = typeof CLOUD_RESTORE_RESULTS[number];
 
-export type CloudBackupReportAnswer = { state: CloudBackupReportState };
+export type CloudBackupReportAnswer = { state: CloudBackupReportState; unverifiedCodexCliIds?: string[] };
 /**
  * What the person did to a computer's lane while it slept: its brain reads this at each wake, before any message, and at
  * each save, does the same there, and says each is done (`POST { instanceId, laneId, archived }`).

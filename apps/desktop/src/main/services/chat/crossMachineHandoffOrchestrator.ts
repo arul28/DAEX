@@ -271,6 +271,8 @@ export type CrossMachineHandoffOrchestratorDeps = {
   showApprovalCard: (sessionId: string, card: CrossMachineMoveApprovalCard) => void;
   /** A durable one-line transcript notice for a move that ended without landing. */
   noticeEnded: (sessionId: string, notice: CrossMachineMoveEndedNotice) => void;
+  /** A CLI stopped for an unsent move may no longer have its original account. */
+  cliRestartIssue?: (sessionId: string, handoffId: string) => string | null;
   /** Tell the phone: an agent asked to move the chat, or an unwatched move ended. */
   notifyPerson?: (sessionId: string, record: AgentChatCrossMachineHandoffRecord, title: string | null) => void;
   /** Content-free hook for product analytics: a move reached a terminal state (never for a deleted chat). */
@@ -447,6 +449,9 @@ class UncheckedCapsuleError extends Error {
   }
 }
 
+/** A local capability check, before a capsule was stored or sent. */
+class UnsupportedCodexHistoryError extends Error {}
+
 /** The destination answered acceptance in a shape ADE can't read; it may hold the chat. */
 class UnreadableAcceptError extends Error {
   constructor(machineName: string) {
@@ -553,7 +558,14 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     reason: string,
     options: { acceptanceStarted?: boolean } = {},
   ): AgentChatCrossMachineHandoffRecord => {
-    const next = write(sessionId, persisted, { state, reason });
+    const restartIssue = state === "failed" && !options.acceptanceStarted
+      ? deps.cliRestartIssue?.(sessionId, persisted.record.handoffId)
+      : null;
+    const next = write(sessionId, persisted, {
+      state,
+      reason: restartIssue ? `${restartIssue}\n${reason}` : reason,
+      ...(restartIssue ? { cliRestartBlocked: true } : {}),
+    });
     knownUserMessages.delete(sessionId);
     // A deleted chat: `write` already dropped the move and its capsule, and
     // there is no transcript to note it in and no chat to tell anyone about.
@@ -1062,7 +1074,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     const checkDestination = async () => {
       const result = await callPreflight(transport, input);
       if (!result.blockingErrors.length && history?.codexPaginated && result.codexPaginatedSupport !== 1) {
-        throw new Error(`Update ${BRAND.NAME} on ${persisted.record.targetMachineName} to move this Codex history, or send a brief.`);
+        throw new UnsupportedCodexHistoryError(`Update ${BRAND.NAME} on ${persisted.record.targetMachineName} to move this Codex history, or send a brief.`);
       }
       return result;
     };
@@ -1377,6 +1389,12 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       }
     } catch (error) {
       const current = deps.readPersisted(sessionId) ?? persisted;
+      if (error instanceof UnsupportedCodexHistoryError && !acceptanceStarted) {
+        // Preflight refused before the destination saw any history. The
+        // person can choose a brief without risking a second acceptance.
+        end(sessionId, { ...current, record: { ...current.record, checkpoint: null } }, "failed", error.message);
+        return;
+      }
       if (
         error instanceof StaleCapsuleError
         || error instanceof UncheckedCapsuleError
@@ -1484,7 +1502,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       }
       checkedOutbox.add(oldId);
     }
-    const next = write(sourceSessionId, persisted, { state: "sending", reason: null, checkpoint: null });
+    const next = write(sourceSessionId, persisted, { state: "sending", reason: null, checkpoint: null, cliRestartBlocked: undefined });
     void run(sourceSessionId);
     return next.record;
   };

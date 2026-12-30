@@ -1447,6 +1447,24 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         logger,
         lanes: deps.backupLanes,
         mayGoOn: () => idle() && Date.now() < deadline,
+        confirmedCliDeletes(ids) {
+          // Only a durable CLI deletion counts. Missing sessions and hidden
+          // or archived rows alone say nothing. Undo in any project wins.
+          const deleted = new Set<string>();
+          const live = new Set<string>();
+          const requested = JSON.stringify(ids);
+          for (const runtime of runtimes) {
+            const rows = runtime.db.all<{ id: string; deleted: number }>(`
+              select id, 0 as deleted from terminal_sessions where id in (select value from json_each(?))
+              union all
+              select id, reopened_chat_id is null as deleted from deleted_chats
+              where kind = 'cli' and provider = 'codex' and origin in ('delete', 'lane_delete')
+                and id in (select value from json_each(?))
+            `, [requested, requested]);
+            for (const row of rows) (row.deleted ? deleted : live).add(row.id);
+          }
+          return [...deleted].filter((id) => !live.has(id));
+        },
         onSaved: (tell) => {
           tellSaved = tell;
         },

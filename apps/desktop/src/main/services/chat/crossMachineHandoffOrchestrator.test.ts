@@ -53,6 +53,10 @@ const READY_PREFLIGHT = {
   warnings: [],
 };
 
+function cleanSource(branchRef: string) {
+  return { originUrl: ORIGIN, rawOriginUrl: ORIGIN, branchRef, headSha: "a".repeat(40), blockers: [], changes: null };
+}
+
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -146,14 +150,7 @@ function createHarness(options: { permissionLevel?: string; turnActive?: boolean
     },
     listPersisted: store.listMoves,
     chatExists: (sessionId) => sessionId === SESSION && chat.exists,
-    inspectSource: async () => ({
-      originUrl: ORIGIN,
-      rawOriginUrl: ORIGIN,
-      branchRef: "feature/login",
-      headSha: "a".repeat(40),
-      blockers: [],
-      changes: null,
-    }),
+    inspectSource: async () => cleanSource("feature/login"),
     listUserMessageIds: () => [...chat.userMessageIds],
     prepare: async (args) => {
       prepared.push(structuredClone(args));
@@ -166,7 +163,11 @@ function createHarness(options: { permissionLevel?: string; turnActive?: boolean
         version: 1,
         handoffId: args.handoffId,
         createdAt: "2026-10-07T10:00:00.000Z",
-        ...(options.codexCli ? { cli: { provider: "codex", continuation: args.mode === "brief" ? "fresh" : "resume" } } : {}),
+        ...(options.codexCli ? { cli: {
+          provider: "codex",
+          continuation: args.mode === "brief" ? "fresh" : "resume",
+          ...(args.mode === "fork" ? { conversation: { kind: "codex-rollout", codexPaginated: true } } : {}),
+        } } : {}),
         source: {
           machineName: "MacBook",
           sessionId: SESSION,
@@ -413,14 +414,7 @@ function createBatchHarness() {
       listOpenBatches: () => [...persistedBatches.values()],
       listBatchChats: async () => structuredClone(chats),
       listBatchLanes: async () => structuredClone(lanes),
-      inspectBatchLane: async (laneId) => ({
-        originUrl: ORIGIN,
-        rawOriginUrl: ORIGIN,
-        branchRef: lanes.find((lane) => lane.laneId === laneId)!.branchRef,
-        headSha: "a".repeat(40),
-        blockers: [],
-        changes: null,
-      }),
+      inspectBatchLane: async (laneId) => cleanSource(lanes.find((lane) => lane.laneId === laneId)!.branchRef),
       prepareBatchLane: async ({ importId, lane }) => ({
         importId,
         sourceMachineName: "source machine",
@@ -435,14 +429,7 @@ function createBatchHarness() {
     },
     inspectSource: async (sessionId) => {
       const lane = lanes.find((candidate) => candidate.laneId === chats.find((chat) => chat.sessionId === sessionId)!.laneId)!;
-      return {
-        originUrl: ORIGIN,
-        rawOriginUrl: ORIGIN,
-        branchRef: lane.branchRef,
-        headSha: "a".repeat(40),
-        blockers: [],
-        changes: null,
-      };
+      return cleanSource(lane.branchRef);
     },
     chatExists: () => true,
     listUserMessageIds: () => [],
@@ -931,15 +918,22 @@ describe("cross-machine move orchestrator", () => {
     }
   });
 
-  it("lets the person choose a brief after the destination refused Codex CLI history before launch", async () => {
+  it.each(["preflight", "accept"])("lets the person choose a brief after Codex CLI history is refused at %s", async (stage) => {
     const h = createHarness({ codexCli: true });
     h.setAccept(() => {
       throw new Error("Remote ADE service method chat.acceptCrossMachineHandoff failed (code 400): cross_machine_cli_history_refused: History differs.");
     });
-    h.setPreflight(() => ({ ...READY_PREFLIGHT, cliMoveSupport: 1, forkHandoffSupport: { supported: true } }));
+    h.setPreflight(() => ({
+      ...READY_PREFLIGHT, cliMoveSupport: 1, forkHandoffSupport: { supported: true },
+      ...(stage === "accept" ? { codexPaginatedSupport: 1 } : {}),
+    }));
     const first = await h.start({ mode: "fork", targetModelId: "openai/gpt-5.4" });
-    expect(await h.settled()).toMatchObject({ state: "failed", checkpoint: null, reason: "History differs." });
-    expect(h.accepted).toHaveLength(1);
+    expect(await h.settled()).toMatchObject({
+      state: "failed", checkpoint: null,
+      reason: stage === "accept" ? "History differs." : expect.stringContaining("Codex history"),
+    });
+    const refusedAtAccept = stage === "accept" ? 1 : 0;
+    expect(h.accepted).toHaveLength(refusedAtAccept);
     expect(h.hasOutbox(first.handoffId)).toBe(false);
     expect((await h.orchestrator.getOptions(SESSION)).blockers.map((blocker) => blocker.id)).not.toContain("move_unknown");
     h.setAccept((capsule) => ({
@@ -950,7 +944,10 @@ describe("cross-machine move orchestrator", () => {
     await h.orchestrator.retry(SESSION, { asBrief: true });
     expect(await h.settled()).toMatchObject({ state: "continued" });
     expect(h.prepared.at(-1)?.mode).toBe("brief");
-    expect(h.accepted).toHaveLength(2);
+    expect(h.accepted).toHaveLength(refusedAtAccept + 1);
+    const sent = h.accepted.at(-1)?.capsule.cli;
+    expect(sent).toMatchObject({ provider: "codex", continuation: "fresh" });
+    expect(sent?.conversation).toBeUndefined();
   });
 
   // A move that may have landed: its answer was lost, or it failed after

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
+import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { CLOUD_CAPSULE_MAX_BYTES, CLOUD_CAPSULE_MAX_PART_BYTES } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { AdeRuntime } from "../../bootstrap";
@@ -119,6 +120,7 @@ describe("createCloudRestSave capsules", () => {
     const idleSave = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => idle });
     return {
       api,
+      runtime,
       adeHome,
       chat,
       hangPrepare: (next: boolean) => {
@@ -140,6 +142,35 @@ describe("createCloudRestSave capsules", () => {
       },
     };
   };
+
+  it("confirms only explicit Codex CLI deletions and rechecks Undo on the next save", async () => {
+    const { DatabaseSync } = loadNodeSqlite();
+    const db = new DatabaseSync(":memory:");
+    const rest = setup(undefined, { endOffset: 1, available: true });
+    try {
+      db.exec(`
+        create table deleted_chats (id text, kind text, provider text, origin text, reopened_chat_id text);
+        create table terminal_sessions (id text, archived_at text);
+        insert into deleted_chats values ('gone', 'cli', 'codex', 'delete', null),
+          ('chat', 'chat', 'codex', 'delete', null), ('archived', 'cli', 'codex', 'delete', null),
+          ('restored', 'cli', 'codex', 'delete', 'restored');
+        insert into terminal_sessions values ('archived', '2026-12-29');
+      `);
+      rest.runtime.db = { all: (sql: string, args: string[]) => db.prepare(sql).all(...args) } as unknown as AdeRuntime["db"];
+      const replies: string[][] = [];
+      rest.api.reportLaneBackups = async (report) => {
+        if (report.allSaved) replies.push(report.deletedCodexCliIds ?? []);
+        return { state: "current", unverifiedCodexCliIds: ["gone", "archived", "chat", "restored", "unknown"] };
+      };
+      await rest.idleSave();
+      db.exec("insert into terminal_sessions values ('gone', '2026-12-30')");
+      await rest.idleSave();
+      expect(replies).toEqual([["gone"], []]);
+    } finally {
+      db.close();
+      fs.rmSync(rest.adeHome, { recursive: true, force: true });
+    }
+  });
 
   it.each(["claude", "codex"])("pairs the %s CLI screen and history even when only the screen upload succeeds", async (provider) => {
     const cli = { endOffset: 0, available: false, blank: false };
