@@ -25112,6 +25112,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     attachments: [AgentChatFileRef] = [],
     provider: String? = nil,
     modelId: String? = nil,
+    model: String? = nil,
     originSessionId: String? = nil,
     schedule: DraftScheduleInput? = nil,
     targetProjectId: String? = nil,
@@ -25124,6 +25125,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     if let provider, !provider.isEmpty { args["provider"] = provider }
     if let modelId, !modelId.isEmpty { args["modelId"] = modelId }
+    if let model, !model.isEmpty { args["model"] = model }
     if let originSessionId, !originSessionId.isEmpty { args["originSessionId"] = originSessionId }
     if let schedule { args["schedule"] = schedule.args }
     return try await sendDecodableCommand(
@@ -25213,6 +25215,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     attachments: [AgentChatFileRef] = [],
     provider: String? = nil,
     modelId: String? = nil,
+    model: String? = nil,
+    originSessionId: String?,
     schedule: DraftScheduleInput? = nil
   ) async throws -> DraftEntry {
     guard !isPersonalChatScope(sessionId: sessionId) else {
@@ -25228,7 +25232,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       attachments: attachments,
       provider: provider,
       modelId: modelId,
-      originSessionId: sessionId,
+      model: model,
+      originSessionId: originSessionId,
       schedule: schedule,
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath

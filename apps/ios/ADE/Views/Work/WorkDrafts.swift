@@ -590,7 +590,8 @@ final class WorkDraftController: ObservableObject {
         text: text,
         attachments: refs,
         provider: provider,
-        modelId: modelId
+        modelId: modelId,
+        originSessionId: scope.chatSessionId
       )
       guard target == WorkDraftTarget(scope, syncService), composerScope == scope else { return }
       if !refs.isEmpty {
@@ -786,7 +787,9 @@ final class WorkDraftController: ObservableObject {
         text: claimed.text,
         attachments: claimed.resolvedAttachments,
         provider: claimed.provider,
-        modelId: claimed.modelId
+        modelId: claimed.modelId,
+        model: claimed.model,
+        originSessionId: claimed.originSessionId
       )
     }
 
@@ -957,15 +960,21 @@ final class WorkDraftController: ObservableObject {
     text: String,
     attachments: [AgentChatFileRef],
     provider: String?,
-    modelId: String?
+    modelId: String?,
+    model: String? = nil,
+    originSessionId: String?
   ) async throws -> DraftEntry {
+    // The current chat routes the request. A restored draft can come from
+    // another chat in this project, or have no originating chat at all.
     if let chatSessionId = scope.chatSessionId, !chatSessionId.isEmpty {
       return try await syncService.createDraftForChat(
         sessionId: chatSessionId,
         text: text,
         attachments: attachments,
         provider: provider,
-        modelId: modelId
+        modelId: modelId,
+        model: model,
+        originSessionId: originSessionId
       )
     }
     return try await syncService.createDraft(
@@ -973,6 +982,8 @@ final class WorkDraftController: ObservableObject {
       attachments: attachments,
       provider: provider,
       modelId: modelId,
+      model: model,
+      originSessionId: originSessionId,
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.projectRootPath
     )
