@@ -262,8 +262,8 @@ composer if the host does not confirm all saved image refs.
 attachment directory and removes it if the draft is rejected. The phone can
 read that copy even when the original file was outside the project.
 When a staged image fits the composer but its data URL exceeds the sync reply
-limit, the phone reads the original bytes with `chat.getAttachmentChunk`.
-An interrupted or incomplete download leaves the saved draft in place.
+limit, iPhone and Web read the original bytes with `chat.getAttachmentChunk`.
+On iPhone an interrupted or incomplete download leaves the saved draft in place.
 As before, run the command on the computer holding the image. The CLI
 rejects `--image` together with `--machine`. Each image must fit the 10 MB
 upload limit and the encoded images must fit in one RPC request.
