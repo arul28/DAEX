@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { browserAttachmentUploader } from "../attachmentUpload";
+import { createAgentChatNamespace } from "../agentChat";
 import type { AdapterInfra } from "../types";
 
 const BEGIN = "chat.beginTempFileAttachment";
 const APPEND = "chat.appendTempFileAttachmentChunk";
 const FINISH = "chat.finishTempFileAttachment";
 const ABORT = "chat.abortTempFileAttachment";
-const ACTIONS = new Set([BEGIN, APPEND, FINISH, ABORT]);
+const ACTIONS = new Set([BEGIN, APPEND, FINISH, ABORT, "chat.getImageDataUrl", "chat.getAttachmentChunk"]);
 const CHUNK = 524_288;
 
 const PIN = {
@@ -23,7 +24,10 @@ function makeUploader(send: (action: string, args: Record<string, unknown>, opts
   let selectedEnvId = "env-1";
   let projectId: string | null = "project-1";
   const infra = {
+    events: { on: () => () => {} },
+    addDispose: () => {},
     client: {
+      onChatEvent: () => () => {},
       getStatus: () => ({ selectedEnvId }),
       getLinkEpoch: () => 1,
       sendCommand: (action: string, args: Record<string, unknown>, opts?: { projectId?: string | null }) =>
@@ -41,11 +45,33 @@ function makeUploader(send: (action: string, args: Record<string, unknown>, opts
   } as unknown as AdapterInfra;
 
   return {
+    infra,
     stage: browserAttachmentUploader(infra),
     setEnv: (envId: string) => { selectedEnvId = envId; },
     setProject: (next: string | null) => { projectId = next; },
   };
 }
+
+it("never combines staged image bytes from two projects or accepts a truncated last slice", async () => {
+  const first = "\x89PNG\r\n\x1a\n".padEnd(CHUNK, "a");
+  const path = "/repo/.ade/attachments/card.png";
+  let mode: "complete" | "short" | "switch" = "complete";
+  const machine = makeUploader(async (action, args) => {
+    if (action === "chat.getImageDataUrl") throw Object.assign(new Error(), { code: "result_too_large" });
+    if (mode === "switch") machine.setProject("project-2");
+    const last = args.offset === CHUNK;
+    return {
+      offset: args.offset, byteLength: last ? 1 : CHUNK, totalBytes: CHUNK + 1, eof: last,
+      base64: btoa(last ? (mode === "short" ? "" : "z") : first),
+    };
+  });
+  const read = createAgentChatNamespace(machine.infra).getImageDataUrl!;
+  expect((await read(path, PIN)).dataUrl).toBe("data:image/png;base64," + btoa(first + "z"));
+  mode = "short";
+  await expect(read(path, PIN)).rejects.toThrow();
+  mode = "switch";
+  await expect(read(path, PIN)).rejects.toThrow();
+});
 
 function threeChunkFile(): File {
   const bytes = new Uint8Array(CHUNK * 2 + 64);

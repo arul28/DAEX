@@ -181,6 +181,9 @@ import { SECRETS_EXEC_MAX_TIMEOUT_MS, buildCodePlan, buildMessagesPlan, buildPas
 import { buildAppsPlan, buildMacAppPlan, runAppsMcpStdio } from "./cliApps";
 import { flagValueVerbRepair, withFlagValueVerbsMoved } from "./cliFlagValueVerbs";
 import fs from "node:fs";
+import { resolveSniffedImageExtension, safeAttachmentExtension } from "../../desktop/src/shared/chatAttachmentStagingFs";
+import { LEGACY_MAX_CHAT_ATTACHMENT_BYTES, maxBase64EncodedLength } from "../../desktop/src/shared/chatAttachmentLimits";
+import { MAX_DRAFT_ATTACHMENTS } from "../../desktop/src/shared/types/chat";
 import net from "node:net";
 import os from "node:os";
 import { createMachineDesktopHostForMachine } from "./services/machineDesktop/machineDesktopSeat";
@@ -665,6 +668,7 @@ import { readProcessStartTimeMs } from "../../desktop/src/main/services/processe
 import {
   JsonRpcError,
   JsonRpcErrorCode,
+  MAX_BUFFER_BYTES as RPC_BUFFER_BYTES,
   startJsonRpcServer,
   type JsonRpcHandler,
   type JsonRpcId,
@@ -17444,12 +17448,37 @@ function readDraftPrompt(args: string[], opts: { fromStdinWhenOmitted: boolean }
   return null;
 }
 
-/** Repeatable `--image <path>`, as the local image refs the draft store keeps. */
-function readDraftImages(args: string[]): JsonObject[] {
-  return readRepeatedValues(args, ["--image"]).map((value) => ({
-    path: resolveCliPathArg(value),
-    type: "image",
-  }));
+/** Explicit local files are read by this CLI, never by a remote draft action. */
+function readDraftImages(args: string[]): string[] {
+  return readRepeatedValues(args, ["--image"]).map(resolveCliPathArg);
+}
+
+async function readDraftImagePayloads(paths: string[]): Promise<JsonObject[]> {
+  const images: JsonObject[] = [];
+  // Leave room for 200,000 potentially JSON-escaped text characters, the
+  // schedule and the RPC envelope. Going over the frame limit closes the pipe.
+  let available = RPC_BUFFER_BYTES - 2 * 1024 * 1024;
+  for (const sourcePath of paths) {
+    const handle = await fs.promises.open(sourcePath, "r");
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size === 0 || stat.size > LEGACY_MAX_CHAT_ATTACHMENT_BYTES) {
+        throw new CliUsageError(`--image needs a nonempty image file within the 10 MB attachment upload limit: ${sourcePath}`);
+      }
+      available -= maxBase64EncodedLength(stat.size);
+      if (available < 0) {
+        throw new CliUsageError("These draft images are too large together. Reduce their combined size to 46 MB or less.");
+      }
+      const content = await handle.readFile();
+      if (content.length !== stat.size) throw new CliUsageError(`--image changed while it was read: ${sourcePath}`);
+      const extension = resolveSniffedImageExtension(content, safeAttachmentExtension(sourcePath));
+      if (!extension || extension === ".svg") throw new CliUsageError(`--image needs an iPhone-readable image file: ${sourcePath}`);
+      images.push({ data: content.toString("base64"), filename: `draft${extension}` });
+    } finally {
+      await handle.close();
+    }
+  }
+  return images;
 }
 
 function requireAbsoluteDraftTime(value: string, flag: string): string {
@@ -17787,6 +17816,17 @@ function buildDraftsListPlan(args: string[]): CliPlan {
 function buildDraftsCreatePlan(args: string[]): CliPlan {
   const prompt = readDraftPrompt(args, { fromStdinWhenOmitted: true });
   const images = readDraftImages(args);
+  if (images.length > MAX_DRAFT_ATTACHMENTS) throw new CliUsageError(`A draft can include at most ${MAX_DRAFT_ATTACHMENTS} images.`);
+  const imageStep = (extra: JsonObject): InvocationStep => {
+    const step = draftsActionStep("createDraft", extra);
+    if (!images.length) return step;
+    let payloads: JsonObject[] = [];
+    return {
+      ...draftsActionStep("createDraftWithImages", extra),
+      prepare: async () => { payloads = await readDraftImagePayloads(images); },
+      params: () => actionStep("result", "chat", "createDraftWithImages", { ...extra, images: payloads }).params as JsonObject,
+    };
+  };
   // The chat this command ran inside, when there is one. It is a target *hint*
   // for the composer, never the send's target — the target stays explicit.
   const originSessionId = process.env.ADE_CHAT_SESSION_ID?.trim() || null;
@@ -17812,9 +17852,8 @@ function buildDraftsCreatePlan(args: string[]): CliPlan {
     return {
       kind: "execute",
       label: "drafts create",
-      steps: [draftsActionStep("createDraft", {
+      steps: [imageStep({
         text: prompt ?? "",
-        ...(images.length ? { attachments: images } : {}),
         ...(provider ? { provider } : {}),
         ...(modelId ? { modelId } : {}),
         ...(model ? { model } : {}),
@@ -17830,9 +17869,8 @@ function buildDraftsCreatePlan(args: string[]): CliPlan {
   return {
     kind: "execute",
     label: "drafts create",
-    steps: [draftsActionStep("createDraft", {
+    steps: [imageStep({
       text: prompt ?? "",
-      ...(images.length ? { attachments: images } : {}),
       ...(originSessionId ? { originSessionId } : {}),
       schedule,
     })],

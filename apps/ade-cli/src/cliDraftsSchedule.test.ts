@@ -15,7 +15,7 @@ import {
   updateDraft,
 } from "../../desktop/src/main/services/chat/draftService";
 import { buildCliPlan, parseCliArgs } from "./cli";
-import { commandStartsComputer } from "./cliMachineTargeting";
+import { commandStartsComputer, extractMachineTargeting } from "./cliMachineTargeting";
 
 const quietLogger = { debug() {}, info() {}, warn() {}, error() {} };
 
@@ -91,6 +91,31 @@ describe("CLI drafts schedule two-step guarded plan", () => {
     );
     expect(plan.kind).toBe("execute");
     expect(await commandStartsComputer(plan.kind === "execute" ? plan.steps : [])).toBe(true);
+  });
+
+  it("reads local draft images as bytes without forwarding private paths or uploading to another machine", async () => {
+    const source = path.join(root, "outside-project.png");
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=", "base64");
+    fs.writeFileSync(source, png);
+    const argv = ["drafts", "create", "--prompt", "look", "--image", source];
+    const { command, options } = extractMachineTargeting(parseCliArgs([
+      "--project-root", path.join(root, "project", "subfolder"), ...argv,
+    ]));
+    const plan = buildCliPlan(command, options);
+    expect(plan.kind).toBe("execute");
+    if (plan.kind !== "execute") return;
+    expect(plan.steps).toHaveLength(1);
+    await plan.steps[0]!.prepare?.({});
+    const params = plan.steps[0]!.params;
+    const request = typeof params === "function" ? params({}) : params;
+    const call = (request as { arguments: { action: string; args: { images: Array<{ data: string; filename: string }> } } }).arguments;
+    expect(call.action).toBe("createDraftWithImages");
+    expect(call.args.images).toEqual([{ data: png.toString("base64"), filename: "draft.png" }]);
+    expect(JSON.stringify(call.args)).not.toContain(source);
+    expect(() => extractMachineTargeting(parseCliArgs([...argv, "--machine", "Box"]))).toThrow();
+
+    const tooMany = ["drafts", "create", "--prompt", "look", ...Array.from({ length: 11 }, () => ["--image", source]).flat()];
+    expect(() => buildCliPlan(tooMany, options)).toThrow(/at most 10 images/);
   });
 
   it("schedules plain, already-scheduled, and already-sent drafts with explicit targets using observed guards", () => {

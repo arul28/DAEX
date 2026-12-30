@@ -841,7 +841,7 @@ async function dispatchPayload(args: {
   });
 }
 
-const MAX_BUFFER_BYTES = 64 * 1024 * 1024; // 64 MB
+export const MAX_BUFFER_BYTES = 64 * 1024 * 1024; // 64 MB
 const MAX_BATCH_SIZE = 100;
 
 export type JsonRpcServerHandle = (() => void) & {

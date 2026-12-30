@@ -9066,7 +9066,10 @@ export type DraftDeleteArgs = DraftIdArgs;
  * and only the caller that wins the claim is allowed to fill its composer, so
  * two machines can never both hold the same text.
  */
-export type DraftClaimArgs = DraftIdArgs;
+export type DraftClaimArgs = DraftIdArgs & {
+  /** Optional optimistic guard for clients that read attachments before claiming. */
+  expectedUpdatedAt?: string;
+};
 
 /** Deliver a draft immediately, optionally guarded on the version the caller saw. */
 export type DraftSendNowArgs = DraftIdArgs & {

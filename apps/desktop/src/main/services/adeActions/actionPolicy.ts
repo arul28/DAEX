@@ -1351,6 +1351,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "listDrafts",
     "getDraft",
     "createDraft",
+    "createDraftWithImages",
     "updateDraft",
     "deleteDraft",
     "claimDraft",
