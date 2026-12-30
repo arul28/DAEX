@@ -587,8 +587,6 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
 
   // MARK: UIScrollViewDelegate
 
-  private var dragGeneration = 0
-
   func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
     dragGeneration += 1
     ScrollDiagnostics.shared.scrollBegan(diagnosticsScrollKey)

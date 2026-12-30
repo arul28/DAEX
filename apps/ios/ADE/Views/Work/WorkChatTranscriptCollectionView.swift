@@ -666,6 +666,7 @@ final class WorkChatTranscriptController: UIViewController {
   var heldPlace: ChatReaderPlace?
   private var heldPlaceReleaseScheduled = false
   var geometryIsOnItsWay = false
+  var dragGeneration = 0
   /// What a reader at the tail saw when the app left the screen.
   struct LastSeen {
     let newestRowId: String
