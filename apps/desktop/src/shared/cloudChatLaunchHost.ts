@@ -124,8 +124,8 @@ export type CloudChatLaunchHostDeps = {
    * `forceWakeCheck`: the person's press. A saved connection can still look open after the computer fell asleep.
    */
   connect: (machineKey: string, options: { background: boolean; forceWakeCheck?: boolean }) => Promise<string | null>;
-  /** The repository's project on a connected computer, or null while it isn't there. */
-  projectOn: (targetId: string, projectOrigin: string) => Promise<RemoteBinding | null>;
+  /** The repository's project on a connected computer, or null while it isn't there. `projectId`: only that checkout of it. */
+  projectOn: (targetId: string, projectOrigin: string, projectId?: string) => Promise<RemoteBinding | null>;
   /** The calls to a machine's own brain. */
   brain: CloudChatLaunchBridge;
   /** Whether two repository addresses name one project, renames included. */

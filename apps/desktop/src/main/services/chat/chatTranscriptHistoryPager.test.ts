@@ -11,6 +11,7 @@ import {
   clampHistoryPageBytes,
   findTranscriptOffsetForSequence,
   omittedHistoryRowMayHoldMessage,
+  readParentTranscriptPage,
   readTranscriptHistoryPage,
   readTranscriptHistoryPageAfterOffset,
   readTranscriptHistoryPageBeforeSequence,
@@ -66,6 +67,31 @@ function envelopeLine(args: {
   }
   return line;
 }
+
+it("spends the parent history budget on content while preserving hint sequence boundaries", async () => {
+  const maxBytes = CHAT_EVENT_HISTORY_PAGE_MIN_BYTES;
+  const { size, lineOffsets } = writeTranscript(
+    ["text", "text", "activity", "codex_moderation_metadata", "text", "activity"].map((eventType, i) =>
+      envelopeLine({ eventType, sequence: i + 1, text: "event", exactLineBytes: maxBytes / 2 })),
+  );
+  const args = { transcriptPath, sessionId: SESSION_ID, maxBytes };
+  const tail = await readParentTranscriptPage({ ...args, beforeOffset: size });
+  expect(tail.envelopes.map((row) => row.sequence)).toEqual([5]);
+  expect(tail.envelopeStartOffsets).toEqual([lineOffsets[4]]);
+  expect(tail.hasMore).toBe(true);
+  const older = await readParentTranscriptPage({ ...args, beforeOffset: tail.startOffset });
+  expect(older.envelopes.map((row) => row.sequence)).toEqual([1, 2]);
+  expect(older.hasMore).toBe(false);
+  const prior = await readTranscriptHistoryPageBeforeSequence({ ...args, beforeSequence: 4, isVisible: () => true });
+  expect(prior.envelopes.map((row) => row.sequence)).toEqual([2]);
+
+  const oversized = writeTranscript([
+    envelopeLine({ eventType: "text", sequence: 1, text: "older" }),
+    envelopeLine({ eventType: "activity", sequence: 2, text: "x".repeat(3 * 1024 * 1024) }),
+  ]);
+  const content = await readParentTranscriptPage({ ...args, beforeOffset: oversized.size });
+  expect(content.envelopes.map((row) => row.sequence)).toEqual([1]);
+});
 
 function writeTranscript(lines: string[]): { size: number; lineOffsets: number[] } {
   const lineOffsets: number[] = [];

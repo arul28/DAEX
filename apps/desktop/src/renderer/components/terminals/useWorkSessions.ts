@@ -12,7 +12,7 @@ import {
   settledRoomFor,
 } from "../../../shared/sessionPagination";
 import { isChatLaunchPending } from "../../../shared/chatLaunch";
-import { isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
+import { isDisposedWorkShell, isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { BindingKeyMap, sameBindingKey } from "../../lib/pathUtils";
@@ -2865,12 +2865,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
       const hydratedLocal = hydratedLocalSessionsRef.current;
       const olderLocal = olderLocalRowsRef.current;
-      // An open settled tab pushed past the first-page cutoff when another chat
-      // settles must not be pruned as deleted before verifying it by ID.
+      // Roll-up can omit an open subagent even on a short page. Verify before pruning.
       const prevHostById = new Map(sessionsRef.current.map((session) => [session.id, session] as const));
       const openState = requestedStateKey ? appStore.getState().workViewByProject[requestedStateKey] : undefined;
       const openTabIdsToVerify: string[] = [];
-      if (openState && (pageWasFull || saturated)) {
+      if (openState) {
         const pageIds = new Set(rows.map((session) => session.id));
         const openCandidates = new Set<string>(openState.openItemIds);
         if (openState.activeItemId) openCandidates.add(openState.activeItemId);
@@ -2878,7 +2877,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         for (const openId of openCandidates) {
           if (pageIds.has(openId) || hydratedLocal.has(openId) || olderLocal.has(openId)) continue;
           const prevRow = prevHostById.get(openId);
-          if (!prevRow || (!prevRow.settledAt && !saturated) || prevRow.archivedAt) continue;
+          if (!prevRow || prevRow.archivedAt) continue;
+          if (prevRow.spawnKind !== "subagent" && !saturated && !(pageWasFull && prevRow.settledAt)) continue;
           touchLruMapEntry(hydratedLocal, openId, prevRow, MAX_HYDRATED_SESSIONS_PER_SCOPE);
           openTabIdsToVerify.push(openId);
         }
@@ -3169,6 +3169,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     rawSessionId: string,
     binding?: OpenProjectBinding | null,
     laneHint?: string | null,
+    purpose: "navigate" | "restore" = "navigate",
   ): Promise<TerminalSessionSummary | null> => {
     const sessionId = rawSessionId.trim();
     if (!sessionId) return Promise.resolve(null);
@@ -3176,7 +3177,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     if (existing) return Promise.resolve(existing);
     const inFlight = inFlightHydrationRef.current.get(sessionId);
     if (inFlight) return inFlight;
-    const redirect = hiddenChatRedirect(sessionId);
+    const redirect = purpose === "restore" ? () => undefined : hiddenChatRedirect(sessionId);
     // A chat the CTO or a scout started names what its parent is, so that
     // parent needs no read. It also covers a machine whose build answers the
     // read without saying so.
@@ -3977,7 +3978,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       ?? olderLocalRowsRef.current.get(id)
     );
     const removalNeedsListRefresh = (row: TerminalSessionSummary | undefined): boolean => Boolean(
-      row && ((row.settledSubagentCount ?? 0) > 0 || (row.spawnKind === "subagent" && Boolean(row.settledAt))),
+      row && (row.rolledUpSubagent || (row.rolledUpSubagentCount ?? 0) > 0
+        || (row.settledSubagentCount ?? 0) > 0 || (row.spawnKind === "subagent" && Boolean(row.settledAt))),
     );
 
     const unsubscribe = window.ade.sessions.onChanged((event) => {
@@ -4033,7 +4035,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             }
             hostSessionMutationRevRef.current += 1;
             const previous = findKnownRow(changedId) ?? previousKnown;
-            if (!fresh || fresh.archivedAt) {
+            if (!fresh || fresh.archivedAt || isDisposedWorkShell(fresh)) {
               hydratedLocalSessionsRef.current.delete(changedId);
               updateRetainedRow(changedId, null);
               removeSessionListCacheRow(hostPin, changedId);
@@ -4043,7 +4045,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               }
               return;
             }
-            const settledTransitionOnSubagent = Boolean(
+            const refreshAncestors = fresh.rolledUpSubagent || previous?.rolledUpSubagent
+              || fresh.rolledUpSubagentCount !== previous?.rolledUpSubagentCount || Boolean(
               (fresh.spawnKind === "subagent" || previous?.spawnKind === "subagent")
               && Boolean(fresh.settledAt) !== Boolean(previous?.settledAt),
             );
@@ -4054,7 +4057,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             updateRetainedRow(changedId, decorated);
             patchSessionListCacheRow(hostPin, fresh);
             setHostSessions((prev) => reconcileRowsById(prev, upsertSessionByStartedAt(prev, decorated)));
-            if (settledTransitionOnSubagent) {
+            if (refreshAncestors) {
               markSessionListDirtyOrRefresh(80);
             }
           })
@@ -4394,9 +4397,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // Rows this page has listed since the project opened. Until the grace ends,
   // an open row never listed yet is still loading, not gone.
   const seenSessionIdsRef = useRef(new Set<string>());
+  const restoredTabsCheckedRef = useRef(false);
   const [unseenOpenRowGraceOver, setUnseenOpenRowGraceOver] = useState(false);
   useEffect(() => {
     seenSessionIdsRef.current = new Set();
+    restoredTabsCheckedRef.current = false;
     setUnseenOpenRowGraceOver(false);
     const timer = window.setTimeout(() => setUnseenOpenRowGraceOver(true), UNSEEN_OPEN_ROW_GRACE_MS);
     return () => window.clearTimeout(timer);
@@ -4568,6 +4573,19 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       validIds.add(sessionId);
     }
 
+    // A cold start has no previous row to retain. Check restored tabs once
+    // against the same live/saved sources as navigation, without redirecting.
+    if (!restoredTabsCheckedRef.current && view && tabCopyPinRef.current) {
+      restoredTabsCheckedRef.current = true;
+      const restored = new Set([...view.openItemIds, view.activeItemId, view.selectedItemId]);
+      for (const id of restored) {
+        if (!id || seen.has(id) || validIds.has(id) || terminalSwaps.has(id)) continue;
+        void ensureSessionLoaded(id, null, null, "restore");
+        // The hydratingSessionIds state update takes effect on the next render.
+        if (inFlightHydrationRef.current.has(id)) validIds.add(id);
+      }
+    }
+
     setProjectViewState((prev) => {
       const {
         openItemIds: mappedOpen,
@@ -4611,7 +4629,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
       };
     });
-  }, [appStore, boundRemoteTargetId, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
+  }, [appStore, boundRemoteTargetId, ensureSessionLoaded, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
 
   const rememberStoppedRuntime = (ptyId: string, sessionId: string | undefined, endedAt: string) => {
     if (!sessionId) return;
@@ -5086,7 +5104,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         } else if (cursor) {
           const page = await read({
             limit: LOCAL_SETTLED_PAGE_SIZE, settledLimit: LOCAL_SETTLED_PAGE_SIZE,
-            includeArchived: false, excludeSettledSubagents: true, settledOnly: true, settledBefore: cursor,
+            includeArchived: false, excludeSettledSubagents: true, rollUpFinishedSubagents: true, settledOnly: true, settledBefore: cursor,
           });
           if (!stillCurrent()) return;
           rows = page.filter((row) => !row.archivedAt && Boolean(row.settledAt));

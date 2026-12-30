@@ -4,6 +4,7 @@ export type AwaitingOwnWorkTracker = {
   /** Record (an ISO time) or clear (null) the marker; a no-op when nothing changes. */
   set: (sessionId: string, at: string | null) => void;
   /** The session summary's field: `{ awaitingOwnWorkAt }` while marked, else nothing. */
+  sessionIds: () => Iterable<string>;
   summaryFields: (sessionId: string) => { awaitingOwnWorkAt?: string };
 };
 
@@ -18,6 +19,7 @@ export function createAwaitingOwnWorkTracker(deps: {
 }): AwaitingOwnWorkTracker {
   const atBySession = new Map<string, string>();
   return {
+    sessionIds: () => atBySession.keys(),
     set(sessionId, at) {
       if (at ? atBySession.get(sessionId) === at : !atBySession.has(sessionId)) return;
       if (at) atBySession.set(sessionId, at);

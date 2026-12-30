@@ -4154,6 +4154,11 @@ export type CloudRepoSnapshotDeleteResult = {
 export const CLOUD_LAUNCH_JOIN_FILE = "cloud/launch-join.json";
 /** The computer names itself on the join (its `ADE_CLOUD_INSTANCE_ID`); the server checks that it names the launch's computer in the provider's own record. A name, not a proof. */
 export const CLOUD_INSTANCE_HEADER = "x-ade-instance";
+/**
+ * A computer's own random id for one claim of an unstarted CLI (`resume-cli-sign-in`), kept private with the
+ * claim it wins. A header, so an older server ignores it and still takes the claim.
+ */
+export const CLOUD_CLI_CLAIM_HEADER = "x-ade-cli-claim";
 /** The computer's metadata names the launch that made it. */
 export const CLOUD_LAUNCH_METADATA = { launchId: "ade_launch_id" } as const;
 export const CLOUD_LAUNCH_JOIN_TTL_MS = 30 * 60_000;
@@ -5164,8 +5169,13 @@ export function isCloudKeyVersion(value: unknown): value is string {
 
 /** `PUT /cloud/launches/:launch/stages`, from the computer once signed in: a handful of writes per launch. */
 export type CloudLaunchStagesUpdate = {
-  /** Echo the generation returned when resuming a timed-out CLI. */
+  /** Echo the generation returned when resuming a CLI whose sign-in timed out or was interrupted. */
   cliSignInResumedAt?: number;
+  /**
+   * Only with `failed`, in place of the generation: the answer to this computer's own claim was lost, and it
+   * started nothing. Sent with generation 0, which an older server always refuses.
+   */
+  cliSignInClaimId?: string;
   /** Confirm the native route before the first chat starts so retries keep it. */
   selectedKey?: { provider: string; credentialId: "default"; cloudKeyVersion: string };
   /** Actual checkout id reported by a primary-aware brain. */
@@ -5210,6 +5220,14 @@ export type CloudRemoteSignInRow = {
  * cleanup knows it and deletes the unused computer.
  */
 export const CLOUD_LAUNCH_SIGN_IN_TIMED_OUT = "The sign-in wasn't done in time, so the chat didn't start. Start it again to get a new sign-in page.";
+/**
+ * A restart of the computer cut the sign-in wait of a CLI short, before its
+ * time was over. The computer reports exactly this error, and the server takes
+ * it only while the launch still waits, on a computer that someone used. So it
+ * never marks an unused computer, which only the timeout above cleans up. An
+ * older server stores it as any other failure, with nothing to continue.
+ */
+export const CLOUD_LAUNCH_SIGN_IN_INTERRUPTED = "The computer restarted during the sign-in, so the CLI didn't start.";
 /**
  * What a failed launch whose computer was kept (`computerInUse`: someone used
  * it) says, in place of its error: the computer and its work are still there.

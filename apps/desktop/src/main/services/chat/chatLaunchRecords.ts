@@ -122,6 +122,9 @@ function roomRefused(kind: "cap" | "age", mark: ChatLaunchRoomMark): { stage: st
  */
 const RELOAD_SEQUENCE_JUMP = 1_000_000;
 
+/** The error of a launch that a restart cut short, with nothing else wrong. */
+export const CHAT_LAUNCH_INTERRUPTED = `Setup was interrupted when ${BRAND.NAME} restarted.`;
+
 /**
  * Bring a persisted record back after a restart, or return null to drop it.
  * Finished launches are dropped unless they still owe the chat a queued
@@ -168,7 +171,7 @@ function reviveChatLaunchRecord(record: ChatLaunchRecord, nowIso: string): ChatL
       running.error = refused?.stage ?? `Interrupted when ${BRAND.NAME} restarted.`;
     }
     snapshot.phase = "failed";
-    snapshot.error = refused?.launch ?? `Setup was interrupted when ${BRAND.NAME} restarted.`;
+    snapshot.error = refused?.launch ?? CHAT_LAUNCH_INTERRUPTED;
     snapshot.updatedAt = nowIso;
   }
   snapshot.sequence += RELOAD_SEQUENCE_JUMP;

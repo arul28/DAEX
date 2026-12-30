@@ -291,7 +291,6 @@ export function RemoteTargetList({
     useState<RemoteRuntimeSshHostKeyTrustStatus | null>(null);
   const [addMode, setAddMode] = useState<AddMode | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
-  const [localMachineName, setLocalMachineName] = useState("");
   const [localMachineIdentity, setLocalMachineIdentity] =
     useState<{ machineKey: string; deviceId: string } | null>(null);
   const [pairingPrefill, setPairingPrefill] = useState<string | null>(null);
@@ -616,22 +615,6 @@ export function RemoteTargetList({
   useEffect(() => {
     void loadDiscoveredMachines();
   }, [loadDiscoveredMachines]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const info = await window.ade.remoteRuntime.getLocalPairingInfo();
-        if (!cancelled && info.machineName)
-          setLocalMachineName(info.machineName);
-      } catch {
-        // Pairing info is optional; the pair form still works with a typed name.
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -1830,7 +1813,7 @@ export function RemoteTargetList({
             ) : null}
             {addMode === "pair" ? (
               <PairMachineForm
-                defaultDeviceName={localMachineName}
+                key={pairingPrefill}
                 initialInput={pairingPrefill}
                 pairingAgain={pairingAgain}
                 busy={saving}

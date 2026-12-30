@@ -7073,7 +7073,7 @@ function savedChatReads(credentials: CloudAccessDeps): {
  * machine's account stores (`cloud.call`, `accountVault.call` and `accountSettings.call` in
  * multiProjectRpcServer). The same services a project runtime builds, so
  * every scope answers the same; which actions are served this way is
- * `ADE_ACTION_MACHINE_SCOPED`. The vault opens only ADE Cloud and MCP server items.
+ * `ADE_ACTION_MACHINE_SCOPED`. The vault opens only the items of `desktopMachineVaultService`.
  */
 const composioWarmSyncByHome = new Map<string, number>();
 const COMPOSIO_WARM_SYNC_TTL_MS = 5 * 60_000;

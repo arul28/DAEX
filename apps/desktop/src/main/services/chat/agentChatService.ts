@@ -92,9 +92,13 @@ import { repairImportedMessages, type ImportedMessageRepair } from "./repairImpo
 import type { ExternalChatRecoverySource } from "../externalSessions/externalSessionsService";
 import { loadExternalSessionDetail } from "../externalSessions/externalSessionDetail";
 import {
+  copilotRouteFromRecord,
   createDeletedChatsService,
+  openCodeRouteFromRecord,
   readPersistedChatRecord,
   type DeletedChatReopenSource,
+  type ReopenedCopilotRoute,
+  type ReopenedOpenCodeRoute,
 } from "./deletedChats";
 import { discardKeptChatFiles, findKeptChatTranscript, keepDeletedChatFiles, keptChatRecordPath } from "./deletedChatFiles";
 import { agentCliDisplayName, agentCliRowTitle, createCliSessionLifecycle, isTrackedAgentCliRow, trackedCliIdentity, type CliSessionLifecycle } from "./cliSessionLifecycle";
@@ -2053,6 +2057,7 @@ import {
   CHAT_EVENT_HISTORY_PAGE_MAX_BYTES,
   computeTranscriptLineStartOffsets,
   omittedHistoryRowMayHoldMessage,
+  isParentHistoryRow,
   readParentTranscriptPage,
   readTranscriptHistoryPage,
   readEnvelopesBackToSequence,
@@ -2132,8 +2137,8 @@ import {
   type DiscoveredLocalModelEntry,
   type OpenCodeAgentProfile,
 } from "../opencode/openCodeConfig";
-import { confirmedOpenCodeReconnect, openCodeChatRecovery } from "../opencode/openCodeChatRecovery";
-import { OpenCodeConsoleKeyUnavailableError, assertOpenCodeLocalAccountReady, assertOpenCodePlanModel, matchingOpenCodePin, openCodeLaunchPin, persistedOpenCodePin, resolveOpenCodeLaunchBinding, type OpenCodeLaunchPin } from "../opencode/openCodeLaunchBinding";
+import { confirmedOpenCodeReconnect, openCodeChatRecovery, restoredOpenCodeModelId } from "../opencode/openCodeChatRecovery";
+import { OpenCodeConsoleKeyUnavailableError, assertOpenCodeLocalAccountReady, assertOpenCodePlanModel, inheritedOpenCodePin, matchingOpenCodePin, openCodeLaunchPin, persistedOpenCodePin, resolveOpenCodeLaunchBinding, type OpenCodeLaunchPin } from "../opencode/openCodeLaunchBinding";
 import { assertOpenCodeAccountStable } from "../opencode/openCodeAccountGuard";
 import { acquireOpenCodeServer, releaseUnusedOpenCodeServers } from "../opencode/openCodeServer";
 import { isOpenCodeProcessAlive, killOpenCodeShellProcessTree } from "../opencode/openCodeServerOrphans";
@@ -2306,6 +2311,7 @@ import {
   type DroidSdkPooled,
 } from "./droidSdkPool";
 import { acquireCopilotSdkConnection, copilotModelUnavailableMessage, isCopilotSdkWorkerLive, releaseCopilotSdkConnection, type CopilotSdkPooled } from "./copilotSdkPool";
+import { isCopilotGithubUserId } from "../../../shared/types/copilotAccounts";
 import { resolveCopilotSessionAuth } from "../ai/copilotAccountAuth";
 import type { CopilotSdkAgentMode, CopilotSdkAttachment, CopilotSlashCommandInfo } from "./copilotSdkProtocol";
 import {
@@ -2426,6 +2432,7 @@ import {
   renderConfiguredLaneBranch,
 } from "../../../shared/laneBranchName";
 import {
+  FREE_MODEL_FALLBACK_DEFAULT_ID,
   freeModelEntry,
   isFreeModelId,
   OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL,
@@ -4183,6 +4190,8 @@ type PersistedChatState = OpenCodeLaunchPin & {
   pendingRestartNote?: string | null;
   /** See ManagedChatSession.restartHeldStopTurnId. */
   restartHeldStopTurnId?: string | null;
+  /** Positive crash-recovery evidence for every chat, independent of Lead reporting. */
+  turnState?: "running" | "resting";
   /** See ManagedChatSession.openTurn. */
   openTurn?: true;
   /** See ManagedChatSession.missedLeadReports. */
@@ -4607,6 +4616,8 @@ type CodexRuntime = {
   itemTurnIdByItemId: Map<string, string>;
   commandOutputByItemId: Map<string, string>;
   commandOutputStorageClosedItemIds: Set<string>;
+  /** Running commands with live-only streamed output not yet persisted by `item/completed`. */
+  commandOutputDirtyItemIds: Set<string>;
   fileDeltaByItemId: Map<string, string>;
   /** Each MCP call that runs, so its progress names the tool as its row does. */
   mcpCallByItemId: Map<string, { tool: string; mcp: AgentChatMcpToolSource }>;
@@ -7572,6 +7583,7 @@ type ManagedChatSession = {
   closing?: boolean;
   /** Set when deleteSession begins — persistence paths bail to avoid re-creating deleted files. */
   deleted: boolean;
+  turnState?: PersistedChatState["turnState"];
   /**
    * When the last fresh send was accepted, until its turn starts, ends, or
    * fails, or `TURN_ACCEPTED_START_TIMEOUT_MS` passes with no turn. A
@@ -7959,6 +7971,10 @@ type ManagedChatSession = {
   /** The provider can continue this item after a command flushes our text buffer. */
   lastPhasedText?: Pick<Extract<AgentChatEvent, { type: "text" }>, "itemId" | "phase" | "turnId"> & { messageId: string };
   lastActivitySignature: string | null;
+  /** Latest enriched `codex_token_usage` held until turn/segment end so mid-turn ticks stay live-only. */
+  pendingPersistedCodexTokenUsage?: Extract<AgentChatEvent, { type: "codex_token_usage" }> | null;
+  /** Latest cumulative `turn_diagnostics` held until turn end so per-moderation-check updates stay live-only. */
+  pendingPersistedTurnDiagnostics?: Extract<AgentChatEvent, { type: "turn_diagnostics" }> | null;
   /**
    * Reads the turn's tool calls into a Work-row activity (see
    * `sessionActivityDetector.ts`). Created on first use; reset when the user
@@ -8708,7 +8724,6 @@ const CLAUDE_INTERRUPT_REQUEST_TIMEOUT_MS = 2_500;
 // are read on use rather than frozen at module load.
 const defaultCodexDescriptor = () => getDefaultModelDescriptor("codex");
 const defaultClaudeDescriptor = () => getDefaultModelDescriptor("claude");
-const DEFAULT_OPENCODE_DESCRIPTOR = getDefaultModelDescriptor("opencode");
 const DEFAULT_CURSOR_DESCRIPTOR = getDefaultModelDescriptor("cursor");
 const DEFAULT_DROID_DESCRIPTOR = getDefaultModelDescriptor("droid");
 const defaultCodexModel = (): string => defaultCodexDescriptor()?.providerModelId ?? "gpt-6.3-astra";
@@ -8716,7 +8731,6 @@ const defaultClaudeModel = (): string => {
   const descriptor = defaultClaudeDescriptor();
   return descriptor?.providerModelId ?? descriptor?.shortId ?? "sonnet";
 };
-const DEFAULT_OPENCODE_MODEL_ID = DEFAULT_OPENCODE_DESCRIPTOR?.id ?? "anthropic/claude-sonnet-5";
 const DEFAULT_CURSOR_MODEL = DEFAULT_CURSOR_DESCRIPTOR?.providerModelId ?? "auto";
 const DEFAULT_DROID_MODEL = DEFAULT_DROID_DESCRIPTOR?.providerModelId ?? "claude-sonnet-5";
 const DEFAULT_MUSE_MODEL = getDefaultModelDescriptor("muse")?.providerModelId ?? "muse-spark-1.3";
@@ -12565,7 +12579,9 @@ function fallbackModelForProvider(provider: AgentChatProvider): string {
   if (provider === "cursor") return DEFAULT_CURSOR_MODEL;
   if (provider === "droid") return DEFAULT_DROID_MODEL;
   if (provider === "muse") return DEFAULT_MUSE_MODEL;
-  return DEFAULT_OPENCODE_MODEL_ID;
+  // A default never picks a payer.
+  if (provider === "opencode") return FREE_MODEL_FALLBACK_DEFAULT_ID;
+  return getDefaultModelDescriptor("opencode")?.id ?? FREE_MODEL_FALLBACK_DEFAULT_ID;
 }
 
 function normalizeClaudeTodoItems(
@@ -18288,6 +18304,8 @@ export function createAgentChatService(args: {
     // Claude lifetime only with the parked pointer that earned it.
     managed.session.promptCache = null;
     managed.session.codexTokenUsage = null;
+    managed.pendingPersistedCodexTokenUsage = null;
+    managed.pendingPersistedTurnDiagnostics = null;
     if (!options?.keepParkedThreads) dropParkedProviderThreads(managed, "thread_reset");
     if (options?.dropAcpConfigSnapshot) delete managed.session.acpConfigSnapshot;
     managed.acpAgentPlans = false;
@@ -23800,9 +23818,27 @@ export function createAgentChatService(args: {
       // was served entirely from the ring buffer with no way to scroll back.
       tailStartOffset = transcriptHistory.endOffset;
     }
+    const liveManaged = managedSessions.get(sessionId);
+    const heldMetaOverlay: AgentChatEventEnvelope[] = [];
+    if (liveManaged && !liveManaged.deleted) {
+      if (liveManaged.pendingPersistedCodexTokenUsage) {
+        heldMetaOverlay.push({
+          sessionId,
+          timestamp: nowIso(),
+          event: compactChatEventForStorage(liveManaged.pendingPersistedCodexTokenUsage),
+        });
+      }
+      if (liveManaged.pendingPersistedTurnDiagnostics) {
+        heldMetaOverlay.push({
+          sessionId,
+          timestamp: nowIso(),
+          event: compactChatEventForStorage(liveManaged.pendingPersistedTurnDiagnostics),
+        });
+      }
+    }
     return {
       sessionId,
-      events: windowed,
+      events: heldMetaOverlay.length > 0 ? [...windowed, ...heldMetaOverlay] : windowed,
       truncated,
       transcriptTruncated,
       windowTruncated,
@@ -24392,7 +24428,10 @@ export function createAgentChatService(args: {
     if (!row || !isChatRowToolType(row.toolType)) return null;
     // A client resumes by sequence: the file must reach the newest one it saw.
     const live = managedSessions.get(trimmedId);
-    if (live) progressSaves.flush(live);
+    if (live) {
+      flushPendingTurnMeta(live);
+      progressSaves.flush(live);
+    }
     await flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${trimmedId}.jsonl`));
     const resolved = await resolveTranscriptPathForSessionId(trimmedId, options?.signal);
     if (!resolved) return null;
@@ -24516,7 +24555,7 @@ export function createAgentChatService(args: {
     // Rows this page shows the client. The pager's sequence-cursor invariant
     // (a usable next cursor or `hasMore: false`) holds only if it judges rows
     // by this same predicate.
-    const visibleToClient = isParentVisibleTranscriptEnvelope;
+    const visibleToClient = isParentHistoryRow;
     const readPage = async (
       readPath: string,
     ): Promise<TranscriptHistoryPageRead | TranscriptHistoryNewerPageRead | TranscriptHistoryWindowRead> => {
@@ -25651,9 +25690,7 @@ export function createAgentChatService(args: {
       ...(provider === "copilot" && managed.session.githubUserId ? { githubUserId: managed.session.githubUserId } : {}),
       presetId: managed.session.presetId?.trim() || null,
       credentialId: managed.session.credentialId?.trim() || null,
-      // A replacement key can occupy the same "default" slot. A move
-      // back may resume its old thread only on the same revision.
-      routeKey: managed.session.connectionKeyVersion ?? parkedThreadRouteKey(provider, managed.session),
+      routeKey: parkedThreadRouteKey(provider, managed.session),
       laneWorktreePath: parkedThreadWorktreeKey(managed),
       heardThroughSequence: heard.heardThroughSequence,
       historyGeneration: normalizeHistoryGeneration(managed.historyGeneration),
@@ -25776,7 +25813,7 @@ export function createAgentChatService(args: {
       githubUserId: managed.session.githubUserId,
       presetId: managed.session.presetId?.trim() || null,
       credentialId: managed.session.credentialId?.trim() || null,
-      routeKey: managed.session.connectionKeyVersion ?? parkedThreadRouteKey(provider, managed.session),
+      routeKey: parkedThreadRouteKey(provider, managed.session),
       laneWorktreePath: parkedThreadWorktreeKey(managed),
       historyGeneration: normalizeHistoryGeneration(managed.historyGeneration),
       contextWindowTokens: contextWindow ?? null,
@@ -29886,6 +29923,10 @@ export function createAgentChatService(args: {
     return entries;
   };
 
+  const chatStateFingerprint = (payload: PersistedChatState): string => createHash("sha1")
+    .update(JSON.stringify({ ...payload, updatedAt: "" }))
+    .digest("base64");
+
   const persistChatState = (
     managed: ManagedChatSession,
     options: { fsync?: boolean; sync?: boolean; callerHandlesFailure?: boolean } = {},
@@ -30357,6 +30398,7 @@ export function createAgentChatService(args: {
         : null,
       pendingRestartNote: managed.pendingRestartNote?.trim() ? managed.pendingRestartNote : null,
       restartHeldStopTurnId: managed.restartHeldStopTurnId ?? null,
+      turnState: managed.turnState,
       ...(managed.openTurn ? { openTurn: true as const } : {}),
       ...(managed.missedLeadReports?.length ? { missedLeadReports: managed.missedLeadReports } : {}),
       ...(managed.startupReportTurnId ? { startupReportTurnId: managed.startupReportTurnId } : {}),
@@ -30422,9 +30464,7 @@ export function createAgentChatService(args: {
     }
     const pointerChanged = currentPointerFingerprint !== previousPointerFingerprint;
     const needsFsync = pointerChanged || options.fsync === true;
-    const contentFingerprint = createHash("sha1")
-      .update(JSON.stringify({ ...payload, updatedAt: "" }))
-      .digest("base64");
+    const contentFingerprint = chatStateFingerprint(payload);
     const lastPersisted = lastPersistedContentByPath.get(managed.metadataPath);
     const pendingCoalesced = pendingCoalescedPersists.get(managed.session.id);
 
@@ -30518,6 +30558,16 @@ export function createAgentChatService(args: {
     let lkgUpdated = false;
     let persisted = false;
     try {
+      // Check at commit, including coalesced saves and invalidated runtimes:
+      // a sibling may have started a turn since this copy last saw the chat.
+      if (targetPayload.turnState !== "running") {
+        const disk = persistedStateFiles.read(targetManaged.metadataPath).value;
+        const owner = normalizeChatRuntimeOwner(disk?.runtimeOwner);
+        if (disk?.turnState === "running" && owner && chatRuntimeOwnershipDecision(owner).verdict !== "self") {
+          targetPayload = { ...targetPayload, turnState: "running" };
+          targetFingerprint = chatStateFingerprint(targetPayload);
+        }
+      }
       fs.mkdirSync(path.dirname(targetManaged.metadataPath), { recursive: true });
       lkgUpdated = writePersistedStateFile(targetManaged.metadataPath, targetPayload, {
         validate: isPersistedChatStateShape,
@@ -30873,7 +30923,8 @@ export function createAgentChatService(args: {
         connectionKeyVersion: record.connectionKeyVersion,
         openCodeSelection: record.openCodeSelection,
       });
-      const invalidConnectionReceipt = (record.antigravityGoogle !== undefined && !receipt.antigravityGoogle)
+      const invalidConnectionReceipt = (provider === "copilot" && record.githubUserId !== undefined && !isCopilotGithubUserId(record.githubUserId))
+        || (record.antigravityGoogle !== undefined && !receipt.antigravityGoogle)
         || (record.openCodeSelection !== undefined && !receipt.openCodeSelection)
         || (record.connectionKeyVersion !== undefined && !receipt.connectionKeyVersion)
         || (record.openingKeyVersion !== undefined && (!validChatKeyVersion(record.openingKeyVersion)
@@ -31021,8 +31072,7 @@ export function createAgentChatService(args: {
       ...(copilotPermissionMode ? { copilotPermissionMode } : {}),
       ...(copilotContextTier ? { copilotContextTier } : {}),
       ...(provider === "copilot" ? { copilotAutoTier } : {}),
-      ...(provider === "copilot" && typeof record.githubUserId === "number" && Number.isSafeInteger(record.githubUserId)
-        && record.githubUserId > 0 ? { githubUserId: record.githubUserId } : {}),
+      ...(provider === "copilot" && isCopilotGithubUserId(record.githubUserId) ? { githubUserId: record.githubUserId } : {}),
         ...(musePermissionMode ? { musePermissionMode } : {}),
         ...(museSessionId ? { museSessionId } : {}),
         ...(cursorModeSnapshot ? { cursorModeSnapshot } : {}),
@@ -31149,6 +31199,7 @@ export function createAgentChatService(args: {
         ...(typeof record.restartHeldStopTurnId === "string" && record.restartHeldStopTurnId.trim()
           ? { restartHeldStopTurnId: record.restartHeldStopTurnId }
           : {}),
+        ...(record.turnState === "running" || record.turnState === "resting" ? { turnState: record.turnState } : {}),
         ...(record.openTurn === true ? { openTurn: true as const } : {}),
         ...(record.missedLeadReports ? { missedLeadReports: parseMissedLeadReports(record.missedLeadReports) } : {}),
         ...(typeof record.startupReportTurnId === "string" && record.startupReportTurnId ? { startupReportTurnId: record.startupReportTurnId } : {}),
@@ -32261,6 +32312,14 @@ export function createAgentChatService(args: {
     clearAcceptedStartWatch(managed.session.id);
   };
 
+  // Invalidate any previous clean end before dispatch can block or the host
+  // can exit. A later provider start for the same send needs no second write.
+  const persistRunningTurn = (managed: ManagedChatSession): void => {
+    if (managed.turnState === "running") return;
+    managed.turnState = "running";
+    persistChatState(managed, { sync: true });
+  };
+
   const setSessionActive = (managed: ManagedChatSession): void => {
     if (managed.session.status !== "active") {
       cursorRuntimeSetupInterruptRequested.delete(managed);
@@ -32298,6 +32357,7 @@ export function createAgentChatService(args: {
     }
     managed.session.status = "active";
     managed.session.idleSinceAt = null;
+    persistRunningTurn(managed);
     noteSideChatStatusChange(managed);
     // The accepted turn has started, so it no longer waits on a provider start.
     clearTurnAccepted(managed);
@@ -36606,6 +36666,9 @@ export function createAgentChatService(args: {
       evictOldestEntries(runtime.commandOutputByItemId, MAX_SESSION_MAP_ENTRIES);
       if (compacted) runtime.commandOutputStorageClosedItemIds.add(itemId);
     }
+    if (delta.length > 0) {
+      runtime.commandOutputDirtyItemIds.add(itemId);
+    }
     const liveCommandEvent: AgentChatEvent = {
       type: "command",
       command: COMMAND_WITHOUT_TEXT,
@@ -36615,28 +36678,19 @@ export function createAgentChatService(args: {
       turnId,
       status: "running",
     };
-    if (storageClosed) {
-      emitLiveOnlyChatEvent(managed, liveCommandEvent);
-      return;
-    }
-    const storedCommandEvent: AgentChatEvent = {
-      type: "command",
-      command: COMMAND_WITHOUT_TEXT,
-      cwd: managed.laneWorktreePath,
-      output: compacted?.text ?? delta,
-      itemId,
-      turnId,
-      status: "running",
-      ...(compacted ? {
-        outputOriginalBytes: compacted.originalBytes,
-        outputOmittedBytes: compacted.omittedBytes,
-      } : {}),
-    };
-    emitChatEvent(
-      managed,
-      storedCommandEvent,
-      compacted ? { liveEvent: liveCommandEvent } : undefined,
+    // Streaming command output deltas are live-only (matching Cursor):
+    // `item/started` stores the command entry and `item/completed` stores its
+    // final compacted output (falling back to `commandOutputByItemId` above).
+    // Flush buffered text/reasoning first so live command output cannot overtake
+    // earlier assistant text when `activity` deduped on the same turn.
+    flushBufferedReasoning(managed);
+    flushBufferedText(managed, "interleave");
+    // Feed dev-server detection live so long-running commands still surface URLs.
+    agentShellOutput.observe(
+      { sessionId: managed.session.id, laneId: managed.session.laneId ?? null },
+      liveCommandEvent,
     );
+    emitLiveOnlyChatEvent(managed, liveCommandEvent);
   };
 
   /** Sends the buffered tool progress now. Safe to call with nothing buffered. */
@@ -36709,6 +36763,99 @@ export function createAgentChatService(args: {
       flushBufferedCommandOutput(managed);
     }, BUFFERED_TEXT_FLUSH_MS);
     managed.bufferedCommandOutput = { runtime, itemId, turnId, delta, timer };
+  };
+
+  const emitLiveOnlyObservedEvent = (managed: ManagedChatSession, event: AgentChatEvent): void => {
+    managed.lastActivityTimestamp = Date.now();
+    managed.lastLiveActivityAt = nowIso();
+    emitTransientChatEnvelope(managed.session.id, event);
+    const collector = sessionTurnCollectors.get(managed.session.id);
+    const eventTurnId = "turnId" in event ? event.turnId : undefined;
+    if (collector?.turnStarted && !isForeignTurnEvent(collector.turnId, eventTurnId)) {
+      noteSessionTurnActivity(managed.session.id, collector, event);
+    }
+  };
+
+  /**
+   * Persist one bounded partial-output snapshot for any running Codex command
+   * that streamed live-only deltas and never reached `item/completed` (abort,
+   * local interrupt, turn error, or runtime teardown). Written with
+   * `liveBroadcast: false` so live subscribers aren't double-notified while
+   * reopened history and iOS sync retain the partial output.
+   */
+  const persistPendingCodexCommandOutputs = (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    fallbackTurnId?: string,
+  ): void => {
+    flushBufferedCommandOutput(managed);
+    if (managed.deleted || runtime.commandOutputDirtyItemIds.size === 0) {
+      runtime.commandOutputDirtyItemIds.clear();
+      return;
+    }
+    for (const itemId of runtime.commandOutputDirtyItemIds) {
+      const output = runtime.commandOutputByItemId.get(itemId);
+      if (!output) continue;
+      const turnId = runtime.itemTurnIdByItemId.get(itemId)
+        ?? fallbackTurnId
+        ?? runtime.activeTurnId
+        ?? runtime.startedTurnId
+        ?? undefined;
+      const storedEvent = compactChatEventForStorage({
+        type: "command",
+        command: COMMAND_WITHOUT_TEXT,
+        cwd: managed.laneWorktreePath,
+        output,
+        outputMode: "whole",
+        itemId,
+        turnId,
+        status: "running",
+      });
+      const envelope: AgentChatEventEnvelope = {
+        sessionId: managed.session.id,
+        timestamp: nowIso(),
+        event: storedEvent,
+        sequence: ++managed.eventSequence,
+      };
+      writeTranscript(managed, envelope, { liveBroadcast: false });
+      recordChatEventInHistory(envelope);
+    }
+    runtime.commandOutputDirtyItemIds.clear();
+  };
+
+  /**
+   * Persist the final coalesced `codex_token_usage` / `turn_diagnostics` row of
+   * a turn. Written with `liveBroadcast: false` so live subscribers aren't
+   * double-notified (they already received every update live), while
+   * `syncHostService.pumpChatEvents` sees the non-live-broadcast bytes on disk
+   * and delivers the sequenced row to iOS `ChatLogStore`.
+   */
+  const flushPendingTurnMeta = (
+    managed: ManagedChatSession,
+    opts?: { tokenUsageOnly?: boolean; diagnosticsOnly?: boolean },
+  ): void => {
+    const commitFinal = (event: AgentChatEvent): void => {
+      if (managed.deleted) return;
+      const storedEvent = compactChatEventForStorage(event);
+      const envelope: AgentChatEventEnvelope = {
+        sessionId: managed.session.id,
+        timestamp: nowIso(),
+        event: storedEvent,
+        sequence: ++managed.eventSequence,
+      };
+      writeTranscript(managed, envelope, { liveBroadcast: false });
+      recordChatEventInHistory(envelope);
+    };
+    if (!opts?.diagnosticsOnly && managed.pendingPersistedCodexTokenUsage) {
+      const ev = managed.pendingPersistedCodexTokenUsage;
+      managed.pendingPersistedCodexTokenUsage = null;
+      commitFinal(ev);
+    }
+    if (!opts?.tokenUsageOnly && managed.pendingPersistedTurnDiagnostics) {
+      const ev = managed.pendingPersistedTurnDiagnostics;
+      managed.pendingPersistedTurnDiagnostics = null;
+      commitFinal(ev);
+    }
   };
 
   const emitLiveOnlyChatEvent = (managed: ManagedChatSession, event: AgentChatEvent): void => {
@@ -37662,6 +37809,7 @@ export function createAgentChatService(args: {
         delete managed.startupReportTurnId;
         persistChatState(managed);
       }
+      persistRunningTurn(managed);
       usageLimitReleaseKicks.delete(managed);
       // "Cleared when the next turn starts" is the contract of
       // `last_turn_failed_at`, and a turn can start without the user typing:
@@ -37773,7 +37921,9 @@ export function createAgentChatService(args: {
         flushBufferedText(managed, "interleave");
       }
       managed.lastActivitySignature = signature;
-      commitChatEvent(managed, normalizedEvent, options);
+      // Transient live status: all hooks above observed it, and every client
+      // drops persisted `activity` rows on reload, so keep it off `.jsonl`.
+      emitLiveOnlyObservedEvent(managed, normalizedEvent);
       return;
     }
 
@@ -37781,6 +37931,64 @@ export function createAgentChatService(args: {
     if (shouldFlushBufferedAssistantTextForEvent(normalizedEvent)) {
       flushBufferedText(managed, "interleave");
       resetAssistantMessageStream(managed, normalizedEvent.type === "command");
+    }
+
+    if (normalizedEvent.type === "codex_moderation_metadata") {
+      // Raw per-check moderation payload: desktop and iOS ignore it in favor of
+      // `turn_diagnostics`, so keep it live-only and off `.jsonl`.
+      emitLiveOnlyObservedEvent(managed, normalizedEvent);
+      return;
+    }
+
+    if (normalizedEvent.type === "codex_token_usage") {
+      // Flush any buffered usage from an earlier turn before holding this turn's.
+      const prev = managed.pendingPersistedCodexTokenUsage;
+      if (prev && prev.turnId !== normalizedEvent.turnId) {
+        flushPendingTurnMeta(managed, { tokenUsageOnly: true });
+      }
+      const held = managed.pendingPersistedCodexTokenUsage;
+      const nextLastInput = normalizedEvent.usage.last?.inputTokens;
+      const nextWindow = normalizedEvent.usage.modelContextWindow;
+      const nextThreadId = normalizedEvent.usage.threadId;
+      managed.pendingPersistedCodexTokenUsage = held
+        ? {
+            ...normalizedEvent,
+            usage: {
+              ...normalizedEvent.usage,
+              last: typeof nextLastInput === "number" && Number.isFinite(nextLastInput) && nextLastInput >= 0
+                ? normalizedEvent.usage.last
+                : (held.usage.last ?? normalizedEvent.usage.last),
+              modelContextWindow: typeof nextWindow === "number" && nextWindow > 0
+                ? nextWindow
+                : held.usage.modelContextWindow,
+              threadId: typeof nextThreadId === "string" && nextThreadId.trim().length > 0
+                ? nextThreadId
+                : held.usage.threadId,
+            },
+          }
+        : normalizedEvent;
+      emitLiveOnlyObservedEvent(managed, normalizedEvent);
+      return;
+    }
+
+    if (normalizedEvent.type === "turn_diagnostics" && normalizedEvent.turnId?.trim()) {
+      const prev = managed.pendingPersistedTurnDiagnostics;
+      if (prev && prev.turnId?.trim() !== normalizedEvent.turnId.trim()) {
+        flushPendingTurnMeta(managed, { diagnosticsOnly: true });
+      }
+      managed.pendingPersistedTurnDiagnostics = normalizedEvent;
+      emitLiveOnlyObservedEvent(managed, normalizedEvent);
+      return;
+    }
+
+    if (
+      normalizedEvent.type === "done"
+      || normalizedEvent.type === "error"
+      || normalizedEvent.type === "context_compact"
+      || normalizedEvent.type === "codex_context_compaction"
+      || startsNewProviderContext(normalizedEvent)
+    ) {
+      flushPendingTurnMeta(managed);
     }
 
     if (
@@ -37904,9 +38112,17 @@ export function createAgentChatService(args: {
       }
       managed.lastTurnInterrupted = normalizedEvent.status === "interrupted";
       // After the report above is queued: a crash between the two still owes it.
-      if (managed.openTurn) {
+      // A late completion must not mark a newer turn as resting.
+      const doneStart = doneTurnId ? turnStartStampsBySession.get(managed.session.id)?.get(doneTurnId) : undefined;
+      // Muse removes a host turn before done, but clears busy after its dispatched turn's done.
+      const muse = managed.runtime?.kind === "muse" ? managed.runtime : null;
+      const otherMuseTurn = muse && (muse.hostStartedTurnIds.size > 0 || (muse.busy && muse.activeTurnId !== doneTurnId));
+      const cleanEnd = !otherMuseTurn && normalizedEvent.status === "completed" && !normalizedEvent.waitedOnPerson
+        && !managed.turnAcceptedAt && (!doneStart || doneStart === lastTurnStartedAtBySession.get(managed.session.id));
+      if (cleanEnd) managed.turnState = "resting";
+      if (managed.openTurn || cleanEnd) {
         delete managed.openTurn;
-        persistChatState(managed);
+        persistChatState(managed, { sync: cleanEnd });
       }
       // Also for a turn that waited on the person: its lines are not
       // forwarded again later (keyed by turn), and the answer runs a new turn.
@@ -38136,6 +38352,7 @@ export function createAgentChatService(args: {
     flushBufferedPlanDelta(managed);
     flushBufferedReasoning(managed);
     flushBufferedText(managed, "interleave");
+    flushPendingTurnMeta(managed);
     // The side effects read why this turn failed, and a later message can fail
     // before they run.
     const failure = turnFailureOf(managed);
@@ -42703,7 +42920,12 @@ export function createAgentChatService(args: {
     flushBufferedText(managed);
     // Codex command output still on the 100 ms clock is stored before the
     // runtime goes, not by a timer that fires after it.
-    flushBufferedCommandOutput(managed);
+    if (managed.runtime?.kind === "codex") {
+      persistPendingCodexCommandOutputs(managed, managed.runtime);
+    } else {
+      flushBufferedCommandOutput(managed);
+    }
+    flushPendingTurnMeta(managed);
     closeHttpMcpServers(managed);
 
     const reasonAllowsPreservation =
@@ -43229,6 +43451,7 @@ export function createAgentChatService(args: {
     flushBufferedText(managed);
     flushBufferedReasoning(managed);
     flushBufferedCommandOutput(managed);
+    flushPendingTurnMeta(managed);
     // The last preview lands before the row ends, never after it.
     if (managed.previewWriteTimer) {
       clearTimeout(managed.previewWriteTimer);
@@ -43349,7 +43572,7 @@ export function createAgentChatService(args: {
     const hydratedModelId = persisted?.modelId
       ?? resolveModelIdFromStoredValue(fallbackModel, provider)
       ?? (provider === "opencode" || provider === "pi"
-        ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : DEFAULT_OPENCODE_MODEL_ID)
+        ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : restoredOpenCodeModelId(persisted))
         : provider === "cursor"
           ? DEFAULT_CURSOR_DESCRIPTOR?.id
           : provider === "droid"
@@ -43638,6 +43861,7 @@ export function createAgentChatService(args: {
       managed.pendingRestartNote = persisted.pendingRestartNote;
     }
     if (persisted?.restartHeldStopTurnId) managed.restartHeldStopTurnId = persisted.restartHeldStopTurnId;
+    managed.turnState = persisted?.turnState;
     if (persisted?.openTurn) managed.openTurn = true;
     if (persisted?.missedLeadReports?.length) managed.missedLeadReports = persisted.missedLeadReports;
     if (persisted?.startupReportTurnId) managed.startupReportTurnId = persisted.startupReportTurnId;
@@ -57766,7 +57990,7 @@ export function createAgentChatService(args: {
     const interruptedTurnId = turnId?.trim() || runtime.activeTurnId || runtime.startedTurnId || randomUUID();
     clearCodexNoFirstEventWatchdog(managed);
     // Output of the turn goes out before its per-command state clears.
-    flushBufferedCommandOutput(managed);
+    persistPendingCodexCommandOutputs(managed, runtime, interruptedTurnId);
     finishCodexSteers(managed, runtime, interruptedTurnId, false);
     // Codex never answered the Stop, so whether it read the message is unknown.
     runtime.openingPrompt = null;
@@ -61053,6 +61277,7 @@ export function createAgentChatService(args: {
       if (eventKind === "completed") {
         runtime.commandOutputByItemId.delete(itemId);
         runtime.commandOutputStorageClosedItemIds.delete(itemId);
+        runtime.commandOutputDirtyItemIds.delete(itemId);
         settleCodexItemActivity(managed, runtime, turnId, itemId);
       }
       if (commandSource !== "userShell") {
@@ -63185,7 +63410,7 @@ export function createAgentChatService(args: {
         return;
       }
       const turnId = resolvedAbortTurnId ?? randomUUID();
-      flushBufferedCommandOutput(managed);
+      persistPendingCodexCommandOutputs(managed, runtime, turnId);
       finishCodexSteers(managed, runtime, turnId, true);
       restoreUnreadCodexOpeningPrompt(managed, runtime, resolvedAbortTurnId);
       rememberInterruptedCodexTurn(runtime, turnId);
@@ -64273,6 +64498,7 @@ export function createAgentChatService(args: {
       itemTurnIdByItemId: new Map<string, string>(),
       commandOutputByItemId: new Map<string, string>(),
       commandOutputStorageClosedItemIds: new Set<string>(),
+      commandOutputDirtyItemIds: new Set<string>(),
       fileDeltaByItemId: new Map<string, string>(),
       mcpCallByItemId: new Map(),
       fileChangesByItemId: new Map<string, CodexFileChanges>(),
@@ -73855,9 +74081,12 @@ export function createAgentChatService(args: {
   /** Wall-clock ms at each step, for `agent_chat.create_timing`. */
   steps?: Record<string, number>,
   recheckHandoff?: HandoffTargetCheck,
-  /** History imports do not launch a turn. Never accept this flag from a client payload. */
-  restoringOpenCodeHistory = false,
+  /** Trusted import state only. Never take this from a client payload. */
+  history?: { openCodeHistory?: boolean; deletedRoute?: "copilot" | "opencode" },
   ): Promise<AgentChatSession> => {
+    const restoringOpenCodeHistory = history?.openCodeHistory === true;
+    const restoringCopilotRoute = history?.deletedRoute === "copilot";
+    const restoringOpenCodeRoute = history?.deletedRoute === "opencode";
     const markStep = (name: string) => {
       if (steps) steps[name] = Date.now();
     };
@@ -74750,10 +74979,19 @@ export function createAgentChatService(args: {
         : accountReservation?.instanceId;
 
     try {
-      const recheck = recheckOpenCode ?? await assertNewSessionConnection({
+      // `readyCopilotRoute` checked it as the existing chat it was. An API
+      // connection must still have the same key revision at the insert.
+      const restoringCopilot = restoringCopilotRoute && effectiveProvider === "copilot"
+        && Boolean(trimmedPresetId || effectiveCredentialId || requestedGithubUserId != null);
+      const restoringOpenCode = restoringOpenCodeRoute && Boolean(trimmedPresetId || effectiveCredentialId);
+      if (restoringOpenCode && effectiveProvider !== "opencode") {
+        throw new AdeExpectedError("The preset of this chat now runs in another agent, so the chat was not reopened. Check it in Settings, then reopen the chat.", "user");
+      }
+      const recheck = recheckOpenCode ?? (restoringCopilot || restoringOpenCode ? () => { if (direct) assertConnectionCurrent(direct); } : await assertNewSessionConnection({
         provider: effectiveProvider, mode: "chat", model: normalizedModel, modelId: resolvedModelId,
         presetId: trimmedPresetId, credentialId: effectiveCredentialId || undefined, instanceId: selectedInstanceId,
         implicit: !requestedInstanceId?.trim() && !requestedCredentialId?.trim() && !trimmedPresetId
+          && requestedGithubUserId == null
           && !((effectiveProvider === "antigravity" || effectiveProvider === "copilot") && disableAutomaticApiKey)
           && !selectedEndpoint,
         keyVersion: selectedKeyVersion,
@@ -74765,7 +75003,8 @@ export function createAgentChatService(args: {
         );
         selectedInstanceId = accountReservation.instanceId;
         return selectedInstanceId;
-      } : undefined);
+      } : undefined));
+      if (requestedGithubUserId != null) await assertGithubAccountTakesNewChat(requestedGithubUserId, restoringCopilot);
       if (direct) {
         // An explicit versioned route must pass this target's preferences
         // and scoped key check before the harness can prepare a launch.
@@ -75604,9 +75843,22 @@ export function createAgentChatService(args: {
     }
   };
 
+  // A chat pinned to a GitHub account keeps it after the account goes off for
+  // new chats. So every new pin, forks included, passes that rule here first.
+  // Only a chat back from Recently deleted counts as the existing chat it was.
+  const assertGithubAccountTakesNewChat = async (githubUserId: number, restoring = false) => {
+    const auth = await resolveCopilotSessionAuth({ env: process.env, githubUserId, allowAutomaticPat: false, forExistingChat: restoring });
+    if (auth.kind !== "oauth") {
+      if (restoring) {
+        throw new AdeExpectedError("The GitHub account of this chat is not available. Connect it again in Settings, then reopen the chat.", "user");
+      }
+      throw new AdeExpectedError("This GitHub account is not available for new Copilot chats on this computer. Turn it on or reconnect it in Settings, or choose another account.", "user");
+    }
+  };
+
   // A model-only handoff cannot consent to a replacement key or choose among
   // accounts. Verify a single native sign-in here and keep automatic keys off.
-  const verifyHandoffDestination = async (model: ModelDescriptor, requestedId: string, explicit = false) => {
+  const verifyHandoffDestination = async (model: ModelDescriptor, requestedId: string, explicit = false, githubUserId?: number) => {
     const provider = resolveProviderGroupForModel(model);
     if (model.id !== requestedId || model.credentialId || model.copilotCustomSource) {
       throw new AdeExpectedError("Choose the full model ID for a signed-in agent, or start a chat with the exact API key.", "user");
@@ -75622,11 +75874,13 @@ export function createAgentChatService(args: {
       if (!auth.authenticated || auth.authUnknown || (auth.effectiveMethod !== "oauth-personal" && auth.effectiveMethod !== "oauth-business")) {
         throw new AdeExpectedError("Sign in to Antigravity with Google on this computer before handing off, or start a chat with a Gemini API key.", "user");
       }
+    } else if (githubUserId != null) {
+      await assertGithubAccountTakesNewChat(githubUserId);
     } else if ((await resolveCopilotSessionAuth({ env: process.env, allowAutomaticPat: false, forExistingChat: false })).kind === "none") {
       throw new AdeExpectedError("Sign in to GitHub for Copilot on this computer before handing off.", "user");
     }
     const recheck = await assertNewSessionConnection({
-      provider, mode: "chat", modelId: model.id, machineKey: localCrossMachineKey(), implicit: !explicit,
+      provider, mode: "chat", modelId: model.id, machineKey: localCrossMachineKey(), implicit: !explicit && githubUserId == null,
     });
     return () => {
       if (loginGeneration !== providerLoginGeneration(provider)
@@ -75774,11 +76028,14 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("Choose Plan or Full access for this Codex handoff.", "user");
     }
     const codexPolicy = codexHandoff ? mapPermissionToCodex(args.permissionMode) : null;
+    // With no other choice, a Copilot CLI's new chat stays on the CLI's own GitHub account.
+    const githubUserId = targetProvider !== "copilot" ? undefined : args.githubUserId
+      ?? (!choice && !direct && context.provider === "copilot" ? sourceRoute.githubUserId : undefined);
     const signIn: HandoffSignIn = openCodeRoute
       ? { openCodeSelection: openCodeRoute.openCodeSelection, connectionKeyVersion: openCodeRoute.connectionKeyVersion }
       : direct ? { presetId: directTargetId }
       : choice ? (choice.id.startsWith("key:") ? { credentialId: DEFAULT_API_CREDENTIAL_ID, cloudKeyVersion: choice.keyVersion } : {})
-      : context.provider !== targetProvider || sourceRoute.presetId ? {}
+      : context.provider !== targetProvider || sourceRoute.presetId || githubUserId != null ? {}
       : sourceRoute.credentialId ? { credentialId: sourceRoute.credentialId }
       : { instanceId: row.resumeMetadata?.instanceId ?? row.resumeMetadata?.launch?.instanceId ?? undefined };
     let recheckTarget: (() => void) | undefined;
@@ -75808,7 +76065,7 @@ export function createAgentChatService(args: {
         checkCloudLaunchKey(choice.keyVersion, selection);
       };
     } else if (choice || directSource || (cloudCli && context.provider !== targetProvider)) {
-      recheckTarget = await verifyHandoffDestination(targetDescriptor, args.targetModelId, Boolean(choice));
+      recheckTarget = await verifyHandoffDestination(targetDescriptor, args.targetModelId, Boolean(choice), githubUserId);
     }
     if (isAdeCloudComputer()) {
       const refusal = await cloudSubscriptionRefusal(targetProvider, signIn.presetId ?? "", signIn.credentialId ?? "", signIn.instanceId);
@@ -75916,7 +76173,7 @@ export function createAgentChatService(args: {
         ...(context.model ? { sourceModel: context.model } : {}),
         instanceId: signIn.instanceId,
       }, undefined, {
-        githubUserId: args.githubUserId, signIn, recheckTarget, recheckHandoff, recovery, controls: attempt ? controls : undefined,
+        githubUserId, signIn, recheckTarget, recheckHandoff, recovery, controls: attempt ? controls : undefined,
         forceReplay: cliTargetLaneChanged || Boolean(attempt || signIn.presetId || signIn.credentialId),
         differentLane: cliTargetLaneChanged, preserveSourceTimestamps: false,
       });
@@ -75972,7 +76229,7 @@ export function createAgentChatService(args: {
       modelId: targetDescriptor.id,
       ...controls,
       deferProviderWarmup: Boolean(attempt),
-      ...(targetProvider === "copilot" ? { githubUserId: args.githubUserId } : {}),
+      ...(githubUserId != null ? { githubUserId } : {}),
       ...(args.claudePermissionMode ? { claudePermissionMode: args.claudePermissionMode } : {}),
       ...(args.codexApprovalPolicy ? { codexApprovalPolicy: args.codexApprovalPolicy } : {}),
       ...(args.codexSandbox ? { codexSandbox: args.codexSandbox } : {}),
@@ -76200,7 +76457,8 @@ export function createAgentChatService(args: {
 
     const targetProvider = resolveProviderGroupForModel(targetDescriptor);
     if (directSource && !directTargetId) {
-      recheckTarget = await verifyHandoffDestination(targetDescriptor, args.targetModelId);
+      recheckTarget = await verifyHandoffDestination(targetDescriptor, args.targetModelId, false,
+        targetProvider === "copilot" ? args.githubUserId : undefined);
     }
     const handoffMode = args.mode ?? "brief";
     const requestedTargetLaneId = typeof args.targetLaneId === "string" ? args.targetLaneId.trim() : "";
@@ -76300,9 +76558,38 @@ export function createAgentChatService(args: {
       const refusal = await cloudSubscriptionRefusal(targetProvider, forkPreset ?? "", forkKey ?? "", forkInstanceId);
       if (refusal) throw new AdeExpectedError(refusal, "user");
     }
+    // Before the provider copies its history, which a refusal would leave behind.
+    if (forkGithubUserId != null) await assertGithubAccountTakesNewChat(forkGithubUserId);
     await guardAutomationHandoff(args, targetProvider, targetLaneId, {
       instanceId: forkInstanceId, presetId: forkPreset, credentialId: forkKey,
     });
+    // A recovery fork checks its confirmed key when the chat is created. It
+    // makes no provider fork.
+    let openCodePin: OpenCodeLaunchPin = {};
+    if (targetProvider === "opencode" && !recoveryFork) {
+      const targetModelId = targetDescriptor.id;
+      const targetRef = resolveOpenCodeModelRef(targetDescriptor);
+      const readPin = (): OpenCodeLaunchPin => {
+        if (forkPreset || forkKey || managed.session.provider !== "opencode") return {};
+        const pin = inheritedOpenCodePin(managed.session, targetModelId, targetRef);
+        // A held chat keeps its hold, also for another model on the same key.
+        if (pin.connectionKeyVersion && !pin.openCodeSelection) assertOpenCodeSendReady(managed);
+        return pin;
+      };
+      openCodePin = readPin();
+      openCodeLaunchPin(openCodePin);
+      const recheck = await assertNewSessionConnection({
+        provider: targetProvider, mode: "chat", modelId: targetModelId, presetId: forkPreset, credentialId: forkKey,
+        openCodeSelection: openCodePin.openCodeSelection, keyVersion: openCodePin.connectionKeyVersion,
+        machineKey: localCrossMachineKey(),
+      });
+      recheckTarget = () => {
+        if (JSON.stringify(readPin()) !== JSON.stringify(openCodePin)) {
+          throw new AdeExpectedError("The chat’s connection changed. Choose the handoff model again.", "user");
+        }
+        recheck();
+      };
+    }
     checkHandoffRoute();
     recheckTarget?.();
     // Cursor's "native" fork is native only in the sense that it stays on the
@@ -76488,8 +76775,7 @@ export function createAgentChatService(args: {
       ...(forkKey ? { credentialId: forkKey } : {}),
       ...(recoveryFork
         ? { ...confirmedOpenCodeReconnect(recoveryFor(managed), args, true), confirmedOpenCodeModelId: targetId, deferProviderWarmup: true }
-        : !forkPreset && !forkKey && targetProvider === "opencode" && managed.session.provider === targetProvider
-          ? matchingOpenCodePin(managed.session, resolveOpenCodeModelRef(targetDescriptor)) : {}),
+        : openCodePin),
       ...(forkGithubUserId != null ? { githubUserId: forkGithubUserId } : {}),
       sessionProfile: managed.session.sessionProfile,
       reasoningEffort: targetReasoningEffort,
@@ -76758,11 +77044,19 @@ export function createAgentChatService(args: {
     instanceIdOf: (managed) => resolveSessionInstance(managed)?.id,
     openCodePinForSideChat: (parent, modelId) => {
       assertOpenCodeSendReady(parent);
-      if (!modelId || modelId === parent.session.modelId) return openCodeLaunchPin(parent.session);
+      const { session } = parent;
+      const sourceModelId = session.modelId || session.model;
+      if (!modelId || modelId === sourceModelId) {
+        const pin = openCodeLaunchPin(session);
+        const source = decodeOpenCodeRegistryId(sourceModelId);
+        return pin.openCodeSelection || !source ? pin
+          : inheritedOpenCodePin(session, sourceModelId, { providerID: source.openCodeProviderId, id: source.openCodeModelId });
+      }
       const target = getModelById(modelId);
       if (!target) throw unsupportedError(SIDE_CHAT_SAME_PROVIDER_MESSAGE);
-      return matchingOpenCodePin(parent.session, resolveOpenCodeModelRef(target));
+      return inheritedOpenCodePin(session, target.id, resolveOpenCodeModelRef(target));
     },
+    localMachineKey: () => localCrossMachineKey(),
     resolveSideChatModel: async (parent, modelId) => {
       if (parent.session.presetId) throw unsupportedError(SIDE_CHAT_PRESET_MODEL_MESSAGE);
       const { descriptor, nextProvider, nextModel } = await resolveRequestedModelSwitch(parent, modelId);
@@ -77253,8 +77547,12 @@ export function createAgentChatService(args: {
           accountIdentity: providerAccountIdentity, adeHome: resolveMachineAdeDir(),
         });
         if (current?.presetId !== expected?.presetId || current?.credentialId !== expected?.credentialId
+          || (expected?.connectionKeyVersion !== undefined && current?.connectionKeyVersion !== expected.connectionKeyVersion)
           || ((current?.presetId || current?.credentialId) && capsule.source.provider !== original.provider)) {
           return "The original chat uses a different key or provider. Choose a new chat on this computer to keep the selected sign-in.";
+        }
+        if (expected?.githubUserId !== undefined && current?.githubUserId !== expected.githubUserId) {
+          return "The original chat uses a different GitHub account. Choose a new chat on this computer or switch to the original account.";
         }
         const account = expected?.account;
         if (account && (account.email || account.accountId)) {
@@ -77338,6 +77636,7 @@ export function createAgentChatService(args: {
               modelId: source.modelId ?? null,
               presetId: source.presetId,
               credentialId: source.credentialId,
+              githubUserId: source.githubUserId,
               inheritedUnattended: source.inheritedUnattended,
             },
             blockedKind: source.awaitingInput ? "awaiting_input" : source.turnActive ? "turn_active" : null,
@@ -78627,6 +78926,27 @@ export function createAgentChatService(args: {
     const recheckDirect = direct && targetDescriptor ? await assertNewSessionConnection({
       provider: direct.harness, mode: "chat", presetId: args.targetPresetId, model: args.targetModelId, machineKey: localCrossMachineKey(),
     }) : undefined;
+    // The same admission check that chat creation runs, for the exact key revision.
+    const keyVersion = cliToolType || direct ? undefined : args.targetConnectionKeyVersion;
+    const recheckKey = keyVersion !== undefined && targetDescriptor ? await assertNewSessionConnection({
+      provider: resolveProviderGroupForModel(targetDescriptor), mode: "chat", modelId: targetDescriptor.id,
+      credentialId: args.targetCredentialId, keyVersion, machineKey: localCrossMachineKey(),
+    }) : undefined;
+    // The arriving chat or CLI is new here, so its account must take new chats.
+    const githubUserId = args.targetGithubUserId;
+    let recheckGithub: (() => void) | undefined;
+    if (githubUserId !== undefined && (cliToolType || targetDescriptor)) {
+      const accountProvider = cliToolType
+        ? providerFromTool(cliToolType as TerminalToolType) : resolveProviderGroupForModel(targetDescriptor!);
+      if (accountProvider !== "copilot") {
+        throw new AdeExpectedError("A GitHub account can only move with a Copilot session.", "user");
+      }
+      await assertGithubAccountTakesNewChat(githubUserId);
+      recheckGithub = await assertNewSessionConnection({
+        provider: "copilot", mode: cliToolType ? "cli" : "chat", modelId: targetDescriptor?.id,
+        machineKey: localCrossMachineKey(), implicit: false,
+      });
+    }
     if (targetDescriptor && !cliToolType) {
       const targetProvider = resolveProviderGroupForModel(targetDescriptor);
       // A visible model or signed-in CLI is insufficient for a Cloud Chat.
@@ -78650,9 +78970,10 @@ export function createAgentChatService(args: {
         // The route check above verified the selected key on this computer.
         const verifiedNativeKey = (targetProvider === "claude" || targetProvider === "codex")
           && args.targetCredentialId === DEFAULT_API_CREDENTIAL_ID && !args.targetPresetId && !args.targetAccount;
-        if (verifiedNativeKey || isConnectionRoute(args.targetPresetId)) {
+        const verifiedOpenCodeKey = recheckKey !== undefined && targetProvider === "opencode";
+        if (verifiedNativeKey || verifiedOpenCodeKey || isConnectionRoute(args.targetPresetId)) {
           providerAuthorized = !providerIsDisabled(targetProvider);
-          modelAvailable = providerAuthorized && (isConnectionRoute(args.targetPresetId) || listModelDescriptorsForProvider(targetProvider)
+          modelAvailable = providerAuthorized && (verifiedOpenCodeKey || isConnectionRoute(args.targetPresetId) || listModelDescriptorsForProvider(targetProvider)
             .some((model) => !model.deprecated && model.id === targetDescriptor.id));
         } else {
           const availableModels = await readProviderModelsHere(targetProvider);
@@ -78880,8 +79201,14 @@ export function createAgentChatService(args: {
 
     // A receiving host confirms the exact revision after destination checks.
     // Older hosts omit this acknowledgement and cannot safely accept a move.
-    if (providerAuthorized && modelAvailable && !blockingErrors.length) recheckDirect?.();
+    if (providerAuthorized && modelAvailable && !blockingErrors.length) {
+      recheckDirect?.();
+      recheckKey?.();
+      recheckGithub?.();
+    }
     return {
+      ...(recheckGithub && providerAuthorized && modelAvailable && !blockingErrors.length ? { githubUserId } : {}),
+      ...(recheckKey && providerAuthorized && modelAvailable && !blockingErrors.length ? { connectionKeyVersion: keyVersion } : {}),
       ...(direct && providerAuthorized && modelAvailable && !blockingErrors.length ? { connectionPresetId: args.targetPresetId } : {}),
       providerAuthorized,
       modelAvailable,
@@ -79304,7 +79631,7 @@ export function createAgentChatService(args: {
       ...(restoreArgs.identity && isBotId(restoreArgs.identity.botId)
         ? { identityKey: restoreArgs.identity.identityKey, botId: restoreArgs.identity.botId }
         : {}),
-    }, undefined, undefined, provider === "opencode");
+    }, undefined, undefined, { openCodeHistory: provider === "opencode" });
     // A restore that fails after it made the row takes the row away again: a
     // kept-lane move counts a chat whose row is here as restored. Only the
     // row: the saved copy is the chat's one full history, so it stays.
@@ -79447,6 +79774,10 @@ export function createAgentChatService(args: {
     if (cli && cli.provider !== provider) throw new Error("This CLI's saved history belongs to a different provider.");
     const copy = readCliSessionRoute(cliRoute);
     const saved = readCliSessionRoute(cli?.launch);
+    if ((copy.githubUserId != null || saved.githubUserId != null)
+      && (provider !== "copilot" || (cliRoute && cli && copy.githubUserId !== saved.githubUserId))) {
+      throw new AdeExpectedError("The CLI’s saved GitHub account does not match its history.", "user");
+    }
     if ((copy.disableAutomaticApiKey || saved.disableAutomaticApiKey) && ((provider !== "antigravity" && provider !== "copilot") || cli)) {
       throw new AdeExpectedError("This CLI’s saved sign-in does not match its history.", "user");
     }
@@ -79571,6 +79902,7 @@ export function createAgentChatService(args: {
         if (cliMoveProvider(existing) !== provider || running.requiresLocalKey
           || !sameConsoleSelection(running.openCodeSelection, route.openCodeSelection)
           || running.disableAutomaticApiKey !== route.disableAutomaticApiKey
+          || (route.githubUserId != null && running.githubUserId !== route.githubUserId)
           || running.credentialId !== route.credentialId || running.presetId !== route.presetId
           || running.connectionKeyVersion !== route.connectionKeyVersion || running.nativeKeyVersion !== route.nativeKeyVersion
           || running.model !== route.model
@@ -80121,7 +80453,10 @@ export function createAgentChatService(args: {
       ...(capsule.batchMove
         ? { requireBatchMoveSupport: true, batchLaneImportId: capsule.batchMove.laneImportId }
         : {}),
-      ...(capsule.cli ? { cliToolType: capsule.cli.toolType } : {}),
+      ...(capsule.cli ? {
+        cliToolType: capsule.cli.toolType,
+        ...crossMachinePreflightRoute({ githubUserId: capsule.cli.launch.githubUserId }),
+      } : {}),
     }, { ownedLaneId: priorRecord?.laneId ?? batchLaneRecord?.laneId ?? null });
     if (capsule.batchMove && destinationPreflight.batchMoveSupport !== 1) {
       throw new Error(`This ${BRAND.NAME} destination needs an update to accept batch moves safely.`);
@@ -80300,6 +80635,8 @@ export function createAgentChatService(args: {
           ? { presetId: route.presetId, ...(route.presetSnapshot ? { presetSnapshot: route.presetSnapshot } : {}) }
           : {}),
         ...(route?.credentialId ? { credentialId: route.credentialId } : {}),
+        ...(route?.connectionKeyVersion ? { connectionKeyVersion: route.connectionKeyVersion } : {}),
+        ...(route?.githubUserId !== undefined ? { githubUserId: route.githubUserId } : {}),
         ...(keptInstanceId ? { instanceId: keptInstanceId } : {}),
         ...(capsule.parentLink
           ? {
@@ -80975,6 +81312,9 @@ export function createAgentChatService(args: {
         provider: managed.session.provider,
         presetId: managed.session.presetId,
         credentialId: managed.session.credentialId,
+        connectionKeyVersion: managed.session.connectionKeyVersion,
+        openCodeSelection: managed.session.openCodeSelection,
+        githubUserId: managed.session.provider === "copilot" ? managed.session.githubUserId : undefined,
         inheritedUnattended: carriesUnattendedWork(managed.session) ? true : undefined,
         instanceId: managed.session.provider === "codex" && !managed.session.presetId && !managed.session.credentialId
           ? managed.session.instanceId ?? resolveSessionInstance(managed)?.id
@@ -81530,13 +81870,47 @@ export function createAgentChatService(args: {
 
   // Only DAEX's own kept record can supply a payer for a reopened chat.
   // A damaged record must never silently switch the chat to ambient auth.
-  const reopenedOpenCodePin = (reopen: ImportReopenSource | null | undefined): OpenCodeLaunchPin => {
-    const id = reopen?.deletedSessionId ?? reopen?.keptTranscript?.sessionId;
-    if (!id) return {};
-    const file = keptChatRecordPath(layout, id);
-    if (!file || !fs.existsSync(file)) return {};
-    const record = readPersistedChatRecord(file);
-    return record ? persistedOpenCodePin(record) : { openCodePinInvalid: true };
+  // With no readable payer the history comes back, but only a free or local
+  // model may send: any other waits until the person chooses a connection.
+  const reopenedOpenCodeRoute = (
+    reopen: ImportReopenSource | null | undefined,
+    descriptor: ModelDescriptor,
+  ): ReopenedOpenCodeRoute => {
+    if (!reopen) return {};
+    const id = reopen.deletedSessionId ?? reopen.keptTranscript?.sessionId;
+    const file = id ? keptChatRecordPath(layout, id) : null;
+    return openCodeRouteFromRecord(file ? readPersistedChatRecord(file) : null) ?? reopen.openCodeRoute
+      ?? (isFreeModelId(descriptor.id) || descriptor.authTypes.includes("local") ? {} : { openCodePinInvalid: true });
+  };
+
+  // The same rule for a Copilot chat's GitHub account, token, API connection
+  // or preset. Another connection must never stand in for one that is unknown
+  // or not ready, so this refuses before a chat exists: the deleted one stays.
+  const readyCopilotRoute = async (reopen: ImportReopenSource): Promise<ReopenedCopilotRoute> => {
+    const id = reopen.deletedSessionId ?? reopen.keptTranscript?.sessionId;
+    const file = id ? keptChatRecordPath(layout, id) : null;
+    const route = copilotRouteFromRecord(file ? readPersistedChatRecord(file) : null) ?? reopen.copilotRoute;
+    if (!route) {
+      throw new AdeExpectedError(`${BRAND.NAME} could not read which account or key this chat used, so it did not reopen the chat. Start a new Copilot chat to choose one.`, "user");
+    }
+    if (route.credentialId) {
+      const auth = await resolveCopilotSessionAuth({ env: process.env, credentialId: route.credentialId, forExistingChat: true });
+      if (auth.kind !== "pat") {
+        throw new AdeExpectedError("The Copilot token of this chat is not available here. Add or test it in Settings, then reopen the chat.", "user");
+      }
+    } else if (route.presetId) {
+      let reason = "It was removed or now runs in another agent.";
+      try {
+        const model = decodeConnectionRoute(route.presetId)?.model;
+        const plan = await prepareLaunchPreview({ provider: "copilot", mode: "chat", presetId: route.presetId, model });
+        if (plan?.status === "ready" && plan.provider === "copilot") return route;
+        if (plan?.status === "unsupported") reason = plan.unsupported;
+      } catch (error) {
+        reason = getErrorMessage(error);
+      }
+      throw new AdeExpectedError(`The API connection or preset of this chat is not ready here, so ${BRAND.NAME} did not reopen the chat. ${reason} Check it in Settings, or start a new Copilot chat with another connection.`, "user");
+    }
+    return route;
   };
 
   /** A reopened chat says where it came back from, not "imported from …". */
@@ -82231,6 +82605,8 @@ export function createAgentChatService(args: {
       importedAt: number;
       differentLane?: boolean;
       githubUserId?: number;
+      /** The connection of a Copilot chat back from Recently deleted. */
+      copilotRoute?: ReopenedCopilotRoute;
       /** The source conversation, when the caller has read it already. */
       envelopes?: AgentChatEventEnvelope[];
       preserveSourceTimestamps?: boolean;
@@ -82340,6 +82716,13 @@ export function createAgentChatService(args: {
     const targetModel = options.targetDescriptor.isCliWrapped
       ? options.targetDescriptor.providerModelId
       : options.targetDescriptor.id;
+    const copilotRoute = options.copilotRoute;
+    if (copilotRoute && options.targetProvider !== "copilot") {
+      throw new AdeExpectedError("No Copilot model is available here, so the chat was not reopened. Check Copilot in Settings, then reopen the chat.", "user");
+    }
+    if (reopen && args.provider === "opencode" && options.targetProvider !== "opencode") {
+      throw new AdeExpectedError("No OpenCode model is available here, so the chat was not reopened. Check OpenCode in Settings, then reopen the chat.", "user");
+    }
     let createdSessionId: string | null = null;
     try {
       options.recheckTarget?.();
@@ -82350,11 +82733,11 @@ export function createAgentChatService(args: {
         ...options.signIn,
         ...options.controls,
         deferProviderWarmup: Boolean(options.recheckHandoff),
-        ...(options.targetProvider === "opencode" && args.provider === "opencode" ? reopenedOpenCodePin(reopen) : {}),
+        ...(options.targetProvider === "opencode" && args.provider === "opencode" ? reopenedOpenCodeRoute(reopen, options.targetDescriptor) : {}),
         ...automationOrigin(args),
         model: targetModel,
         modelId: options.targetDescriptor.id,
-        ...(options.targetProvider === "copilot" ? { githubUserId: options.githubUserId } : {}),
+        ...(options.targetProvider === "copilot" ? { githubUserId: options.githubUserId, ...copilotRoute } : {}),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
         // The account choice belongs to the source provider; a replay into
         // another provider's model must not inherit it.
@@ -82362,7 +82745,10 @@ export function createAgentChatService(args: {
           ? { instanceId: args.instanceId.trim() }
           : {}),
         ...importedCreateTimestampFields(importedTimestamps),
-      }, undefined, options.recheckHandoff, Boolean(reopen) && options.targetProvider === "opencode");
+      }, undefined, options.recheckHandoff, {
+        openCodeHistory: Boolean(reopen) && options.targetProvider === "opencode",
+        deletedRoute: copilotRoute != null ? "copilot" : reopen && args.provider === "opencode" ? "opencode" : undefined,
+      });
       createdSessionId = created.id;
       const managed = ensureManagedSession(created.id);
       options.recheckHandoff?.(managed.session);
@@ -82432,6 +82818,7 @@ export function createAgentChatService(args: {
     requestedDescriptor: ReturnType<typeof getModelById> | null,
     reopen?: ImportReopenSource,
     preserveSourceTimestamps = true,
+    copilotRoute?: ReopenedCopilotRoute,
   ): Promise<AgentChatImportExternalSessionResult> => {
     const provider = args.provider;
     const label = importProviderLabel(provider);
@@ -82488,12 +82875,16 @@ export function createAgentChatService(args: {
         provider,
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
         modelId: descriptor.id,
+        ...copilotRoute,
         ...(provider === "pi" ? { piSessionId: externalSessionId } : {}),
         ...importedLaunchSettings(args, descriptor),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
         ...importedCreateTimestampFields(importedTimestamps),
-        ...(provider === "opencode" ? reopenedOpenCodePin(reopen) : {}),
-      }, undefined, undefined, Boolean(reopen) && provider === "opencode");
+        ...(provider === "opencode" ? reopenedOpenCodeRoute(reopen, descriptor) : {}),
+      }, undefined, undefined, {
+        openCodeHistory: Boolean(reopen) && provider === "opencode",
+        deletedRoute: copilotRoute != null ? "copilot" : reopen && provider === "opencode" ? "opencode" : undefined,
+      });
       createdSessionId = created.id;
       const managed = ensureManagedSession(created.id);
       if (provider === "droid") {
@@ -82574,14 +82965,14 @@ export function createAgentChatService(args: {
     try {
       const created = await createSessionInternal({
         disableAutomaticApiKey: true,
-        ...reopenedOpenCodePin(reopen),
+        ...reopenedOpenCodeRoute(reopen, descriptor),
         laneId: args.laneId,
         provider: "opencode",
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
         modelId: descriptor.id,
         ...importedLaunchSettings(args, descriptor),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-      }, undefined, undefined, true);
+      }, undefined, undefined, { openCodeHistory: true, deletedRoute: "opencode" });
       createdSessionId = created.id;
       managed = ensureManagedSession(created.id);
       forkedId = await withOpenCodeClient(managed, async (client) => {
@@ -82717,9 +83108,10 @@ export function createAgentChatService(args: {
         : null,
       ...(args.sourcePermissionMode ? { sourcePermissionMode: args.sourcePermissionMode } : {}),
     };
+    const copilotRoute = reopen && provider === "copilot" ? await readyCopilotRoute(reopen) : undefined;
     // No model chosen: keep the one the session ran on, so a Haiku session does
     // not silently resume on the default model.
-    const sourceDescriptor = targetDescriptor ?? await resolveContinuedSessionModel(provider, sourceModel);
+    const sourceDescriptor = targetDescriptor ?? connectionDescriptor(copilotRoute?.presetId) ?? await resolveContinuedSessionModel(provider, sourceModel);
     /** Says in the chat that the default stands in for a model the account does not have. */
     const withModelNotice = (result: AgentChatImportExternalSessionResult): AgentChatImportExternalSessionResult => {
       if (!isAcpChatProvider(provider) || !sourceModel || sourceDescriptor) return result;
@@ -82752,6 +83144,7 @@ export function createAgentChatService(args: {
         targetDescriptor: keptDescriptor,
         laneWorktreePath: launchContext.laneWorktreePath,
         importedAt,
+        copilotRoute,
         preserveSourceTimestamps: false,
       }, reopen));
     }
@@ -82801,6 +83194,7 @@ export function createAgentChatService(args: {
         sourceDescriptor,
         reopen,
         preserveSourceTimestamps,
+        copilotRoute,
       ));
     }
     if (provider === "opencode" && reopen) {
@@ -82830,6 +83224,7 @@ export function createAgentChatService(args: {
       importedAt,
       differentLane: internalOptions?.differentLane,
       githubUserId: internalOptions?.githubUserId,
+      copilotRoute,
       ...(recovered ? { envelopes: recovered.envelopes } : {}),
       preserveSourceTimestamps,
     }, reopen));
@@ -83611,7 +84006,7 @@ export function createAgentChatService(args: {
     }
 
     if (managed.runtime?.kind === "codex" && !isBusyError) {
-      flushBufferedCommandOutput(managed);
+      persistPendingCodexCommandOutputs(managed, managed.runtime, turnId);
       managed.runtime.activeTurnId = null;
       managed.runtime.startedTurnId = null;
       managed.runtime.awaitingTurnStart = false;
@@ -89928,10 +90323,13 @@ export function createAgentChatService(args: {
     const usesCopilotCustomRoute = Boolean(readEnvCaseInsensitive(baseEnv, "COPILOT_PROVIDER_BASE_URL")?.trim());
     const credentialId = managed.session.credentialId?.trim() || undefined;
     const githubUserId = managed.session.githubUserId;
+    // A pin was checked when the chat got it. Turning the account off for new
+    // chats must not stop this one, even before its first Copilot session.
+    const keepsAccount = forExistingChat || githubUserId != null;
     const copilotAuth = usesCopilotCustomRoute
       ? { kind: "custom" as const }
       : await resolveCopilotSessionAuth({
-          env: baseEnv, githubUserId, credentialId, forExistingChat, allowAutomaticPat: allowAutomaticPat && !forExistingChat,
+          env: baseEnv, githubUserId, credentialId, forExistingChat: keepsAccount, allowAutomaticPat: allowAutomaticPat && !forExistingChat,
         });
     delete managed.allowAutomaticCopilotPat;
     if (copilotAuth.kind === "pat" && !credentialId) {
@@ -89960,7 +90358,7 @@ export function createAgentChatService(args: {
         try {
           const tok = await copilotAuth.acquireToken({
             forceRefresh: reason === "refresh",
-            forExistingChat: copilotResuming.has(target) || target.runtime?.kind === "copilot",
+            forExistingChat: target.session.githubUserId === copilotAuth.githubUserId || copilotResuming.has(target) || target.runtime?.kind === "copilot",
           });
           return { kind: "token", accessToken: tok.accessToken, expiresIn: tok.expiresInSec };
         } catch (error) {
@@ -93870,6 +94268,7 @@ export function createAgentChatService(args: {
     const turnAcceptedAt = nowIso();
     clearTurnAccepted(prepared.managed);
     prepared.managed.turnAcceptedAt = turnAcceptedAt;
+    persistRunningTurn(prepared.managed);
     const acceptedStartWatch = setTimeout(() => {
       const { managed } = prepared;
       if (managed.turnAcceptedAt !== turnAcceptedAt) return;
@@ -96394,8 +96793,10 @@ export function createAgentChatService(args: {
       const managed = managedSessions.get(sessionId);
       logger.info("agent_chat.send_waits_for_drive", { sessionId, held });
       if (!managed || managed.deleted || managed.session.status !== "idle") return;
-      if (held) managed.turnAcceptedAt = nowIso();
-      else clearTurnAccepted(managed);
+      if (held) {
+        managed.turnAcceptedAt = nowIso();
+        persistRunningTurn(managed);
+      } else clearTurnAccepted(managed);
       emitTransientChatEnvelope(sessionId, { type: "session_meta_updated" });
     },
   });
@@ -99740,6 +100141,7 @@ export function createAgentChatService(args: {
       if (canonicalLaneId && managed.session.laneId !== canonicalLaneId) {
         sessionService.updateMeta({ sessionId, laneId: canonicalLaneId });
         stopAutoSaveSession(sessionId);
+        flushPendingTurnMeta(managed);
         progressSaves.flush(managed);
         managedSessions.delete(sessionId);
         managed = ensureManagedSession(sessionId);
@@ -101235,15 +101637,15 @@ export function createAgentChatService(args: {
 
   const resolveSummaryModel = (
     provider: AgentChatProvider,
-    liveSession: Pick<AgentChatSessionSummary, "model" | "modelId"> | null | undefined,
-    persisted: Pick<PersistedChatState, "model" | "modelId"> | null | undefined,
+    liveSession: Pick<AgentChatSessionSummary, "model" | "modelId" | "presetId" | "credentialId"> | null | undefined,
+    persisted: Pick<PersistedChatState, "model" | "modelId" | "presetId" | "credentialId"> | null | undefined,
   ): { model: string; hydratedModelId: AgentChatSessionSummary["modelId"] } => {
     const fallbackModel = liveSession?.model ?? persisted?.model ?? fallbackModelForProvider(provider);
     const hydratedModelId = liveSession?.modelId
       ?? persisted?.modelId
       ?? resolveModelIdFromStoredValue(fallbackModel, provider)
       ?? (provider === "opencode" || provider === "pi"
-        ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : DEFAULT_OPENCODE_MODEL_ID)
+        ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : restoredOpenCodeModelId(liveSession ?? persisted))
         : provider === "cursor"
           ? DEFAULT_CURSOR_DESCRIPTOR?.id
           : provider === "droid"
@@ -103362,6 +103764,8 @@ export function createAgentChatService(args: {
         fs.writeFileSync(chatTranscriptFile, "", "utf8");
       }
       progressSaves.forget(managed);
+      managed.pendingPersistedCodexTokenUsage = null;
+      managed.pendingPersistedTurnDiagnostics = null;
       managed.eventSequence = 0;
       managed.recentConversationEntries.length = 0;
       managed.previewTextBuffer = null;
@@ -113355,6 +113759,7 @@ export function createAgentChatService(args: {
     const sourceModelAtPick = managed.session.modelId ?? managed.session.model;
     const sourceVersionAtPick = managed.session.connectionKeyVersion;
     const sourceOpenCodeAtPick = managed.session.openCodeSelection;
+    const sourceGithubAtPick = managed.session.githubUserId;
     const explicitPayer = update.connection !== undefined || explicitOpenCode || update.cloudApiKey !== undefined;
     const cannotChangePayer = () => Boolean(runtimeActor || managed.session.sideChatParentSessionId
       || isUnattendedSession(managed.session, lookupChatAncestor) || accountSwitchesInFlight.has(sessionId)
@@ -113550,6 +113955,8 @@ export function createAgentChatService(args: {
     let openCodeSwitch: Awaited<ReturnType<typeof verifyOpenCodeChatSwitch>>;
     let githubLoginGeneration: number | undefined;
     let selectedGithubUserId: number | undefined;
+    /** The GitHub account a plain move back to Copilot continues on: its kept thread's. */
+    let returningGithubUserId: number | undefined;
     const instanceForModelSwitch = (provider: AgentChatProvider) => {
       if (explicitPayer) return policy.instanceId ?? undefined;
       return (isProviderInstanceProvider(provider)
@@ -113648,11 +114055,33 @@ export function createAgentChatService(args: {
         policy = { ...policy, ...native };
         if (target === "copilot") {
           githubLoginGeneration = providerLoginGeneration(target);
-          const github = await resolveCopilotSessionAuth({ env: process.env, allowAutomaticPat: false, forExistingChat: false });
+          // The picker has one GitHub choice. On a chat that already runs on a
+          // GitHub account it means that account, not the current default.
+          const pinned = managed.session.provider === "copilot" && !managed.session.presetId && !managed.session.credentialId
+            ? managed.session.githubUserId : undefined;
+          const github = await resolveCopilotSessionAuth({
+            env: process.env, githubUserId: pinned, allowAutomaticPat: false, forExistingChat: pinned != null,
+          });
+          if (pinned != null && github.kind !== "oauth") {
+            throw new AdeExpectedError("The Copilot sign-in selected for this chat is unavailable. Reconnect it in Settings.", "user");
+          }
           if (github.kind === "oauth") selectedGithubUserId = github.githubUserId;
           else if (github.kind !== "local") {
             throw new AdeExpectedError("Sign in to GitHub for Copilot on this computer before switching.", "user");
           }
+        }
+      } else if (target === "copilot" && managed.session.provider !== "copilot" && !requestedPreset && !policy.credentialId?.trim()) {
+        const kept = managed.parkedProviderThreads?.copilot?.githubUserId;
+        if (kept != null) {
+          // Nobody chose another payer, so a removed account stops the move
+          // instead of billing the default one.
+          const github = await resolveCopilotSessionAuth({
+            env: process.env, githubUserId: kept, allowAutomaticPat: false, forExistingChat: true,
+          });
+          if (github.kind !== "oauth") {
+            throw new AdeExpectedError("The GitHub account this chat used for Copilot is unavailable. Reconnect it in Settings, or choose GitHub in the model picker.", "user");
+          }
+          returningGithubUserId = kept;
         }
       }
       if (explicitOpenCode && (target !== "opencode" || requestedModel.descriptor?.isCliWrapped
@@ -113912,7 +114341,8 @@ export function createAgentChatService(args: {
       || managed.session.openCodeSelection !== sourceOpenCodeAtPick
       || managed.session.credentialId !== sourceCredentialAtPick || managed.session.presetId !== sourcePresetAtPick
       || (managed.session.modelId ?? managed.session.model) !== sourceModelAtPick
-      || (githubLoginGeneration !== undefined && githubLoginGeneration !== providerLoginGeneration("copilot"))
+      || (githubLoginGeneration !== undefined && (githubLoginGeneration !== providerLoginGeneration("copilot")
+        || (managed.session.githubUserId !== sourceGithubAtPick && managed.session.githubUserId !== selectedGithubUserId)))
       || cannotChangePayer())) {
       throw new AdeExpectedError("This chat changed while checking the connection. Choose it again.", "user");
     }
@@ -114187,6 +114617,8 @@ export function createAgentChatService(args: {
       if (choseGithub) {
         if (selectedGithubUserId !== undefined) managed.session.githubUserId = selectedGithubUserId;
         else delete managed.session.githubUserId;
+      } else if (providerChanged && returningGithubUserId !== undefined && !managed.session.presetId && !managed.session.credentialId) {
+        managed.session.githubUserId = returningGithubUserId;
       }
       if (choseGoogle) managed.session.antigravityGoogle = true;
       if (openCodeChoice) managed.session.openCodeSelection = openCodeChoice;
@@ -122720,6 +123152,22 @@ ${schedule.prompt}`
     hasActiveWorkloads,
     hasKeepAwakeWorkloads,
     listBusyFacts,
+    listLiveWorkChatIds(): string[] {
+      const ids = new Set(awaitingOwnWork.sessionIds());
+      for (const [id, managed] of managedSessions) {
+        if (managed.deleted || managed.draftWarm) continue;
+        if (managed.session.status === "active" || managed.turnAcceptedAt || pendingTurnStarts.has(id)
+          || managed.openTurn || managed.turnState === "running"
+          || turnsShownBeforeRuntime.has(id) || sessionTurnCollectors.has(id)
+          || hasOpenQuestion(managed) || managed.asyncQuestions.size || managed.openDeviceCards.size
+          || hasRuntimeActiveWorkload(managed.runtime)
+          || managed.usageLimitResume || managed.usageLimitHeldSteers?.length || managed.backgroundLossWakePending
+          || managed.deferredChildNotes?.length || managed.session.fallbackChainState?.pendingMove) {
+          ids.add(id);
+        }
+      }
+      return [...ids];
+    },
     interruptRunningTurns,
     reportCloudMemoryKill,
     hasRetainableSessions,

@@ -76,16 +76,18 @@ struct CloudCliRecoveryCard: View {
           }
         }
       } else {
-        Text(verified ? "Continue your original request on this computer." : "Sign-in timed out before the CLI started. Your request is saved.")
+        Text(verified ? "Continue your original request on this computer." : "Sign-in didn’t finish, so the CLI hasn’t started. Your request is saved.")
           .font(.footnote)
         if let problem { Text(problem).font(.footnote).foregroundStyle(ADEColor.warning) }
         Button(verified ? "Continue in CLI" : "Wake and sign in") {
           if verified, let target {
             task = Task {
-              await launches.continueSignedInCli(target, using: sync)
+              let usable = await launches.continueSignedInCli(target, using: sync)
               if !submitted {
-                verified = false
-                problem = "Couldn’t confirm the original launch. Check the lane before signing in again."
+                verified = usable
+                problem = usable
+                  ? "The CLI didn’t start. Continue again, or sign in again."
+                  : "Couldn’t confirm the original launch. Check the lane before signing in again."
               }
               task = nil
             }
@@ -94,6 +96,9 @@ struct CloudCliRecoveryCard: View {
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true))
+        if verified, problem != nil {
+          Button("Sign in again") { confirmWake = true }
+        }
         if task != nil { ProgressView().controlSize(.small) }
       }
     }
@@ -102,6 +107,7 @@ struct CloudCliRecoveryCard: View {
       Button("Cancel", role: .cancel) {}
       Button("Connect and sign in") {
         problem = nil
+        verified = false
         task = Task {
           defer { task = nil }
           guard let destination = await launches.connectForCliSignIn(recovery, using: sync) else {

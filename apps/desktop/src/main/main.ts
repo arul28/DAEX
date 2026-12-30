@@ -2,6 +2,7 @@
 // code reads, before any module reads one at load time (shared/envAliases.ts).
 import "../shared/envAliasesInit";
 import "./services/git/inheritedGitEnvInit";
+import { persistedChatIsResting } from "./services/sessions/restingChat";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../shared/envAliases";
 import { closeAllCloudPhoneViews } from "./services/adeCloud/registerCloudPhoneViewIpc";
 import { reportCloudMacViewPages } from "./services/adeCloud/cloudMacViewPage";
@@ -564,6 +565,7 @@ import {
 import { isTerminalSessionDone, sessionRestedAt } from "../shared/types/sessions";
 import { createLinearCredentialService } from "./services/cto/linearCredentialService";
 import { createAccountVaultBridge } from "./services/account/accountVaultBridge";
+import { ACCOUNT_VAULT_PROVIDER_KEYS_LIST } from "../shared/types/accountVault";
 import type { createMcpRegistryAuthTokenResolver } from "./services/mcp/mcpOAuthRenewal";
 import { MCP_SECRET_VAULT_KIND } from "../shared/mcpRegistry";
 import { getOrCreateLocalAccountMachineIdentity } from "./services/account/localMachineIdentity";
@@ -3903,6 +3905,15 @@ app.whenReady().then(async () => {
     getRootPath: () => bootedUsageScopeRoot([...projectContexts.values()]),
     logger: localRuntimeLogger,
   });
+  // Provider keys belong to the account, so Settings manages them with no
+  // project open too. The brain then opens only the native key items.
+  const providerKeyVaultBridge = createAccountVaultBridge({
+    getPool: () => localRuntimePool,
+    getRootPath: () => bootedUsageScopeRoot([...projectContexts.values()]),
+    machineFallback: true,
+    machineListScope: ACCOUNT_VAULT_PROVIDER_KEYS_LIST,
+    logger: localRuntimeLogger,
+  });
   // Keep one shared token resolver, initialized only by an in-process
   // project. Normal desktop launches delegate these requests to the Brain.
   let mcpResolver: ReturnType<typeof createMcpRegistryAuthTokenResolver> | undefined;
@@ -6358,6 +6369,8 @@ app.whenReady().then(async () => {
     const accountAuthService = getSharedAccountAuthService({ logger });
     initApiKeyStore(projectRoot, {
       credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
+      // This store outlives the project, and key management must too.
+      providerKeyVault: providerKeyVaultBridge,
       getAccountVault: () => accountVaultBridge,
       getAccountUserId: () => accountAuthService.getStatus().userId,
       logger,
@@ -6665,11 +6678,14 @@ app.whenReady().then(async () => {
 
     // Late-bound: the chat service that owns the work does not exist yet at
     // this point, and the settle path must not depend on construction order.
+    let liveWorkChats: () => string[] = () => [];
+    let activeWatchChats: () => string[] = () => [];
     const lateSettle = createLateBoundSettle();
     const sessionService = createSessionService({
       db,
       logger,
       checkSettle: lateSettle.checkSettle,
+      activeWatchSessionIds: () => [...liveWorkChats(), ...activeWatchChats()],
       onRemoteSettleWrite: lateSettle.onRemoteSettleWrite,
       listSubagentLinks: lateSettle.listSubagentLinks,
       // Read at call time: the automation service is built later.
@@ -6699,7 +6715,7 @@ app.whenReady().then(async () => {
         logger.warn("sessions.closed_stranded_running", { ...stranded, reason });
       }
       const reconciledSessions = sessionService.reconcileStaleRunningSessions({
-        status: "detached",
+        isRestingChat: ({ id }) => persistedChatIsResting(adePaths.chatSessionsDir, id, logger),
         ...processRegistry.staleSessionOwnerScope(),
       });
       if (reconciledSessions > 0) {
@@ -7731,6 +7747,7 @@ app.whenReady().then(async () => {
       },
     });
     agentChatServiceRef = agentChatService;
+    liveWorkChats = () => agentChatService.listLiveWorkChatIds();
     // A restored deleted lane takes back the chats its delete kept.
     laneService.setOnDeletedLaneRestored((args) => agentChatService.reopenDeletedChatsWithLane(args));
     // A new CLI session that names no account starts where a new chat would.
@@ -7765,6 +7782,8 @@ app.whenReady().then(async () => {
       getChatLiveness: chatLivenessReader(agentChatService),
       isChatMovedAway: (sessionId) => Boolean(agentChatService.getCrossMachineMoveLock(sessionId, "terminal_watch")),
     });
+    activeWatchChats = () => (terminalWatchServiceRef?.listWatches() ?? [])
+      .filter((watch) => watch.status === "active").map((watch) => watch.chatSessionId);
     prMergeAutoSettlementServiceRef = createPrMergeAutoSettlementService({
       db,
       projectId,
@@ -14293,11 +14312,10 @@ app.whenReady().then(async () => {
     openProjectWindow,
   });
   // Daemon-backed projects never run the in-process key store initializer.
-  // Resolve the booted project at call time, so Settings can manage account
-  // keys after bind. The brain still owns automatic key sync and migration.
+  // The bridge works with or without a booted project. The brain still owns automatic key sync and migration.
   initApiKeyStore(path.dirname(machineAdeLayout.adeDir), {
     credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
-    providerKeyVault: accountVaultBridge,
+    providerKeyVault: providerKeyVaultBridge,
     getAccountUserId: () => {
       const status = sharedAccountAuth.getStatus();
       return status.signedIn ? status.userId : null;
@@ -14360,10 +14378,11 @@ app.whenReady().then(async () => {
     analytics: productAnalyticsService,
     logger: getMachineMainLogger(),
   });
-  // Direct GitHub reads with that sign-in (no machine). Account-scoped: no pin.
+  // Direct GitHub reads & PR actions with account sign-in + desktop gh/PAT fallback. Account-scoped: no pin.
   registerGithubDirectIpc({
     tokenClient: accountGithubAppClient,
     getAccountUserId: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }).getStatus().userId,
+    credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
     logger: getMachineMainLogger(),
   });
 

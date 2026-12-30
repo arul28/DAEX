@@ -17,6 +17,8 @@ import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
 import type { AgentChatModelCatalogRefreshProvider, OpenProjectBinding } from "../../../../shared/types";
 import { MODEL_CATALOG_REFRESH_PROVIDERS } from "../../../../shared/types/chat";
 import { getAiStatusCached } from "../../../lib/aiDiscoveryCache";
+import { cacheScopeKey } from "../../../lib/tabBindingKey";
+import { isWebClientMode } from "../../../lib/webClientMode";
 import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
 import { noteLiveCloudComputerCatalog } from "../../../state/cloudComputerModels";
 import { requestModelCatalog } from "./modelCatalog";
@@ -59,6 +61,15 @@ function catalogBridgeAvailable(scopeKey: string): boolean {
 }
 
 /**
+ * True when a read with no pin has no project to answer it: desktop Home. The
+ * bridge would pass such a read to Electron, which refuses it. Personal chats
+ * and the web client answer their own reads.
+ */
+function catalogReadHasNoProject(scopeKey: string, pin: OpenProjectBinding | null | undefined): boolean {
+  return !pin && !isPersonalChatCatalogScopeKey(scopeKey) && !isWebClientMode() && cacheScopeKey(null) === null;
+}
+
+/**
  * Fetch the catalog for one scope, sharing an in-flight request.
  *
  * A caller that arrives while another caller's request is open awaits that one
@@ -74,6 +85,8 @@ export async function fetchSharedRuntimeCatalog(
   if (!catalogBridgeAvailable(scopeKey)) return { status: "unavailable" };
   // The account answers this pin, not a computer: there is no catalog to read.
   if (!isPersonalChatCatalogScopeKey(scopeKey) && isAccountAnsweredPin(pin)) return { status: "unavailable" };
+  // The same answer the refused call gave, without the call.
+  if (catalogReadHasNoProject(scopeKey, pin)) return { status: "error" };
 
   // A read started before the machine's last change is not joined: its
   // answer may predate the change (`rememberRuntimeCatalog` drops it).

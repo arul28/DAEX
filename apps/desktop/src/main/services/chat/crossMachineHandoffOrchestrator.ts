@@ -41,6 +41,8 @@ import {
   decodeAcceptCrossMachineHandoffResult,
   decodeCrossMachineDestinationPreflightResult,
   crossMachinePreflightRoute,
+  assertNoOpenCodeSignInMove,
+  sameOpenCodeConnection,
   isCrossMachineHandoffActive,
   pickCrossMachineTargetConfig,
   withoutCrossMachinePermissionFields,
@@ -50,7 +52,7 @@ import { gitRemoteIdentity } from "../github/githubSshAlias";
 import { crossMachineMoveLock, MovedAwayChatError } from "../../../shared/crossMachineMoveLock";
 import { rememberMovedParentWakeToken } from "./externalChats";
 import { getModelById, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
-import { decodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
+import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel } from "../../../shared/connectionRoute";
 import {
   downgradeFamilyForProvider,
   GENERIC_BY_LEVEL,
@@ -180,6 +182,8 @@ function assertCliKeepsModel(source: CrossMachineHandoffSource, requested?: stri
 }
 
 function moveConnection(source: CrossMachineHandoffSource, targetModelId: string) {
+  // The runtime's own source check explains a CLI's refusal.
+  if (!source.cliToolType) assertNoOpenCodeSignInMove(source);
   if (!isConnectionRoute(source.presetId)) return null;
   const direct = decodeConnectionRoute(source.presetId);
   if (!direct || direct.model !== targetModelId || direct.harness !== source.provider
@@ -195,6 +199,8 @@ export type CrossMachineHandoffSource = {
   presetId?: string | null;
   openCodeSelection?: import("../../../shared/connectionPreferences").ConnectionSelection;
   connectionKeyVersion?: string;
+  /** The GitHub account of a Copilot chat or CLI, once it has one. */
+  githubUserId?: number;
   credentialId?: string | null;
   instanceId?: string | null;
   inheritedUnattended?: true;
@@ -1046,6 +1052,14 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       preview?: boolean;
     },
   ): Promise<AgentChatCrossMachineDestinationPreflightResult> => {
+    const preset = input.args.targetPresetId;
+    const direct = typeof preset === "string" && isConnectionRoute(preset);
+    const keyVersion = input.args.targetConnectionKeyVersion;
+    // The model names a saved key, but only its revision says which key. The
+    // destination would refuse this chat after it made the lane.
+    if (!direct && keyVersion === undefined && !input.args.cliToolType && isOpenCodeConnectionModel(input.args.targetModelId)) {
+      throw new AdeExpectedError("This move can't confirm the OpenCode API key for the selected model. Choose the key again in this chat, or keep the chat on this computer.", "user");
+    }
     const response = await transport.callAction({
       machine: input.machine,
       originUrl: input.originUrl,
@@ -1056,10 +1070,15 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       ...(input.preview ? {} : { wake: true }),
     });
     const result = decodeCrossMachineDestinationPreflightResult(unwrapActionResult(response.result));
-    const preset = input.args.targetPresetId;
-    if (typeof preset === "string" && isConnectionRoute(preset) && !result.blockingErrors.length
-      && (result.connectionPresetId !== preset || !result.providerAuthorized || !result.modelAvailable)) {
+    if ((direct || keyVersion !== undefined) && !result.blockingErrors.length
+      && ((direct && result.connectionPresetId !== preset) || (keyVersion !== undefined && result.connectionKeyVersion !== keyVersion)
+        || !result.providerAuthorized || !result.modelAvailable)) {
       result.blockingErrors.push(`The other computer couldn't verify the selected API key. Update ${BRAND.NAME} there and check the key before moving this chat.`);
+    }
+    // An older computer ignores the account and would use its own default.
+    const githubUserId = input.args.targetGithubUserId;
+    if (githubUserId !== undefined && !result.blockingErrors.length && result.githubUserId !== githubUserId) {
+      result.blockingErrors.push(`The other computer couldn't confirm the selected GitHub account. Update ${BRAND.NAME} there and check the account before moving this Copilot session.`);
     }
     return result;
   };
@@ -1085,7 +1104,10 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         ...(prepared.capsule.batchMove
           ? { requireBatchMoveSupport: true, batchLaneImportId: prepared.capsule.batchMove.laneImportId }
           : {}),
-        ...(prepared.capsule.cli ? { cliToolType: prepared.capsule.cli.toolType } : {}),
+        ...(prepared.capsule.cli ? {
+          cliToolType: prepared.capsule.cli.toolType,
+          ...crossMachinePreflightRoute({ githubUserId: prepared.capsule.cli.launch.githubUserId }),
+        } : {}),
       },
     };
     let preflight = await callPreflight(transport, input);
@@ -1578,8 +1600,12 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       throw new Error("This chat's lane is not on a branch with a commit, so it can't move.");
     }
     const target = getModelById(targetModelId) ?? resolveModelAlias(targetModelId);
-    const keepRoute = moveConnection(source, targetModelId) || (target && resolveProviderGroupForModel(target) === source.provider
-      && (!source.presetId || target.id === source.modelId));
+    const keepRoute = moveConnection(source, targetModelId) || (source.provider === "opencode" && source.connectionKeyVersion !== undefined
+      ? sameOpenCodeConnection(source.modelId, targetModelId, source.connectionKeyVersion)
+      // Copilot lists its models at run time, so an unchanged one can be unknown here.
+      : (source.githubUserId !== undefined && targetModelId === source.modelId)
+      || (target && resolveProviderGroupForModel(target) === source.provider
+      && (!source.presetId || target.id === source.modelId)));
     const preflight = await callPreflight(transport, {
       machine: machine.machineKey,
       originUrl: inspection.originUrl,
@@ -1593,7 +1619,11 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         mode: args.mode === "fork" ? "fork" : "brief",
         ...(source.provider ? { sourceProvider: source.provider } : {}),
         ...(args.includeChanges === true && inspection.changes ? { hasGitBundle: true } : {}),
-        ...(source.cliToolType ? { cliToolType: source.cliToolType } : {}),
+        ...(source.cliToolType ? {
+          cliToolType: source.cliToolType,
+          // A key or preset CLI keeps its own refusal.
+          ...(source.presetId || source.credentialId ? {} : crossMachinePreflightRoute({ githubUserId: source.githubUserId })),
+        } : {}),
       },
     });
     return { ...base, hasRepository: true, preflight };

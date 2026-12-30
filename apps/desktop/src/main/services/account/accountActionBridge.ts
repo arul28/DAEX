@@ -1,3 +1,4 @@
+import { ACCOUNT_VAULT_PROVIDER_KEYS_LIST } from "../../../shared/types/accountVault";
 import type { WhereScope } from "../../../shared/whereScope";
 import {
   createAccountStoreResultHelpers,
@@ -140,6 +141,8 @@ export type AccountActionBridgeOptions<TRow> = {
    * project's. Without one, no booted project means unavailable.
    */
   machineMethod?: string;
+  /** The scope that `list` sends to `machineMethod` instead of the caller's scope. */
+  machineListScope?: string;
   logger?: { debug?(message: string, meta?: Record<string, unknown>): void };
   /** Decode one row and return null for an invalid wire value. */
   decodeRow: (value: unknown) => TRow | null;
@@ -214,7 +217,10 @@ export function createAccountActionBridge<TRow>(options: AccountActionBridgeOpti
           .then((response) => response?.result);
       } else if (machineMethod && pool.callSync) {
         viaMachineMethod = true;
-        send = pool.callSync(machineMethod, { action, argsList: fullArgsList });
+        send = pool.callSync(machineMethod, {
+          action,
+          argsList: action === "list" && options.machineListScope ? [options.machineListScope] : fullArgsList,
+        });
       } else {
         return unavailable<T>();
       }
@@ -240,7 +246,12 @@ export function createAccountActionBridge<TRow>(options: AccountActionBridgeOpti
       // A brain without the machine route (an older one, or one with account
       // sync off) is the same "no brain to ask" as no project: the ordinary
       // answer, not its internal text.
-      if (viaMachineMethod && (isUnsupportedAdeActionError(error) || MACHINE_ROUTE_MISSING.test(message))) {
+      // A brain with accountVault.call but without the provider list scope
+      // rejects this read. Keep the unavailable result, never an empty list.
+      const unsupportedKeyList = options.domain === "account_vault" && action === "list"
+        && options.machineListScope === ACCOUNT_VAULT_PROVIDER_KEYS_LIST
+        && message.endsWith("Choose the account scope to list MCP server credentials, or a repository to list its connections.");
+      if (viaMachineMethod && (unsupportedKeyList || isUnsupportedAdeActionError(error) || MACHINE_ROUTE_MISSING.test(message))) {
         return unavailable<T>();
       }
       // A project action outside captured IPC is already reported by the host.

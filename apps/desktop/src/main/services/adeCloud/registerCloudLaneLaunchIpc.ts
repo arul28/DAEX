@@ -18,12 +18,14 @@ import type {
   ChatLaunchSnapshot,
   OpenProjectBinding,
 } from "../../../shared/types";
-import { AdeExpectedError } from "../../../shared/expectedError";
+import { CLI_SIGN_IN_NOT_SUBMITTED } from "../../../shared/cloudCliSignInRecovery";
+import { codedError, encodeCodedErrorMessage, isCodedError } from "../../../shared/codedError";
+import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
 import type { RuntimeBridgeRegistration } from "../ipc/runtimeBridge";
 import { resolveProjectRepoOrigin, type ProjectRepoOrigin } from "../projects/projectRepoOrigin";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import type { Logger } from "../logging/logger";
-import { isRecord } from "../shared/utils";
+import { getErrorMessage, isRecord } from "../shared/utils";
 import { sendToAllWindows } from "./broadcast";
 import type { CloudMachineCreatorDeps } from "./cloudMachineCreator";
 import { createCloudLaneLaunchService, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
@@ -310,7 +312,15 @@ export function registerCloudLaneLaunchIpc(args: {
           case "resumeCloudCliSignIn": {
             const pin = request.resumePin;
             if (pin?.kind !== "remote" || !pin.targetId || !pin.projectId) throw new Error("Reconnect the original Cloud project.");
-            return { owned: true, result: await host.resumeCloudCliSignIn(parseResumeCloudCliSignInArgs(request.args), pin) };
+            try {
+              return { owned: true, result: await host.resumeCloudCliSignIn(parseResumeCloudCliSignInArgs(request.args), pin) };
+            } catch (error) {
+              // Electron drops `error.code`, and only this one lets the card offer the CLI again.
+              if (!isCodedError(error, CLI_SIGN_IN_NOT_SUBMITTED)) throw error;
+              throw carryExpected(error, codedError(
+                encodeCodedErrorMessage(CLI_SIGN_IN_NOT_SUBMITTED, getErrorMessage(error)), CLI_SIGN_IN_NOT_SUBMITTED,
+              ));
+            }
           }
           case "retry":
             return { owned: true, result: await host.retry(idArgs) };

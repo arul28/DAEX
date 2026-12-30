@@ -3,7 +3,7 @@
 ## 1. CLI & runtime errors
 
 - **`ade: Unknown command 'screen'`** — your shell's PATH resolved an older installed CLI ahead of the launched DAEX. Always invoke `"$DAEX_CLI_PATH" screen …` (PowerShell: `& "$env:DAEX_CLI_PATH" screen …`) for the rest of the task.
-- **Never repair DAEX from a task.** Do not start, stop, or install a brain/service, and never run `npm install` in the user's repo to fix DAEX errors. Report the error.
+- **Never repair DAEX from a task.** Do not start, stop, or install a brain/service, and never run `npm install` in the user's repo to fix DAEX errors. Report the error. (Launching DAEX Desktop in the background — e.g. `open -g -a /Applications/ADE.app` on macOS — when `daex browser --here` fails because only headless DAEX Brain is running is fine and not a repair.)
 - **Persistent `daex screen` refusal:** stop and report it. Never fall back to the user's real screen or `daex proof record --real-screen`.
 - **Requested backend unavailable:** if the user explicitly named a backend (e.g., Ghost OS, lane screen, their Chrome) and it is unavailable, stop and report — never silently substitute another backend.
 

@@ -43,7 +43,6 @@ function ConnectionPanel({ signedIn, checkingAccount }: { signedIn: boolean; che
     <div id="api-connections" data-settings-anchor="api-connections">
       <ApiConnections connections={rows} sources={sources} native={native} context={context}
         loading={checkingAccount || (signedIn && !hasData && !error)} signedIn={signedIn} startChat={setLaunch}
-        thisMachineKey={computers.find(m => m.isThisMachine)?.key ?? null}
         notice={checkingAccount ? null : !signedIn ? <p className="apc-info">Sign in to add API keys and use them on all your computers.</p>
           : failed ? <div className="apc-info apc-line" role="status">
             {failed} <button type="button" className="kit-btn" data-size="sm" onClick={retryRead}>Retry</button>

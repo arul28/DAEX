@@ -136,7 +136,7 @@ A lane's PR row lives in the `.ade` database of the lane's machine, so a PR
 read names a machine.
 
 - Every `pr` read in preload takes an optional trailing `OpenProjectBinding` pin and routes through `callPinnedOrBoundRuntimeActionOr`. `prs.onEvent(cb, pin)` subscribes to that machine's events.
-- Lane mutations go to the lane's owner. Creating a lane from a PR asks for a machine when several qualify. Merge is unavailable while the owner is offline. The GitHub inventory is repository-wide.
+- Lane mutations go to the lane's owner. Creating a lane from a PR asks for a machine when several qualify. Merging and other GitHub PR mutations run through the online repository reader (or directly via GitHub when no machine is online) even while the lane's owner is asleep or offline; that machine reconciles its lane bookkeeping when it wakes. The GitHub inventory is repository-wide.
 - `openLanePr` is shared by every Work surface. A foreign PR opens on GitHub (a PR id resolves only on its machine).
 - Cross-machine rows come through the Work union (`renderer/state/crossMachineLanes.ts`): each machine slice carries `prs`, read with `pr.listAll` in parallel with lanes and sessions. The read is best-effort; a machine that fails it keeps its last rows. `decodeForeignPrs` drops rows missing a badge field.
 - Lane ids are not unique across machines, so `useLanePrs` keys its map three ways: `bound:<laneId>` (`boundMachineLanePrs`), `<machineId>:<laneId>` (`lanePrsForMachine`), `any:<laneId>` (`laneHasAnyPr`, the Has PR filter only).
@@ -150,7 +150,7 @@ read names a machine.
 | Reader | When | Shows |
 |---|---|---|
 | `machine` | An online copy of the repository | The full tab, pinned to that copy. |
-| `direct` | No machine online, a github.com repo, `window.ade.githubDirect` | `DirectPrsList`: open PRs, read-only, via the account's GitHub sign-in. |
+| `direct` | No machine online, a github.com repo, `window.ade.githubDirect` | `DirectPrsList` + `DirectPrDetailPane`: open PRs, inline detail, merge/bypass, update branch, comment, review, close/reopen via the account's GitHub sign-in (with desktop `gh`/PAT fallback). |
 | `none` | Neither | "No computer is online"; no call. |
 
 A DAEX Cloud tab never pins a PR read to DAEX Cloud.
@@ -186,9 +186,12 @@ shows the last answer.
   a minute and only while the header is on screen (`restingPr` puts the answer
   on top).
 - `ChatPrPane` uses its resting view for an asleep computer and for every
-  account-answered pin (a deleted computer too). A PR known by number wins over
-  a branch match, and it asks an online machine for its list only when GitHub
-  gives no answer. Only a lane with no known number lists pull requests by branch
+  account-answered pin (a deleted computer too): in the Work tools PR pane it
+  renders the full PR detail view through an online repository reader (or
+  `DirectPrDetailPane` when no machine is online) without waking the sleeping
+  computer. A PR known by number wins over a branch match, and it asks an
+  online machine for its list only when GitHub gives no answer. Only a lane
+  with no known number lists pull requests by branch
   (`useWindowMachineGithubPrs`): through the `machine` reader, else one direct
   page, without those whose head repository GitHub no longer names, and without
   those this chat unlinked or another chat claimed. "No pull request found"
@@ -603,10 +606,14 @@ deletes only a same-repo head; a 404 counts as success.
 
 ### Admin bypass and auto-merge
 
-When the merge box is `blocked` or `behind` and `canBypass`
-(`viewerPermission === "ADMIN"`), "Merge anyway" becomes "Bypass & merge":
-`bypassRules = true` retries with `gh pr merge --admin` after REST refuses.
-GitHub still decides.
+When the merge box is not clean and `canBypass` (`viewerCanMergeAsAdmin`,
+falling back to `viewerPermission === "ADMIN"`, and tri-state so unknown
+GraphQL responses do not lock out the UI), "Merge anyway" becomes "Bypass &
+merge": `bypassRules = true` retries via direct GitHub GraphQL
+`mergePullRequest` (with `gh pr merge --admin` as a secondary fallback) after
+REST refuses. Repository-allowed merge methods (`squashMergeAllowed`,
+`mergeCommitAllowed`, `rebaseMergeAllowed`) are queried in the same GraphQL
+request and filter the merge dialog options. GitHub still decides.
 
 `setAutoMerge` and `setDraft` use GraphQL mutations. "Enable auto-merge" shows
 only when the repo allows it; a refusal reads through `describeAutoMergeFailure`.

@@ -47,7 +47,8 @@ const MACHINE_KEY = /^[\x21-\x7e]{1,128}$/;
 const LANE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 const HASH = /^[A-Za-z0-9+/=_:.-]{8,128}$/;
-const ALLOWED_REQUEST_HEADERS = new Set(["authorization", "content-type", "x-ade-correlation-id"]);
+// Older Web builds included the Cloud pricing header on account requests too.
+const ALLOWED_REQUEST_HEADERS = new Set(["authorization", "content-type", "x-ade-correlation-id", "x-ade-pricing"]);
 
 export function isAccountLanesRequest(url: URL): boolean {
   const path = url.pathname.replace(/\/+$/, "");
@@ -96,7 +97,7 @@ export async function handleAccountLanesRequest(request: Request, env: AccountLa
       status: 204,
       headers: {
         "access-control-allow-origin": corsOrigin,
-        "access-control-allow-headers": "authorization, content-type, x-ade-correlation-id",
+        "access-control-allow-headers": [...ALLOWED_REQUEST_HEADERS].join(", "),
         "access-control-allow-methods": "GET, OPTIONS",
         "access-control-max-age": "600",
         vary: "Origin",

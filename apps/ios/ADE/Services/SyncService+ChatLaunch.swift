@@ -78,6 +78,23 @@ func syncShouldUseChatLaunch(
   hostAdvertisesStartLaunch && !knownUnsupported && canSendLiveRequests
 }
 
+/// The request to continue a retained CLI never left this phone.
+struct CloudCliNotSent: Error {}
+
+/// Desktop `sameRepository`: the same address, or two addresses that one live
+/// account project with a stable identity lists (a renamed repository).
+func cloudSameRepository(_ left: String?, _ right: String?, projects: [AccountProject]) -> Bool {
+  let left = AccountProject.normalizeCloudOrigin(left ?? "")
+  let right = AccountProject.normalizeCloudOrigin(right ?? "")
+  guard !left.isEmpty, !right.isEmpty else { return false }
+  if left == right { return true }
+  return projects.contains { project in
+    guard project.isLive, project.repoId != nil || nonEmptyTrimmed(project.stableId) != nil else { return false }
+    let addresses = Set(([project.repoKey] + project.aliases).map(AccountProject.normalizeCloudOrigin))
+    return addresses.contains(left) && addresses.contains(right)
+  }
+}
+
 @MainActor
 extension SyncService {
   /// Use the same lane/project precedence as command dispatch. A machine's
@@ -111,7 +128,7 @@ extension SyncService {
     let account = AccountService.shared
     let key = account.accountMachineKey(forFleetKey: fleetKey) ?? fleetKey
     let cloud = isCloudFleetKey(fleetKey) || isADECloudMachineKey(key) || key == ADECloudMachine.id
-    let keptSeparate = !cloud && account.machine(forFleetKey: fleetKey)?.keptSeparate == true
+    let keptSeparate = !cloud && account.identity != nil && (account.verifiedMachine(forFleetKey: fleetKey)?.keptSeparate ?? true)
     let store = ApiConnectionsStore.shared
     if let issue = launch.issue(
       machineKey: cloud ? ADECloudMachine.id : key, keptSeparate: keptSeparate,
@@ -494,8 +511,9 @@ extension SyncService {
           machineAllowsPhoneAction(CloudCliRecovery.action, onMachine: cloudFleetKey(accountMachineKey: recovery.machineKey)),
           !recovery.origin.isEmpty else { return nil }
     let roster = (host as? MachineConnection)?.rosterProjects ?? rosterProjects
+    let accountProjects = AccountProjectStore.shared.liveProjects
     let matches = roster.filter {
-      AccountProject.normalizeCloudOrigin($0.repoOriginUrl ?? "") == recovery.origin &&
+      cloudSameRepository($0.repoOriginUrl, recovery.origin, projects: accountProjects) &&
         $0.lanes.contains { $0.id == recovery.laneId }
     }
     guard matches.count == 1, let project = matches.first, nonEmptyTrimmed(project.projectId) != nil else { return nil }
@@ -507,15 +525,25 @@ extension SyncService {
   func continueCloudCli(_ recovery: CloudCliRecovery, target: CloudCliSignInTarget) async throws {
     guard !Task.isCancelled, let current = cliRecoveryTarget(recovery),
           target.host === current.host, target.projectId == current.project.projectId,
-          target.rootPath == current.project.rootPath else { throw CancellationError() }
+          target.rootPath == current.project.rootPath else { throw CloudCliNotSent() }
     let args: [String: Any] = ["launchId": recovery.launchId, "instanceId": recovery.instanceId, "laneId": recovery.laneId]
     if let link = current.host as? MachineConnection {
-      _ = try await link.sendCommand(action: CloudCliRecovery.action, args: args,
-        projectId: target.projectId, projectRootPath: target.rootPath, queueWhenOffline: false, disconnectOnTimeout: false)
+      do {
+        _ = try await link.sendCommand(action: CloudCliRecovery.action, args: args,
+          projectId: target.projectId, projectRootPath: target.rootPath, queueWhenOffline: false, disconnectOnTimeout: false)
+      } catch let error as NSError where error.domain == "ADE" && error.code == 14
+        && error.userInfo["ADEErrorCode"] as? String == "not_connected" {
+        // The link's own check before it sends. A computer's answer is code 17,
+        // and a link lost after the send carries no `not_connected`.
+        throw CloudCliNotSent()
+      }
     } else if current.host === self {
+      guard canSendLiveRequests() else { throw CloudCliNotSent() }
       _ = try await performCommandRequest(action: CloudCliRecovery.action, args: args,
         disconnectOnTimeout: false, targetProjectId: target.projectId, targetProjectRootPath: target.rootPath,
         fallbackToActiveProjectScope: false, isRouted: true)
+    } else {
+      throw CloudCliNotSent()
     }
   }
 

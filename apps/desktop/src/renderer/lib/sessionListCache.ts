@@ -31,6 +31,7 @@ export const WORK_SESSION_LIST_QUERY: Readonly<ListSessionsArgs> = Object.freeze
   settledLimit: 60,
   includeArchived: false,
   excludeSettledSubagents: true,
+  rollUpFinishedSubagents: true,
 });
 const cache = new Map<string, CacheEntry>();
 const savedRowsTried = new Set<string>();
@@ -58,6 +59,7 @@ function normalizeArgs(args?: ListSessionsArgs): ListSessionsArgs {
   }
   if (args.includeArchived === false) normalized.includeArchived = false;
   if (args.openOnly === true) normalized.openOnly = true;
+  if (args.rollUpFinishedSubagents === true) normalized.rollUpFinishedSubagents = true;
   if (args.excludeSettledSubagents === true) normalized.excludeSettledSubagents = true;
   if (args.settledOnly === true) normalized.settledOnly = true;
   const normalizedCursor = normalizeSettledCursor(args.settledBefore);
@@ -89,6 +91,7 @@ function cacheKey(args: ListSessionsArgs | undefined, pin: OpenProjectBinding): 
     includeArchived: normalized.includeArchived ?? null,
     openOnly: normalized.openOnly ?? null,
     settledLimit: normalized.settledLimit ?? null,
+    rollUpFinishedSubagents: normalized.rollUpFinishedSubagents ?? null,
     excludeSettledSubagents: normalized.excludeSettledSubagents ?? null,
     settledOnly: normalized.settledOnly ?? null,
     settledBefore: normalized.settledBefore ?? null,
@@ -309,6 +312,7 @@ export function patchSessionListCacheRow(
       openOnly?: boolean | null;
       settledLimit?: number | null;
       excludeSettledSubagents?: boolean | null;
+      rollUpFinishedSubagents?: boolean | null;
       settledOnly?: boolean | null;
       toolTypes?: string[] | null;
     };
@@ -345,7 +349,8 @@ export function patchSessionListCacheRow(
         parsed.excludeSettledSubagents === true
         && parsed.laneId == null
         && parsed.chatSessionId == null
-        && isSettledNestedSubagentSession(session)
+        && (isSettledNestedSubagentSession(session)
+          || (parsed.rollUpFinishedSubagents === true && session.rolledUpSubagent))
       )
       || (
         Array.isArray(parsed.toolTypes)

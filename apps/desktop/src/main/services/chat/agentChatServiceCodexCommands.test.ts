@@ -964,25 +964,24 @@ describe("createAgentChatService", () => {
       emitDelta("cmd-stream-output", chunks[3]!);
       await vi.waitFor(() => expect(liveOutputs("cmd-stream-output")).toHaveLength(2));
 
-      // A burst goes out as one event, in order, with nothing lost.
-      expect(liveOutputs("cmd-stream-output")).toEqual([
-        `${chunks[0]}${chunks[1]}`,
-        `${chunks[2]}${chunks[3]}`,
-      ]);
-
-      const storedCommandEvents = (await service.getChatEventHistory(session.id)).events.filter((event) =>
-        event.event.type === "command" && event.event.itemId === "cmd-stream-output"
-      );
-      expect(storedCommandEvents).toHaveLength(1);
-      const compactedEvent = storedCommandEvents.at(-1);
-      expect(compactedEvent?.event.type).toBe("command");
+      // A burst goes out live as one event, in order, with nothing lost.
+      expect(liveOutputs("cmd-stream-output")).toEqual([`${chunks[0]}${chunks[1]}`, `${chunks[2]}${chunks[3]}`]);
+      // Streaming deltas are live-only (never bloat .jsonl); item/completed stores the final compacted output.
+      const storedCmds = async () => (await service.getChatEventHistory(session.id)).events
+        .filter((event) => event.event.type === "command" && event.event.itemId === "cmd-stream-output");
+      expect(await storedCmds()).toHaveLength(0);
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: { turnId: "turn-1", item: { id: "cmd-stream-output", type: "commandExecution", command: "echo stream", status: "completed", exitCode: 0 } },
+      });
+      await vi.waitFor(async () => expect(await storedCmds()).toHaveLength(1));
+      const compactedEvent = (await storedCmds()).at(-1);
       if (compactedEvent?.event.type !== "command") throw new Error("Expected compacted command event");
       expect(compactedEvent.event.output).toContain("Large command output was shortened");
       expect(compactedEvent.event.output).toContain("stream-head");
       expect(compactedEvent.event.output).toContain("stream-tail");
       expect(compactedEvent.event.output).not.toContain("after-close");
-      expect(compactedEvent.event.outputOriginalBytes).toBe(Buffer.byteLength(`${chunks[0]}${chunks[1]}`, "utf8"));
-      expect(compactedEvent.event.outputOmittedBytes).toBeGreaterThan(0);
       expect(Buffer.byteLength(compactedEvent.event.output, "utf8")).toBeLessThan(12 * 1024);
 
       // Output buffered before another event goes out ahead of it.

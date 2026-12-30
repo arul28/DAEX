@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { BRAND } from "../../../../shared/brand";
+import { CLI_SIGN_IN_NOT_SUBMITTED, cloudCliRecoveryProject } from "../../../../shared/cloudCliSignInRecovery";
+import { parseCodedErrorMessage } from "../../../../shared/codedError";
 import { cloudLaunchComputerGone, isCloudCliSignInLaunch } from "../../../../shared/cloudLaunchCard";
-import { sameMachineKey } from "../../../../shared/machineAddress";
+import { projectPinOn, sameMachineKey } from "../../../../shared/machineAddress";
 import type { ChatLaunchSnapshot, RemoteOpenProjectBinding } from "../../../../shared/types";
 import { modelLabel } from "../../../lib/connectionModelLabel";
-import { projectPinOnMachine } from "../../../lib/machineConnect";
+import { connectMachine } from "../../../lib/machineConnect";
+import { sameRepositoryNow } from "../../../state/accountProjectListStore";
 import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
 import { applyChatLaunchSnapshot, getChatLaunchEntry, refreshChatLaunch } from "../../../state/chatLaunchStore";
 import { useCloudComputerName } from "../../remoteTargets/useCloudComputerName";
@@ -59,6 +62,17 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
       && row.cloud.retainedCliSignIn.providerInstanceId === retained?.providerInstanceId;
   };
 
+  /** Whether the account still holds this launch, unclaimed, for this sign-in. It wakes nothing. */
+  const stillWaiting = async (): Promise<boolean> => {
+    if (!accountCall || !retained) return false;
+    const answer = await accountCall({ call: "botLaunchStatus", launchId });
+    const server = answer.ok && answer.result;
+    return Boolean(server && current() && server.state === "failed" && !server.sessionId && !cloudLaunchComputerGone(server)
+      && server.cliSignInResumedAt == null && server.launchId === launchId && server.laneId === laneId && server.instanceId === instanceId
+      && sameMachineKey(server.machineKey, machineKey) && server.retainedCliSignIn?.provider === provider
+      && server.retainedCliSignIn.providerInstanceId === retained.providerInstanceId);
+  };
+
   const connect = async () => {
     if (busy.current || !current() || !accountCall || !cloud || !machineKey || !instanceId || !retained) return;
     busy.current = true;
@@ -66,12 +80,7 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
     setStep("connecting");
     try {
       // A retained row can be days old. Check it without spending credits before reaching the computer.
-      const answer = await accountCall({ call: "botLaunchStatus", launchId });
-      const server = answer.ok && answer.result;
-      if (!server || !current() || server.state !== "failed" || server.sessionId || cloudLaunchComputerGone(server)
-        || server.launchId !== launchId || server.laneId !== laneId || server.instanceId !== instanceId
-        || !sameMachineKey(server.machineKey, machineKey) || server.retainedCliSignIn?.provider !== provider
-        || server.retainedCliSignIn.providerInstanceId !== retained.providerInstanceId) {
+      if (!await stillWaiting()) {
         refreshChatLaunch(launchId);
         setProblem("Couldn’t confirm this launch is still waiting. Check the lane before continuing.");
         setStep("idle");
@@ -85,9 +94,16 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
         setStep("idle");
         return;
       }
-      const target = await projectPinOnMachine(machineKey, { originUrl: cloud.projectOrigin });
-      if (!target.pin || !current()) throw new Error();
-      setPin(target.pin);
+      const address = await connectMachine(machineKey);
+      if (address.kind === "this" || !current()) throw new Error();
+      const project = await cloudCliRecoveryProject(await window.ade.remoteRuntime.listProjects(address.targetId), cloud.projectOrigin, {
+        sameRepository: sameRepositoryNow,
+        hasLane: async (candidate) => (await window.ade.lanes.list({ includeStatus: false }, projectPinOn(address, candidate)!))
+          .some((lane) => lane.id === laneId),
+      });
+      const target = project && projectPinOn(address, project);
+      if (!target || !current()) throw new Error();
+      setPin(target);
       setStep("login");
     } catch {
       setProblem("Couldn’t connect to the original Cloud project. Try again.");
@@ -100,6 +116,7 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
   const start = async () => {
     if (busy.current || step !== "ready" || !pin || !instanceId || !resume || !current()) return;
     busy.current = true;
+    setProblem(null);
     setStep("starting");
     try {
       const result = await resume({ launchId, laneId, instanceId }, pin);
@@ -109,9 +126,17 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
         || (result.sessionId != null && result.sessionId !== launchId)
         || (result.phase !== "running" && result.phase !== "completed")) throw new Error();
       applyChatLaunchSnapshot(pin, result);
-    } catch {
+    } catch (error) {
       if (!isAccountReadCurrent(owner)) return;
       // A transport failure after dispatch is not proof that the prompt never ran.
+      // Only a certified refusal, with the launch still unclaimed on the account, can try again.
+      const refused = parseCodedErrorMessage(error).code === CLI_SIGN_IN_NOT_SUBMITTED && await stillWaiting().catch(() => false);
+      if (!isAccountReadCurrent(owner)) return;
+      if (refused) {
+        setProblem("The CLI didn’t start, and your request wasn’t sent. Try again, or sign in again.");
+        setStep("ready");
+        return;
+      }
       setStep("unconfirmed");
       refreshChatLaunch(launchId);
     } finally {
@@ -128,7 +153,7 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
         <p className="ade-icc-reason">
           {step === "unconfirmed" ? "Couldn’t confirm whether the CLI started. Check Work on this computer before starting another session."
             : step === "ready" || step === "starting" ? `Continue your original request in ${snapshot.laneName} on ${name}.`
-              : retained ? `Sign-in timed out before the CLI started. Your request is saved on ${name}.`
+              : retained ? `Sign-in didn’t finish, so the CLI hasn’t started. Your request is saved on ${name}.`
                 : snapshot.error || "The CLI stopped before sign-in finished."}
         </p>
         {retained && snapshot.modelId && <p className="break-words text-xs text-muted-fg" title={snapshot.modelId}>{modelLabel(snapshot.modelId)}</p>}
@@ -139,6 +164,10 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
             onClick={() => void (step === "ready" ? start() : connect())}>
             {step === "ready" ? "Continue in CLI" : step === "starting" ? "Starting…" : step === "connecting" ? "Connecting…" : "Wake and sign in"}
           </button>}
+          {step === "ready" && problem && <button type="button" className="kit-btn" data-size="sm" onClick={() => {
+            setProblem(null);
+            setStep("login");
+          }}>Sign in again</button>}
           {(step === "idle" || step === "unconfirmed") && <button type="button" className="kit-btn" data-size="sm" onClick={onDismiss}>Hide</button>}
         </div>
         {problem && <p className="ade-icc-reason" role="alert">{problem}</p>}

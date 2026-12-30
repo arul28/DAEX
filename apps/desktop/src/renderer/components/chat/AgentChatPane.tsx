@@ -605,7 +605,7 @@ import {
   type PersonalDraftOwner,
 } from "./personalDraftIsolation";
 import { ModelPicker, type ModelPickerOpenTarget } from "../shared/ModelPicker/ModelPicker";
-import { cloudCliTarget, type CloudCliTarget } from "../shared/ModelPicker/pickerConnections";
+import { cloudCliTarget, pickerConnectionRetryKeptSeparate, type CloudCliTarget } from "../shared/ModelPicker/pickerConnections";
 import { useFreeModelsDraft } from "./useFreeModelsDraft";
 import { useModelUpgradeSuggestion } from "./useModelUpgradeSuggestion";
 import { ModelUpgradeStrip } from "./ModelUpgradeStrip";
@@ -28192,6 +28192,13 @@ function AgentChatPaneContent({
       ? "Checking accounts and keys…" : checkPayer(slot.payer, slot.modelId, provider)).find(Boolean) ?? null
     : pendingDefault ? "Checking accounts and keys…" : checkPayer(draftPayer, modelId, sessionProvider);
   payerBlockRef.current = payerBlock;
+  const retryPayerKeptSeparate = selectedSessionId
+    ? pickerConnectionRetryKeptSeparate(connectionPicker, sessionPick?.connection, payerBlock)
+    : parallelDraftActive
+      ? parallelPayers.map(({ slot }) => pickerConnectionRetryKeptSeparate(
+        connectionPicker, slot.payer.chosen?.connection, payerBlock,
+      )).find(Boolean)
+      : pickerConnectionRetryKeptSeparate(connectionPicker, draftPayer.chosen?.connection, payerBlock);
   const cloudScopeFor = (provider: string, selectedModel: string) => JSON.stringify([
     recoverAccount, selectedSessionId ?? composerDraftStorageKeyValue, provider, selectedModel, cloudChatDraft, draftAccountId,
     adeCloudMode ? ["cloud", adeCloud.os, adeCloudSelectedLane?.laneId] : draftExecutionBindingKey,
@@ -32406,8 +32413,10 @@ function AgentChatPaneContent({
             sendBlockedReason={selectedSession?.sessionId === selectedSessionId && selectedSession?.crossMachineHandoff?.state === "sending"
               ? "This chat is moving. Send your draft when the move finishes."
               : recovery.blocked ?? payerBlock ?? openCodeSendBlockReason ?? cloudClaudeBlock ?? sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
-            onSendBlocked={payerBlock && payerBlock === connectionPicker?.error ? refreshConnections
-              : recovery.blocked || payerBlock || cloudClaudePaused ? undefined : openCodeSendBlockReason ? (openCodeKeyElsewhere ? undefined : askForOpenCodeKey) : handleSendBlocked}
+            onSendBlocked={recovery.blocked ? undefined
+              : payerBlock && payerBlock === connectionPicker?.error ? refreshConnections
+              : retryPayerKeptSeparate
+              ?? (payerBlock || cloudClaudePaused ? undefined : openCodeSendBlockReason ? (openCodeKeyElsewhere ? undefined : askForOpenCodeKey) : handleSendBlocked)}
             sendBlockExempt={recovery.blocked || openCodeSendBlockReason || payerBlock || cloudClaudePaused ? undefined : sendRunsWithoutSignIn}
             onOpenLinearSettings={openLinearSettings}
             launchPromptClipboardEnabled={launchPromptClipboardEnabled}

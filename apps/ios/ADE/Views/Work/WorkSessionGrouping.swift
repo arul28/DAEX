@@ -604,6 +604,7 @@ func buildWorkRootSessionPresentation(
     sessions: displaySessions,
     nestedChildToRootParentId: spawnIndex.nestedChildToRootParentId,
     chatSummaries: chatSummaries,
+    parentage: parentage,
     now: now
   )
   var subagentMarkByParentId: [String: WorkNestedSubagentMark]
@@ -658,6 +659,7 @@ func buildWorkRootSessionPresentation(
       sessions: mergedSessions,
       nestedChildToRootParentId: unfilteredNesting.nestedChildToRootParentId,
       chatSummaries: chatSummaries,
+      parentage: parentage,
       now: now
     )
     : nil
@@ -1751,7 +1753,7 @@ func workSessionGroupsByStatus(
     groups.append(WorkSessionGroup(id: "status:awaiting", label: WorkSessionStatusFilter.needsYou.title, icon: .statusDot, tint: ADEColor.warning, sessions: needsYou))
   }
   if !pendingSync.isEmpty {
-    groups.append(WorkSessionGroup(id: workPendingSyncSectionId, label: "Pending sync", icon: .pendingSync, tint: ADEColor.textMuted, sessions: pendingSync))
+    groups.append(WorkSessionGroup(id: workPendingSyncSectionId, label: workPendingChatCreationSectionLabel(pendingSync), icon: .pendingSync, tint: ADEColor.textMuted, sessions: pendingSync))
   }
   if !pinned.isEmpty {
     groups.append(WorkSessionGroup(id: "status:pinned", label: "Pinned", icon: .statusDot, tint: ADEColor.accent, sessions: pinned))
@@ -1894,7 +1896,7 @@ func workSessionGroupsByLane(
   if !unmatchedPendingSessions.isEmpty {
     groups.append(WorkSessionGroup(
       id: workPendingSyncSectionId,
-      label: "Pending sync",
+      label: workPendingChatCreationSectionLabel(unmatchedPendingSessions),
       icon: .pendingSync,
       tint: ADEColor.textMuted,
       sessions: unmatchedPendingSessions,

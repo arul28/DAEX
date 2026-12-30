@@ -2,7 +2,7 @@
 
 The Windows failure modes DAEX has actually hit, with the in-repo fix for each.
 Referenced by `/quality`, `/test`, `/ship`, `/audit`, `/plan`, `/finalize`, and
-`/optimize` so the list lives in one place.
+`/perf-pass` so the list lives in one place.
 
 Use it two ways: while writing new code, to pick the right primitive the first
 time; while reviewing, to check the diff against the class. Every entry is

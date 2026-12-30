@@ -10097,6 +10097,10 @@ struct PrStatus: Codable, Equatable {
   var autoMergeEnabled: Bool? = nil
   /// Method the armed auto-merge will use ("squash" / "merge" / "rebase").
   var autoMergeMethod: String? = nil
+  /// Merge methods allowed by the repository ("squash", "merge", "rebase").
+  var allowedMergeMethods: [String]? = nil
+  /// True when the PR is currently enqueued in a GitHub merge queue.
+  var inMergeQueue: Bool? = nil
 
   /// Decodes an unknown `reviewDecision` string to nil instead of throwing, so a
   /// new GitHub enum value never fails the whole snapshot decode. All other
@@ -10107,6 +10111,7 @@ struct PrStatus: Codable, Equatable {
     case mergeStateStatus, reviewDecision, approvalsCount, requiredApprovals
     case mergeabilityComputing, canBypass, headSha
     case autoMergeAllowed, autoMergeEnabled, autoMergeMethod
+    case allowedMergeMethods, inMergeQueue
   }
 
   init(from decoder: Decoder) throws {
@@ -10136,6 +10141,8 @@ struct PrStatus: Codable, Equatable {
     autoMergeAllowed = try c.decodeIfPresent(Bool.self, forKey: .autoMergeAllowed)
     autoMergeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoMergeEnabled)
     autoMergeMethod = try c.decodeIfPresent(String.self, forKey: .autoMergeMethod)
+    allowedMergeMethods = try c.decodeIfPresent([String].self, forKey: .allowedMergeMethods)
+    inMergeQueue = try c.decodeIfPresent(Bool.self, forKey: .inMergeQueue)
   }
 
   /// Memberwise init retained for previews / tests now that a custom decoder

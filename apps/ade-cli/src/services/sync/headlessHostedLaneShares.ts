@@ -3,6 +3,7 @@ import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME } from "../../../../desktop/src/share
 import {
   LANE_SHARE_HOSTED_COUNT_SQL,
   LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS,
+  LANE_SHARE_LINK_RIGHTS_TABLE,
   LANE_SHARE_RIGHTS_TABLE,
 } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
 import { assertStorageAnswering } from "../../../../desktop/src/main/services/state/unansweringRoots";
@@ -36,7 +37,7 @@ const { parentPort, workerData } = require("node:worker_threads");
 const fs = require("node:fs");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
-const { roots, currentName, legacyName, rightsTable, grantsSql, linksSql, linksSince } = workerData;
+const { roots, currentName, legacyName, rightsTable, linkRightsTable, grantsSql, linksSql, linksSince } = workerData;
 const missing = (error) => Boolean(error) && (error.code === "ENOENT" || error.code === "ENOTDIR");
 const statOrNull = (target) => { try { return fs.statSync(target); } catch (error) { if (missing(error)) return null; throw error; } };
 const lstatOrNull = (target) => { try { return fs.lstatSync(target); } catch (error) { if (missing(error)) return null; throw error; } };
@@ -64,10 +65,13 @@ try {
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
       db.exec("PRAGMA busy_timeout = 1000");
-      const hasTable = db.prepare("select 1 as present from sqlite_master where type = 'table' and name = ? limit 1").get(rightsTable);
-      if (!hasTable) continue;
-      const grants = Number(db.prepare(grantsSql).get().n);
-      const links = Number(db.prepare(linksSql).get(linksSince).n);
+      // Grants predate links. Check each table in the same snapshot so a link
+      // converted to a grant between counts cannot disappear from both.
+      db.exec("BEGIN");
+      const hasTable = db.prepare("select 1 from sqlite_master where type = 'table' and name = ?");
+      const grants = hasTable.get(rightsTable) ? Number(db.prepare(grantsSql).get().n) : 0;
+      const links = hasTable.get(linkRightsTable) ? Number(db.prepare(linksSql).get(linksSince).n) : 0;
+      db.exec("COMMIT");
       if (!Number.isFinite(grants) || !Number.isFinite(links)) throw new Error("lane share count unreadable");
       total += grants + links;
     } finally {
@@ -95,6 +99,7 @@ export function countHostedLaneSharesOnDisk(projectRoots: readonly string[]): Pr
         currentName: ADE_DIR_NAME,
         legacyName: LEGACY_ADE_DIR_NAME,
         rightsTable: LANE_SHARE_RIGHTS_TABLE,
+        linkRightsTable: LANE_SHARE_LINK_RIGHTS_TABLE,
         grantsSql: LANE_SHARE_HOSTED_COUNT_SQL.grants,
         linksSql: LANE_SHARE_HOSTED_COUNT_SQL.links,
         linksSince: Date.now() - LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS,

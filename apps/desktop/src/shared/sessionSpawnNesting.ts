@@ -38,6 +38,7 @@ export type SpawnNestingSession = Pick<
   TerminalSessionSummary,
   | "id"
   | "laneId"
+  | "rolledUpSubagent"
   | "spawnKind"
   | "orchestrationParentSessionId"
   | "reportingTakenOver"
@@ -762,19 +763,22 @@ export function nestedSubagentMark(
   children: readonly SpawnNestingSession[],
   nowMs: number = Date.now(),
   settledSubagentCount?: number | null,
+  rolledUpSubagentCount?: number | null,
 ): NestedSubagentMark | null {
   const hostSettledCount = typeof settledSubagentCount === "number"
     && Number.isFinite(settledSubagentCount)
     && settledSubagentCount > 0
     ? Math.trunc(settledSubagentCount)
     : 0;
-  if (children.length === 0 && hostSettledCount === 0) return null;
+  const hostRolledUpCount = Number.isSafeInteger(rolledUpSubagentCount) ? Math.max(0, rolledUpSubagentCount ?? 0) : 0;
   let status: NestedSubagentStatus | null = null;
   let statusCount = 0;
   let inListSettled = 0;
+  let inListRolledUp = 0;
   for (const child of children) {
     const phase = spawnNestingPhase(child, nowMs);
-    if (phase === "settled") inListSettled += 1;
+    if (child.rolledUpSubagent) inListRolledUp += 1;
+    else if (phase === "settled") inListSettled += 1;
     const childStatus = nestedSubagentStatus(child, nowMs, phase);
     if (!childStatus) continue;
     if (!status || NESTED_SUBAGENT_STATUS_RANK[childStatus] > NESTED_SUBAGENT_STATUS_RANK[status]) {
@@ -784,8 +788,8 @@ export function nestedSubagentMark(
       statusCount += 1;
     }
   }
-  const inListUnsettled = children.length - inListSettled;
-  const count = inListUnsettled + Math.max(inListSettled, hostSettledCount);
+  const count = children.length + Math.max(0, hostSettledCount - inListSettled)
+    + Math.max(0, hostRolledUpCount - inListRolledUp);
   if (count <= 0) return null;
   return { count, status, statusCount };
 }

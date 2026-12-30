@@ -225,7 +225,11 @@ export function buildRendererCspPolicy(
   // from that sandbox attribute is what would make this line dangerous, which
   // is why SceneFrame.test.tsx asserts the pair can never appear together.
   const cspFrameSources = `${cspSources}${cspLocalSources} ${FRAME_SRC_EXTRA_SCHEMES.join(" ")} ${FRAME_SRC_REMOTE_ORIGINS.join(" ")}`;
-  const cspScriptSources = isDevMode ? `${cspSources} 'unsafe-inline'` : cspSources;
+  // `'wasm-unsafe-eval'` allows WebAssembly compilation (e.g. `@pierre/patches`
+  // diffing) without allowing JS `eval`/`new Function`, matching Hosted Web.
+  const cspScriptSources = isDevMode
+    ? `${cspSources} 'unsafe-inline' 'wasm-unsafe-eval'`
+    : `${cspSources} 'wasm-unsafe-eval'`;
   const cspReplaySources = (options.replayConnectSources ?? [])
     .filter((source) => /^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(source))
     .map((source) => ` ${source}`)

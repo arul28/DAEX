@@ -2661,6 +2661,7 @@ function parseListSessionsArgs(value: Record<string, unknown>): ListSessionsArgs
       : {}),
     ...(value.openOnly === true ? { openOnly: true } : {}),
     ...(value.includeArchived === false ? { includeArchived: false } : {}),
+    ...(value.rollUpFinishedSubagents === true ? { rollUpFinishedSubagents: true } : {}),
     ...(value.excludeSettledSubagents === true ? { excludeSettledSubagents: true } : {}),
     ...(value.settledOnly === true ? { settledOnly: true } : {}),
     ...(settledBefore ? { settledBefore } : {}),

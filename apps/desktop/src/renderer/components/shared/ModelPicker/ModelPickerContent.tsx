@@ -91,6 +91,7 @@ import {
   connectionHarnessForFamily,
   connectionHarnessLabel,
   connectionSettingsEntry,
+  listedConsoleModels,
   mixedPageConnection,
   pickerConnectionOf,
   pickerConnectionSelection,
@@ -650,8 +651,12 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   }, [allowRegistryExpansion, authOnly, familyHasUsableKey, familyIsReady, forAutomation, models, registryFilter, withAdeFreeModels]);
 
   // Apply this after registry expansion, before search, favorites, recents and provider tabs.
-  const expandedModels = useMemo(() => withConsoleInventory(ambientModels, connections?.consoleModels ?? []),
-    [ambientModels, connections?.consoleModels]);
+  const listedConsole = useMemo(
+    () => connections?.consoleModels ?? listedConsoleModels(consoleCatalog.loading || consoleCatalog.error ? null : consoleCatalog.catalog),
+    [connections?.consoleModels, consoleCatalog.catalog, consoleCatalog.error, consoleCatalog.loading],
+  );
+  const expandedModels = useMemo(() => withConsoleInventory(ambientModels, listedConsole),
+    [ambientModels, listedConsole]);
 
   const providersPresent = useMemo<ProviderFamily[]>(() => {
     // Cursor drops out of the rail on Windows on ARM, where @cursor/sdk has no
@@ -1188,7 +1193,16 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   const shownSource = shownSourceTab?.source ?? null;
   const shownConnection = shownSourceTab?.connection ?? null;
   const consolePage = pageHarness === "opencode" && (shownSource?.id === "opencode" || shownSource?.id === "opencode-go");
-  const listRefreshing = consolePage ? consoleCatalog.loading : activeProviderRefreshing;
+  const consoleCatalogError = connections?.consoleCatalog?.status === "error"
+    ? connections.consoleCatalog.reason
+    : consoleCatalog.error;
+  const consoleCatalogLoading = connections?.consoleCatalog?.status === "loading"
+    || consoleCatalog.loading
+    || (consolePage && !consoleCatalogError && !consoleCatalog.catalog && !listedConsole.length);
+  const retryConsoleCatalog = connections?.consoleCatalog?.status === "error"
+    ? connections.consoleCatalog.retry
+    : consoleCatalog.retry;
+  const listRefreshing = consolePage ? consoleCatalogLoading : activeProviderRefreshing;
   // A single native key is already named by its tab. Only its display
   // detail can supply a masked suffix. Cloud may omit it entirely.
   const singleNativeKey = shownSource?.connections.length === 1 && shownConnection?.kind === "key"
@@ -1463,8 +1477,22 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   useEffect(() => {
     if (cliPageRequested !== cliPage) setCliPageRequested(null);
   }, [cliPage, cliPageRequested]);
-  const [askedBlock, setAskedBlock] = useState<{ page: string; rowKey: string; block: PickerBlock; connection?: PickerConnection; plan: string | null } | null>(null);
-  const pressedBlock = askedBlock?.page === blockPage ? askedBlock : null;
+  const [askedBlock, setAskedBlock] = useState<{ page: string; rowKey: string; block: PickerBlock; connection?: PickerConnection; plan: string | null; synthetic?: true } | null>(null);
+  const pressedBlock = useMemo(() => {
+    if (askedBlock?.page !== blockPage) return null;
+    const liveRow = visibleModels.find((entry) => pickerRowKey(entry) === askedBlock.rowKey);
+    if (!liveRow) return null;
+    const liveBlock = pickerRowBlock(liveRow, harnessLaunchMode);
+    if (liveBlock) {
+      const liveConnection = pickerConnectionOf(liveRow);
+      return {
+        ...askedBlock,
+        block: liveBlock,
+        ...(liveConnection ? { connection: liveConnection } : { connection: undefined }),
+      };
+    }
+    return askedBlock.synthetic ? askedBlock : null;
+  }, [askedBlock, blockPage, harnessLaunchMode, visibleModels]);
 
   const rowByKey = useCallback(
     (key: string): ModelDescriptor | undefined => visibleModels.find((entry) => pickerRowKey(entry) === key)
@@ -1482,8 +1510,12 @@ export const ModelPickerContent = memo(function ModelPickerContent({
    */
   const pickRow = useCallback((target: ModelDescriptor, options?: ModelPickerSelection): boolean => {
     const connection = pickerConnectionOf(target);
-    const refuse = (block: PickerBlock) => {
-      setAskedBlock({ page: blockPage, rowKey: pickerRowKey(target), block, plan: openCodeConsoleModelSource(target.id), ...(connection ? { connection } : {}) });
+    const refuse = (block: PickerBlock, synthetic?: true) => {
+      setAskedBlock({
+        page: blockPage, rowKey: pickerRowKey(target), block, plan: openCodeConsoleModelSource(target.id),
+        ...(connection ? { connection } : {}),
+        ...(synthetic ? { synthetic } : {}),
+      });
       return false;
     };
     const block = pickerRowBlock(target, harnessLaunchMode);
@@ -1500,7 +1532,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     try {
       route = pickerConnectionSelection(target);
     } catch {
-      return refuse({ kind: "unsupported", reason: `${target.displayName} can’t be used from here. Choose another model.` });
+      return refuse({ kind: "unsupported", reason: `${target.displayName} can’t be used from here. Choose another model.` }, true);
     }
     // Recents and favorites are shared with pages that know only model IDs.
     if (connection?.kind !== "api" || connection.harness === "opencode") recordUsage(target.id);
@@ -1915,7 +1947,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       if (!tab.hasAvailable || tab.blocked || !key?.keyVersion || key.blocked || key.kind === "account" || keyReplaced(key)) return false;
       return tab.models.some(model => !pickerRowBlock(model, harnessLaunchMode) && isAvailableForUse(model));
     });
-    const native = keys.find(tab => tab.source?.kind === "key");
+    const native = connectionNotice.block.kind === "mode"
+      ? keys.find(tab => tab.source?.kind === "key")
+      : undefined;
     const tab = ready ?? native;
     if (!tab) return null;
     return {
@@ -1957,19 +1991,29 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         setCliPageRequested(choosingCli ? null : cliPage);
         focusSearch();
       })
+    : connectionNotice?.block.retryMachineMetadata && connections?.retryKeptSeparate
+    ? () => {
+        setAskedBlock(null);
+        connections.retryKeptSeparate?.();
+      }
     : connectionNotice?.harness && connectionNotice.source
     ? () => {
         const { block, harness, source, connection } = connectionNotice;
         if (!harness || !source) return;
         onRequestClose();
         if (connections?.onFix) connections.onFix({ harness, source, kind: block.kind, ...(connection ? { id: connection.id } : {}) });
+        else if (connection?.needsSignIn && onOpenSignIn) onOpenSignIn(connectionHarnessFamily(harness));
         else if (harness === "opencode" && !connection && block.kind === "missing" && (source === "opencode" || source === "opencode-go")) {
           navigateToAppTarget({ kind: "settings", entryId: "agents.api-connections", connect: "opencode" });
         } else openSettingsLink(connectionSettingsEntry(harness), { pin: runtimePin });
       }
     : undefined;
-  // The key this chat uses was replaced. No row is checked, and a pick is needed to use the new one.
-  const activeKeyReplaced = shownConnection && keyReplaced(shownConnection);
+  // The key this chat uses (or the one selected in this open picker) was replaced.
+  // No row is checked, and a pick is needed to use the new one.
+  const activeKeyReplaced = Boolean(
+    (shownConnection && keyReplaced(shownConnection))
+    || (pageView && shownSource && connectionSources.choiceReplaced(pageView, shownSource)),
+  );
   const panelNote = connections?.error && !searchActive && pageView
     ? connections.error
     : activeKeyReplaced
@@ -2123,7 +2167,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                 type="button"
                 data-model-picker-refresh="true"
                 disabled={listRefreshing}
-                onClick={() => consolePage ? consoleCatalog.retry() : onProviderRailSelect?.(activeCatalogFamily, { force: true })}
+                onClick={() => consolePage ? retryConsoleCatalog() : onProviderRailSelect?.(activeCatalogFamily, { force: true })}
                 title={`Ask ${refreshProviderLabel(activeRefreshProvider)} for its models again`}
                 className="ml-auto inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-muted-fg/60 hover:bg-fg/[0.06] hover:text-fg/85 disabled:cursor-default disabled:hover:bg-transparent"
               >
@@ -2277,7 +2321,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
 	            id="model-picker-model-list"
             role="listbox"
 	            aria-label={harnessesActive ? "Custom" : "Models"}
-	            aria-busy={activeProviderRefreshing || undefined}
+	            aria-busy={listRefreshing || undefined}
 	            className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pb-1.5 [scrollbar-width:thin]"
 	          >
 
@@ -2330,7 +2374,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
               />
             ) : null}
 
-            {(accountModels?.loading && !searchActive) || (consolePage && consoleCatalog.loading) ? (
+            {(accountModels?.loading && !searchActive) || (consolePage && consoleCatalogLoading) ? (
               <div role="status" className="flex h-full min-h-[120px] items-center justify-center text-[11px] text-muted-fg/60">
                 Loading models…
               </div>
@@ -2347,12 +2391,36 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                 {...(onProviderRailSelect ? { onRefresh: () => onProviderRailSelect("opencode", { force: true }) } : {})}
               />
             ) : isEmpty && shownSource && (connectionNotice || keyListsNoModels) ? (
-              connectionNotice ? null : (
+              connectionNotice ? (
+                consolePage && consoleCatalogError ? (
+                  <div
+                    data-empty-state-mode="console-catalog-error"
+                    role="alert"
+                    aria-live="assertive"
+                    className="mx-0.5 mb-1 flex items-center justify-between gap-2 rounded-md border border-amber-400/20 bg-amber-400/[0.06] px-2 py-1.5 text-[10px]"
+                  >
+                    <span className="min-w-0 truncate text-amber-100/80">Couldn’t load Zen and Go models.</span>
+                    <button
+                      type="button"
+                      onClick={retryConsoleCatalog}
+                      className="shrink-0 rounded border border-amber-300/25 px-1.5 py-0.5 font-semibold text-amber-100/90 hover:bg-amber-300/[0.10]"
+                    >
+                      Try again
+                    </button>
+                  </div>
+                ) : null
+              ) : consolePage && consoleCatalogError ? (
+                <PickerEmptyMessage
+                  dataAttributes={{ "data-empty-state-mode": "console-catalog-error" }}
+                  title="Couldn’t load models"
+                  body="Couldn’t load the Zen and Go models. Try again."
+                  primary={{ label: "Try again", onClick: retryConsoleCatalog }}
+                />
+              ) : (
                 <PickerEmptyMessage
                   title={pageView && pageView.harness !== "opencode" ? `No models for ${connectionHarnessLabel(pageView.harness)}` : "No models here"}
                   body={consolePage
-                    ? consoleCatalog.error ? "Couldn’t load the Zen and Go models. Press Refresh to try again."
-                      : "None of the models saved on this key are currently listed for this plan."
+                    ? "None of the models saved on this key are currently listed for this plan."
                     : pageView && pageView.harness !== "opencode"
                     ? `None of the models saved on ${shownConnection?.label ?? "this key"} work in ${connectionHarnessLabel(pageView.harness)}. Refresh its model list, or choose another key.`
                     : "OpenCode has not listed this key’s models yet. Press Refresh above."}
@@ -2470,7 +2538,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                         {...(isMeteredAtZero && adeFreeResetLabel ? { adeFreeExhaustedLine: adeFreeResetLabel } : {})}
                         {...(adeFreeLock && isAdeFreeModelId(m.id) ? { lockedLine: adeFreeLock.line, lockedDimmed: adeFreeLock.dimmed } : {})}
                         {...(block && !(choosingCli && block.kind === "mode")
-                          ? { lockedLine: pickerRowBlockLine(block, routeLabel), lockedDimmed: true,
+                          ? { lockedLine: pickerRowBlockLine(block, routeLabel, connection?.needsSignIn), lockedDimmed: true,
                               lockExplained: !!shownSource && connectionNotice?.block.reason === block.reason } : {})}
                         {...(onOpenSignIn && !hideSignInFamilies?.includes(pickerFamilyForModel(m))
                           ? { onSignIn: rowSignIn }

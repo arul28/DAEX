@@ -7,7 +7,9 @@
  * `place` says what the page is about: a computer, one of DAEX Cloud's
  * computers, or DAEX Cloud as a whole. Reads go through `pin`, the computer
  * that answers. For DAEX Cloud as a whole that is any computer of the
- * person's that is online, because the key belongs to the account.
+ * person's that is online, because the key belongs to the account. DAEX Web
+ * finds one that can read the account (`readAccountKeysOnWeb`), and every
+ * change goes to the computer whose answer is on screen.
  *
  * An older host, or a computer that is signed out of the account, has no
  * account keys. Its key stays on that computer (`sharing` false).
@@ -34,9 +36,12 @@ import {
   type WhereMachineOption,
   type WhereScope,
 } from "../../../../../shared/whereScope";
+import { accountKeyHosts, readAccountKeysOnWeb } from "../../../../lib/accountKeyHosts";
 import { isAdeAvailable, isAdeUnavailableError } from "../../../../lib/adeAvailability";
 import { readCloudProviderKeys } from "../../../../lib/readCloudKeys";
-import { accountReadStamp, accountScopedKey, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
+import { isWebClientMode } from "../../../../lib/webClientMode";
+import { linkEpoch, useLinkEpochs, useRemoteConnectionSnapshot } from "../../../../state/projectMachines";
+import { accountReadStamp, accountScopedKey, isAccountReadCurrent, onAccountScopeChange, type AccountReadStamp } from "../../../../state/accountScopedStorage";
 import { BRAND } from "../../../../../shared/brand";
 import { captureError } from "../../../../../shared/sentry/capture";
 import { providerActionMessage } from "../providerErrorMessage";
@@ -185,6 +190,8 @@ function requireKeyUse(saved: AccountProviderKeySummary, wanted: ProviderKeyUse)
   return { ...saved, ...keySettings(saved) };
 }
 
+const NO_TARGETS: readonly string[] = [];
+
 const changeListeners = new Set<() => void>();
 
 /** Every open view of a key reads it again (the key is the account's, so it can show in several). */
@@ -222,6 +229,10 @@ async function removeLegacyCloudKey(id: NonNullable<NativeKeySpec["cloudId"]>): 
 }
 
 type Read = {
+  /** The account it was read for. */
+  stamp?: AccountReadStamp;
+  /** DAEX Web, DAEX Cloud as a whole: the computer that answered for the account. */
+  host?: OpenProjectBinding;
   issue?: string;
   cloudReplacementId?: string;
   personalCloudAccess?: AccountProviderKeySummary["personalCloudAccess"];
@@ -268,7 +279,7 @@ export type ProviderKeyState = {
 
 export function useAccountProviderKeys({ provider, pin, place, enabled = true, known = null }: {
   provider: MachineFirstSettingsProvider;
-  /** Null for this computer: its keys are read through desktop IPC. */
+  /** Null for this computer: its keys are read through desktop IPC. For DAEX Cloud as a whole in DAEX Web: the computer to ask first. */
   pin: OpenProjectBinding | null;
   place: KeyPlace;
   enabled?: boolean;
@@ -279,21 +290,51 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
   const { kind, whereKey } = place;
   // DAEX Cloud as a whole has no key store of its own; one of its computers does.
   const wholeCloud = kind === "cloud";
-  const pinRef = useRef(pin);
-  pinRef.current = pin;
-  const pinKey = pin?.key ?? null;
+  const anyHost = wholeCloud && isWebClientMode();
   const [read, setRead] = useState<Read | null>(null);
+  const answeredBy = anyHost ? read?.host ?? null : pin;
+  const askFirst = useRef(pin);
+  askFirst.current = pin;
+  const lastHost = useRef<string | null>(null);
+  const pinRef = useRef(answeredBy);
+  pinRef.current = answeredBy;
+  const pinKey = answeredBy?.key ?? null;
+  const routeKey = anyHost ? "account" : pinKey;
+  const readFor = read?.stamp;
+  /** A change is for the account whose key the person saw, also when they confirm it after a switch. */
+  const requireSameAccount = useCallback(() => {
+    if (readFor && !isAccountReadCurrent(readFor)) throw new Error("Your account changed. Check this key again before changing it.");
+  }, [readFor]);
+  /** Where a change goes: only to the computer whose answer the person saw, never to one that replaced it. */
+  const changeTo = useCallback((): OpenProjectBinding | null => {
+    requireSameAccount();
+    const now = pinRef.current;
+    if ((anyHost && !now) || (now?.key ?? null) !== pinKey) throw new Error("The connection changed. Check this key again before changing it.");
+    return now;
+  }, [anyHost, pinKey, requireSameAccount]);
   const [loading, setLoading] = useState(enabled);
   const [error, setError] = useState<string | null>(null);
   const requestRef = useRef(0);
+  // One computer's link, and the link its last read went out on.
+  const link = useLinkEpochs(!anyHost && enabled && pin?.kind === "remote" ? [pin.targetId] : NO_TARGETS);
+  const linkRef = useRef(link);
+  linkRef.current = link;
+  const readAtLink = useRef(link);
 
   const readAll = useCallback(async (): Promise<Read> => {
     const api = window.ade?.apiCredentials;
     const to = pinRef.current;
     let account: AccountProviderKeySummary | null = null;
+    let host: OpenProjectBinding | undefined;
+    const listAnyHost = async () => {
+      const first = askFirst.current;
+      const answer = await readAccountKeysOnWeb({ preferred: [lastHost.current, first?.kind === "remote" ? first.targetId : null] });
+      host = answer.pin;
+      return answer.rows;
+    };
     let sharing = isAdeAvailable(api?.listAccount);
     const [accountRows, localRows, legacy] = await Promise.allSettled([
-      sharing ? api!.listAccount(to) : Promise.resolve([]),
+      !sharing ? Promise.resolve([]) : anyHost ? listAnyHost() : api!.listAccount(to),
       !wholeCloud && typeof api?.list === "function" ? api.list({ provider: spec.store }, to) : Promise.resolve([]),
       wholeCloud ? readCloudProviderKeys() : Promise.resolve(null),
     ]);
@@ -310,7 +351,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     const matches = cloudRows?.filter(entry => entry.id === provider);
     const cloud = matches?.[0];
     const legacyRead = spec.cloudId ? cloud?.saved ?? null : null;
-    const blocked = (issue: string): Read => ({ account: null, local: [], legacyCloud: false, sharing: false, cloudOnly: false, issue });
+    const blocked = (issue: string): Read => ({ account: null, local: [], legacyCloud: false, sharing: false, cloudOnly: false, issue, host });
     if (account?.settingsIssue === "separate_cloud_key") {
       if (account.cloudSlotExcluded) return blocked(`The separate key excludes ${BRAND.CLOUD_NAME}. Its access must be restored before replacing it.`);
       const issue = account.personalCloudAccess?.allowed === false
@@ -344,17 +385,20 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       legacyCloud: legacyRead === true,
       sharing: sharing && !cloudOnly,
       cloudOnly,
+      host,
     };
-  }, [provider, spec, wholeCloud]);
+  }, [anyHost, provider, spec, wholeCloud]);
 
   const reload = useCallback(async () => {
     if (!enabled) return;
     const request = ++requestRef.current;
     const stamp = accountReadStamp();
+    readAtLink.current = linkRef.current;
     try {
       const next = await readAll();
       if (request !== requestRef.current || !isAccountReadCurrent(stamp)) return;
-      setRead(next);
+      lastHost.current = next.host?.kind === "remote" ? next.host.targetId : null;
+      setRead({ ...next, stamp });
       setError(next.issue ?? null);
     } catch (err) {
       if (request !== requestRef.current || !isAccountReadCurrent(stamp)) return;
@@ -381,10 +425,12 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     void reload();
     const again = () => void reload();
     changeListeners.add(again);
-    const offLogins = window.ade?.providerLogins?.onChanged?.(again, pinRef.current);
+    // DAEX Web listens to the computer that answered, below.
+    const offLogins = anyHost ? undefined : window.ade?.providerLogins?.onChanged?.(again, pinRef.current);
     const offCloud = wholeCloud ? window.ade?.cloud?.onCloudSignInChanged?.(again) : undefined;
     const offAccount = onAccountScopeChange(() => {
       requestRef.current += 1;
+      lastHost.current = null;
       setRead(null);
       setError(null);
       setLoading(true);
@@ -398,7 +444,33 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       offAccount();
     };
     // Keyed on the computer, not the pin object: a rebuilt pin keeps its key.
-  }, [enabled, pinKey, reload, wholeCloud]);
+  }, [anyHost, enabled, routeKey, reload, wholeCloud]);
+
+  useEffect(() => {
+    if (!anyHost || !enabled || !pinKey) return undefined;
+    return window.ade?.providerLogins?.onChanged?.(() => void reloadRef.current(), pinRef.current);
+  }, [anyHost, enabled, pinKey]);
+
+  // A read that failed runs again once that computer's link is back.
+  useEffect(() => {
+    if (!error || !link || link.endsWith("-") || readAtLink.current === link) return;
+    void reloadRef.current();
+  }, [error, link]);
+
+  // A computer that connects can answer after a failed read. The one that
+  // answered stays in use while it is connected, so another never replaces it.
+  const { snapshot } = useRemoteConnectionSnapshot(anyHost && enabled);
+  const hosts = useMemo(() => (anyHost ? accountKeyHosts(snapshot) : []), [anyHost, snapshot]);
+  const hostsKey = hosts.map((entry) => `${entry.key}@${entry.kind === "remote" ? linkEpoch(entry.targetId) : ""}`).sort().join("\n");
+  const answering = read !== null && error === null && hosts.some((entry) => entry.key === pinKey);
+  const answeringRef = useRef(answering);
+  answeringRef.current = answering;
+  const seenHosts = useRef(hostsKey);
+  useEffect(() => {
+    if (seenHosts.current === hostsKey) return;
+    seenHosts.current = hostsKey;
+    if (anyHost && enabled && !answeringRef.current) void reloadRef.current();
+  }, [anyHost, enabled, hostsKey]);
 
   const stand = !read && error && !wholeCloud && !known?.settingsIssue ? known : null;
   const account = read ? read.account : stand;
@@ -461,12 +533,12 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     const stamp = accountReadStamp();
     const result = await window.ade.apiCredentials.setWhere({
       provider: spec.store, credentialId: "personal-cloud-access", expectedAccessId, allowCloud,
-    }, pinRef.current);
+    }, changeTo());
     if (!isAccountReadCurrent(stamp) || result?.provider !== spec.store || result.personalCloudAccess?.allowed !== allowCloud) {
       throw new Error("Couldn't confirm access for this key. Check Providers again.");
     }
     await settled();
-  }, [personalCloudAccess, settled, spec.store]);
+  }, [changeTo, personalCloudAccess, settled, spec.store]);
   const cloudReplacementId = read?.issue === error ? read?.cloudReplacementId : undefined;
   const replaceCloudKey = useCallback(async (key: string, expectedCloudReplacementId: string) => {
     if (!expectedCloudReplacementId || expectedCloudReplacementId !== cloudReplacementId) {
@@ -475,17 +547,18 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     const stamp = accountReadStamp();
     const result = await window.ade.apiCredentials.saveAccount({
       provider: spec.store, credentialId: "cloud-only", expectedCloudReplacementId, key,
-    }, pinRef.current);
+    }, changeTo());
     if (!isAccountReadCurrent(stamp) || result?.provider !== spec.store || result.settingsIssue !== "separate_cloud_key"
       || result.availableOnCloud !== true || result.useForCloudChats !== false || result.rejectedAt || !sameWhere(result.where, ONLY_CLOUD)) {
       throw new Error("Couldn't confirm the Cloud key replacement. Check its settings again.");
     }
     await settled();
     return result;
-  }, [cloudReplacementId, settled, spec.store]);
+  }, [changeTo, cloudReplacementId, settled, spec.store]);
 
   const save = useCallback(async ({ key, label, where, useWhenSignedOut, useForCloudChats }: ProviderKeyDraft) => {
     if (error) throw new Error(error);
+    requireSameAccount();
     const api = window.ade?.apiCredentials;
     const name = label.trim() || spec.name;
     // What a key saved outside the account amounts to: this one place has it, and nowhere else.
@@ -500,12 +573,12 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       else throw new Error("This window cannot save API keys.");
       saved = only({ where: ONLY_CLOUD, availableHere: false, availableOnCloud: true }, true);
     } else if (sharing && api?.saveAccount) {
-      saved = await api.saveAccount({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, key, label: name, where, useWhenSignedOut, useForCloudChats }, pinRef.current);
+      saved = await api.saveAccount({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, key, label: name, where, useWhenSignedOut, useForCloudChats }, changeTo());
     } else {
       if (wholeCloud) throw new Error(`Sign in to ${BRAND.NAME} on an updated computer to save a key for ${BRAND.CLOUD_NAME}.`);
       if (!api?.store) throw new Error("This window cannot save API keys.");
       // Always the default slot: a second key would sit unused beside the first.
-      const stored = await api.store({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, key, label: name }, pinRef.current);
+      const stored = await api.store({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, key, label: name }, changeTo());
       // This store has no such setting of its own; the host says what the key ended up with.
       const automatic = (stored ?? localDefault)?.useWhenSignedOut !== false;
       saved = only({
@@ -518,7 +591,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     await settled();
     // DAEX Cloud's own store keeps the key alone: neither setting goes with it.
     return requireKeyUse(saved, cloudOnly ? {} : { useWhenSignedOut, useForCloudChats });
-  }, [cloudOnly, error, kind, localDefault, settled, sharing, spec, whereKey, wholeCloud]);
+  }, [changeTo, cloudOnly, error, kind, localDefault, requireSameAccount, settled, sharing, spec, whereKey, wholeCloud]);
 
   const setWhere = useCallback(async (where: WhereScope, use: ProviderKeyUse = {}) => {
     const api = window.ade?.apiCredentials;
@@ -529,10 +602,10 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     }
     const saved = await api.setWhere({
       provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, where, ...use,
-    }, pinRef.current);
+    }, changeTo());
     await settled();
     return requireKeyUse(saved, use);
-  }, [account, error, settled, spec.store]);
+  }, [account, changeTo, error, settled, spec.store]);
 
   const testConnection = useCallback(async (): Promise<ProviderKeyTestResult> => {
     const failed = (message: string): ProviderKeyTestResult => ({ ok: false, kind: "error", message });
@@ -540,19 +613,20 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     const test = window.ade?.apiCredentials?.testConnection;
     if (typeof test !== "function") return failed(update);
     try {
-      return await test({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID }, pinRef.current) ?? failed(update);
+      return await test({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID }, changeTo()) ?? failed(update);
     } catch (err) {
       return failed(isUnsupportedAdeActionError(err) ? update : providerActionMessage(err, "This key could not be tested."));
     } finally {
       // The test marks a refused key and clears the mark on one that works.
       await settled();
     }
-  }, [settled, spec.store]);
+  }, [changeTo, settled, spec.store]);
 
   const remove = useCallback(async () => {
     if (error) throw new Error(error);
+    requireSameAccount();
     const api = window.ade?.apiCredentials;
-    const to = pinRef.current;
+    const to = account || localDefault ? changeTo() : pinRef.current;
     try {
       if (account || localDefault) {
         if (!api?.remove) throw new Error("This window cannot remove API keys.");
@@ -588,15 +662,15 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     } finally {
       await settled();
     }
-  }, [account, error, legacyCloud, localDefault, settled, spec, wholeCloud]);
+  }, [account, changeTo, error, legacyCloud, localDefault, requireSameAccount, settled, spec, wholeCloud]);
 
   const removeExtra = useCallback(async (credential: ApiCredentialSummary) => {
     try {
-      await removeKeyOn({ provider: credential.provider, credentialId: credential.credentialId }, credential.label, pinRef.current);
+      await removeKeyOn({ provider: credential.provider, credentialId: credential.credentialId }, credential.label, changeTo());
     } finally {
       await settled();
     }
-  }, [settled]);
+  }, [changeTo, settled]);
 
   const extra = useMemo(() => (read?.local ?? []).filter((row) => row.source === "store" && row.credentialId !== DEFAULT_API_CREDENTIAL_ID), [read]);
   const environment = useMemo(() => (read?.local ?? []).filter((row) => row.source !== "store"), [read]);
@@ -604,8 +678,8 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
   const storedKeyVersion = localDefault?.keyVersion ?? null;
 
   return useMemo(
-    () => ({ provider, spec, place: { kind, whereKey }, pin, saved, storedKeyVersion, extra, environment, sharing, cloudOnly, loading, error, reload, personalCloudAccess, changePersonalAccess, cloudReplacementId, replaceCloudKey, save, setWhere, remove, testConnection, removeExtra }),
-    // `pin` by its key: a rebuilt pin is the same computer.
+    () => ({ provider, spec, place: { kind, whereKey }, pin: answeredBy, saved, storedKeyVersion, extra, environment, sharing, cloudOnly, loading, error, reload, personalCloudAccess, changePersonalAccess, cloudReplacementId, replaceCloudKey, save, setWhere, remove, testConnection, removeExtra }),
+    // `answeredBy` by its key: a rebuilt pin is the same computer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [provider, spec, kind, whereKey, pinKey, saved, storedKeyVersion, extra, environment, sharing, cloudOnly, loading, error, reload, personalCloudAccess, changePersonalAccess, cloudReplacementId, replaceCloudKey, save, setWhere, remove, testConnection, removeExtra],
   );

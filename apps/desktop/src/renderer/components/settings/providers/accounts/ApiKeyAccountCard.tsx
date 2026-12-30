@@ -13,7 +13,7 @@ import type { NoticeTone } from "../../../ui/notice/noticeTones";
 import { useIntegrationScopes } from "../../integrations/useIntegrationScopes";
 import { AddApiKeySheet, type ApiKeyDraft } from "../keys/AddApiKeySheet";
 import { KeyTestStatus, TestConnectionButton, useKeyConnectionTest } from "../keys/KeyConnectionTest";
-import { ApiKeySheetView } from "../keys/ProviderApiKeySheet";
+import { ApiKeySheetView, useSameTarget } from "../keys/ProviderApiKeySheet";
 import { endpointHost, providerKeySpec, resolveKeyEnvVar } from "../keys/providerKeySpecs";
 import { keyStartsChats, keyWhereLabel, ONLY_CLOUD, rejectionText, sameWhere, savedKeyIsHere, useKeySuggestionDismissed, whereWith, type ProviderKeyState } from "../keys/useAccountProviderKeys";
 import { providerActionMessage } from "../providerErrorMessage";
@@ -102,7 +102,8 @@ export function SignInCard({ layout = "row", name, mask = false, tail, inUse = f
  * whether new chats start on it without a person picking it.
  */
 export function useApiKeySheet(keys: ProviderKeyState | null, placeName: string, onSaved?: (here: boolean, automatic: boolean) => void) {
-  const [open, setOpen] = useState<"key" | "replace" | "endpoint" | null>(null);
+  const [open, setOpen] = useState<{ view: "key" | "replace" | "endpoint"; sameTarget: () => boolean } | null>(null);
+  const sameTarget = useSameTarget(`${keys?.provider}:${keys?.pin?.key ?? ""}`);
   if (!keys) return { open: () => undefined, replace: () => undefined, element: null };
   const spec = providerKeySpec(keys.provider);
   // A gateway key belongs to one computer; the account's key has no endpoint.
@@ -117,21 +118,23 @@ export function useApiKeySheet(keys: ProviderKeyState | null, placeName: string,
       // A gateway's key stays on this computer: it never goes to the account's vault.
       deviceOnly: true,
     }, keys.pin);
+    if (!sameTarget()) return;
     await keys.reload();
+    if (!sameTarget()) return;
     // New chats never start by themselves on a key with its own endpoint, so nothing switches to it.
     onSaved?.(false, false);
     setOpen(null);
   };
   return {
-    open: () => setOpen("key"),
+    open: () => setOpen({ view: "key", sameTarget }),
     /** Opens on the field for a new key. */
-    replace: () => setOpen("replace"),
-    element: open === "key" || open === "replace" ? (
-      <ApiKeySheetView keys={keys} placeName={placeName} startReplacing={open === "replace"} onClose={() => setOpen(null)}
+    replace: () => setOpen({ view: "replace", sameTarget }),
+    element: open?.view === "key" || open?.view === "replace" ? (
+      <ApiKeySheetView keys={keys} placeName={placeName} startReplacing={open.view === "replace"} onClose={() => setOpen(null)}
         onSaved={(saved) => onSaved?.(savedKeyIsHere(keys.place, saved), keyStartsChats(keys.place, saved))}
         onDeleted={() => onSaved?.(false, false)}
-        onCustomEndpoint={endpoints ? () => setOpen("endpoint") : undefined} />
-    ) : open === "endpoint" ? (
+        onCustomEndpoint={endpoints ? () => setOpen({ view: "endpoint", sameTarget }) : undefined} />
+    ) : open?.view === "endpoint" && open.sameTarget() ? ( // What was typed never goes to another computer or account.
       <AddApiKeySheet spec={spec} providerLabel={keys.spec.name.replace(/ API key$/, "")} modelListPin={keys.pin} onSave={saveEndpointKey} onClose={() => setOpen(null)} />
     ) : null,
   };
@@ -255,6 +258,7 @@ export function ApiKeySuggestionCard({ keys, onDismiss, placeName, onManage, onA
   const { machines } = useIntegrationScopes({ enabled: keys.saved?.where != null });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const sameTarget = useSameTarget(`${keys.provider}:${keys.place.kind === "cloud" ? "cloud" : keys.pin?.key ?? ""}`);
   const { saved, place } = keys;
   if (!saved?.where) return null;
   const rejected = saved.rejectedAt !== null;
@@ -267,9 +271,9 @@ export function ApiKeySuggestionCard({ keys, onDismiss, placeName, onManage, onA
     setError(null);
     try {
       await keys.setWhere(whereWith(saved.where!, place.whereKey), place.kind === "computer" ? {} : { useForCloudChats: false });
-      onAdded?.();
+      if (sameTarget()) onAdded?.();
     } catch (err) {
-      setError(providerActionMessage(err, `The key could not be added to ${placeName}.`));
+      if (sameTarget()) setError(providerActionMessage(err, `The key could not be added to ${placeName}.`));
     } finally {
       setBusy(false);
     }

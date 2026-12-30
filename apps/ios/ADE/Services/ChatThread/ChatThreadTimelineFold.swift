@@ -576,7 +576,9 @@ struct ChatThreadTimelineFold {
       sourceList: sourceList,
       taskList: taskList,
       timeline: timeline,
-      leadTurns: isLead ? WorkLeadTurns(transcript, hasOlderHistory: hasOlderHistory) : nil
+      // The checkpoint and its seam were checked above. Unsorted input
+      // already took the full builder, which orders it independently.
+      leadTurns: isLead ? WorkLeadTurns(sortedTranscript: transcript, hasOlderHistory: hasOlderHistory) : nil
     )
   }
 

@@ -1053,41 +1053,32 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(regMark?.runningCount, 1)
     XCTAssertEqual(regMark?.needsYouCount, 1)
 
-    let failedShell = makeSession(
-      id: "sh-fail",
-      laneId: "lane-reg",
-      toolType: "shell",
-      status: "failed",
-      runtimeState: "failed",
-      chatSessionId: "reg-parent"
-    )
-    let needsShell = makeSession(
-      id: "sh-needs",
-      laneId: "lane-reg",
-      toolType: "shell",
-      status: "running",
-      runtimeState: "waiting-input",
-      chatSessionId: "reg-parent",
-      pendingInputItemId: "ask-sh"
-    )
-    let runShell = makeSession(
-      id: "sh-run",
-      laneId: "lane-reg",
-      toolType: "shell",
-      status: "running",
-      runtimeState: "running",
-      chatSessionId: "reg-parent"
-    )
+    func shell(_ id: String, status: String = "running", runtime: String = "running", input: String? = nil) -> TerminalSessionSummary {
+      makeSession(
+        id: id, laneId: regularParent.laneId, toolType: "shell", status: status, runtimeState: runtime,
+        chatSessionId: regularParent.id, pendingInputItemId: input
+      )
+    }
+    let shellSessions = [
+      regularParent,
+      shell("sh-fail", status: "failed", runtime: "failed"),
+      shell("sh-needs", runtime: "waiting-input", input: "ask-sh"),
+      shell("sh-run"),
+    ]
     let shellFiling = workAttachedShellGroupsByParentId(
-      sessions: [regularParent, failedShell, needsShell, runShell],
+      sessions: shellSessions,
       nestedChildToRootParentId: [:],
       chatSummaries: [:],
       now: now
     )
-    // Without a shell drawer, failed/asking/running attached shells stay rows of
-    // their own instead of hiding in a filed group.
-    XCTAssertTrue(shellFiling.filedShellIds.isEmpty)
-    XCTAssertNil(shellFiling.groupsByParentId["reg-parent"])
+    XCTAssertEqual(shellFiling.filedShellIds, ["sh-fail", "sh-run"])
+    XCTAssertEqual(shellFiling.groupsByParentId["reg-parent"]?.status, .failed)
+    let info = workChatChildRoster(
+      parentId: regularParent.id, sessions: shellSessions,
+      chatSummaries: [:], workspaceMachineKey: nil, now: now
+    )
+    XCTAssertEqual(Set(info.shells.map(\.id)), ["sh-fail", "sh-needs", "sh-run"])
+    XCTAssertTrue(info.filed.isEmpty)
 
     // 5. `.byStatus` and `.byTime` preserve Lead crew marks while skipping non-Lead parents and flat-listing rows.
     for org in [WorkSessionOrganization.byStatus, .byTime] {
@@ -1353,6 +1344,10 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(shellFiling.groupsByParentId["lead-settled"]?.children.map(\.id), ["shell-idle"])
     XCTAssertFalse(shellFiling.filedShellIds.contains("cli-asking"))
     XCTAssertNil(shellFiling.groupsByParentId["outer"])
+    let leadInfo = workChatChildRoster(
+      parentId: settledLead.id, sessions: settledSessions, chatSummaries: [:], workspaceMachineKey: nil, now: now
+    )
+    XCTAssertEqual(leadInfo.shells.map(\.id), ["shell-idle"])
 
     // 3. A corrupted parent loop refuses to nest.
     let cycA = makeSession(id: "cyc-a", laneId: "lane-1", status: "ended", runtimeState: "ended", settledAt: "2026-12-24T09:10:00Z", spawnKind: .subagent, parentId: "cyc-b")

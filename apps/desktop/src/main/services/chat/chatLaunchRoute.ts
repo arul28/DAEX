@@ -5,9 +5,11 @@
 // ---------------------------------------------------------------------------
 
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { decodeConnectionRoute, isConnectionRoute } from "../../../shared/connectionRoute";
+import { decodeConnectionRoute, isConnectionRoute, savedOpenCodeConnection } from "../../../shared/connectionRoute";
+import { assertNoOpenCodeSignInMove, isMoveKeyVersion, sameOpenCodeConnection } from "../../../shared/crossMachineHandoff";
 import { matchesPresetAccount, normalizeHarnessPreset, presetLabel, presetSourceLabel, type HarnessPresetSource } from "../../../shared/harnessPresets";
 import { decodeRoutePresetId, harnessRouteSourceKey, isRoutePresetId, launchModelIdFor } from "../../../shared/harnessRoutes";
+import { isCopilotGithubUserId } from "../../../shared/types/copilotAccounts";
 import type { AgentChatCrossMachineRoute, AgentChatProvider } from "../../../shared/types";
 import { listHarnessRouteCatalog } from "./harnessRouteCatalog";
 import { readHarnessPresetsFromMachine } from "./harnessPresetSettings";
@@ -124,10 +126,12 @@ export function launchRouteTransition(args: {
 export function crossMachineRouteFor(args: {
   source: {
     provider: string;
+    model?: string | null;
     modelId?: string | null;
     presetId?: string | null;
     openCodeSelection?: import("../../../shared/connectionPreferences").ConnectionSelection;
     connectionKeyVersion?: string;
+    githubUserId?: number;
     credentialId?: string | null;
     instanceId?: string | null;
   };
@@ -141,9 +145,7 @@ export function crossMachineRouteFor(args: {
   const sameProvider = args.targetProvider === source.provider;
   // Cloud recovery carries a Console plan on its saved row. An ordinary
   // move capsule cannot represent a local OpenCode login or a paid plan.
-  if (source.openCodeSelection !== undefined) {
-    throw new AdeExpectedError("This move cannot keep the selected OpenCode sign-in or plan. Keep this chat on its current computer.", "user");
-  }
+  assertNoOpenCodeSignInMove(source);
   // Only legacy presets allow trimming. The direct decoder checks the exact wire spelling.
   if (typeof rawPresetId === "string" && isConnectionRoute(rawPresetId)) {
     const direct = decodeConnectionRoute(rawPresetId);
@@ -157,6 +159,21 @@ export function crossMachineRouteFor(args: {
   const presetId = rawPresetId?.trim();
   const credentialId = source.credentialId?.trim();
   const instanceId = source.instanceId?.trim();
+  const keyVersion = source.connectionKeyVersion;
+  if (keyVersion !== undefined) {
+    const sourceModel = source.modelId || source.model;
+    const openCode = source.provider === "opencode";
+    if (presetId || instanceId || !isMoveKeyVersion(keyVersion)
+      || (openCode ? credentialId || !savedOpenCodeConnection(sourceModel, keyVersion) : credentialId !== "default")) {
+      throw new AdeExpectedError("This move must keep the chat's API key and model together.", "user");
+    }
+    if (openCode) {
+      const label = "the selected OpenCode API key";
+      return sameOpenCodeConnection(sourceModel, args.targetModelId, keyVersion)
+        ? { label, connectionKeyVersion: keyVersion }
+        : { label, dropped: true };
+    }
+  }
   const nativeAccount = (id: string, fromPreset?: Extract<HarnessPresetSource, { kind: "account" }>): AgentChatCrossMachineRoute => {
     const { email, accountId } = args.accountIdentity(source.provider, id);
     const label = `${source.provider === "claude" ? "Claude" : "Codex"} account · ${email ?? id}`.slice(0, 200);
@@ -183,10 +200,20 @@ export function crossMachineRouteFor(args: {
   }
   if (credentialId) {
     const label = `API key · ${credentialId}`;
-    return sameProvider ? { label, credentialId } : { label, dropped: true };
+    return sameProvider
+      ? { label, credentialId, ...(keyVersion !== undefined ? { connectionKeyVersion: keyVersion } : {}) }
+      : { label, dropped: true };
   }
   if (instanceId && (source.provider === "claude" || source.provider === "codex")) {
     return nativeAccount(instanceId);
+  }
+  // A preset or token above is the payer. Without one, the pinned GitHub account is.
+  if (source.provider === "copilot" && source.githubUserId !== undefined) {
+    if (!isCopilotGithubUserId(source.githubUserId)) {
+      throw new AdeExpectedError("This chat's GitHub account is invalid. Choose it again before moving the chat.", "user");
+    }
+    const label = "the selected GitHub account";
+    return sameProvider ? { label, githubUserId: source.githubUserId } : { label, dropped: true };
   }
   return null;
 }
@@ -202,10 +229,20 @@ export function readCrossMachineRoute(value: unknown): AgentChatCrossMachineRout
   if (typeof rawPresetId === "string" && isConnectionRoute(rawPresetId)) {
     if (!label || !decodeConnectionRoute(rawPresetId) || raw.credentialId || raw.account || raw.instanceId
       || raw.presetSnapshot || raw.dropped || raw.connectionKeyVersion !== undefined || raw.openCodeSelection !== undefined
-      || raw.cloudKeyVersion !== undefined || raw.preferApiKey) {
+      || raw.cloudKeyVersion !== undefined || raw.githubUserId !== undefined || raw.preferApiKey) {
       throw new AdeExpectedError("The saved API connection for this move is invalid. Start a new move.", "user");
     }
     return { label, presetId: rawPresetId };
+  }
+  const keyVersion = raw.connectionKeyVersion;
+  if (keyVersion !== undefined && (!label || !isMoveKeyVersion(keyVersion) || raw.dropped || rawPresetId || raw.account
+    || (raw.credentialId !== undefined && raw.credentialId !== "default"))) {
+    throw new AdeExpectedError("The saved API key for this move is invalid. Start a new move.", "user");
+  }
+  const githubUserId = raw.githubUserId;
+  if (githubUserId !== undefined && (!label || !isCopilotGithubUserId(githubUserId) || raw.dropped || rawPresetId || raw.account
+    || raw.credentialId !== undefined || keyVersion !== undefined)) {
+    throw new AdeExpectedError("The saved GitHub account for this move is invalid. Start a new move.", "user");
   }
   if (!label) return null;
   const presetId = text(rawPresetId, 2_000);
@@ -224,6 +261,8 @@ export function readCrossMachineRoute(value: unknown): AgentChatCrossMachineRout
     ...(presetId ? { presetId } : {}),
     ...(snapshot && snapshot.id === presetId ? { presetSnapshot: snapshot } : {}),
     ...(credentialId ? { credentialId } : {}),
+    ...(keyVersion !== undefined ? { connectionKeyVersion: keyVersion } : {}),
+    ...(githubUserId !== undefined ? { githubUserId } : {}),
     ...(account ? { account } : {}),
   };
 }

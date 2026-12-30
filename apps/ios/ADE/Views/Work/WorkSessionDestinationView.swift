@@ -1,6 +1,7 @@
 import Combine
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import AVKit
 
 enum WorkSessionNavigationChrome {
@@ -1179,11 +1180,16 @@ struct WorkSessionDestinationContent: View {
     }
     var combined = [parent]
     var seen: Set<String> = [parent.id]
+    // Prefer fresh lane rows fetched for Chat Info over the Work list's opening snapshot
+    // so newly created shells and updated shell statuses appear immediately.
+    for row in hydratedLaneSubagentSessions where seen.insert(row.id).inserted {
+      combined.append(row)
+    }
     for child in chatChildRoster.childrenById.values where seen.insert(child.id).inserted {
       combined.append(child)
     }
-    for row in hydratedLaneSubagentSessions where seen.insert(row.id).inserted {
-      combined.append(row)
+    for shell in chatChildRoster.shells where seen.insert(shell.id).inserted {
+      combined.append(shell)
     }
     var scopedSummaries = chatChildRoster.summaries
     for row in combined {
@@ -2907,7 +2913,11 @@ struct WorkSessionDestinationContent: View {
       accountFooter: chatAccountFooter,
       onSetGoal: chatInfoSetGoalAction,
       setGoalLockedReason: chatInfoSetGoalLockedReason,
-      teamEntry: chatInfoTeamEntry(sections: sections)
+      teamEntry: chatInfoTeamEntry(sections: sections),
+      shells: effectiveChatChildRoster.shells,
+      onOpenShell: { shell in
+        requestWorkNavigation(WorkSessionNavigationRequest(sessionId: shell.id, laneId: shell.laneId))
+      }
     )
     .task(id: sessionId) { await refreshCliScheduledWork() }
   }
@@ -4125,6 +4135,9 @@ struct WorkSessionDestinationContent: View {
       onWorkProjectionTick: {
         guard !column.wrappedValue.isRemoteOnlyChat else { return }
         column.wrappedValue.refreshLiveLeadChildren()
+        if column.wrappedValue.chatInfoPresented || column.wrappedValue.duoPaneOpen {
+          Task { await column.wrappedValue.hydrateSettledSubagents() }
+        }
         guard column.wrappedValue.shouldRefreshSessionRowFromLocalStore() else {
           column.wrappedValue.refreshLeadFieldsFromLocalStore()
           return
@@ -4301,9 +4314,8 @@ struct WorkSessionDestinationContent: View {
 
   private func hydrateSettledSubagents() async {
     let activeRow = session ?? initialSession
-    let settledCount = activeRow?.settledSubagentCount ?? 0
     guard !isRemoteOnlyChat,
-          settledCount > 0,
+          chatInfoPresented || duoPaneOpen,
           let laneId = activeRow?.laneId,
           !laneId.isEmpty,
           !isWorkRemoteLaneId(laneId)
@@ -4313,7 +4325,6 @@ struct WorkSessionDestinationContent: View {
       }
       return
     }
-    guard chatInfoPresented || duoPaneOpen else { return }
     let fetched = await syncService.fetchLaneSessionsForSubagents(laneId: laneId)
     guard !Task.isCancelled else { return }
     hydratedLaneSubagentSessions = fetched
@@ -4464,6 +4475,19 @@ struct WorkSessionDestinationContent: View {
 
   private var sessionDestinationRootContent: some View {
     sessionDestinationScreen
+      .safeAreaInset(edge: .top, spacing: 0) {
+        WorkUnconfirmedSendsNotice(
+          sessionId: sessionId,
+          personalChat: personalChat,
+          openedMachineKey: personalChat ? personalChatMachineKey : chatContext?.machineKey,
+          openedProjectId: personalChat ? nil : chatContext?.projectId
+        ) { send in
+          // The bubble that still says queued goes with it. The draft stays.
+          guard let echoId = send.clientSendId else { return }
+          localEchoMessages.removeAll { $0.id == echoId }
+          syncThreadOverlays()
+        }
+      }
       .task(id: waitsForChat ? sessionId : nil) {
         guard waitsForChat else { return }
         await watchChatConnecting()
@@ -7349,6 +7373,109 @@ func workCrossMachineBatchApprovalCardsSignature(
     parts.append("\(card.id):\(card.isTerminal ? 1 : 0)")
   }
   return (parts.joined(separator: ","), hasLiveCard)
+}
+
+/// Names this session's messages that may not have arrived. It reads the queue
+/// itself, so a change there draws neither the thread nor the terminal again.
+private struct WorkUnconfirmedSendsNotice: View {
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var account = AccountService.shared
+  let sessionId: String
+  let personalChat: Bool
+  let openedMachineKey: String?
+  let openedProjectId: String?
+  let onDiscard: (SyncUnconfirmedSend) -> Void
+  @State private var reviewing = false
+  @State private var copiedId: String?
+
+  private var visibleSends: [SyncUnconfirmedSend] {
+    syncPublishes.service.unconfirmedSends(
+      sessionId: sessionId, personalChat: personalChat,
+      openedMachineKey: openedMachineKey, openedProjectId: openedProjectId
+    )
+  }
+
+  var body: some View {
+    let sends = visibleSends
+    VStack(spacing: 0) {
+      if !sends.isEmpty {
+        HStack(spacing: 10) {
+          Label(
+            sends.count == 1 ? "Delivery unconfirmed" : "\(sends.count) deliveries unconfirmed",
+            systemImage: "questionmark.circle"
+          )
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(ADEColor.textPrimary)
+          Spacer(minLength: 0)
+          Button("Review") { reviewing = true }
+            .buttonStyle(ADEKitButtonStyle(adaptive: true))
+        }
+        .adeKitCard()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: workChatBodyWidth)
+        .accessibilityIdentifier("Work.UnconfirmedSends")
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .sheet(isPresented: $reviewing) { review(sends) }
+    .onChange(of: sends.first?.place) { _, _ in
+      reviewing = false
+      copiedId = nil
+    }
+  }
+
+  private func review(_ sends: [SyncUnconfirmedSend]) -> some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          Text("Check this session before you send again. Discard only removes the copy on this phone.")
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+          ForEach(sends) { send in
+            VStack(alignment: .leading, spacing: 10) {
+              if !send.text.isEmpty {
+                Text(send.text)
+                  .foregroundStyle(ADEColor.textPrimary)
+              }
+              if send.hasAttachments {
+                Text("Attachments aren’t included when you copy the text.")
+                  .font(.caption)
+                  .foregroundStyle(ADEColor.textSecondary)
+              }
+              HStack(spacing: 10) {
+                Button(copiedId == send.id ? "Copied" : "Copy text") {
+                  guard visibleSends.contains(send) else { reviewing = false; return }
+                  UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: send.text]], options: [.localOnly: true])
+                  copiedId = send.id
+                }
+                .buttonStyle(ADEKitButtonStyle(adaptive: true))
+                .disabled(send.text.isEmpty)
+                Button("Discard", role: .destructive) {
+                  guard visibleSends.contains(send) else { reviewing = false; return }
+                  if syncPublishes.service.discardUnconfirmedSend(send) { onDiscard(send) }
+                }
+                .buttonStyle(ADEKitButtonStyle(tone: .crit, adaptive: true))
+              }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .adeKitCard()
+          }
+        }
+        .padding(16)
+      }
+      .adeReplayMasked()
+      .adeScreenBackground()
+      .navigationTitle("Delivery unconfirmed")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Done") { reviewing = false }
+        }
+      }
+    }
+    .presentationDetents([.medium, .large])
+  }
 }
 
 /// The transcript, composer and empty states, built in their own view update.

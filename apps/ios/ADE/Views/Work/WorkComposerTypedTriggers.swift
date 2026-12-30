@@ -1043,10 +1043,15 @@ enum WorkModelMentionDetector {
 
   /// `scoreChatMentionCandidate`: a subtitle hit is weaker than any title hit.
   /// Also ranks the `@` rows this app builds itself (`WorkChatMentionMenuRanker`).
-  static func score(title: String, subtitle: String?, query: String) -> (score: Int, prefix: Int)? {
+  static func score(
+    title: String,
+    subtitle: String?,
+    query: String,
+    allowTrailingProse: Bool = true
+  ) -> (score: Int, prefix: Int)? {
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if trimmed.isEmpty { return (0, 0) }
-    if let hit = score(title, trimmed, allowTrailingProse: true) { return hit }
+    if let hit = score(title, trimmed, allowTrailingProse: allowTrailingProse) { return hit }
     guard let subtitle, let hit = score(subtitle, trimmed, allowTrailingProse: false) else { return nil }
     return (hit.score + 4, 0)
   }
@@ -1065,7 +1070,8 @@ enum WorkModelMentionDetector {
     _ models: [WorkModelMentionDirectory.Entry],
     query rawQuery: String,
     recentModelIds: [String] = [],
-    limit: Int = maxResults
+    limit: Int = maxResults,
+    allowTrailingProse: Bool = true
   ) -> (rows: [WorkModelMentionDirectory.Entry], bestScore: Int?) {
     let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     let ns = query as NSString
@@ -1085,8 +1091,8 @@ enum WorkModelMentionDetector {
       if wordPrefix {
         match = (score: 1, prefix: 0)
       } else {
-        match = score(title: model.title, subtitle: model.subtitle, query: effective)
-          ?? score(title: model.rawModelId ?? model.modelId, subtitle: nil, query: effective)
+        match = score(title: model.title, subtitle: model.subtitle, query: effective, allowTrailingProse: allowTrailingProse)
+          ?? score(title: model.rawModelId ?? model.modelId, subtitle: nil, query: effective, allowTrailingProse: allowTrailingProse)
       }
       guard let match else { continue }
       if keyword == nil && match.score > maxMatchScore { continue }
@@ -1321,7 +1327,7 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
               let raw = harness == .opencode && item.openCodeConsole != true
                 ? openCodeRegistryParts(model.id)?.modelId : model.id
               guard let raw, let checked = item.route(
-                for: target, model: raw, keptSeparate: place.keptSeparate, nativeKeys: saved.nativeKeys
+                for: target, model: raw, keptSeparate: place.keptSeparate.blocksSharedScopes, nativeKeys: saved.nativeKeys
               ), checked.modelId.utf8.elementsEqual(model.id.utf8), checked.revision == payer.selection.keyVersion else { continue }
               // A saved host copy may have a retired name or effort list.
               let metadata = item.openCodeConsole == true ? nil : byId[model.id]
@@ -1952,7 +1958,7 @@ enum WorkComposerTriggerDetector {
     pattern: "^(.+?\\.[A-Za-z0-9_-]+)(?:[ \\t]+.*)?$"
   )
 
-  static func detect(in text: NSString, cursor: Int) -> WorkComposerTriggerMatch? {
+  static func detect(in text: NSString, cursor: Int, extendSuffix: Bool = false) -> WorkComposerTriggerMatch? {
     guard cursor >= 0, cursor <= text.length else { return nil }
     let prefix = text.substring(to: cursor) as NSString
     let searchRange = NSRange(location: 0, length: prefix.length)
@@ -1964,7 +1970,22 @@ enum WorkComposerTriggerDetector {
       // The trigger char (`/` or `@`) sits immediately before the capture group.
       let triggerCharLocation = group.location - 1
       guard triggerCharLocation >= 0 else { return nil }
+      // Tapping inside an existing @word (without editing) searches and
+      // replaces the whole word. While typing (including `@` right before
+      // existing text), keep the span ending at the caret so the following
+      // word is never absorbed or deleted.
       let query = prefix.substring(with: group)
+      if kind == .at, extendSuffix, cursor < text.length, !query.isEmpty, query.last?.isWhitespace != true {
+        let suffix = text.rangeOfCharacter(
+          from: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-")).inverted,
+          options: [], range: NSRange(location: cursor, length: text.length - cursor)
+        )
+        let end = suffix.location == NSNotFound ? text.length : suffix.location
+        if end > cursor {
+          let query = text.substring(with: NSRange(location: group.location, length: end - group.location))
+          return WorkComposerTriggerMatch(kind: kind, query: query, range: NSRange(location: triggerCharLocation, length: end - triggerCharLocation))
+        }
+      }
       let span = NSRange(location: triggerCharLocation, length: cursor - triggerCharLocation)
       return WorkComposerTriggerMatch(kind: kind, query: query, range: span)
     }
@@ -2082,6 +2103,14 @@ enum WorkComposerTriggerDetector {
     // an entity's title is matched there, as on desktop.
     let filterPrefix = isFileRow ? "" : mentionFilterPrefix(match.query)
     let typed = (match.query as NSString).substring(from: (filterPrefix as NSString).length)
+    let trimmedTyped = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+    if suggestion.consumesEffortSuffix,
+       let effort = suggestion.modelEffort,
+       trimmedTyped.lowercased().hasSuffix(" " + effort.lowercased()) {
+      // The picker already encoded the requested tier in the chip; consume
+      // trailing whitespace consistently with tier parsing.
+      return match
+    }
     let searchableQuery = fileSearchQuery(for: typed)
     if searchableQuery != typed,
        label.lowercased().hasSuffix(searchableQuery.lowercased()),
@@ -2145,6 +2174,11 @@ struct WorkComposerSuggestion: Identifiable, Equatable {
   var modelId: String? = nil
   /// Visible for discovery only. A blocked row has no insertion token.
   var modelBlocked = false
+  var modelEffort: String? = nil
+  /// True only when the user explicitly typed a trailing effort tier directly
+  /// completing the model query (e.g. `@neon high`), so selection consumes it
+  /// without swallowing trailing prose that merely ends in a tier word.
+  var consumesEffortSuffix = false
 
   /// Which group of the `@` menu this row belongs to.
   var section: WorkComposerSuggestionSection {
@@ -2512,8 +2546,10 @@ struct WorkMentionDestination: Equatable {
     self.cloudCatalog = cloudCatalog
   }
 
+  // This identity owns the catalog request. Availability updates for the same
+  // destination update its payer rows without cancelling the request.
   static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.place == rhs.place && lhs.host === rhs.host && lhs.connected == rhs.connected
+    lhs.place.sameDestination(as: rhs.place) && lhs.host === rhs.host && lhs.connected == rhs.connected
       && lhs.userId == rhs.userId && lhs.sessionId == rhs.sessionId && lhs.project == rhs.project
       && lhs.personal == rhs.personal && lhs.cloudCatalog == rhs.cloudCatalog
   }
@@ -2537,9 +2573,9 @@ struct WorkMentionDestination: Equatable {
   func current(on sync: SyncService) -> Bool {
     guard userId == AccountService.shared.identity?.userId else { return false }
     if host == nil { return place.isCloud }
-    guard place == WorkPayerPlace.current(
+    guard place.sameDestination(as: WorkPayerPlace.current(
       fleetKey: place.fleetKey, newCloudComputer: false, name: place.name, sync: sync
-    ) else { return false }
+    )) else { return false }
     if let sessionId, sync.isRestingCloudChat(sessionId: sessionId) { return false }
     if host === sync, place.fleetKey != sync.workspaceMachineKey { return false }
     return connected && host?.providerAccountsConnected == true
@@ -2616,6 +2652,7 @@ final class WorkComposerSuggestionController: ObservableObject {
       // post-await writes could otherwise restore the old lane's workspace
       // id, re-populate the cache, and publish old-lane rows.
       if oldValue != laneId {
+        invalidateMentionSources()
         laneGeneration += 1
         fetchTask?.cancel()
         fetchTask = nil
@@ -2628,6 +2665,7 @@ final class WorkComposerSuggestionController: ObservableObject {
         if let match = activeMatch, match.kind == .at {
           // An @ trigger typed against the previous lane re-fetches against
           // the new one instead of keeping the superseded results.
+          fetchModelCatalogIfNeeded()
           scheduleAtFetch(query: match.query)
         } else if isLoading {
           isLoading = false
@@ -2644,7 +2682,24 @@ final class WorkComposerSuggestionController: ObservableObject {
   var offersSideChat = false
   /// The chat this composer belongs to, so the @ menu never offers the chat to
   /// itself. Nil on surfaces with no session yet.
-  var sessionId: String?
+  var sessionId: String? {
+    didSet {
+      if oldValue != sessionId {
+        invalidateMentionSources()
+        clear()
+      }
+    }
+  }
+
+  private func invalidateMentionSources() {
+    cachedCatalog = nil
+    mentionCache.removeAll()
+    atGeneration += 1
+    mentionTask?.cancel()
+    mentionTask = nil
+    atMentionsPending = false
+    atMentions = []
+  }
 
   /// `@` rows arrive from two sources at different speeds: files from the
   /// lane's quick-open, entities from `chat.listMentionSuggestions`. Each lands
@@ -2659,6 +2714,8 @@ final class WorkComposerSuggestionController: ObservableObject {
   private var atMentionsPending = false
   private var mentionTask: Task<Void, Never>?
   /// Bumped per `@` query; a mention response for an older query is dropped.
+  private var mentionCache: [String: (rows: [WorkComposerSuggestion], date: Date)] = [:]
+  private var cachedCatalog: (groups: [WorkModelCatalogGroup], date: Date)?
   private var atGeneration = 0
   static let mentionSuggestionAction = "chat.listMentionSuggestions"
 
@@ -2962,13 +3019,26 @@ final class WorkComposerSuggestionController: ObservableObject {
   ) -> (rows: [WorkComposerSuggestion], bestScore: Int?) {
     // Every match: the `@` menu's Models section collapses to a few rows and
     // holds the rest behind its own "Show more".
+    // A trailing tier in "@neon high" selects models that offer it. Also check
+    // the full query so a model whose name ends in a tier word (e.g. "Qwen Max")
+    // is never hidden when another model offers that tier.
+    let words = query.split(whereSeparator: \.isWhitespace)
+    let tier = words.last?.lowercased() ?? ""
+    let acceptedTiers = Set(directory.menuEntries.flatMap(\.reasoningTiers))
+    let hasTier = words.count > 1 && acceptedTiers.contains(tier)
+    let baseQuery = hasTier ? words.dropLast().joined(separator: " ") : query
     let ranked = WorkModelMentionDetector.rank(
-      directory.menuEntries,
-      query: query,
+      hasTier ? directory.menuEntries.filter { $0.reasoningTiers.contains(tier) } : directory.menuEntries,
+      query: baseQuery,
       recentModelIds: directory.recentModelIds,
-      limit: .max
+      limit: .max,
+      allowTrailingProse: !hasTier
     )
-    let rows = ranked.rows.map { entry in
+    func makeRow(
+      _ entry: WorkModelMentionDirectory.Entry,
+      effort: String?,
+      consumesEffortSuffix: Bool = false
+    ) -> WorkComposerSuggestion {
       WorkComposerSuggestion(
         id: "model:\(entry.modelId)",
         kind: .at,
@@ -2976,14 +3046,60 @@ final class WorkComposerSuggestionController: ObservableObject {
         subtitle: entry.subtitle,
         insertText: entry.isAvailable ? WorkModelMentionDetector.formatToken(
           modelId: entry.modelId,
-          effort: entry.defaultEffort,
+          effort: effort,
           permission: WorkModelMentionDetector.defaultPermission(provider: entry.provider)
         ) : "",
         modelId: entry.modelId,
-        modelBlocked: !entry.isAvailable
+        modelBlocked: !entry.isAvailable,
+        modelEffort: effort,
+        consumesEffortSuffix: consumesEffortSuffix
       )
     }
-    return (rows, ranked.bestScore)
+    var rows = ranked.rows.map {
+      makeRow($0, effort: hasTier ? tier : $0.defaultEffort, consumesEffortSuffix: hasTier)
+    }
+    var bestScore = ranked.bestScore
+    if hasTier {
+      // Literal model names ending in a tier word (e.g. "Qwen Max") stay visible
+      // without pulling back unsupported-tier queries like "@Claude Haiku 5.5 xhigh".
+      let literalFullRanked = WorkModelMentionDetector.rank(
+        directory.menuEntries,
+        query: query,
+        recentModelIds: directory.recentModelIds,
+        limit: .max,
+        allowTrailingProse: false
+      )
+      // Models whose base query directly matched without trailing prose were
+      // explicit tier requests (like "@Claude Haiku 5.5 xhigh") and must not be
+      // reintroduced via trailing-prose fallback if they lack `tier`.
+      let directBaseMatches = Set(
+        WorkModelMentionDetector.rank(
+          directory.menuEntries,
+          query: baseQuery,
+          recentModelIds: directory.recentModelIds,
+          limit: .max,
+          allowTrailingProse: false
+        ).rows.map(\.modelId)
+      )
+      let proseBaseRanked = WorkModelMentionDetector.rank(
+        directory.menuEntries.filter { !directBaseMatches.contains($0.modelId) },
+        query: baseQuery,
+        recentModelIds: directory.recentModelIds,
+        limit: .max,
+        allowTrailingProse: true
+      )
+      var seen = Set(rows.compactMap(\.modelId))
+      for entry in literalFullRanked.rows where seen.insert(entry.modelId).inserted {
+        rows.append(makeRow(entry, effort: entry.defaultEffort))
+      }
+      for entry in proseBaseRanked.rows where seen.insert(entry.modelId).inserted {
+        rows.append(makeRow(entry, effort: entry.defaultEffort))
+      }
+      for candidateBest in [literalFullRanked.bestScore, proseBaseRanked.bestScore].compactMap({ $0 }) {
+        bestScore = bestScore.map { min($0, candidateBest) } ?? candidateBest
+      }
+    }
+    return (rows, bestScore)
   }
 
   func bindModels(
@@ -2993,8 +3109,16 @@ final class WorkComposerSuggestionController: ObservableObject {
     syncService = sync
     plainComposer = payers != nil
     self.offersCloudTargets = offersCloudTargets
-    guard destination != next else { return }
+    if destination == next {
+      if let next, destination?.place != next.place {
+        destination = next
+        modelPayers?.updatePlace(next.place)
+        refreshModelEntries()
+      }
+      return
+    }
     destination = next
+    invalidateMentionSources()
     modelCatalogTask?.cancel()
     modelCatalogTask = nil
     resetConsoleRead()
@@ -3003,9 +3127,9 @@ final class WorkComposerSuggestionController: ObservableObject {
     modelChanges = nil
     modelPayers = payers
     accountChanges = nil
-    if let next, !plainComposer {
-      // The chat view can stay mounted while the account resolves the
-      // machine's fleet key, signs out or switches users.
+    if let next {
+      // Keep destination metadata (including `keptSeparate`), sign-out and
+      // account switches in step on both chat and new-chat composers.
       accountChanges = AccountService.shared.objectWillChange.sink { [weak self] _ in
         Task { @MainActor in
           guard let self, self.destination == next, let sync = self.syncService else { return }
@@ -3013,12 +3137,17 @@ final class WorkComposerSuggestionController: ObservableObject {
             fleetKey: next.place.fleetKey, newCloudComputer: next.host == nil && next.place.isCloud,
             name: next.place.name, sync: sync
           )
-          guard place != next.place || next.userId != AccountService.shared.identity?.userId else { return }
+          guard place != self.destination?.place || next.userId != AccountService.shared.identity?.userId else { return }
+          if self.plainComposer { self.modelPayers?.updatePlace(place) }
           let updated = WorkMentionDestination(
             place: place, host: next.host, sessionId: next.sessionId, project: next.project,
             personal: next.personal, cloudCatalog: next.userId == AccountService.shared.identity?.userId ? next.cloudCatalog : nil
           )
-          self.bindModels(to: updated, using: sync)
+          self.bindModels(
+            to: updated, using: sync,
+            payers: self.plainComposer ? self.modelPayers : nil,
+            offersCloudTargets: self.offersCloudTargets
+          )
         }
       }
     }
@@ -3027,7 +3156,11 @@ final class WorkComposerSuggestionController: ObservableObject {
     applyModelEntries([])
     if activeMatch?.kind == .at || hasModelChips?() == true {
       fetchModelCatalogIfNeeded()
-      recombineAt()
+      if let match = activeMatch, match.kind == .at, !plainComposer, next != nil {
+        scheduleAtFetch(query: match.query)
+      } else {
+        recombineAt()
+      }
     }
   }
 
@@ -3103,8 +3236,10 @@ final class WorkComposerSuggestionController: ObservableObject {
     let revision = modelDirectory.recentsRevisionSnapshot
     modelCatalogTask = Task { [weak self] in
       guard !Task.isCancelled, self?.destination == scope else { return }
-      if needsRead, scope.current(on: sync), payers.place == nil || payers.place == scope.place {
+      if needsRead, scope.current(on: sync), payers.place == nil || payers.place?.sameDestination(as: scope.place) == true {
         await payers.refresh(scope.place, host: scope.host, using: sync, force: force)
+      } else if scope.current(on: sync), payers.place?.sameDestination(as: scope.place) == true {
+        await payers.refreshMachineMetadata(using: sync, force: retry)
       }
       guard !Task.isCancelled, self?.destination == scope else { return }
       guard scope.current(on: sync) else {
@@ -3115,7 +3250,12 @@ final class WorkComposerSuggestionController: ObservableObject {
         return
       }
       let groups: [WorkModelCatalogGroup]?
-      if let host = scope.host {
+      // Only reuse model metadata. Account and key availability must still
+      // be checked against this destination every time the picker opens.
+      if !retry, scope.host != nil, let cached = self?.cachedCatalog,
+         Date().timeIntervalSince(cached.date) < 15 {
+        groups = cached.groups
+      } else if let host = scope.host {
         let catalog: AgentChatModelCatalog?
         if host === sync {
           if scope.personal {
@@ -3127,6 +3267,9 @@ final class WorkComposerSuggestionController: ObservableObject {
           catalog = try? await workReadModelCatalog(on: host, mode: "cached")
         }
         groups = catalog.map { workModelCatalogGroups(hostCatalog: $0, currentModelId: "", currentProvider: "") }
+        if !Task.isCancelled, self?.destination == scope, let groups, !groups.isEmpty {
+          self?.cachedCatalog = (groups, Date())
+        }
       } else {
         let cloud = AccountCloudLaunchStore.shared
         var catalog = scope.cloudCatalog
@@ -3150,7 +3293,7 @@ final class WorkComposerSuggestionController: ObservableObject {
       self.refreshModelEntries()
       self.recombineAt()
       guard scope.host === sync, !scope.place.isCloud, scope.current(on: sync),
-            let recents = try? await sync.getModelRecents(), !Task.isCancelled,
+            let recents = try? await sync.getModelRecents(project: scope.project), !Task.isCancelled,
             self.destination == scope, scope.current(on: sync) else { return }
       self.modelDirectory.record(recents: recents, ifRevision: revision)
       self.recombineAt()
@@ -3173,7 +3316,7 @@ final class WorkComposerSuggestionController: ObservableObject {
           let revision = modelDirectory.recentsRevisionSnapshot
           Task { [weak self] in
             guard self?.destination == scope, scope.current(on: sync),
-                  let recents = try? await sync.pushModelRecent(modelId),
+                  let recents = try? await sync.pushModelRecent(modelId, project: scope.project),
                   self?.destination == scope, scope.current(on: sync) else { return }
             self?.modelDirectory.record(recents: recents, ifRevision: revision)
           }
@@ -3209,7 +3352,14 @@ final class WorkComposerSuggestionController: ObservableObject {
   /// Whether the connected host can answer `@` entity suggestions. An older
   /// brain simply omits the action, and the menu stays files-only.
   private var mentionsAvailable: Bool {
-    syncService?.supportsViewerRemoteAction(Self.mentionSuggestionAction) == true
+    guard let syncService else { return false }
+    if let sessionId {
+      return syncService.canInvokeRemoteAction(
+        Self.mentionSuggestionAction,
+        targetProjectId: syncService.chatCommandScope(for: sessionId).projectId
+      )
+    }
+    return syncService.supportsViewerRemoteAction(Self.mentionSuggestionAction)
   }
 
   /// One `@` query: files and entities in parallel, merged by section.
@@ -3217,6 +3367,8 @@ final class WorkComposerSuggestionController: ObservableObject {
     let parsed = WorkComposerSuggestionSection.parseAtQuery(query)
     atFilter = parsed.filter
     atRest = parsed.rest
+    atFiles = []
+    atMentions = []
     if !BotsStore.shared.loaded, !BotsStore.shared.loading, BotsStore.shared.lastError == nil, parsed.filter == nil || parsed.filter == .bots {
       // One account read the first time the menu wants scouts.
       Task { [weak self] in
@@ -3252,6 +3404,12 @@ final class WorkComposerSuggestionController: ObservableObject {
       // narrows server-side and returns that kind's full list rather than a
       // mixed best-match list the client then thins out.
       let mentionQuery = parsed.filter?.mentionKindWord.map { "\($0) \(parsed.rest)" } ?? parsed.rest
+      if let cached = mentionCache[mentionQuery], Date().timeIntervalSince(cached.date) < 15 {
+        atMentions = cached.rows
+        atMentionsPending = false
+        recombineAt()
+        return
+      }
       let excludeSessionId = sessionId
       mentionTask = Task { [weak self] in
         // Debounced harder than files: this is a host round-trip per query.
@@ -3260,11 +3418,17 @@ final class WorkComposerSuggestionController: ObservableObject {
         let rows = (try? await sync.listChatMentionSuggestions(
           query: mentionQuery.trimmingCharacters(in: .whitespaces),
           excludeSessionId: excludeSessionId
-        )) ?? []
+        ))
         guard !Task.isCancelled else { return }
         await MainActor.run {
           guard let self, self.atGeneration == generation else { return }
-          self.atMentions = Self.mentionSuggestions(from: rows)
+          if let rows {
+            self.atMentions = Self.mentionSuggestions(from: rows)
+            if self.mentionCache.count >= 24, let oldest = self.mentionCache.min(by: { $0.value.date < $1.value.date }) {
+              self.mentionCache.removeValue(forKey: oldest.key)
+            }
+            self.mentionCache[mentionQuery] = (self.atMentions, Date())
+          }
           self.atMentionsPending = false
           self.recombineAt()
         }
@@ -3421,9 +3585,10 @@ final class WorkComposerSuggestionController: ObservableObject {
       if all.count > cap { hidden[section] = all.count - cap }
     }
     let waitsOnCatalog = modelCatalogLoading && (atFilter == nil || atFilter == .models)
-    isLoading = atFilesPending || atMentionsPending || waitsOnCatalog
+    let loading = atFilesPending || atMentionsPending || waitsOnCatalog
+    if isLoading != loading { isLoading = loading }
     if hiddenAtCounts != hidden { hiddenAtCounts = hidden }
-    suggestions = rows
+    if suggestions != rows { suggestions = rows }
   }
 
   /// Rows a section shows before its "Show more" row.
@@ -4548,9 +4713,14 @@ final class WorkComposerPillEngine {
   @discardableResult
   func chipifyCompletedTokens(requireTrailingDelimiter: Bool) -> Bool {
     guard let textView else { return false }
+    let caret = textView.selectedRange.location
+    if requireTrailingDelimiter {
+      guard caret > 0, caret <= textView.textStorage.length,
+            isWhitespace((textView.textStorage.string as NSString).character(at: caret - 1))
+      else { return false }
+    }
     let scan = scanningString()
     guard scan.length > 0 else { return false }
-    let caret = textView.selectedRange.location
     let chips = WorkChipDetector.chips(in: scan, limit: WorkChipDetector.canonicalTextChipLimit)
     var changed = false
     for chip in chips.reversed() {
@@ -5308,6 +5478,9 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
     let engine = WorkComposerPillEngine()
     private var interactions: WorkComposerPillInteractionController?
     private var placeholderLabel: UILabel?
+    private var lastScannedText: String = ""
+    private var lastTriggerExtendedSuffix = false
+    private var selectionGeneration = 0
     private let focusScheduler = WorkComposerFocusScheduler()
     fileprivate let measure = WorkComposerFieldMeasure()
 
@@ -5320,7 +5493,7 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
       engine.acceptsPastedFiles = { [weak self] in self?.parent.acceptsPastedFiles ?? false }
       parent.cloudSuggestions?.onCommit = { [weak self] suggestion, range in
         guard let self, let textView = self.textView, suggestion.mentionKind == .cloud || suggestion.modelId != nil,
-              self.currentTrigger(in: textView) == self.parent.cloudSuggestions?.activeMatch else { return }
+              self.currentTrigger(in: textView, extendSuffix: self.lastTriggerExtendedSuffix) == self.parent.cloudSuggestions?.activeMatch else { return }
         self.engine.insertSuggestion(suggestion, replacing: range)
         self.engine.updateModelChipEditing()
         if suggestion.modelId != nil { self.parent.cloudSuggestions?.openFirstSegment() }
@@ -5366,14 +5539,21 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
       parent.cloudSuggestions?.setEditingModelChip(nil)
     }
 
-    private func currentTrigger(in textView: UITextView) -> WorkComposerTriggerMatch? {
+    private func currentTrigger(in textView: UITextView, extendSuffix: Bool = false) -> WorkComposerTriggerMatch? {
       guard textView.isFirstResponder, textView.markedTextRange == nil, textView.selectedRange.length == 0 else { return nil }
-      return WorkComposerTriggerDetector.detect(in: engine.scanningString(), cursor: textView.selectedRange.location)
+      return WorkComposerTriggerDetector.detect(
+        in: engine.scanningString(),
+        cursor: textView.selectedRange.location,
+        extendSuffix: extendSuffix
+      )
     }
 
     func textViewDidChange(_ textView: UITextView) {
       if textView.markedTextRange == nil { engine.userDidEdit() }
-      parent.cloudSuggestions?.updateCloudTargets(currentTrigger(in: textView))
+      selectionGeneration &+= 1
+      lastScannedText = engine.scanningString() as String
+      lastTriggerExtendedSuffix = false
+      parent.cloudSuggestions?.updateCloudTargets(currentTrigger(in: textView, extendSuffix: false))
       engine.updateModelChipEditing()
       engine.publishNow()
       updatePlaceholderVisibility()
@@ -5384,10 +5564,17 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
     func textViewDidChangeSelection(_ textView: UITextView) {
       textView.typingAttributes = engine.baseAttributes
       guard parent.cloudSuggestions != nil, textView.isFirstResponder else { return }
+      // Capture edit vs caret-move synchronously before textViewDidChange can
+      // overwrite `lastScannedText`, and discard this Task if an edit lands.
+      let scanned = engine.scanningString() as String
+      let extendSuffix = scanned == lastScannedText
+      lastScannedText = scanned
+      let generation = selectionGeneration
       // A selection change can come from SwiftUI restoring the draft.
       Task { @MainActor [weak self] in
-        guard let self, let textView = self.textView else { return }
-        self.parent.cloudSuggestions?.updateCloudTargets(self.currentTrigger(in: textView))
+        guard let self, self.selectionGeneration == generation, let textView = self.textView else { return }
+        self.lastTriggerExtendedSuffix = extendSuffix
+        self.parent.cloudSuggestions?.updateCloudTargets(self.currentTrigger(in: textView, extendSuffix: extendSuffix))
         self.engine.updateModelChipEditing()
       }
     }
@@ -5589,6 +5776,8 @@ struct WorkComposerTextView: UIViewRepresentable {
     /// not run inside the update.
     private var isInSwiftUIUpdate = false
     private var detectionScheduled = false
+    private var lastScannedText: String = ""
+    private var lastTriggerExtendedSuffix = false
     /// Whether the pan that is running started with the draft scrolled to its
     /// top. Dragging down inside a draft the reader has scrolled into is that
     /// draft scrolling, not a fold.
@@ -5707,6 +5896,7 @@ struct WorkComposerTextView: UIViewRepresentable {
 
     func textViewDidBeginEditing(_ textView: UITextView) {
       if !parent.draftState.isFocused { parent.draftState.isFocused = true }
+      parent.controller.fetchModelCatalogIfNeeded()
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
@@ -5766,14 +5956,14 @@ struct WorkComposerTextView: UIViewRepresentable {
       textView.invalidateIntrinsicContentSize()
       updateHeight()
       if textView.markedTextRange == nil, !isInSwiftUIUpdate {
-        detectTrigger()
+        detectTrigger(fromEdit: true)
       }
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
       textView.typingAttributes = engine.baseAttributes
       if textView.markedTextRange == nil, !isInSwiftUIUpdate {
-        detectTrigger()
+        detectTrigger(fromEdit: false)
       }
     }
 
@@ -5790,10 +5980,15 @@ struct WorkComposerTextView: UIViewRepresentable {
 
     // MARK: Detection + commit
 
-    func detectTrigger() {
+    func detectTrigger(fromEdit: Bool = false) {
       guard let textView else { return }
       defer { engine.updateModelChipEditing() }
+      let scanned = engine.scanningString()
+      let scannedString = scanned as String
+      let textChanged = scannedString != lastScannedText
+      lastScannedText = scannedString
       guard textView.isFirstResponder else {
+        lastTriggerExtendedSuffix = false
         applyPromptInputTraits(protectingTrigger: false)
         parent.controller.clear()
         return
@@ -5801,15 +5996,21 @@ struct WorkComposerTextView: UIViewRepresentable {
       let selection = textView.selectedRange
       // Only detect against a collapsed caret; a ranged selection isn't a trigger.
       guard selection.length == 0 else {
+        lastTriggerExtendedSuffix = false
         applyPromptInputTraits(protectingTrigger: false)
         parent.controller.clear()
         return
       }
+      // Extend past the caret only when the reader moved into an existing
+      // token without editing, never while typing before an existing word.
+      let extendSuffix = !fromEdit && !textChanged
+      lastTriggerExtendedSuffix = extendSuffix
       // Pills read as spaces, so a committed pill closes any trigger before it
       // and a trigger typed right after a pill still opens.
       let match = WorkComposerTriggerDetector.detect(
-        in: engine.scanningString(),
-        cursor: selection.location
+        in: scanned,
+        cursor: selection.location,
+        extendSuffix: extendSuffix
       )
       // Pills read as spaces, so a committed chip already closes the trigger;
       // there is no text-chip span left to confirm.
@@ -5822,8 +6023,11 @@ struct WorkComposerTextView: UIViewRepresentable {
       if suggestion.modelId != nil {
         guard let textView, textView.isFirstResponder, textView.markedTextRange == nil,
               textView.selectedRange.length == 0,
-              WorkComposerTriggerDetector.detect(in: engine.scanningString(), cursor: textView.selectedRange.location)
-                == parent.controller.activeMatch else { return }
+              WorkComposerTriggerDetector.detect(
+                in: engine.scanningString(),
+                cursor: textView.selectedRange.location,
+                extendSuffix: lastTriggerExtendedSuffix
+              ) == parent.controller.activeMatch else { return }
       }
       engine.insertSuggestion(suggestion, replacing: range)
       updatePlaceholderVisibility()

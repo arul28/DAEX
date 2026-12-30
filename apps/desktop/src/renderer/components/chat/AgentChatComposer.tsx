@@ -334,6 +334,7 @@ import { isMacPlatform, modifierKeyLabel } from "../../lib/platform";
 import { eventKeyCandidates, type LayoutKeyEvent } from "../../lib/keybindings";
 import { openLinkFromUi } from "../../lib/openExternal";
 import { checkWebHostActionSupport } from "../../webclient/adapter/hostCapabilities";
+import { useDesktopHomeWithoutProject } from "../../lib/desktopHome";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { fixedMenuAboveAnchorStyle } from "../../lib/fixedMenuPlacement";
 import {
@@ -4028,6 +4029,8 @@ function AgentChatComposerImpl({
   const runtimeCatalogTick = useRuntimeCatalogVersion(modelCatalogScopeKey);
   const modelRuntimePinRef = useRef(modelRuntimePin);
   modelRuntimePinRef.current = modelRuntimePin;
+  // On Home an unpinned read has no project to answer it, so read when one opens.
+  const homeWithoutProject = useDesktopHomeWithoutProject();
   useEffect(() => {
     if (modelsFromAccount || getSharedRuntimeCatalog(modelCatalogScopeKey)) return;
     const pin = modelRuntimePinRef.current;
@@ -4036,7 +4039,7 @@ function AgentChatComposerImpl({
       mode: "cached",
       ...(pin ? { pin } : {}),
     });
-  }, [modelCatalogScopeKey, modelsFromAccount]);
+  }, [modelCatalogScopeKey, modelsFromAccount, homeWithoutProject]);
   // A pick or an `@` model mention gets that model's agent ready on the chat's
   // machine before Send. Never on a computer that rests, is out of reach or
   // does not exist yet (a new DAEX Cloud lane gets its agent when it starts).
