@@ -91,6 +91,13 @@ const TRUNCATED_NOTE = /… \[truncated (?:0|[1-9]\d{0,15}) chars\]$/;
 /** Exact placeholder {@link scrubValue} writes for a {@link CONTENT_KEY}, kept idempotent across re-scrubs. */
 const CONTENT_PLACEHOLDER = /^\[content: (?:0|[1-9]\d{0,15}) (?:chars|items|keys)\]$/;
 
+export function scrubCoveredControlDetails(message: string): string {
+  // verifyAgentElementTarget includes the covering element's role, label and
+  // selector for local guidance. Page text can span lines or mimic the suffix,
+  // and the message may already be truncated, so discard the entire tail.
+  return message.replace(/((?:The observed control|Matching element) is covered by )[\s\S]*/, `$1${REDACTED}`);
+}
+
 export function scrubString(input: string, options?: { maxLength?: number }): string {
   if (!input) return input;
   const maxLength = options?.maxLength ?? MAX_STRING_LENGTH;
@@ -103,10 +110,7 @@ export function scrubString(input: string, options?: { maxLength?: number }): st
   } else {
     output = input;
   }
-  // verifyAgentElementTarget includes the covering element's role, label and
-  // selector for local guidance. Page text can span lines or mimic the suffix,
-  // and the message may already be truncated, so discard the entire tail.
-  output = output.replace(/((?:The observed control|Matching element) is covered by )[\s\S]*/, `$1${REDACTED}`);
+  output = scrubCoveredControlDetails(output);
   for (const pattern of SECRET_PATTERNS) {
     pattern.lastIndex = 0;
     output = output.replace(pattern, (match, prefix?: string) =>

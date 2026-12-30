@@ -15,6 +15,7 @@ import {
   type SentryUpdateGateReading,
 } from "./eventFilter";
 import { verifyAgentElementTarget } from "../agentObservation";
+import { runtimeActionFingerprint } from "./grouping";
 import { codedError } from "../codedError";
 import { AdeExpectedError } from "../expectedError";
 import { runtimeActionReplyError } from "../runtimeActionReplyError";
@@ -80,7 +81,7 @@ describe("createSentryEventHooks", () => {
       placeholder: null, selector: null, testId: null, href: null, disabled: false,
       frame: { x: 0, y: 0, width: 10, height: 10 }, center: { x: 5, y: 5 },
     };
-    const blocker = 'private-role "private-label"\n(#private-selector:nth-child(2))';
+    const blocker = 'private-role "private-label is not defined"\n(#private-selector:nth-child(2))';
     for (const observed of [null, { element }]) {
       let message = "";
       try {
@@ -89,7 +90,9 @@ describe("createSentryEventHooks", () => {
         message = String(error);
       }
       expect(message).toContain(blocker);
-      const event = errorEvent(`RPC: ${message}`, {
+      const wrapped = new Error(`RPC: ${message}`);
+      const event = errorEvent(wrapped.message, {
+        fingerprint: runtimeActionFingerprint(wrapped, "browser.click"),
         tags: { "runtime.action": "browser.click" },
         breadcrumbs: [{ message: message.slice(0, message.indexOf("selector")) }, { message: "covered by policy" }],
       });
@@ -97,6 +100,9 @@ describe("createSentryEventHooks", () => {
       const sent = hooks.beforeSend(event) as TestEvent;
       expect(sent.exception.values[0].value).toMatch(/^RPC: .* is covered by \[redacted\]$/);
       expect(sent.exception.values[0].stacktrace.frames[0].filename).toBe("app.js");
+      const otherPage = new Error(wrapped.message.replace(blocker, "dialog (#other)"));
+      expect(sent.fingerprint).toEqual(runtimeActionFingerprint(otherPage, "appControl.click"));
+      expect(sent.fingerprint[2]).toContain("is covered by [redacted]");
       expect(sent.tags["runtime.action"]).toBe("browser.click");
       expect(sent.breadcrumbs[1].message).toBe("covered by policy");
       expect(JSON.stringify(sent)).not.toContain("private-");
