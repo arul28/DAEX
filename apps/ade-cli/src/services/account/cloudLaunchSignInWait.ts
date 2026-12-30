@@ -207,6 +207,13 @@ export function createProviderReady(
     // is independent of the fallback for signed-out personal computers.
     const useCloudDefault = !explicit && options?.cli === false && !!options.useStoredKey
       && !instanceId && !options.presetId && key?.source === "store" && key.useForCloudChats === true;
+    // Check OAuth before committing the automatic PAT's billing choice or
+    // reporting its rejection. A launch already bound to a key keeps that key.
+    if (provider === "copilot" && useCloudDefault && !options?.cloudKeyVersion) {
+      const { listCopilotOAuthAccounts } = await import("../../../../desktop/src/main/services/ai/copilotAccountAuth");
+      const listed = await listCopilotOAuthAccounts({ isCloud: true });
+      if (listed?.accounts.some(account => account.state === "active" && account.availableOnCloud)) return "ready";
+    }
     const useKey = explicit || useCloudDefault;
     const blocked = key?.source === "store" && !cloudProviderKeyEligible(key, explicit);
     const refusal = { kind: "failed" as const, reasonCode: "key-ineligible", error: key?.rejectedAt

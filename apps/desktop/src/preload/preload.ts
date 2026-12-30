@@ -8056,47 +8056,47 @@ const adeBridge = {
     // computer (for its local `copilot login` & default account), unpinned
     // calls go to this computer (or account-directory directly on Cloud tab).
     copilotAccountsList: async (args?: { force?: boolean }, pin?: OpenProjectBinding | null): Promise<CopilotMachineAccountsSnapshot> =>
-      callPinnedOrBoundRuntimeActionOr<CopilotMachineAccountsSnapshot>(pin, "ai", "copilotAccountsList", { args }, () =>
-        ipcRenderer.invoke(IPC.aiCopilotAccountsList, args),
-      ),
+      pin
+        ? callPinnedRuntimeAction<CopilotMachineAccountsSnapshot>(pin, "ai", "copilotAccountsList", { args })
+        : ipcRenderer.invoke(IPC.aiCopilotAccountsList, args),
     copilotAccountsReuseGithub: async (pin?: OpenProjectBinding | null): Promise<CopilotGithubAccountsResponse> => {
-      const result = await callPinnedOrBoundRuntimeActionOr<CopilotGithubAccountsResponse>(pin, "ai", "copilotAccountsReuseGithub", {}, () =>
-        ipcRenderer.invoke(IPC.aiCopilotAccountsReuseGithub),
-      );
+      const result = pin
+        ? await callPinnedRuntimeAction<CopilotGithubAccountsResponse>(pin, "ai", "copilotAccountsReuseGithub", {})
+        : await ipcRenderer.invoke(IPC.aiCopilotAccountsReuseGithub);
       aiStatusCache.clear();
       return result;
     },
     copilotAccountsSignInStart: async (args?: CopilotAccountsSignInStartArgs, pin?: OpenProjectBinding | null): Promise<CopilotGithubSignInStartResponse> =>
-      callPinnedOrBoundRuntimeActionOr<CopilotGithubSignInStartResponse>(pin, "ai", "copilotAccountsSignInStart", { args }, () =>
-        ipcRenderer.invoke(IPC.aiCopilotAccountsSignInStart, args),
-      ),
+      pin
+        ? callPinnedRuntimeAction<CopilotGithubSignInStartResponse>(pin, "ai", "copilotAccountsSignInStart", { args })
+        : ipcRenderer.invoke(IPC.aiCopilotAccountsSignInStart, args),
     copilotAccountsSignInRead: async (args: CopilotAccountsSignInReadArgs, pin?: OpenProjectBinding | null): Promise<CopilotGithubSignInReadResponse> => {
-      const result = await callPinnedOrBoundRuntimeActionOr<CopilotGithubSignInReadResponse>(pin, "ai", "copilotAccountsSignInRead", { args }, () =>
-        ipcRenderer.invoke(IPC.aiCopilotAccountsSignInRead, args),
-      );
+      const result = pin
+        ? await callPinnedRuntimeAction<CopilotGithubSignInReadResponse>(pin, "ai", "copilotAccountsSignInRead", { args })
+        : await ipcRenderer.invoke(IPC.aiCopilotAccountsSignInRead, args);
       if (result.status === "done") aiStatusCache.clear();
       return result;
     },
     copilotAccountsSetWhere: async (args: CopilotAccountsSetWhereArgs, pin?: OpenProjectBinding | null): Promise<CopilotGithubAccountsResponse> => {
-      const result = await callPinnedOrBoundRuntimeActionOr<CopilotGithubAccountsResponse>(pin, "ai", "copilotAccountsSetWhere", { args }, () =>
-        ipcRenderer.invoke(IPC.aiCopilotAccountsSetWhere, args),
-      );
+      const result = pin
+        ? await callPinnedRuntimeAction<CopilotGithubAccountsResponse>(pin, "ai", "copilotAccountsSetWhere", { args })
+        : await ipcRenderer.invoke(IPC.aiCopilotAccountsSetWhere, args);
       aiStatusCache.clear();
       return result;
     },
     copilotAccountsRemove: async (args: CopilotAccountsRemoveArgs, pin?: OpenProjectBinding | null): Promise<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }> => {
-      const result = await callPinnedOrBoundRuntimeActionOr<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }>(pin, "ai", "copilotAccountsRemove", { args }, () =>
-        ipcRenderer.invoke(IPC.aiCopilotAccountsRemove, args),
-      );
+      const result = pin
+        ? await callPinnedRuntimeAction<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }>(pin, "ai", "copilotAccountsRemove", { args })
+        : await ipcRenderer.invoke(IPC.aiCopilotAccountsRemove, args);
       aiStatusCache.clear();
       return result;
     },
     copilotAccountsSetDefault: async (args: CopilotAccountsSetDefaultArgs, pin?: OpenProjectBinding | null): Promise<CopilotMachineAccountsSnapshot> => {
       const local = () => ipcRenderer.invoke(IPC.aiCopilotAccountsSetDefault, args);
       // Cloud preferences belong to the account. A sleeping pinned computer need not wake.
-      const result = args.isCloud === true
+      const result = args.isCloud === true || !pin
         ? await local()
-        : await callPinnedOrBoundRuntimeActionOr<CopilotMachineAccountsSnapshot>(pin, "ai", "copilotAccountsSetDefault", { args }, local);
+        : await callPinnedRuntimeAction<CopilotMachineAccountsSnapshot>(pin, "ai", "copilotAccountsSetDefault", { args });
       aiStatusCache.clear();
       return result;
     },

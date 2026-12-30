@@ -197,7 +197,7 @@ afterEach(() => {
 // a terminal that kept its first id reopened the one they had left. Payloads
 // as Claude Code 2.1.358 and Codex 0.180.0 sent them.
 describe("tracked CLI conversations", () => {
-  async function terminal(provider: "claude" | "codex" | "qwen" | "kimi" | "antigravity", pid?: number) {
+  async function terminal(provider: "claude" | "codex" | "copilot" | "qwen" | "kimi" | "antigravity", pid?: number) {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-pty-conversation-")));
     conversationCleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
     for (const key of ["HOME", "USERPROFILE", "ADE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) vi.stubEnv(key, path.join(root, "home"));
@@ -540,6 +540,37 @@ describe("tracked CLI conversations", () => {
       expect((await service.releaseSignInHold({ sessionId, action: "signed-in" })).released).toBe(false);
       expect(spawn).toHaveBeenCalledTimes(1);
     } finally {
+      service.disposeAll();
+    }
+  });
+
+  it.each([false, true])("isolates tracked Copilot custom routes from native sign-in (ambient tokens %s)", async ambient => {
+    const { makeService, spawn } = await terminal("copilot");
+    const service = makeService();
+    const auth = await import("../ai/copilotAccountAuth");
+    const carried = await import("../providerLogins/providerLoginCopilotEnv");
+    const resolve = vi.spyOn(auth, "resolveCopilotSessionAuth");
+    const carry = vi.spyOn(carried, "withCopilotCarriedEnv");
+    vi.mocked(readCliLaunchSignIn).mockClear();
+    const custom = { COPILOT_PROVIDER_BASE_URL: "https://custom.test", COPILOT_PROVIDER_API_KEY: "byok", COPILOT_MODEL: "custom" };
+    const keys = ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "Gh_ToKeN"];
+    for (const key of keys) vi.stubEnv(key, ambient ? "ambient" : "");
+    carried.setCopilotCarriedToken({ token: "carried", hash: "fixture" });
+    try {
+      await service.create({
+        laneId: "lane-1", title: "Copilot", cols: 80, rows: 24, tracked: true,
+        toolType: "copilot", command: "copilot", startupCommand: "copilot", env: custom,
+      });
+      const env = spawn.mock.calls.at(-1)?.[2].env;
+      expect(env).toMatchObject(custom);
+      for (const key of keys) expect(env).not.toHaveProperty(key);
+      expect(resolve).not.toHaveBeenCalled();
+      expect(carry).not.toHaveBeenCalled();
+      expect(readCliLaunchSignIn).not.toHaveBeenCalled();
+    } finally {
+      carried.setCopilotCarriedToken(null);
+      carry.mockRestore();
+      resolve.mockRestore();
       service.disposeAll();
     }
   });

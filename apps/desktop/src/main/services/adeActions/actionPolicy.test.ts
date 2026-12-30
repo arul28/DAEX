@@ -373,6 +373,7 @@ describe("ADE_ACTION_ACCESS", () => {
     ["lane", "list", null],
     ["file", "readFile", null],
     ["file", "stopWatching", null],
+    ["ai", "removeApiCredential", null],
     ["chat", "getChatEventHistory", null],
     ["chat", "updateSession", null],
     ["chat", "warmupModel", null],

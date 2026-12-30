@@ -87,6 +87,7 @@ const REJECTED_WAIT_MS = 5_000;
 const REJECTED_CHECK_INTERVAL_MS = 60_000;
 const BACKOFF_MIN_MS = 60_000;
 const BACKOFF_MAX_MS = 60 * 60_000;
+const SDK_MIN_REMAINING_MS = 60 * 60_000;
 const DEGRADED_MAX_USE_MS = 5 * 60_000;
 const DEGRADED_MIN_USE_MS = 60_000;
 const NON_EXPIRING_MAX_USE_SEC = 8 * 60 * 60;
@@ -529,7 +530,7 @@ async function waitForCopilotRenewal(
 async function degradedCopilot(rt: CopilotGithubRuntime, row: CopilotGrantRow, now: number): Promise<CopilotTokenOutcome> {
   const expiresAt = row.access_expires_at ?? 0;
   const retryAt = Math.max(row.refresh_not_before ?? now, now);
-  const useMs = Math.min(retryAt - now + HOLD_AFTER_CLIENT_STOP_MS, expiresAt - now - 90_000, DEGRADED_MAX_USE_MS);
+  const useMs = Math.min(retryAt - now + HOLD_AFTER_CLIENT_STOP_MS, expiresAt - now - SDK_MIN_REMAINING_MS - CLIENT_SAFETY_MS, DEGRADED_MAX_USE_MS);
   if (useMs >= DEGRADED_MIN_USE_MS) {
     return { kind: "token", token: await serveCopilotAppRow(rt, row, now, { degraded: true }, Math.floor(useMs / 1000)), reason: "degraded" };
   }
@@ -646,9 +647,12 @@ export async function serveCopilotGithubToken(
     machineKey: request.machineKey,
     isCloud: request.isCloud,
   });
+  const preferred = request.isCloud && request.githubUserId == null
+    ? listed.accounts.find(entry => entry.githubUserId === listed.defaultCloudGithubUserId && entry.state === "active" && entry.availableOnCloud)
+    : undefined;
   const target = request.githubUserId != null
     ? listed.accounts.find((entry) => entry.githubUserId === request.githubUserId) ?? null
-    : listed.accounts.find((entry) => entry.state === "active" && entry.availableHere)
+    : preferred ?? listed.accounts.find((entry) => entry.state === "active" && entry.availableHere)
       ?? listed.accounts.find((entry) => entry.availableHere)
       ?? listed.accounts[0]
       ?? null;
@@ -663,6 +667,7 @@ export async function serveCopilotGithubToken(
     const outcome = await serveGithubAppToken(ghRt, userId, {
       rejectedSha256: request.rejectedSha256 ?? null,
       minRemainingMs: COPILOT_GITHUB_TOKEN_MARGIN_MS,
+      minUsableMs: SDK_MIN_REMAINING_MS,
     }, now);
     if (outcome.kind !== "token") return outcome;
     if (outcome.token.githubUserId !== target.githubUserId) return { kind: "not_connected" };
@@ -739,14 +744,49 @@ export async function deleteCopilotGithubAccount(env: CopilotGithubEnv, userId: 
   ]);
 }
 
+/** Expire unanswered confirmations before opening their tokens. A claimed
+ * save gets a grace period and its committed grant must never be revoked. */
+async function dropAbandonedConfirms(rt: CopilotGithubRuntime, now: number): Promise<void> {
+  const due = await rt.db.prepare(`
+    update copilot_github_sign_ins
+       set status = case when status = 'failed' then status else 'expired' end, confirm_hash = null
+     where id in (
+       select id from copilot_github_sign_ins where tokens_sealed is not null
+         and ((status = 'confirming' and expires_at <= ?) or (status = 'exchanging' and expires_at <= ?)
+              or status in ('expired', 'failed'))
+       order by expires_at limit 50
+     )
+     returning id, user_id, tokens_sealed
+  `).bind(now, now - 10 * 60_000).all<{ id: string; user_id: string; tokens_sealed: string }>();
+  for (const row of due.results) {
+    let tokens: GithubTokens;
+    try {
+      tokens = JSON.parse(await unseal(rt.key, row.tokens_sealed, copilotSignInTokensAad(row.id, row.user_id)));
+    } catch {
+      // A key rotation can make old confirmations unreadable.
+      await rt.db.prepare("update copilot_github_sign_ins set tokens_sealed = null where id = ?").bind(row.id).run();
+      continue;
+    }
+    const saved = await rt.db.prepare(
+      "select 1 from copilot_github_grants where user_id = ? and access_token_sha256 = ? limit 1",
+    ).bind(row.user_id, await sha256Hex(tokens.accessToken)).first();
+    if (!saved && !await deleteToken(rt.config, tokens.accessToken)) continue;
+    await rt.db.prepare(`
+      update copilot_github_sign_ins set tokens_sealed = null,
+        status = case when ? then 'done' else status end, result_code = case when ? then 'ok' else result_code end
+      where id = ? and status in ('expired', 'failed')
+    `).bind(saved ? 1 : 0, saved ? 1 : 0, row.id).run();
+  }
+}
+
 export async function runCopilotGithubCron(env: CopilotGithubEnv, scheduledTime = Date.now()): Promise<void> {
   const date = new Date(scheduledTime);
   if (date.getUTCMinutes() !== 21) return;
   const now = Date.now();
-  await env.DB.prepare("delete from copilot_github_sign_ins where created_at < ?").bind(now - SIGN_IN_RETENTION_MS).run();
-  if (date.getUTCHours() !== 3) return;
   const rt = await copilotGithubRuntime(env);
-  if (!rt) return;
+  if (rt) await dropAbandonedConfirms(rt, now);
+  await env.DB.prepare("delete from copilot_github_sign_ins where created_at < ? and tokens_sealed is null").bind(now - SIGN_IN_RETENTION_MS).run();
+  if (!rt || date.getUTCHours() !== 3) return;
   const due = await rt.db.prepare(`
     select * from copilot_github_grants
     where source = 'copilot_app' and state = 'active'

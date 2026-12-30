@@ -218,11 +218,19 @@ export type TokenOutcome =
   | { kind: "renewing"; retryAfterSec: number }
   | { kind: "unavailable"; retryAfterSec: number };
 
-async function serveRow(rt: GithubAppRuntime, row: GrantRow, now: number, extra: Partial<ServedToken> = {}, useForSec?: number): Promise<ServedToken> {
+type RenewalOptions = {
+  /** GitHub rejected the access token. Never fall back to that token. */
+  force: boolean;
+  /** Normal refresh lead time and the client's hard remaining lifetime during an outage. */
+  marginMs?: number;
+  minUsableMs?: number;
+};
+
+async function serveRow(rt: GithubAppRuntime, row: GrantRow, now: number, marginMs: number | undefined, extra: Partial<ServedToken> = {}): Promise<ServedToken> {
   return {
     accessToken: await unseal(rt.key, row.access_token_sealed, grantAad(row.user_id, "access")),
     expiresAt: row.access_expires_at,
-    useForSec: useForSec ?? useForSecOf(row.access_expires_at, now),
+    useForSec: useForSecOf(row.access_expires_at, now, marginMs),
     githubLogin: row.github_login,
     githubUserId: row.github_user_id,
     generation: row.generation,
@@ -237,13 +245,14 @@ async function serveRow(rt: GithubAppRuntime, row: GrantRow, now: number, extra:
 export async function serveToken(
   rt: GithubAppRuntime,
   userId: string,
-  request: { rejectedSha256: string | null; minRemainingMs?: number },
+  request: { rejectedSha256: string | null; minRemainingMs?: number; minUsableMs?: number },
   now: number = Date.now(),
 ): Promise<TokenOutcome> {
   const row = await loadGrant(rt, userId);
   if (!row) return { kind: "not_connected" };
   if (row.state === "needs_reauth") return { kind: "needs_reauth", reason: row.state_reason ?? "bad_refresh_token" };
   const marginMs = Math.max(GITHUB_APP_TOKEN_MARGIN_MS, request.minRemainingMs ?? GITHUB_APP_TOKEN_MARGIN_MS);
+  const renewal = { force: false, marginMs, minUsableMs: request.minUsableMs };
 
   if (request.rejectedSha256 && request.rejectedSha256 === row.access_token_sha256) {
     // The live token was refused. Ask GitHub at most once a minute per
@@ -259,23 +268,23 @@ export async function serveToken(
       logSignInApp(rt, { event: "github_app.rejected_checked", userId, outcome: check.kind });
       if (check.kind === "valid") {
         if (now < clientDeadlineBase(row, marginMs) - CLIENT_SAFETY_MS) {
-          return { kind: "token", token: await serveRow(rt, row, now, { verified: true }, useForSecOf(row.access_expires_at, now, marginMs)), reason: "verified" };
+          return { kind: "token", token: await serveRow(rt, row, now, marginMs, { verified: true }), reason: "verified" };
         }
-        return renew(rt, row, now, { force: true });
+        return renew(rt, row, now, renewal);
       }
-      if (check.kind === "invalid") return renew(rt, row, now, { force: true });
+      if (check.kind === "invalid") return renew(rt, row, now, { ...renewal, force: true });
     } else {
       // Another request checks (or checked) this token. Wait for its renewal
       // instead of handing back the token this client just saw refused; if
       // none comes, the check found it valid and it is served below.
-      const settled = await waitForRenewal(rt, row, REJECTED_WAIT_MS);
+      const settled = await waitForRenewal(rt, row, renewal, REJECTED_WAIT_MS);
       if (settled) return settled;
       now = Date.now();
     }
   }
 
   if (now < clientDeadlineBase(row, marginMs) - CLIENT_SAFETY_MS) {
-    return { kind: "token", token: await serveRow(rt, row, now, {}, useForSecOf(row.access_expires_at, now, marginMs)), reason: "current" };
+    return { kind: "token", token: await serveRow(rt, row, now, marginMs), reason: "current" };
   }
   // When a caller asks for a wider margin than the default 20 min (e.g. Copilot
   // SDK's 1-hour floor), refresh right away without waiting out the 20-min window.
@@ -286,17 +295,18 @@ export async function serveToken(
       now = Date.now();
     }
   }
-  return renew(rt, row, now, { force: marginMs > GITHUB_APP_TOKEN_MARGIN_MS });
+  return renew(rt, row, now, renewal);
 }
 
 /** Serve the old token for a short, safe time while GitHub is not answering, or say when to come back. */
-async function degraded(rt: GithubAppRuntime, row: GrantRow, now: number): Promise<TokenOutcome> {
+async function degraded(rt: GithubAppRuntime, row: GrantRow, now: number, options: RenewalOptions): Promise<TokenOutcome> {
   const retryAt = Math.max(row.refresh_not_before ?? now, now);
   // A client stops at `now + use - 30 s`; the next refresh is at `retryAt`.
   // Keep 15 s between the two, and 90 s before GitHub's own expiry.
-  const useMs = Math.min(retryAt - now + HOLD_AFTER_CLIENT_STOP_MS, row.access_expires_at - now - 90_000, DEGRADED_MAX_USE_MS);
-  if (useMs >= DEGRADED_MIN_USE_MS) {
-    return { kind: "token", token: await serveRow(rt, row, now, { degraded: true }, Math.floor(useMs / 1000)), reason: "degraded" };
+  const reserve = Math.max(90_000, (options.minUsableMs ?? 0) + CLIENT_SAFETY_MS);
+  const useMs = Math.min(retryAt - now + HOLD_AFTER_CLIENT_STOP_MS, row.access_expires_at - now - reserve, DEGRADED_MAX_USE_MS);
+  if (!options.force && useMs >= DEGRADED_MIN_USE_MS) {
+    return { kind: "token", token: await serveRow(rt, row, now, options.marginMs, { degraded: true, useForSec: Math.floor(useMs / 1000) }), reason: "degraded" };
   }
   return { kind: "unavailable", retryAfterSec: Math.max(1, Math.min(3600, Math.ceil((retryAt - now) / 1000))) };
 }
@@ -313,21 +323,21 @@ async function markNeedsReauth(rt: GithubAppRuntime, row: GrantRow, reason: Gith
  * Refresh the grant under the lease. `force`: GitHub says the live token is
  * no longer valid, so the deadline does not apply.
  */
-export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, options: { force: boolean }): Promise<TokenOutcome> {
+export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, options: RenewalOptions): Promise<TokenOutcome> {
   if (!row.refresh_token_sealed) {
     // A token with no expiry and no refresh token: nothing to renew.
     if (options.force) {
       await markNeedsReauth(rt, row, "revoked", now, null);
       return { kind: "needs_reauth", reason: "revoked" };
     }
-    return { kind: "token", token: await serveRow(rt, row, now), reason: "current" };
+    return { kind: "token", token: await serveRow(rt, row, now, options.marginMs), reason: "current" };
   }
   if (row.refresh_expires_at != null && row.refresh_expires_at <= now) {
     await markNeedsReauth(rt, row, "refresh_expired", now, null);
     return { kind: "needs_reauth", reason: "refresh_expired" };
   }
   if (row.refresh_not_before != null && row.refresh_not_before > now) {
-    return options.force ? { kind: "unavailable", retryAfterSec: Math.ceil((row.refresh_not_before - now) / 1000) } : degraded(rt, row, now);
+    return degraded(rt, row, now, options);
   }
 
   // A lease left in the past means the last holder died mid-refresh. If
@@ -341,7 +351,7 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
       and (lease_until is null or lease_until <= ?)
       and (refresh_not_before is null or refresh_not_before <= ?)
   `).bind(leaseId, now + LEASE_MS, row.user_id, row.generation, now, now).run();
-  if ((take.meta?.changes ?? 0) !== 1) return (await waitForRenewal(rt, row)) ?? { kind: "renewing", retryAfterSec: 2 };
+  if ((take.meta?.changes ?? 0) !== 1) return (await waitForRenewal(rt, row, options)) ?? { kind: "renewing", retryAfterSec: 2 };
 
   let refreshToken: string;
   try {
@@ -363,7 +373,7 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
     if (persisted.kind === "saved") {
       const saved = persisted.row;
       logSignInApp(rt, { event: "github_app.refreshed", userId: row.user_id, generation: saved.generation, forced: options.force });
-      return { kind: "token", token: await serveRow(rt, saved, after), reason: "refreshed" };
+      return { kind: "token", token: await serveRow(rt, saved, after, options.marginMs), reason: "refreshed" };
     }
     if (persisted.kind === "replaced") {
       // A new sign-in or a disconnect replaced the row during the refresh:
@@ -374,7 +384,7 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
       const current = await loadGrant(rt, row.user_id);
       if (!current) return { kind: "not_connected" };
       if (current.state === "needs_reauth") return { kind: "needs_reauth", reason: current.state_reason ?? "bad_refresh_token" };
-      return { kind: "token", token: await serveRow(rt, current, after), reason: "current" };
+      return { kind: "token", token: await serveRow(rt, current, after, options.marginMs), reason: "current" };
     }
     // GitHub took the refresh but D1 did not save it. The caller gets the
     // working token only while the account still holds this chain: after a
@@ -387,7 +397,7 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
     // already holds this token, and it is served, never deleted.
     if (owner && owner.access_token_sha256 === await sha256Hex(result.tokens.accessToken)) {
       logSignInApp(rt, { event: "github_app.refreshed", userId: row.user_id, generation: owner.generation, forced: options.force });
-      return { kind: "token", token: await serveRow(rt, owner, after), reason: "refreshed" };
+      return { kind: "token", token: await serveRow(rt, owner, after, options.marginMs), reason: "refreshed" };
     }
     if (!owner || owner.access_token_sha256 !== row.access_token_sha256) {
       await deleteToken(rt.config, result.tokens.accessToken);
@@ -405,7 +415,7 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
       token: {
         accessToken: result.tokens.accessToken,
         expiresAt: result.tokens.accessExpiresAt,
-        useForSec: useForSecOf(result.tokens.accessExpiresAt, after),
+        useForSec: useForSecOf(result.tokens.accessExpiresAt, after, options.marginMs),
         githubLogin: row.github_login,
         githubUserId: row.github_user_id,
         generation: row.generation + 1,
@@ -444,8 +454,7 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
   if (result.kind === "transient" && failures >= 3 && (result.status === 0 || result.status === 429 || result.status >= 500)) {
     reportOperationalFailure("github_app.refresh_service_unavailable");
   }
-  if (options.force) return { kind: "unavailable", retryAfterSec: Math.ceil(backoff / 1000) };
-  return degraded(rt, { ...row, refresh_not_before: notBefore, refresh_failures: failures }, after);
+  return degraded(rt, { ...row, refresh_not_before: notBefore, refresh_failures: failures }, after, options);
 }
 
 /**
@@ -491,19 +500,19 @@ async function persistRefresh(rt: GithubAppRuntime, row: GrantRow, leaseId: stri
  * the new generation (or a verdict) shows up. Null when nothing changed in
  * `totalMs`.
  */
-async function waitForRenewal(rt: GithubAppRuntime, row: GrantRow, totalMs: number = WAIT_TOTAL_MS): Promise<TokenOutcome | null> {
+async function waitForRenewal(rt: GithubAppRuntime, row: GrantRow, options: RenewalOptions, totalMs: number = WAIT_TOTAL_MS): Promise<TokenOutcome | null> {
   for (let waited = 0; waited < totalMs; waited += WAIT_POLL_MS) {
     await sleep(WAIT_POLL_MS);
     const now = Date.now();
     const current = await loadGrant(rt, row.user_id);
     if (!current) return { kind: "not_connected" };
     if (current.state === "needs_reauth") return { kind: "needs_reauth", reason: current.state_reason ?? "bad_refresh_token" };
-    if (current.generation !== row.generation && now < clientDeadlineBase(current) - CLIENT_SAFETY_MS) {
-      return { kind: "token", token: await serveRow(rt, current, now), reason: "refreshed" };
+    if (current.generation !== row.generation && now < clientDeadlineBase(current, options.marginMs) - CLIENT_SAFETY_MS) {
+      return { kind: "token", token: await serveRow(rt, current, now, options.marginMs), reason: "refreshed" };
     }
     // The holder failed and backed off.
     if (current.lease_id == null && current.refresh_not_before != null && current.refresh_not_before > now) {
-      return degraded(rt, current, now);
+      return degraded(rt, current, now, options);
     }
   }
   return null;

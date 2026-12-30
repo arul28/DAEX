@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { configureCopilotAccountAuth, resolveCopilotSessionAuth } from "../ai/copilotAccountAuth";
+import { readCliLaunchSignIn } from "../pty/cliSignInGate";
 import * as sdkLoader from "../ai/copilotSdkLoader";
 import { setCopilotCarriedToken } from "../providerLogins/providerLoginCopilotEnv";
 import { acquireCopilotSdkConnection, disposeAllCopilotSdkConnections } from "./copilotSdkPool";
@@ -42,6 +43,7 @@ describe("Copilot session authorization", () => {
       getBaseUrl: () => "https://account.test", getBearerToken: async () => "test",
       getMachineKey: () => "laptop", isCloud: () => isCloud, getAdeDir: () => null,
     });
+    expect(await readCliLaunchSignIn("copilot", { COPILOT_HOME: "/fixture", GH_CONFIG_DIR: "/fixture" })).toBe("signed-in");
     const githubUserId = isCloud ? 2 : 1;
     const auth = await resolveCopilotSessionAuth({ forExistingChat: false });
     expect(auth).toMatchObject({ kind: "oauth", githubUserId });
@@ -58,6 +60,44 @@ describe("Copilot session authorization", () => {
     await expect(resumed.acquireToken({ forExistingChat: false })).rejects.toMatchObject({ code: "scope_excluded" });
     const scope = { githubUserId, machineKey: "laptop", ...(isCloud ? { isCloud: true } : {}) };
     expect(requests).toEqual(["new_chat", "new_chat", "existing_chat", "new_chat"].map(purpose => ({ ...scope, purpose })));
+  });
+
+  it("accepts an eligible stored PAT at the tracked Copilot CLI gate", async () => {
+    const keys = await import("../ai/apiKeyStore");
+    vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+      provider: "copilot", credentialId: "default", label: "PAT", source: "store", createdAt: "", updatedAt: "",
+      useWhenSignedOut: true, useForCloudChats: true,
+    });
+    const readKey = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("stored-pat");
+    const env = { COPILOT_HOME: "/fixture", GH_CONFIG_DIR: "/fixture" };
+    expect(await readCliLaunchSignIn("copilot", env)).toBe("signed-in");
+    expect(readKey).toHaveBeenCalledWith("copilot", "default");
+  });
+
+  it("keeps ambient and carried tokens out of a signed-out native worker", async () => {
+    const init: CopilotSdkWorkerRequest[] = [];
+    const child = Object.assign(new EventEmitter(), {
+      connected: true, exitCode: null as number | null,
+      send(message: CopilotSdkWorkerRequest) {
+        if (message.type === "dispose") { this.exitCode = 0; return; }
+        init.push(message);
+        child.emit("message", { type: "response", ok: true, requestId: message.requestId, result: {} });
+      },
+    });
+    const start = vi.spyOn(workers, "startSdkWorker").mockReturnValue(child as never);
+    setCopilotCarriedToken({ token: "carried", hash: "fixture" });
+    const args = { cliPath: "copilot", baseDirectory: "/fixture",
+      baseEnv: { COPILOT_HOME: "/fixture", GH_CONFIG_DIR: "/fixture", GH_TOKEN: "ambient", GITHUB_TOKEN: "ambient" } };
+    const { pooled } = await acquireCopilotSdkConnection(args);
+    const explicit = await acquireCopilotSdkConnection({ ...args, githubAuth: { mode: "none" },
+      baseEnv: { ...args.baseEnv, COPILOT_GITHUB_TOKEN: "ambient", Gh_Token: "ambient" } });
+    const carried = await acquireCopilotSdkConnection({ ...args, githubAuth: { mode: "none" },
+      baseEnv: { COPILOT_HOME: "/fixture", GH_CONFIG_DIR: "/fixture" } });
+    expect(explicit.pooled).toBe(pooled);
+    expect(carried.pooled).toBe(pooled);
+    expect(start).toHaveBeenCalledOnce();
+    expect(init).toMatchObject([{ type: "init", payload: { githubAuth: { mode: "none" } } }]);
+    expect(Object.keys(start.mock.calls[0]![0].env).filter(name => /^(copilot_github|github|gh)_token$/i.test(name))).toEqual([]);
   });
 
   it("isolates custom providers from GitHub credentials on worker start, create and resume", async () => {

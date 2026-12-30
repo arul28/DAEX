@@ -60,7 +60,7 @@ import {
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../account-directory/src/whereScope";
 import {
   ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED, COPILOT_LOGIN_CARRY_RETIRED, PROXY_LOGIN_CARRY_RETIRED,
-  copilotCloudKeyScope, parseCloudSignIn,
+  copilotCloudKeyScope, isLegacyCopilotMirror, parseCloudSignIn,
   isRetiredAntigravitySignIn, isRetiredClaudeSignIn, isRetiredCodexSignIn, isRetiredCopilotSignIn, isRetiredLoginCopy, isRetiredProxySignIn,
 } from "../../desktop/src/shared/cloudSignIns";
 import { reportRelayFailure } from "./sentry";
@@ -410,7 +410,7 @@ const VAULT_ROW_COLUMNS = `
   scope_key, item_kind, item_key, ciphertext, updated_at, writer_device_id, refresh_owner, deleted, where_scope, where_at,
   case when scope_key = 'all' and item_kind = 'provider_api_key' and item_key = 'copilot'
     and deleted = 0 and where_scope is null then (
-      select json_array(legacy.ciphertext, legacy.where_scope) from account_vault_items as legacy
+      select json_array(legacy.ciphertext, legacy.where_scope, legacy.updated_at) from account_vault_items as legacy
       where legacy.user_id = account_vault_items.user_id and legacy.scope_key = 'all'
         and legacy.item_kind = 'integration' and legacy.item_key = 'cloud-key-copilot' and legacy.deleted = 0
     ) end as copilot_cloud`;
@@ -429,24 +429,29 @@ function accountNamed(value: string | null): AccountVaultRow["account"] {
 /** Old Cloud editors also mirrored the PAT into an empty, unscoped default.
  * Only an exact mirror inherits that restriction. A separately saved default
  * or an explicit computer choice keeps its own scope. */
-async function vaultRowWhere(key: CryptoKey | null, userId: string, row: VaultRowRecord): Promise<WhereScope | null> {
-  const stored = storedWhere(row.where_scope);
-  if (!row.copilot_cloud) return copilotCloudKeyScope(row.item_kind, row.item_key, stored) ?? stored;
-  const closed = { mode: "only" as const, machines: [] };
-  if (!key) return closed;
-  const [ciphertext, where] = JSON.parse(row.copilot_cloud) as [string, string | null];
+async function copilotMirror(key: CryptoKey | null, userId: string, row: VaultRowRecord) {
+  if (!row.copilot_cloud) return null;
+  if (!key) return undefined;
+  const [ciphertext, where, revision] = JSON.parse(row.copilot_cloud) as [string, string | null, string];
   const [original, primary] = await Promise.all([
     openValue(key, ciphertext, vaultItemAadV2(userId, "all", "integration", "cloud-key-copilot")),
     openValue(key, row.ciphertext, vaultItemAadV2(userId, row.scope_key, row.item_kind, row.item_key)),
   ]);
-  if (original === null || primary === null) return closed;
-  return parseCloudSignIn(original)?.token === primary
-    ? copilotCloudKeyScope("integration", "cloud-key-copilot", storedWhere(where))
-    : null;
+  // An unreadable value must be withheld, but is never proof of a match for deletion.
+  if (original === null || primary === null) return undefined;
+  if (!isLegacyCopilotMirror(parseCloudSignIn(original)?.token ?? null, primary, row.where_scope)) return null;
+  return { revision, where: copilotCloudKeyScope("integration", "cloud-key-copilot", storedWhere(where)) };
 }
 
-/** Persist the mirror's existing restriction before rotation or removal
- * erases the evidence. Never change a default edited since the comparison. */
+async function vaultRowWhere(key: CryptoKey | null, userId: string, row: VaultRowRecord): Promise<WhereScope | null> {
+  const stored = storedWhere(row.where_scope);
+  if (!row.copilot_cloud) return copilotCloudKeyScope(row.item_kind, row.item_key, stored) ?? stored;
+  const mirror = await copilotMirror(key, userId, row);
+  return mirror === undefined ? { mode: "only", machines: [] } : mirror?.where ?? null;
+}
+
+/** Persist the mirror's existing restriction before rotation erases the evidence.
+ * Never change a default edited since the comparison. */
 async function preserveCopilotMirrorScope(env: VaultEnv, userId: string, at: string): Promise<void> {
   const row = await readVaultRow(env, userId, { scope: "all", kind: "provider_api_key", key: "copilot" });
   if (!row?.copilot_cloud) return;
@@ -852,26 +857,32 @@ async function handleDelete(
   const updatedAt = new Date(clock.nowMs).toISOString();
   let deleted = false;
   if (ifRevision !== VAULT_REVISION_ABSENT) {
-    if (scope === "all" && kind === "integration" && key === "cloud-key-copilot") {
-      await preserveCopilotMirrorScope(env, userId, updatedAt);
-    }
-    const result = await env.DB.prepare(`
+    const tombstone = `
       update account_vault_items
       set deleted = 1, ciphertext = '', updated_at = ${NEXT_UPDATED_AT}, writer_device_id = ?, refresh_owner = null,
-        where_scope = null, where_at = null
-      where user_id = ? and scope_key = ? and item_kind = ? and item_key = ? and deleted = 0
-        and (updated_at ${ifRevision === null ? "<=" : "="} ? or writer_device_id = ?)
-    `).bind(
-      updatedAt,
-      updatedAt,
-      deviceId,
-      userId,
-      scope,
-      kind,
-      key,
-      ifRevision ?? threshold,
-      deviceId,
-    ).run();
+        where_scope = null, where_at = null`;
+    const eligible = `user_id = ? and scope_key = ? and item_kind = ? and item_key = ? and deleted = 0
+      and (updated_at ${ifRevision === null ? "<=" : "="} ? or writer_device_id = ?)`;
+    const match = [userId, scope, kind, key, ifRevision ?? threshold, deviceId];
+    const remove = env.DB.prepare(`${tombstone} where ${eligible}`).bind(updatedAt, updatedAt, deviceId, ...match);
+    let removeMirror: D1PreparedStatement | undefined;
+    if (scope === "all" && kind === "integration" && key === "cloud-key-copilot") {
+      const primary = await readVaultRow(env, userId, { scope, kind: "provider_api_key", key: "copilot" });
+      if (primary?.copilot_cloud) {
+        const mirror = await copilotMirror(await vaultKey(env), userId, primary);
+        if (mirror === undefined) return vaultUnavailable();
+        if (mirror) {
+          // Check both revisions and the caller's delete condition in the same
+          // transaction. A stale request must not delete a replacement PAT.
+          removeMirror = env.DB.prepare(`${tombstone}
+            where user_id = ? and scope_key = 'all' and item_kind = 'provider_api_key' and item_key = 'copilot'
+              and deleted = 0 and where_scope is null and updated_at = ?
+              and exists (select 1 from account_vault_items where ${eligible} and updated_at = ?)
+          `).bind(updatedAt, updatedAt, deviceId, userId, primary.updated_at, ...match, mirror.revision);
+        }
+      }
+    }
+    const result = removeMirror ? (await env.DB.batch([removeMirror, remove]))[1]! : await remove.run();
     deleted = (result.meta?.changes ?? 0) > 0;
   }
   const checked = ifRevision !== null || url.searchParams.has("writtenAt");

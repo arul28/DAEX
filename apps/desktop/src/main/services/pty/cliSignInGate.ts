@@ -141,9 +141,13 @@ export async function readCliLaunchSignIn(
         return process.platform === "darwin" ? "unknown" : "signed-out";
       }
       case "copilot": {
+        if (env.COPILOT_PROVIDER_BASE_URL?.trim()) return "signed-in";
         // The spawn adds the account's Copilot token on a cloud computer.
         const carried = withCopilotCarriedEnv(env);
         if (envSet(carried, ...COPILOT_TOKEN_ENV_KEYS)) return "signed-in";
+        const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
+        const auth = await resolveCopilotSessionAuth({ env, forExistingChat: false });
+        if (auth.kind !== "none") return "signed-in";
         const { readAgentCliSavedLogin } = await import("../ai/authDetector");
         if ((await readAgentCliSavedLogin("copilot", env)).signedIn) return "signed-in";
         for (const hostsFile of ghHostsFiles({ env })) {

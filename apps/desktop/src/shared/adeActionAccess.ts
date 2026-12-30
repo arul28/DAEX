@@ -1123,6 +1123,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "ai.getCursorAgentUsage",
   "ai.refreshModelsDev",
   "ai.saveAccountProviderApiKey",
+  "ai.removeApiCredential",
   "ai.setProviderApiKeyWhere", "ai.testProviderApiKey",
   "ai.antigravitySignInStart",
   "ai.antigravitySignInComplete",

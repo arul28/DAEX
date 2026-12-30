@@ -20,6 +20,30 @@ afterEach(() => {
 });
 
 describe("preload provider runtime contracts", () => {
+  it("keeps unpinned Copilot account operations local while the tab is bound remotely", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === IPC.appGetWindowSession) return { binding: remoteBinding };
+      if (channel === IPC.remoteRuntimeCallAction) return { result: { accounts: [] } };
+      return { status: "pending" };
+    });
+    const { bridge } = await mountPreloadBridge(invoke);
+    const ai = bridge.ai;
+    await ai.copilotAccountsList!({}, null);
+    await ai.copilotAccountsReuseGithub!();
+    await ai.copilotAccountsSignInStart!();
+    await ai.copilotAccountsSignInRead!({ signInId: "test" });
+    await ai.copilotAccountsSetWhere!({ githubUserId: 7, where: { mode: "only", machines: [] } });
+    await ai.copilotAccountsRemove!({ githubUserId: 7 });
+    await ai.copilotAccountsSetDefault!({ githubUserId: 7, isCloud: true }, remoteBinding);
+    expect(invoke.mock.calls.map(([channel]) => channel)).toEqual(expect.arrayContaining([
+      IPC.aiCopilotAccountsList, IPC.aiCopilotAccountsReuseGithub, IPC.aiCopilotAccountsSignInStart,
+      IPC.aiCopilotAccountsSignInRead, IPC.aiCopilotAccountsSetWhere, IPC.aiCopilotAccountsRemove, IPC.aiCopilotAccountsSetDefault,
+    ]));
+    expect(invoke.mock.calls.some(([channel]) => channel === IPC.remoteRuntimeCallAction)).toBe(false);
+    await ai.copilotAccountsList!({}, remoteBinding);
+    expect(invoke).toHaveBeenCalledWith(IPC.remoteRuntimeCallAction, expect.objectContaining({ id: remoteBinding.targetId }));
+  });
+
   it("normalizes every provider instance runtime wrapper to its IPC shape", async () => {
     const instance = { id: "codex:one", provider: "codex", label: "Work" };
     const settings = { enabled: true, accountLabel: "Work" };

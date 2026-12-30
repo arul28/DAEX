@@ -307,7 +307,7 @@ import {
 import { summarizeTerminalSession } from "../../utils/sessionSummary";
 import { isSelfHostedModelRef, openCodeCliModelRef } from "../chat/selfHostedModel";
 import { derivePreviewFromChunk, type PreviewCursorState } from "../../utils/terminalPreview";
-import { claudeConfigHome, codexConfigHome, copilotConfigHome, factoryConfigHome, grokConfigHome, kimiCodeConfigHome } from "../shared/providerConfigHomes";
+import { claudeConfigHome, codexConfigHome, copilotConfigHome, factoryConfigHome, grokConfigHome, kimiCodeConfigHome, withoutCopilotTokens } from "../shared/providerConfigHomes";
 import { checkKimiWindowsPrerequisites } from "../ai/acpExecutables";
 import {
   PINNED_CLI_PROVIDERS,
@@ -11857,8 +11857,10 @@ export function createPtyService({
         const gateProvider = tracked && !signInRelaunch && pinnedCliProvider && isTrackedAgentCliToolType(toolTypeHint)
           ? providerFromTool(toolTypeHint)
           : null;
+        const copilotCustomRoute = toolTypeHint === "copilot" && Boolean(launchEnv.COPILOT_PROVIDER_BASE_URL?.trim());
         const launchBringsOwnSignIn = Boolean(
-          runtimeLaunchPresetId
+          copilotCustomRoute
+          || runtimeLaunchPresetId
           || runtimeLaunchCredentialId
           || initialResumeMetadata?.launch?.presetId?.trim()
           || initialResumeMetadata?.launch?.credentialId?.trim()
@@ -11943,8 +11945,13 @@ export function createPtyService({
         // Only Claude CLI running as root with Full access needs the sandbox flag.
         let spawnEnv = isClaudeTrackedCliToolType(toolTypeHint) && claudeRootRuleApplies(launchEnv) && rootFullAccessAllowed()
           ? { ...launchEnv, IS_SANDBOX: "1" }
-          : toolTypeHint === "copilot" ? withCopilotCarriedEnv(launchEnv) : launchEnv;
-        if (toolTypeHint === "copilot" && !spawnEnv.COPILOT_GITHUB_TOKEN?.trim()) {
+          : launchEnv;
+        if (copilotCustomRoute) {
+          spawnEnv = withoutCopilotTokens(launchEnv);
+        } else if (toolTypeHint === "copilot") {
+          spawnEnv = withCopilotCarriedEnv(launchEnv);
+        }
+        if (toolTypeHint === "copilot" && !copilotCustomRoute && !spawnEnv.COPILOT_GITHUB_TOKEN?.trim()) {
           try {
             const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
             const copilotAuth = await resolveCopilotSessionAuth({ env: spawnEnv });

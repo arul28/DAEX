@@ -156,6 +156,8 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
     if (existing?.where) return existing.where;
     // This computer's own key: a new one replaces the account's too, on the computers that one is for.
     if (existing?.otherKeyWhere) return place.whereKey ? whereWith(existing.otherKeyWhere, place.whereKey) : existing.otherKeyWhere;
+    // A new Copilot token goes to every computer, also from a DAEX Cloud page, where `defaultWhere` only names the target.
+    if (provider === "copilot" && place.kind !== "computer") return DEFAULT_WHERE_SCOPE;
     return defaultWhere ?? (place.kind === "computer" ? null : ONLY_CLOUD);
   });
   const [picked, setPicked] = useState<WhereScope | null>(() => (
@@ -392,7 +394,7 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
             <div className="ade-pv-keysheet-auto" data-blocked={cloudChatsLocked ? "true" : undefined}>
               <CloudLogo size={14} />
               <label className="ade-sif-label" htmlFor={`${id}-cloud-chats`}>
-                {provider === "copilot" ? "Use this token for new Cloud chats" : "Use this key for new Cloud chats"}
+                {provider === "copilot" ? "Use this token for new Cloud chats when no GitHub account is available" : "Use this key for new Cloud chats"}
               </label>
               <SettingsToggle id={`${id}-cloud-chats`} checked={useForCloudChats} disabled={cloudChatsLocked !== null || busy !== null || (rejectedKey && !useForCloudChats)} onChange={setForCloudChats} />
             </div>
@@ -401,7 +403,9 @@ function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false,
                 : !reachesCloud ? "This key isn't available on Cloud."
                 : <>
                   {useForCloudChats
-                    ? `New chats you start on ${BRAND.CLOUD_NAME} use this ${provider === "copilot" ? "token" : "key"}, even when ${provider === "copilot" ? "a GitHub account" : "a subscription"} is signed in. `
+                    ? provider === "copilot"
+                      ? `New chats you start on ${BRAND.CLOUD_NAME} use your GitHub account first, and this token when no GitHub account is available. `
+                      : `New chats you start on ${BRAND.CLOUD_NAME} use this key, even when a subscription is signed in. `
                     : `Choose this ${provider === "copilot" ? "token" : "key"} for individual chats when you need it. `}
                   Existing chats, Scouts, Lead chats and automations keep their own choice.
                 </>}
@@ -457,7 +461,7 @@ export type ProviderApiKeySheetProps = {
   onClose: () => void;
   /** The computer the key is for. Left out: this computer (in DAEX Web, the connected one). */
   pin?: OpenProjectBinding | null;
-  /** The computers a new key starts with. `ONLY_CLOUD` without a pin makes DAEX Cloud the target. */
+  /** The computers a new key starts with. `ONLY_CLOUD` without a pin makes DAEX Cloud the target (a new Copilot token still starts on every computer). */
   defaultWhere?: WhereScope;
   /** The saved key as the caller last read it. The sheet reads it again and opens on what it finds. */
   existing?: AccountProviderKeySummary | null;

@@ -444,6 +444,29 @@ describe("Claude CLI launch sign-in", () => {
     expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", "codex", true)).toBe(true);
   });
 
+  it.each(["mirror", "distinct", "scoped"])("removes the legacy Cloud Copilot PAT without removing a personal key (%s)", async kind => {
+    const { store, rowId } = signInVault();
+    const path = "/cloud/sign-ins/copilot";
+    const stamp = { scope: "all", updatedAt: "2026-11-01T00:00:00.000Z" };
+    const legacy = rowId("integration", "cloud-key-copilot");
+    const primary = rowId("provider_api_key", "copilot");
+    const personal = { ...stamp, kind: "provider_api_key", key: "copilot", value: kind === "distinct" ? "personal" : "cloud-pat",
+      ...(kind === "scoped" ? { where: { mode: "everywhere", machines: [] } } : {}) };
+    store.set(legacy, { ...stamp, kind: "integration", key: "cloud-key-copilot", value: JSON.stringify({ v: 1, token: "cloud-pat" }) });
+    store.set(primary, personal);
+    const removed = await harness.send(OWNER, "DELETE", path);
+    expect(removed.status).toBe(200);
+    expect(store.has(legacy)).toBe(false);
+    if (kind === "mirror") {
+      expect(store.has(primary)).toBe(false);
+      expect(await removed.json()).toMatchObject({ signIns: expect.arrayContaining([expect.objectContaining({ id: "copilot", saved: false })]) });
+      expect((await harness.send(OWNER, "DELETE", path)).status).toBe(200);
+      expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", "copilot", true)).toBe(false);
+    } else {
+      expect(store.get(primary)).toEqual(personal);
+    }
+  });
+
   it("handles DELETE /cloud/sign-ins/codex honestly across own-shared, cloud-mirrored, and empty vault states", async () => {
     const { store, rowId } = signInVault();
     // (a) API-store-only computer-shared `openai` key returns 409 and preserves `openai`.

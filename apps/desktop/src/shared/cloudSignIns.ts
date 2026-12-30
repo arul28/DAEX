@@ -264,11 +264,17 @@ export const CLOUD_KEY_API_PROVIDER: Readonly<Record<string, string>> = {
 };
 
 /**
- * Gemini and Copilot defaults belong to the computer even when their value matches the Cloud key.
+ * New Gemini and Copilot Cloud saves always leave the computer default alone.
  * Always replace the dedicated row so removing it cannot uncover an older Cloud key.
  */
 export function cloudKeyUsesDedicatedRow(id: string): boolean {
   return id === "antigravity" || id === "copilot";
+}
+
+/** Older Cloud saves copied the PAT into an empty default without a scope.
+ * Any explicit scope means the person manages that default independently. */
+export function isLegacyCopilotMirror(held: string | null, value: unknown, where: unknown): boolean {
+  return where == null && !!held && held === value;
 }
 
 /** These two legacy slots never granted a personal computer access, even before vault scopes existed. */

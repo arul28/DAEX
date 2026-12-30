@@ -122,7 +122,7 @@ describe("Cloud boot sign-in wait contracts", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("uses Cloud Copilot OAuth unless a PAT is explicitly selected or enabled for Cloud chats", async () => {
+  it("prefers Cloud Copilot OAuth over automatic PATs and honors explicit key selection", async () => {
     const auth = await import("../../../../desktop/src/main/services/ai/copilotAccountAuth");
     const keys = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
     const row = { provider: "copilot", credentialId: "default", label: "PAT", source: "store" as const,
@@ -132,8 +132,9 @@ describe("Cloud boot sign-in wait contracts", () => {
     const env = { HOME: dir, ADE_HOME: dir, GH_CONFIG_DIR: dir, COPILOT_HOME: dir, DAEX_CLOUD_INSTANCE_ID: "cloudbox01" };
     const ready = createProviderReady(async () => [], env);
     const route = { cli: false, useStoredKey: vi.fn(), onKeyVersion: vi.fn() };
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({
-      accounts: [{ githubUserId: 7, login: "work", state: "active", availableHere: false, availableOnCloud: true }],
+    let availableOnCloud = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+      accounts: [{ githubUserId: 7, login: "work", state: "active", availableHere: false, availableOnCloud }],
     }));
     auth.configureCopilotAccountAuth({
       getBaseUrl: () => "https://account.test", getBearerToken: async () => "test",
@@ -144,6 +145,14 @@ describe("Cloud boot sign-in wait contracts", () => {
       expect(route.useStoredKey).not.toHaveBeenCalled();
       expect(key).not.toHaveBeenCalled();
       summary.mockReturnValue({ ...row, useWhenSignedOut: false, useForCloudChats: true });
+      expect(await ready("copilot", route)).toBe("ready");
+      expect(route.useStoredKey).not.toHaveBeenCalled();
+      expect(route.onKeyVersion).not.toHaveBeenCalled();
+      expect(key).not.toHaveBeenCalled();
+      expect(await ready("copilot", { ...route, credentialId: "default" })).toBe("ready");
+      expect(route.onKeyVersion).toHaveBeenCalledWith(KEY_VERSION);
+      route.onKeyVersion.mockClear();
+      availableOnCloud = false;
       expect(await ready("copilot", route)).toBe("ready");
       expect(route.useStoredKey).toHaveBeenCalledWith("default");
       expect(route.onKeyVersion).toHaveBeenCalledWith(KEY_VERSION);

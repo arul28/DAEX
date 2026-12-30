@@ -141,6 +141,24 @@ describe("provider settings pin routing", () => {
   const update = { patch: { claudeKeepChatHistory: true } };
   const claude = { provider: "claude" } as const;
 
+  it("scopes Copilot fallback reads to the pinned directory key even when its runtime is unavailable", async () => {
+    const { infra } = namespaceFixture();
+    Object.assign(infra.client, { listEnvironments: async () => [{ envId: OWN_ENV, hostDeviceId: "device-1" }] });
+    const copilotGithubRequest = vi.fn(async () => ({ status: 200, body: { accounts: [] } }));
+    const { ai } = createMiscNamespaces(infra, {
+      copilotGithubRequest,
+      getSnapshot: () => ({ machines: [{ deviceId: "device-1", machineKey: "work/one+two" }] } as never),
+    });
+    await ai.copilotAccountsList!({}, machine);
+    await ai.copilotAccountsList!({}, remotePin("cloud-saved:resting/three", OWN_PROJECT));
+    await ai.copilotAccountsList!({}, null);
+    expect(copilotGithubRequest.mock.calls).toEqual([
+      [{ method: "GET", path: "/github/copilot/accounts?machineKey=work%2Fone%2Btwo" }],
+      [{ method: "GET", path: "/github/copilot/accounts?machineKey=resting%2Fthree" }],
+      [{ method: "GET", path: "/github/copilot/accounts?isCloud=1" }],
+    ]);
+  });
+
   it.each([OWN_PROJECT, null])("reads and updates the selected computer with project %s bound", async (projectId) => {
     const { infra, call } = namespaceFixture(OWN_ENV, projectId);
     const { ai } = createMiscNamespaces(infra);

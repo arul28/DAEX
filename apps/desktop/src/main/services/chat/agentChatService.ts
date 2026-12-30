@@ -88830,7 +88830,7 @@ export function createAgentChatService(args: {
       ? { mode: "session_provider" as const, accountKey: `oauth:${copilotAuth.githubUserId}` }
       : copilotAuth.kind === "pat"
         ? { mode: "token" as const, token: copilotAuth.token }
-        : copilotAuth.kind === "custom" ? { mode: "none" as const } : { mode: "logged_in" as const };
+        : copilotAuth.kind === "local" ? { mode: "logged_in" as const } : { mode: "none" as const };
     const acquired = await acquireCopilotSdkConnection({ cliPath: executable.path, baseDirectory: home, baseEnv, githubAuth, logger });
     if (copilotAuth.kind === "oauth") {
       acquired.pooled.bridge.onGithubTokenRequest = async (chatId, _waiterId, rawReq) => {

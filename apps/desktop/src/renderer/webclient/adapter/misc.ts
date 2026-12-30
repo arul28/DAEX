@@ -95,6 +95,7 @@ import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWr
 import { codedError, parseCodedErrorMessage } from "../../../shared/codedError";
 import { UnsupportedRemoteCommandError } from "./infra/commandCaller";
 import { DEFAULT_API_CREDENTIAL_ID, isAntigravityKeyProvider, type AccountProviderKeySummary, type ApiCredentialRemoveResult, type ApiCredentialStoreArgs, type ApiCredentialSummary } from "../../../shared/types/apiCredentials";
+import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, guardPinnedMembers, resolveWebPinScope, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
 import type { ExportHistoryArgs, ExportHistoryResult, ListOperationsArgs, OperationRecord } from "../../../shared/types/git";
 import { buildHistoryExport } from "../../../shared/historyExport";
@@ -174,7 +175,7 @@ const MUSE_BINARY_STATUS_UNAVAILABLE: MuseBinaryStatus = {
 
 export function createMiscNamespaces(
   infra: AdapterInfra,
-  accountClient?: Pick<BrowserAccountClient, "copilotGithubRequest">,
+  accountClient?: Pick<BrowserAccountClient, "copilotGithubRequest" | "getSnapshot">,
 ): MiscNamespaces {
   const { client, commands, events, localState, state } = infra;
 
@@ -880,7 +881,22 @@ export function createMiscNamespaces(
           accountReachable: false,
         };
       }
-      const query = !pin ? "?isCloud=1" : "";
+      let query = "?isCloud=1";
+      if (pin) {
+        // A web target normally names a saved environment, not its directory key.
+        const status = client.getStatus();
+        const target = pin.kind === "remote" ? pin.targetId : status.selectedEnvId;
+        const savedKey = target && savedChatsMachineKey(target);
+        let deviceId = target === status.selectedEnvId ? status.hostDeviceId : null;
+        if (target && !savedKey && !deviceId) {
+          const environments = await client.listEnvironments();
+          deviceId = environments.find(entry => entry.envId === target)?.hostDeviceId ?? null;
+        }
+        const machineKey = savedKey || (deviceId && accountClient.getSnapshot().machines
+          .find(machine => machine.deviceId === deviceId)?.machineKey) || target;
+        if (!machineKey) throw codedError("Could not identify the selected computer.", "host_unavailable");
+        query = "?machineKey=" + encodeURIComponent(machineKey);
+      }
       const response = await accountClient.copilotGithubRequest({
         method: "GET",
         path: `/github/copilot/accounts${query}`,

@@ -35,7 +35,7 @@ import type {
 } from "./copilotSdkProtocol";
 import { COPILOT_PERSON_ATTRIBUTED_WAITERS, COPILOT_SDK_WAITERS, isCopilotAssistedAnswer, isCopilotPersonAnswer, type CopilotSdkWaiterType } from "./copilotSdkProtocol";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
-import { COPILOT_TOKEN_ENV_KEYS } from "../shared/providerConfigHomes";
+import { withoutCopilotTokens } from "../shared/providerConfigHomes";
 import { resolveCopilotSessionAuth } from "../ai/copilotAccountAuth";
 
 type Waiter = {
@@ -402,10 +402,11 @@ async function resolveDefaultPoolGithubAuth(baseEnv: NodeJS.ProcessEnv): Promise
       return { mode: "token", token: tok.accessToken };
     }
     if (resolved.kind === "pat") return { mode: "token", token: resolved.token };
+    if (resolved.kind === "local") return { mode: "logged_in" };
   } catch {
-    // Fall back to logged-in check so status probes report cleanly rather than throwing.
+    // A failed account lookup must not silently authorize a different GitHub identity.
   }
-  return { mode: "logged_in" };
+  return { mode: "none" };
 }
 
 /**
@@ -414,13 +415,8 @@ async function resolveDefaultPoolGithubAuth(baseEnv: NodeJS.ProcessEnv): Promise
 function copilotRuntimeInit(args: { cliPath: string; baseDirectory: string; baseEnv: NodeJS.ProcessEnv; githubAuth?: CopilotSdkGithubAuth }): CopilotSdkWorkerInit {
   const customRoute = Boolean(args.baseEnv.COPILOT_PROVIDER_BASE_URL?.trim());
   const githubAuth = customRoute ? { mode: "none" as const } : args.githubAuth;
-  const baseEnv = { ...(customRoute ? args.baseEnv : withCopilotCarriedEnv(args.baseEnv)), ...pinnedToolSelfUpdateEnv("copilot") };
-  if (customRoute) {
-    // Keep native credentials out of both the worker process and its spawned CLI.
-    for (const name of Object.keys(baseEnv)) {
-      if (COPILOT_TOKEN_ENV_KEYS.some(key => key === name.toUpperCase())) delete baseEnv[name];
-    }
-  }
+  const env = githubAuth?.mode === "none" ? withoutCopilotTokens(args.baseEnv) : withCopilotCarriedEnv(args.baseEnv);
+  const baseEnv = { ...env, ...pinnedToolSelfUpdateEnv("copilot") };
   return {
     cliPath: args.cliPath,
     baseDirectory: args.baseDirectory,

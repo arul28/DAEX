@@ -10,7 +10,7 @@ import {
   type GithubAppClientKind,
 } from "../githubApp/contract";
 import { overLimit } from "../githubApp/grants";
-import { exchangeCode, readGithubUser, type GithubTokens } from "../githubApp/oauth";
+import { deleteToken, exchangeCode, readGithubUser, type GithubTokens } from "../githubApp/oauth";
 import { confirmPage, connectedPage, failurePage, maskEmail } from "../githubApp/pages";
 import { randomBase64Url, randomHex, seal, sha256Base64Url, unseal } from "../githubApp/seal";
 import {
@@ -260,10 +260,13 @@ async function completeCallbackSave(
   tokens: GithubTokens,
   adeAccount: string | null,
 ): Promise<Response> {
-  await saveCopilotAppGrant(rt, row.user_id, user, tokens);
+  const { previousAccessToken } = await saveCopilotAppGrant(rt, row.user_id, user, tokens);
   await finishCopilotSignIn(rt.db, row, "done", "ok", { githubLogin: user.login, githubUserId: user.id });
+  if (previousAccessToken && previousAccessToken !== tokens.accessToken) {
+    await deleteToken(rt.config, previousAccessToken);
+  }
   const target = clientReturnUrl(row, "ok", { login: user.login });
-  if (target) return redirect(target);
+  if (target) return redirect(target, row.status === "confirming" ? 303 : 302);
   return connectedPage({ githubLogin: user.login, adeAccount }, null, false, "copilot");
 }
 
@@ -315,6 +318,7 @@ async function handleCallbackGet(env: CopilotGithubEnv, url: URL): Promise<Respo
   }
   const userRes = await readGithubUser(rt.config, exchanged.tokens.accessToken);
   if (!userRes.ok) {
+    await deleteToken(rt.config, exchanged.tokens.accessToken);
     await finishCopilotSignIn(rt.db, row, "failed", "error");
     const target = clientReturnUrl(row, "error");
     return target ? redirect(target) : failurePage("error");
@@ -328,13 +332,17 @@ async function handleCallbackGet(env: CopilotGithubEnv, url: URL): Promise<Respo
   const confirmSecret = randomBase64Url(24);
   const confirmHash = await sha256Hex(confirmSecret);
   const tokensSealed = await seal(rt.key, JSON.stringify(exchanged.tokens), copilotSignInTokensAad(row.id, row.user_id));
-  await rt.db.prepare(`
+  const held = await rt.db.prepare(`
     update copilot_github_sign_ins
        set status = 'confirming', github_login = ?, github_user_id = ?,
            tokens_sealed = ?, confirm_hash = ?, expires_at = ?
      where id = ? and status = 'exchanging'
   `).bind(userRes.user.login, userRes.user.id, tokensSealed, confirmHash, Date.now() + COPILOT_GITHUB_CONFIRM_TTL_MS, row.id).run();
 
+  if (held.meta.changes !== 1) {
+    await deleteToken(rt.config, exchanged.tokens.accessToken);
+    return failurePage("used");
+  }
   const returnTarget = row.client_kind === "web" && row.return_to
     ? new URL(row.return_to).origin
     : row.client_kind === "ios"
@@ -365,24 +373,32 @@ async function handleCallbackPost(request: Request, env: CopilotGithubEnv): Prom
   if (!row || row.status !== "confirming" || !row.confirm_hash || !row.tokens_sealed || !row.github_user_id || !row.github_login) {
     return failurePage("used");
   }
-  if (row.expires_at <= Date.now()) {
-    await finishCopilotSignIn(rt.db, row, "expired", null);
-    const target = clientReturnUrl(row, "expired");
-    return target ? redirect(target) : failurePage("expired");
-  }
   const hash = await sha256Hex(confirm);
   if (!constantTimeEqual(hash, row.confirm_hash)) return failurePage("used");
-  if (choice !== "connect") {
-    await finishCopilotSignIn(rt.db, row, "failed", "denied");
-    const target = clientReturnUrl(row, "denied");
-    return target ? redirect(target) : failurePage("denied");
-  }
+  // Claim once, including cancel and expiry. Only the winner may save or revoke.
+  const claim = await rt.db.prepare(`
+    update copilot_github_sign_ins set status = 'exchanging', confirm_hash = null
+    where id = ? and status = 'confirming' and confirm_hash = ?
+  `).bind(row.id, hash).run();
+  if (claim.meta.changes !== 1) return failurePage("used");
   let tokens: GithubTokens;
   try {
     tokens = JSON.parse(await unseal(rt.key, row.tokens_sealed, copilotSignInTokensAad(row.id, row.user_id))) as GithubTokens;
   } catch {
     await finishCopilotSignIn(rt.db, row, "failed", "error");
     return failurePage("error");
+  }
+  const expired = row.expires_at <= Date.now();
+  if (expired || choice !== "connect") {
+    const code = expired ? "expired" : "denied";
+    const revoked = await deleteToken(rt.config, tokens.accessToken);
+    // Keep the sealed copy for the cleanup job if GitHub is unavailable.
+    await rt.db.prepare(`
+      update copilot_github_sign_ins set status = ?, result_code = ?, tokens_sealed = ?
+      where id = ? and status = 'exchanging'
+    `).bind(expired ? "expired" : "failed", expired ? null : "denied", revoked ? null : row.tokens_sealed, row.id).run();
+    const target = clientReturnUrl(row, code);
+    return target ? redirect(target, 303) : failurePage(code);
   }
   const clerk = await readClerkUser(env, row.user_id).catch(() => null);
   const adeAccount = clerk?.email ? maskEmail(clerk.email) : null;
@@ -456,6 +472,8 @@ export async function handleCopilotGithubRequest(
           response = fail("not_found", "That Copilot GitHub account was not found.", 404);
         } else if (account && account.state !== "active") {
           response = fail("needs_reauth", "Sign in to this GitHub Copilot account again.", 409);
+        } else if (account && !account.availableOnCloud) {
+          response = fail("scope_excluded", "Enable this Copilot account on DAEX Cloud first.", 403);
         } else {
           await setCopilotCloudDefault(env.DB, userId, id);
           response = json({ ...listed, defaultCloudGithubUserId: id });
