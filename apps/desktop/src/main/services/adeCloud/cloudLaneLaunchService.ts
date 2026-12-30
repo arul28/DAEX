@@ -1310,7 +1310,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps & { conne
   const get = async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
     const record = recordFor(args);
     if (!record) return null;
-    if (record.via === "server" && (failedBeforeCloudCli(record.snapshot) || runtimes.get(args.launchId)?.cliFailureCheck?.following)) {
+    if (record.via === "server" && (failedBeforeCloudCli(record.snapshot) || runtimes.get(record.snapshot.launchId)?.cliFailureCheck?.following)) {
       // A lost recovery reply must refresh the existing launch, never submit a second start.
       await checkSavedFailure(record);
       return ownedRecord(record.snapshot.launchId) === record ? served(record) : null;

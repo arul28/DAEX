@@ -150,7 +150,8 @@ describe("a CLI handed off before the desktop sees sign-in", () => {
       await vi.advanceTimersByTimeAsync(SERVER_LAUNCH_POLL_MS);
       expect(service.list()[0]?.phase).toBe("running");
       server.now({ state: "done", cliSignInResumedAt: 10, retainedCliSignIn: undefined, sessionId: LAUNCH_ID });
-      await vi.advanceTimersByTimeAsync(SERVER_LAUNCH_POLL_MS);
+      // A manual refresh must find the same claim before the next poll.
+      await service.get({ launchId: ` ${LAUNCH_ID.toUpperCase()} ` });
       expect(service.list()[0]).toMatchObject({ phase: "completed", sessionId: LAUNCH_ID, agentStarted: true });
       expect(callChatAction).not.toHaveBeenCalled();
       expect(connect).not.toHaveBeenCalled();
