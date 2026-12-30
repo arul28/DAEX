@@ -55,27 +55,27 @@
     "file": "sent.png"
   },
   "contextSquare": {
-    "w": 526,
+    "w": 406,
     "h": 77,
     "file": "contextq.png"
   },
   "bubbleSquare": {
-    "w": 431,
+    "w": 333,
     "h": 72,
     "file": "bubbleq.png"
   },
   "replySquare": {
-    "w": 526,
-    "h": 51,
+    "w": 406,
+    "h": 77,
     "file": "replyq.png"
   },
   "buildingSquare": {
-    "w": 478,
-    "h": 26,
+    "w": 406,
+    "h": 51,
     "file": "buildingq.png"
   },
   "sentSquare": {
-    "w": 526,
+    "w": 406,
     "h": 51,
     "file": "sentq.png"
   },
@@ -89,14 +89,19 @@
     "h": 438,
     "file": "planq.png"
   },
+  "planTwoSquare": {
+    "w": 369,
+    "h": 233,
+    "file": "plan2q.png"
+  },
   "rowSquare": {
     "w": 369,
     "h": 102,
     "file": "rowq.png"
   },
   "composerSquare": {
-    "w": 477,
-    "h": 89,
+    "w": 397,
+    "h": 112,
     "file": "typeq-63.png"
   },
   "processing": {

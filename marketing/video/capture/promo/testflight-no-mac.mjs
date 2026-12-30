@@ -265,7 +265,7 @@ try {
 }
 
 // Narrower chat columns wrap the long lines, so the square cut can keep the type large.
-const narrow = await startSession({ width: 900, height: 780, scale: 2 });
+const narrow = await startSession({ width: 780, height: 780, scale: 2 });
 try {
   await narrow.open({
     route: "/work",
@@ -290,40 +290,47 @@ try {
   parts.contextSquare = { w: context[2], h: context[3], file: "contextq.png" };
   parts.bubbleSquare = { w: bubble[2], h: bubble[3], file: "bubbleq.png" };
   parts.replySquare = { w: reply[2], h: reply[3], file: "replyq.png" };
+  console.log("narrow chat", parts.contextSquare, parts.replySquare);
+} finally {
+  await narrow.close();
+}
 
-  await narrow.open({
+// A fresh session keeps the transparent cutout. A second open drops that background.
+const narrowBuild = await startSession({ width: 780, height: 780, scale: 2 });
+try {
+  await narrowBuild.open({
     route: "/work",
     params: { laneId: LANE, sessionId: SESSION, adePendingInputMode: "slow", adeApplePlanCard: "ship-ready" },
     hide: HIDE,
     film: false,
     settleMs: 800,
   });
-  await ready(narrow, "DAEX builds it for you");
-  await narrow.evaluate(`window.__adeMockEmitChatEvent(${JSON.stringify(SESSION)}, { type: "pending_input_resolved", itemId: "mock-question-blocking", resolution: "accepted", answers: { apple_plan_option: ["release-cloud"] }, turnId: "mock-question-turn" }, true)`);
-  await ready(narrow, "DAEX builds it for you");
-  await emit(narrow, {
+  await ready(narrowBuild, "DAEX builds it for you");
+  await narrowBuild.evaluate(`window.__adeMockEmitChatEvent(${JSON.stringify(SESSION)}, { type: "pending_input_resolved", itemId: "mock-question-blocking", resolution: "accepted", answers: { apple_plan_option: ["release-cloud"] }, turnId: "mock-question-turn" }, true)`);
+  await ready(narrowBuild, "DAEX builds it for you");
+  await emit(narrowBuild, {
     type: "text",
     text: "The signed release is building. Usually under 30 minutes. No Mac needed.",
     messageId: "ship-build",
     turnId: "turn-ship-2",
   });
   await wait(400);
-  await nameStory(narrow);
-  const building = await narrow.isoStill(agentFinder("The signed release is building"), path.join(out, "buildingq.png"), 4);
-  await emit(narrow, {
+  await nameStory(narrowBuild);
+  const building = await narrowBuild.isoStill(agentFinder("The signed release is building"), path.join(out, "buildingq.png"), 4);
+  await emit(narrowBuild, {
     type: "text",
     text: "Sent the build to App Store Connect. TestFlight shows it once Apple has processed it, often 5 to 30 minutes.",
     messageId: "ship-sent",
     turnId: "turn-ship-2",
   });
   await wait(400);
-  await nameStory(narrow);
-  const sent = await narrow.isoStill(agentFinder("Sent the build to App Store Connect"), path.join(out, "sentq.png"), 4);
+  await nameStory(narrowBuild);
+  const sent = await narrowBuild.isoStill(agentFinder("Sent the build to App Store Connect"), path.join(out, "sentq.png"), 4);
   parts.buildingSquare = { w: building[2], h: building[3], file: "buildingq.png" };
   parts.sentSquare = { w: sent[2], h: sent[3], file: "sentq.png" };
-  console.log("narrow", parts.replySquare, parts.buildingSquare, parts.sentSquare);
+  console.log("narrow build", parts.buildingSquare, parts.sentSquare);
 } finally {
-  await narrow.close();
+  await narrowBuild.close();
 }
 
 const squareShip = await startSession({ width: 780, height: 980, scale: 2 });
@@ -346,6 +353,16 @@ try {
   parts.planSquare = { w: plan[2], h: plan[3], file: "planq.png" };
   await squareShip.evaluate(`(() => {
     for (const row of [...document.querySelectorAll(".ade-apple-plan-row")]) {
+      const title = row.querySelector(".ade-apple-plan-row-title")?.textContent || "";
+      if (!title.includes("DAEX builds it for you") && !title.includes("Mac Studio")) row.remove();
+    }
+  })()`);
+  await wait(200);
+  await hideTips(squareShip);
+  const planTwo = await squareShip.isoStill(planFinder, path.join(out, "plan2q.png"), 12);
+  parts.planTwoSquare = { w: planTwo[2], h: planTwo[3], file: "plan2q.png" };
+  await squareShip.evaluate(`(() => {
+    for (const row of [...document.querySelectorAll(".ade-apple-plan-row")]) {
       if (row.getAttribute("data-testid") !== "apple-plan-option-release-cloud") row.remove();
     }
   })()`);
@@ -358,7 +375,7 @@ try {
   await squareShip.close();
 }
 
-const square = await startSession({ width: 860, height: 760, scale: 2 });
+const square = await startSession({ width: 780, height: 760, scale: 2 });
 try {
   await square.open({
     route: "/work",
