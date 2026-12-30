@@ -109,9 +109,9 @@ export const TestflightAd: React.FC = () => {
   const wide = L.wide;
 
   const hookCheck = fitW(wide ? PX.checklist : PX.checklistq, wide ? 1720 : 1048);
-  const hookRow = fitW(wide ? PX.row : PX.rowq, wide ? 1760 : 1048);
+  const hookRow = fitW(wide ? PX.row : PX.rowq, wide ? 1820 : 1048);
   const hookGap = wide ? 22 : 16;
-  const hookTop = wide ? 214 : 188;
+  const hookTop = wide ? 190 : 188;
 
   const typedStep = typeStep(t);
   const composerSrc = typedStep >= 60 ? PX.composerq : PX.composerqShort;
@@ -131,17 +131,28 @@ export const TestflightAd: React.FC = () => {
   const sendX = (W - sendBox.w) / 2;
   const sendY = planY + planTwo.h + (wide ? 22 : 16);
 
-  const buildRow = fitW(wide ? PX.row : PX.rowq, wide ? 1760 : 1040);
-  const buildingBox = fitW(wide ? PX.building : PX.buildingq, wide ? 1680 : 1040);
-  const sentBox = fitW(PX.sentq, wide ? 1320 : 1040);
-  const buildStack = buildRow.h + (wide ? 28 : 24) + buildingBox.h + (t >= T.sent ? 28 + sentBox.h : 0);
-  const buildTop = Math.max(wide ? 168 : 200, (H - buildStack) / 2 + (wide ? 28 : 40));
-  const buildingY = buildTop + buildRow.h + (wide ? 28 : 24);
-  const sentY = buildingY + buildingBox.h + 28;
+  const buildRow = fitW(wide ? PX.row : PX.rowq, wide ? 1760 : 1048);
+  const buildPlan = fitW(wide ? PX.plan2 : PX.plan2q, wide ? 1680 : 1040);
+  const buildingTall = fitW(PX.buildingq, wide ? 1560 : 1048);
+  const sentBox = fitW(PX.sentq, wide ? 1100 : 1040);
+  const buildGap = wide ? 26 : 18;
+  const sentGap = wide ? 20 : 24;
+  const sentOn = t >= T.sent;
+  const reflow = sentOn ? Math.min(1, spr(t - T.sent, 1.7, 0.76)) : 0;
+  const buildingH = buildingTall.h;
+  const leadH = buildPlan.h + (buildRow.h - buildPlan.h) * reflow;
+  const preStack = buildPlan.h + buildGap + buildingTall.h;
+  const postStack = buildRow.h + buildGap + buildingH + sentGap + sentBox.h;
+  const preTop = wide ? 152 : 168;
+  const postFloor = H - (wide ? 36 : 28) - postStack;
+  const postTop = Math.max(wide ? 148 : 164, Math.min((H - postStack) / 2 + (wide ? 22 : 18), postFloor));
+  const buildTop = preTop + (postTop - preTop) * reflow;
+  const buildingY = buildTop + leadH + buildGap;
+  const sentY = buildingY + buildingH + sentGap;
 
-  const ascBox = fitW(wide ? PX.asc : PX.ascq, wide ? 1720 : 1048);
+  const ascBox = fitW(wide ? PX.asc : PX.ascq, wide ? 1760 : 1048);
   const ascX = (W - ascBox.w) / 2;
-  const ascY = wide ? 196 : Math.max(188, (H - ascBox.h) / 2 + 36);
+  const ascY = wide ? 188 : Math.max(228, (H - ascBox.h) / 2 + 64);
 
   const hookIn = spr(t - 0.08, 1.7, 0.78);
   const chatIn = spr(t - T.chat - 0.18, 1.7, 0.76);
@@ -274,21 +285,33 @@ export const TestflightAd: React.FC = () => {
             />
             {showBuild ? (
               <>
-                <Shot
-                  file={wide ? "row.png" : "rowq.png"}
-                  x={(W - buildRow.w) / 2}
-                  y={buildTop + (1 - buildIn) * 24}
-                  w={buildRow.w}
-                  h={buildRow.h}
-                  opacity={buildIn}
-                />
+                {reflow > 0 ? (
+                  <Shot
+                    file={wide ? "row.png" : "rowq.png"}
+                    x={(W - buildRow.w) / 2}
+                    y={buildTop + (leadH - buildRow.h) / 2 + (1 - buildIn) * 24}
+                    w={buildRow.w}
+                    h={buildRow.h}
+                    opacity={buildIn * reflow}
+                  />
+                ) : null}
+                {reflow < 1 ? (
+                  <Shot
+                    file={wide ? "plan2.png" : "plan2q.png"}
+                    x={(W - buildPlan.w) / 2}
+                    y={buildTop + (1 - buildIn) * 24}
+                    w={buildPlan.w}
+                    h={buildPlan.h}
+                    opacity={buildIn * (1 - reflow)}
+                  />
+                ) : null}
                 {t >= T.working ? (
                   <Shot
-                    file={wide ? "building.png" : "buildingq.png"}
-                    x={(W - buildingBox.w) / 2}
+                    file="buildingq.png"
+                    x={(W - buildingTall.w) / 2}
                     y={buildingY + (1 - lineIn) * 20}
-                    w={buildingBox.w}
-                    h={buildingBox.h}
+                    w={buildingTall.w}
+                    h={buildingTall.h}
                     opacity={lineIn}
                   />
                 ) : null}
