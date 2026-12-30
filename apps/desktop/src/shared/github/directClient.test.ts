@@ -259,3 +259,242 @@ describe("diagnoseRepositoriesAccess and diagnoseRepositories", () => {
     if (!failed.ok) expect(failed.error.kind).toBe("rate_limited");
   });
 });
+
+describe("direct PR mutations and merge state", () => {
+  it.each([
+    ["listPullFiles", { op: "listPullFiles", params: { owner: "dorg", name: "widgets", number: 7 } }, ["/repos/dorg/widgets/pulls/7/files"]],
+    ["getPullMergeState", { op: "getPullMergeState", params: { owner: "dorg", name: "widgets", number: 7 } }, []],
+    ["mergePull", { op: "mergePull", params: { owner: "dorg", name: "widgets", number: 7, method: "squash", bypassRules: true } }, []],
+    ["updatePullBranch", { op: "updatePullBranch", params: { owner: "dorg", name: "widgets", number: 7, expectedHeadSha: "abcdef1" } }, []],
+    ["setPullState", { op: "setPullState", params: { owner: "dorg", name: "widgets", number: 7, state: "closed" } }, []],
+    ["createPullComment", { op: "createPullComment", params: { owner: "dorg", name: "widgets", number: 7, body: "LGTM" } }, []],
+    ["submitPullReview", { op: "submitPullReview", params: { owner: "dorg", name: "widgets", number: 7, event: "APPROVE" } }, []],
+  ])("validates %s requests", (_label, request, expectedPaths) => {
+    const built = buildGithubDirectRequest(request);
+    expect(built.ok).toBe(true);
+    if (built.ok && expectedPaths.length > 0) {
+      expect(built.steps.map((s) => s.path)).toEqual(expectedPaths);
+    }
+  });
+
+  it.each([
+    ["invalid merge method", { op: "mergePull", params: { owner: "dorg", name: "widgets", number: 7, method: "fast-forward" } }],
+    ["invalid expectedHeadSha", { op: "mergePull", params: { owner: "dorg", name: "widgets", number: 7, method: "squash", expectedHeadSha: "../bad" } }],
+    ["empty comment body", { op: "createPullComment", params: { owner: "dorg", name: "widgets", number: 7, body: "   " } }],
+    ["REQUEST_CHANGES without body", { op: "submitPullReview", params: { owner: "dorg", name: "widgets", number: 7, event: "REQUEST_CHANGES", body: "" } }],
+    ["invalid pull state", { op: "setPullState", params: { owner: "dorg", name: "widgets", number: 7, state: "merged" } }],
+  ])("rejects %s", (_label, request) => {
+    const built = buildGithubDirectRequest(request);
+    expect(built.ok ? null : built.error.kind).toBe("invalid_request");
+  });
+
+  it("mergePull falls back to GraphQL mergePullRequest on 405 ruleset block and fails over to desktop fallback token", async () => {
+    const authHeaders: string[] = [];
+    const client = createGithubDirectClient({
+      credential: {
+        getToken: async () => ({ ok: true, token: "ghu_app_token" }),
+        onRejected: async () => null,
+        scopeKey: () => "user-1",
+        getFallbackToken: async () => "ghp_desktop_fallback",
+      },
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const auth = String(new Headers(init?.headers).get("authorization"));
+        authHeaders.push(`${init?.method ?? "GET"} ${url} :: ${auth}`);
+        if (url.endsWith("/pulls/7/merge")) {
+          if (auth.includes("ghu_app_token")) {
+            return new Response(JSON.stringify({ message: "Repository rule violations found" }), {
+              status: 405,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ message: "Repository rule violations found" }), {
+            status: 405,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/graphql")) {
+          if (auth.includes("ghu_app_token")) {
+            return new Response(
+              JSON.stringify({
+                errors: [{ message: "Resource not accessible by integration" }],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: {
+                mergePullRequest: {
+                  pullRequest: { merged: true, mergeCommit: { oid: "gqlsha99" } },
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ message: "unexpected" }), { status: 500 });
+      }) as typeof fetch,
+      now: () => NOW,
+    });
+
+    const result = await client.request({
+      op: "mergePull",
+      params: {
+        owner: "dorg",
+        name: "widgets",
+        number: 7,
+        method: "squash",
+        bypassRules: true,
+        pullRequestNodeId: "PR_node7",
+      },
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.data.merged).toBe(true);
+      expect(result.data.sha).toBe("gqlsha99");
+    }
+    expect(authHeaders.some((h) => h.includes("ghp_desktop_fallback"))).toBe(true);
+    expect(authHeaders.some((h) => h.includes("/graphql"))).toBe(true);
+  });
+
+  it("never falls back to another login on non-bypass 405, never calls App onRejected on fallback 401, and skips fallback for diagnose ops", async () => {
+    const authHeaders: string[] = [];
+    let appRejectedCalls = 0;
+    let fallbackRejectedCalls = 0;
+    let fallbackToken = "ghp_stronger_admin";
+    const client = createGithubDirectClient({
+      credential: {
+        getToken: async () => ({ ok: true, token: "ghu_app_token" }),
+        onRejected: async () => {
+          appRejectedCalls += 1;
+          return "ghu_app_token";
+        },
+        onFallbackRejected: () => {
+          fallbackRejectedCalls += 1;
+        },
+        scopeKey: () => "user-1",
+        getFallbackToken: async () => fallbackToken,
+      },
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const auth = String(new Headers(init?.headers).get("authorization"));
+        authHeaders.push(`${init?.method ?? "GET"} ${url} :: ${auth}`);
+        if (url.endsWith("/pulls/7/merge")) {
+          if (auth.includes("ghp_dead_fallback")) {
+            return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401, headers: { "content-type": "application/json" } });
+          }
+          return new Response(JSON.stringify({ message: "Required status check is failing" }), { status: 405, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ message: "Not accessible" }), { status: 403, headers: { "content-type": "application/json" } });
+      }) as typeof fetch,
+      now: () => NOW,
+    });
+
+    // 1. Non-bypass merge 405 must NEVER try the fallback login.
+    const ordinary = await client.request({
+      op: "mergePull",
+      params: { owner: "dorg", name: "widgets", number: 7, method: "squash", bypassRules: false },
+    });
+    expect(ordinary.ok).toBe(false);
+    expect(authHeaders.some((h) => h.includes("ghp_stronger_admin"))).toBe(false);
+
+    // 2. Dead fallback token (401) must clear fallback cache and keep original error, never triggering App onRejected.
+    fallbackToken = "ghp_dead_fallback";
+    const bypassDeadFallback = await client.request({
+      op: "mergePull",
+      params: { owner: "dorg", name: "widgets", number: 7, method: "squash", bypassRules: true },
+    });
+    expect(bypassDeadFallback.ok).toBe(false);
+    expect(appRejectedCalls).toBe(0);
+    expect(fallbackRejectedCalls).toBe(1);
+
+    // 3. diagnoseRepository with no App token must NOT substitute fallback token.
+    const noAppClient = createGithubDirectClient({
+      credential: {
+        getToken: async () => ({ ok: false, error: { kind: "not_connected", message: "Not connected" } }),
+        onRejected: async () => null,
+        scopeKey: () => "user-1",
+        getFallbackToken: async () => "ghp_should_not_be_used",
+      },
+      fetchImpl: (async () => new Response(JSON.stringify({ message: "unexpected" }), { status: 500 })) as typeof fetch,
+      now: () => NOW,
+    });
+    const diag = await noAppClient.request({ op: "diagnoseRepository", params: { owner: "dorg", name: "widgets" } });
+    expect(diag.ok).toBe(false);
+    if (!diag.ok) expect(diag.error.kind).toBe("not_connected");
+
+    // 4. Hidden repo under a selected-repos App installation falls back to desktop token for both getPullMergeState and mergePull.
+    const selectedRepoClient = createGithubDirectClient({
+      credential: {
+        getToken: async () => ({ ok: true, token: "ghu_app_selected" }),
+        onRejected: async () => null,
+        scopeKey: () => "user-1",
+        getFallbackToken: async () => "ghp_local_gh",
+      },
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const auth = String(new Headers(init?.headers).get("authorization"));
+        if (url.includes("/user/installations")) {
+          return new Response(
+            JSON.stringify({
+              installations: [{ id: 9, account: { login: "dorg", type: "Organization" }, permissions: { contents: "write", pull_requests: "write", issues: "write" } }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/repos/dorg/widgets")) {
+          return new Response(JSON.stringify({ message: "Not Found" }), { status: 404, headers: { "content-type": "application/json" } });
+        }
+        if (url.endsWith("/graphql")) {
+          if (auth.includes("ghu_app_selected")) {
+            return new Response(
+              JSON.stringify({ data: { repository: null }, errors: [{ type: "NOT_FOUND", message: "Could not resolve to a Repository" }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: {
+                repository: {
+                  viewerPermission: "ADMIN",
+                  autoMergeAllowed: true,
+                  squashMergeAllowed: true,
+                  mergeCommitAllowed: false,
+                  rebaseMergeAllowed: false,
+                  pullRequest: {
+                    id: "PR_sel",
+                    mergeable: "MERGEABLE",
+                    mergeStateStatus: "CLEAN",
+                    reviewDecision: "APPROVED",
+                    headRefOid: "abcdef1",
+                    viewerCanMergeAsAdmin: true,
+                    mergeQueueEntry: null,
+                    autoMergeRequest: null,
+                    baseRef: null,
+                    latestOpinionatedReviews: { nodes: [] },
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/pulls/7/merge")) {
+          if (auth.includes("ghu_app_selected")) {
+            return new Response(JSON.stringify({ message: "Not Found" }), { status: 404, headers: { "content-type": "application/json" } });
+          }
+          return new Response(JSON.stringify({ merged: true, sha: "mergedsel" }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ message: "unexpected" }), { status: 500 });
+      }) as typeof fetch,
+      now: () => NOW,
+    });
+    const mergeState = await selectedRepoClient.request({ op: "getPullMergeState", params: { owner: "dorg", name: "widgets", number: 7 } });
+    expect(mergeState.ok).toBe(true);
+    if (mergeState.ok) expect(mergeState.data.allowedMergeMethods).toEqual(["squash"]);
+    const merged = await selectedRepoClient.request({ op: "mergePull", params: { owner: "dorg", name: "widgets", number: 7, method: "squash" } });
+    expect(merged.ok).toBe(true);
+    if (merged.ok) expect(merged.data.sha).toBe("mergedsel");
+  });
+});

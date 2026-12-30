@@ -947,11 +947,10 @@ export function GitHubTab({
     githubCoords: selectedIsUnmapped ? selectedGithubCoords : null,
     unmappedAffordance: selectedIsUnmapped && selectedTargetResolved ? unmappedAffordance : null,
     laneMachineChip: selectedLinkedPr ? machineIndex.boundChip : null,
-    // The lane's owner is offline: a merge from here would skip its lane
-    // bookkeeping, so merging waits for that machine.
-    mergeBlockedReason: selectedForeignLink && !selectedForeignLink.machine.online
-      ? selectedForeignLink.offlineMessage
-      : null,
+    // Merging is a GitHub API call and runs on the online repository reader
+    // even while the lane's owning machine (e.g. DAEX Cloud) is asleep/offline;
+    // that machine reconciles its lane bookkeeping when it wakes.
+    mergeBlockedReason: null,
   } : null;
 
   return (
