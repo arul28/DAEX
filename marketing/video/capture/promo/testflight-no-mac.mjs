@@ -82,6 +82,44 @@ async function hideTips(app) {
   })()`);
 }
 
+async function hideAscFooter(app) {
+  await app.evaluate(`(() => {
+    const el = [...document.querySelectorAll("article.ade-asch-app")].find((n) => n.querySelector("h3")?.textContent === "Harbor");
+    el?.querySelector(".ade-asch-app-links")?.style.setProperty("display", "none", "important");
+    if (el) {
+      el.style.setProperty("align-self", "start", "important");
+      el.style.setProperty("height", "auto", "important");
+      el.style.setProperty("min-height", "0", "important");
+    }
+    const code = el?.querySelector(".ade-asch-app-id code");
+    if (code) {
+      code.style.setProperty("white-space", "normal", "important");
+      code.style.setProperty("overflow", "visible", "important");
+      code.style.setProperty("text-overflow", "clip", "important");
+      code.style.setProperty("overflow-wrap", "normal", "important");
+      code.style.setProperty("word-break", "normal", "important");
+      const id = (code.textContent || "").trim();
+      if (id === "com.harbor.receipts" && !code.querySelector("wbr")) {
+        code.replaceChildren("com.harbor.", document.createElement("wbr"), "receipts");
+      }
+    }
+    el?.scrollIntoView({ block: "center" });
+  })()`);
+}
+
+function assertOpaque(file) {
+  const result = spawnSync(
+    "python3",
+    ["-c", `from PIL import Image
+im = Image.open(${JSON.stringify(file)}).convert("RGBA")
+opaque = sum(1 for v in im.split()[-1].getdata() if v > 20)
+print(opaque)
+raise SystemExit(0 if opaque > 1000 else 1)`],
+    { encoding: "utf8" },
+  );
+  if (result.status !== 0) throw new Error(`empty capture ${file}: ${result.stdout} ${result.stderr}`);
+}
+
 function cropAlpha(file, pad = 16) {
   const result = spawnSync(
     "python3",
@@ -216,6 +254,16 @@ try {
   parts.checklist = { w: checklist[2], h: checklist[3], file: "checklist.png" };
   parts.plan = { w: plan[2], h: plan[3], file: "plan.png" };
   parts.send = { w: send[2], h: send[3], file: "send.png" };
+  await ship.evaluate(`(() => {
+    for (const row of [...document.querySelectorAll(".ade-apple-plan-row")]) {
+      const title = row.querySelector(".ade-apple-plan-row-title")?.textContent || "";
+      if (!title.includes("DAEX builds it for you") && !title.includes("Mac Studio")) row.remove();
+    }
+  })()`);
+  await wait(200);
+  await hideTips(ship);
+  const planTwo = await ship.isoStill(planFinder, path.join(out, "plan2.png"), 12);
+  parts.planTwo = { w: planTwo[2], h: planTwo[3], file: "plan2.png" };
   await ship.evaluate(`(() => {
     for (const row of [...document.querySelectorAll(".ade-apple-plan-row")]) {
       if (row.getAttribute("data-testid") !== "apple-plan-option-release-cloud") row.remove();
@@ -455,7 +503,10 @@ try {
     set("Latest build", "just now", "Processing", "info");
   })()`);
   await wait(200);
+  await hideAscFooter(asc);
+  await wait(200);
   const processing = await asc.isoStill(ascFinder, path.join(out, "asc-processing.png"), 8);
+  await assertOpaque(path.join(out, "asc-processing.png"));
   await asc.evaluate(`(() => {
     const el = [...document.querySelectorAll("article.ade-asch-app")].find((n) => n.querySelector("h3")?.textContent === "Harbor");
     if (!el) return;
@@ -480,7 +531,10 @@ try {
     set("Latest build", "just now", "Ready", "ok");
   })()`);
   await wait(200);
+  await hideAscFooter(asc);
+  await wait(200);
   const testing = await asc.isoStill(ascFinder, path.join(out, "asc-testing.png"), 8);
+  await assertOpaque(path.join(out, "asc-testing.png"));
   parts.processing = { w: processing[2], h: processing[3], file: "asc-processing.png" };
   parts.testing = { w: testing[2], h: testing[3], file: "asc-testing.png" };
   console.log("asc", processing, testing);
@@ -528,9 +582,19 @@ try {
     set("Latest build", "just now", "Processing", "info");
   })()`);
   await wait(200);
-  await ascSquare.evaluate(`(() => { const el = [...document.querySelectorAll("article.ade-asch-app")].find((n) => n.querySelector("h3")?.textContent === "Harbor"); el?.scrollIntoView({ block: "center" }); })()`);
+  await hideAscFooter(ascSquare);
   await wait(200);
-  const processing = await ascSquare.isoStill(ascFinder, path.join(out, "asc-processingq.png"), 8);
+  let processing;
+  for (let i = 0; i < 3; i += 1) {
+    processing = await ascSquare.isoStill(ascFinder, path.join(out, "asc-processingq.png"), 2);
+    try {
+      await assertOpaque(path.join(out, "asc-processingq.png"));
+      break;
+    } catch (err) {
+      if (i === 2) throw err;
+      await wait(400);
+    }
+  }
   await ascSquare.evaluate(`(() => {
     const el = [...document.querySelectorAll("article.ade-asch-app")].find((n) => n.querySelector("h3")?.textContent === "Harbor");
     if (!el) return;
@@ -555,9 +619,19 @@ try {
     set("Latest build", "just now", "Ready", "ok");
   })()`);
   await wait(200);
-  await ascSquare.evaluate(`(() => { const el = [...document.querySelectorAll("article.ade-asch-app")].find((n) => n.querySelector("h3")?.textContent === "Harbor"); el?.scrollIntoView({ block: "center" }); })()`);
+  await hideAscFooter(ascSquare);
   await wait(200);
-  const testing = await ascSquare.isoStill(ascFinder, path.join(out, "asc-testingq.png"), 8);
+  let testing;
+  for (let i = 0; i < 3; i += 1) {
+    testing = await ascSquare.isoStill(ascFinder, path.join(out, "asc-testingq.png"), 2);
+    try {
+      await assertOpaque(path.join(out, "asc-testingq.png"));
+      break;
+    } catch (err) {
+      if (i === 2) throw err;
+      await wait(400);
+    }
+  }
   parts.processingSquare = { w: processing[2], h: processing[3], file: "asc-processingq.png" };
   parts.testingSquare = { w: testing[2], h: testing[3], file: "asc-testingq.png" };
   console.log("asc square", processing, testing);

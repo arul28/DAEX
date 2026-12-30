@@ -34,6 +34,11 @@
     "h": 37,
     "file": "send.png"
   },
+  "planTwo": {
+    "w": 609,
+    "h": 176,
+    "file": "plan2.png"
+  },
   "row": {
     "w": 609,
     "h": 73,
@@ -106,22 +111,22 @@
   },
   "processing": {
     "w": 465,
-    "h": 301,
+    "h": 200,
     "file": "asc-processing.png"
   },
   "testing": {
     "w": 465,
-    "h": 301,
+    "h": 200,
     "file": "asc-testing.png"
   },
   "processingSquare": {
     "w": 330,
-    "h": 255,
+    "h": 215,
     "file": "asc-processingq.png"
   },
   "testingSquare": {
     "w": 330,
-    "h": 255,
+    "h": 215,
     "file": "asc-testingq.png"
   }
 }
