@@ -14,6 +14,7 @@ import {
   setSentryUserResolver,
   type SentryUpdateGateReading,
 } from "./eventFilter";
+import { verifyAgentElementTarget } from "../agentObservation";
 import { codedError } from "../codedError";
 import { AdeExpectedError } from "../expectedError";
 import { runtimeActionReplyError } from "../runtimeActionReplyError";
@@ -68,6 +69,40 @@ describe("createSentryEventHooks", () => {
       message: "GET https://hooks.ade-app.dev/hooks/[id]/[token]",
       data: { authorization: "[redacted]" },
     });
+  });
+
+  it("keeps covered-click reports without sending page details to Sentry or its mirror", () => {
+    const hooks = createSentryEventHooks();
+    const mirrored: string[] = [];
+    setSentryEventMirror((event) => mirrored.push(JSON.stringify(event)));
+    const element = {
+      index: 1, tagName: "button", role: null, label: null, text: null, value: null,
+      placeholder: null, selector: null, testId: null, href: null, disabled: false,
+      frame: { x: 0, y: 0, width: 10, height: 10 }, center: { x: 5, y: 5 },
+    };
+    const blocker = 'private-role "private-label"\n(#private-selector:nth-child(2))';
+    for (const observed of [null, { element }]) {
+      let message = "";
+      try {
+        verifyAgentElementTarget(observed, element, { pointer: true, reachable: false, blocker });
+      } catch (error) {
+        message = String(error);
+      }
+      expect(message).toContain(blocker);
+      const event = errorEvent(`RPC: ${message}`, {
+        tags: { "runtime.action": "browser.click" },
+        breadcrumbs: [{ message: message.slice(0, message.indexOf("selector")) }, { message: "covered by policy" }],
+      });
+      event.exception.values[0].stacktrace = { frames: [{ filename: "app.js" }] };
+      const sent = hooks.beforeSend(event) as TestEvent;
+      expect(sent.exception.values[0].value).toMatch(/^RPC: .* is covered by \[redacted\]$/);
+      expect(sent.exception.values[0].stacktrace.frames[0].filename).toBe("app.js");
+      expect(sent.tags["runtime.action"]).toBe("browser.click");
+      expect(sent.breadcrumbs[1].message).toBe("covered by policy");
+      expect(JSON.stringify(sent)).not.toContain("private-");
+    }
+    expect(mirrored).toHaveLength(2);
+    expect(mirrored.join("")).not.toContain("private-");
   });
 
   it("redacts the media server's path token in URLs and span paths", () => {

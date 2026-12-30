@@ -103,6 +103,10 @@ export function scrubString(input: string, options?: { maxLength?: number }): st
   } else {
     output = input;
   }
+  // verifyAgentElementTarget includes the covering element's role, label and
+  // selector for local guidance. Page text can span lines or mimic the suffix,
+  // and the message may already be truncated, so discard the entire tail.
+  output = output.replace(/((?:The observed control|Matching element) is covered by )[\s\S]*/, `$1${REDACTED}`);
   for (const pattern of SECRET_PATTERNS) {
     pattern.lastIndex = 0;
     output = output.replace(pattern, (match, prefix?: string) =>
