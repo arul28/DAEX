@@ -1,15 +1,12 @@
 import React from "react";
 import { AbsoluteFill, Img, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
 import {
-  AppWindow,
   CircleIn,
   Head,
-  LiftCard,
   PromoCursor,
   PromoEnd,
   ROOT_BG,
   SceneField,
-  dimBehind,
   layoutOf,
   mix,
   pointer,
@@ -19,52 +16,74 @@ import {
 } from "../../kit";
 import { ease } from "../../kit/motion";
 import { C } from "../../kit/motion";
-import parts from "./parts.json";
 
 /** Send the iPhone app to TestFlight, with no Mac. 60 fps, 16:9 and 1:1. */
-export const TESTFLIGHT_SECONDS = 27.2;
+export const TESTFLIGHT_SECONDS = 27.3;
 
 const T = {
   hook: 0.02,
   chat: 3.35,
   type: 3.85,
-  typed: 5.55,
-  card: 8.55,
-  lift: 9.05,
-  click: 12.15,
-  build: 14.85,
-  sent: 17.15,
-  land: 20.35,
+  typed: 5.7,
+  reply: 6.15,
+  ship: 8.7,
+  click: 11.55,
+  build: 13.35,
+  working: 15.15,
+  sent: 17.55,
+  land: 20.15,
   end: 24.55,
 };
 
-const CHAT = { x: 740, y: 1280, w: 2100, h: 500 };
-const MSG = { x: 700, y: 176, w: 2160, h: 500 };
-const SRC = { w: 2880, h: 1800 };
 const TYPE_AT = [4, 8, 12, 16, 18, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 63];
 
-const Crop: React.FC<{ file: string; view: { w: number; h: number }; crop?: typeof CHAT }> = ({ file, view, crop = CHAT }) => {
-  const s = view.w / crop.w;
-  return (
-    <Img
-      src={staticFile(`promo/testflight-no-mac/${file}`)}
-      style={{
-        position: "absolute",
-        left: -crop.x * s,
-        top: -crop.y * s,
-        width: SRC.w * s,
-        height: SRC.h * s,
-        display: "block",
-      }}
-    />
-  );
+const PNG = {
+  row: { w: 1275, h: 203 },
+  composer: { w: 1603, h: 187 },
+  composerSquare: { w: 963, h: 187 },
+  bubble: { w: 958, h: 116 },
+  reply: { w: 1068, h: 119 },
+  send: { w: 351, h: 115 },
+  receipt: { w: 442, h: 42 },
+  building: { w: 979, h: 75 },
+  sent: { w: 1076, h: 127 },
+  asc: { w: 963, h: 634 },
 };
 
-const typeFile = (t: number) => {
+const typeFile = (t: number, wide: boolean) => {
   const p = tw(t, T.type, T.typed, ease.inOut);
   const n = Math.round(p * 63);
   const at = TYPE_AT.reduce((best, v) => (Math.abs(v - n) < Math.abs(best - n) ? v : best), TYPE_AT[0]);
-  return `type-${at}.png`;
+  return `${wide ? "type" : "typeq"}-${at}.png`;
+};
+
+const Shot: React.FC<{ file: string; x: number; y: number; w: number; h: number; opacity?: number; radius?: number }> = ({
+  file,
+  x,
+  y,
+  w,
+  h,
+  opacity = 1,
+  radius = 0,
+}) => (
+  <Img
+    src={staticFile(`promo/testflight-no-mac/${file}`)}
+    style={{
+      position: "absolute",
+      left: x,
+      top: y,
+      width: w,
+      height: h,
+      opacity,
+      borderRadius: radius,
+      display: "block",
+    }}
+  />
+);
+
+const fit = (src: { w: number; h: number }, maxW: number, maxH: number) => {
+  const s = Math.min(maxW / src.w, maxH / src.h);
+  return { w: src.w * s, h: src.h * s };
 };
 
 export const TestflightAd: React.FC = () => {
@@ -75,87 +94,86 @@ export const TestflightAd: React.FC = () => {
   const t = frame / fps;
   const L = layoutOf(W, H);
   const wide = L.wide;
-  const typing = t < T.typed;
-  const crop = typing ? CHAT : MSG;
-  const winW = wide ? (typing ? 1280 : 1460) : 1000;
-  const win = { w: winW, h: Math.round(winW * (crop.h / crop.w)), x: Math.round((W - winW) / 2), y: typing ? (wide ? 430 : 470) : wide ? 300 : 340 };
+  const margin = wide ? 120 : 64;
+  const maxW = W - margin * 2;
 
-  const cardPad = 10;
-  const card = {
-    x: parts.card.x - cardPad,
-    y: parts.card.y - cardPad,
-    w: parts.card.w + cardPad * 2,
-    h: parts.card.h + cardPad * 2,
-    r: 22,
-  };
-  const fit = Math.min(wide ? 1.18 : 0.92, (W * 0.9) / card.w, (H * 0.72) / card.h);
-  const dest = { x: W / 2, y: L.mid + (wide ? 28 : 36), s: fit };
-  const shipWin = wide
-    ? { w: 1040, h: 708, x: Math.round((W - 1040) / 2), y: 210 }
-    : { w: 760, h: 517, x: Math.round((W - 760) / 2), y: 300 };
-  const origin = { x: shipWin.x, y: shipWin.y, s: shipWin.w / 1440 };
-  const lifted = t >= T.lift && t < T.build;
-  const dim = dimBehind(t, T.lift, T.build - 0.2);
+  const rowBox = fit(PNG.row, wide ? 1560 : 960, wide ? 260 : 180);
+  const rowX = (W - rowBox.w) / 2;
+  const hookRowY = wide ? 640 : 700;
+  const shipRowY = wide ? 390 : 430;
 
-  const sendLocal = {
-    x: parts.send.cx - card.x,
-    y: parts.send.cy - card.y,
-  };
-  const sendStage = {
-    x: dest.x - (card.w * dest.s) / 2 + sendLocal.x * dest.s,
-    y: dest.y - (card.h * dest.s) / 2 + sendLocal.y * dest.s,
-  };
+  const composerBox = fit(wide ? PNG.composer : PNG.composerSquare, wide ? 1640 : 1000, wide ? 240 : 280);
+  const composerX = (W - composerBox.w) / 2;
+  const composerY = wide ? 500 : 520;
+
+  const bubbleBox = fit(PNG.bubble, wide ? 1180 : 900, 180);
+  const replyBox = fit(PNG.reply, wide ? 1560 : 1000, 220);
+  const bubbleX = W - margin - bubbleBox.w;
+  const replyX = (W - replyBox.w) / 2;
+  const bubbleY = wide ? 400 : 430;
+  const replyY = bubbleY + bubbleBox.h + (wide ? 36 : 28);
+
+  const sendBox = fit(PNG.send, wide ? 460 : 400, 140);
+  const sendX = (W - sendBox.w) / 2;
+  const sendY = shipRowY + rowBox.h + (wide ? 48 : 40);
+
+  const receiptBox = fit(PNG.receipt, wide ? 1180 : 920, 160);
+  const receiptX = (W - receiptBox.w) / 2;
+  const receiptY = wide ? 500 : 520;
+
+  const buildingBox = fit(PNG.building, wide ? 1500 : 940, 140);
+  const sentBox = fit(PNG.sent, wide ? 1560 : 940, 220);
+  const lineY = wide ? 500 : 520;
+
+  const ascBox = fit(PNG.asc, wide ? 1240 : 1000, wide ? 820 : 760);
+  const ascX = (W - ascBox.w) / 2;
+  const ascY = wide ? 200 : 250;
+
+  const rowIn = spr(t - 0.08, 1.7, 0.78);
+  const composerIn = spr(t - T.chat - 0.2, 1.7, 0.76);
+  const replyIn = spr(t - T.reply, 1.7, 0.76);
+  const shipIn = spr(t - T.ship - 0.16, 1.7, 0.76);
+  const receiptIn = spr(t - T.build - 0.18, 1.7, 0.76);
+  const lineIn = spr(t - T.working - 0.12, 1.7, 0.76);
+  const landIn = spr(t - T.land - 0.16, 1.8, 0.74);
+
   const cur = pointer(t, [
-    { t: 0, at: { x: W * 0.78, y: H - 36 } },
-    { t: T.click - 0.55, at: { x: sendStage.x + 18, y: sendStage.y + 8 }, dur: 0.62 },
+    { t: 0, at: { x: W * 0.72, y: H - 80 } },
+    { t: T.click - 0.5, at: { x: sendX + sendBox.w * 0.62, y: sendY + sendBox.h * 0.55 }, dur: 0.58 },
   ]);
-  const showPtr = t > T.lift + 0.45 && t < T.build - 0.15;
+  const showPtr = t > T.ship + 0.7 && t < T.build - 0.12;
   const click = t >= T.click ? ((t - T.click) * 60) / 1.9 : null;
 
-  const cardIn = spr(t - 0.04, 1.7, 0.78);
-  const hookCardW = Math.min(W - (wide ? 280 : 88), card.w * (wide ? 1.05 : 0.9));
-  const hookCardH = hookCardW * (card.h / card.w);
-
-  const landW = Math.min(W * (wide ? 0.52 : 0.88), wide ? 860 : 900);
-  const landH = landW * (parts.testing.h / parts.testing.w);
-  const landIn = spr(t - T.land - 0.18, 1.8, 0.74);
-
-  const chatFile = t < T.typed ? typeFile(t) : t < T.sent ? (t < T.build ? "chat.png" : "chat-building.png") : "chat-sent.png";
-  const showChat = t >= T.chat && t < T.card + 0.85;
-  const showBuild = t >= T.build && t < T.land + 0.8;
+  const showType = t >= T.chat && t < T.reply;
+  const showReply = t >= T.reply && t < T.ship + 0.7;
+  const showShip = t >= T.ship && t < T.build + 0.35;
+  const showReceipt = t >= T.build && t < T.working;
+  const showLine = t >= T.working && t < T.land + 0.7;
 
   return (
     <AbsoluteFill style={{ background: ROOT_BG, WebkitFontSmoothing: "antialiased" }}>
       <SceneField name="violet" />
 
-      {t < T.chat + 0.8 ? (
+      {t < T.chat + 0.75 ? (
         <>
           <Head
             t={t}
             cx={W / 2}
-            cy={wide ? 98 : 108}
-            size={wide ? 78 : 64}
-            lines={wide ? ["Send your iPhone app to TestFlight"] : ["Send your iPhone app", "to TestFlight"]}
+            cy={wide ? 150 : 168}
+            size={wide ? 68 : 54}
+            lines={wide ? ["Send your iPhone app to TestFlight.", "No Mac needed"] : ["Send your iPhone app", "to TestFlight.", "No Mac needed"]}
             inAt={T.hook}
             outAt={T.chat - 0.08}
             dot="#fff"
           />
-          <div
-            style={{
-              position: "absolute",
-              left: W / 2 - hookCardW / 2,
-              top: (wide ? 560 : 620) - hookCardH / 2,
-              width: hookCardW,
-              height: hookCardH,
-              transform: `translateY(${(1 - cardIn) * 80}px) scale(${mix(0.86, 1, cardIn)})`,
-              opacity: cardIn,
-              borderRadius: 28,
-              overflow: "hidden",
-              boxShadow: "0 40px 90px -28px rgba(8,2,40,0.75)",
-            }}
-          >
-            <Img src={staticFile("promo/testflight-no-mac/card.png")} style={{ width: "100%", height: "100%", display: "block" }} />
-          </div>
+          <Shot
+            file="row.png"
+            x={rowX}
+            y={hookRowY - rowBox.h / 2 + (1 - rowIn) * 70}
+            w={rowBox.w}
+            h={rowBox.h}
+            opacity={rowIn}
+          />
         </>
       ) : null}
 
@@ -164,34 +182,47 @@ export const TestflightAd: React.FC = () => {
         <Head
           t={t}
           cx={W / 2}
-          cy={wide ? 92 : 100}
-          size={wide ? 78 : 62}
-          lines={wide ? ["The receipt screen is ready"] : ["The receipt screen", "is ready"]}
+          cy={wide ? 120 : 128}
+          size={wide ? 72 : 56}
+          lines={wide ? ["Ask once. DAEX builds the iPhone app"] : ["Ask once.", "DAEX builds the iPhone app"]}
           inAt={T.chat + 0.16}
-          outAt={T.card - 0.1}
+          outAt={T.ship - 0.1}
           dot="#fff"
         />
-        {showChat ? (
-          <AppWindow view={win}>
-            <Crop file={chatFile} view={win} crop={crop} />
-          </AppWindow>
+        {showType ? (
+          <Shot
+            file={t < T.typed ? typeFile(t, wide) : wide ? "type-63.png" : "typeq-63.png"}
+            x={composerX}
+            y={composerY + (1 - composerIn) * 40}
+            w={composerBox.w}
+            h={composerBox.h}
+            opacity={composerIn}
+            radius={26}
+          />
+        ) : null}
+        {showReply ? (
+          <>
+            <Shot file="bubble.png" x={bubbleX} y={bubbleY + (1 - replyIn) * 28} w={bubbleBox.w} h={bubbleBox.h} opacity={replyIn} radius={24} />
+            <Shot file="reply.png" x={replyX} y={replyY + (1 - replyIn) * 28} w={replyBox.w} h={replyBox.h} opacity={replyIn} />
+          </>
         ) : null}
 
-        <CircleIn t={t} start={T.card} dur={0.78} at={{ x: W / 2, y: L.mid }} w={W} h={H} lead={C.lilac} mask>
+        <CircleIn t={t} start={T.ship} dur={0.78} at={{ x: W / 2, y: L.mid }} w={W} h={H} lead={C.lilac} mask>
           <SceneField name="pink" />
-          <Head t={t} cx={W / 2} cy={wide ? 92 : 100} size={wide ? 92 : 74} lines={["No Mac needed"]} inAt={T.card + 0.14} outAt={T.build - 0.1} dot="#fff" />
-          {t < T.build + 0.4 ? (
+          <Head
+            t={t}
+            cx={W / 2}
+            cy={wide ? 120 : 128}
+            size={wide ? 78 : 60}
+            lines={wide ? ["DAEX builds it for you. No Mac needed"] : ["DAEX builds it for you.", "No Mac needed"]}
+            inAt={T.ship + 0.14}
+            outAt={T.build - 0.1}
+            dot="#fff"
+          />
+          {showShip ? (
             <>
-              <div style={{ opacity: 1 - dim * 0.85 }}>
-                <AppWindow view={shipWin}>
-                  <Img src={staticFile("promo/testflight-no-mac/ship-window.png")} style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "62% 42%" }} />
-                </AppWindow>
-              </div>
-              {lifted || t >= T.lift ? (
-                <LiftCard t={t} from={T.lift} back={T.build - 0.15} origin={origin} card={card} dest={dest}>
-                  <Img src={staticFile("promo/testflight-no-mac/card.png")} style={{ width: "100%", height: "100%", display: "block" }} />
-                </LiftCard>
-              ) : null}
+              <Shot file="row.png" x={rowX} y={shipRowY + (1 - shipIn) * 36} w={rowBox.w} h={rowBox.h} opacity={shipIn} />
+              <Shot file="send.png" x={sendX} y={sendY + (1 - shipIn) * 36} w={sendBox.w} h={sendBox.h} opacity={shipIn} />
               {showPtr ? <PromoCursor x={cur.x} y={cur.y} clickAge={click} /> : null}
             </>
           ) : null}
@@ -201,40 +232,59 @@ export const TestflightAd: React.FC = () => {
             <Head
               t={t}
               cx={W / 2}
-              cy={wide ? 92 : 100}
-              size={wide ? 78 : 62}
-              lines={wide ? ["DAEX builds it for you"] : ["DAEX builds it", "for you"]}
+              cy={wide ? 120 : 128}
+              size={wide ? 72 : 56}
+              lines={wide ? ["The signed build starts. No Mac needed"] : ["The signed build starts.", "No Mac needed"]}
               inAt={T.build + 0.14}
               outAt={T.land - 0.1}
               dot="#fff"
             />
-            {showBuild ? (
-              <AppWindow view={win}>
-                <Crop file={t < T.sent ? "chat-building.png" : "chat-sent.png"} view={win} crop={MSG} />
-              </AppWindow>
+            {showReceipt ? (
+              <div
+                style={{
+                  position: "absolute",
+                  left: receiptX - 36,
+                  top: receiptY - 28,
+                  width: receiptBox.w + 72,
+                  height: receiptBox.h + 56,
+                  borderRadius: 28,
+                  background: "rgba(12,10,16,0.92)",
+                  boxShadow: "0 30px 70px -28px rgba(40,12,0,0.65)",
+                  opacity: receiptIn,
+                  transform: `translateY(${(1 - receiptIn) * 30}px) scale(${mix(0.94, 1, receiptIn)})`,
+                }}
+              >
+                <Img
+                  src={staticFile("promo/testflight-no-mac/receipt-chip.png")}
+                  style={{ position: "absolute", left: 36, top: 28, width: receiptBox.w, height: receiptBox.h, display: "block" }}
+                />
+              </div>
+            ) : null}
+            {showLine ? (
+              <Shot
+                file={t < T.sent ? "building.png" : "sent.png"}
+                x={(W - (t < T.sent ? buildingBox.w : sentBox.w)) / 2}
+                y={lineY + (1 - lineIn) * 28}
+                w={t < T.sent ? buildingBox.w : sentBox.w}
+                h={t < T.sent ? buildingBox.h : sentBox.h}
+                opacity={lineIn}
+              />
             ) : null}
 
             <CircleIn t={t} start={T.land} dur={0.78} at={{ x: W / 2, y: L.mid }} w={W} h={H} lead={C.lilac} mask>
               <SceneField name="green" />
-              <Head t={t} cx={W / 2} cy={wide ? 92 : 100} size={wide ? 84 : 66} lines={["Apple checks the build"]} inAt={T.land + 0.14} outAt={T.land + 1.55} dot="#fff" />
-              <Head t={t} cx={W / 2} cy={wide ? 92 : 100} size={wide ? 84 : 66} lines={["It lands in TestFlight"]} inAt={T.land + 1.72} outAt={T.end - 0.08} dot="#fff" />
-              {t >= T.land && t < T.end + 0.5 ? (
-                <div
-                  style={{
-                    position: "absolute",
-                    left: W / 2 - landW / 2,
-                    top: L.mid - landH / 2 + 16,
-                    width: landW,
-                    height: landH,
-                    transform: `translateY(${(1 - landIn) * 46}px) scale(${mix(0.9, 1, landIn)})`,
-                    opacity: landIn,
-                    borderRadius: 28,
-                    overflow: "hidden",
-                    boxShadow: "0 40px 90px -24px rgba(2,40,24,0.7)",
-                  }}
-                >
-                  <Img src={staticFile(`promo/testflight-no-mac/${t < T.land + 1.7 ? "asc-processing.png" : "asc-testing.png"}`)} style={{ width: "100%", height: "100%", display: "block" }} />
-                </div>
+              <Head t={t} cx={W / 2} cy={wide ? 108 : 112} size={wide ? 72 : 56} lines={["Apple checks the build"]} inAt={T.land + 0.14} outAt={T.land + 1.55} dot="#fff" />
+              <Head t={t} cx={W / 2} cy={wide ? 108 : 112} size={wide ? 72 : 56} lines={["It lands in TestFlight"]} inAt={T.land + 1.72} outAt={T.end - 0.08} dot="#fff" />
+              {t >= T.land && t < T.end + 0.45 ? (
+                <Shot
+                  file={t < T.land + 1.7 ? "asc-processing.png" : "asc-testing.png"}
+                  x={ascX}
+                  y={ascY + (1 - landIn) * 40}
+                  w={ascBox.w}
+                  h={ascBox.h}
+                  opacity={landIn}
+                  radius={28}
+                />
               ) : null}
             </CircleIn>
           </CircleIn>

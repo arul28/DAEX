@@ -1,42 +1,55 @@
 {
-  "chat": {
-    "w": 1440,
-    "h": 900,
-    "file": "chat.png"
+  "composer": {
+    "w": 797,
+    "h": 89,
+    "file": "type-63.png"
   },
-  "card": {
-    "x": 395,
-    "y": 274,
-    "w": 980,
-    "h": 683,
-    "file": "card.png"
+  "bubble": {
+    "w": 467,
+    "h": 46,
+    "file": "bubble.png"
   },
-  "send": {
-    "x": 565.453125,
-    "y": 905.328125,
-    "w": 155.28125,
-    "h": 37.390625,
-    "cx": 643.09375,
-    "cy": 924.0234375
+  "reply": {
+    "w": 526,
+    "h": 51,
+    "file": "reply.png"
   },
   "row": {
-    "x": 566.453125,
-    "y": 598.015625,
-    "w": 792.1875,
-    "h": 71.453125,
-    "cx": 962.546875,
-    "cy": 633.7421875
+    "w": 609,
+    "h": 73,
+    "file": "row.png"
+  },
+  "send": {
+    "w": 155,
+    "h": 37,
+    "file": "send.png"
+  },
+  "receipt": {
+    "w": 805,
+    "h": 37,
+    "file": "receipt-chip.png"
+  },
+  "building": {
+    "w": 478,
+    "h": 26,
+    "file": "building.png"
+  },
+  "sent": {
+    "w": 526,
+    "h": 51,
+    "file": "sent.png"
+  },
+  "composerSquare": {
+    "w": 477,
+    "h": 89,
+    "file": "typeq-63.png"
   },
   "processing": {
-    "x": 412,
-    "y": 515,
     "w": 465,
     "h": 301,
     "file": "asc-processing.png"
   },
   "testing": {
-    "x": 893,
-    "y": 515,
     "w": 465,
     "h": 301,
     "file": "asc-testing.png"
