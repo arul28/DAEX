@@ -378,8 +378,12 @@ function SingleLaneDeleteTargets({
         ? row.choices.githubBranch.fixed == null && (isCloud ? branch.existsRemote !== false : branch.existsRemote === true)
         : branch.existsRemote === true);
     const remoteChecked = remoteAvailable && isBranchSelected(row, plan, branch, "remote");
-    const prWarning = branch.isLaneBranch && openPrs.length > 0
-      ? (openPrs.length === 1 ? `Closes PR #${openPrs[0]!.githubPrNumber}` : `Closes ${openPrs.length} open PRs`)
+    const branchPrs = openPrs.filter((pr) => {
+      const head = branchName(pr.headBranch);
+      return head ? head === branch.name : (branch.isLaneBranch && !branchName(target.branchRef));
+    });
+    const prWarning = branchPrs.length > 0
+      ? (branchPrs.length === 1 ? `Closes PR #${branchPrs[0]!.githubPrNumber}` : `Closes ${branchPrs.length} open PRs`)
       : null;
 
     return (
@@ -567,8 +571,12 @@ function SingleLaneDeleteTargets({
                   ? row.choices.githubBranch.fixed == null && (isCloud ? branch.existsRemote !== false : branch.existsRemote === true)
                   : branch.existsRemote === true);
               const remoteChecked = remoteAvailable && isBranchSelected(row, plan, branch, "remote");
-              const prWarning = branch.isLaneBranch && openPrs.length > 0
-                ? (openPrs.length === 1 ? `Closes PR #${openPrs[0]!.githubPrNumber}` : `Closes ${openPrs.length} open PRs`)
+              const branchPrs = openPrs.filter((pr) => {
+                const head = branchName(pr.headBranch);
+                return head ? head === branch.name : (branch.isLaneBranch && !branchName(target.branchRef));
+              });
+              const prWarning = branchPrs.length > 0
+                ? (branchPrs.length === 1 ? `Closes PR #${branchPrs[0]!.githubPrNumber}` : `Closes ${branchPrs.length} open PRs`)
                 : null;
               const anyChecked = localChecked || remoteChecked;
 
@@ -1569,7 +1577,7 @@ export function LaneDeleteForm({
   const batchAll = selectableBatch.length > 0 && batchSelectedCount === selectableBatch.length;
   const batchMixed = batchSelectedCount > 0 && !batchAll;
 
-  const sharedCloudKeepEligible = pickedCloudLanes.filter((row) => !row.own && row.choices.keepChats.fixed == null);
+  const sharedCloudKeepEligible = pickedCloudLanes.filter((row) => !row.ownKeepChats && row.choices.keepChats.fixed == null);
 
   return (
     <div className="lane-del" data-delete-lead={lead ? "true" : undefined}>
@@ -1856,9 +1864,11 @@ export function summarizeBulkRemoteBranches(plan: LaneDeletePlan): BulkRemoteSum
         selected.push(entry);
       }
       hostKinds.add(rowRemoteHostKind(row));
-      const matchingPrs = row.openPrs.filter((pr) => (
-        branch.isLaneBranch || branchName(pr.headBranch) === branch.name
-      ));
+      const primaryName = branchName(row.target.branchRef);
+      const matchingPrs = row.openPrs.filter((pr) => {
+        const head = branchName(pr.headBranch);
+        return head ? head === branch.name : (branch.isLaneBranch && !primaryName);
+      });
       for (const pr of matchingPrs) {
         eligiblePrSet.add(pr.githubPrNumber);
         if (isSelected) selectedPrSet.add(pr.githubPrNumber);
@@ -1930,11 +1940,12 @@ export function LaneDeleteBulkRemoteBar({
       }
     }
     if (!next) {
-      // Clear any stale remote selections left on unticked rows so re-ticking them
-      // after turning the bulk control off does not unexpectedly delete remote branches.
+      // Clear any stale remote selections left on unticked rows (including rows whose
+      // risk check is currently pending, where effective `githubBranch.on` reads false)
+      // so re-ticking them later does not unexpectedly delete remote branches.
       for (const row of plan.rows) {
         if (row.ticked || row.target.leadDetails?.done) continue;
-        if (row.choices.githubBranch.on) {
+        if (row.choices.githubBranch.on || row.own) {
           plan.setChoice("githubBranch", false, row.target.key);
         }
         const extra = plan.extraBranches[row.target.key]?.remote;
