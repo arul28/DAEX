@@ -22,6 +22,7 @@ import type { TerminalToolType } from "../../../shared/types";
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
 import { resolveCodexExecutable } from "../ai/codexExecutable";
 import { resolveAcpExecutable } from "../ai/acpExecutables";
+import { resolvePinnedCursorAgentCli } from "../ai/pinnedProviderTools";
 import { resolveDroidExecutable } from "../ai/droidExecutable";
 import { resolvePiInstallation } from "../ai/piInstallation";
 import { ensureMuseBinary, museBinaryBlocker, resolveMuseExecutable } from "../ai/museExecutable";
@@ -135,13 +136,14 @@ const PROVIDER_CLIS: Readonly<Record<PinnedCliProvider, ProviderCliSpec>> = {
     resolve: () => acpCli("copilot", terminalSpec("copilot").selfUpdateTool),
   },
   cursor: {
-    // Local Cursor terminals run the unified Grok Build CLI. Cloud chats stay on the SDK.
-    label: terminalSpec("grok").label,
-    binaries: terminalSpec("grok").binaries,
-    tools: terminalSpec("grok").tools,
+    // New local Cursor CLI terminals spawn Grok. An old `cursor-agent` row still
+    // resumes on ADE's pinned Cursor CLI, never on `grok -r`.
+    label: terminalSpec("cursor").label,
+    binaries: terminalSpec("cursor").binaries,
+    tools: terminalSpec("cursor").tools,
     resolve: () => {
-      const grok = acpCli("grok", terminalSpec("grok").selfUpdateTool, [...(terminalSpec("grok").selfUpdateArgs ?? [])]);
-      return grok ? { ...grok, provider: "cursor" } : null;
+      const pinned = resolvePinnedCursorAgentCli();
+      return pinned ? { provider: "cursor", command: pinned.command, leadingArgs: pinned.leadingArgs, env: pinned.env } : null;
     },
   },
   droid: {

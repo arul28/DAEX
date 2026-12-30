@@ -54,7 +54,7 @@ export const PINNED_PROVIDER_TOOLS: Readonly<Record<string, PinnedProviderToolSp
   codex: { tool: "codex", label: "Codex", terminal: { label: "Codex", binaries: ["codex"], tools: [{ tool: "codex", label: "Codex" }], selfUpdateTool: "codex" } },
   opencode: { tool: "opencode", label: "OpenCode", terminal: { label: "OpenCode", binaries: ["opencode"], tools: [{ tool: "opencode", label: "OpenCode" }], selfUpdateTool: "opencode" } },
   copilot: { tool: "copilot", label: "the Copilot runtime", terminal: { label: "the Copilot CLI", binaries: ["copilot"], tools: [{ tool: "copilot-cli", label: "the Copilot CLI" }], selfUpdateTool: "copilot-cli" } },
-  cursor: { tool: "grok", label: "Grok Build", terminal: { label: "Grok Build", binaries: ["grok"], tools: [{ tool: "grok", label: "Grok Build" }], selfUpdateTool: "grok", selfUpdateArgs: ["--no-auto-update"] } },
+  cursor: { tool: "cursor-cli", label: "the Cursor CLI", terminal: { label: "the Cursor CLI", binaries: ["cursor-agent", "agent"], tools: [{ tool: "cursor-cli", label: "the Cursor CLI" }], selfUpdateTool: "cursor-cli" } },
   droid: { tool: "droid", label: "Droid", terminal: { label: "Droid", binaries: ["droid"], tools: [{ tool: "droid", label: "Droid" }], selfUpdateTool: "droid" } },
   pi: { tool: "pi", label: "Pi", terminal: { label: "Pi", binaries: ["pi"], tools: [{ tool: "pi", label: "Pi" }, { tool: "node", label: "the Node.js runtime Pi runs on" }], selfUpdateTool: "pi" } },
   qwen: { tool: "qwen", label: "Qwen Code", terminal: { label: "Qwen Code", binaries: ["qwen"], tools: [{ tool: "qwen", label: "Qwen Code" }], selfUpdateTool: "qwen" } },

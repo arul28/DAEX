@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AccountSpendTotals } from "../../../../../account-directory/src/cloud/contract";
 import type { BudgetCapConfig } from "../../../shared/types";
+import { GROK_BUILD_CLOUD_VISIBLE } from "../../../shared/grokBuildCloud";
 import {
   SPEND_CAP_PROVIDERS,
   SPEND_CAP_SETTING_KEY,
@@ -82,7 +83,7 @@ function sameCaps(rules: readonly CountedSpendCapRule[], caps: readonly CountedS
 
 /** Providers a rule of `kind` can count, for its picker. */
 function providerOptions(kind: SpendCapKind, current: string): Array<{ value: string; label: string }> {
-  const rows = SPEND_CAP_PROVIDERS.filter((row) => canCap(kind, row.provider));
+  const rows = SPEND_CAP_PROVIDERS.filter((row) => canCap(kind, row.provider) && (GROK_BUILD_CLOUD_VISIBLE || row.provider !== "cursor"));
   const options = [{ value: "any", label: "Any provider" }, ...rows.map((row) => ({ value: row.provider, label: row.label }))];
   if (!options.some((option) => option.value === current)) options.push({ value: current, label: `${spendCapProviderLabel(current)} (not counted)` });
   return options;
@@ -91,7 +92,7 @@ function providerOptions(kind: SpendCapKind, current: string): Array<{ value: st
 /** "Can't be capped" for a kind: the providers that report nothing for it, with why. */
 function notCountedLine(kind: SpendCapKind): string | null {
   const window = percentWindowOf(kind);
-  const missing = SPEND_CAP_PROVIDERS.filter((row) => !canCap(kind, row.provider));
+  const missing = SPEND_CAP_PROVIDERS.filter((row) => !canCap(kind, row.provider) && (GROK_BUILD_CLOUD_VISIBLE || row.provider !== "cursor"));
   if (!missing.length) return null;
   const names = missing.map((row) => row.label).join(", ");
   return window

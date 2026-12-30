@@ -162,7 +162,12 @@ export function CliSignInSheet({ provider, providerLabel, pin, isThisMachine, ma
     loginRef.current = null;
     setPhase("signing");
     try {
-      const next = await begin({ provider, ...(needsRegion ? { kimiRegion: region } : {}), ...(switchAccount ? { switchAccount } : {}) }, pinRef.current);
+      const next = await begin({
+        provider,
+        ...(needsRegion ? { kimiRegion: region } : {}),
+        ...(switchAccount ? { switchAccount } : {}),
+        ...(provider === "grok" && (!isThisMachine || isWebClientMode()) ? { deviceAuth: true } : {}),
+      }, pinRef.current);
       if (seq !== startSeqRef.current) {
         cancelOnHost(next);
         return;

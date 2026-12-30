@@ -428,6 +428,7 @@ function useProviderSignInFlow(args: {
           // out: a login still on disk is one the provider refused, so the
           // machine must not end the sign-in "signed in" on it (Droid).
           savedLoginRejected: true,
+          ...(provider === "grok" && !browserOnHost(runsHere) ? { deviceAuth: true } : {}),
         }, p);
         applyHost(seq, next, false);
         return;

@@ -1008,7 +1008,7 @@ enum WorkModelMentionDetector {
     "claude": "Claude Code",
     "codex": "Codex",
     "opencode": "OpenCode",
-    "cursor": "Cursor",
+    "cursor": "Grok Build",
     "droid": "Droid",
     "pi": "Pi",
     "muse": "Muse Code",

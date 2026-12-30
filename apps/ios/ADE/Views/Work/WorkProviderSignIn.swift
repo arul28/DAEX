@@ -388,6 +388,7 @@ final class WorkProviderSignInController: ObservableObject {
     case .cli:
       var args: [String: Any] = ["provider": provider]
       if provider == "kimi" { args["kimiRegion"] = kimiRegion }
+      if provider == "grok" { args["deviceAuth"] = true }
       let raw = try await host.runProviderAccountsCommand("ai.cliLoginStart", args: args)
       guard current == attempt else { return false }
       applyCli(raw)

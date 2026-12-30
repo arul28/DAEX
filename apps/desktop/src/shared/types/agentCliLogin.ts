@@ -37,6 +37,11 @@ export type AgentCliLoginStartArgs = {
   savedLoginRejected?: boolean;
   /** To another account: a login that still works makes room for it, and comes back if the sign-in doesn't finish. */
   switchAccount?: boolean;
+  /**
+   * The person is not at this computer (Hosted Web, iOS, or another machine).
+   * Grok then uses `grok login --device-auth` even when this computer has a display.
+   */
+  deviceAuth?: boolean;
 };
 
 export type AgentCliLoginRefArgs = { loginId: string };

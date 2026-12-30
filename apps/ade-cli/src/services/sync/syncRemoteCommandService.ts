@@ -9851,8 +9851,11 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     invalidateReadinessAfterSignIn();
     return { saved: true, credentialId };
   }, "runtime");
-  register("ai.cliLoginStart", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
-    (await cliLoginRunner()).start(payload as unknown as AgentCliLoginStartArgs), "runtime");
+  register("ai.cliLoginStart", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const args = payload as unknown as AgentCliLoginStartArgs;
+    // A remote start is never the person sitting at this computer.
+    return (await cliLoginRunner()).start(args.provider === "grok" ? { ...args, deviceAuth: true } : args);
+  }, "runtime");
   register("ai.cliLoginStatus", { viewerAllowed: false, controllerAllowed: true }, async (payload) => {
     const status = (await cliLoginRunner()).status(requireString(payload.loginId, "ai.cliLoginStatus requires loginId."));
     if (status.state === "succeeded") invalidateReadinessAfterSignIn();

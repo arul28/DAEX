@@ -110,7 +110,14 @@ export async function readCliLaunchSignIn(
       case "cursor": {
         if (envSet(env, "XAI_API_KEY")) return "signed-in";
         const { readAgentCliSavedLogin } = await import("../ai/authDetector");
-        return (await readAgentCliSavedLogin("grok", env)).signedIn ? "signed-in" : "signed-out";
+        if ((await readAgentCliSavedLogin("grok", env)).signedIn) return "signed-in";
+        try {
+          const { getApiCredentialKey } = await import("../ai/apiKeyStore");
+          if (getApiCredentialKey("xai")?.trim()) return "signed-in";
+        } catch {
+          // The key store is main-process only; the files above decide.
+        }
+        return "signed-out";
       }
       case "kimi": {
         const { readAgentCliSavedLogin } = await import("../ai/authDetector");
@@ -212,7 +219,7 @@ export const SIGNED_OUT_SCREENS: Partial<Record<TerminalResumeProvider, readonly
   muse: ["run /login to get started", "not logged in: run /login"],
   qwen: ["connect a provider"],
   kimi: ["model: not set"],
-  grok: ["sign in with grok.com"],
+  grok: ["sign in with grok build", "sign in with grok", "not logged in. run grok login", "sign in with grok.com"],
   copilot: ["not logged in", "please log in"],
   devin: ["how would you like to log in?", "please log in to use devin"],
   antigravity: ["select login method:"],
@@ -237,7 +244,7 @@ export const SIGN_IN_REFUSALS: Partial<Record<TerminalResumeProvider, RegExp>> =
   claude: /(?:api error: 401|invalid api key|not logged in|session has expired|session expired)[^\n]*please run \/login[^\n]*/i,
   codex: /your (?:access token|authentication session) could not be refreshed[^\n]*/i,
   cursor: /sign in with grok\.com/i,
-  grok: /sign in with grok\.com/i,
+  grok: /sign in with grok(?: build)?|not logged in\.\s*run grok login/i,
   droid: /authentication failed\. [^\n]*/i,
   muse: /not logged in: run \/login[^\n]*/i,
   devin: /please log in to use devin[^\n]*/i,

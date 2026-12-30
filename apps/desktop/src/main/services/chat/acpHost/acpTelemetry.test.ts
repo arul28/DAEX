@@ -801,7 +801,7 @@ describe("requested model", () => {
     };
     const first = await turn("turn-1", swappedSession);
     expect(first.notices).toEqual([
-      expect.objectContaining({ message: "Grok answered with grok-4.7-build, not grok-4.6.", turnId: "turn-1" }),
+      expect.objectContaining({ message: "Grok Build answered with grok-4.7-build, not grok-4.6.", turnId: "turn-1" }),
     ]);
     // The chat service logs the one mismatch warning from `done.servedModel`.
     expect(first.done.servedModel).toBe("grok-4.7-build");

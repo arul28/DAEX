@@ -3828,10 +3828,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat steer <session> --text "context" --dispatch interrupt
                                                     Deliver into the running turn: inline | interrupt.
                                                     Omit --dispatch to stage for the next turn.
-                                                    Claude and Cursor take inline and interrupt; Codex and
-                                                    OpenCode take inline only. Cursor's interrupt cancels
-                                                    and resends in the same chat, and a Cursor cloud run
-                                                    declines inline and stages instead. Other providers
+                                                    Claude takes inline and interrupt; Codex and
+                                                    OpenCode take inline only. Other providers
                                                     reject the flag outright and nothing is sent; omit
                                                     --dispatch to stage the message.
     $ daex chat wait <session> --for idle --timeout 10m  (or --timeout-ms 600000)
@@ -25830,7 +25828,7 @@ function findSettings(query: string): { query: string; results: SettingsFindRow[
       names: SETTING_VALUES.filter((value) => value.entryId === entry.id).slice(0, 4).map((value) => value.id),
     };
   };
-  const found = findSettingsLinks(query, { excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) || (!GROK_BUILD_CLOUD_VISIBLE && entry.id === "agents.provider.cursor") });
+  const found = findSettingsLinks(query, { excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) });
   const rows: SettingsFindRow[] = found.map((link) => (link.kind === "card"
     ? cardRow(link.entry)
     : { path: `${settingsLinkLabelPath(link).join(" › ")} (whole page)`, link: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${link.tab}`, onlyUser: null }));
@@ -31004,9 +31002,22 @@ function buildGithubPlan(args: string[]): CliPlan {
 }
 
 
+/** The static runtime loads `@cursor/sdk` through this unknown Cloud subcommand. */
+function isCursorCloudSdkImportProbe(args: string[]): boolean {
+  const tokens = args
+    .filter((arg) => arg !== "--" && !arg.startsWith("-"))
+    .map((arg) => arg.toLowerCase());
+  return tokens.length === 3
+    && tokens[0] === "cloud"
+    && (tokens[1] === "agents" || tokens[1] === "agent")
+    && tokens[2] === "import-probe";
+}
+
 function buildCursorPlan(args: string[]): CliPlan {
   // ade cursor <surface> <group> <sub> ... — only "cloud" is wired today.
-  if (!GROK_BUILD_CLOUD_VISIBLE) {
+  // Hidden Cloud still loads the SDK for the runtime import probe; every
+  // user-facing Cloud command stays off.
+  if (!GROK_BUILD_CLOUD_VISIBLE && !isCursorCloudSdkImportProbe(args)) {
     return { kind: "help", text: buildCursorHelp(args) };
   }
   const surface = firstPositional(args);

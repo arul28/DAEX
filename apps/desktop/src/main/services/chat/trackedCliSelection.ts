@@ -66,7 +66,7 @@ function conflictsWithNativeKey(input: Record<string, unknown>): boolean {
  * identifies the payer on resume and cannot authorize another launch. */
 export function nativeCliKey(input: Record<string, unknown>) {
   const { provider } = input;
-  if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") return;
+  if (provider !== "claude" && provider !== "codex" && provider !== "antigravity" && provider !== "grok") return;
   const connectionKeyVersion = cliCloudKeyVersion(input) ?? cliConnectionKeyVersion(input.connectionKeyVersion);
   if (provider === "antigravity" && input.credentialId != null
     && (input.disableAutomaticApiKey === true || !connectionKeyVersion || isAdeCloudComputer())) {

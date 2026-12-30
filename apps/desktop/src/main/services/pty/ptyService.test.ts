@@ -439,7 +439,6 @@ import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/ser
 import {
   BACKGROUND_UTILITY_CLAUDE_MODEL_ID,
   BACKGROUND_UTILITY_CODEX_MODEL_ID,
-  BACKGROUND_UTILITY_CURSOR_MODEL_ID,
 } from "../../../shared/backgroundUtilityModel";
 import { claudeConfigHome } from "../shared/providerConfigHomes";
 import { devServerRegistry } from "../devServers/devServerRegistry";
@@ -6268,7 +6267,7 @@ describe("ptyService", () => {
         const spawn = (loadPty.mock.results[0]?.value as any).spawn;
         expect(spawn).toHaveBeenCalledWith(
           "/bin/bash",
-          ["--noprofile", "--norc", "-lc", `${PINNED_GROK} --trust --no-alt-screen --permission-mode default -r cursor-chat-1`],
+          ["--noprofile", "--norc", "-lc", `${PINNED_CURSOR} --trust --model auto --resume cursor-chat-1`],
           expect.any(Object),
         );
         mockPty._emitter.emit("data", "Cursor Agent\nv2026.05.24\n→ Add a follow-up\n");
@@ -6322,7 +6321,7 @@ describe("ptyService", () => {
         const spawn = (loadPty.mock.results[0]?.value as any).spawn;
         expect(spawn).toHaveBeenCalledWith(
           "/bin/bash",
-          ["--noprofile", "--norc", "-lc", `${PINNED_GROK} --trust --no-alt-screen --permission-mode default -r cursor-chat-trust`],
+          ["--noprofile", "--norc", "-lc", `${PINNED_CURSOR} --trust --model auto --resume cursor-chat-trust`],
           expect.any(Object),
         );
         expect(mockPty.write).not.toHaveBeenCalled();
@@ -6417,6 +6416,7 @@ describe("ptyService", () => {
           startedAt: "2026-04-09T12:00:00.000Z",
           transcriptPath: "/tmp/transcripts/session-cursor-a.log",
           toolType: "cursor-cli",
+          resumeMetadata: { provider: "cursor", targetKind: "session", targetId: null, launch: {} },
         });
         sessionService.end({
           sessionId: "session-cursor-a",
@@ -6434,6 +6434,7 @@ describe("ptyService", () => {
             startedAt: "2026-04-09T12:04:00.000Z",
             transcriptPath: "/tmp/transcripts/session-cursor-b.log",
             toolType: "cursor-cli",
+            resumeMetadata: { provider: "cursor", targetKind: "session", targetId: null, launch: {} },
           });
         }
 
@@ -6698,7 +6699,7 @@ describe("ptyService", () => {
     it.each([
       ["claude", "Claude Code", "openai/gpt-5.4", BACKGROUND_UTILITY_CLAUDE_MODEL_ID],
       ["codex", "Codex session", "openai/gpt-5.4", BACKGROUND_UTILITY_CODEX_MODEL_ID],
-      ["cursor-cli", "Grok Build", "openai/gpt-5.4", BACKGROUND_UTILITY_CURSOR_MODEL_ID],
+      ["cursor-cli", "Grok Build", "openai/gpt-5.4", "xai/openai/gpt-5.4"],
       ["droid", "Factory Droid CLI", "deepseek-v4.1-flash", "droid/deepseek-v4.1-flash"],
       ["opencode", "OpenCode CLI", "openai/gpt-5.4", "opencode/openai/gpt-5.4"],
     ] as const)("generates %s titles from the first submitted PTY write using the bound cwd", async (toolType, title, launchModel, expectedModel) => {
@@ -6718,7 +6719,7 @@ describe("ptyService", () => {
           rows: 24,
           toolType,
           resumeMetadata: {
-            provider: toolType === "cursor-cli" ? "cursor" : toolType,
+            provider: toolType === "cursor-cli" ? "grok" : toolType,
             targetKind: "session",
             targetId: null,
             launch: { model: launchModel },

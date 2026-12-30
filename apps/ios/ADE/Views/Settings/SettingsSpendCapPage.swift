@@ -119,7 +119,6 @@ enum SpendCapProviders {
   static let rows: [Row] = [
     Row(id: "claude", label: "Claude", dollars: true, windows: ["five_hour", "weekly"]),
     Row(id: "codex", label: "Codex", dollars: true, windows: ["five_hour", "weekly"]),
-    Row(id: "cursor", label: "Cursor", dollars: false, windows: ["monthly"]),
     Row(id: "droid", label: "Droid", dollars: true, windows: []),
     Row(id: "opencode", label: "OpenCode", dollars: true, windows: ["five_hour", "weekly", "monthly"]),
     Row(id: "pi", label: "Pi", dollars: true, windows: []),

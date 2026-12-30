@@ -100,7 +100,7 @@ export const TRIGGER_SOURCES: readonly TriggerSourceDef[] = [
   },
   {
     value: "cursor",
-    label: "Cursor Cloud",
+    label: "Cloud",
     icon: Cloud,
     accent: "#F54E00",
     hint: "Cloud agent finished or errored",

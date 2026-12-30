@@ -277,7 +277,7 @@ export function buildOptimisticChatSessionSummary(args: {
 const SHORT_TOOL_TYPE_LABELS: Record<string, string> = {
   shell: "Shell",
   cursor: "Cursor",
-  "cursor-cli": "Cursor",
+  "cursor-cli": "Grok Build",
   droid: "Droid",
   opencode: "OpenCode",
   pi: "Pi",

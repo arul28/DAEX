@@ -38,6 +38,7 @@ import { useConnectionPreferences } from "./useConnectionPreferences";
 
 const ACCOUNT_PROVIDERS = ["claude", "codex"] as const satisfies readonly ProviderInstanceProvider[];
 const KEY_HARNESSES = ["claude", "codex", "antigravity"] as const;
+const GROK_KEY_HARNESS = "grok" as const;
 type KeyHarness = typeof KEY_HARNESSES[number];
 /** Several tiles on one computer share a read this fresh. */
 const FRESH_MS = 10_000;
@@ -82,7 +83,7 @@ async function readMachine(pin: OpenProjectBinding | null, personal: boolean): P
       if (!Array.isArray(rows)) throw new Error("Account list unavailable");
       result.accounts[provider] = rows;
     })) : []),
-    ...(isAdeAvailable(credentials) && isAdeAvailable(credentials?.list) ? KEY_HARNESSES.map((harness) => attempt(async () => {
+    ...(isAdeAvailable(credentials) && isAdeAvailable(credentials?.list) ? [...KEY_HARNESSES, GROK_KEY_HARNESS].map((harness) => attempt(async () => {
       const provider = nativeKeyProvider(harness)!;
       const rows = await credentials!.list({ provider }, keyPin);
       result.keys[provider] = rows.find((row) => row.provider === provider && row.credentialId === DEFAULT_API_CREDENTIAL_ID) ?? null;
@@ -344,6 +345,10 @@ export function useLaunchConnections({
         const row = machine.keys[provider];
         nativeKeys[provider] = row === undefined ? { status: "unknown" } : pickerKey(row);
       }
+    }
+    if (!cloud && machine) {
+      const row = machine.keys.xai;
+      nativeKeys.xai = row === undefined ? { status: "unknown" } : pickerKey(row);
     }
     const choices = buildPickerConnections({
       machineKey, keptSeparate, ...(needsKeptSeparate ? { retryKeptSeparate } : {}),

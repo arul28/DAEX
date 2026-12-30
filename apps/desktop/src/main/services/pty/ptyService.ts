@@ -208,6 +208,7 @@ import { buildAdeRuntimeSocketEnv } from "../../../shared/adeCliGuidance";
 import { cloudCliNeedsOriginalRoute, harnessPreflightEnv, resolveLaunchBrain, routeConfigHomeId } from "../chat/harnessPresetLaunch";
 import { credentialConfigHome, routeConfigHome } from "../chat/harnessPresetConfigHomes";
 import { credentialStoreProviderForHarness } from "../../../shared/harnessCredentialProviders";
+import { getApiCredentialKey, getApiCredentialSummary } from "../ai/apiKeyStore";
 import { prepareHarnessLaunch } from "../chat/harnessLaunchPrepare";
 import {
   admitNewCliConnection, assertLegacyRouteHome, assertNativeCliKeyCurrent, prepareTrackedCliPreset,
@@ -2137,7 +2138,11 @@ function pinnedCliProviderForLaunch(
   parts: ProviderLaunchParts,
 ): PinnedCliProvider | null {
   const own = pinnedCliProviderForToolType(toolType);
-  const candidates = own ? [own] : toolType == null || toolType === "shell" ? PINNED_CLI_PROVIDERS : [];
+  // A new Cursor CLI row runs Grok. An old row still names `cursor-agent`, and
+  // that binary is pinned separately so the resume does not fall through to PATH.
+  const candidates = own
+    ? (toolType === "cursor-cli" || toolType === "cursor" ? [own, "cursor" as const] : [own])
+    : toolType == null || toolType === "shell" ? PINNED_CLI_PROVIDERS : [];
   for (const provider of candidates) {
     // Every name counts in a shell too: the chat's sign-in card can start
     // Cursor's login as `agent login`, its legacy name.
@@ -2615,7 +2620,8 @@ function buildInitialResumeMetadata(args: {
   const initialTargetId = preAssignedId ?? parsedTargetId;
 
   if (parsedLaunch) {
-    const provider = trackedProvider;
+    const provider = parsedResume?.provider
+      ?? (/^cursor-agent(?:\s|$)/i.test(args.startupCommand.trim()) ? "cursor" : trackedProvider);
     if (!provider) return null;
     return {
       provider,
@@ -2632,7 +2638,8 @@ function buildInitialResumeMetadata(args: {
     return { provider: "codex", targetKind: "thread", targetId: null, launch: {} };
   }
   if (isCursor) {
-    return { provider: "cursor", targetKind: "session", targetId: null, launch: {} };
+    const oldCursor = /^cursor-agent(?:\s|$)/i.test(args.startupCommand.trim());
+    return { provider: oldCursor ? "cursor" : "grok", targetKind: "session", targetId: null, launch: {} };
   }
   if (isDroid) {
     return { provider: "droid", targetKind: "session", targetId: null, launch: {} };
@@ -3279,7 +3286,7 @@ function directCliSessionPreset(
 ): string | null {
   const metadata = session.resumeMetadata;
   if (![session.presetId, metadata?.presetId, metadata?.launch?.presetId].some(isConnectionRoute)) return null;
-  const provider = providerFromTool(session.toolType) ?? metadata?.provider;
+  const provider = metadata?.provider ?? providerFromTool(session.toolType);
   if (!metadata || !provider || session.instanceId != null || session.credentialId != null
     || (session.presetId != null && session.presetId !== (metadata.launch?.presetId ?? metadata.presetId))) {
     throw new AdeExpectedError("The saved CLI connection is inconsistent. Choose it again.", "user");
@@ -4306,7 +4313,7 @@ export function createPtyService({
    */
   const trackVendorFirstRunPrompt = (entry: PtyEntry, options: { trailing?: boolean } = {}): boolean => {
     if (!entry.tracked || entry.disposed || !entry.cliTurn || entry.signInHold) return false;
-    const provider = providerFromTool(entry.toolTypeHint);
+    const provider = sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint);
     if (!hasVendorFirstRunPrompts(provider)) return false;
     if (entry.cliTurnSeenThisLaunch === true && !entry.vendorPromptMessage) return false;
     if (cliTurnInProgress(entry)) return false;
@@ -4377,7 +4384,7 @@ export function createPtyService({
    */
   const raiseLaunchDialogAttention = (entry: PtyEntry): boolean => {
     if (!entry.tracked) return false;
-    const provider = providerFromTool(entry.toolTypeHint);
+    const provider = sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint);
     if (!provider || !launchDialogVisible(entry, provider)) return false;
     // Still answering it: not the person's question yet.
     if (answeringLaunchDialog(entry, provider)) return true;
@@ -4405,9 +4412,9 @@ export function createPtyService({
   const launchDialogAnswerer = createLaunchDialogAnswerer<PtyEntry>({
     logger,
     trackedProvider: (entry) => (entry.tracked && isTrackedAgentCliToolType(entry.toolTypeHint)
-      ? providerFromTool(entry.toolTypeHint)
+      ? (sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint))
       : null),
-    provider: (entry) => providerFromTool(entry.toolTypeHint),
+    provider: (entry) => sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint),
     firstRunVisible: (entry, provider) => antigravityFirstRunVisible(entry, provider),
     readScreen: (entry) => agentCliReadinessText(entry),
     promptReady: (provider, raw) => providerReadyMarkerVisible(provider, raw) || providerLaunchReadyMarkerVisible(provider, raw),
@@ -4969,7 +4976,11 @@ export function createPtyService({
     // account is known to have (`buildCliHelperModelCandidates`). Never a
     // default a plan can lock: Devin's Adaptive answered "Upgrade to Pro"
     // (live pass 20).
-    const provider = providerFromTool(session?.toolType ?? null);
+    // A plain terminal can carry resume metadata for its summary and still
+    // titles from the model it launched with, not a CLI helper.
+    const provider = session?.toolType
+      ? (session.resumeMetadata?.provider ?? providerFromTool(session.toolType))
+      : null;
     // A terminal with no agent CLI type runs the model its launch named.
     if (!provider) return uniqueCliModelIds(session?.resumeMetadata?.launch?.model?.trim() || undefined);
     const resumeLineModel = session?.resumeCommand?.trim()
@@ -6314,7 +6325,7 @@ export function createPtyService({
 
     // Strategy 2: Read the session/thread ID from the CLI's local storage
     const cwd = sessionCwd ?? resolveSessionRunCwd(session);
-    const effectiveProvider = providerFromTool(effectiveToolType);
+    const effectiveProvider = session.resumeMetadata?.provider ?? providerFromTool(effectiveToolType);
     const hasStorageBackfillEvidence = effectiveProvider
       ? hasProviderStorageBackfillEvidence(effectiveProvider, transcript)
       : false;
@@ -6452,7 +6463,7 @@ export function createPtyService({
     //     captured id (running, or ended uncaptured): Cursor prints its id only
     //     on exit, so that terminal's chat looks unowned here;
     //  3. exactly one chat is left once ids other terminals own are removed.
-    if (effectiveToolType === "cursor-cli" && cwd && hasStorageBackfillEvidence) {
+    if (effectiveToolType === "cursor-cli" && session.resumeMetadata?.provider === "cursor" && cwd && hasStorageBackfillEvidence) {
       const startMs = Date.parse(session.startedAt);
       const endMs = session.endedAt ? Date.parse(session.endedAt) : Date.now();
       if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
@@ -8194,7 +8205,7 @@ export function createPtyService({
     const sentLine = menuKey ? null : noteCliPromptTyping(entry, data, inputSource);
     noteCliActivityInput(turn, entry, inputSource, data, sentLine, () => {
       if (entry.signInHold || entry.vendorPromptMessage || entry.cliDeviceSignInShown) return null;
-      const provider = providerFromTool(entry.toolTypeHint);
+      const provider = sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint);
       const screen = agentCliReadinessText(entry);
       if (vendorQuestionOnScreen(entry, provider, screen)
         || (provider && (launchDialogVisible(entry, provider) || signedOutScreenIn(provider, screen)))) return null;
@@ -8203,7 +8214,7 @@ export function createPtyService({
     // An Enter while the CLI waits answers its menu; that is no prompt.
     if (sentLine != null && before !== "needs-input") noteSentPromptForSubtitle(entry, sentLine, before);
     // Copilot, Grok and Cursor go on working after Esc; Ctrl-C stops their turn.
-    const interruptKey = isAgentCliInterruptWrite(providerFromTool(entry.toolTypeHint), data ?? "");
+    const interruptKey = isAgentCliInterruptWrite(sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint), data ?? "");
     if (interruptKey && before === "working") entry.cliTurnInterruptKeyAt = Date.now();
     if (isHookCliTurnSource(turn.source) && typeof data === "string" && data.length > 0) {
       const interrupt = data === "\x1b" || data === "\x03";
@@ -10162,11 +10173,15 @@ export function createPtyService({
         // needs the builder's env: the Claude-import kill switch and the config
         // overlay that keeps `-m` out of `~/.grok/config.toml`. A resumed Droid
         // needs the settings its line writes, for DAEX's MCP servers.
-        const rebuilt = metadata?.provider === "grok" || metadata?.provider === "droid"
-          ? buildTrackedCliResumeLaunchCommand(metadata, metadataOverrides, { platform: process.platform })
+        const grokResume = metadata?.provider === "grok" || /^grok(?:\s|$)/i.test(command.trim());
+        const resumeMeta = grokResume && metadata && metadata.provider !== "grok"
+          ? { ...metadata, provider: "grok" as const }
+          : metadata;
+        const rebuilt = resumeMeta && (grokResume || resumeMeta.provider === "droid")
+          ? buildTrackedCliResumeLaunchCommand(resumeMeta, metadataOverrides, { platform: process.platform })
           : null;
         const legacy = legacyResumeLaunch(command, metadata ? rebuilt?.droidSettings ?? null : legacyDroidLaunchLineSettings(command));
-        const grokEnv = metadata?.provider === "grok" ? rebuilt?.env : undefined;
+        const grokEnv = grokResume ? rebuilt?.env : undefined;
         return grokEnv ? { ...legacy, env: { ...(legacy.env ?? {}), ...grokEnv } } : legacy;
       }
 
@@ -10856,7 +10871,7 @@ export function createPtyService({
       const tracked = existingSession?.tracked ?? args.tracked !== false;
       const toolTypeHint = normalizeToolType(args.toolType ?? existingSession?.toolType ?? null);
       const saved = existingSession?.resumeMetadata;
-      const cliProvider = providerFromTool(toolTypeHint);
+      const cliProvider = saved?.provider ?? providerFromTool(toolTypeHint);
       const newCli = !existingSession && !internal.restoringCli && !signInRelaunch;
       const routeSelection = selection ?? (metadata ? resumeSelection(metadata.provider, metadata)
         : newCli && cliProvider ? trackedCliSelection({ provider: cliProvider }) : null);
@@ -11480,6 +11495,17 @@ export function createPtyService({
           ?? undefined;
         Object.assign(launchEnv, museCredentialEnv(launchEnv, museCredentialId));
       }
+      if ((toolTypeHint === "grok" || toolTypeHint === "cursor-cli") && !launchEnv.XAI_API_KEY?.trim()) {
+        try {
+          const summary = getApiCredentialSummary("xai");
+          const stored = getApiCredentialKey("xai")?.trim();
+          if (stored && summary?.source === "store" && !summary.baseUrl && !summary.rejectedAt) {
+            launchEnv.XAI_API_KEY = stored;
+          }
+        } catch {
+          // The key store is main-process only.
+        }
+      }
       if (toolTypeHint === "antigravity") {
         // agy reports its turn state over OSC 7501 only after a terminal
         // answers its `ESC ] 7501 ; ?` probe; DAEX's PTY does not, and
@@ -11900,7 +11926,9 @@ export function createPtyService({
         // the vendor's trust entry for this launch's own config home, and the
         // per-run flags, added to the bare launch so a fresh start, a resume
         // and a typed fallback line all carry them. Never blocks the spawn.
-        const trustProvider = isTrackedAgentCliToolType(toolTypeHint) ? providerFromTool(toolTypeHint) : null;
+        const trustProvider = isTrackedAgentCliToolType(toolTypeHint)
+          ? (initialResumeMetadata?.provider ?? providerFromTool(toolTypeHint))
+          : null;
         const trustLaneRoot = workCopyShell ? cwd : worktreePath;
         if (trustProvider && trustLaneRoot) {
           try {
@@ -12179,7 +12207,7 @@ export function createPtyService({
         // typed once the person signs in or picks Open anyway. A launch that
         // brings its own sign-in (a preset, a key, a route home) is not read.
         const gateProvider = tracked && !signInRelaunch && pinnedCliProvider && isTrackedAgentCliToolType(toolTypeHint)
-          ? providerFromTool(toolTypeHint)
+          ? (initialResumeMetadata?.provider ?? providerFromTool(toolTypeHint))
           : null;
         const copilotCustomRoute = toolTypeHint === "copilot" && Boolean(readEnvCaseInsensitive(launchEnv, "COPILOT_PROVIDER_BASE_URL")?.trim());
         // Use one decision for the sign-in gate and the actual process. A
@@ -13084,7 +13112,7 @@ export function createPtyService({
       const startResumeCapture = (launchTime: string): void => {
         if (entry.disposed || !isTrackedAgentCliToolType(toolTypeHint)) return;
         const row = sessionService.get(sessionId);
-        const provider = providerFromTool(toolTypeHint);
+        const provider = row?.resumeMetadata?.provider ?? providerFromTool(toolTypeHint);
         if (!row || (provider && resumeTargetIdForProvider(row, provider))) return;
         if (pendingPinnedLaunch) sessionService.markCliLaunchStarted(sessionId, ptyId, launchTime);
         scheduleProviderSessionHandleCapture(entry);
@@ -13188,7 +13216,9 @@ export function createPtyService({
       }
       // Sign-in (cliSignInGate.ts): what a relaunch after a sign-in needs, and
       // the watch for a CLI that opens signed out though the disk said yes.
-      const signInWatchProvider = !direct && !native && tracked && isTrackedAgentCliToolType(toolTypeHint) ? providerFromTool(toolTypeHint) : null;
+      const signInWatchProvider = !direct && !native && tracked && isTrackedAgentCliToolType(toolTypeHint)
+        ? (initialResumeMetadata?.provider ?? providerFromTool(toolTypeHint))
+        : null;
       if (signInWatchProvider) {
         if (!pendingPinnedLaunch?.signInHold && existingSession?.attentionSource === "sign_in") announceSignInHold(entry);
         // A late signed-out screen must not replay an automation's argv on sign-in or restart.
@@ -13295,7 +13325,7 @@ export function createPtyService({
 
       if (requestedInitialInput.length > 0) {
         const normalizedInitialInput = requestedInitialInput.replace(/\r\n?/g, "\n");
-        const provider = providerFromTool(toolTypeHint);
+        const provider = initialResumeMetadata?.provider ?? providerFromTool(toolTypeHint);
         const defaultInitialInputReadyTimeoutMs = provider === "codex"
           ? CODEX_CLI_READY_TIMEOUT_MS
           : AGENT_CLI_LAUNCH_READY_TIMEOUT_MS;
@@ -13749,7 +13779,9 @@ export function createPtyService({
         || (turn.awaitingHookSince != null && !cliTurnHooksOverdue(turn, Date.now())))) return false;
       // Never into a launch dialog (folder trust, Antigravity's first-run
       // consent): the Enter after the text would answer it for the person.
-      const dialogProvider = live ? providerFromTool(live[1].toolTypeHint) : null;
+      const dialogProvider = live
+        ? (sessionService.get(normalizedSessionId)?.resumeMetadata?.provider ?? providerFromTool(live[1].toolTypeHint))
+        : null;
       if (live && dialogProvider && launchDialogVisible(live[1], dialogProvider)) return false;
       // Nor into a vendor's consent, first-run or sign-in question.
       if (live && vendorQuestionOnScreen(live[1], dialogProvider)) return false;

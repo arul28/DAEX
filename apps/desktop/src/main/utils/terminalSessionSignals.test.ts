@@ -295,14 +295,14 @@ describe("terminalSessionSignals", () => {
       targetKind: "session",
       targetId: "chat-1",
       launch: { permissionMode: "edit" },
-    })).toBe("grok --no-alt-screen --permission-mode acceptEdits -r chat-1");
+    })).toBe("cursor-agent --resume chat-1");
 
     expect(buildTrackedCliResumeCommand({
       provider: "cursor",
       targetKind: "session",
       targetId: "chat-2",
       launch: { permissionMode: "full-auto", model: "cursor/composer-2.5" },
-    })).toBe("grok --no-alt-screen --permission-mode bypassPermissions --sandbox off -r chat-2");
+    })).toBe("cursor-agent --model \"cursor/composer-2.5\" --resume chat-2");
 
   });
 

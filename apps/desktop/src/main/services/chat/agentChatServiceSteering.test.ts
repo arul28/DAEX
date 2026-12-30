@@ -2855,7 +2855,7 @@ describe("createAgentChatService", () => {
       // refuses.
       await expect(
         service.dispatchSteer({ sessionId: session.id, steerId: "any", mode: "interrupt" }),
-      ).rejects.toThrow(/Grok sessions support only the "inline" active-turn dispatch mode/i);
+      ).rejects.toThrow(/Grok Build sessions support only the "inline" active-turn dispatch mode/i);
 
       // Inline is accepted and no-ops when there is nothing staged under that id.
       await expect(

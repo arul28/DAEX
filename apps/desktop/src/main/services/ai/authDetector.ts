@@ -185,7 +185,16 @@ async function inspectAcpCliCredentials(
     // either one means the CLI can start. GROK_HOME is vendor-supported and
     // must be the same path used by the ACP host and diagnostics.
     if (env.XAI_API_KEY?.trim()) return { authenticated: true, verified: false };
-    return { authenticated: await grokAuthFileUsable(path.join(grokConfigHome({ env, homeDir: home }), "auth.json")), verified: false };
+    if (await grokAuthFileUsable(path.join(grokConfigHome({ env, homeDir: home }), "auth.json"))) {
+      return { authenticated: true, verified: false };
+    }
+    try {
+      const { getApiCredentialKey } = await import("./apiKeyStore");
+      if (getApiCredentialKey("xai")?.trim()) return { authenticated: true, verified: false };
+    } catch {
+      // The key store is main-process only; the files above decide.
+    }
+    return { authenticated: false, verified: false };
   }
 
   if (cli === "qwen") {

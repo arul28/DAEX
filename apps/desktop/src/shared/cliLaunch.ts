@@ -3433,8 +3433,19 @@ function buildProviderResumeLaunchCommand(
   }
 
   if (metadata.provider === "cursor") {
-    // Local Cursor terminals resume on the unified Grok Build CLI.
-    return buildProviderResumeLaunchCommand({ ...metadata, provider: "grok" }, overrides, options);
+    // Old Cursor CLI ids stay on Cursor CLI. A Grok session id is not a Cursor chat id.
+    const cursorTargetId = sanitizeTrackedCliResumeTargetId(metadata.targetId);
+    const cursorPermission = overrides.permissionMode ?? metadata.launch.permissionMode;
+    const cursorModel = normalizeCliFlagValue(overrides.model ?? metadata.launch.model);
+    const parts = ["cursor-agent"];
+    if (cursorPermission === "plan") parts.push("--mode", "plan");
+    if (cursorModel) parts.push("--model", cursorModel);
+    if (cursorTargetId) parts.push("--resume", cursorTargetId);
+    return {
+      command: parts[0]!,
+      args: parts.slice(1),
+      startupCommand: commandArrayToLine(parts, { platform: "linux" }),
+    };
   }
 
   if (metadata.provider === "droid") {

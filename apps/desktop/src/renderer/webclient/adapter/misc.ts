@@ -1066,7 +1066,7 @@ export function createMiscNamespaces(
     // offline shape: a sign-in the brain cannot report is an error.
     cliLoginStart: async (args: AgentCliLoginStartArgs, pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("ai.cliLoginStart", pin, infra);
-      return await call<AgentCliLoginStatus>("ai.cliLoginStart", args, () => {
+      return await call<AgentCliLoginStatus>("ai.cliLoginStart", args.provider === "grok" ? { ...args, deviceAuth: true } : args, () => {
         throw new Error("The sign-in could not be started on that machine.");
       }, false);
     },

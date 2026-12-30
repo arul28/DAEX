@@ -3425,7 +3425,6 @@ struct SettingsProviderRow: Identifiable, Equatable {
   /// Every provider's id and name, in the desktop's order.
   static var catalogueEntries: [(id: String, label: String)] {
     catalogue.compactMap { entry in
-      if entry.id == "cursor" && !Brand.grokBuildCloudVisible { return nil }
       return (id: entry.id, label: entry.label)
     }
   }
@@ -3434,7 +3433,6 @@ struct SettingsProviderRow: Identifiable, Equatable {
   /// catalogue does not carry.
   static func row(provider: String, status: SettingsAiStatus, disabled: Set<String>) -> SettingsProviderRow? {
     guard let entry = catalogue.first(where: { $0.id == provider }) else { return nil }
-    if provider == "cursor" && !Brand.grokBuildCloudVisible { return nil }
     return makeRow(entry.id, label: entry.label, kind: entry.kind, status: status, disabled: disabled)
   }
 

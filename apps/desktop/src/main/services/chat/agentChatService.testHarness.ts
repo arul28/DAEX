@@ -946,6 +946,7 @@ vi.mock("../ai/authDetector", () => ({
       verified: false,
     })),
   ),
+  readAgentCliSavedLogin: vi.fn(async () => ({ signedIn: true, inKeyring: false })),
 }));
 
 vi.mock("../ai/qwenUserSettings", () => ({

@@ -178,7 +178,8 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     // Hidden entirely on Windows on ARM: @cursor/sdk has no win32-arm64 build,
     // so the card could only ever offer a provider that cannot start.
     // See shared/providerPlatformSupport.ts.
-    isAvailable: () => GROK_BUILD_CLOUD_VISIBLE && cursorProviderAvailable(),
+    // The page stays so an existing Cloud chat can refresh its Cursor API key.
+    isAvailable: () => cursorProviderAvailable(),
     permissions: { family: "cursor", isCliWrapped: true, key: "cursor" },
     signOut: (ctx) => ctx.actions.logoutCursor(),
     status: (ctx) => {
@@ -191,7 +192,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
         return {
           state: "connected",
           label: SIGNED_IN_LABEL,
-          message: `Signed in. ${BRAND.NAME} uses this key for Cursor chat and Cursor Cloud agents.`,
+          message: `Signed in. ${BRAND.NAME} uses this key for Cursor chats.`,
           account: (ctx.cursorAuth?.email ?? ctx.status?.providerConnections?.cursor?.accountEmail)?.trim() || null,
         };
       }

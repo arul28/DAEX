@@ -78,7 +78,7 @@ export function variablesForTrigger(triggerType: string): VariableGroup[] {
   } else if (source === "linear") {
     groups.push({ title: "Linear issue", variables: LINEAR_VARS });
   } else if (source === "cursor") {
-    groups.push({ title: "Cursor Cloud", variables: CURSOR_CLOUD_VARS });
+    groups.push({ title: "Cloud", variables: CURSOR_CLOUD_VARS });
   } else if (source === "webhook" && triggerType === "webhook") {
     // Specific fields (`{{trigger.body.issue.title}}`) come from the webhook
     // panel's field picker, which reads them from a real delivery.

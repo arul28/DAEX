@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { ADE_SESSION_STATUS_PROTOCOL_GUIDANCE } from "../../../shared/adeCliGuidance";
 import { ADE_CURSOR_AGENT_LEDGER_GUIDANCE, isAgentLedgerPromptEnabled } from "../../../shared/agentLedger";
 import { buildNativeSubagentRoutingGuidance } from "../ai/tools/systemPrompt";
+import { GROK_BUILD_CLOUD_VISIBLE } from "../../../shared/grokBuildCloud";
 
 const TOTAL_BUDGET_BYTES = 3 * 1024;
 // Small enough that the subagent routing section stays whole with the packaged
@@ -135,11 +136,13 @@ export const buildCursorSdkSystemPrompt = (
   const sections: { name: string; bytes: number; truncated: boolean }[] = [];
   const blocks: string[] = [];
 
-  const cloud = buildCloudCapabilitySection(inputs.runtime);
-  const cloudT = truncateFromEnd(cloud, CLOUD_BUDGET);
-  if (cloudT.value.length) {
-    blocks.push(`## Cursor Cloud capability\n${cloudT.value}`);
-    sections.push({ name: "cloud", bytes: cloudT.value.length, truncated: cloudT.truncated });
+  if (GROK_BUILD_CLOUD_VISIBLE) {
+    const cloud = buildCloudCapabilitySection(inputs.runtime);
+    const cloudT = truncateFromEnd(cloud, CLOUD_BUDGET);
+    if (cloudT.value.length) {
+      blocks.push(`## Cursor Cloud capability\n${cloudT.value}`);
+      sections.push({ name: "cloud", bytes: cloudT.value.length, truncated: cloudT.truncated });
+    }
   }
 
   blocks.push(ADE_SESSION_STATUS_PROTOCOL_GUIDANCE);
@@ -156,7 +159,9 @@ export const buildCursorSdkSystemPrompt = (
     blocks.push(
       [
         "## DAEX CLI primer",
-        "Lane shells have a `daex` command that drives the same project DB through the machine runtime endpoint (`ade` is the same command and still works). The `daex cursor cloud` subcommands (e.g. `agents list`, `agents create`, `agents send`, `agents cancel`) mirror the SDK surface above. Run `daex <command> --help` for full flags.",
+        GROK_BUILD_CLOUD_VISIBLE
+          ? "Lane shells have a `daex` command that drives the same project DB through the machine runtime endpoint (`ade` is the same command and still works). The `daex cursor cloud` subcommands (e.g. `agents list`, `agents create`, `agents send`, `agents cancel`) mirror the SDK surface above. Run `daex <command> --help` for full flags."
+          : "Lane shells have a `daex` command that drives the same project DB through the machine runtime endpoint (`ade` is the same command and still works). Run `daex <command> --help` for full flags.",
         cliT.value,
       ].join("\n"),
     );

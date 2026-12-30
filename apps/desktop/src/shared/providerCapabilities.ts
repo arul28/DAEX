@@ -234,7 +234,7 @@ const CLI_SIGN_IN: Readonly<Record<ProviderId, Support>> = {
   codex: cliSignIn("`auth.json` in the launch's `CODEX_HOME`", "its sign-in onboarding, or \"access token could not be refreshed\""),
   cursor: {
     level: "daex",
-    via: "`auth.json` in `GROK_HOME` or `XAI_API_KEY` before launch, then Grok Build's signed-out screen (\"Sign in with grok.com\")",
+    via: "`auth.json` in `GROK_HOME` or `XAI_API_KEY` before launch, then Grok Build's signed-out screen (\"Sign in with Grok\", \"Sign in with Grok Build\", or \"Not logged in. Run grok login\")",
   },
   droid: cliSignIn("Factory's `auth.v2.*` files or `FACTORY_API_KEY`", "\"Authentication failed. Please log in using /login\""),
   opencode: none("Opens on OpenCode's free models when signed out, so there is nothing to hold; `/connect` adds a provider in the TUI."),
@@ -242,7 +242,7 @@ const CLI_SIGN_IN: Readonly<Record<ProviderId, Support>> = {
   muse: cliSignIn("`auth.json`, `META_API_KEY` or a saved key (on macOS the Keychain is not read)", "\"Not logged in … run /login\""),
   qwen: cliSignIn("`oauth_creds.json`, `.env`, settings or a key in the env", "the \"Connect a Provider\" dialog"),
   kimi: cliSignIn("the token file Kimi reads (a keyring login is not read)", "\"Model: not set\", or \"Model … is not configured\""),
-  grok: cliSignIn("`auth.json` in `GROK_HOME` or `XAI_API_KEY`", "\"Sign in with grok.com\""),
+  grok: cliSignIn("`auth.json` in `GROK_HOME`, `XAI_API_KEY`, or a saved xAI key", "\"Sign in with Grok\", \"Sign in with Grok Build\", or \"Not logged in. Run grok login\""),
   copilot: cliSignIn("`copilot login` in `config.json`, a token in the env, or `gh` hosts", "\"not logged in\" on its composer"),
   devin: cliSignIn("`credentials.toml`, `WINDSURF_API_KEY` or a saved key", "\"How would you like to log in?\""),
   antigravity: cliSignIn("Antigravity's saved Google sign-in", "\"Select login method\""),

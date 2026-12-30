@@ -20,8 +20,10 @@ import { confirmDialog } from "../../../ui/dialog";
 import { ProviderErrorRow, SourceBadge } from "../providerUi";
 import {
   DEFAULT_API_CREDENTIAL_ID,
+  nativeKeyProvider,
   type ApiCredentialSummary,
 } from "../../../../../shared/types/apiCredentials";
+import { ProviderApiKeySheet } from "./ProviderApiKeySheet";
 import type { SettingsProviderId } from "../types";
 import { AddApiKeySheet, type ApiKeyDraft } from "./AddApiKeySheet";
 import { useApiCredentials } from "./useApiCredentials";
@@ -398,7 +400,16 @@ export function ProviderApiKeysPanel({
       )}
     </ProviderPanel>
     {/* Outside the panel: a folded panel must still open its own sheet. */}
-    {sheet ? (
+    {sheet && nativeKeyProvider(provider) === "xai" ? (
+      <ProviderApiKeySheet
+        provider="xai"
+        open
+        pin={pin}
+        onSaved={() => { void reload(); }}
+        onDeleted={() => { void reload(); }}
+        onClose={() => setSheet(null)}
+      />
+    ) : sheet ? (
       <AddApiKeySheet
         spec={spec}
         providerLabel={providerLabel}

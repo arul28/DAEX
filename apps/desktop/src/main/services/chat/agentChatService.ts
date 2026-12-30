@@ -1724,7 +1724,7 @@ import {
   buildProviderGroupBlocks,
   createModelOrderMap,
 } from "../../../shared/modelCatalog";
-import { detectAllAuth, detectCliAuthStatuses } from "../ai/authDetector";
+import { detectAllAuth, detectCliAuthStatuses, readAgentCliSavedLogin } from "../ai/authDetector";
 import { antigravityAuthGeneration, inspectAntigravityCredentials } from "../ai/antigravityAuth";
 import { probeAcpProviderAuth } from "../ai/acpAuthProbe";
 import { mayAskProviderInBackground } from "../tools/agentToolDemand";
@@ -2666,7 +2666,7 @@ import { listAccountProviderApiKeys, markProviderApiKeyRejected, type ProviderKe
 import { cliOnlySubscriptionSentence as cloudSubscriptionRefusalMessage } from "../../../shared/cloudSignIns";
 import { cloudProviderKeyEligible, isInvalidProviderKey, nativeKeyProvider, providerKeyEligible, providerKeyErrorName } from "../../../shared/types/apiCredentials";
 import { isCliPresetGatedHarness } from "../../../shared/harnessPresetCliGate";
-import { apiKeyGeneration, getApiCredentialSummary, getApiKey } from "../ai/apiKeyStore";
+import { apiKeyGeneration, getApiCredentialKey, getApiCredentialSummary, getApiKey } from "../ai/apiKeyStore";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
 import {
   CALLER_MCP_CAPABLE_PROVIDERS,
@@ -18605,6 +18605,17 @@ export function createAgentChatService(args: {
         for (const name of Object.keys(env)) if (name.toUpperCase() === "ANTHROPIC_BASE_URL") delete env[name];
       }
       Object.assign(env, presetPlan.env);
+    } else if (managed.session.provider === "grok" && !env.XAI_API_KEY?.trim()) {
+      // A saved xAI key starts a signed-out Grok Build chat the same way other native keys do.
+      const key = newChatKeySummary("xai");
+      if (key?.source === "store" && !key.baseUrl && providerKeyEligible(key, managed.session.credentialId === DEFAULT_API_CREDENTIAL_ID)) {
+        try {
+          const stored = getApiCredentialKey("xai")?.trim();
+          if (stored) env.XAI_API_KEY = stored;
+        } catch {
+          // The key store can be unavailable in an embedded runtime.
+        }
+      }
     } else if (instance) {
       // A broken subscription remains selected. Never silently change billing.
       const subscription = Boolean(instance.signedIn || instance.loginBroken || instance.environmentLogin
@@ -74504,6 +74515,14 @@ export function createAgentChatService(args: {
       const before = newChatKeySummary(effectiveProvider === "claude" ? "anthropic" : "openai")?.keyVersion;
       effectiveCredentialId = await newChatKey(effectiveProvider, launchContext.laneWorktreePath);
       if (effectiveCredentialId) selectedKeyVersion ??= before;
+    }
+    if (mayPickKey && effectiveProvider === "grok" && !trimmedPresetId && !effectiveCredentialId) {
+      const key = newChatKeySummary("xai");
+      const signedIn = await readAgentCliSavedLogin("grok").then((row) => row.signedIn).catch(() => false);
+      if (!signedIn && key?.source === "store" && !key.baseUrl && providerKeyEligible(key)) {
+        effectiveCredentialId = DEFAULT_API_CREDENTIAL_ID;
+        selectedKeyVersion ??= key.keyVersion;
+      }
     }
     if (!direct && (effectiveProvider === "claude" || effectiveProvider === "codex")) {
       if (effectiveCredentialId && !trimmedPresetId

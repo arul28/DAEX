@@ -237,7 +237,7 @@ enum WorkSettingsCatalog {
     "agents.provider.opencode": Setting(id: "agents.provider.opencode", path: "Providers › OpenCode", page: "agents", locked: true),
     "agents.provider.qwen": Setting(id: "agents.provider.qwen", path: "Providers › Qwen Code", page: "agents", locked: true),
     "agents.provider.kimi": Setting(id: "agents.provider.kimi", path: "Providers › Kimi", page: "agents", locked: true),
-    "agents.provider.grok": Setting(id: "agents.provider.grok", path: "Providers › Grok", page: "agents", locked: true),
+    "agents.provider.grok": Setting(id: "agents.provider.grok", path: "Providers › Grok Build", page: "agents", locked: true),
     "agents.provider.copilot": Setting(id: "agents.provider.copilot", path: "Providers › GitHub Copilot", page: "agents", locked: true),
     "agents.provider.devin": Setting(id: "agents.provider.devin", path: "Providers › Devin", page: "agents", locked: true),
     "agents.provider.antigravity": Setting(id: "agents.provider.antigravity", path: "Providers › Antigravity", page: "agents", locked: true),

@@ -129,8 +129,7 @@ Agent-focused command-line interface for DAEX.
     $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
-    $ daex cursor cloud agents | runs | artifacts | repos | models | me
-                                                    Drive Cursor Cloud agents via @cursor/sdk
+
 
   Global options:
     --project-root <path>   DAEX project root. Inside a lane worktree, this resolves to the parent project.
@@ -854,10 +853,8 @@ Work chats
     $ daex chat steer <session> --text "context" --dispatch interrupt
                                                     Deliver into the running turn: inline | interrupt.
                                                     Omit --dispatch to stage for the next turn.
-                                                    Claude and Cursor take inline and interrupt; Codex and
-                                                    OpenCode take inline only. Cursor's interrupt cancels
-                                                    and resends in the same chat, and a Cursor cloud run
-                                                    declines inline and stages instead. Other providers
+                                                    Claude takes inline and interrupt; Codex and
+                                                    OpenCode take inline only. Other providers
                                                     reject the flag outright and nothing is sent; omit
                                                     --dispatch to stage the message.
     $ daex chat wait <session> --for idle --timeout 10m  (or --timeout-ms 600000)
@@ -1185,8 +1182,7 @@ Agent-focused command-line interface for DAEX.
     $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
-    $ daex cursor cloud agents | runs | artifacts | repos | models | me
-                                                    Drive Cursor Cloud agents via @cursor/sdk
+
 
   Global options:
     --project-root <path>   DAEX project root. Inside a lane worktree, this resolves to the parent project.
@@ -1530,8 +1526,7 @@ Agent-focused command-line interface for DAEX.
     $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
-    $ daex cursor cloud agents | runs | artifacts | repos | models | me
-                                                    Drive Cursor Cloud agents via @cursor/sdk
+
 
   Global options:
     --project-root <path>   DAEX project root. Inside a lane worktree, this resolves to the parent project.
@@ -2915,23 +2910,4 @@ DAEX actions
     $ daex actions status --text                    Runtime action availability
 
 ## daex cursor --help
-Cursor Cloud (via @cursor/sdk)
-
-  Two DAEX entry points are mirrored here:
-    1. "Send to Cursor Cloud"      daex cursor cloud agents create --repo ... --prompt ...
-    2. "Open existing cloud chat"  daex cursor cloud agents resume --agent <id> --prompt ...
-
-    $ daex cursor cloud agents list | create | resume | show | archive | unarchive | delete | cancel
-    $ daex cursor cloud runs list | show | cancel
-    $ daex cursor cloud artifacts list | download
-    $ daex cursor cloud repos list
-    $ daex cursor cloud models list
-    $ daex cursor cloud me
-
-  Auth:
-    --api-key <key>        Cursor API key. Falls back to CURSOR_API_KEY env var.
-
-  Output:
-    --json                 Machine-readable JSON (default).
-    --text                 Compact human-readable summary.
-    --compact              Single-line JSON (with --json).
+Cursor Cloud is hidden.

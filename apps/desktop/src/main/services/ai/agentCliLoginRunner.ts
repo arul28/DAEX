@@ -156,8 +156,9 @@ type ProviderLoginSpec = {
   cliFolderOnPath?: boolean;
 };
 
-/** Browser login on a computer that has a browser. Device-auth on Cloud, SSH, and headless Linux. */
-export function grokLoginNeedsDeviceAuth(env: NodeJS.ProcessEnv = process.env): boolean {
+/** Browser login only when the person is at this computer. Device-auth on Cloud, SSH, headless Linux, and any remote start. */
+export function grokLoginNeedsDeviceAuth(env: NodeJS.ProcessEnv = process.env, deviceAuth = false): boolean {
+  if (deviceAuth) return true;
   if (isAdeCloudComputer(env)) return true;
   if (env.SSH_CONNECTION?.trim() || env.SSH_TTY?.trim() || env.SSH_CLIENT?.trim()) return true;
   if (process.platform === "linux" && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) return true;
@@ -168,6 +169,7 @@ const SPECS: Readonly<Record<AgentCliLoginProvider, ProviderLoginSpec>> = {
   // Device flow. Not `--oauth`: that waits on a loopback callback, which a
   // browser on another machine cannot reach.
   grok: { label: "Grok Build", args: () => ["login", "--oauth"], hosts: ["x.ai", "grok.com"], deviceCode: true, pasteCode: false, opensBrowser: true },
+  // Spawn picks `--device-auth` when the person is not at this computer.
   // The manual flow skips a menu: a link, then a pasted code.
   devin: {
     label: "Devin",
@@ -243,6 +245,8 @@ type LoginRecord = {
   savedLoginRejected: boolean;
   /** To another account, so a login that works is moved aside too. */
   switchAccount: boolean;
+  /** The person is not at this computer, so Grok uses device-auth. */
+  deviceAuth: boolean;
   /** A dead login moved aside for this sign-in: dropped when it succeeds, put back otherwise. */
   setAside: LoginSetAside | null;
   pty: AgentCliLoginPty | null;
@@ -508,7 +512,7 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
     const provider = record.status.provider;
     const spec = SPECS[provider];
     const grokArgs = provider === "grok"
-      ? (grokLoginNeedsDeviceAuth(record.env) ? ["login", "--device-auth"] : ["login", "--oauth"])
+      ? (grokLoginNeedsDeviceAuth(record.env, record.deviceAuth) ? ["login", "--device-auth"] : ["login", "--oauth"])
       : spec.args({ kimiRegion: record.kimiRegion });
     const args = [...cli.leadingArgs, ...grokArgs];
     const env: NodeJS.ProcessEnv = { ...record.env, ...cli.env, TERM: "xterm-256color" };
@@ -581,7 +585,7 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
         state: "running",
         url: null,
         awaitingCode: false,
-        opensBrowser: provider === "grok" ? !grokLoginNeedsDeviceAuth(env) : spec.opensBrowser,
+        opensBrowser: provider === "grok" ? !grokLoginNeedsDeviceAuth(env, args.deviceAuth === true) : spec.opensBrowser,
         downloading: null,
         output: "",
         startedAt: now().toISOString(),
@@ -591,6 +595,7 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
       baseline,
       savedLoginRejected: args.savedLoginRejected === true,
       switchAccount: args.switchAccount === true,
+      deviceAuth: args.deviceAuth === true,
       setAside: null,
       pty: null,
       rawOutput: "",
