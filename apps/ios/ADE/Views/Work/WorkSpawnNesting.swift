@@ -627,10 +627,11 @@ private func workAttachedShellPlacement(
     return .filed(parentId: parentId)
   }
   if workIsArchivedAttachedShell(session) {
-    // Active Work filters out archived rows before placement runs; in the
-    // Archived view keep archived shells top-level so they remain reopenable
-    // even when Chat Info hides archived shells or their owner is still active.
-    return .topLevel
+    // In the Archived filter an active owner is excluded (`parent == nil`), so
+    // keep archived shells top-level and reopenable there; when the owner is
+    // present in the same roster, file under it (and an archived owner's Chat
+    // Info lists its archived shells).
+    return parent != nil ? .filed(parentId: parentId) : .topLevel
   }
   // Chat Info lists the command history, including for a shelf Lead.
   // Never promote a failed run just because its chat paged out.
@@ -1260,7 +1261,7 @@ func workChatChildRoster(
   var shells: [TerminalSessionSummary] = []
   for session in sessions where session.id != parentId && childrenById[session.id] == nil {
     if session.toolType == "shell", session.chatSessionId != nil {
-      if !isArchived(session), let directOwner = parentage.chat(session.chatSessionId, namedBy: session) {
+      if (!isArchived(session) || isArchived(parent)), let directOwner = parentage.chat(session.chatSessionId, namedBy: session) {
         if directOwner.id == parentId
           || (childrenById[directOwner.id] != nil && !isWorkChatToolType(directOwner.toolType)) {
           shells.append(session)
