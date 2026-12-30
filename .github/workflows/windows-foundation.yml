@@ -207,6 +207,7 @@ jobs:
           src/main/services/chat/cursorSdkPolicy.test.ts
           src/main/services/chat/readOnlyShellCommand.test.ts
           src/main/services/externalSessions/discoveryUtils.test.ts
+          src/main/services/externalSessions/discoverProviders.test.ts
           src/main/services/externalSessions/externalSessionsService.test.ts
           src/main/services/git/daexAutoSaveService.test.ts
           src/main/services/usage/usageStatsDbWorker.test.ts
