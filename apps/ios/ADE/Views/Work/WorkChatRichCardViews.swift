@@ -4014,6 +4014,7 @@ struct WorkChatInfoSectionStyle {
   /// "Reporting to" arrow (`arrow.turn.up.left`).
   static let managing = WorkChatInfoSectionStyle(title: "Managing", symbol: "arrow.turn.down.right", tone: ADEColor.accent)
   static let background = WorkChatInfoSectionStyle(title: "Background", symbol: "terminal", tone: ADEColor.seriesTokenCache)
+  static let shells = WorkChatInfoSectionStyle(title: "Shells", symbol: "terminal.fill", tone: ADEColor.seriesTokenCache)
   static let schedule = WorkChatInfoSectionStyle(title: "Schedule", symbol: "clock", tone: ADEColor.info)
   static let proof = WorkChatInfoSectionStyle(title: "Proof", symbol: "photo.on.rectangle", tone: ADEColor.success)
   static let sources = WorkChatInfoSectionStyle(title: "Sources", symbol: "link", tone: ADEColor.tintGraph)
@@ -4197,6 +4198,9 @@ struct WorkChatInfoDetailsSheet: View {
   var setGoalLockedReason: String? = nil
   /// The chat's team board entry (`WorkTeamBoardEntry`); draws nothing when the chat runs no team.
   var teamEntry: AnyView? = nil
+  let shells: [TerminalSessionSummary]
+  let onOpenShell: ((TerminalSessionSummary) -> Void)?
+  @State private var shellLimit = 8
   @SavedSetting private var paneUiRaw: String
   @SavedSetting private var paneClearedRaw: String
   @State private var showAllSections: Set<String> = []
@@ -4246,8 +4250,12 @@ struct WorkChatInfoDetailsSheet: View {
     accountFooter: AnyView? = nil,
     onSetGoal: ((String) -> Void)? = nil,
     setGoalLockedReason: String? = nil,
-    teamEntry: AnyView? = nil
+    teamEntry: AnyView? = nil,
+    shells: [TerminalSessionSummary] = [],
+    onOpenShell: ((TerminalSessionSummary) -> Void)? = nil
   ) {
+    self.shells = sections.contains(.info) ? shells : []
+    self.onOpenShell = onOpenShell
     self.accountFooter = accountFooter
     self.teamEntry = sections.contains(.agents) ? teamEntry : nil
     self.onSetGoal = sections.contains(.info) ? onSetGoal : nil
@@ -4329,7 +4337,7 @@ struct WorkChatInfoDetailsSheet: View {
   private var isEmpty: Bool {
     subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && !hasSchedule
       && sourceRefs.isEmpty && omittedSourceRefCount == 0
-      && taskList == nil && !showsProofSection
+      && taskList == nil && !showsProofSection && shells.isEmpty
       && !(leadConfig != nil && sections.contains(.agents))
   }
 
@@ -4795,6 +4803,11 @@ struct WorkChatInfoDetailsSheet: View {
                 }
               }
             }
+            if !shells.isEmpty, let onOpenShell {
+              infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && !hasSchedule && !showsProofSection && sourceRefs.isEmpty && omittedSourceRefCount == 0) {
+                shellSection(open: onOpenShell)
+              }
+            }
           }
         }
         .padding(.horizontal, 16)
@@ -4979,6 +4992,35 @@ struct WorkChatInfoDetailsSheet: View {
         .tracking(0.6)
         .textCase(.uppercase)
         .foregroundStyle(ADEColor.textMuted)
+    }
+  }
+
+  /// Keep long command histories out of the way until the reader asks for them.
+  private func shellSection(open: @escaping (TerminalSessionSummary) -> Void) -> some View {
+    DisclosureGroup {
+      ForEach(shells.prefix(shellLimit)) { shell in
+        Button {
+          open(shell)
+        } label: {
+          WorkSessionRow(
+            session: shell, lane: nil, chatSummary: nil, status: shell.status,
+            isArchived: false, isSelected: false, compact: true, showsLaneIdentity: false
+          )
+          .frame(minHeight: 44)
+          .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+      }
+      if shellLimit < shells.count {
+        quietButton("Show more shells") { shellLimit += 16 }
+      }
+    } label: {
+      HStack {
+        headerLabel(.shells)
+        Spacer()
+        headerHint(String(shells.count))
+      }
+      .frame(minHeight: 44)
     }
   }
 
