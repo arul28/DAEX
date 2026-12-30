@@ -153,7 +153,7 @@ export type ApplePlanPeerMac = {
   verifiedOwn?: boolean;
   /** False when the account settings cache has not hydrated yet (fail-closed: never defaults ON). */
   checksLoaded?: boolean;
-  /** Whether automatic simulator checks are enabled for this computer (default true unless user turned it off). */
+  /** Automatic simulator checks on this peer require both checksAllowed and checksAllowedExplicit to be true. */
   checksAllowed?: boolean;
   /** True when the user explicitly saved `machine.checks-allowed.<key>`. */
   checksAllowedExplicit?: boolean;

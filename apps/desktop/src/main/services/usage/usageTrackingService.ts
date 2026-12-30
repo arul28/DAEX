@@ -4040,10 +4040,10 @@ export function createUsageTrackingService({
       }
       return changed;
     },
-    readAll: () => {
+    readAll: (excludeMachineKey) => {
       const byMachine = new Map<string, AdeUsageRollup>();
       for (const scope of allScopes()) {
-        for (const rollup of scope.rollupStore.readAll()) {
+        for (const rollup of scope.rollupStore.readAll(excludeMachineKey)) {
           const existing = byMachine.get(rollup.machineKey);
           if (existing && Date.parse(existing.capturedAt) >= Date.parse(rollup.capturedAt)) continue;
           byMachine.set(rollup.machineKey, rollup);
@@ -4449,7 +4449,9 @@ export function createUsageTrackingService({
       liveAccounts: lastSnapshot.accounts ?? [],
     }];
     const seen = new Set<string>([localKey]);
-    for (const rollup of accountRollupStore.readAll()) {
+    // Skip loading this computer's stored history from every project replica.
+    // The first activity read still needs its own stored metadata after a restart.
+    for (const rollup of accountRollupStore.readAll(localKey)) {
       if (rollup.machineKey === localKey) continue;
       seen.add(rollup.machineKey);
       const live = peerQuota.get(rollup.machineKey);

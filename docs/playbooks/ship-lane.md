@@ -1040,18 +1040,13 @@ ingestion remain supported and independently tested. Clean-host Stable/Beta
 coexistence, second-account pipe denial, reboot/restart recovery,
 signed/installed update proof, and real GUI captures are external host evidence;
 list missing artifacts as blockers rather than claiming them from mocks.
-"External" names the host, not who captures it: before listing one as missing,
-run `daex machines list --projects --capabilities --text` and `daex devices
---text`. On a `healthy` own computer that has this project and `checks: auto`,
-run a normal `--machine` shell check directly and say what ran where; ask with
-`daex chat ask` only when shell approval is required (`busy`/low-resource,
-`checks: ask`, `--clone`, heavy work, or opens windows there). For iOS/Android
-device proofs, use `daex apple` / `daex android` and keep the person's saved
-computer — when load alone blocks it (`device_pick_cooling` /
-`answerWait.state = cooling`), wait for DAEX's wake instead of re-asking or
-switching. Only steps that need a person's hands (a keypress no DAEX surface
-can make, a permission or password prompt, a clean-host install) stay with the
-owner, as a short concrete list.
+Before listing external proof as missing, inspect permitted machines with
+`daex machines list --projects --capabilities --text` and `daex devices --text`.
+Follow the [machine choice and approval rules](../features/sync-and-multi-device/devices-and-machines.md#where-iphone-android-and-mac-app-work-runs-the-persons-pick).
+Route with `--machine`, keep the active session through proof and cleanup,
+and report what ran where. Only steps that need a person's hands
+(a keypress no DAEX surface can make, a permission or password prompt, a
+clean-host install) stay with the owner, as a short concrete list.
 
 **Shared-flow per-client proof gate.** Whenever `/quality`'s **Shared-flow
 parity** applies (including shared navigation, identity, status, or entry points

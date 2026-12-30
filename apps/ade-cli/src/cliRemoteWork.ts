@@ -913,8 +913,9 @@ export async function pushFileToWorkCopy(
     REMOTE_WORK_FILE_CHUNK_BYTES,
     typeof begun.chunkBytes === "number" && begun.chunkBytes > 0 ? begun.chunkBytes : REMOTE_WORK_FILE_CHUNK_BYTES,
   );
-  const fd = fs.openSync(localPath, "r");
+  let fd: number | undefined;
   try {
+    fd = fs.openSync(localPath, "r");
     const buffer = Buffer.alloc(chunkBytes);
     let offset = 0;
     while (offset < stat.size) {
@@ -938,7 +939,7 @@ export async function pushFileToWorkCopy(
     await call({ op: "push_abort", ...folder, transferId }).catch(() => undefined);
     throw error;
   } finally {
-    fs.closeSync(fd);
+    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 

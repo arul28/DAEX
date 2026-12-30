@@ -1,15 +1,9 @@
 /* ──────────────────────────────────────────────────────────────────────────
-   ZERO-NAG LOCAL COMPUTER VERIFICATION TRUST & LIVE HEALTH ASSESSMENT.
+   CHECKS ON OTHER COMPUTERS AND LIVE HEALTH ASSESSMENT
 
-   Your own local computers cost $0 for iOS Simulator and Android Emulator
-   checks. When a verified non-Cloud local computer has healthy headroom
-   (memory, CPU, active builds, battery, disk) and the person hasn't turned
-   auto-checks off for it, DAEX lets agents run Simulator / Emulator checks
-   there without interrupting with an approval card.
-
-   When the computer is under heavy load / tight memory, OR the person turned
-   off auto-checks for it, OR DAEX Cloud / Mac desktop / App Control / screen
-   control is involved, DAEX asks the person first.
+   Running iOS Simulator or Android Emulator checks automatically on another
+   personal computer requires explicit permission for that computer.
+   Local checks on the current computer are independent of this setting.
 
    Account setting key (dot-separated so push-relay `parseSettingKey`
    `/^[A-Za-z0-9][A-Za-z0-9._-]*$/` accepts it):
@@ -20,7 +14,7 @@
    ────────────────────────────────────────────────────────────────────────── */
 
 import { ACCOUNT_SCOPE_ALL } from "./accountSettingsScope";
-import type { DevicePickKind } from "./devicePicks";
+import type { DevicePickKind, ResolvedDevicePick } from "./devicePicks";
 import type { MachineMemoryStressLevel, MachineMemoryStressReason } from "./types/machineStats";
 
 /** Account settings key prefix (scope `all`) for per-computer automatic checks trust. */
@@ -62,7 +56,7 @@ export function machineChecksKeyFromSetting(settingKey: string | null | undefine
  * Reads a stored `machine.checks-allowed.<key>` value.
  * - Explicit `false` (or `{ allowed: false }`): user turned auto-checks OFF -> always ask.
  * - Explicit `true` (or `{ allowed: true }`): user explicitly enabled auto-checks.
- * - Absent / unset: ON by default (`allowed: true, explicit: false`) for verified healthy local computers.
+ * - Absent or unrecognized values grant no permission and carry no revocation.
  */
 export function readMachineChecksSetting(
   raw: unknown,
@@ -82,7 +76,7 @@ export function readMachineChecksSetting(
     if (obj.allowed === false) return { allowed: false, explicit: true, updatedAtMs: ts };
     if (obj.allowed === true) return { allowed: true, explicit: true, updatedAtMs: ts };
   }
-  return { allowed: true, explicit: false, updatedAtMs: null };
+  return { allowed: false, explicit: false, updatedAtMs: null };
 }
 
 export type MachineChecksSettingState = {
@@ -169,6 +163,10 @@ export type PeerAutoChecksBlockReason =
   | "not_eligible"
   | "setting_unloaded"
   | "setting_off"
+  /** Verified, eligible and healthy. A chat approval can cover this peer. */
+  | "setting_unset"
+  /** Keep separate from load-only "busy", which can resume previously authorized work. */
+  | "setting_unset_busy"
   | "busy"
   | "health_unavailable"
   | "unsupported";
@@ -236,7 +234,7 @@ export function evaluateSavedPeerPick(input: {
       notice: `Automatic checks are turned off for ${machineName}. Confirm where to run your app.`,
     };
   }
-  const withinGrace = Number.isFinite(savedAtMs)
+  const withinGrace = Number.isFinite(savedAtMs) && savedAtMs > 0
     && nowMs - savedAtMs <= graceMs
     && savedAtMs - nowMs <= SAVED_PEER_PICK_FUTURE_SKEW_MS;
   if (withinGrace) return { reuse: true, notice: null };
@@ -261,14 +259,35 @@ export function evaluateSavedPeerPick(input: {
       notice: `Automatic checks are turned off for ${machineName}. Confirm where to run your app.`,
     };
   }
+  if (decision.reason === "setting_unset") {
+    return { reuse: false, notice: `Confirm whether to run checks on ${machineName}.` };
+  }
   return {
     reuse: false,
     notice: decision.notice?.trim() || `Couldn't verify ${machineName}'s current availability. Confirm where to run your app.`,
   };
 }
 
+/** Apply a verified personal-machine grant after the fresh eligibility
+ * probe. A one-time answer while auto checks are disabled covers only
+ * its immediate, healthy continuation, never another kind of work. */
+export function applyPeerApproval(
+  decision: PeerAutoChecksDecision,
+  grant: ResolvedDevicePick | "saved-pick",
+  nowMs: number,
+): PeerAutoChecksDecision {
+  if (decision.ownershipFailed || (grant !== "saved-pick" && grant.price)) return decision;
+  if (decision.reason === "setting_unset") return { ...decision, allow: true };
+  if (decision.reason === "setting_unset_busy") return { ...decision, reason: "busy" };
+  if (grant !== "saved-pick" && grant.currentAnswer && decision.reason === "setting_off" && decision.load?.status === "healthy"
+    && evaluateSavedPeerPick({ decision, savedAtMs: parseSavedPickAtMs(grant.at), nowMs, machineName: grant.label }).reuse) {
+    return { ...decision, allow: true };
+  }
+  return decision;
+}
+
 /**
- * Explicit allowlist for zero-nag local verification auto-allow.
+ * Domains covered by per-computer permission for automatic checks.
  * Strictly iOS Simulator and Android Emulator ONLY.
  * NEVER `mac` (`mac_desktop`, `app_control`), `screen-control`, or DAEX Cloud.
  */
@@ -498,7 +517,7 @@ export function isMachineHealthSnapshot(value: unknown): value is MachineHealthS
  * - unverified peers (`verifiedOwn !== true`), Cloud targets, borrowed runners, or Cloud hosts
  * - domains outside the strict `ios_simulator`/`android_emulator` allowlist
  * - cold/unhydrated account settings (`setting.loaded !== true`)
- * - explicit user opt-out (`setting.allowed === false`)
+ * - missing permission or explicit user opt-out
  * - modern peers whose health probe failed/timed out (`health.status === "unavailable"`)
  * - busy/critical live load (returns a clear busy notice for the approval card)
  *
@@ -544,17 +563,20 @@ export function evaluatePeerAutoChecks(input: {
   if (!input.setting.loaded) {
     return { allow: false, reason: "setting_unloaded", ...loadDetails };
   }
-  if (!input.setting.allowed) {
+  if (input.setting.explicit && !input.setting.allowed) {
     return { allow: false, reason: "setting_off", settingRevokedAtMs: input.setting.updatedAtMs, ...loadDetails };
   }
+  // Older callers can still pass { allowed: true, explicit: false } for an unset preference.
+  const optedIn = input.setting.explicit === true && input.setting.allowed === true;
   if (input.health.status === "available") {
     if (!load) return { allow: false, reason: "health_unavailable" };
-    if (load.status === "healthy") return { allow: true, load };
-    return { allow: false, reason: "busy", busy: true, load, notice: busyNotice };
+    if (load.status === "healthy") {
+      return optedIn ? { allow: true, load } : { allow: false, reason: "setting_unset", load };
+    }
+    return { allow: false, reason: optedIn ? "busy" : "setting_unset_busy", busy: true, load, notice: busyNotice };
   }
   if (input.health.status === "unsupported") {
-    const allowed = input.setting.explicit && input.setting.allowed;
-    return allowed ? { allow: true } : { allow: false, reason: "unsupported" };
+    return optedIn ? { allow: true } : { allow: false, reason: "unsupported" };
   }
   // `unavailable`: modern peer whose probe failed/timed out -> fail closed and ask.
   return { allow: false, reason: "health_unavailable" };

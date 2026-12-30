@@ -275,6 +275,7 @@ export function usageActionFromRpcDomain(domain: string, action: string): string
   if (domain === "chat") {
     const aliases: Record<string, string> = {
       createSession: "create",
+      createDraftWithImages: "createDraft",
       launchCli: "launch",
       launchHeadless: "launch",
       sendMessage: "send",

@@ -259,9 +259,8 @@ export function MachinePreferenceRow({ machineKey, name }: { machineKey: string 
 
 /**
  * "Let agents run checks here without asking" (`machine.checks-allowed.<key>`).
- * Default ON for your own local computers while they have comfortable memory/CPU
- * headroom; toggle OFF to always ask with a card first. Stays visible and dimmed
- * with reason for DAEX Cloud computers and signed-out accounts (`settings-map.md`).
+ * Off until the person opts in to automatic checks on this computer.
+ * Stays visible and dimmed for DAEX Cloud computers and signed-out accounts.
  */
 export function MachineChecksRow({
   machineKey,

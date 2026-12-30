@@ -81,7 +81,8 @@ The Worker var `CLOUD_PHONE_ACCESS` decides who has it, with no app release:
 - `CLOUD_PHONES_PAUSED=1` refuses new phones (503 `phone_paused`).
 
 In DAEX, the iPhone tool's "Runs on" row shows the "DAEX Cloud" chip only with
-access (else "DAEX Cloud soon"). Picking it equals `daex devices use ios@cloud`.
+access (else "DAEX Cloud soon"). Both the chip and `daex devices use ios@cloud`
+target the cloud iPhone. An agent naming that target grants no spending approval.
 
 Manage the beta list with `scripts/cloud-owner.mjs phone <account> on|off`
 ([account-test-tool.md](../ade-cloud/account-test-tool.md)), or the owner route

@@ -273,6 +273,25 @@ export function flagNamesOutsideFreeText(args: readonly string[]): Set<string> {
   return flags;
 }
 
+/** A device command may repeat its source lane. Only a different lane
+ * selects another workspace. Validate targets before Cloud phone routing. */
+export function deviceTargetFlags(args: readonly string[]): { machine: boolean; otherLane: boolean } {
+  const ownLane = process.env.ADE_LANE_ID?.trim();
+  let machine = false;
+  let otherLane = false;
+  walkWordsOutsideFreeText(args, (token, index) => {
+    if (/^--(?:machine|all-machines)(?:=|$)/.test(token)) {
+      if (machine) throw new CliUsageError("Pass only one --machine or --all-machines.");
+      machine = true;
+    }
+    if (/^--lane(?:-id)?(?:=|$)/.test(token)) {
+      const value = token.includes("=") ? token.slice(token.indexOf("=") + 1) : args[index + 1];
+      if (!ownLane || value?.trim() !== ownLane) otherLane = true;
+    }
+  });
+  return { machine, otherLane };
+}
+
 /** Where `name` is typed as a word of its own (not a value, not after `--`), or -1. */
 export function wordIndexOutsideFreeText(args: readonly string[], name: string): number {
   let found = -1;
@@ -286,6 +305,8 @@ export function wordIndexOutsideFreeText(args: readonly string[], name: string):
 
 /** Each word before `--` that is not a value flag's value; `visit` returns true to stop. */
 function walkWordsOutsideFreeText(args: readonly string[], visit: (token: string, index: number) => boolean | void): void {
+  const primary = args[0]?.toLowerCase() ?? "";
+  const appControl = (CLI_COMMAND_ALIASES[primary] ?? primary) === "app-control";
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
     if (token === "--") return;
@@ -293,7 +314,7 @@ function walkWordsOutsideFreeText(args: readonly string[], visit: (token: string
     const name = token.split("=")[0]!;
     // `--flag=value` carries its value inline; only a bare flag owns the next
     // token.
-    if (!token.includes("=") && (FREE_TEXT_VALUE_FLAGS.has(name) || VALUE_CARRIER_FLAGS.has(name))) {
+    if (!token.includes("=") && (FREE_TEXT_VALUE_FLAGS.has(name) || VALUE_CARRIER_FLAGS.has(name) || (appControl && name === "--cmd"))) {
       index += 1;
     }
   }
@@ -476,6 +497,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   const command = runsCode ? withCodeFlagAliases(parsed.command) : parsed.command;
   const commandFlags = flagNamesOutsideFreeText(command);
   const workCopyVerb = runsCode && commandFlags.has("--machine");
+  const remoteDevice = (primary === "apple" || primary === "expo" || primary === "android" || parsed.options.macApp) && commandFlags.has("--machine");
   // This shell's lane (a lane on THIS machine), for the source-lane check below.
   const ownLaneId = process.env.ADE_LANE_ID?.trim() || null;
   // Known before the flags are read: `--no-wait` belongs to a cloud launch only, and other verbs keep their own.
@@ -552,7 +574,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     // it read as a destination lane there and switched the work-copy sync off,
     // so the other Mac built whatever stale checkout it had. Dropped, the call
     // syncs this checkout (dirty files included) into the work copy there.
-    if (workCopyVerb && ownLaneId && (flag === "--lane" || flag === "--lane-id")) {
+    if ((workCopyVerb || remoteDevice) && ownLaneId && (flag === "--lane" || flag === "--lane-id")) {
       const value = inline ?? command[index + 1];
       if (value?.trim() === ownLaneId) {
         if (inline == null) index += 1;
@@ -1068,6 +1090,7 @@ export async function createMachineRemoteConnection(
    * (`targetSystem`; null when the list does not say).
    */
   let targetSystem: NeededSystem | null = null;
+  let checkedMachineKey: string | null = null;
   let remoteWorkCloudCheck: Promise<void> | null = null;
   const assertNotCloudLaneForRemoteWork = (): Promise<void> => {
     if (!remoteWorkCloudCheck) {
@@ -1079,13 +1102,24 @@ export async function createMachineRemoteConnection(
         const listed = isRecord(roster) && roster.state === "ok" && Array.isArray(roster.machines)
           ? roster.machines.filter(isRecord) as unknown as AdeAccountMachine[]
           : null;
-        if (!listed) return;
-        let selected: AdeAccountMachine;
+        let selected: AdeAccountMachine | null = null;
         try {
-          selected = selectAccountMachine(listed, machine);
-        } catch {
-          return;
+          if (listed) selected = selectAccountMachine(listed, machine);
+        } catch (error) {
+          if (error instanceof AmbiguousAccountMachineError) throw new CliUsageError(error.message);
         }
+        // A vanished key can still match another computer's name or device ID.
+        if (options.deviceMachineKey && selected?.machineKey !== options.deviceMachineKey) {
+          throw new CliUsageError("Could not confirm the saved computer on this account. Check the device choice before running this command.");
+        }
+        if (options.macApp && neededSystemOfPlatform(selected?.platform) !== "mac") {
+          throw new CliUsageError("Could not verify the selected computer is a Mac. Use daex devices ask mac or pass --machine <Mac>.");
+        }
+        if (!selected) return;
+        // Keep every step of this operation on the computer we checked, even
+        // if its display name changes between the sync and the device call.
+        checkedMachineKey = selected.machineKey;
+        folderMachineKey = selected.machineKey;
         targetSystem = neededSystemOfPlatform(selected.platform);
         if (cloudCheck.state === "no_cloud") return;
         if ((selected as unknown as Record<string, unknown>).isThisMachine === true) return;
@@ -1208,7 +1242,7 @@ export async function createMachineRemoteConnection(
     });
     try {
       const answer = await socketClient.request("machines.call", {
-        machine,
+        machine: checkedMachineKey ?? machine,
         scope,
         request: { method, params: withoutLocalPaths(params) },
         timeoutMs: options.timeoutMs,
@@ -1988,6 +2022,8 @@ export async function createMachineRemoteConnection(
         // brain's business, not the other machine's.
         return await socketClient.request(method, params);
       }
+      // Also cover proof, folder and setup calls that precede the device action.
+      if (options.deviceMachineKey || options.macApp) await assertNotCloudLaneForRemoteWork();
       if (method === "ade/actions/call" && params?.name === "ingest_computer_use_artifacts") {
         return await fileRemoteCapturesHere(params);
       }
@@ -2699,7 +2735,8 @@ function deviceKindForCloudRunnerPrimary(primary: string): DeviceKind | null {
  */
 export function stripCloudRunnerFlags(parsed: ParsedCli): ParsedCli {
   const extracted = extractCloudRunnerFlags(parsed.command);
-  const os = extracted.os ?? parsed.options.cloudRunner?.os;
+  if (parsed.options.macApp && extracted.os === "linux") throw new CliUsageError("Mac app work requires --os mac.");
+  const os = parsed.options.macApp ? "mac" : extracted.os ?? parsed.options.cloudRunner?.os;
   const size = extracted.size !== null ? extracted.size : (parsed.options.cloudRunner?.size ?? null);
   return {
     ...parsed,
@@ -3362,13 +3399,15 @@ export function formatMachineLoadCell(machine: JsonObject): string {
 export function formatMachineChecksCell(machine: JsonObject): string {
   if (machine.cloud === true) return "ask (cloud)";
   if (machine.isThisMachine === true) return "here";
+  // Older rosters can report true for an unset preference.
+  if (machine.checksAllowedExplicit !== true) return "ask";
   if (machine.checksAllowed === false) return "ask (setting off)";
   if (machine.checksAllowed === true) {
+    if (machine.online !== true || machine.healthStatus === "unavailable") return "ask (load unknown)";
     const status = asString(machine.loadStatus);
     if (status === "healthy") return "auto";
     if (status === "busy" || status === "critical") return "ask (busy)";
-    if (machine.online !== true) return "auto when online";
-    if (asString(machine.healthStatus) === "unsupported" && machine.checksAllowedExplicit === true) {
+    if (asString(machine.healthStatus) === "unsupported") {
       return "auto (explicit)";
     }
     return "ask (load unknown)";

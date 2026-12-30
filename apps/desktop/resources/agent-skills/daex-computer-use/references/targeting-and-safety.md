@@ -4,7 +4,7 @@
 
 Stop at the first step that answers the question:
 1. **No screen:** CLI, API, test, log, or file output.
-2. **Background surface (no screen opened):** Web/localhost → `daex browser` (**daex-browser**); Electron → `daex app-control` (**daex-app-control**); iOS/iPadOS → `daex apple plan preview --ask` (**daex-apple**) or `daex expo plan preview --ask` (**daex-expo**); Android → `daex android` (**daex-android**).
+2. **Background surface (no screen opened):** Web/localhost → `daex browser` (**daex-browser**); Electron → `daex app-control` (**daex-app-control**); iOS/iPadOS → `daex apple plan preview --text` (**daex-apple**) or `daex expo plan preview --text` (**daex-expo**); Android → `daex android` (**daex-android**).
 3. **Lane screen (`daex screen`, macOS/Windows/Linux):** only when steps 1–2 cannot reach it — native/custom-drawn apps (DAWs, games, canvas, OpenGL/Unity), macOS Open/Save panels or menu bar, Safari/WebKit or real-browser extensions on request, or an Electron app refusing a debug port.
 
 Only DAEX surfaces stay off the user's screen. Never use MCP computer-use servers, `osascript`/System Events, `cliclick`, `screencapture`, external browser CLIs, or your own Chrome for task work unless explicitly requested. Note: `daex desktop` launches the DAEX app itself, not a lane screen.

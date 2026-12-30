@@ -3736,6 +3736,7 @@ export type SyncRemoteCommandAction =
   | "chat.deleteDraft"
   | "chat.updateDraft"
   | "chat.claimDraft"
+  | "chat.claimDraftGuarded"
   | "chat.sendDraftNow"
   | "chat.listThreadComments"
   | "chat.createThreadComment"

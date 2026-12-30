@@ -6148,6 +6148,14 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     if (!id) throw new Error("Missing draft id.");
     return claimDraft(requireService(args.db, "Database not available."), id);
   });
+  // A separately advertised action keeps an older host from silently ignoring
+  // the version guard after a phone has preflighted the image bytes.
+  register("chat.claimDraftGuarded", { viewerAllowed: true }, async (payload) => {
+    const id = typeof payload.id === "string" ? payload.id.trim() : "";
+    const expected = typeof payload.expectedUpdatedAt === "string" ? payload.expectedUpdatedAt.trim() : "";
+    if (!id || !expected) throw new Error("A draft id and version are required.");
+    return claimDraft(requireService(args.db, "Database not available."), id, expected);
+  });
   // Delivering takes the same exactly-once claim the scheduler does, so it
   // belongs to the chat service rather than the draft store.
   register("chat.sendDraftNow", { viewerAllowed: true }, async (payload) => {

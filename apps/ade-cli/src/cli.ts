@@ -181,6 +181,9 @@ import { SECRETS_EXEC_MAX_TIMEOUT_MS, buildCodePlan, buildMessagesPlan, buildPas
 import { buildAppsPlan, buildMacAppPlan, runAppsMcpStdio } from "./cliApps";
 import { flagValueVerbRepair, withFlagValueVerbsMoved } from "./cliFlagValueVerbs";
 import fs from "node:fs";
+import { resolveSniffedImageExtension, safeAttachmentExtension } from "../../desktop/src/shared/chatAttachmentStagingFs";
+import { LEGACY_MAX_CHAT_ATTACHMENT_BYTES, maxBase64EncodedLength } from "../../desktop/src/shared/chatAttachmentLimits";
+import { MAX_DRAFT_ATTACHMENTS } from "../../desktop/src/shared/types/chat";
 import net from "node:net";
 import os from "node:os";
 import { createMachineDesktopHostForMachine } from "./services/machineDesktop/machineDesktopSeat";
@@ -665,6 +668,7 @@ import { readProcessStartTimeMs } from "../../desktop/src/main/services/processe
 import {
   JsonRpcError,
   JsonRpcErrorCode,
+  MAX_BUFFER_BYTES as RPC_BUFFER_BYTES,
   startJsonRpcServer,
   type JsonRpcHandler,
   type JsonRpcId,
@@ -1122,6 +1126,10 @@ export type GlobalOptions = {
    * for the commands that support it.
    */
   machine?: string | null;
+  /** A device source names an account key. Never resolve it as a display name. */
+  deviceMachineKey?: string;
+  /** Explicit Mac work via --mac-app or the mac-desktop command family. */
+  macApp?: boolean;
   /** `--all-machines`: run a list command on every machine and merge the rows. */
   allMachines?: boolean;
   /** One machine's part of an `--all-machines` list: it reads no folder but the ones named here. */
@@ -4731,6 +4739,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   \`daex windows-desktop\` both work. NOTE: \`daex desktop\` is the separate ${BRAND.NAME}
   desktop-app launcher, not this.
 
+  Use --mac-app on each screen command that needs the chat's Mac, including
+  follow-ups. mac-desktop and mac-desk imply it. --here or --machine <name>
+  overrides the destination for one command.
+
   Every subcommand is lane-scoped. --lane defaults to ADE_LANE_ID, and a
   chat-bound caller is pinned to its chat's lane. Output flags (--text, --json)
   may come last, even after \`--\`.
@@ -5167,6 +5179,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   it, and file proof from it. Playwright, agent-browser and Computer Use can
   attach to the same app; ${BRAND.NAME} keeps the session and turns captures into chat
   context. Aliases: \`daex app\` and \`daex electron\`.
+
+  For a Mac app, pass --mac-app on launch and each follow-up before any --.
+  Use --here or --machine <name> to override the chat's Mac for one command.
 
   Each lane has its own session. --lane defaults to ADE_LANE_ID and --chat-session
   to ADE_CHAT_SESSION_ID. With neither, a call made from inside a lane worktree
@@ -17444,12 +17459,37 @@ function readDraftPrompt(args: string[], opts: { fromStdinWhenOmitted: boolean }
   return null;
 }
 
-/** Repeatable `--image <path>`, as the local image refs the draft store keeps. */
-function readDraftImages(args: string[]): JsonObject[] {
-  return readRepeatedValues(args, ["--image"]).map((value) => ({
-    path: resolveCliPathArg(value),
-    type: "image",
-  }));
+/** Explicit local files are read by this CLI, never by a remote draft action. */
+function readDraftImages(args: string[]): string[] {
+  return readRepeatedValues(args, ["--image"]).map(resolveCliPathArg);
+}
+
+async function readDraftImagePayloads(paths: string[]): Promise<JsonObject[]> {
+  const images: JsonObject[] = [];
+  // Leave room for 200,000 potentially JSON-escaped text characters, the
+  // schedule and the RPC envelope. Going over the frame limit closes the pipe.
+  let available = RPC_BUFFER_BYTES - 2 * 1024 * 1024;
+  for (const sourcePath of paths) {
+    const handle = await fs.promises.open(sourcePath, "r");
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size === 0 || stat.size > LEGACY_MAX_CHAT_ATTACHMENT_BYTES) {
+        throw new CliUsageError(`--image needs a nonempty image file within the 10 MB attachment upload limit: ${sourcePath}`);
+      }
+      available -= maxBase64EncodedLength(stat.size);
+      if (available < 0) {
+        throw new CliUsageError("These draft images are too large together. Reduce their combined size to 46 MB or less.");
+      }
+      const content = await handle.readFile();
+      if (content.length !== stat.size) throw new CliUsageError(`--image changed while it was read: ${sourcePath}`);
+      const extension = resolveSniffedImageExtension(content, safeAttachmentExtension(sourcePath));
+      if (!extension || extension === ".svg") throw new CliUsageError(`--image needs an iPhone-readable image file: ${sourcePath}`);
+      images.push({ data: content.toString("base64"), filename: `draft${extension}` });
+    } finally {
+      await handle.close();
+    }
+  }
+  return images;
 }
 
 function requireAbsoluteDraftTime(value: string, flag: string): string {
@@ -17787,6 +17827,17 @@ function buildDraftsListPlan(args: string[]): CliPlan {
 function buildDraftsCreatePlan(args: string[]): CliPlan {
   const prompt = readDraftPrompt(args, { fromStdinWhenOmitted: true });
   const images = readDraftImages(args);
+  if (images.length > MAX_DRAFT_ATTACHMENTS) throw new CliUsageError(`A draft can include at most ${MAX_DRAFT_ATTACHMENTS} images.`);
+  const imageStep = (extra: JsonObject): InvocationStep => {
+    const step = draftsActionStep("createDraft", extra);
+    if (!images.length) return step;
+    let payloads: JsonObject[] = [];
+    return {
+      ...draftsActionStep("createDraftWithImages", extra),
+      prepare: async () => { payloads = await readDraftImagePayloads(images); },
+      params: () => actionStep("result", "chat", "createDraftWithImages", { ...extra, images: payloads }).params as JsonObject,
+    };
+  };
   // The chat this command ran inside, when there is one. It is a target *hint*
   // for the composer, never the send's target — the target stays explicit.
   const originSessionId = process.env.ADE_CHAT_SESSION_ID?.trim() || null;
@@ -17812,9 +17863,8 @@ function buildDraftsCreatePlan(args: string[]): CliPlan {
     return {
       kind: "execute",
       label: "drafts create",
-      steps: [draftsActionStep("createDraft", {
+      steps: [imageStep({
         text: prompt ?? "",
-        ...(images.length ? { attachments: images } : {}),
         ...(provider ? { provider } : {}),
         ...(modelId ? { modelId } : {}),
         ...(model ? { model } : {}),
@@ -17830,9 +17880,8 @@ function buildDraftsCreatePlan(args: string[]): CliPlan {
   return {
     kind: "execute",
     label: "drafts create",
-    steps: [draftsActionStep("createDraft", {
+    steps: [imageStep({
       text: prompt ?? "",
-      ...(images.length ? { attachments: images } : {}),
       ...(originSessionId ? { originSessionId } : {}),
       schedule,
     })],
@@ -32843,14 +32892,19 @@ function buildMachinesPlan(args: string[]): CliPlan {
                   ...(extra.cloud === true ? { cloud: true } : {}),
                   ...(asString(extra.loadStatus) && !asString(entry.loadStatus) ? { loadStatus: extra.loadStatus, loadSummary: extra.loadSummary ?? null } : {}),
                   ...(asString(extra.healthStatus) && !asString(entry.healthStatus) ? { healthStatus: extra.healthStatus } : {}),
-                  ...(entry.checksAllowed === undefined && extra.checksAllowed !== undefined ? { checksAllowed: extra.checksAllowed } : {}),
-                  ...(extra.checksAllowedExplicit === true ? { checksAllowedExplicit: true } : {}),
+                  ...(entry.checksAllowed === undefined && extra.checksAllowed !== undefined
+                    ? { checksAllowed: extra.checksAllowed, checksAllowedExplicit: extra.checksAllowedExplicit === true }
+                    : {}),
                 }
               : entry;
             const isCloudEntry = merged.cloud === true || isRecord(merged.cloud);
             if (isCloudEntry) return { ...merged, cloud: true, checksAllowed: false };
             // Fail closed when Cloud computer list could not be read: never report `checksAllowed: true`.
             if (!cloudKnown && merged.checksAllowed === true) return { ...merged, checksAllowed: null };
+            // A legacy roster can report an implicit true. Keep JSON and text in sync.
+            if (merged.isThisMachine !== true && merged.checksAllowed === true && merged.checksAllowedExplicit !== true) {
+              return { ...merged, checksAllowed: false };
+            }
             return merged;
           })
         : markedRaw;
@@ -53281,6 +53335,11 @@ async function runCli(
   }
   // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its machine as `<chat> --machine <pinned machine>`.
   const parsed = await routedFromForeignChatId(extractMachineTargeting(chosen));
+  if (parsed.options.macApp && !hasHelpFlag(parsed.command) && parsed.command[1] !== "help") {
+    if (parsed.options.allMachines || (!parsed.options.machine && process.platform !== "darwin")) {
+      throw new CliUsageError("Mac app work needs one Mac. Use daex devices ask mac to choose one in this chat, or pass --machine <Mac>.");
+    }
+  }
   await applyAccountProjectSelector(parsed.options);
   return await withShellScopeFor(parsed.options, async () => {
     if (isChatLocateCommand(parsed.command)) return await runChatLocate(parsed);
@@ -53593,6 +53652,17 @@ async function runParsedCli(
   }
   await resolveCliCloudEnabled(parsed);
   const plan = await buildCliPlanReadingSessionLinearIssues(parsed);
+  if (plan.kind === "execute" && plan.formatter === "apple-plan") {
+    // Resolve only after validating the command. Use the same action argument
+    // and older-brain response check as an explicit --machine on a local plan.
+    const params = plan.steps[0]?.params;
+    const call = isRecord(params) && isRecord(params.arguments) ? params.arguments : null;
+    const args = call && isRecord(call.args) ? call.args : null;
+    if (args && (args.intent === "preview" || args.intent === "test") && !args.targetPreference && !args.change) {
+      const targetPreference = await (await loadCliDevices()).chatApplePlanTarget(parsed.options);
+      if (targetPreference) plan.steps[0] = withActionStepArgs(plan.steps[0]!, "ios_simulator", { targetPreference });
+    }
+  }
   if (plan.kind === "help") {
     let output: string;
     if (parsed.options.json && plan.catalogTopic !== undefined) {

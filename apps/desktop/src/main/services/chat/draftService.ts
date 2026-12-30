@@ -764,7 +764,7 @@ export function deleteDraft(db: DraftDb, id: string): boolean {
  * instant is still decided by CRR convergence afterwards rather than before —
  * see docs/features/chat/drafts-and-scheduled-send.md.
  */
-export function claimDraft(db: DraftDb, id: string): DraftEntry | null {
+export function claimDraft(db: DraftDb, id: string, expectedUpdatedAt?: string): DraftEntry | null {
   const normalizedId = id.trim();
   if (!normalizedId) {
     throw new Error("A draft id is required.");
@@ -779,6 +779,9 @@ export function claimDraft(db: DraftDb, id: string): DraftEntry | null {
     [normalizedId],
   );
   if (!row) return null;
+  if (expectedUpdatedAt !== undefined && (row.updated_at ?? row.created_at) !== expectedUpdatedAt) {
+    throw new AdeExpectedError("This draft changed while it was opening. Try again.", "user");
+  }
   const entry = fromRow(row, currentSiteId(db));
   if (entry.status === "sending") {
     throw new AdeExpectedError("This draft is currently being sent and cannot be attached right now.", "user");
@@ -789,9 +792,12 @@ export function claimDraft(db: DraftDb, id: string): DraftEntry | null {
   if (entry.kind === "scheduled" && entry.status !== "sent" && entry.status !== "cancelled") {
     throw new AdeExpectedError("This is a scheduled send. Cancel its schedule before attaching it.", "user");
   }
-  const deleteSql = "delete from prompt_stashes where id = ? and coalesce(status, 'draft') != 'sending'";
+  const deleteSql = expectedUpdatedAt === undefined
+    ? "delete from prompt_stashes where id = ? and coalesce(status, 'draft') != 'sending'"
+    : "delete from prompt_stashes where id = ? and coalesce(status, 'draft') != 'sending' and coalesce(updated_at, created_at) = ?";
+  const deleteArgs = expectedUpdatedAt === undefined ? [normalizedId] : [normalizedId, expectedUpdatedAt];
   if (db.runChanged) {
-    if (db.runChanged(deleteSql, [normalizedId]) !== 1) {
+    if (db.runChanged(deleteSql, deleteArgs) !== 1) {
       const latest = db.get<{ status: string | null }>(
         "select status from prompt_stashes where id = ? limit 1",
         [normalizedId],
@@ -803,7 +809,7 @@ export function claimDraft(db: DraftDb, id: string): DraftEntry | null {
     }
     return entry;
   }
-  db.run(deleteSql, [normalizedId]);
+  db.run(deleteSql, deleteArgs);
   return entry;
 }
 
