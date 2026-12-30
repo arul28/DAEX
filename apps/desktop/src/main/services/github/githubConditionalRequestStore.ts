@@ -73,6 +73,10 @@ function openStore(dir: string, logger: Logger | null): ConditionalRequestStore 
     const opened = new DatabaseSync(file);
     try {
       opened.exec("pragma busy_timeout = 2000");
+      const pageCount = opened.prepare("pragma page_count").get() as { page_count?: number } | undefined;
+      if (Number(pageCount?.page_count ?? 0) === 0) {
+        opened.exec("pragma auto_vacuum = incremental");
+      }
       opened.exec("pragma journal_mode = wal");
       opened.exec("pragma synchronous = normal");
       opened.exec(`
@@ -155,21 +159,27 @@ function openStore(dir: string, logger: Logger | null): ConditionalRequestStore 
   );
 
   const prune = (now: number): void => {
-    db.prepare("delete from github_conditional_requests where used_at < ?").run(now - STORE_MAX_AGE_MS);
+    const expired = db.prepare("delete from github_conditional_requests where used_at < ?").run(now - STORE_MAX_AGE_MS);
+    let removed = Number(expired.changes ?? 0);
     const totals = db.prepare("select count(*) as count, coalesce(sum(bytes), 0) as bytes from github_conditional_requests")
       .get<{ count: number; bytes: number }>() ?? { count: 0, bytes: 0 };
     let count = Number(totals.count);
     let bytes = Number(totals.bytes);
-    if (count <= STORE_MAX_ENTRIES && bytes <= STORE_MAX_BYTES) return;
-    const oldest = db.prepare("select key, bytes from github_conditional_requests order by used_at asc").all<{ key: string; bytes: number }>();
-    const victims: string[] = [];
-    for (const row of oldest) {
-      if (count <= STORE_MAX_ENTRIES && bytes <= STORE_MAX_BYTES) break;
-      victims.push(row.key);
-      count -= 1;
-      bytes -= Number(row.bytes);
+    if (count > STORE_MAX_ENTRIES || bytes > STORE_MAX_BYTES) {
+      const oldest = db.prepare("select key, bytes from github_conditional_requests order by used_at asc").all<{ key: string; bytes: number }>();
+      const victims: string[] = [];
+      for (const row of oldest) {
+        if (count <= STORE_MAX_ENTRIES && bytes <= STORE_MAX_BYTES) break;
+        victims.push(row.key);
+        count -= 1;
+        bytes -= Number(row.bytes);
+      }
+      for (const key of victims) removeKey.run(key);
+      removed += victims.length;
     }
-    for (const key of victims) removeKey.run(key);
+    if (removed > 0) {
+      db.exec("pragma incremental_vacuum(64)");
+    }
   };
 
   type SavedRow = { etag: string; link_header: string | null; body: string; used_at: number };

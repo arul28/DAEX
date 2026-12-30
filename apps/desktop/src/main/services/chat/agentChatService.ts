@@ -4616,6 +4616,8 @@ type CodexRuntime = {
   itemTurnIdByItemId: Map<string, string>;
   commandOutputByItemId: Map<string, string>;
   commandOutputStorageClosedItemIds: Set<string>;
+  /** Running commands with live-only streamed output not yet persisted by `item/completed`. */
+  commandOutputDirtyItemIds: Set<string>;
   fileDeltaByItemId: Map<string, string>;
   /** Each MCP call that runs, so its progress names the tool as its row does. */
   mcpCallByItemId: Map<string, { tool: string; mcp: AgentChatMcpToolSource }>;
@@ -7969,6 +7971,10 @@ type ManagedChatSession = {
   /** The provider can continue this item after a command flushes our text buffer. */
   lastPhasedText?: Pick<Extract<AgentChatEvent, { type: "text" }>, "itemId" | "phase" | "turnId"> & { messageId: string };
   lastActivitySignature: string | null;
+  /** Latest enriched `codex_token_usage` held until turn/segment end so mid-turn ticks stay live-only. */
+  pendingPersistedCodexTokenUsage?: Extract<AgentChatEvent, { type: "codex_token_usage" }> | null;
+  /** Latest cumulative `turn_diagnostics` held until turn end so per-moderation-check updates stay live-only. */
+  pendingPersistedTurnDiagnostics?: Extract<AgentChatEvent, { type: "turn_diagnostics" }> | null;
   /**
    * Reads the turn's tool calls into a Work-row activity (see
    * `sessionActivityDetector.ts`). Created on first use; reset when the user
@@ -18298,6 +18304,8 @@ export function createAgentChatService(args: {
     // Claude lifetime only with the parked pointer that earned it.
     managed.session.promptCache = null;
     managed.session.codexTokenUsage = null;
+    managed.pendingPersistedCodexTokenUsage = null;
+    managed.pendingPersistedTurnDiagnostics = null;
     if (!options?.keepParkedThreads) dropParkedProviderThreads(managed, "thread_reset");
     if (options?.dropAcpConfigSnapshot) delete managed.session.acpConfigSnapshot;
     managed.acpAgentPlans = false;
@@ -23810,9 +23818,27 @@ export function createAgentChatService(args: {
       // was served entirely from the ring buffer with no way to scroll back.
       tailStartOffset = transcriptHistory.endOffset;
     }
+    const liveManaged = managedSessions.get(sessionId);
+    const heldMetaOverlay: AgentChatEventEnvelope[] = [];
+    if (liveManaged && !liveManaged.deleted) {
+      if (liveManaged.pendingPersistedCodexTokenUsage) {
+        heldMetaOverlay.push({
+          sessionId,
+          timestamp: nowIso(),
+          event: compactChatEventForStorage(liveManaged.pendingPersistedCodexTokenUsage),
+        });
+      }
+      if (liveManaged.pendingPersistedTurnDiagnostics) {
+        heldMetaOverlay.push({
+          sessionId,
+          timestamp: nowIso(),
+          event: compactChatEventForStorage(liveManaged.pendingPersistedTurnDiagnostics),
+        });
+      }
+    }
     return {
       sessionId,
-      events: windowed,
+      events: heldMetaOverlay.length > 0 ? [...windowed, ...heldMetaOverlay] : windowed,
       truncated,
       transcriptTruncated,
       windowTruncated,
@@ -24402,7 +24428,10 @@ export function createAgentChatService(args: {
     if (!row || !isChatRowToolType(row.toolType)) return null;
     // A client resumes by sequence: the file must reach the newest one it saw.
     const live = managedSessions.get(trimmedId);
-    if (live) progressSaves.flush(live);
+    if (live) {
+      flushPendingTurnMeta(live);
+      progressSaves.flush(live);
+    }
     await flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${trimmedId}.jsonl`));
     const resolved = await resolveTranscriptPathForSessionId(trimmedId, options?.signal);
     if (!resolved) return null;
@@ -36637,6 +36666,9 @@ export function createAgentChatService(args: {
       evictOldestEntries(runtime.commandOutputByItemId, MAX_SESSION_MAP_ENTRIES);
       if (compacted) runtime.commandOutputStorageClosedItemIds.add(itemId);
     }
+    if (delta.length > 0) {
+      runtime.commandOutputDirtyItemIds.add(itemId);
+    }
     const liveCommandEvent: AgentChatEvent = {
       type: "command",
       command: COMMAND_WITHOUT_TEXT,
@@ -36646,28 +36678,19 @@ export function createAgentChatService(args: {
       turnId,
       status: "running",
     };
-    if (storageClosed) {
-      emitLiveOnlyChatEvent(managed, liveCommandEvent);
-      return;
-    }
-    const storedCommandEvent: AgentChatEvent = {
-      type: "command",
-      command: COMMAND_WITHOUT_TEXT,
-      cwd: managed.laneWorktreePath,
-      output: compacted?.text ?? delta,
-      itemId,
-      turnId,
-      status: "running",
-      ...(compacted ? {
-        outputOriginalBytes: compacted.originalBytes,
-        outputOmittedBytes: compacted.omittedBytes,
-      } : {}),
-    };
-    emitChatEvent(
-      managed,
-      storedCommandEvent,
-      compacted ? { liveEvent: liveCommandEvent } : undefined,
+    // Streaming command output deltas are live-only (matching Cursor):
+    // `item/started` stores the command entry and `item/completed` stores its
+    // final compacted output (falling back to `commandOutputByItemId` above).
+    // Flush buffered text/reasoning first so live command output cannot overtake
+    // earlier assistant text when `activity` deduped on the same turn.
+    flushBufferedReasoning(managed);
+    flushBufferedText(managed, "interleave");
+    // Feed dev-server detection live so long-running commands still surface URLs.
+    agentShellOutput.observe(
+      { sessionId: managed.session.id, laneId: managed.session.laneId ?? null },
+      liveCommandEvent,
     );
+    emitLiveOnlyChatEvent(managed, liveCommandEvent);
   };
 
   /** Sends the buffered tool progress now. Safe to call with nothing buffered. */
@@ -36740,6 +36763,99 @@ export function createAgentChatService(args: {
       flushBufferedCommandOutput(managed);
     }, BUFFERED_TEXT_FLUSH_MS);
     managed.bufferedCommandOutput = { runtime, itemId, turnId, delta, timer };
+  };
+
+  const emitLiveOnlyObservedEvent = (managed: ManagedChatSession, event: AgentChatEvent): void => {
+    managed.lastActivityTimestamp = Date.now();
+    managed.lastLiveActivityAt = nowIso();
+    emitTransientChatEnvelope(managed.session.id, event);
+    const collector = sessionTurnCollectors.get(managed.session.id);
+    const eventTurnId = "turnId" in event ? event.turnId : undefined;
+    if (collector?.turnStarted && !isForeignTurnEvent(collector.turnId, eventTurnId)) {
+      noteSessionTurnActivity(managed.session.id, collector, event);
+    }
+  };
+
+  /**
+   * Persist one bounded partial-output snapshot for any running Codex command
+   * that streamed live-only deltas and never reached `item/completed` (abort,
+   * local interrupt, turn error, or runtime teardown). Written with
+   * `liveBroadcast: false` so live subscribers aren't double-notified while
+   * reopened history and iOS sync retain the partial output.
+   */
+  const persistPendingCodexCommandOutputs = (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    fallbackTurnId?: string,
+  ): void => {
+    flushBufferedCommandOutput(managed);
+    if (managed.deleted || runtime.commandOutputDirtyItemIds.size === 0) {
+      runtime.commandOutputDirtyItemIds.clear();
+      return;
+    }
+    for (const itemId of runtime.commandOutputDirtyItemIds) {
+      const output = runtime.commandOutputByItemId.get(itemId);
+      if (!output) continue;
+      const turnId = runtime.itemTurnIdByItemId.get(itemId)
+        ?? fallbackTurnId
+        ?? runtime.activeTurnId
+        ?? runtime.startedTurnId
+        ?? undefined;
+      const storedEvent = compactChatEventForStorage({
+        type: "command",
+        command: COMMAND_WITHOUT_TEXT,
+        cwd: managed.laneWorktreePath,
+        output,
+        outputMode: "whole",
+        itemId,
+        turnId,
+        status: "running",
+      });
+      const envelope: AgentChatEventEnvelope = {
+        sessionId: managed.session.id,
+        timestamp: nowIso(),
+        event: storedEvent,
+        sequence: ++managed.eventSequence,
+      };
+      writeTranscript(managed, envelope, { liveBroadcast: false });
+      recordChatEventInHistory(envelope);
+    }
+    runtime.commandOutputDirtyItemIds.clear();
+  };
+
+  /**
+   * Persist the final coalesced `codex_token_usage` / `turn_diagnostics` row of
+   * a turn. Written with `liveBroadcast: false` so live subscribers aren't
+   * double-notified (they already received every update live), while
+   * `syncHostService.pumpChatEvents` sees the non-live-broadcast bytes on disk
+   * and delivers the sequenced row to iOS `ChatLogStore`.
+   */
+  const flushPendingTurnMeta = (
+    managed: ManagedChatSession,
+    opts?: { tokenUsageOnly?: boolean; diagnosticsOnly?: boolean },
+  ): void => {
+    const commitFinal = (event: AgentChatEvent): void => {
+      if (managed.deleted) return;
+      const storedEvent = compactChatEventForStorage(event);
+      const envelope: AgentChatEventEnvelope = {
+        sessionId: managed.session.id,
+        timestamp: nowIso(),
+        event: storedEvent,
+        sequence: ++managed.eventSequence,
+      };
+      writeTranscript(managed, envelope, { liveBroadcast: false });
+      recordChatEventInHistory(envelope);
+    };
+    if (!opts?.diagnosticsOnly && managed.pendingPersistedCodexTokenUsage) {
+      const ev = managed.pendingPersistedCodexTokenUsage;
+      managed.pendingPersistedCodexTokenUsage = null;
+      commitFinal(ev);
+    }
+    if (!opts?.tokenUsageOnly && managed.pendingPersistedTurnDiagnostics) {
+      const ev = managed.pendingPersistedTurnDiagnostics;
+      managed.pendingPersistedTurnDiagnostics = null;
+      commitFinal(ev);
+    }
   };
 
   const emitLiveOnlyChatEvent = (managed: ManagedChatSession, event: AgentChatEvent): void => {
@@ -37805,7 +37921,9 @@ export function createAgentChatService(args: {
         flushBufferedText(managed, "interleave");
       }
       managed.lastActivitySignature = signature;
-      commitChatEvent(managed, normalizedEvent, options);
+      // Transient live status: all hooks above observed it, and every client
+      // drops persisted `activity` rows on reload, so keep it off `.jsonl`.
+      emitLiveOnlyObservedEvent(managed, normalizedEvent);
       return;
     }
 
@@ -37813,6 +37931,64 @@ export function createAgentChatService(args: {
     if (shouldFlushBufferedAssistantTextForEvent(normalizedEvent)) {
       flushBufferedText(managed, "interleave");
       resetAssistantMessageStream(managed, normalizedEvent.type === "command");
+    }
+
+    if (normalizedEvent.type === "codex_moderation_metadata") {
+      // Raw per-check moderation payload: desktop and iOS ignore it in favor of
+      // `turn_diagnostics`, so keep it live-only and off `.jsonl`.
+      emitLiveOnlyObservedEvent(managed, normalizedEvent);
+      return;
+    }
+
+    if (normalizedEvent.type === "codex_token_usage") {
+      // Flush any buffered usage from an earlier turn before holding this turn's.
+      const prev = managed.pendingPersistedCodexTokenUsage;
+      if (prev && prev.turnId !== normalizedEvent.turnId) {
+        flushPendingTurnMeta(managed, { tokenUsageOnly: true });
+      }
+      const held = managed.pendingPersistedCodexTokenUsage;
+      const nextLastInput = normalizedEvent.usage.last?.inputTokens;
+      const nextWindow = normalizedEvent.usage.modelContextWindow;
+      const nextThreadId = normalizedEvent.usage.threadId;
+      managed.pendingPersistedCodexTokenUsage = held
+        ? {
+            ...normalizedEvent,
+            usage: {
+              ...normalizedEvent.usage,
+              last: typeof nextLastInput === "number" && Number.isFinite(nextLastInput) && nextLastInput >= 0
+                ? normalizedEvent.usage.last
+                : (held.usage.last ?? normalizedEvent.usage.last),
+              modelContextWindow: typeof nextWindow === "number" && nextWindow > 0
+                ? nextWindow
+                : held.usage.modelContextWindow,
+              threadId: typeof nextThreadId === "string" && nextThreadId.trim().length > 0
+                ? nextThreadId
+                : held.usage.threadId,
+            },
+          }
+        : normalizedEvent;
+      emitLiveOnlyObservedEvent(managed, normalizedEvent);
+      return;
+    }
+
+    if (normalizedEvent.type === "turn_diagnostics" && normalizedEvent.turnId?.trim()) {
+      const prev = managed.pendingPersistedTurnDiagnostics;
+      if (prev && prev.turnId?.trim() !== normalizedEvent.turnId.trim()) {
+        flushPendingTurnMeta(managed, { diagnosticsOnly: true });
+      }
+      managed.pendingPersistedTurnDiagnostics = normalizedEvent;
+      emitLiveOnlyObservedEvent(managed, normalizedEvent);
+      return;
+    }
+
+    if (
+      normalizedEvent.type === "done"
+      || normalizedEvent.type === "error"
+      || normalizedEvent.type === "context_compact"
+      || normalizedEvent.type === "codex_context_compaction"
+      || startsNewProviderContext(normalizedEvent)
+    ) {
+      flushPendingTurnMeta(managed);
     }
 
     if (
@@ -38176,6 +38352,7 @@ export function createAgentChatService(args: {
     flushBufferedPlanDelta(managed);
     flushBufferedReasoning(managed);
     flushBufferedText(managed, "interleave");
+    flushPendingTurnMeta(managed);
     // The side effects read why this turn failed, and a later message can fail
     // before they run.
     const failure = turnFailureOf(managed);
@@ -42743,7 +42920,12 @@ export function createAgentChatService(args: {
     flushBufferedText(managed);
     // Codex command output still on the 100 ms clock is stored before the
     // runtime goes, not by a timer that fires after it.
-    flushBufferedCommandOutput(managed);
+    if (managed.runtime?.kind === "codex") {
+      persistPendingCodexCommandOutputs(managed, managed.runtime);
+    } else {
+      flushBufferedCommandOutput(managed);
+    }
+    flushPendingTurnMeta(managed);
     closeHttpMcpServers(managed);
 
     const reasonAllowsPreservation =
@@ -43269,6 +43451,7 @@ export function createAgentChatService(args: {
     flushBufferedText(managed);
     flushBufferedReasoning(managed);
     flushBufferedCommandOutput(managed);
+    flushPendingTurnMeta(managed);
     // The last preview lands before the row ends, never after it.
     if (managed.previewWriteTimer) {
       clearTimeout(managed.previewWriteTimer);
@@ -57807,7 +57990,7 @@ export function createAgentChatService(args: {
     const interruptedTurnId = turnId?.trim() || runtime.activeTurnId || runtime.startedTurnId || randomUUID();
     clearCodexNoFirstEventWatchdog(managed);
     // Output of the turn goes out before its per-command state clears.
-    flushBufferedCommandOutput(managed);
+    persistPendingCodexCommandOutputs(managed, runtime, interruptedTurnId);
     finishCodexSteers(managed, runtime, interruptedTurnId, false);
     // Codex never answered the Stop, so whether it read the message is unknown.
     runtime.openingPrompt = null;
@@ -61094,6 +61277,7 @@ export function createAgentChatService(args: {
       if (eventKind === "completed") {
         runtime.commandOutputByItemId.delete(itemId);
         runtime.commandOutputStorageClosedItemIds.delete(itemId);
+        runtime.commandOutputDirtyItemIds.delete(itemId);
         settleCodexItemActivity(managed, runtime, turnId, itemId);
       }
       if (commandSource !== "userShell") {
@@ -63226,7 +63410,7 @@ export function createAgentChatService(args: {
         return;
       }
       const turnId = resolvedAbortTurnId ?? randomUUID();
-      flushBufferedCommandOutput(managed);
+      persistPendingCodexCommandOutputs(managed, runtime, turnId);
       finishCodexSteers(managed, runtime, turnId, true);
       restoreUnreadCodexOpeningPrompt(managed, runtime, resolvedAbortTurnId);
       rememberInterruptedCodexTurn(runtime, turnId);
@@ -64314,6 +64498,7 @@ export function createAgentChatService(args: {
       itemTurnIdByItemId: new Map<string, string>(),
       commandOutputByItemId: new Map<string, string>(),
       commandOutputStorageClosedItemIds: new Set<string>(),
+      commandOutputDirtyItemIds: new Set<string>(),
       fileDeltaByItemId: new Map<string, string>(),
       mcpCallByItemId: new Map(),
       fileChangesByItemId: new Map<string, CodexFileChanges>(),
@@ -83821,7 +84006,7 @@ export function createAgentChatService(args: {
     }
 
     if (managed.runtime?.kind === "codex" && !isBusyError) {
-      flushBufferedCommandOutput(managed);
+      persistPendingCodexCommandOutputs(managed, managed.runtime, turnId);
       managed.runtime.activeTurnId = null;
       managed.runtime.startedTurnId = null;
       managed.runtime.awaitingTurnStart = false;
@@ -99956,6 +100141,7 @@ export function createAgentChatService(args: {
       if (canonicalLaneId && managed.session.laneId !== canonicalLaneId) {
         sessionService.updateMeta({ sessionId, laneId: canonicalLaneId });
         stopAutoSaveSession(sessionId);
+        flushPendingTurnMeta(managed);
         progressSaves.flush(managed);
         managedSessions.delete(sessionId);
         managed = ensureManagedSession(sessionId);
@@ -103578,6 +103764,8 @@ export function createAgentChatService(args: {
         fs.writeFileSync(chatTranscriptFile, "", "utf8");
       }
       progressSaves.forget(managed);
+      managed.pendingPersistedCodexTokenUsage = null;
+      managed.pendingPersistedTurnDiagnostics = null;
       managed.eventSequence = 0;
       managed.recentConversationEntries.length = 0;
       managed.previewTextBuffer = null;
