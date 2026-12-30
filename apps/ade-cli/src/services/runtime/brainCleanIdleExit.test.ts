@@ -1,13 +1,17 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ADE_DIR_NAME } from "../../../../desktop/src/shared/adeDirNames";
 import type { AdeAccountMachine } from "../../../../desktop/src/shared/types/account";
 import { renderDetachedSupervisorScript } from "../../serviceManager/detachedSupervisor";
 import { renderLaunchdPlist } from "../../serviceManager/installLaunchd";
 import { renderSystemdUnit } from "../../serviceManager/installSystemd";
 import { renderWindowsServiceLauncher } from "../../serviceManager/windowsSupervisor";
+import { removeTestTree } from "../../test/filesystem";
+import { countHostedLaneSharesOnDisk } from "../sync/headlessHostedLaneShares";
 import {
   BRAIN_CLEAN_IDLE_EXIT_GRACE_MS,
   BRAIN_IDLE_EXIT_FILE,
@@ -119,6 +123,34 @@ describe("brain clean idle exit", () => {
     ] as Array<[Partial<BrainCleanIdleExitFacts>, Partial<BrainCleanIdleExitFacts>]>) {
       expect(decideBrainCleanIdleExit({ ...CLEAR, ...confirmed }), JSON.stringify(confirmed)).toMatchObject({ retry: false });
       expect(decideBrainCleanIdleExit({ ...CLEAR, ...unknown }), JSON.stringify(unknown)).toMatchObject({ retry: true });
+    }
+  });
+
+  it("counts hosted shares before and after share links were introduced and rejects unreadable counts", async () => {
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-idle-shares-"));
+    try {
+      const dir = path.join(root, ADE_DIR_NAME);
+      fs.mkdirSync(dir);
+      const db = new DatabaseSync(path.join(dir, "ade.db"));
+      try {
+        db.exec("create table lane_share_rights (grant_id text primary key)");
+        await expect(countHostedLaneSharesOnDisk([root])).resolves.toBe(0);
+        db.exec("insert into lane_share_rights values ('grant')");
+        await expect(countHostedLaneSharesOnDisk([root])).resolves.toBe(1);
+
+        db.exec("create table lane_share_link_rights (created_at integer)");
+        db.prepare("insert into lane_share_link_rights values (0), (?)").run(Date.now());
+        await expect(countHostedLaneSharesOnDisk([root])).resolves.toBe(2);
+        db.exec("drop table lane_share_rights");
+        await expect(countHostedLaneSharesOnDisk([root])).resolves.toBe(1);
+        db.exec("alter table lane_share_link_rights rename column created_at to invalid_time");
+        await expect(countHostedLaneSharesOnDisk([root])).rejects.toThrow();
+      } finally {
+        db.close();
+      }
+    } finally {
+      await removeTestTree(root);
     }
   });
 
