@@ -1298,24 +1298,25 @@ function splitForCmdStatus(command: string): Segment[] | null {
 }
 
 /** The scripts a command line runs, in the dialect that runs each, or null when a shell wrapper cannot be trusted. */
-function leadStatusScripts(command: string, platform: NodeJS.Platform): LeadStatusReading[] | null {
-  const run = shellInvocation(command, platform === "win32" ? "powershell" : "bash", platform);
+function leadStatusScripts(command: string, platform: NodeJS.Platform, dialect?: ReadOnlyShellDialect): LeadStatusReading[] | null {
+  const run = shellInvocation(command, dialect ?? (platform === "win32" ? "powershell" : "bash"), platform);
   if (run) {
     const script = shellRunScript(run);
     return script ? [script] : null;
   }
-  if (platform === "win32") {
+  if (platform === "win32" && dialect !== "bash") {
     const wrapped = shellWrapperWithQuotes(command);
     if (wrapped) {
       const readings: LeadStatusReading[] = [wrapped];
       if (wrapped.script.includes('"')) readings.push({ ...wrapped, script: wrapped.script.replace(/"/g, "") });
       return readings;
     }
+    if (dialect) return [{ script: command, dialect }];
     const cmd = splitForCmdStatus(command);
     if (!cmd) return null;
     return [{ script: command, dialect: "bash" }, { script: command, dialect: "powershell" }, { cmd }];
   }
-  return [{ script: command, dialect: "bash" }];
+  return [{ script: command, dialect: dialect ?? "bash" }];
 }
 
 /** Whether every segment is one of the Lead's own reports, with an optional single leading `cd`. */
@@ -1332,12 +1333,10 @@ function reportsAreOnlyLeadStatus(segments: Segment[], dialect: ReadOnlyShellDia
  * `&&`, `;` or a newline. A shell wrapper (`/bin/zsh -lc '…'`, which Codex puts
  * around every command) is opened. Any other operator, a redirection, a
  * substitution, another program or a line that can't be read is a no. With no
- * wrapper on Windows the shell is not known (Copilot runs PowerShell, where the
- * `\` of `C:\; npm test` escapes nothing), so the line must be a yes in Bash
- * and in PowerShell.
+ * wrapper or provider-supplied shell on Windows, check all possible shells.
  */
-export function commandIsOnlyLeadStatus(command: string, platform: NodeJS.Platform = process.platform): boolean {
-  const scripts = leadStatusScripts(command, platform);
+export function commandIsOnlyLeadStatus(command: string, platform: NodeJS.Platform = process.platform, dialect?: ReadOnlyShellDialect): boolean {
+  const scripts = leadStatusScripts(command, platform, dialect);
   return scripts !== null && scripts.every((reading) => (
     "cmd" in reading
       ? reportsAreOnlyLeadStatus(reading.cmd, "bash")
@@ -1353,11 +1352,24 @@ export function commandIsOnlyLeadStatus(command: string, platform: NodeJS.Platfo
  * own exit is not later work. A shell wrapper is opened the same way as
  * `commandIsOnlyLeadStatus`.
  */
-export function commandEndsWithLeadNoReply(command: string, platform: NodeJS.Platform = process.platform): boolean {
-  const scripts = leadStatusScripts(command, platform);
+export function commandEndsWithLeadNoReply(command: string, platform: NodeJS.Platform = process.platform, dialect?: ReadOnlyShellDialect): boolean {
+  const scripts = leadStatusScripts(command, platform, dialect);
   return scripts !== null && scripts.every((reading) => (
     "cmd" in reading ? cmdAllowsLeadNoReply(reading.cmd) : scriptEndsWithLeadNoReply(reading.script, reading.dialect)
   ));
+}
+
+// A prefix like `env daex chat no-reply` or `bash -c 'daex chat "no-reply"'`
+// may already have silenced the turn. A mention can veto attribution, never
+// establish it. Searches and reports can discuss the command as plain text.
+function segmentMayRunLeadNoReply(words: Segment, dialect: ReadOnlyShellDialect): boolean {
+  const status = leadStatusCommand(words, dialect);
+  if (status) return status === "no-reply";
+  const program = programName(words[0]);
+  if (program === "echo" || program === "printf" || program === "grep") return false;
+  if (program === "rg" && !words.some((word) => word.text.startsWith("--pre"))) return false;
+  const text = words.map((word) => word.text).join(" ").replace(/['"\\]/g, "");
+  return /\bchat\s+no-reply\b/i.test(text);
 }
 
 /**
@@ -1365,16 +1377,13 @@ export function commandEndsWithLeadNoReply(command: string, platform: NodeJS.Pla
  * not), or cannot be read well enough to rule it out. Used only to keep a
  * different running command from being mistaken for the no-reply caller.
  */
-export function commandMayRunLeadNoReply(command: string, platform: NodeJS.Platform = process.platform): boolean {
-  // A nested shell or an env prefix can hide the executable from the segment
-  // parser. A mention can veto attribution, never establish it.
-  if (/\bchat\s+no-reply\b/i.test(command)) return true;
-  const scripts = leadStatusScripts(command, platform);
+export function commandMayRunLeadNoReply(command: string, platform: NodeJS.Platform = process.platform, dialect?: ReadOnlyShellDialect): boolean {
+  const scripts = leadStatusScripts(command, platform, dialect);
   if (scripts === null) return true;
   return scripts.some((reading) => {
-    const dialect = "cmd" in reading ? "bash" : reading.dialect;
-    const segments = "cmd" in reading ? reading.cmd : splitCommand(reading.script, dialect);
-    return segments === null || segments.some((words) => leadStatusCommand(words, dialect) === "no-reply");
+    if ("cmd" in reading) return reading.cmd.some((words) => segmentMayRunLeadNoReply(words, "bash"));
+    const segments = splitCommand(reading.script, reading.dialect);
+    return segments === null || segments.some((words) => segmentMayRunLeadNoReply(words, reading.dialect));
   });
 }
 
@@ -1392,6 +1401,7 @@ function cmdAllowsLeadNoReply(segments: Segment[]): boolean {
   // Bash and PowerShell must both see a trailing no-reply. cmd.exe treats
   // semicolons as literal, so it can only veto if it could have made the call.
   if (noReply < 0) return true;
+  if (segments.slice(0, noReply).some((words) => segmentMayRunLeadNoReply(words, "bash"))) return false;
   return segments.slice(noReply + 1).every((words) => leadStatusCommand(words, "bash") !== null);
 }
 
@@ -1400,7 +1410,7 @@ function scriptEndsWithLeadNoReply(script: string, dialect: ReadOnlyShellDialect
   if (!segments || segments.length === 0) return false;
   // The first no-reply is the one that can silence the turn: real work or a
   // non-housekeeping command after it (even before a later no-reply) is news.
-  const noReply = segments.findIndex((words) => leadStatusCommand(words, dialect) === "no-reply");
-  if (noReply < 0 || segments[noReply]!.piped) return false;
+  const noReply = segments.findIndex((words) => segmentMayRunLeadNoReply(words, dialect));
+  if (noReply < 0 || segments[noReply]!.piped || leadStatusCommand(segments[noReply]!, dialect) !== "no-reply") return false;
   return segments.slice(noReply + 1).every((words) => !words.piped && leadStatusCommand(words, dialect) !== null);
 }

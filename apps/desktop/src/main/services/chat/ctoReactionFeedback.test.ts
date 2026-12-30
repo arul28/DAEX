@@ -410,6 +410,8 @@ describe("a Lead's no-reply", () => {
       "daex chat no-reply; npm test",
       "daex chat no-reply\nnpm test",
       "daex chat no-reply && npm test && daex chat no-reply",
+      "env daex chat no-reply; npm test && daex chat no-reply",
+      "bash -c 'daex chat no-reply'; npm test && daex chat no-reply",
     ]) {
       const after = newLeadWakeTurn();
       step(after, command("running", "mixed", text));
@@ -420,6 +422,20 @@ describe("a Lead's no-reply", () => {
       expect(after.silent, text).toBe(false);
       expect(after.reopened, text).toBe(true);
     }
+  });
+
+  it("remembers Copilot's PowerShell tool when the completion only repeats the script", () => {
+    const wake = newLeadWakeTurn();
+    const command = {
+      type: "command", itemId: "pwsh", cwd: "", output: "",
+      command: 'Get-Process\r\n& "$env:DAEX_CLI_PATH" chat no-reply',
+    } as const;
+    stepLeadWakeTurn(wake, { ...command, status: "running" }, "copilot", "powershell");
+    wake.silent = true;
+    noteLeadNoReplyInvoked(wake);
+    expect(leadNoReplyRunningNote(wake)).toBeNull();
+    stepLeadWakeTurn(wake, { ...command, status: "completed" }, "copilot");
+    expect(wake.silent).toBe(true);
   });
 
   it("shows what a Lead writes about news that came after its no-reply, and stays quiet without it", () => {

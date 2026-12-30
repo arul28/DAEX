@@ -1235,13 +1235,17 @@ describe("commandEndsWithLeadNoReply", () => {
     "daex chat no-reply --session chat-1",
   ].join("\n");
 
-  it.each<[string, boolean, NodeJS.Platform?]>([
+  it.each<[string, boolean, NodeJS.Platform?, ("bash" | "powershell")?]>([
     ["daex chat no-reply", true],
     ["ade chat no-reply --session chat-1", true],
     ["cd /x && daex chat no-reply", true],
     [compound, true],
     [compound, true, "win32"],
     ["Get-Process; daex chat no-reply --session s", true, "win32"],
+    ["Get-Process\r\ndaex chat no-reply", true, "win32", "powershell"],
+    ['Get-Process; & "$env:DAEX_CLI_PATH" chat no-reply', true, "win32", "powershell"],
+    ['Get-Process; & "$env:DAEX_CLI_PATH" chat no-reply; npm test', false, "win32", "powershell"],
+    ['Get-Process; & "$env:DAEX_CLI_PATH" chat no-reply', false, "win32"],
     ["Get-Process; daex chat no-reply; daex chat note done", true, "win32"],
     ["daex chat no-reply; npm test", false, "win32"],
     ['ps -axo pid,pcpu,command | rg "lane"; daex chat no-reply --session chat-1', true],
@@ -1273,6 +1277,11 @@ describe("commandEndsWithLeadNoReply", () => {
     ["daex chat no-reply; npm test", false],
     ["daex chat no-reply\nnpm test", false],
     ["daex chat no-reply && npm test && daex chat no-reply", false],
+    ["env daex chat no-reply; npm test && daex chat no-reply", false],
+    ["bash -c 'daex chat no-reply'; npm test && daex chat no-reply", false],
+    [`bash -c 'daex chat "no-reply"'; npm test && daex chat no-reply`, false],
+    ["rg 'chat no-reply' .; daex chat no-reply", true],
+    ['daex ledger record "chat no-reply"; git status && daex chat no-reply', true],
     ["daex chat no-reply\ndaex ledger list", false],
     ["/bin/zsh -lc 'daex chat no-reply'; npm test", false, "darwin"],
     ["/bin/bash -lc 'daex chat no-reply && npm test'", false, "darwin"],
@@ -1281,7 +1290,7 @@ describe("commandEndsWithLeadNoReply", () => {
     ["ps $(daex chat no-reply)", false],
     ["daex chat no-reply > out.txt", false],
     ["ssh box 'daex chat no-reply'", false],
-  ])("treats %j as ending with no-reply=%s (%s)", (text, expected, platform = "darwin") => {
-    expect(commandEndsWithLeadNoReply(text, platform)).toBe(expected);
+  ])("treats %j as ending with no-reply=%s (%s)", (text, expected, platform = "darwin", dialect) => {
+    expect(commandEndsWithLeadNoReply(text, platform, dialect)).toBe(expected);
   });
 });

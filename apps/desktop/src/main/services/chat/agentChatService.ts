@@ -34970,7 +34970,15 @@ export function createAgentChatService(args: {
       managed.lastTurnWasBackgroundWake = true;
     }
     const leadWake = managed.leadWakeTurn;
-    if (leadWake && !options.historicalReceipt) decoratedEvent = stepLeadWakeTurn(leadWake, decoratedEvent, managed.session.provider);
+    if (leadWake && !options.historicalReceipt) {
+      // Copilot forwards the unwrapped script. Its tool name is available at
+      // start, before the mapper drops the call on completion.
+      const tool = decoratedEvent.type === "command" && managed.runtime?.kind === "copilot"
+        ? managed.runtime.eventMapperState.toolNames.get(decoratedEvent.itemId)?.name
+        : undefined;
+      const dialect = tool === "powershell" || tool === "bash" ? tool : undefined;
+      decoratedEvent = stepLeadWakeTurn(leadWake, decoratedEvent, managed.session.provider, dialect);
+    }
     // A child's raw report in a Lead's thread is crew traffic: clients keep it
     // in the Managing pane and out of the conversation.
     if (

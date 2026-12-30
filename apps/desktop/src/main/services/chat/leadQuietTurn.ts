@@ -1,6 +1,7 @@
 import type { AgentChatEvent, AgentChatEventMetadata, AgentChatProvider } from "../../../shared/types/chat";
 import { ctoTurnReadsNewMessage } from "./ctoQuietTurn";
 import { commandEndsWithLeadNoReply, commandIsOnlyLeadStatus, commandMayRunLeadNoReply } from "./readOnlyShellCommand";
+import type { ReadOnlyShellDialect } from "./shellWords";
 
 /** What a Codex command event has as its text when Codex sent none: every piece of output, and an item with no command. */
 export const COMMAND_WITHOUT_TEXT = "command";
@@ -38,8 +39,8 @@ export type LeadWakeTurn = {
   unjudgedCommands: Set<string>;
   /** The Lead's own words to DAEX that still run. */
   housekeeping: Set<string>;
-  /** The text each running command was last judged by: a provider can repeat it with every piece of output. */
-  judged: Map<string, string>;
+  /** Remember the shell from the start event, even when later events only repeat the text. */
+  judged: Map<string, { text: string; dialect?: ReadOnlyShellDialect }>;
 };
 
 export function newLeadWakeTurn(): LeadWakeTurn {
@@ -99,7 +100,7 @@ function asLeadInternalEvent(event: AgentChatEvent): AgentChatEvent {
  * Files a command under the Lead's own words or under its work. An agent can send a command in parts, so its last real
  * text decides. An event with no text keeps what is known, and is work when nothing is.
  */
-function judgeLeadCommand(wake: LeadWakeTurn, key: string, text: string): void {
+function judgeLeadCommand(wake: LeadWakeTurn, key: string, text: string, shell?: ReadOnlyShellDialect): void {
   if (!text.trim() || text === COMMAND_WITHOUT_TEXT) {
     if (!wake.noReplyInvokers.has(key) && !wake.housekeeping.has(key)) {
       wake.runningWork.add(key);
@@ -109,20 +110,19 @@ function judgeLeadCommand(wake: LeadWakeTurn, key: string, text: string): void {
     }
     return;
   }
-  if (wake.judged.get(key) === text) {
-    wake.unjudgedCommands.delete(key);
-    return;
-  }
-  wake.judged.set(key, text);
+  const previous = wake.judged.get(key);
+  const dialect = shell ?? previous?.dialect;
+  if (previous?.text === text && previous.dialect === dialect) return;
+  wake.judged.set(key, { text, dialect });
   wake.unjudgedCommands.delete(key);
   // A command that invoked this turn's trailing no-reply stays no news when its text repeats.
-  if (wake.noReplyInvokers.has(key) && commandEndsWithLeadNoReply(text)) {
+  if (wake.noReplyInvokers.has(key) && commandEndsWithLeadNoReply(text, process.platform, dialect)) {
     wake.runningWork.delete(key);
     wake.housekeeping.delete(key);
     return;
   }
   wake.noReplyInvokers.delete(key);
-  const isOwnWords = commandIsOnlyLeadStatus(text);
+  const isOwnWords = commandIsOnlyLeadStatus(text, process.platform, dialect);
   (isOwnWords ? wake.housekeeping : wake.runningWork).add(key);
   (isOwnWords ? wake.runningWork : wake.housekeeping).delete(key);
 }
@@ -143,9 +143,9 @@ export function noteLeadNoReplyInvoked(wake: LeadWakeTurn): void {
   let key = wake.unjudgedCommands.values().next().value;
   // Include status-only callers and commands with work after no-reply in the
   // ambiguity check, but never take either out of its current set.
-  for (const [id, text] of wake.judged) {
-    if (!commandMayRunLeadNoReply(text)) continue;
-    if (key !== undefined || !wake.runningWork.has(id) || !commandEndsWithLeadNoReply(text)) return;
+  for (const [id, { text, dialect }] of wake.judged) {
+    if (!commandMayRunLeadNoReply(text, process.platform, dialect)) continue;
+    if (key !== undefined || !wake.runningWork.has(id) || !commandEndsWithLeadNoReply(text, process.platform, dialect)) return;
     key = id;
   }
   if (key === undefined) return;
@@ -158,7 +158,7 @@ export function noteLeadNoReplyInvoked(wake: LeadWakeTurn): void {
  * A command or a helper starts or ends. True when one ended that this turn waited for. The Lead's own words to DAEX (the
  * no-reply itself, its status line) are none, when they are all the command does.
  */
-function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {
+function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent, dialect?: ReadOnlyShellDialect): boolean {
   const key = event.type === "command"
     ? event.logicalItemId ?? event.itemId
     : event.type === "subagent_started" || event.type === "subagent_result"
@@ -173,7 +173,7 @@ function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {
     const runs = event.status === "running";
     // One that this turn never saw run is no news when it ends.
     if (runs || wake.housekeeping.has(key) || wake.runningWork.has(key) || wake.noReplyInvokers.has(key)) {
-      judgeLeadCommand(wake, key, event.command);
+      judgeLeadCommand(wake, key, event.command, dialect);
     }
     if (runs) return false;
   }
@@ -190,8 +190,8 @@ function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {
  * for a scout (`stepCtoQuietTurn`), news that arrives after the no-reply opens
  * the turn again: a report the turn reads, or work it started that ends.
  */
-export function stepLeadWakeTurn(wake: LeadWakeTurn, event: AgentChatEvent, provider: AgentChatProvider): AgentChatEvent {
-  const isNews = leadWorkEnded(wake, event)
+export function stepLeadWakeTurn(wake: LeadWakeTurn, event: AgentChatEvent, provider: AgentChatProvider, dialect?: ReadOnlyShellDialect): AgentChatEvent {
+  const isNews = leadWorkEnded(wake, event, dialect)
     || (event.type === "user_message" && ctoTurnReadsNewMessage(event, provider));
   if (isNews && wake.silent) {
     wake.silent = false;
