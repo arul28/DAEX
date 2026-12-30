@@ -1,4 +1,5 @@
 import type { TerminalSessionSummary } from "./types/sessions";
+import { isCloudKeyVersion } from "../../../account-directory/src/cloud/contract";
 import { openCodeConsoleModelSource } from "./apiConnections";
 import { parseOpenCodeSelection, type ConnectionSelection } from "./connectionPreferences";
 import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "./connectionRoute";
@@ -12,6 +13,8 @@ export type CliSessionRoute = {
   /** Raw direct model, or the full OpenCode registry ID including the provider. */
   model?: string;
   credentialId?: "default";
+  /** Claude or Codex account key. Cloud reserves connectionKeyVersion for OpenCode. */
+  nativeKeyVersion?: string;
   presetId?: string;
   requiresLocalKey?: true;
   inheritedUnattended?: true;
@@ -24,6 +27,14 @@ export function readCliSessionRoute(value: unknown): CliSessionRoute {
   if (typeof value !== "object" || Array.isArray(value)) return { requiresLocalKey: true };
   const record = value as Record<string, unknown>;
   if (record.inheritedUnattended === true) route.inheritedUnattended = true;
+  if (record.nativeKeyVersion !== undefined) {
+    if (!isCloudKeyVersion(record.nativeKeyVersion) || record.credentialId !== "default"
+      || record.requiresLocalKey || record.disableAutomaticApiKey || record.presetId != null || record.instanceId != null
+      || record.openCodeSelection !== undefined || record.connectionKeyVersion !== undefined || record.cloudKeyVersion !== undefined
+      || record.routeHomeId != null || record.presetSnapshot != null || record.keyVersion !== undefined
+      || (typeof record.model === "string" && isOpenCodeConnectionModel(record.model))) return { ...route, requiresLocalKey: true };
+    return { ...route, credentialId: "default", nativeKeyVersion: record.nativeKeyVersion };
+  }
   if (record.disableAutomaticApiKey === true) {
     if (record.requiresLocalKey || record.credentialId || record.presetId || record.instanceId
       || record.connectionKeyVersion !== undefined || record.openCodeSelection !== undefined) {
@@ -81,6 +92,19 @@ export function cliSessionRoute(row: TerminalSessionSummary): CliSessionRoute {
   if (direct && (presets.some(id => id && id !== direct)
     || (metadata?.provider && metadata.provider !== decodeConnectionRoute(direct)?.harness))) return { requiresLocalKey: true };
   const connectionKeyVersion = metadata?.connectionKeyVersion ?? launch?.connectionKeyVersion;
+  if (connectionKeyVersion !== undefined && (metadata?.provider === "codex" || metadata?.provider === "claude")) {
+    // The screen and the capsule must describe the same original key. Do
+    // not repair inconsistent mirrors from whichever field happens to win.
+    if ((row.toolType !== metadata.provider && row.toolType !== `${metadata.provider}-orchestrated`)
+      || [row, metadata, launch].some(part => part && (part.instanceId != null || part.presetId != null
+        || (part.credentialId != null && part.credentialId !== "default") || "cloudKeyVersion" in part))
+      || metadata.openCodeSelection !== undefined || launch?.openCodeSelection !== undefined
+      || launch?.routeHomeId || (metadata.credentialId ?? launch?.credentialId) !== "default") return { requiresLocalKey: true };
+    return readCliSessionRoute({
+      credentialId: "default", nativeKeyVersion: connectionKeyVersion, model: launch?.model,
+      inheritedUnattended: metadata.inheritedUnattended || row.inheritedUnattended,
+    });
+  }
   if ((metadata?.openCodeSelection || launch?.openCodeSelection || connectionKeyVersion !== undefined)
     && (metadata?.provider !== "opencode" || row.instanceId != null)) return { requiresLocalKey: true };
   return readCliSessionRoute({

@@ -313,7 +313,7 @@ type CloudCliSignInClaim = {
 /** Installed only by the follower of the original Cloud computer's launch. */
 export type CloudCliSignInHost = {
   instanceId: string;
-  claim: (record: LaunchRecord, assertCurrent: () => void, projectRoot?: string) => Promise<CloudCliSignInClaim>;
+  prepareClaim: (record: LaunchRecord, projectRoot?: string) => Promise<() => Promise<CloudCliSignInClaim>>;
 };
 function requiresCloudCliRecovery(record: LaunchRecord): boolean {
   const { snapshot, cli } = record;
@@ -2071,8 +2071,16 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       }
     };
     const resume = async () => {
-      assertCurrent();
-      const claim = await host.claim(record, assertCurrent, deps.projectRoot);
+      let submit: () => Promise<CloudCliSignInClaim>;
+      try {
+        assertCurrent();
+        submit = await host.prepareClaim(record, deps.projectRoot);
+        assertCurrent();
+      } catch (error) {
+        // Only this phase can certify that the one-shot request was never sent.
+        throw Object.assign(new Error(getErrorMessage(error), { cause: error }), { code: "cli_sign_in_not_submitted" });
+      }
+      const claim = await submit();
       try {
         assertCurrent();
         // Never re-enter checkout, setup, or the original beforeAgent promise.

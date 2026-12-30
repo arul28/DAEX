@@ -164,7 +164,15 @@ describe("copilot chat runtime", () => {
       await flushAllQueuedTranscriptWrites();
       const { service: reopened } = createService();
       await reopened.resumeSession({ sessionId: session.id });
-      const returned = await reopened.updateSession({ sessionId: session.id, modelId: "github-copilot/auto" });
+      // A parked thread cannot pick the next GitHub account. Select the
+      // same signed-in account explicitly before reusing its SDK session.
+      resolve.mockResolvedValueOnce({
+        kind: "oauth", githubUserId: 42, login: "work", source: "copilot_app",
+        acquireToken: async () => ({ accessToken: "test", expiresInSec: 7200 }),
+      });
+      const returned = await reopened.updateSession({
+        sessionId: session.id, modelId: "github-copilot/auto", connection: { id: "account:github" },
+      });
       expect(returned.githubUserId).toBe(42);
       expect(readPersistedChatState(session.id)).toMatchObject({ githubUserId: 42, copilotSdkSessionId: parked.ref });
     } finally {

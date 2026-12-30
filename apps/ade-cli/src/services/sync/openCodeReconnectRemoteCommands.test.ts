@@ -73,7 +73,8 @@ describe("OpenCode reconnect over sync", () => {
       const payload = { commandId, args, action, projectId: "project" };
       for (const request of ["first", "duplicate"]) await ingress.handle(peer, request, payload, null, () => true);
     };
-    expect(service.getPolicy(action)?.queueable).toBe(true);
+    // Handoffs require a live request. Ordinary replies can still be replayed on duplicate delivery.
+    expect(service.getPolicy(action)?.queueable).toBe(action === "chat.updateSession");
     await retry("ordinary", action === "chat.updateSession" ? { ...target, reasoningEffort: "high" } : target);
     expect(execute).toHaveBeenCalledOnce();
     expect(results).toMatchObject([{ ok: true }, { ok: true }]);

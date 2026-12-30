@@ -137,3 +137,7 @@ b2f899e4ca780d0804f226125494f409ebb89d55:apps/desktop/src/renderer/components/an
 # Only the original patch contains these literals. The test now uses fixtureKey.
 f202e48e4e585e152eb142f6475b9fb392781ab5:apps/account-directory/test/apiConnections.test.ts:generic-api-key:605
 f202e48e4e585e152eb142f6475b9fb392781ab5:apps/account-directory/test/apiConnections.test.ts:generic-api-key:624
+
+# PR #4290 used the Codex fixture's connection UUID with an api: prefix.
+# Only the original OpenCode restart test line contains the literal ID.
+5dc6a4201bbc43ebee7a56dd9577d8eaaa4130ed:apps/desktop/src/main/services/pty/cliReopenAfterRestart.test.ts:generic-api-key:801

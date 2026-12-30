@@ -96,7 +96,7 @@ it.each(["claude", "codex"] as const)("pins the %s key only for new chats that s
   const keys = await import("../ai/apiKeyStore");
   const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
     provider: provider === "codex" ? "openai" : "anthropic", credentialId: "default",
-    label: "Native", source: "store", createdAt: "", updatedAt: "",
+    label: "Native", source: "store", createdAt: "", updatedAt: "", keyVersion: "a".repeat(32),
   });
   const secret = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("saved-native-key");
   const launch = await import("./harnessPresetLaunch");
@@ -166,7 +166,7 @@ it.each(["claude", "codex"] as const)("pins the %s key only for new chats that s
       expect((await create()).credentialId).toBeFalsy();
       vi.stubEnv("OPENAI_BASE_URL", "");
       expect((await create()).credentialId).toBe("default");
-      const key = { provider: "openai", credentialId: "default", label: "Native", source: "store" as const, createdAt: "", updatedAt: "" };
+      const key = original;
       summary.mockReturnValue({ ...key, useWhenSignedOut: false });
       expect((await create()).credentialId).toBeFalsy();
       const args = { laneId: "lane-1", provider, model: "gpt-5.4" };
@@ -206,6 +206,8 @@ it("keeps selected accounts off the Cloud key and carries explicit keys only wit
   const { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } = accounts;
   const apiKeyStore = await import("../ai/apiKeyStore");
   resetSharedProviderInstanceStoresForTests();
+  const history = await import("../externalSessions/events");
+  const realHistory = await vi.importActual<typeof history>("../externalSessions/events");
   const summarySpy = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockReturnValue({
     provider: "openai", credentialId: "default", label: "OpenAI API key",
     source: "store", envVar: "OPENAI_API_KEY", updatedAt: "2026-01-01T00:00:00.000Z",
@@ -258,6 +260,11 @@ it("keeps selected accounts off the Cloud key and carries explicit keys only wit
       { type: "event_msg", payload: { type: "user_message", message: "Keep the CLI context" } },
       { type: "event_msg", payload: { type: "agent_message", message: "CLI answer" } },
     ].map(row => JSON.stringify({ ...row, timestamp: "2026-07-12T00:00:00.000Z" })).join("\n") + "\n");
+    // Discover and replay the fixture from the isolated Codex home. The
+    // harness normally returns an empty history without consulting disk.
+    vi.mocked(history.discoverExternalSessionRecord).mockImplementation(realHistory.discoverExternalSessionRecord);
+    vi.mocked(history.jsonlSourceFor).mockImplementation(realHistory.jsonlSourceFor);
+    vi.mocked(history.loadWholeExternalSessionHistory).mockImplementation(realHistory.loadWholeExternalSessionHistory);
     sessionService.create({ sessionId: "cli", tracked: true, toolType: "codex", laneId: "lane-1" });
     const free = { sourceSessionId: "cli", mode: "fork", targetModelId: "opencode/opencode/big-pickle", handoffRequestId: randomUUID() } as const;
     await expect(service.handoffSession(free)).rejects.toThrow(/no CLI conversation/i);
@@ -315,6 +322,9 @@ it("keeps selected accounts off the Cloud key and carries explicit keys only wit
         });
     }
   } finally {
+    vi.mocked(history.discoverExternalSessionRecord).mockResolvedValue(null);
+    vi.mocked(history.jsonlSourceFor).mockReturnValue(null);
+    vi.mocked(history.loadWholeExternalSessionHistory).mockResolvedValue({ events: [], partial: null });
     summarySpy.mockRestore();
     brainSpy.mockRestore();
     resetSharedProviderInstanceStoresForTests();

@@ -6699,7 +6699,7 @@ describe("ptyService", () => {
       ["codex", "Codex session", "openai/gpt-5.4", BACKGROUND_UTILITY_CODEX_MODEL_ID],
       ["cursor-cli", "Cursor Agent CLI", "openai/gpt-5.4", BACKGROUND_UTILITY_CURSOR_MODEL_ID],
       ["droid", "Factory Droid CLI", "deepseek-v4.1-flash", "droid/deepseek-v4.1-flash"],
-      ["opencode", "OpenCode CLI", "opencode-go/beam-free", "opencode/opencode-go/beam-free"],
+      ["opencode", "OpenCode CLI", "openai/gpt-5.4", "opencode/openai/gpt-5.4"],
     ] as const)("generates %s titles from the first submitted PTY write using the bound cwd", async (toolType, title, launchModel, expectedModel) => {
       vi.useFakeTimers();
       try {
@@ -6717,7 +6717,7 @@ describe("ptyService", () => {
           rows: 24,
           toolType,
           resumeMetadata: {
-            provider: "claude",
+            provider: toolType === "cursor-cli" ? "cursor" : toolType,
             targetKind: "session",
             targetId: null,
             launch: { model: launchModel },

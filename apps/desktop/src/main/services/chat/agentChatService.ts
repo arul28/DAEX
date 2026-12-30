@@ -19620,6 +19620,7 @@ export function createAgentChatService(args: {
   /* MCP Apps (`shared/mcpApp.ts`, `mcpAppHost.ts`, `mcpAppProviderLinks.ts`). */
   const mcpApps = createMcpAppHost({
     store: createMcpAppStore({
+      projectRoot,
       rootDir: path.join(transcriptsDir, "chat-apps"),
       onError: (event, detail) => logger.warn(event, detail),
     }),
@@ -79452,6 +79453,11 @@ export function createAgentChatService(args: {
     if (copy.requiresLocalKey || saved.requiresLocalKey) {
       throw new Error("This CLI needs a sign-in from its original computer. Start a new CLI and choose a sign-in here.");
     }
+    if ((copy.nativeKeyVersion || saved.nativeKeyVersion)
+      && ((provider !== "claude" && provider !== "codex")
+        || (cliRoute && cli && copy.nativeKeyVersion !== saved.nativeKeyVersion))) {
+      throw new AdeExpectedError("The CLI’s saved API key does not match its history. Choose the key again.", "user");
+    }
     if ((copy.connectionKeyVersion || saved.connectionKeyVersion)
       && (provider !== "opencode" || !copy.connectionKeyVersion || cli)) {
       // Only the screen travels for OpenCode. A capsule cannot supply or
@@ -79481,6 +79487,9 @@ export function createAgentChatService(args: {
     if (isCliPresetGatedHarness(provider)) throw new Error("This CLI cannot use its saved sign-in on this computer.");
     await requireSharedRestoreKey(provider, route.presetId, route.credentialId);
     if (route.credentialId && (provider === "claude" || provider === "codex")) {
+      if (isAdeCloudComputer() || route.nativeKeyVersion) {
+        await assertOpeningKey({ provider, mode: "cli", credentialId: route.credentialId }, route.nativeKeyVersion);
+      }
       const refusal = nativeKeyRefusal(provider);
       if (refusal) throw new Error(refusal);
     }
@@ -79563,11 +79572,12 @@ export function createAgentChatService(args: {
           || !sameConsoleSelection(running.openCodeSelection, route.openCodeSelection)
           || running.disableAutomaticApiKey !== route.disableAutomaticApiKey
           || running.credentialId !== route.credentialId || running.presetId !== route.presetId
-          || running.connectionKeyVersion !== route.connectionKeyVersion || running.model !== route.model
+          || running.connectionKeyVersion !== route.connectionKeyVersion || running.nativeKeyVersion !== route.nativeKeyVersion
+          || running.model !== route.model
           || (inheritedUnattended && !running.inheritedUnattended)) {
           throw new Error("The running CLI no longer matches its saved sign-in or automation settings. Open the CLI before sending another message.");
         }
-        if (route.connectionKeyVersion) await checkSavedCliRoute(provider, route);
+        if (route.connectionKeyVersion || route.nativeKeyVersion) await checkSavedCliRoute(provider, route);
         await typeMessage();
         markSent();
       }
@@ -79627,6 +79637,8 @@ export function createAgentChatService(args: {
           startedAt: restoreArgs.startedAt ?? null,
         })
       : null);
+    const { nativeKeyVersion, ...savedRoute } = route;
+    const restoredRoute = nativeKeyVersion ? { ...savedRoute, connectionKeyVersion: nativeKeyVersion } : savedRoute;
     const launched = await cliLifecycle.launchMovedCli({
       id: sessionId,
       laneId: lane.id,
@@ -79639,10 +79651,10 @@ export function createAgentChatService(args: {
         targetId: resumeTargetId,
         launch: {
           ...(cli?.launch ?? { permissionMode: "default" as const }),
-          ...route,
+          ...restoredRoute,
           ...(instanceId ? { instanceId } : {}),
         },
-        ...route,
+        ...restoredRoute,
         ...(inheritedUnattended ? { inheritedUnattended: true } : {}),
         ...(instanceId ? { instanceId } : {}),
       },

@@ -22,7 +22,6 @@ import {
   turnDiffMockState,
   waitFor,
   waitForEvent,
-  waitForFakeTimers,
   writePersistedChatState,
   writeTestTranscriptEnvelopes,
 } from "./agentChatService.testHarness";
@@ -2951,7 +2950,8 @@ describe("createAgentChatService", () => {
     });
 
     it("stops a plain idle Codex runtime on archive and keeps a queued follow-up alive", async () => {
-      vi.useFakeTimers();
+      // Gate the completion itself. Dispatch and archive must be able to
+      // drain outstanding events while their promises are being awaited.
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const queuedTurnCompletion: { release?: () => void } = {};
@@ -3076,10 +3076,7 @@ describe("createAgentChatService", () => {
           (event): event is AgentChatEventEnvelope =>
             event.event.type === "status" && event.event.turnStatus === "completed" && event.event.turnId === "turn-4",
         );
-        await waitForFakeTimers(
-          () => expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(5),
-          { steps: 100, realYield: true },
-        );
+        await vi.waitFor(() => expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(5));
         turnStarts = mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start");
         expect((turnStarts[4]?.params as { threadId?: string } | undefined)?.threadId).toBe(queuedThreadId);
         expect((turnStarts[4]?.params as { input?: Array<{ text?: unknown }> } | undefined)?.input?.some(
@@ -3103,7 +3100,6 @@ describe("createAgentChatService", () => {
       } finally {
         queuedTurnCompletion.release?.();
         service.forceDisposeAll();
-        vi.useRealTimers();
       }
     });
 

@@ -45,6 +45,7 @@ vi.mock("./cliSignInGate", async (importOriginal) => ({
 
 const DAY_MS = 24 * 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
+const fixtureConnectionId = "11411a10-3993-4120-ace1-7fd43dcc53a3";
 // Past any platform's pid range, so never a live process.
 const DEAD_PID = 99_999_901;
 const OTHER_DEAD_PID = 99_999_902;
@@ -527,7 +528,7 @@ describe("tracked CLI conversations", () => {
     const service = makeService();
     const model = "vendor/resume/model";
     const presetId = encodeConnectionRoute({
-      harness: "codex", id: "11411a10-3993-4120-ace1-7fd43dcc53a3", revision: "rev:2", model,
+      harness: "codex", id: fixtureConnectionId, revision: "rev:2", model,
     });
     // A warm local cache without a fresh pull cannot authorize the next process.
     const sync = vi.spyOn(apiConnections, "syncOpenCodeApiConnections")
@@ -798,7 +799,7 @@ describe("tracked CLI conversations", () => {
     const sessionId = "console-cli";
     const model = encodeOpenCodeRegistryId("opencode-go", "vendor/paid-model");
     const identity = {
-      openCodeSelection: { source: "opencode-go", id: "api:11411a10-3993-4120-ace1-7fd43dcc53a3", keyVersion: "rev:2" },
+      openCodeSelection: { source: "opencode-go", id: `api:${fixtureConnectionId}`, keyVersion: "rev:2" },
       connectionKeyVersion: "rev:2",
     } as const;
     sessionService.create({

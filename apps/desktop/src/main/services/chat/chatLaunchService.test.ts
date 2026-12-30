@@ -695,7 +695,7 @@ describe("chatLaunchService", () => {
     existing = true;
     await expect(resume()).rejects.toThrow();
     existing = false;
-    await expect(resume()).rejects.toThrow(/signing in/);
+    await expect(resume()).rejects.toMatchObject({ code: "cli_sign_in_not_submitted", message: expect.stringMatching(/signing in/) });
     ready = true;
     for (const mismatch of [{ sessionId: LAUNCH_ID }, { instanceId: "other" }, { retainedCliSignIn: undefined },
       { request: { ...waiting.request!, cli: { ...waiting.request!.cli!, prompt: "Replaced" } } },
@@ -706,7 +706,7 @@ describe("chatLaunchService", () => {
     expect(claim).not.toHaveBeenCalled();
     current = waiting;
     if (scenario.startsWith("lost")) {
-      await expect(resume()).rejects.toThrow();
+      await expect(resume()).rejects.not.toMatchObject({ code: "cli_sign_in_not_submitted" });
       await expect(resume()).rejects.toThrow();
       await expect(h.service.retry(args)).rejects.toThrow();
       if (scenario !== "lost claim") await vi.waitFor(() => expect(reports.at(-1)).toMatchObject({
@@ -747,7 +747,7 @@ describe("chatLaunchService", () => {
     expect(expired).toHaveBeenCalledTimes(1);
     expect(h.deps.laneService.create).toHaveBeenCalledTimes(1);
     expect(claim).toHaveBeenCalledTimes(1);
-    expect(claim).toHaveBeenCalledWith(LAUNCH_ID, { laneId: LANE_ID, instanceId: args.instanceId, expectedUpdatedAt: 123 });
+    expect(claim).toHaveBeenCalledWith(LAUNCH_ID, { laneId: LANE_ID, instanceId: args.instanceId, expectedUpdatedAt: 123, expectedProjectOrigin: waiting.projectOrigin });
     expect(providerReady).toHaveBeenCalledWith(provider, expect.objectContaining({
       fresh: true, cli: true, subscriptionOnly: true, instanceId: named.instanceId ?? provider,
     }));

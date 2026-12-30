@@ -121,6 +121,7 @@ export function cliMoveLaunch(metadata: TerminalResumeMetadata | null | undefine
     ...(launch.devinPermissionMode ? { devinPermissionMode: launch.devinPermissionMode } : {}),
     ...(route.presetId ? { presetId: route.presetId } : {}),
     ...(route.credentialId ? { credentialId: route.credentialId } : {}),
+    ...(route.nativeKeyVersion ? { nativeKeyVersion: route.nativeKeyVersion } : {}),
     ...(route.requiresLocalKey ? { requiresLocalKey: true } : {}),
   };
 }

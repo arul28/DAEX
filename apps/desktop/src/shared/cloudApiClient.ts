@@ -1052,7 +1052,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     reportLaunchStages: (launchId: string, update: CloudLaunchStagesUpdate) =>
       request<CloudLaunchRecord>("PUT", `${launchPath(launchId)}/stages`, { body: update }),
     /** The original computer claims the unstarted CLI once, after checking its own sign-in. */
-    resumeCloudCliSignIn: (launchId: string, args: { instanceId: string; laneId: string; expectedUpdatedAt: number }) =>
+    resumeCloudCliSignIn: (launchId: string, args: { instanceId: string; laneId: string; expectedUpdatedAt: number; expectedProjectOrigin: CloudLaunchRecord["projectOrigin"] }) =>
       request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/resume-cli-sign-in`), {
         body: args, headers: { [CLOUD_INSTANCE_HEADER]: args.instanceId },
       }),

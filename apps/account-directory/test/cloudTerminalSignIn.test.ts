@@ -384,15 +384,24 @@ describe("Claude CLI launch sign-in", () => {
     if (how === "legacy") {
       harness.exec("update cloud_launches set error = ?, request_json = json_remove(request_json, '$._cliSignInAccount') where launch_id = ?", LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, id);
     }
+    if (how === "host") {
+      harness.insert("account_projects", { id: "ap_gadgets", user_id: OWNER, host: "github.com", repo_id: 42,
+        repo_key: "repo:github.com/acme/gadgets", owner: "acme", name: "gadgets", added_at: NOW, change_seq: 1, updated_at: NOW });
+      for (const repo of ["widgets", "gadgets"]) harness.insert("account_project_aliases", {
+        user_id: OWNER, repo_key: "repo:github.com/acme/" + repo, project_id: "ap_gadgets", created_at: NOW,
+      });
+    }
     const stopped = await read();
+    if (how === "host") expect(stopped.projectOrigin).toBe("github.com/acme/gadgets");
     const retainedCliSignIn = how === "legacy" ? { provider: "claude" } : { provider: "claude", providerInstanceId: "claude-2" };
     expect(stopped).toMatchObject({ state: "failed", sessionId: null, signIn: null, instanceId, machineKey, retainedCliSignIn });
     expect(await (await harness.send(OWNER, "GET", "/cloud/launches?active=1")).json())
       .toMatchObject({ launches: [{ launchId: id, retainedCliSignIn, machineKey }] });
     expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...request, retry: true })).status).toBe(409);
-    const args = { instanceId, laneId: request.lane.id, expectedUpdatedAt: stopped.updatedAt };
+    const args = { instanceId, laneId: request.lane.id, expectedUpdatedAt: stopped.updatedAt, expectedProjectOrigin: stopped.projectOrigin };
     const claim = (override = {}, who = headers) => harness.send(OWNER, "POST", path + "/resume-cli-sign-in?direct_connections=1", { ...args, ...override }, who);
     expect((await claim({}, { ...headers, "x-ade-machine-key": "other" })).status).toBe(409);
+    expect((await claim({ expectedProjectOrigin: "github.com/acme/stale" })).status).toBe(409);
     expect((await claim({ laneId: id })).status).toBe(409);
     expect((await claim({ expectedUpdatedAt: stopped.updatedAt - 1 })).status).toBe(409);
     expect((await claim({ credentialId: "default" })).status).toBe(400);
@@ -404,7 +413,7 @@ describe("Claude CLI launch sign-in", () => {
     const replies = await Promise.all([claim(), claim()]);
     expect(replies.map(reply => reply.status).sort()).toEqual([200, 409]);
     const resumed = await replies.find(reply => reply.ok)!.json() as CloudLaunchRecord;
-    expect(resumed).toMatchObject({ state: "running", launchId: id, instanceId, request: stopped.request, cliSignInResumedAt: clock });
+    expect(resumed).toMatchObject({ state: "running", launchId: id, instanceId, projectOrigin: stopped.projectOrigin, request: stopped.request, cliSignInResumedAt: clock });
     expect(resumed.retainedCliSignIn).toBeUndefined();
     expect((await harness.send(OWNER, "PUT", path + "/stages", timeout, headers)).status).toBe(409);
     const running = { state: "running", stages: [{ id: "agent", status: "running" }], cliSignInResumedAt: clock };

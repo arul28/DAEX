@@ -6299,8 +6299,9 @@ export type AgentChatCrossMachineCliMove = {
     devinPermissionMode?: AgentChatDevinPermissionMode | null;
     /** A saved harness preset. A restore must resolve it before launching. */
     presetId?: string | null;
-    /** Cloud rest saves carry only the account slot or a refusal for a device-local key. */
+    /** Cloud rest saves carry the account slot and revision, never the key. */
     credentialId?: "default";
+    nativeKeyVersion?: string;
     requiresLocalKey?: true;
   };
   /** The signed-in workspace id, independent of the local instance id. */

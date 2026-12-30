@@ -817,6 +817,8 @@ vi.mock("../ai/codexExecutable", () => ({
 // The converters read provider stores (and OpenCode shells out); import tests
 // script the page they return instead. Default: a session with no messages.
 vi.mock("../externalSessions/events", () => ({
+  discoverExternalSessionRecord: vi.fn(async () => null),
+  jsonlSourceFor: vi.fn(() => null),
   loadExternalSessionEvents: vi.fn(async () => ({
     events: [],
     hasOlder: false,

@@ -13693,7 +13693,15 @@ export function createPtyService({
       if (!text) throw new Error("Message text is required.");
 
       const session = sessionService.get(sessionId);
-      assertAgentCliSessionAction(sessionId, session, "continued", args);
+      try {
+        assertAgentCliSessionAction(sessionId, session, "continued", args);
+      } catch (error) {
+        // A rejected saved connection stops the send before any PTY write or relaunch.
+        if (error instanceof AdeExpectedError) {
+          throw markExpected(ptySendPreDeliveryError(error.message), error.adeExpected);
+        }
+        throw error;
+      }
       if (session && isOwnedByLivePeerRuntime(session)) {
         throw ptySendPreDeliveryError(
           `Terminal session '${sessionId}' is owned by another live ${BRAND.NAME} runtime.`,

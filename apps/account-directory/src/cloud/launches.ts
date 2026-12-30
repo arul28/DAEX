@@ -1297,6 +1297,13 @@ async function accountProjectOrigin(env: CloudEnv, userId: string, raw: unknown)
   return null;
 }
 
+async function currentLaunchOrigin(env: CloudEnv, userId: string, record: CloudLaunchRecord) {
+  if (!record.request || !record.projectOrigin) return record.projectOrigin;
+  const id = record.request.project.accountProjectId;
+  const origin = id ? await accountProjectOrigin(env, userId, id) : await cloneOriginOf(env.DB, userId, record.projectOrigin);
+  return origin ?? record.projectOrigin;
+}
+
 /** The made computer's name: the lane's, as the desktop names a lane's computer. */
 const computerNameOf = (laneName: string): string => laneName.replace(/\s+/g, " ").trim().slice(0, 60) || "DAEX computer";
 
@@ -3066,11 +3073,14 @@ async function resumeCliSignIn(request: Request, env: CloudEnv, row: LaunchRow, 
   const record = recordOf(row, now);
   const cli = record.request?.cli;
   const closed = () => fail("launch_closed", "This CLI can't resume here. Check the original computer before starting it again.", 409);
-  if (!body || Object.keys(body).some(key => !["instanceId", "laneId", "expectedUpdatedAt"].includes(key))) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  if (!body || Object.keys(body).some(key => !["instanceId", "laneId", "expectedUpdatedAt", "expectedProjectOrigin"].includes(key))) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   if (!record.retainedCliSignIn || !cli || !machine || !row.instance_id || !row.lane_id
     || request.headers.get(CLOUD_INSTANCE_HEADER) !== row.instance_id || body.instanceId !== row.instance_id
     || body.laneId !== row.lane_id || body.expectedUpdatedAt !== row.updated_at
     || new URL(request.url).searchParams.get(CLOUD_CONNECTION_FEATURE) !== "1") return closed();
+  // Resolve renames before the one-shot claim. The stored request stays intact for the compare-and-set.
+  const origin = await currentLaunchOrigin(env, row.user_id, record);
+  if (body.expectedProjectOrigin !== undefined && body.expectedProjectOrigin !== origin) return closed();
   const stages = record.stages.map(stage => {
     if (stage.id === SIGN_IN_STAGE_ID) return { id: stage.id, status: "done", detail: cli.provider };
     if (stage.id === AGENT_STAGE) return { id: stage.id, status: "running" };
@@ -3104,7 +3114,9 @@ async function resumeCliSignIn(request: Request, env: CloudEnv, row: LaunchRow, 
   if (claim.meta?.changes !== 1) return closed();
   const claimed = await ownLaunch(env, row.user_id, row.launch_id);
   if (!claimed || claimed.state !== "running" || claimed.instance_id !== row.instance_id) return closed();
-  return json(recordOf(claimed, now));
+  const answer = recordOf(claimed, now);
+  if (answer.request && origin) answer.projectOrigin = answer.request.project.origin = origin;
+  return json(answer);
 }
 
 async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now: number, deps: Pick<LaunchRouteDeps, "waitUntil" | "onSnapshotReadyToBuild"> = {}): Promise<Response> {
@@ -3902,8 +3914,7 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
         return fail("update_needed", "Update DAEX before opening this launch. This version can't verify the selected API connection.", 409);
       }
       if (record.request && record.projectOrigin) {
-        const id = record.request.project.accountProjectId;
-        const currentOrigin = id ? await accountProjectOrigin(env, userId, id) : await cloneOriginOf(env.DB, userId, record.projectOrigin);
+        const currentOrigin = await currentLaunchOrigin(env, userId, record);
         if (currentOrigin) record.projectOrigin = record.request.project.origin = currentOrigin;
       }
       if (record.request?.checkoutMode === "primary" && record.laneId) record.request.lane.id = record.laneId;

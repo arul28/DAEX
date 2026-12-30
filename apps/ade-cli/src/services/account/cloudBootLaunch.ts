@@ -1820,7 +1820,7 @@ function retainedCliSignInHost(deps: CloudBootLaunchDeps, projectId: string, ack
   };
   return {
     instanceId,
-    claim: async (local, assertCurrent, projectRoot) => {
+    prepareClaim: async (local, projectRoot) => {
       assertHost();
       const api = deps.api();
       if (!api || !deps.providerReady) throw changed();
@@ -1901,22 +1901,26 @@ function retainedCliSignInHost(deps: CloudBootLaunchDeps, projectId: string, ack
         assertHost();
       };
       await ready();
-      assertCurrent();
-      // Never infer a successful claim from a later GET. The response may
-      // have been lost, or a different host may have consumed the revision.
-      const claimed = await api.resumeCloudCliSignIn(launchId, { instanceId, laneId, expectedUpdatedAt: status.updatedAt });
-      checkRecord(claimed, true);
-      const revision = claimed.cliSignInResumedAt;
-      if (!revision || !Number.isSafeInteger(revision) || revision <= 0) throw changed();
-      return {
-        cliSignInResumedAt: revision, providerInstanceId, messageId,
-        verify: async () => {
-          if (acknowledged() !== revision) throw changed();
-          const current = await api.launchStatus(launchId);
-          if (current.cliSignInResumedAt !== revision) throw changed();
-          checkRecord(current, true);
-          await ready();
-        },
+      return async () => {
+        assertHost();
+        // Never infer a successful claim from a later GET. The response may
+        // have been lost, or a different host may have consumed the revision.
+        const claimed = await api.resumeCloudCliSignIn(launchId, {
+          instanceId, laneId, expectedUpdatedAt: status.updatedAt, expectedProjectOrigin: status.projectOrigin,
+        });
+        checkRecord(claimed, true);
+        const revision = claimed.cliSignInResumedAt;
+        if (!revision || !Number.isSafeInteger(revision) || revision <= 0) throw changed();
+        return {
+          cliSignInResumedAt: revision, providerInstanceId, messageId,
+          verify: async () => {
+            if (acknowledged() !== revision) throw changed();
+            const current = await api.launchStatus(launchId);
+            if (current.cliSignInResumedAt !== revision) throw changed();
+            checkRecord(current, true);
+            await ready();
+          },
+        };
       };
     },
   };

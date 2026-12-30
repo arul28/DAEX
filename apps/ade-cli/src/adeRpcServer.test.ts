@@ -1969,18 +1969,19 @@ describe("adeRpcServer", () => {
 
     const launch = { provider: "codex", model: "openai/gpt-5.5" };
     const child = { ...launch, orchestrationParentSessionId: "chat-agent", spawnKind: "subagent" };
+    const opening = { connectionAdmission: expect.objectContaining({ beforeSpawn: expect.any(Function) }) };
     const allowed = await callTool(handler, "start_cli_session", { laneId: "lane-1", ...child });
     expect(allowed.isError).toBeUndefined();
-    expect(fixture.runtime.ptyService.create).not.toHaveBeenCalledWith(expect.objectContaining({ inheritedUnattended: true }));
+    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.not.objectContaining({ inheritedUnattended: true }), opening);
 
     // The host's automation provenance survives both a child launch and --no-parent.
     Object.assign(fixture.runtime.agentChatService, { isUnattendedCaller: (id: string) => id === "chat-agent" });
     const otherLane = await callTool(handler, "start_cli_session", { laneId: "lane-2", ...child, inheritedUnattended: false });
     expect(otherLane.isError).toBeUndefined();
-    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-2", inheritedUnattended: true }));
+    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-2", inheritedUnattended: true }), opening);
     const detached = await callTool(handler, "start_cli_session", { laneId: "lane-1", ...launch, noParent: true });
     expect(detached.isError).toBeUndefined();
-    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-1", inheritedUnattended: true }));
+    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-1", inheritedUnattended: true }), opening);
 
     // The parent it reports to must be the caller, and the denial names the caller.
     const foreignParent = await callTool(handler, "start_cli_session", {
@@ -2094,11 +2095,10 @@ describe("adeRpcServer", () => {
           ADE_ATTEMPT_ID: "attempt-win-fallback",
           ADE_DEFAULT_ROLE: "agent",
         }),
+        command: codexPath,
         startupCommand: response.structuredContent.startupCommand,
-      })
-    );
-    expect(fixture.runtime.ptyService.create).toHaveBeenCalledWith(
-      expect.objectContaining({ command: codexPath }),
+      }),
+      { connectionAdmission: expect.objectContaining({ beforeSpawn: expect.any(Function) }) },
     );
   });
 

@@ -4288,14 +4288,19 @@ describe("createAgentChatService", () => {
       expect(crossMachineMoveLock(persistedMove.record)).toBeNull();
     });
 
-    it("keeps a Cloud CLI prompt unsent when its own Claude history is missing or cannot resume", async () => {
-      const keys = await import("../ai/apiKeyStore");
-      const { credentialConfigHome } = await import("./harnessPresetConfigHomes");
-      vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
-        provider: "anthropic", credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "",
-      });
-      vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("fixture");
+    const keyVersion = "a".repeat(32);
+    async function cloudCliKey(provider: "openai" | "anthropic") {
       vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox02");
+      const keys = await import("../ai/apiKeyStore");
+      vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-key");
+      return vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+        provider, credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "", keyVersion,
+      });
+    }
+
+    it("keeps a Cloud CLI prompt unsent when its own Claude history is missing or cannot resume", async () => {
+      const { credentialConfigHome } = await import("./harnessPresetConfigHomes");
+      await cloudCliKey("anthropic");
       const otherHome = path.join(tmpHomeRoot, "other-claude");
       vi.stubEnv("CLAUDE_CONFIG_DIR", otherHome);
       const create = vi.fn();
@@ -4305,9 +4310,8 @@ describe("createAgentChatService", () => {
         const sessionId = "keyed-claude";
         const targetId = "12ef3456-1234-4567-890a-123456789012";
         sessionService.create({ sessionId, laneId: "lane-1", toolType: "claude", ptyId: null });
-        Object.assign(mockState.sessions.get(sessionId)!, {
-          resumeMetadata: { provider: "claude", targetId, launch: { credentialId: "default" } },
-        });
+        const launch = { credentialId: "default", connectionKeyVersion: keyVersion };
+        Object.assign(mockState.sessions.get(sessionId)!, { resumeMetadata: { provider: "claude", targetId, launch } });
         sessionService.end({ sessionId, status: "completed" });
         const writeHistory = (home: string, content: string) => {
           const dir = path.join(home, "projects", tmpRoot.replace(/[^A-Za-z0-9]/g, "-"));
@@ -4334,12 +4338,7 @@ describe("createAgentChatService", () => {
     });
 
     it("keeps a key-bound automated CLI on its source and restores its Cloud copy only with that route", async () => {
-      const keys = await import("../ai/apiKeyStore");
-      const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
-        provider: "openai", credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "",
-      });
-      vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-key");
-      vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox02");
+      const summary = await cloudCliKey("openai");
       const stop = vi.fn();
       const create = vi.fn(async (args: any) => sessionService.create(args));
       const { service, sessionService } = createService({
@@ -4348,7 +4347,7 @@ describe("createAgentChatService", () => {
       try {
         const sessionId = "bound-cli";
         sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex", ptyId: "live" });
-        const metadata = { provider: "codex", launch: { credentialId: "default" }, inheritedUnattended: true };
+        const metadata = { provider: "codex", launch: { credentialId: "default", connectionKeyVersion: keyVersion }, inheritedUnattended: true };
         Object.assign(mockState.sessions.get(sessionId)!, { resumeMetadata: metadata });
         const args = { sourceSessionId: sessionId, handoffId: "bound-cli-move", targetModelId: "openai/gpt-5.5" };
         await expect(service.prepareCrossMachineHandoff({ ...args, mode: "brief" })).rejects.toThrow(/automated CLI/);
@@ -4358,15 +4357,18 @@ describe("createAgentChatService", () => {
         metadata.inheritedUnattended = true;
         sessionService.end({ sessionId, status: "completed" });
         const { capsule } = await service.prepareCloudRestCapsule(args);
-        expect(capsule).toMatchObject({ source: { inheritedUnattended: true }, cli: { launch: { credentialId: "default" } } });
+        expect(capsule).toMatchObject({ source: { inheritedUnattended: true }, cli: { launch: { credentialId: "default", nativeKeyVersion: keyVersion } } });
         expect(JSON.stringify(capsule)).not.toContain("test-key");
         const restore = { sessionId: "restored-cli", laneId: "lane-1", toolType: "codex", title: null, capsule, prompt: "Continue", clientMessageId: "m1" };
-        await service.restoreSavedCloudCli(restore);
-        expect(create.mock.calls[0]?.[0].runtimeCliLaunch).toMatchObject({ credentialId: "default", inheritedUnattended: true });
+        const cliRoute = { credentialId: "default", nativeKeyVersion: keyVersion, inheritedUnattended: true } as const;
+        await expect(service.restoreSavedCloudCli({ ...restore, cliRoute: { ...cliRoute, nativeKeyVersion: "b".repeat(32) } }))
+          .rejects.toThrow(/does not match its history/);
+        await expect(service.restoreSavedCloudCli({ ...restore, capsule: null, cliRoute: { credentialId: "default" } })).rejects.toThrow(/API key/);
+        await service.restoreSavedCloudCli({ ...restore, cliRoute });
+        expect(create.mock.calls[0]?.[0].runtimeCliLaunch).toMatchObject({ ...metadata.launch, inheritedUnattended: true });
         summary.mockReturnValue(null);
-        await expect(service.restoreSavedCloudCli({
-          ...restore, sessionId: "screen-only", capsule: null, cliRoute: { credentialId: "default", inheritedUnattended: true },
-        })).rejects.toThrow(/API key/);
+        await expect(service.restoreSavedCloudCli({ ...restore, sessionId: "screen-only", capsule: null, cliRoute }))
+          .rejects.toThrow(/API key/);
         expect(create).toHaveBeenCalledTimes(1);
       } finally {
         vi.unstubAllEnvs();
