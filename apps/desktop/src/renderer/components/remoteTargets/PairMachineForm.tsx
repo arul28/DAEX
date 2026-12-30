@@ -7,6 +7,7 @@ import {
 } from "react";
 import { CheckCircle } from "@phosphor-icons/react";
 import { COLORS, LABEL_STYLE, MONO_FONT, SANS_FONT, primaryButton } from "../lanes/laneDesignTokens";
+import { isDegradedSyncSnapshot, readLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { extractError } from "../../lib/format";
 import { stripElectronErrorWrapper } from "../../../shared/codedError";
 import { useAsyncAction } from "../../hooks/useAsyncAction";
@@ -38,7 +39,6 @@ function friendlyPairError(error: unknown): string {
 }
 
 type PairMachineFormProps = {
-  defaultDeviceName: string;
   /** The canonical pairing URL synthesized from the discovered nearby machine. */
   initialInput: string | null;
   /** The machine turned away this computer's saved pairing; this replaces it. */
@@ -55,7 +55,6 @@ type PairMachineFormProps = {
  * or address entry — nearby discovery is the only entry point.
  */
 export function PairMachineForm({
-  defaultDeviceName,
   initialInput,
   pairingAgain = false,
   busy = false,
@@ -66,7 +65,21 @@ export function PairMachineForm({
   const [parsing, setParsing] = useState(false);
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const deviceName = defaultDeviceName.trim() || "This computer";
+  const [deviceName, setDeviceName] = useState("This computer");
+
+  useEffect(() => {
+    // We only need this computer's name. Requesting pairing info would start
+    // a sync host and issue a grant for pairing in the opposite direction.
+    let cancelled = false;
+    void readLocalSyncStatus().then((status) => {
+      if (cancelled || isDegradedSyncSnapshot(status)) return;
+      const name = status.localDevice.name.trim();
+      if (name) setDeviceName(name);
+    }).catch(() => {
+      // Pairing can still proceed with the default name.
+    });
+    return () => { cancelled = true; };
+  }, []);
 
   const trimmedInput = initialInput?.trim() ?? "";
 
