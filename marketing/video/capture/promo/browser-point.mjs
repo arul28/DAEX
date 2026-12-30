@@ -389,7 +389,7 @@ try {
     style.textContent = "[data-pollen-hide]{visibility:hidden !important}";
     document.head.appendChild(style);
     const hide = () => {
-      const needles = ["Speed up product search", "Can it forgive typos", "Product search takes", "Words now match", "Search now debounces", "workflow pane shows", "files changed", "file changed"];
+      const needles = ["Speed up product search", "Can it forgive typos", "Product search takes", "Words now match", "Search now debounces", "workflow pane shows", "files changed", "file changed", "Inserted browser inspect context"];
       for (const el of document.body.querySelectorAll("*")) {
         if (el.closest("[data-testid='browser-toolbar-row']") || el.closest("[data-pollen-page]")) continue;
         const t = (el.textContent || "").trim();
@@ -410,6 +410,26 @@ try {
     new MutationObserver(hide).observe(document.body, { subtree: true, childList: true, characterData: true });
   })()`);
   await wait(200);
+  await app.evaluate(`(() => {
+    const hideToast = () => {
+      for (const el of document.body.querySelectorAll("*")) {
+        const t = (el.textContent || "").trim();
+        if (t !== "Inserted browser inspect context." && !t.startsWith("Inserted browser inspect context.")) continue;
+        if (t.length > 80) continue;
+        let node = el;
+        for (let i = 0; i < 5 && node; i += 1) {
+          const r = node.getBoundingClientRect();
+          if (r.width > 180 && r.height > 20 && r.height < 72) {
+            node.style.setProperty("display", "none", "important");
+            break;
+          }
+          node = node.parentElement;
+        }
+      }
+    };
+    hideToast();
+    new MutationObserver(hideToast).observe(document.body, { subtree: true, childList: true, characterData: true });
+  })()`);
   await app.evaluate(`(() => {
     const rename = () => {
       const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -501,11 +521,14 @@ try {
   await clickRect(app, urlBox);
   await wait(120);
   await burst(app, "url", 1, 0);
-  const urlText = "127.0.0.1:4173/pollen";
+  const urlText = "pollen.shop";
   for (let i = 0; i < urlText.length; i += 1) {
     await app.tools.typeChar(urlText[i]);
-    if (i % 2 === 1) await burst(app, "url", 1, 0);
+    await wait(40);
+    await burst(app, "url", 1, 0);
   }
+  await wait(80);
+  await burst(app, "url", 1, 0);
   await app.tools.press("Enter");
   await wait(500);
   for (let i = 0; i < 20; i += 1) {
