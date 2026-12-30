@@ -14,7 +14,7 @@ import type {
   AdeUsageProviderSummary,
 } from "../../../shared/types";
 import { assertStorageAnswering } from "../state/unansweringRoots";
-import { runUsageStatsReads, type DailyUsageRead, type UsageStatsRead } from "./usageStatsDbWorker";
+import { runUsageStatsReads, type UsageDatabaseRead, type UsageStatsRead } from "./usageStatsDbWorker";
 import type { AdeDb, SqlValue } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
 import { calculateStreaks, localDayKey, localDayOffset } from "./localDay";
@@ -455,7 +455,8 @@ function isoDate(value: unknown): string | null {
  * another's page. A `WeakMap` also lets a closed database's entry go with it.
  */
 const STREAK_CACHE_TTL_MS = 60_000;
-const streakCaches = new WeakMap<AdeDb, { key: string; expiresAtMs: number; dates: string[] }>();
+type StreakCache = { key: string; expiresAtMs: number; dates: string[] };
+const streakCaches = new WeakMap<AdeDb, StreakCache>();
 
 export function collectAdeDatabaseUsageStats(
   db: AdeDb | null | undefined,
@@ -483,21 +484,34 @@ export function collectAdeDatabaseUsageStats(
 export async function collectAdeDatabaseUsageStatsAsync(
   db: AdeDb,
   range: AdeUsageStatsRange,
-  options: DailyUsageRead & { logger?: Pick<Logger, "debug"> },
+  options: UsageDatabaseRead & { interactive?: boolean; logger?: Pick<Logger, "debug"> },
 ): Promise<AdeDatabaseUsageStats | null> {
   const { dbPath, signal, logger } = options;
   signal.throwIfAborted();
   if (!dbPath || dbPath === ":memory:" || dbPath.startsWith("file::memory:")) {
     return collectAdeDatabaseUsageStats(db, range, logger);
   }
-  assertStorageAnswering(dbPath);
-  // Exercise the live handle's file identity guard without reading any tables.
-  // A project folder can move while the worker opens its own connection.
-  db.get("select 1");
-  // Daily snapshots must neither reuse nor overwrite the interactive streak cache.
-  const stats = await runUsageStatsReads(options, usageStatsPlan(null, range, logger));
+  // Startup may defer WAL conversion. Only a confirmed rollback journal
+  // can use the live handle. A failed worker must never trigger a local scan.
+  if (options.interactive) {
+    assertStorageAnswering(dbPath);
+    const mode = db.get<{ journal_mode: string }>("PRAGMA journal_mode")?.journal_mode;
+    if (mode && ["delete", "persist", "truncate", "memory", "off"].includes(mode)) {
+      return collectAdeDatabaseUsageStats(db, range, logger);
+    }
+  }
+
+  let pendingStreak: StreakCache | undefined;
+  const stats = await runUsageStatsReads(options, () => {
+    // Check the live file identity after waiting for any preceding reader.
+    assertStorageAnswering(dbPath);
+    db.get("select 1");
+    // Daily snapshots neither reuse nor overwrite the interactive streak cache.
+    return usageStatsPlan(options.interactive ? db : null, range, logger, (entry) => { pendingStreak = entry; });
+  });
   signal.throwIfAborted();
   db.get("select 1");
+  if (pendingStreak) streakCaches.set(db, pendingStreak);
   return stats;
 }
 
@@ -510,11 +524,11 @@ function* readCount(sql: string, params: SqlValue[] = []): Generator<UsageStatsR
 }
 
 // Both callers use the same SQL, conditional scans and accounting rules.
-// Only the daily reader sends the yielded statements to another thread.
 function* usageStatsPlan(
   cacheKey: AdeDb | null,
   range: AdeUsageStatsRange,
   logger?: Pick<Logger, "debug">,
+  deferStreak?: (entry: StreakCache) => void,
 ): Generator<UsageStatsRead, AdeDatabaseUsageStats, unknown> {
   const aiRange = rangeClause("timestamp", range);
   const sessionRange = rangeClause("started_at", range);
@@ -878,7 +892,11 @@ function* usageStatsPlan(
     // lifetime property, and a day added after the cache was written would be
     // dropped on the very next read.
     streakDates = [...streakDates, ...tombstoneActiveDays];
-    if (cacheKey) streakCaches.set(cacheKey, { key: streakCacheKey, expiresAtMs: nowMs + STREAK_CACHE_TTL_MS, dates: streakDates });
+    if (cacheKey) {
+      const entry = { key: streakCacheKey, expiresAtMs: nowMs + STREAK_CACHE_TTL_MS, dates: streakDates };
+      if (deferStreak) deferStreak(entry);
+      else streakCaches.set(cacheKey, entry);
+    }
   }
 
   const activityCounts = new Map(interactionRows.map((row) => [row.action, int(row.count)]));

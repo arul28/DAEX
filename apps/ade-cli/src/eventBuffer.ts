@@ -27,7 +27,8 @@ export type EventBufferDrainOptions = {
 };
 
 export type EventBuffer = {
-  push(event: Omit<BufferedEvent, "id">): void;
+  /** serializePayload, when supplied, must return exactly JSON.stringify(event.payload). */
+  push(event: Omit<BufferedEvent, "id">, serializePayload?: () => string): void;
   drain(cursor: number, limit?: number, options?: EventBufferDrainOptions): EventBufferDrainResult;
   subscribe(listener: (event: BufferedEvent) => void): () => void;
   epoch(): string;
@@ -203,11 +204,15 @@ export function createEventBuffer(
   };
 
   return {
-    push(event) {
+    push(event, serializePayload) {
       const entry: BufferedEvent = { id: nextId++, ...event };
       let serialized: string | null = null;
       if (!options.isTransient?.(entry)) {
-        serialized = JSON.stringify(entry);
+        // Shared snapshots are large. Keep each buffer's id, timestamp and
+        // exact byte budget, and only splice into the standard envelope.
+        serialized = serializePayload && Object.keys(entry).join(",") === "id,timestamp,category,payload"
+          ? `{"id":${entry.id},"timestamp":${JSON.stringify(entry.timestamp)},"category":${JSON.stringify(entry.category)},"payload":${serializePayload()}}`
+          : JSON.stringify(entry);
         const bytes = Buffer.byteLength(serialized, "utf8");
         if (bytes > maxEventBytes) {
           lastSkippedCursor = entry.id;

@@ -1555,7 +1555,7 @@ import {
   stepCtoQuietTurn,
   type CtoQuietTurnState,
 } from "./ctoQuietTurn";
-import { COMMAND_WITHOUT_TEXT, leadNoReplyRunningNote, leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn, type LeadWakeTurn } from "./leadQuietTurn";
+import { COMMAND_WITHOUT_TEXT, leadNoReplyRunningNote, leadWakeEndsQuiet, newLeadWakeTurn, noteLeadNoReplyInvoked, stepLeadWakeTurn, type LeadWakeTurn } from "./leadQuietTurn";
 import { createCtoReviewTurns, ctoLearnedEvent } from "./ctoLearningLoop";
 import {
   ctoReactableMessage,
@@ -35135,7 +35135,15 @@ export function createAgentChatService(args: {
       managed.lastTurnWasBackgroundWake = true;
     }
     const leadWake = managed.leadWakeTurn;
-    if (leadWake && !options.historicalReceipt) decoratedEvent = stepLeadWakeTurn(leadWake, decoratedEvent, managed.session.provider);
+    if (leadWake && !options.historicalReceipt) {
+      // Copilot forwards the unwrapped script. Its tool name is available at
+      // start, before the mapper drops the call on completion.
+      const tool = decoratedEvent.type === "command" && managed.runtime?.kind === "copilot"
+        ? managed.runtime.eventMapperState.toolNames.get(decoratedEvent.itemId)?.name
+        : undefined;
+      const dialect = tool === "powershell" || tool === "bash" ? tool : undefined;
+      decoratedEvent = stepLeadWakeTurn(leadWake, decoratedEvent, managed.session.provider, dialect);
+    }
     // A child's raw report in a Lead's thread is crew traffic: clients keep it
     // in the Managing pane and out of the conversation.
     if (
@@ -71783,9 +71791,11 @@ export function createAgentChatService(args: {
    * already wrote is not rewritten: history merges the live ring with the
    * transcript by payload (`envelopeDedupKey`), so a changed copy would show
    * twice. Refused on a turn the person wrote in, and on one that already
-   * holds the final answer.
+   * holds the final answer. `fromShell` is true for `daex chat no-reply` inside
+   * a running shell command and false for a Lead's own `noReply` tool call,
+   * which must not be credited to a parallel shell command.
    */
-  const markLeadTurnSilent = (args: { sessionId: string }): { silent: boolean; note?: string } => {
+  const markLeadTurnSilent = (args: { sessionId: string; fromShell?: boolean }): { silent: boolean; note?: string } => {
     const sessionId = args.sessionId?.trim();
     if (!sessionId) throw new Error("Session id is required.");
     const managed = managedSessions.get(sessionId);
@@ -71811,13 +71821,14 @@ export function createAgentChatService(args: {
     if (wake.hasQuestionMark) {
       return { silent: false, note: "Not done: this turn already asked the user a question, so it stays visible." };
     }
-    if (wake.silent) return { silent: true };
-    if (wake.replyChars >= LEAD_FINAL_REPLY_MIN_CHARS && countRunningCrew(sessionId) === 0) {
+    if (!wake.silent && wake.replyChars >= LEAD_FINAL_REPLY_MIN_CHARS && countRunningCrew(sessionId) === 0) {
       return {
         silent: false,
         note: "Not done: your crew is finished and this turn already holds your reply, so it stays visible. Do not repeat it; just end the turn.",
       };
     }
+    if (args.fromShell) noteLeadNoReplyInvoked(wake);
+    if (wake.silent) return { silent: true };
     wake.silent = true;
     const note = leadNoReplyRunningNote(wake);
     return { silent: true, ...(note ? { note } : {}) };
@@ -93161,7 +93172,7 @@ export function createAgentChatService(args: {
     // A Lead that has the tool means the same by it as `daex chat no-reply`.
     const lead = managedSessions.get(args.sessionId.trim());
     if (lead && lead.session.identityKey !== "cto" && getSessionLead(lead.session.id)) {
-      const outcome = markLeadTurnSilent({ sessionId: lead.session.id });
+      const outcome = markLeadTurnSilent({ sessionId: lead.session.id, fromShell: false });
       return { quiet: outcome.silent, ...(outcome.note ? { note: outcome.note } : {}) };
     }
     const turn = runningCtoTurn(args.sessionId, "noReply");
