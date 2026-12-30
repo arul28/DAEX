@@ -1,17 +1,30 @@
 import { useEffect, useState } from "react";
+import { captureError } from "../../../shared/sentry/capture";
 import type { UsageProvider } from "../../../shared/types";
 
 type ToolLogosModule = typeof import("../terminals/ToolLogos");
 let cachedToolLogos: ToolLogosModule | null = null;
-let toolLogosPromise: Promise<ToolLogosModule> | null = null;
+let toolLogosPromise: Promise<ToolLogosModule | null> | null = null;
 
-function loadToolLogos(): Promise<ToolLogosModule> {
+function loadToolLogos(): Promise<ToolLogosModule | null> {
   if (cachedToolLogos) return Promise.resolve(cachedToolLogos);
   if (!toolLogosPromise) {
-    toolLogosPromise = import("../terminals/ToolLogos").then((mod) => {
-      cachedToolLogos = mod;
-      return mod;
-    });
+    toolLogosPromise = import("../terminals/ToolLogos").then(
+      (mod) => {
+        cachedToolLogos = mod;
+        return mod;
+      },
+      (error: unknown) => {
+        // Report once for all waiting rings. A later mount can try again.
+        toolLogosPromise = null;
+        captureError(error, {
+          handled: true,
+          tags: { area: "usage_provider_logo" },
+          fingerprint: ["usage_provider_logo", "import_failed"],
+        });
+        return null;
+      },
+    );
   }
   return toolLogosPromise;
 }
@@ -26,7 +39,7 @@ export function LazyUsageProviderLogo({ provider, size = 14 }: { provider: Usage
     if (mod) return undefined;
     let cancelled = false;
     void loadToolLogos().then((loaded) => {
-      if (!cancelled) setMod(loaded);
+      if (!cancelled && loaded) setMod(loaded);
     });
     return () => {
       cancelled = true;
