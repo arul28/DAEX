@@ -1266,7 +1266,8 @@ func workRestingCloudCatalog(
 func workModelCatalogGroups(
   hostCatalog: AgentChatModelCatalog,
   currentModelId: String,
-  currentProvider: String
+  currentProvider: String,
+  keepCursorFamily: Bool = false
 ) -> [WorkModelCatalogGroup] {
   let groups = workOrderedAgentChatModelCatalogGroups(hostCatalog.groups).map { group in
     let isPiGroup = group.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "pi"
@@ -1343,7 +1344,8 @@ func workModelCatalogGroups(
       currentModelId: currentModelId,
       currentProvider: currentProvider
     ),
-    currentProvider: currentProvider
+    currentProvider: currentProvider,
+    keepCursorFamily: keepCursorFamily
   )
 }
 

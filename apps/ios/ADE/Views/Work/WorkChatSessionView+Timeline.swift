@@ -707,6 +707,7 @@ extension WorkChatSessionView {
         catalogProject: (isPersonalChat || modelPickerUsesPersonalScope) ? nil : modelPickerCatalogProject,
         cloudCatalog: modelPickerCloudCatalog,
         restingCloudChatId: modelPickerCloudCatalog == nil ? nil : session.id,
+        existingCloudChat: providerSignInIsAdeCloud || modelPickerCloudCatalog != nil,
         onConfirm: { selectionJSON in
           await runSessionAction {
             await onSubmitQuestionAnswers(
@@ -1387,7 +1388,8 @@ extension WorkChatSessionView {
         commandScope: (isPersonalChat || modelPickerUsesPersonalScope) ? .personal : .project,
         personalMachineKey: personalMachineKey, catalogMachine: modelPickerMachine,
         catalogProject: (isPersonalChat || modelPickerUsesPersonalScope) ? nil : modelPickerCatalogProject,
-        cloudCatalog: modelPickerCloudCatalog
+        cloudCatalog: modelPickerCloudCatalog,
+        existingCloudChat: providerSignInIsAdeCloud || modelPickerCloudCatalog != nil
       )
     } else if let timedOutPendingInput {
       timedOutPendingInputStrip(timedOutPendingInput)
@@ -1600,6 +1602,7 @@ struct WorkPendingInputStrip: View {
   var catalogMachine: WorkFreeModelsMachine = .automatic
   var catalogProject: SyncCatalogProject?
   var cloudCatalog: CloudModelCatalog?
+  var existingCloudChat = false
 
   private var pendingSections: WorkPendingSections {
     WorkPendingSections(pendingInputs, identity: identity)
@@ -1754,6 +1757,7 @@ struct WorkPendingInputStrip: View {
         commandScope: commandScope, personalMachineKey: personalMachineKey,
         catalogMachine: catalogMachine, catalogProject: catalogProject,
         cloudCatalog: cloudCatalog, restingCloudChatId: cloudCatalog == nil ? nil : sessionId,
+        existingCloudChat: existingCloudChat || cloudCatalog != nil,
         onConfirm: { selection in _ = await respond(id, .answers(["selection": .string(selection)], nil)) },
         onCancel: { _ = await respond(id, .decline) }
       )

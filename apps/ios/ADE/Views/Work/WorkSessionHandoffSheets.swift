@@ -269,6 +269,9 @@ struct WorkLocalHandoffSheet: View {
             : nil,
           freeModelsMachine: pickerTarget.machine,
           catalogMachine: pickerTarget.machine,
+          existingCloudChat: syncService.isCloudFleetKey(
+            syncService.remoteChatMachineKey(sessionId: subject.sessionId) ?? syncService.workspaceMachineKey
+          ),
           onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
             modelId = option.id
             provider = workNormalizedChatProvider(runtimeProvider)
@@ -577,6 +580,9 @@ struct WorkAutoHandoffSheet: View {
           isBusy: false,
           freeModelsMachine: pickerTarget.machine,
           catalogMachine: pickerTarget.machine,
+          existingCloudChat: syncService.isCloudFleetKey(
+            syncService.remoteChatMachineKey(sessionId: subject.sessionId) ?? syncService.workspaceMachineKey
+          ),
           onSelect: { option, pickedReasoning, runtimeProvider, _ in
             form.targetModelId = option.id
             form.targetProvider = workNormalizedChatProvider(runtimeProvider)

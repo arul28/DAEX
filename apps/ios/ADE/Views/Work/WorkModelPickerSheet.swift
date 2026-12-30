@@ -2220,7 +2220,8 @@ struct WorkModelPickerSheet: View {
     freeHostCatalogGroups = workModelCatalogGroups(
       hostCatalog: hostCatalog,
       currentModelId: currentModelId,
-      currentProvider: currentProvider
+      currentProvider: currentProvider,
+      keepCursorFamily: keepHostCursorFamily
     )
     rescopeCatalog()
     return true
@@ -2262,12 +2263,19 @@ struct WorkModelPickerSheet: View {
     }
   }
 
+  /// Awake DAEX Cloud chats read the cloud computer's host catalog. Keep the
+  /// Cursor family there the same way the resting and draft Cloud catalogs do.
+  private var keepHostCursorFamily: Bool {
+    existingCloudChat || payers.place?.isCloud == true
+  }
+
   @MainActor
   private func apply(hostCatalog: AgentChatModelCatalog) {
     setHostGroups(workModelCatalogGroups(
       hostCatalog: hostCatalog,
       currentModelId: currentModelId,
-      currentProvider: currentProvider
+      currentProvider: currentProvider,
+      keepCursorFamily: keepHostCursorFamily
     ))
     pickInitialSelectionIfNeeded()
   }

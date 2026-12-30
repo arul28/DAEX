@@ -3266,7 +3266,14 @@ final class WorkComposerSuggestionController: ObservableObject {
         } else {
           catalog = try? await workReadModelCatalog(on: host, mode: "cached")
         }
-        groups = catalog.map { workModelCatalogGroups(hostCatalog: $0, currentModelId: "", currentProvider: "") }
+        groups = catalog.map {
+          workModelCatalogGroups(
+            hostCatalog: $0,
+            currentModelId: "",
+            currentProvider: "",
+            keepCursorFamily: scope.place.isCloud
+          )
+        }
         if !Task.isCancelled, self?.destination == scope, let groups, !groups.isEmpty {
           self?.cachedCatalog = (groups, Date())
         }
