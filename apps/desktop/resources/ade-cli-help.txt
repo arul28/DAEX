@@ -2326,6 +2326,9 @@ App Control
   attach to the same app; DAEX keeps the session and turns captures into chat
   context. Aliases: `daex app` and `daex electron`.
 
+  For a Mac app, pass --mac-app on launch and each follow-up before any --.
+  Use --here or --machine <name> to override the chat's Mac for one command.
+
   Each lane has its own session. --lane defaults to ADE_LANE_ID and --chat-session
   to ADE_CHAT_SESSION_ID. With neither, a call made from inside a lane worktree
   is bound to that lane; anywhere else it is refused. "launch" or "connect" on
@@ -2453,6 +2456,8 @@ DAEX devices
                                                 Borrow a DAEX Cloud runner (or ios@cloud for the Cloud iPhone); a cloud chat may borrow the other OS only, at full price
     $ daex devices use ios@here                 Back to this machine
     $ daex devices current --text               This chat's choices
+    $ daex devices use "ios@MacBook Pro" --retry
+                                                Only after the person asks to retry following No. Recheck the same approved personal computer for ios or android. Never switches computers or approves spending.
 
   The list reads only: it starts, prompts, grants and copies nothing, and
   exposes no personal screen contents. Each row says what the device is, its

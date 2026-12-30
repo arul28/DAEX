@@ -29,6 +29,14 @@ import { BRAND } from "../../../shared/brand";
 import { DEFAULT_WHERE_SCOPE, whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 
+export function readLocalMachineKey(): string | null {
+  return readRelayMachineScope(resolveMachineAdeLayout().secretsDir)?.machineKey ?? null;
+}
+
+export function readLocalAdeDir(): string {
+  return resolveMachineAdeLayout().adeDir;
+}
+
 export function isLocalMachineKeptSeparate(): boolean {
   return readRelayMachineScope(resolveMachineAdeLayout().secretsDir)?.keptSeparate === true;
 }

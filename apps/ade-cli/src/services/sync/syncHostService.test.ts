@@ -6800,9 +6800,11 @@ describe("CTO-gated Linear sync commands", () => {
         // service registers it. Their absence is exactly what feature
         // detection is for, so asserting them here would be asserting the fixture.
         if (action.startsWith("apple.") || action.startsWith("android.")) continue;
-        const openCodeAccount = action.startsWith("ai.opencode") || action === "ai.setOpencodeProviderKey" || action === "ai.clearOpencodeProviderKey";
-        const viewerBlocked = openCodeAccount || viewerBlockedActions.has(action);
-        const controllerAllowed = openCodeAccount || controllerAllowedActions.has(action);
+        // Account lists and sign-in status can expose private identities.
+        const privateAccount = action.startsWith("ai.copilotAccounts") || action.startsWith("ai.opencode")
+          || action === "ai.setOpencodeProviderKey" || action === "ai.clearOpencodeProviderKey";
+        const viewerBlocked = privateAccount || viewerBlockedActions.has(action);
+        const controllerAllowed = privateAccount || controllerAllowedActions.has(action);
         // Optional actions answered by the runtime's own stores rather than a
         // project service are registered at runtime scope; the phone sees the
         // scope in the descriptor either way.
@@ -6826,7 +6828,7 @@ describe("CTO-gated Linear sync commands", () => {
         // Provider accounts are machine-wide config homes, never a project's;
         // an update is the machine's.
         // The App Store Connect key is the account's too.
-        const scope = openCodeAccount || RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
+        const scope = privateAccount || RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
           ? "runtime"
           : "project";
         // Policy shape varies (lifecycle mutations are additionally queueable);

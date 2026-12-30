@@ -31,7 +31,7 @@ import {
   ACCOUNT_VAULT_NO_REVISION,
   type AccountVaultWriteOptions,
 } from "../../../../desktop/src/shared/types/accountVault";
-import { isRetiredClaudeSignIn, isRetiredLoginCopy, isRetiredOpenCodeSignIn } from "../../../../desktop/src/shared/cloudSignIns";
+import { copilotCloudKeyScope, isRetiredClaudeSignIn, isRetiredLoginCopy, isRetiredOpenCodeSignIn } from "../../../../desktop/src/shared/cloudSignIns";
 import { whereAllowsLocalMachine } from "../../../../desktop/src/main/services/account/localMachineIdentity";
 import type { WhereScope } from "../../../../desktop/src/shared/whereScope";
 
@@ -262,8 +262,11 @@ export function createAccountVaultStore(args: {
   logger?: AccountVaultLogger;
   now?: () => number;
 }) {
-  const excludedKey = (kind: string, where?: WhereScope | null) =>
-    kind === "provider_api_key" && !whereAllowsLocalMachine(where);
+  const excludedKey = (kind: string, key: string, where?: WhereScope | null) => {
+    // Older relay responses and offline caches predate scope metadata.
+    const cloudOnly = copilotCloudKeyScope(kind, key, where);
+    return (cloudOnly !== null || kind === "provider_api_key") && !whereAllowsLocalMachine(cloudOnly ?? where);
+  };
   const now = args.now ?? Date.now;
   const logger = args.logger ?? { info: () => {}, warn: () => {} };
   const cachePath = path.join(args.adeDir, CACHE_FILE);
@@ -658,7 +661,7 @@ export function createAccountVaultStore(args: {
     },
     // A switch of computers that landed just before this machine's own write has that write's stamp.
     changedAtSameStamp: (item, cached) =>
-      Boolean(item.withheld || (!item.deleted && excludedKey(item.kind, item.where))) !== Boolean(cached.withheld)
+      Boolean(item.withheld || (!item.deleted && excludedKey(item.kind, item.key, item.where))) !== Boolean(cached.withheld)
       || item.keyRevision !== cached.keyRevision
       || JSON.stringify(item.where ?? null) !== JSON.stringify(cached.where ?? null),
     toRow: (item, cached, context) => {
@@ -685,7 +688,7 @@ export function createAccountVaultStore(args: {
           refreshOwner: item.refreshOwner, ...(item.withheld ? { withheld: true as const } : {}), ...where,
         };
       }
-      if (item.withheld || excludedKey(item.kind, item.where)) {
+      if (item.withheld || excludedKey(item.kind, item.key, item.where)) {
         return {
           // Only provider_login keeps the cached value until its own reconciler calls
           // `forgetWithheld`. Other kinds (like MCP secrets) drop it immediately so
@@ -821,7 +824,7 @@ export function createAccountVaultStore(args: {
       const where = options?.where !== undefined ? options.where : queuedWhere;
       // A scoped write can originate outside its destination. Keep the upload
       // in the encrypted queue only until the relay acknowledges it.
-      const withheld = (kind === "provider_api_key" && kept.withheld) || excludedKey(kind, kept.where);
+      const withheld = (kind === "provider_api_key" && kept.withheld) || excludedKey(kind, key, kept.where);
       current.rows[composite] = {
         value: withheld ? null : value,
         ...(withheld ? { withheld: true as const } : {}),
@@ -902,7 +905,7 @@ export function createAccountVaultStore(args: {
         const item = current.rows[composite];
         if (!item) continue;
         const seq = queuedSeq.get(composite);
-        const excluded = !item.deleted && excludedKey(split.kind, item.where);
+        const excluded = !item.deleted && excludedKey(split.kind, split.key, item.where);
         rows.push({
           ...split,
           updatedAt: item.updatedAt,
@@ -923,7 +926,7 @@ export function createAccountVaultStore(args: {
     /** The credential itself. Callers are the services that use it, not the UI. */
     get(scope: string, kind: AccountVaultItemKind, key: string): string | null {
       const row = cache.readCache().rows[cacheKey(scope, kind, key)];
-      return row && !excludedKey(kind, row.where) ? row.value : null;
+      return row && !excludedKey(kind, key, row.where) ? row.value : null;
     },
 
     /** Queue a write. False when it was refused, or (with `expectedRevision`) stale. */

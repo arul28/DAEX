@@ -482,13 +482,14 @@ takes the lease, mirrors a folding phone's hinge, and supports Live Inspect via
 
 ## Another machine
 
-The emulator runs where the lane's brain runs. Every renderer call takes the
-machine pin, and every action is in the `android_emulator` domain with
+Follow the [machine choice](../sync-and-multi-device/devices-and-machines.md#where-iphone-android-and-mac-app-work-runs-the-persons-pick)
+for this job. Use `--machine "Windows PC"` to target a requested computer
+and keep the same emulator through proof and cleanup. Each renderer call
+carries the machine pin. Actions use the `android_emulator` domain and
 `actionPolicy` entries.
 
-- `daex android … --machine <m>` with no `--lane` uses the chat's work copy on
-  that machine (a hidden worktree at the chat's commit, which must be on origin;
-  lane id `remote-work-<hash>`). `status` and `devices` make no copy.
+- Remote builds sync the [lane workspace](../sync-and-multi-device/devices-and-machines.md#your-code-there),
+  including unpushed edits. `status` and `devices` make no copy.
 - **Borrow rule**: the work copy first borrows a free AVD DAEX made for this
   project (stopped before running), attached so it is never deleted. It never
   borrows the user's own AVDs. Only with none free does it make `medium_phone`.

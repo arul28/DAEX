@@ -317,9 +317,9 @@ const ROWS: CarryRow[] = [
   },
   {
     provider: "copilot",
-    carry: "carried",
-    // No file of its own: on ADE Cloud, Copilot signs in with the GitHub login the account already has (`accountGithubLogin`).
-    message: `Copilot signs in with your GitHub login.`,
+    carry: "fallback",
+    // Copilot OAuth accounts belong to DAEX for Copilot / DAEX for GitHub; local CLI logins stay on their computer.
+    message: `Copilot connects with GitHub in DAEX or uses a local login on this computer.`,
   },
   {
     provider: "grok",

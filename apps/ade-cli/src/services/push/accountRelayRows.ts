@@ -176,8 +176,9 @@ const ACCOUNT_VAULT_ITEM_KINDS: ReadonlySet<string> = new Set<AccountVaultItemKi
  * (`AccountCacheStoreConfig.pullSchema`). Without it, a computer that pulled
  * ADE MCP's key on an older ADE never got it after updating. `where`: an
  * older ADE heard an item that is not for this computer as a removal.
+ * Re-read old Copilot mirrors after the relay starts enforcing Cloud-only scope.
  */
-export const ACCOUNT_VAULT_PULL_SCHEMA = `kinds:${[...ACCOUNT_VAULT_ITEM_KINDS].sort().join(",")};where;keyRevision`;
+export const ACCOUNT_VAULT_PULL_SCHEMA = `kinds:${[...ACCOUNT_VAULT_ITEM_KINDS].sort().join(",")};where;keyRevision;copilotCloudScope`;
 
 export function isAccountVaultItemKind(value: unknown): value is AccountVaultItemKind {
   return typeof value === "string" && ACCOUNT_VAULT_ITEM_KINDS.has(value);

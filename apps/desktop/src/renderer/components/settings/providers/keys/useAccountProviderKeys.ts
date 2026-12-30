@@ -52,13 +52,14 @@ type NativeKeySpec = {
   /** The label the host gives a key that was saved with none. */
   hostLabel: string;
   /** DAEX Cloud's own store for this key, from before keys had a list of computers. */
-  cloudId: Extract<CloudSignInId, "codex" | "antigravity"> | null;
+  cloudId: Extract<CloudSignInId, "codex" | "antigravity" | "copilot"> | null;
 };
 
 export const NATIVE_KEYS: Record<MachineFirstSettingsProvider, NativeKeySpec> = {
   claude: { store: "anthropic", name: "Anthropic API key", billing: "Anthropic API account", url: "https://console.anthropic.com/settings/keys", hostLabel: "Claude Code", cloudId: null },
   codex: { store: "openai", name: "OpenAI API key", billing: "OpenAI API account", url: "https://platform.openai.com/api-keys", hostLabel: "Codex", cloudId: "codex" },
   antigravity: { store: "antigravity-gemini", name: "Gemini API key", billing: "Gemini API account", url: "https://aistudio.google.com/apikey", hostLabel: "Antigravity", cloudId: "antigravity" },
+  copilot: { store: "copilot", name: "Copilot token", billing: "GitHub Copilot plan", url: "https://github.com/settings/personal-access-tokens/new", hostLabel: "GitHub Copilot", cloudId: "copilot" },
 };
 
 export const ONLY_CLOUD: WhereScope = { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] };
@@ -136,9 +137,9 @@ export type ProviderKeyUse = { useWhenSignedOut?: boolean; useForCloudChats?: bo
 const REJECTED_TEXT = "The provider rejected this API key.";
 
 /** Why the provider refused the key, in a sentence. A host may store only the provider's error code. */
-export function rejectionText(reason: string | null | undefined): string {
+export function rejectionText(reason: string | null | undefined, copilot = false): string {
   const text = reason?.trim() ?? "";
-  return /\s/.test(text) ? text : REJECTED_TEXT;
+  return /\s/.test(text) ? text : copilot ? "GitHub rejected this token." : REJECTED_TEXT;
 }
 
 /** Whether the place has the key an account summary describes. The answer is the host's own, never worked out from the list of computers. */

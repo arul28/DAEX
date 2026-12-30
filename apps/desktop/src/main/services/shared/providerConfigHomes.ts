@@ -162,6 +162,23 @@ export function claudeManagedInstructionsFile(args: { env?: NodeJS.ProcessEnv; p
 /** The Copilot CLI's token variables, in the order it reads them; each beats `copilot login`. */
 export const COPILOT_TOKEN_ENV_KEYS = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] as const;
 
+/** Windows treats names case-insensitively, even after process.env is copied into a plain object. */
+export function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (env[name] !== undefined || process.platform !== "win32") return env[name];
+  const upper = name.toUpperCase();
+  const key = Object.keys(env).find(candidate => candidate.toUpperCase() === upper);
+  return key ? env[key] : undefined;
+}
+
+/** Strip native GitHub credentials without mutating the launch or session environment. */
+export function withoutCopilotTokens(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  for (const name of Object.keys(clean)) {
+    if (COPILOT_TOKEN_ENV_KEYS.some(key => key === name.toUpperCase())) delete clean[name];
+  }
+  return clean;
+}
+
 /**
  * gh's `hosts.yml`, where `gh auth login` keeps the account the Copilot
  * runtime falls back to: `GH_CONFIG_DIR`, else the XDG config dir, else

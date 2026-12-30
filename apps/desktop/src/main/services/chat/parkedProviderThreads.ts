@@ -98,6 +98,7 @@ export type ParkedProviderThread = {
   /** A preset or stored key carries its own endpoint and config home. */
   presetId: string | null;
   credentialId: string | null;
+  githubUserId?: number;
   /** A Pi profile or the fingerprint of the OpenCode payer and key revision. */
   routeKey: string | null;
   /** The worktree the thread ran in. A thread is filed under its folder. */
@@ -354,6 +355,8 @@ function normalizeParkedProviderThread(value: unknown): ParkedProviderThread | n
     !nullableString(record.instanceId)
     || !nullableString(record.presetId)
     || !nullableString(record.credentialId)
+    || (record.githubUserId !== undefined && (provider !== "copilot" || typeof record.githubUserId !== "number"
+      || !Number.isSafeInteger(record.githubUserId) || record.githubUserId <= 0))
     || !nullableString(routeKey)
     || (provider === "opencode" && !validOpenCodeRoute(routeKey))
     || !nullableString(record.laneWorktreePath)
@@ -375,6 +378,7 @@ function normalizeParkedProviderThread(value: unknown): ParkedProviderThread | n
     instanceId: record.instanceId,
     presetId: record.presetId,
     credentialId: record.credentialId,
+    ...(typeof record.githubUserId === "number" ? { githubUserId: record.githubUserId } : {}),
     routeKey,
     laneWorktreePath: record.laneWorktreePath,
     heardThroughSequence: record.heardThroughSequence,

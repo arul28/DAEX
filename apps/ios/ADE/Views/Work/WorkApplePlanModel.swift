@@ -458,6 +458,11 @@ enum WorkApplePlanWords {
     friendly(option.costBadge, fallback: option.costKind == "free" ? "Free" : "Uses credits")
   }
 
+  /// A row's cost: a paid place only says so. Its price is above the button, once.
+  static func rowCost(_ option: WorkApplePlanOption) -> String {
+    isPaid(option) ? "Uses credits" : costText(option)
+  }
+
   static func isPaid(_ option: WorkApplePlanOption) -> Bool {
     option.requiresSpendConsent || option.costKind == "credits"
   }
@@ -567,6 +572,8 @@ enum WorkApplePlanCardFixtures {
     var card: [String: Any]
     switch variant {
     case "where": card = WorkDevicePickFixtures.card(.ios)
+    case "where-crowded": card = WorkDevicePickFixtures.crowdedCard()
+    case "where-chat-only": card = WorkDevicePickFixtures.crowdedCard(chatOnly: true)
     case "where-helper": card = WorkDevicePickFixtures.card(.ios, helper: true)
     case "where-android": card = WorkDevicePickFixtures.card(.android)
     case "where-mac": card = WorkDevicePickFixtures.card(.mac)

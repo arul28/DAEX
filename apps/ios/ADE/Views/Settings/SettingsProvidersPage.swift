@@ -515,8 +515,9 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 
   /// Its login stays on each computer: Claude and Codex accounts,
   /// Antigravity's one sign-in, and the accounts OpenCode keeps for its model
-  /// providers. A computer without it needs nothing.
-  var isPerComputer: Bool { ProviderAccountProvider(rawValue: id) != nil || id == "antigravity" || isOpenCode }
+  /// providers. Copilot's page is also about one chosen computer. A computer
+  /// without it needs nothing.
+  var isPerComputer: Bool { ProviderAccountProvider(rawValue: id) != nil || id == "antigravity" || id == "copilot" || isOpenCode }
 
   /// The one live computer that wants a sign-in, the workspace owner first: that
   /// is the computer this phone can sign in on.
@@ -605,7 +606,8 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
         let models = count > 0 ? "\(count) model\(count == 1 ? "" : "s")" : nil
         let fact: String?
         if connected { fact = "API connected" }
-        else if saved { fact = "Key saved" }
+        else if saved { fact = entry.id == "copilot" ? "Token saved" : "Key saved" }
+        else if entry.id == "copilot" { fact = "GitHub sign-in" }
         else if item.remoteSignIn == "terminal" || item.remoteSignIn == "url_paste" || provider.isPerComputer { fact = "Per computer" }
         else if item.remoteSignIn == "desktop" { fact = "Desktop sign-in" }
         else if item.remoteSignIn == "api_key" { fact = "API key" }
@@ -2112,6 +2114,21 @@ struct SettingsProviderDetailPage: View {
     return link
   }
 
+  private func cloudKeySection(
+    _ machines: [IntegrationMachineOption],
+    keys: AccountProviderKeysStore? = nil
+  ) -> SettingsCloudNativeApiKeySection {
+    SettingsCloudNativeApiKeySection(
+      syncService: syncService,
+      providerId: provider.id,
+      catalogProvider: provider.catalog,
+      accountKeyHost: accountApiKeyHost,
+      machineOptions: machines,
+      keys: keys,
+      onChanged: keysChanged
+    )
+  }
+
   @ViewBuilder
   private func machineDetails(_ account: ProviderAccountProvider?) -> some View {
     let selected = selectedComputer
@@ -2142,23 +2159,35 @@ struct SettingsProviderDetailPage: View {
       )
     }
     if let selected, selected.kind == .cloud {
-      // Cloud API key section sits ABOVE the cloud computers list for all
-      // three upgraded providers (claude, codex, antigravity), independent of catalog load.
       if isOpenCode {
         SettingsCloudProviderAccess(syncService: syncService, provider: provider.catalog ?? fallbackCloudCatalogProvider(for: provider.id))
-      } else {
-        SettingsCloudNativeApiKeySection(
-          syncService: syncService,
-          providerId: provider.id,
-          catalogProvider: provider.catalog,
-          accountKeyHost: accountApiKeyHost,
+      } else if provider.id == "copilot" {
+        CopilotAccountsSection(
+          machineName: Brand.cloudName,
+          machineKey: nil,
+          isCloudOverview: true,
+          isCloudComputer: false,
+          host: accountApiKeyHost,
           machineOptions: scopeMachines,
+          cloudTokenSection: { cloudKeySection(scopeMachines, keys: $0) },
+          cloudTokenFallback: {
+            SettingsCloudProviderAccess(
+              syncService: syncService,
+              provider: provider.catalog ?? fallbackCloudCatalogProvider(for: provider.id),
+              startEditing: true
+            )
+          },
           onChanged: keysChanged
         )
+      } else {
+        // The key's section sits ABOVE the cloud computers list for every upgraded provider,
+        // independent of catalog load. Copilot's is inside its accounts section.
+        cloudKeySection(scopeMachines)
       }
       SettingsProviderCloudComputers(
         syncService: syncService,
         provider: account,
+        isCopilot: provider.id == "copilot",
         antigravityRoute: $antigravityRoute,
         openCodeRoute: isOpenCode ? $openCodeRoute : nil,
         machineOptions: scopeMachines,
@@ -2167,8 +2196,10 @@ struct SettingsProviderDetailPage: View {
       modelsSection(models: catalogModels)
     } else if let selected {
       let host = accountHost(for: selected)
+      let isCopilot = provider.id == "copilot"
       let live = host.flatMap { host in
-        (isOpenCode ? host.supportsProviderAccountsAction("ai.opencodeAccounts")
+        (isCopilot ? true
+          : isOpenCode ? host.supportsProviderAccountsAction("ai.opencodeAccounts")
           : account == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity))
           : host.supportsProviderAccounts)
           ? host : nil
@@ -2201,6 +2232,18 @@ struct SettingsProviderDetailPage: View {
           )
           .id(identity)
         }
+      } else if isCopilot {
+        CopilotAccountsSection(
+          machineName: selected.name,
+          machineKey: targetMachineKey,
+          isCloudOverview: false,
+          isCloudComputer: false,
+          host: live,
+          machineOptions: scopeMachines,
+          onSummaryChange: { report($0, for: selected.id) },
+          onChanged: keysChanged
+        )
+        .id(identity)
       } else if account == nil {
         if known != nil {
           AntigravityComputerSection(
@@ -2232,9 +2275,11 @@ struct SettingsProviderDetailPage: View {
         .disabled(live == nil)
       }
       if !selected.isLive, !(account == nil && known != nil) {
-        ADESettingsNotice(message: account == nil
-          ? "\(selected.name) is offline. You can sign in when it reconnects."
-          : "\(selected.name) is offline. Accounts will be available when it reconnects.", tone: .neutral)
+        ADESettingsNotice(message: provider.id == "copilot"
+          ? "\(selected.name) is offline."
+          : account == nil
+            ? "\(selected.name) is offline. You can sign in when it reconnects."
+            : "\(selected.name) is offline. Accounts will be available when it reconnects.", tone: .neutral)
       } else if host != nil, live == nil {
         ADESettingsNotice(message: SettingsPageCopy.updateADE(on: selected.name), tone: .neutral)
       } else if selected.isLive, live == nil {

@@ -461,6 +461,16 @@ describe("draftService", () => {
       expect(listDrafts(db)).toEqual([]);
     });
 
+    it("keeps an edited draft when a phone claims the version it preflighted", () => {
+      const created = createDraft(db, { text: "original", attachments: [{ path: "/photo.png", type: "image" }] });
+      const edited = updateDraft(db, { id: created.id, text: "newer" });
+
+      expect(() => claimDraft(db, created.id, created.updatedAt)).toThrow(/changed while it was opening/);
+      expect(getDraft(db, created.id)).toMatchObject({ text: "newer", updatedAt: edited?.updatedAt });
+      expect(claimDraft(db, created.id, edited!.updatedAt)?.text).toBe("newer");
+      expect(getDraft(db, created.id)).toBeNull();
+    });
+
     it("fires only the rows due on this machine", () => {
       const twoHoursOut = Date.now() + 2 * 60 * 60 * 1000;
       const soon = new Date(Date.now() + 30 * 60 * 1000).toISOString();

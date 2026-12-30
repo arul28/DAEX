@@ -90,7 +90,7 @@ struct ProviderSignInKeySheet: View {
     "cursor": ("cursor", "CURSOR_API_KEY"), "droid": ("droid", "FACTORY_API_KEY"),
     "pi": ("pi", nil), "muse": ("meta", "META_API_KEY"), "opencode": ("opencode", nil),
     "qwen": ("qwen", "OPENAI_API_KEY"), "kimi": ("moonshotai", "MOONSHOT_API_KEY"),
-    "grok": ("xai", "XAI_API_KEY"), "copilot": ("copilot", "GITHUB_TOKEN"),
+    "grok": ("xai", "XAI_API_KEY"), "copilot": ("copilot", "COPILOT_GITHUB_TOKEN"),
     "devin": ("devin-cli", "WINDSURF_API_KEY"), "antigravity": ("antigravity-gemini", "GEMINI_API_KEY")
   ]
 
@@ -462,10 +462,14 @@ struct AccountProviderApiKeySheet: View {
               ADESettingsSection("Your computers") {
                 ADESettingsRows {
                   ADESettingsToggleRow(
-                    title: "Use this key when no subscription is signed in",
+                    title: provider == .copilot
+                      ? "Use this token when no GitHub account is signed in"
+                      : "Use this key when no subscription is signed in",
                     hint: settingsLocked ? "Replace the key to change this."
                       : rejectedKey ? "Automatic use is paused while this key is rejected."
-                      : "Only new chats on your computers are affected. Usage is billed to your API account.",
+                      : provider == .copilot
+                        ? "Only new chats on your computers are affected. Uses your GitHub Copilot plan."
+                        : "Only new chats on your computers are affected. Usage is billed to your API account.",
                     isOn: $useWhenSignedOut,
                     disabled: busy || testing || settingsLocked || (rejectedKey && !useWhenSignedOut)
                   )
@@ -522,7 +526,12 @@ struct AccountProviderApiKeySheet: View {
 
           if isManaging, supportsRemove {
             ADESettingsRows {
-              ADESettingsActionRow(title: "Delete API key", symbol: "trash", destructive: true, disabled: busy || testing) {
+              ADESettingsActionRow(
+                title: provider == .copilot ? "Delete Copilot token" : "Delete API key",
+                symbol: "trash",
+                destructive: true,
+                disabled: busy || testing
+              ) {
                 confirmDelete = true
               }
             }
@@ -533,7 +542,9 @@ struct AccountProviderApiKeySheet: View {
         .padding(.bottom, 32)
       }
       .background(ADEColor.pageBackground.ignoresSafeArea())
-      .navigationTitle(isManaging ? "Manage API key" : "Add API key")
+      .navigationTitle(provider == .copilot
+        ? (isManaging ? "Manage Copilot token" : "Add Copilot token")
+        : (isManaging ? "Manage API key" : "Add API key"))
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
@@ -715,6 +726,7 @@ struct AccountProviderApiKeyCard: View {
   let onManage: () -> Void
 
   private var isRejected: Bool { summary.isRejected }
+  private var isToken: Bool { summary.provider == "copilot" }
   /// This computer's own key; the account holds another one.
   private var isLocalKey: Bool { summary.localDiffers == true }
   private var isActive: Bool { !isRejected && activeBadge != nil }
@@ -750,9 +762,9 @@ struct AccountProviderApiKeyCard: View {
             ProgressView().controlSize(.mini)
           }
         }
-        ProviderAccountDetailLine(text: "API key · \(isLocalKey ? "Only this computer" : whereLabel)") {
+        ProviderAccountDetailLine(text: "\(isToken ? "" : "API key · ")\(isLocalKey ? "Only this computer" : whereLabel)") {
           if isRejected {
-            ADEKitTag(text: "Key rejected", tone: .crit, keepsCase: true)
+            ADEKitTag(text: isToken ? "Token rejected" : "Key rejected", tone: .crit, keepsCase: true)
           } else if let activeBadge {
             ADEKitTag(text: activeBadge, tone: .accent, keepsCase: true)
           } else if isManualOnly {
@@ -760,7 +772,7 @@ struct AccountProviderApiKeyCard: View {
           }
         }
         if isLocalKey {
-          Text("Your account has a different key.")
+          Text("Your account has a different \(isToken ? "token" : "key").")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -1943,5 +1955,613 @@ struct AntigravityComputerSection: View {
         note = (signInFailureMessage(error, machineName: machineName), .crit)
       }
     }
+  }
+}
+
+// MARK: - GitHub Copilot multi-account OAuth + Copilot token section
+
+/// Unified GitHub Copilot Accounts section for own computers, awake Cloud
+/// computers, and the top of the `DAEX Cloud` tab (zero-wake).
+struct CopilotAccountsSection: View {
+  let machineName: String
+  let machineKey: String?
+  let isCloudOverview: Bool
+  let isCloudComputer: Bool
+  let host: ProviderAccountsHost?
+  let machineOptions: [IntegrationMachineOption]
+  /// The saved token's section on the `DAEX Cloud` tab. It shares this section's
+  /// keys, so "Add account" and the saved token never disagree.
+  var cloudTokenSection: ((AccountProviderKeysStore) -> SettingsCloudNativeApiKeySection)? = nil
+  /// Fallback Cloud token flow when no computer is online or the connected host is older,
+  /// so "Add account" and the page's "Add token" button open the same flow.
+  var cloudTokenFallback: (() -> SettingsCloudProviderAccess)? = nil
+  var onSummaryChange: ((String) -> Void)? = nil
+  var onChanged: () -> Void = {}
+
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  @StateObject private var copilotStore: CopilotAccountsStore
+  @StateObject private var apiKeys = AccountProviderKeysStore()
+  @State private var addOpen = false
+  /// What was picked in the "Add account" sheet. It starts when that sheet is gone.
+  @State private var pickedWay: CopilotAddWay?
+  @State private var disconnectCandidate: CopilotGithubAccountSummary?
+  @State private var keySheetMode: KeySheetMode?
+  @State private var cloudFallbackTokenOpen = false
+  @State private var toast: ADEToastMessage?
+
+  init(
+    machineName: String,
+    machineKey: String?,
+    isCloudOverview: Bool,
+    isCloudComputer: Bool,
+    host: ProviderAccountsHost?,
+    machineOptions: [IntegrationMachineOption],
+    cloudTokenSection: ((AccountProviderKeysStore) -> SettingsCloudNativeApiKeySection)? = nil,
+    cloudTokenFallback: (() -> SettingsCloudProviderAccess)? = nil,
+    previewStore: CopilotAccountsStore? = nil,
+    onSummaryChange: ((String) -> Void)? = nil,
+    onChanged: @escaping () -> Void = {}
+  ) {
+    self.machineName = machineName
+    self.machineKey = machineKey
+    self.isCloudOverview = isCloudOverview
+    self.isCloudComputer = isCloudComputer
+    self.host = host
+    self.machineOptions = machineOptions
+    self.cloudTokenSection = cloudTokenSection
+    self.cloudTokenFallback = cloudTokenFallback
+    self.onSummaryChange = onSummaryChange
+    self.onChanged = onChanged
+    _copilotStore = StateObject(wrappedValue: previewStore ?? CopilotAccountsStore())
+  }
+
+  private enum KeySheetMode: Identifiable {
+    case add
+    case manage(AccountProviderKeySummary)
+    var id: String {
+      switch self {
+      case .add: return "add"
+      case .manage(let summary): return "manage:\(summary.id)"
+      }
+    }
+  }
+
+  private var loadToken: String {
+    let userId = AccountService.shared.identity?.userId ?? "-"
+    let hostId = host.map { String(ObjectIdentifier($0).hashValue) } ?? "none"
+    return "\(userId):\(machineKey ?? "cloud"):\(isCloudOverview):\(isCloudComputer):\(hostId)"
+  }
+
+  /// Every cloud computer shares one switch and one default.
+  private var onCloud: Bool { isCloudOverview || isCloudComputer }
+  private var targetKey: String? { onCloud ? IntegrationWhereScope.cloudKey : machineKey }
+
+  private func isOn(_ account: CopilotGithubAccountSummary) -> Bool {
+    onCloud ? account.availableOnCloud : account.availableHere
+  }
+
+  private var usable: [CopilotGithubAccountSummary] {
+    copilotStore.accounts.filter { !$0.needsReauth && isOn($0) }
+  }
+
+  /// The account new chats here start on: the chosen one, else the first that
+  /// is on. Nil when several are on and their computer can't say which.
+  private var defaultAccountId: Int? {
+    if usable.count > 1, !onCloud, !copilotStore.machineDefaultKnown { return nil }
+    let chosen = onCloud ? copilotStore.defaultCloudGithubUserId : copilotStore.machineDefaultGithubUserId
+    return (usable.first { $0.githubUserId == chosen } ?? usable.first)?.githubUserId
+  }
+
+  private var canSetDefault: Bool {
+    usable.count > 1 && (onCloud || (copilotStore.machineDefaultKnown && CopilotAccountsStore.supportsMachineDefault(host)))
+  }
+
+  private var tokenSummary: AccountProviderKeySummary? {
+    apiKeys.summary(for: .copilot)?.keyInUse(isCloud: onCloud)
+  }
+
+  private var activeSummaryLine: String {
+    if copilotStore.loading && !copilotStore.loaded { return "Checking…" }
+    if usable.count > 1 { return "\(usable.count) accounts" }
+    if let first = usable.first { return "@\(first.login)" }
+    if let key = tokenSummary, key.availableHere {
+      return key.isRejected ? "Token rejected" : (key.useWhenSignedOut ? "Copilot token" : "Not signed in")
+    }
+    if copilotStore.accounts.contains(where: { $0.needsReauth }) { return "Sign-in expired" }
+    return "Not signed in"
+  }
+
+  /// Why a token can't be added from here now. The row stays, with the reason.
+  private var tokenBlocked: String? {
+    if tokenSummary != nil { return nil }
+    if isCloudComputer { return "Add a token on the \(Brand.cloudName) page. Every cloud computer shares it." }
+    guard let host, !apiKeys.unsupported else {
+      if isCloudOverview, cloudTokenFallback != nil { return nil }
+      return isCloudOverview
+        ? "Connect one of your computers to add a token here."
+        : "\(machineName) has to be online to add a token."
+    }
+    if apiKeys.loading { return "Checking for a saved token…" }
+    return apiKeys.canAddKey(.copilot, using: host) ? nil : "Couldn't check for a saved token. Close this and try again."
+  }
+
+  private func start(_ way: CopilotAddWay) {
+    switch way {
+    case .reuse:
+      guard let reusable = copilotStore.reusableGithubApp else { return }
+      reuse(reusable)
+    case .github:
+      // A second account needs a browser that isn't signed in to the first one.
+      connect(ephemeral: !copilotStore.accounts.isEmpty)
+    case .token:
+      if host != nil, !apiKeys.unsupported {
+        keySheetMode = tokenSummary.map { .manage($0) } ?? .add
+      } else if cloudTokenFallback != nil {
+        cloudFallbackTokenOpen = true
+      }
+    }
+  }
+
+  private func loadAccounts() async {
+    await copilotStore.load(machineKey: onCloud ? nil : machineKey, isCloud: onCloud)
+    if !onCloud { await copilotStore.loadMachineDefault(using: host) }
+  }
+
+  private func connect(ephemeral: Bool) {
+    Task {
+      if await copilotStore.connect(ephemeralSession: ephemeral) {
+        ADEHaptics.success()
+        toast = ADEToastMessage(text: "GitHub account connected")
+        onChanged()
+      }
+    }
+  }
+
+  private func reuse(_ reusable: CopilotReusableGithubApp) {
+    Task {
+      if await copilotStore.reuseConnectedGithub() {
+        ADEHaptics.success()
+        toast = ADEToastMessage(text: streamerMode ? "Copilot enabled" : "Copilot enabled for @\(reusable.login)")
+        onChanged()
+      }
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
+      ADESettingsSection(
+        "Accounts",
+        symbol: "person.2.fill",
+        tint: .accent,
+        trailing: {
+          Button {
+            pickedWay = nil
+            addOpen = true
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: "plus")
+              Text("Add account")
+            }
+          }
+          .buttonStyle(ADEKitButtonStyle())
+          .disabled(copilotStore.busy)
+        }
+      ) {
+        if let error = copilotStore.errorMessage {
+          if copilotStore.loaded {
+            ADESettingsNotice(message: error, tone: .crit, dismiss: { copilotStore.errorMessage = nil })
+          } else {
+            // Nothing is listed yet, so the way on is to read again, not to hide this.
+            ADESettingsNotice(message: error, tone: .crit, actionTitle: "Try again", action: { Task { await loadAccounts() } })
+          }
+        }
+        ADESettingsRows {
+          if copilotStore.loading && !copilotStore.loaded {
+            ADESettingsLoadingRow(title: "Loading accounts…")
+          }
+          if let reusable = copilotStore.reusableGithubApp {
+            ADESettingsRow(
+              title: streamerMode ? "@••••" : "@\(reusable.login)",
+              hint: "Connected to \(Brand.name), not used for Copilot yet"
+            ) {
+              Button("Use") { reuse(reusable) }
+                .buttonStyle(ADEKitButtonStyle())
+                .disabled(copilotStore.busy)
+                .accessibilityLabel("Use for Copilot")
+            }
+          }
+          ForEach(copilotStore.accounts) { account in
+            accountRow(account)
+          }
+          if copilotStore.loaded, copilotStore.accounts.isEmpty, copilotStore.reusableGithubApp == nil {
+            ADESettingsRow(
+              title: "No accounts yet",
+              hint: "Add one to use Copilot on your computers and \(Brand.cloudName)."
+            ) { EmptyView() }
+          }
+        }
+      }
+
+      if let cloudTokenSection {
+        // Without a connected computer this section has its own way to save a token.
+        if host == nil || apiKeys.unsupported || tokenSummary != nil || apiKeys.keyReadError(for: .copilot) != nil {
+          cloudTokenSection(apiKeys)
+        }
+      } else if !onCloud, let host, !apiKeys.unsupported {
+        copilotTokenSection(host: host)
+      }
+    }
+    .adeToast($toast)
+    .task(id: loadToken) {
+      await loadAccounts()
+      if let host { await apiKeys.load(using: host) }
+      onSummaryChange?(activeSummaryLine)
+    }
+    .onChange(of: activeSummaryLine) { _, next in
+      onSummaryChange?(next)
+    }
+    .sheet(isPresented: $addOpen, onDismiss: {
+      guard let way = pickedWay else { return }
+      pickedWay = nil
+      start(way)
+    }) {
+      CopilotAddAccountSheet(
+        reusableLogin: copilotStore.reusableGithubApp?.login,
+        signInBlocked: copilotStore.copilotAppConfigured ? nil : "GitHub sign-in isn't available yet. Use a token for now.",
+        tokenSaved: tokenSummary != nil,
+        tokenBlocked: tokenBlocked,
+        onPick: { way in
+          pickedWay = way
+          addOpen = false
+        }
+      )
+    }
+    .sheet(item: $keySheetMode) { mode in
+      if let host {
+        AccountProviderApiKeySheet(
+          provider: .copilot,
+          host: host,
+          place: .init(name: machineName, scopeKey: targetKey, isCloud: onCloud),
+          machineOptions: machineOptions,
+          store: apiKeys,
+          existing: {
+            if case .manage(let summary) = mode { return summary }
+            return nil
+          }(),
+          onSaved: { _ in
+            toast = ADEToastMessage(text: "Copilot token saved")
+            onChanged()
+          },
+          onRemoved: {
+            toast = ADEToastMessage(text: "Copilot token removed")
+            onChanged()
+          }
+        )
+      }
+    }
+    .sheet(isPresented: $cloudFallbackTokenOpen) {
+      if let cloudTokenFallback {
+        NavigationStack {
+          ScrollView {
+            cloudTokenFallback()
+              .padding(.horizontal, 16)
+              .padding(.top, 12)
+              .padding(.bottom, 32)
+          }
+          .background(ADEColor.pageBackground.ignoresSafeArea())
+          .navigationTitle("Copilot token")
+          .navigationBarTitleDisplayMode(.inline)
+          .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+              Button("Done") { cloudFallbackTokenOpen = false }
+            }
+          }
+        }
+        .presentationDetents([.medium, .large])
+      }
+    }
+    .alert(
+      "Disconnect \(disconnectCandidate.map { "@\($0.login)" } ?? "this account") from Copilot?",
+      isPresented: Binding(get: { disconnectCandidate != nil }, set: { if !$0 { disconnectCandidate = nil } }),
+      presenting: disconnectCandidate
+    ) { account in
+      Button("Disconnect", role: .destructive) {
+        Task {
+          if await copilotStore.disconnect(githubUserId: account.githubUserId) {
+            ADEHaptics.success()
+            toast = ADEToastMessage(text: "Disconnected @\(account.login)")
+            onChanged()
+          }
+        }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: { account in
+      Text(account.isReusedGithubApp
+        ? "Copilot stops using @\(account.login) on your computers and \(Brand.cloudName). Your \(Brand.name) for GitHub repo and PR connection stays active."
+        : "Copilot stops using @\(account.login) on your computers and \(Brand.cloudName).")
+    }
+  }
+
+  private func accountRow(_ account: CopilotGithubAccountSummary) -> some View {
+    let on = isOn(account)
+    let name = streamerMode ? "@••••" : "@\(account.login)"
+    let isDefault = defaultAccountId == account.githubUserId
+    // "All computers" never reaches a computer that is kept separate, so the switch can't turn this on.
+    let separateOff = !on && !onCloud && account.whereScope.needsExplicitName(for: machineKey, in: machineOptions)
+    let detail = separateOff
+      ? "Off here. You keep \(machineName) separate."
+      : account.needsReauth ? "Reconnect to use it in new chats"
+      : !on ? "Off for new chats. Active chats keep running."
+      : account.isReusedGithubApp ? "Connected to \(Brand.name)" : "Signed in with GitHub"
+
+    return VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 3) {
+          Text(name)
+            .font(.system(size: 15))
+            .foregroundStyle(on ? ADEColor.textPrimary : ADEColor.textSecondary)
+            // Two long names can differ only at the end, so a name wraps before it is cut.
+            .lineLimit(2)
+            .truncationMode(.middle)
+            .fixedSize(horizontal: false, vertical: true)
+          ProviderAccountDetailLine(text: detail) {
+            if account.needsReauth {
+              ADEKitTag(text: "Sign-in expired", tone: .warn)
+            } else if isDefault {
+              ADEKitTag(text: usable.count > 1 ? "Default" : "New chats", tone: .accent)
+            }
+          }
+        }
+        .layoutPriority(1)
+        Spacer(minLength: 8)
+        Toggle("Use \(name) for new chats on \(machineName)", isOn: Binding(
+          get: { isOn(account) },
+          set: { next in
+            guard let targetKey else { return }
+            Task {
+              if await copilotStore.toggleTargetEnabled(
+                account: account,
+                targetKey: targetKey,
+                enabled: next,
+                knownMachineKeys: machineOptions.map(\.key)
+              ) {
+                onChanged()
+              }
+            }
+          }
+        ))
+        .labelsHidden()
+        .tint(ADEColor.accent)
+        .disabled(copilotStore.busy || targetKey == nil || separateOff)
+      }
+      HStack(spacing: 14) {
+        if account.needsReauth {
+          Button("Reconnect") { connect(ephemeral: false) }
+            .buttonStyle(ADEKitButtonStyle())
+            .disabled(!copilotStore.copilotAppConfigured)
+        } else if on, !isDefault, canSetDefault {
+          Button("Set default") { setDefault(account) }
+            .buttonStyle(ADEKitButtonStyle())
+        }
+        Button { disconnectCandidate = account } label: {
+          Text("Disconnect")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(ADEColor.textSecondary)
+            .frame(minHeight: 30)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+      .disabled(copilotStore.busy)
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 11)
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private func setDefault(_ account: CopilotGithubAccountSummary) {
+    Task {
+      let saved: Bool
+      if onCloud {
+        saved = await copilotStore.setCloudDefault(githubUserId: account.githubUserId)
+      } else if let host {
+        saved = await copilotStore.setMachineDefault(githubUserId: account.githubUserId, using: host)
+      } else {
+        saved = false
+      }
+      if saved {
+        ADEHaptics.success()
+        onChanged()
+      }
+    }
+  }
+
+  /// Only for a token that is saved or can't be read: "Add account" adds one.
+  @ViewBuilder
+  private func copilotTokenSection(host: ProviderAccountsHost) -> some View {
+    let dismissId = machineKey ?? machineName
+    let error = apiKeys.keyReadError(for: .copilot)
+    let shown = tokenSummary.flatMap {
+      $0.availableHere || !apiKeys.isMutedDismissed(provider: .copilot, targetId: dismissId) ? $0 : nil
+    }
+    if error != nil || shown != nil {
+      ADESettingsSection("Copilot token", symbol: "key.fill", tint: .amber) {
+        if let error {
+          ProviderKeyReadNotice(store: apiKeys, provider: .copilot, host: host, message: error)
+        }
+        if let shown { savedTokenRow(shown, dismissId: dismissId, host: host) }
+      }
+    }
+  }
+
+  private func savedTokenRow(_ summary: AccountProviderKeySummary, dismissId: String, host: ProviderAccountsHost) -> some View {
+    ADESettingsRows {
+      if summary.availableHere {
+        let whereLabel = summary.whereScope.providerKeyWhereSummary(machines: machineOptions)
+        AccountProviderApiKeyCard(
+          summary: summary,
+          whereLabel: whereLabel,
+          activeBadge: nil,
+          statusNote: usable.isEmpty ? "Uses your Copilot plan." : "Used when no GitHub account is on.",
+          canSelect: false,
+          busy: apiKeys.busy,
+          canManage: true,
+          onTestConnection: host.supportsProviderAccountsAction("ai.testProviderApiKey") ? {
+            Task {
+              if let result = await apiKeys.testProviderApiKey(provider: .copilot, using: host) {
+                toast = ADEToastMessage(text: result.displayMessage)
+              }
+            }
+          } : nil,
+          onManage: { keySheetMode = .manage(summary) }
+        )
+      } else {
+        let whereLabel = summary.whereScope.providerKeyWhereSummary(machines: machineOptions)
+        AccountProviderApiKeyMutedCard(
+          summary: summary,
+          whereLabel: whereLabel,
+          placeName: machineName,
+          busy: apiKeys.busy,
+          canUseHere: machineKey != nil,
+          onUseHere: {
+            guard let machineKey else { return }
+            Task {
+              let nextWhere = summary.whereScope.addingMachine(machineKey)
+              if await apiKeys.setWhere(provider: .copilot, whereScope: nextWhere, using: host) != nil {
+                ADEHaptics.success()
+                toast = ADEToastMessage(text: "Copilot token enabled here")
+                onChanged()
+              }
+            }
+          },
+          onManage: { keySheetMode = .manage(summary) },
+          onDismiss: {
+            apiKeys.dismissMuted(provider: .copilot, targetId: dismissId)
+          }
+        )
+      }
+    }
+  }
+}
+
+/// A way to add a GitHub Copilot account.
+private enum CopilotAddWay {
+  case reuse, github, token
+}
+
+/// "Add account" for GitHub Copilot: every way in, in one place (desktop
+/// `AddCopilotAccountDialog`). It only reports the choice; the section starts it
+/// once this sheet is gone.
+private struct CopilotAddAccountSheet: View {
+  let reusableLogin: String?
+  let signInBlocked: String?
+  let tokenSaved: Bool
+  let tokenBlocked: String?
+  let onPick: (CopilotAddWay) -> Void
+
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        ADESettingsRows {
+          if let reusableLogin {
+            row(
+              .reuse,
+              title: "Use connected GitHub (\(streamerMode ? "@••••" : "@\(reusableLogin)"))",
+              hint: "Already connected to \(Brand.name). No new sign-in.",
+              symbol: "checkmark.circle.fill",
+              tint: .green
+            )
+          }
+          row(
+            .github,
+            title: "Sign in with GitHub",
+            tag: reusableLogin == nil && signInBlocked == nil ? "Recommended" : nil,
+            hint: "Uses your Copilot plan on all computers and \(Brand.cloudName).",
+            symbol: "person.crop.circle.badge.plus",
+            tint: .accent,
+            blocked: signInBlocked
+          )
+          row(
+            .token,
+            title: "Use a fine-grained token",
+            tag: tokenSaved ? "Saved" : nil,
+            hint: tokenSaved
+              ? "Manage, test or replace your Copilot token."
+              : "Needs only the Copilot Requests permission.",
+            symbol: "key.fill",
+            tint: .amber,
+            blocked: tokenBlocked
+          )
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 32)
+      }
+      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .navigationTitle("Add account")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }
+        }
+      }
+    }
+    .presentationDetents([.medium, .large])
+  }
+
+  /// A way that can't work now stays, dimmed, with its reason.
+  private func row(
+    _ way: CopilotAddWay,
+    title: String,
+    tag: String? = nil,
+    hint: String,
+    symbol: String,
+    tint: ADESettingsTint,
+    blocked: String? = nil
+  ) -> some View {
+    Button { if blocked == nil { onPick(way) } } label: {
+      HStack(spacing: 12) {
+        ADESettingsIconTile(symbol: symbol, tint: blocked == nil ? tint : .slate, size: 32)
+          .opacity(blocked == nil ? 1 : 0.5)
+        VStack(alignment: .leading, spacing: 3) {
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { heading(title, tag: tag) }
+            VStack(alignment: .leading, spacing: 4) { heading(title, tag: tag) }
+          }
+          .opacity(blocked == nil ? 1 : 0.5)
+          Text(blocked ?? hint)
+            .font(.system(size: 12.5))
+            .foregroundStyle(ADEColor.textSecondary)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .layoutPriority(1)
+        Spacer(minLength: 8)
+        if blocked == nil {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .accessibilityHidden(true)
+        }
+      }
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 12)
+      .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(ADEKitRowButtonStyle(dimsWhenDisabled: false))
+    .disabled(blocked != nil)
+  }
+
+  @ViewBuilder
+  private func heading(_ title: String, tag: String?) -> some View {
+    Text(title)
+      .font(.system(size: 15, weight: .medium))
+      .foregroundStyle(ADEColor.textPrimary)
+      .multilineTextAlignment(.leading)
+    if let tag { ADEKitTag(text: tag, tone: .ok) }
   }
 }

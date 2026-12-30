@@ -7,7 +7,8 @@ import SwiftUI
 
 // MARK: - Scope
 
-/// "Remember for this lane ⌄": how far the pick reaches.
+/// "Remember for this chat ⌄": how far the pick reaches. With one wider reach
+/// it is plain words; with only this chat there is nothing to say.
 struct WorkDevicePickScopeMenu: View {
   let scopes: [WorkDevicePickScope]
   let value: WorkDevicePickScope
@@ -15,31 +16,36 @@ struct WorkDevicePickScopeMenu: View {
   let linkFont: Font
   let onPick: (WorkDevicePickScope) -> Void
 
+  static func says(_ scopes: [WorkDevicePickScope]) -> Bool { scopes != [.chat] }
+
   var body: some View {
-    HStack(spacing: 5) {
-      Text("Remember").font(font).foregroundStyle(WorkApplePlanInk.ink2).accessibilityHidden(true)
-      ADEMenu {
-        ForEach(scopes, id: \.self) { scope in
-          Button {
-            ADEHaptics.light()
-            onPick(scope)
-          } label: {
-            if scope == value { Label(scope.label, systemImage: "checkmark") } else { Text(scope.label) }
+    if scopes.count > 1 {
+      HStack(spacing: 5) {
+        Text("Remember").font(font).foregroundStyle(WorkApplePlanInk.ink2).fixedSize().accessibilityHidden(true)
+        ADEMenu {
+          ForEach(scopes, id: \.self) { scope in
+            Button {
+              ADEHaptics.light()
+              onPick(scope)
+            } label: {
+              if scope == value { Label(scope.label, systemImage: "checkmark") } else { Text(scope.label) }
+            }
           }
+        } label: {
+          HStack(spacing: 4) {
+            Text(value.phrase).font(linkFont).multilineTextAlignment(.leading)
+            Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .bold))
+          }
+          .foregroundStyle(WorkApplePlanInk.accentInk)
+          .frame(minHeight: 36)
+          .contentShape(Rectangle())
         }
-      } label: {
-        HStack(spacing: 4) {
-          Text(value.phrase).font(linkFont)
-          Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .bold))
-        }
-        .foregroundStyle(WorkApplePlanInk.accentInk)
-        .frame(minHeight: 36)
-        .contentShape(Rectangle())
+        .accessibilityLabel("Remember \(value.phrase)")
+        .accessibilityHint("Changes how far this pick reaches")
       }
-      .accessibilityLabel("Remember \(value.phrase)")
-      .accessibilityHint("Changes how far this pick reaches")
+    } else {
+      Text("Remembered \(value.phrase)").font(font).foregroundStyle(WorkApplePlanInk.ink2)
     }
-    .fixedSize()
   }
 }
 
@@ -170,10 +176,15 @@ struct WorkDevicePickSheet: View {
   @State private var error: String?
   @State private var headHeight: CGFloat = 58
   @State private var bodyHeight: CGFloat = 220
+  @State private var footHeight: CGFloat = 0
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   private var options: [WorkApplePlanOption] { panel?.options ?? [] }
   private var selected: WorkApplePlanOption? { options.first { $0.id == selectedId } }
   private var currentId: String? { panel?.current?.place }
+  /// The price and the buttons stay in sight under the places. Very large text
+  /// needs the whole sheet to scroll instead.
+  private var pinsFooter: Bool { !dynamicTypeSize.isAccessibilitySize }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -193,7 +204,7 @@ struct WorkDevicePickSheet: View {
         VStack(alignment: .leading, spacing: 14) {
           if panel != nil {
             places
-            footer
+            if !pinsFooter { footer }
           } else if error == nil {
             HStack(spacing: 8) {
               ProgressView().controlSize(.small)
@@ -201,15 +212,10 @@ struct WorkDevicePickSheet: View {
             }
             .frame(maxWidth: .infinity, minHeight: 90)
           }
-          if let error {
-            Text(error)
-              .font(.footnote)
-              .foregroundStyle(ADEColor.danger)
-              .fixedSize(horizontal: false, vertical: true)
-            if panel == nil {
-              Button("Try again") { Task { await load() } }
-                .buttonStyle(WorkPromptButtonStyle())
-            }
+          if panel == nil, error != nil {
+            errorLine
+            Button("Try again") { Task { await load() } }
+              .buttonStyle(WorkPromptButtonStyle())
           }
         }
         .padding(.horizontal, 16)
@@ -218,11 +224,27 @@ struct WorkDevicePickSheet: View {
       }
       .scrollIndicators(.hidden)
       .scrollBounceBehavior(.basedOnSize)
+
+      if pinsFooter, panel != nil {
+        footer
+          .padding(EdgeInsets(top: 4, leading: 16, bottom: 16, trailing: 16))
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footHeight = $0 }
+      }
     }
-    .presentationDetents([.height(min(headHeight + bodyHeight + 8, 640)), .large])
+    .presentationDetents([.height(min(headHeight + bodyHeight + (pinsFooter ? footHeight : 0) + 8, 640)), .large])
     .presentationDragIndicator(.visible)
     .interactiveDismissDisabled(saving != nil)
     .task { await load() }
+  }
+
+  @ViewBuilder
+  private var errorLine: some View {
+    if let error {
+      Text(error)
+        .font(.footnote)
+        .foregroundStyle(ADEColor.danger)
+        .fixedSize(horizontal: false, vertical: true)
+    }
   }
 
   // MARK: Places
@@ -253,7 +275,7 @@ struct WorkDevicePickSheet: View {
       }
     } label: {
       HStack(alignment: .center, spacing: 12) {
-        WorkApplePlanTile(option: option).opacity(off ? 0.6 : 1)
+        if !dynamicTypeSize.isAccessibilitySize { WorkApplePlanTile(option: option, size: 34).opacity(off ? 0.6 : 1) }
         VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: 6) {
             Text(WorkApplePlanWords.cleanTitle(option.label))
@@ -284,7 +306,7 @@ struct WorkDevicePickSheet: View {
               + Text(option.setup.isEmpty ? "" : "  Set it up").fontWeight(.semibold).foregroundStyle(WorkApplePlanInk.live))
               .font(.footnote)
           } else {
-            Text(WorkApplePlanWords.costText(option))
+            Text(WorkApplePlanWords.rowCost(option))
               .font(.footnote.weight(.semibold))
               .foregroundStyle(WorkApplePlanWords.isPaid(option) ? WorkApplePlanInk.accentInk : WorkApplePlanInk.live)
           }
@@ -300,6 +322,7 @@ struct WorkDevicePickSheet: View {
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        if !off { WorkApplePlanRadio(active: picked) }
       }
       .multilineTextAlignment(.leading)
       .padding(.horizontal, 14)
@@ -317,15 +340,17 @@ struct WorkDevicePickSheet: View {
   private var footer: some View {
     let moves = selected != nil && selectedId != currentId
     let paid = selected.map(WorkApplePlanWords.isPaid) == true
-    let price = paid ? selected.map { " · \(WorkApplePlanWords.costText($0))" } ?? "" : ""
-    let main: String = currentId == nil ? (selected.map(WorkApplePlanWords.pickVerb) ?? "Use it") + price
-      : moves ? "Switch now\(price)" : "Save"
+    let main: String = currentId == nil ? selected.map(WorkApplePlanWords.pickVerb) ?? "Use it" : moves ? "Switch now" : "Save"
     let canSave = selected != nil && (moves || scope.rawValue != panel?.current?.scope)
     let offersNext = moves && currentId != nil && scope != .chat
     return VStack(alignment: .leading, spacing: 10) {
-      if let panel {
+      if let panel, WorkDevicePickScopeMenu.says(panel.offeredScopes) {
         WorkDevicePickScopeMenu(scopes: panel.offeredScopes, value: scope, font: .footnote, linkFont: .footnote.weight(.semibold)) { scope = $0 }
           .disabled(saving != nil)
+      }
+      errorLine
+      if paid, let selected {
+        WorkApplePlanCostLine(words: WorkApplePlanWords.costText(selected), font: .footnote, wordsFont: .footnote.weight(.semibold))
       }
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 8) { buttons(main: main, canSave: canSave, offersNext: offersNext) }
@@ -382,7 +407,7 @@ struct WorkDevicePickSheet: View {
     error = nil
     Task {
       do {
-        // The button names the price, so pressing it is the yes to it.
+        // The price sits right above the button, so pressing it is the yes to it.
         try await sync.setChatDevicePick(
           sessionId: sessionId, kind: kind, place: selected.id, scope: scope, when: when,
           confirmedPrice: panel?.places.first { $0.id == selected.id }?.price
@@ -460,6 +485,28 @@ enum WorkDevicePickFixtures {
       info["notice"] = "The price of \(Brand.cloudName) iPhone changed."
     }
     return ["planId": "where:preview", "intent": "preview", "question": kind.question, "options": places(kind), "where": info]
+  }
+
+  /// The iPhone card as a busy account sees it: five places, long price words,
+  /// one computer asleep. Its default is still `lane`, as an older brain sends.
+  static func crowdedCard(chatOnly: Bool = false) -> [String: Any] {
+    let price = "4 credits a minute with ads · 5 with no ads"
+    var rows = places(.ios).map { row -> [String: Any] in
+      row["costKind"] as? String == "credits" ? row.merging(["costBadge": price, "needs": ["It uses credits only while it runs."]]) { _, new in new } : row
+    }
+    rows[3]["subtitle"] = "Only if you can’t use Cloud iPhone."
+    rows.insert(place(["id": "machine:preview-mini", "machineKey": "preview-mini", "label": "Mac mini", "subtitle": "Runs an iPhone simulator.", "eta": "2–4 min"]), at: 1)
+    var card = Self.card(.ios)
+    var info = card["where"] as? [String: Any] ?? [:]
+    info["reason"] = "Check that a picture attached to a movie review shows up after you save it"
+    if chatOnly {
+      info["scopes"] = ["chat"]
+      info["defaultScope"] = "chat"
+    }
+    card["planId"] = "where:preview-crowded"
+    card["options"] = rows
+    card["where"] = info
+    return card
   }
 
   static func samplePanel() -> WorkDevicePickPanel? {

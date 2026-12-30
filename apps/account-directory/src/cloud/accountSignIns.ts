@@ -11,6 +11,7 @@ import {
   CLAUDE_PASS_RETIRED,
   isRetiredClaudeSignIn,
   isRetiredLoginCopy,
+  isLegacyCopilotMirror,
   cleanCloudCloudKey,
   cloudKeyApiStoreRows,
   cloudSignInVaultKey,
@@ -167,7 +168,7 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
   if (listed.ok) {
     const signInKeys = new Set(CLOUD_SIGN_INS.map((spec) => cloudSignInVaultKey(spec.id)));
     const apiStoreKeys = new Set<string>(["anthropic"]);
-    for (const provider of ["anthropic", "openai", "antigravity-gemini"]) signInKeys.add(providerKeyMetadataKey(provider));
+    for (const provider of ["anthropic", "openai", "antigravity-gemini", "copilot"]) signInKeys.add(providerKeyMetadataKey(provider));
     for (const spec of CLOUD_SIGN_INS) {
       const rows = cloudKeyApiStoreRows(spec.id);
       if (rows) {
@@ -243,7 +244,7 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
     const rows = cloudKeyApiStoreRows(id);
     // Match savedKeyToken on the computer. A unified scope exclusion
     // revokes Cloud use even if a legacy mirror is still readable.
-    const native = id === "codex" || id === "antigravity";
+    const native = id === "codex" || id === "antigravity" || id === "copilot";
     const excluded = native && rows && (withheld.has(rows.own) || withheld.has(rows.cloud));
     const hasApiStoreRow = rows ? (apiStoreFound.has(rows.cloud) || apiStoreFound.has(rows.own)) : false;
     // An integration-only legacy key is not a credential the native chat
@@ -289,11 +290,12 @@ async function writeItem(env: RelayEnv, authorization: string, item: { kind: str
   }
 }
 
-async function deleteItem(env: RelayEnv, authorization: string, kind: string, key: string): Promise<boolean> {
+async function deleteItem(env: RelayEnv, authorization: string, kind: string, key: string, ifRevision?: string): Promise<boolean> {
   const relay = callerRelayFetch(env, authorization);
   if (!relay) return false;
   try {
-    const response = await relay(`/attention/account/vault/${SCOPE}/${encodeURIComponent(kind)}/${encodeURIComponent(key)}?deviceId=${WRITER}`, { method: "DELETE" });
+    const query = ifRevision ? "ifRevision=" + encodeURIComponent(ifRevision) : "deviceId=" + WRITER;
+    const response = await relay(`/attention/account/vault/${SCOPE}/${encodeURIComponent(kind)}/${encodeURIComponent(key)}?${query}`, { method: "DELETE" });
     await response.body?.cancel().catch(() => {});
     if (kind === CLOUD_KEY_API_STORE_KIND && response.status >= 500) reportOperationalFailure("cloud.sign_in_mirror_delete_failed");
     return response.ok;
@@ -415,7 +417,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
 
   // Only old provider_login rows are removed here. Saved API keys have a separate lifecycle.
   let removedLegacyLogins = false;
-  if (request.method === "DELETE" && (id === "codex" || id === "antigravity")) {
+  if (request.method === "DELETE" && (id === "codex" || id === "antigravity" || id === "copilot")) {
     const listed = await readVaultKeyList(env, authorization, SCOPE, PROVIDER_LOGIN_KIND);
     const items = listed.ok ? listed.value : listed.reason === "no_route" ? await readItems(env, authorization) : null;
     if (!items) return unavailable();
@@ -429,7 +431,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
   if (request.method === "PUT") {
     const body = await readJson(request);
     if (!body) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
-    const cleaned = cleanCloudCloudKey(body.key);
+    const cleaned = cleanCloudCloudKey(body.key, id);
     if (!cleaned.ok) return fail("bad_request", cleaned.message, 400);
     // Codex formerly mirrored the Cloud key into an empty default slot.
     // Rotate that exact mirror in place. A different computer key stays
@@ -461,7 +463,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       if (primary === undefined) return unavailable();
       // Reset only the companion of the key actually written. An independent
       // computer key retains both its rejection and its billing preference.
-      const dedicated = await readOneItem(env, authorization, CLOUD_KEY_API_STORE_KIND, native + "#ade-cloud");
+      const dedicated = await readOneItem(env, authorization, CLOUD_KEY_API_STORE_KIND, native + "#ade-cloud", { forCloud: id === "copilot" });
       if (dedicated === undefined) return unavailable();
       const row = dedicated ?? primary;
       if (!row || row.value !== cleaned.key) return unavailable();
@@ -479,7 +481,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       const value = JSON.stringify({
         keyUpdatedAt: row.updatedAt, keyRevision: row.keyRevision, keyVersion: crypto.randomUUID(),
         useWhenSignedOut, useForCloudChats: false, rejectedAt: null, rejectedReason: null,
-        label: id === "codex" ? "Codex" : "Antigravity", maskedTail: "••••" + cleaned.key.slice(-4),
+        label: id === "codex" ? "Codex" : id === "antigravity" ? "Antigravity" : "GitHub Copilot", maskedTail: "••••" + cleaned.key.slice(-4),
       });
       if (!await writeItem(env, authorization, { kind: KEY_KIND, key, value })) return unavailable();
     }
@@ -497,14 +499,16 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       for (const key of keys) if (!await deleteItem(env, authorization, PASS_KIND, key)) return unavailable();
       if (!await deleteItem(env, authorization, KEY_KIND, LEGACY_CLAUDE_SIGN_IN_KEY)) return unavailable();
     } else {
-      const held = await heldKeyOf(env, authorization, id);
+      const reader = { forCloud: id === "copilot" };
+      const held = await heldKeyOf(env, authorization, id, reader);
       if (held === undefined) return unavailable();
-      const store = apiStoreOf(env, authorization);
+      const store = apiStoreOf(env, authorization, reader);
       const rows = cloudKeyApiStoreRows(id);
       const cloudCopy = rows ? await store.read(rows.cloud) : null;
       if (cloudCopy === undefined) return unavailable();
-      const ownCopy = rows ? await store.read(rows.own) : null;
-      if (ownCopy === undefined) return unavailable();
+      const own = rows ? await readOneItem(env, authorization, CLOUD_KEY_API_STORE_KIND, rows.own, reader) : null;
+      if (own === undefined) return unavailable();
+      const ownCopy = own?.value;
       const hadCloudOwned = held !== null || (typeof cloudCopy === "string" && cloudCopy.trim().length > 0) || removedLegacyLogins;
       const hasOwnCopy = typeof ownCopy === "string" && ownCopy.trim().length > 0;
       if (!hadCloudOwned && hasOwnCopy) {
@@ -520,15 +524,23 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
         logCloud("cloud.cloud_key_unmirror_failed", { id });
         return unavailable();
       }
+      if (id === "copilot") {
+        // Older relays return the raw unscoped default. New relays synthesize
+        // its scope and remove an exact mirror with the integration atomically.
+        if (cloudCopy === null && isLegacyCopilotMirror(held, ownCopy, own?.where)) {
+          if (!own?.updatedAt || !await deleteItem(env, authorization, CLOUD_KEY_API_STORE_KIND, "copilot", own.updatedAt)) return unavailable();
+        }
+        if (!await deleteItem(env, authorization, KEY_KIND, cloudSignInVaultKey(id))) return unavailable();
+      }
       const native = nativeKeyProvider(id);
       const companions = native ? [native + "#ade-cloud"] : [];
-      if (native && await store.read(native) === null) companions.push(native);
+      if (native && await readOneItem(env, authorization, CLOUD_KEY_API_STORE_KIND, native, reader) === null) companions.push(native);
       for (const provider of companions) {
         const name = providerKeyMetadataKey(provider);
         const saved = await readOneValue(env, authorization, KEY_KIND, name);
         if (saved === undefined || (saved !== null && !await deleteItem(env, authorization, KEY_KIND, name))) return unavailable();
       }
-      if (!await deleteItem(env, authorization, KEY_KIND, cloudSignInVaultKey(id))) return unavailable();
+      if (id !== "copilot" && !await deleteItem(env, authorization, KEY_KIND, cloudSignInVaultKey(id))) return unavailable();
     }
     logCloud("cloud.sign_in_removed", { id });
     return json(await statusOf(env, authorization));

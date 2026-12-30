@@ -234,6 +234,13 @@ export function createProviderReady(
     // is independent of the fallback for signed-out personal computers.
     const useCloudDefault = !explicit && options?.cli === false && !!options.useStoredKey
       && !instanceId && !options.presetId && key?.source === "store" && key.useForCloudChats === true;
+    // Check OAuth before committing the automatic PAT's billing choice or
+    // reporting its rejection. A launch already bound to a key keeps that key.
+    if (provider === "copilot" && useCloudDefault && !options?.cloudKeyVersion) {
+      const { listCopilotOAuthAccounts } = await import("../../../../desktop/src/main/services/ai/copilotAccountAuth");
+      const listed = await listCopilotOAuthAccounts({ isCloud: true });
+      if (listed?.accounts.some(account => account.state === "active" && account.availableOnCloud)) return "ready";
+    }
     const useKey = explicit || useCloudDefault;
     const blocked = key?.source === "store" && !cloudProviderKeyEligible(key, explicit);
     const refusal = { kind: "failed" as const, reasonCode: "key-ineligible", error: key?.rejectedAt
@@ -284,6 +291,27 @@ export function createProviderReady(
       if (auth.effectiveMethod === "gemini-api-key") return "missing";
       if (auth.authenticated && auth.effectiveMethod === "agent-platform") options?.onAntigravityKeyReady?.();
       return auth.authenticated ? "ready" : auth.authUnknown ? "unknown" : "missing";
+    }
+    if (provider === "copilot") {
+      const { resolveCopilotSessionAuth } = await import("../../../../desktop/src/main/services/ai/copilotAccountAuth");
+      if (useKey) {
+        if (blocked) return refusal;
+        const patAuth = await resolveCopilotSessionAuth({ env, credentialId: selected || DEFAULT_API_CREDENTIAL_ID, explicitPat: true });
+        if (patAuth.kind === "pat") {
+          if (!selected) options?.useStoredKey?.(patAuth.credentialId);
+          return "ready";
+        }
+        return { kind: "failed", error: "The selected Copilot token is unavailable on this computer." };
+      }
+      const auth = await resolveCopilotSessionAuth({ env });
+      if (auth.kind === "oauth") return "ready";
+      if (auth.kind === "local") return "ready";
+      if (blocked && !instanceId && !options?.presetId) return "missing";
+      if (readCliSignIns) {
+        const status = (await readCliSignIns({ force: options?.fresh === true })).find((entry) => entry.cli === "copilot");
+        if (status) return !status.authenticated ? "missing" : status.verified ? "ready" : "unknown";
+      }
+      return "missing";
     }
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;

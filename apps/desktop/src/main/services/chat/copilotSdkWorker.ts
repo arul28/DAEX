@@ -14,6 +14,7 @@ import type {
   CopilotSdkWaiterType,
 } from "./copilotSdkProtocol";
 import { COPILOT_SDK_WAITERS, copilotDecisionLabel } from "./copilotSdkProtocol";
+import { readEnvCaseInsensitive } from "../shared/providerConfigHomes";
 import { loadCopilotSdk } from "../ai/copilotSdkLoader";
 import { BRAND } from "../../../shared/brand";
 import { copilotFusionTierOf } from "../../../shared/copilotAutoTier";
@@ -57,7 +58,7 @@ type CustomRoute = { provider: CopilotSdk.NamedProviderConfig; model?: CopilotSd
 let customRoute: CustomRoute | undefined;
 
 function customRouteFromEnv(env: Record<string, string | undefined>): CustomRoute | undefined {
-  const baseUrl = env.COPILOT_PROVIDER_BASE_URL?.trim();
+  const baseUrl = readEnvCaseInsensitive(env, "COPILOT_PROVIDER_BASE_URL")?.trim();
   if (!baseUrl) return undefined;
   const type = env.COPILOT_PROVIDER_TYPE === "anthropic" || env.COPILOT_PROVIDER_TYPE === "azure" ? env.COPILOT_PROVIDER_TYPE : "openai";
   const maxPrompt = Number(env.COPILOT_PROVIDER_MAX_PROMPT_TOKENS);
@@ -402,7 +403,18 @@ function sessionConfig(config: CopilotSdkSessionConfig, resume = false, autoMode
       ...(effort ? { reasoningEffort: effort } : {}),
       ...(config.contextTier ? { contextTier: config.contextTier } : {}),
     },
-    ...(routing.github ? { github: routing.github } : {}),
+    ...(routing.github || (config.useSessionTokenProvider && !customRoute)
+      ? {
+          github: config.useSessionTokenProvider && !customRoute
+            ? {
+                ...(routing.github ?? {}),
+                token: undefined,
+                tokenProvider: (args: CopilotSdk.GitHubTokenProviderArgs) =>
+                  waitFor<CopilotSdk.GitHubTokenProviderResult>("github_token_request", config.chatId, args),
+              }
+            : routing.github,
+        }
+      : {}),
     events: { streaming: true },
     ...(config.skillDirectories ? { skills: { directories: config.skillDirectories } } : {}),
     mcp: {
@@ -515,6 +527,11 @@ function watchSession(chatId: string, session: Session): void {
 async function initialize(payload: CopilotSdkWorkerInit): Promise<unknown> {
   const sdk = await loadCopilotSdk();
   customRoute = customRouteFromEnv(payload.baseEnv);
+  const githubOptions: CopilotSdk.ClientGitHubOptions = customRoute || payload.githubAuth?.mode === "none"
+    ? { useLoggedInUser: false }
+    : payload.githubAuth?.mode === "token"
+      ? { token: payload.githubAuth.token, useLoggedInUser: false }
+      : { useLoggedInUser: payload.githubAuth?.mode !== "session_provider" };
   client = new sdk.CopilotClient({
     // CLI-like tools and defaults; SDK 2 has no default mode, and 1.x behaved like this.
     mode: "coding-agent",
@@ -525,7 +542,7 @@ async function initialize(payload: CopilotSdkWorkerInit): Promise<unknown> {
       env: withDaexEnvAliases(Object.fromEntries(Object.entries(payload.baseEnv).filter((entry): entry is [string, string] => typeof entry[1] === "string"))),
       baseDirectory: payload.baseDirectory,
     }),
-    github: { useLoggedInUser: true },
+    github: githubOptions,
     observability: { logLevel: "error" },
   });
   try {
@@ -544,7 +561,7 @@ async function initialize(payload: CopilotSdkWorkerInit): Promise<unknown> {
 
 async function dispatch(req: CopilotSdkWorkerRequest): Promise<unknown> {
   if (req.type === "respond_permission" || req.type === "respond_user_input" || req.type === "respond_mcp_auth" || req.type === "respond_exit_plan"
-    || req.type === "respond_auto_mode_switch" || req.type === "respond_elicitation" || req.type === "respond_shell_auth") {
+    || req.type === "respond_auto_mode_switch" || req.type === "respond_elicitation" || req.type === "respond_shell_auth" || req.type === "respond_github_token") {
     const waiter = waiters.get(req.payload.waiterId);
     if (waiter) {
       const result = req.type === "respond_user_input" ? req.payload.response : req.payload.result;

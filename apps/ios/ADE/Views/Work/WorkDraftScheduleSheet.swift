@@ -176,8 +176,18 @@ struct WorkDraftScheduleSheet: View {
   }
 
   private var attachmentsReady: Bool {
-    !workChatInputHasLoadingAttachments(attachments)
-      && workComposerHasDraftableContent(text: text, attachments: attachments)
+    attachments.allSatisfy(\.isReady)
+  }
+
+  private var canSchedule: Bool {
+    attachmentsReady && workComposerHasDraftableContent(text: text, attachments: attachments)
+  }
+
+  private var scheduleMessage: String? {
+    if attachments.contains(where: { !$0.isReady && !$0.isLoading }) {
+      return "Retry or remove failed attachments before scheduling."
+    }
+    return attachmentsReady ? errorMessage : "Wait for attachments to finish loading."
   }
 
   var body: some View {
@@ -199,8 +209,8 @@ struct WorkDraftScheduleSheet: View {
       }
       .safeAreaInset(edge: .bottom) {
         VStack(spacing: 8) {
-          if let errorMessage {
-            Text(errorMessage)
+          if let scheduleMessage {
+            Text(scheduleMessage)
               .font(.caption)
               .foregroundStyle(ADEColor.danger)
               .multilineTextAlignment(.center)
@@ -217,7 +227,7 @@ struct WorkDraftScheduleSheet: View {
             .frame(height: 48)
           }
           .buttonStyle(.borderedProminent)
-          .disabled(busy || !attachmentsReady)
+          .disabled(busy || !canSchedule)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -402,7 +412,7 @@ struct WorkDraftScheduleSheet: View {
 
   @MainActor
   private func submit() async {
-    guard !busy else { return }
+    guard !busy, canSchedule else { return }
     errorMessage = nil
 
     let targetKind: DraftTargetKind = (canTargetExistingChat && targetsExistingChat) ? .existing : .new
@@ -433,7 +443,7 @@ struct WorkDraftScheduleSheet: View {
     defer { busy = false }
     do {
       let refs = try await workChatSaveInputAttachments(
-        workChatInputReadyAttachments(attachments),
+        attachments,
         syncService: syncService,
         chatSessionId: scope.chatSessionId,
         targetProjectId: scope.projectId,
@@ -461,6 +471,7 @@ struct WorkDraftScheduleSheet: View {
           attachments: refs,
           provider: normalizedProvider,
           modelId: normalizedModelId,
+          originSessionId: chatSessionId,
           schedule: schedule
         )
       } else {

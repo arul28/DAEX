@@ -23,10 +23,10 @@ and `daex screen hover` with no user approval card, because the lane owns the
 whole Mac). There `daex screen` uses the Mac's primary display itself, the
 same screen the person's live viewer shows, not a second private display.
 NoMac helper tools (`nomac-permit`, `nomac-service`, `nomac-drive`) are also
-available on PATH. An app that needs a macOS privacy grant (camera,
-microphone, and so on) would stop on a system prompt nobody can answer; grant
-it before you launch the app with `nomac-permit <bundleId> camera microphone`
-(or `nomac-permit <bundleId> all`).
+available on PATH. An app that needs a macOS privacy grant (camera, microphone, and so on)
+can stall on an unanswered system prompt. Only with explicit permission for
+the specific access, grant just what the app needs before launch, e.g.
+`nomac-permit <bundleId> camera`.
 
 A DAEX Cloud Mac has two disks:
 - **`~/drive` (20 GB persistent, fixed size):** survives stops; `daex cloud
@@ -73,7 +73,7 @@ here or memory):
 - On some accounts, the DAEX Cloud iPhone: an iOS Simulator any machine uses,
   paid from the same credits (section 6). Only when `iphone` is in the status.
 
-Before you start a lane here, check that it belongs here: the person named DAEX Cloud, or none of their own computers fits (daex-cli-control-plane, **Where a new lane goes**). A lane on DAEX Cloud gets its own computer at the size you pick (section 2); never make a computer without a lane.
+Consider DAEX Cloud when requested or when this computer and approved personal machines cannot do the job safely. Respect location limits. If the only permitted machine is unavailable, report why without offering a card. Explain the need and current cost before requesting separate Cloud approval. Reuse valid approval within its limits. Naming Cloud alone never approves a price. A lane on DAEX Cloud gets its own computer at the size you pick (section 2); never make a computer without a lane.
 
 ## 1. Read the status first, every time
 
@@ -199,10 +199,10 @@ warnings; using the computer, or "Keep it" in Settings › DAEX Cloud, keeps it.
 ## 6. The DAEX Cloud iPhone
 
 `iphone` is in `daex cloud status` only when the account has the DAEX Cloud
-iPhone. Let `daex apple plan <preview|my-iphone|share|ship|test> --ask --text` handle target
-selection and spend consent (never spend credits silently, and on a DAEX Cloud
-Mac run `daex apple` directly on that Mac's own simulator). One yes covers
-restarts of the same phone; DAEX asks again only when the price goes up.
+iPhone. Follow **daex-apple**. Inspect `daex apple plan <preview|my-iphone|share|ship|test> --text` and
+reuse valid choices. Use `--ask` only when a choice or approval is needed.
+A computer preference never authorizes spending. Let DAEX check any existing
+approval against the current price.
 
 - Read live credit rates and usage from `daex cloud status --text`
   (`pricing.iphone` for the phone and `pricing.computers` or `mac` for a Mac).
@@ -222,17 +222,16 @@ When a chat runs on the person's local machine (for instance a busy Mac) and nee
 A chat that already runs on a DAEX Cloud computer borrows only the other system: on Linux, a Mac (`--os mac`, for Xcode, the iOS Simulator or a macOS app); on a Mac, Linux. The same system is refused: run it here. The borrowed computer is a second one: it takes one more of the plan's computers and runs at full price, because the chat's ads cover the chat's own computer.
 
 ```bash
-daex devices use app@cloud --size medium          # or screen@cloud, android@cloud, ios@cloud --os mac
-daex app-control launch --command "npm run dev"   # runs on this lane's borrowed DAEX Cloud runner
+daex app-control launch --machine cloud --size medium --command "npm run dev"
 daex shell start --machine cloud --wait -- npm test  # reuses this lane's Linux runner (or pass --size large when starting one)
 daex app-control launch --machine cloud --os mac --command "npm run dev"
 daex shell start --machine cloud --os mac --wait -- xcodebuild -version  # from a chat on cloud Linux too
 daex cloud runner status --text                   # inspect this lane's (or personal chat's) runner
-daex cloud runner stop --text                     # put it to sleep when done
-daex cloud runner delete --text                   # remove it when no longer needed
+daex cloud runner stop --text                     # sleep your runner only after all users finish
+daex cloud runner delete --text                   # only for an approved deletion after preserving work
 ```
 
-- **When to borrow:** the person asks or tags `@DAEX Cloud` (`@cloud:linux`, `@cloud:linux?size=medium`, `@cloud:mac`), or this computer is busy or lacks the system and none of their own computers fits. DAEX's card asks, with the cost: don't ask in chat.
+- **Borrowing.** A request or tag (`@DAEX Cloud`, `@cloud:linux`, `@cloud:linux?size=medium`, `@cloud:mac`) expresses where to run. Let DAEX handle cost approval without a duplicate question in chat.
 - **OS, size & resize parity:** Linux supports `small`, `medium`, `large`, and `xlarge` (`--size`, default `defaultSize`); macOS uses `--os mac` (fixed spec). Borrowed Linux runners have the same resize and Standard → Full move flow as Cloud lanes (`daex cloud resize --request --size ...` or `--type full --memory <GB>`); requesting a bigger size than an existing runner opens the resize approval flow instead of recreating it.
 - **Warm snapshots, setup & two-way sync:** Code tasks automatically reuse warm per-repo snapshots and run the lane setup template, then keep files synchronized in both directions (including unpushed, dirty, and large files; edits made on the runner sync back). Pure screen and device-only calls skip code checkout and setup.
 - **Isolation & limits:** Each lane shares at most one Linux runner and one Mac runner (personal chats stay per-chat; counts toward the plan's computer limit; no 1-per-account cap). Never target another DAEX Cloud lane's computer with `--machine` — per-lane cloud VMs are internal and refused for cross-machine borrowing.

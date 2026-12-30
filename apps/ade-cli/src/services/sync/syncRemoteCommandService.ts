@@ -6225,6 +6225,14 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     if (!id) throw new Error("Missing draft id.");
     return claimDraft(requireService(args.db, "Database not available."), id);
   });
+  // A separately advertised action keeps an older host from silently ignoring
+  // the version guard after a phone has preflighted the image bytes.
+  register("chat.claimDraftGuarded", { viewerAllowed: true }, async (payload) => {
+    const id = typeof payload.id === "string" ? payload.id.trim() : "";
+    const expected = typeof payload.expectedUpdatedAt === "string" ? payload.expectedUpdatedAt.trim() : "";
+    if (!id || !expected) throw new Error("A draft id and version are required.");
+    return claimDraft(requireService(args.db, "Database not available."), id, expected);
+  });
   // Delivering takes the same exactly-once claim the scheduler does, so it
   // belongs to the chat service rather than the draft store.
   register("chat.sendDraftNow", { viewerAllowed: true }, async (payload) => {
@@ -9719,14 +9727,14 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     const envVar = asTrimmedString(payload.envVar);
     const protocol = payload.protocol;
     if (envVar && !(provider === ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL && envVar === "GOOGLE_API_KEY")
-      && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CURSOR_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
+      && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CURSOR_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|COPILOT_GITHUB_TOKEN|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
       throw new Error("Unsupported provider key.");
     }
     const requestedId = payload.credentialId === undefined ? undefined : requireCredentialId(provider, payload.credentialId);
     const singleKey = isAntigravityKeyProvider(provider);
     // iOS through v1.1.27 and ProviderSignInKeySheet omit credentialId on replacement.
     // Keep those saves on the native default slot so older phones can still rotate a key.
-    const defaultSlot = singleKey || provider === "anthropic" || provider === "openai";
+    const defaultSlot = singleKey || provider === "anthropic" || provider === "openai" || provider === "copilot";
     const hasDefault = !defaultSlot && listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
     if (hasDefault && provider === "cursor") throw new Error("Replace the saved Cursor key in Settings on that computer.");
     const baseUrl = asTrimmedString(payload.baseUrl);
@@ -9771,6 +9779,47 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     }), "runtime");
   register("ai.antigravitySignInCancel", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     (await antigravitySignIn()).cancelAntigravitySignIn({ flowId: requireString(payload.flowId, "ai.antigravitySignInCancel requires flowId.") }), "runtime");
+  const copilotAccounts = () => import("../../../../desktop/src/main/services/ai/copilotAccountAuth");
+  register("ai.copilotAccountsList", { viewerAllowed: false, controllerAllowed: true }, async (payload) =>
+    (await copilotAccounts()).getCopilotMachineAccountsSnapshot({ force: payload.force === true }), "runtime");
+  register("ai.copilotAccountsReuseGithub", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async () => {
+    const result = await (await copilotAccounts()).reuseConnectedGithubForCopilot();
+    invalidateReadinessAfterSignIn();
+    return result;
+  }, "runtime");
+  register("ai.copilotAccountsSignInStart", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const clientKind = payload.client === "web" || payload.client === "ios" || payload.client === "cli" ? payload.client : "desktop";
+    return (await copilotAccounts()).startCopilotGithubSignIn(clientKind, asTrimmedString(payload.returnTo) ?? undefined);
+  }, "runtime");
+  register("ai.copilotAccountsSignInRead", { viewerAllowed: false, controllerAllowed: true }, async (payload) => {
+    const result = await (await copilotAccounts()).readCopilotGithubSignIn(requireString(payload.signInId, "ai.copilotAccountsSignInRead requires signInId."));
+    if (result.status === "done") invalidateReadinessAfterSignIn();
+    return result;
+  }, "runtime");
+  register("ai.copilotAccountsSetWhere", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const result = await (await copilotAccounts()).setCopilotGithubAccountWhere(payload);
+    invalidateReadinessAfterSignIn();
+    return result;
+  }, "runtime");
+  register("ai.copilotAccountsRemove", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const githubUserId = typeof payload.githubUserId === "number" && Number.isSafeInteger(payload.githubUserId) && payload.githubUserId > 0
+      ? payload.githubUserId
+      : null;
+    if (githubUserId == null) throw codedError("ai.copilotAccountsRemove requires githubUserId.", "invalid_args");
+    const result = await (await copilotAccounts()).removeCopilotGithubAccount(githubUserId);
+    invalidateReadinessAfterSignIn();
+    return result;
+  }, "runtime");
+  register("ai.copilotAccountsSetDefault", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const { githubUserId, isCloud } = payload;
+    if ((githubUserId !== null && (typeof githubUserId !== "number" || !Number.isSafeInteger(githubUserId) || githubUserId <= 0))
+      || (isCloud !== undefined && typeof isCloud !== "boolean")) {
+      throw codedError("Choose a valid Copilot account and target.", "invalid_args");
+    }
+    const result = await (await copilotAccounts()).setCopilotAccountsDefault({ githubUserId, isCloud });
+    invalidateReadinessAfterSignIn();
+    return result;
+  }, "runtime");
   // ADE's pinned copy of a provider's tool on THIS machine, the same calls as
   // the desktop's `ai.pinnedToolStatus` / `ai.pinnedToolDownload` actions. The
   // phone's and the web client's Free page download OpenCode with them.

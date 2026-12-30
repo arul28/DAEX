@@ -1,3 +1,4 @@
+import AuthenticationServices
 import Foundation
 
 // MARK: - Wire models
@@ -204,14 +205,15 @@ enum ProviderAccountProvider: String, CaseIterable, Identifiable {
   var nativeApiKeyProvider: NativeApiKeyProvider { self == .claude ? .anthropic : .openai }
 }
 
-/// The three upgraded native providers that share the unified account-scoped
-/// default API key contract (`ai.listAccountProviderApiKeys`,
+/// The four upgraded native providers that share the unified account-scoped
+/// default API key / token contract (`ai.listAccountProviderApiKeys`,
 /// `ai.saveAccountProviderApiKey`, `ai.setProviderApiKeyWhere`,
 /// `ai.removeProviderApiKey`).
 enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, Identifiable {
   case anthropic = "anthropic"
   case openai = "openai"
   case antigravityGemini = "antigravity-gemini"
+  case copilot = "copilot"
 
   var id: String { rawValue }
 
@@ -220,6 +222,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case "claude": self = .anthropic
     case "codex": self = .openai
     case "antigravity": self = .antigravityGemini
+    case "copilot": self = .copilot
     default: return nil
     }
   }
@@ -229,6 +232,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .anthropic: return "claude"
     case .openai: return "codex"
     case .antigravityGemini: return "antigravity"
+    case .copilot: return "copilot"
     }
   }
 
@@ -237,6 +241,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .anthropic: return "Claude Code"
     case .openai: return "Codex"
     case .antigravityGemini: return "Antigravity"
+    case .copilot: return "GitHub Copilot"
     }
   }
 
@@ -245,10 +250,11 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .anthropic: return "Anthropic API key"
     case .openai: return "OpenAI API key"
     case .antigravityGemini: return "Gemini API key"
+    case .copilot: return "Copilot token"
     }
   }
 
-  /// "an Anthropic API key", "a Gemini API key".
+  /// "an Anthropic API key", "a Gemini API key", "a Copilot token".
   var keyNameWithArticle: String {
     let startsWithVowel = keyName.first.map { "AEIOUaeiou".contains($0) } ?? false
     return "\(startsWithVowel ? "an" : "a") \(keyName)"
@@ -259,6 +265,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .anthropic: return "ANTHROPIC_API_KEY"
     case .openai: return "OPENAI_API_KEY"
     case .antigravityGemini: return "GEMINI_API_KEY"
+    case .copilot: return "COPILOT_GITHUB_TOKEN"
     }
   }
 
@@ -267,6 +274,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .anthropic: return "Billed to your Anthropic API account."
     case .openai: return "Billed to your OpenAI API account."
     case .antigravityGemini: return "Billed to your Gemini API account."
+    case .copilot: return "Fine-grained GitHub token (Copilot Requests permission only). Uses your GitHub Copilot plan."
     }
   }
 
@@ -275,6 +283,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .anthropic: return URL(string: "https://console.anthropic.com/settings/keys")!
     case .openai: return URL(string: "https://platform.openai.com/api-keys")!
     case .antigravityGemini: return URL(string: "https://aistudio.google.com/apikey")!
+    case .copilot: return URL(string: "https://github.com/settings/personal-access-tokens/new")!
     }
   }
 }
@@ -343,7 +352,7 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
   /// the provider's error code, which says nothing to a person.
   var rejectionText: String {
     guard let reason = effectiveRejectedReason, reason.contains(where: \.isWhitespace) else {
-      return "The provider rejected this API key."
+      return provider == "copilot" ? "GitHub rejected this token." : "The provider rejected this API key."
     }
     return ".!?".contains(reason.last ?? " ") ? reason : reason + "."
   }
@@ -1900,5 +1909,446 @@ final class AccountProviderKeysStore: ObservableObject {
       errorMessage = signInFailureMessage(error)
       return false
     }
+  }
+}
+
+// MARK: - GitHub Copilot multi-account OAuth store (direct account-directory, zero-wake)
+
+struct CopilotGithubAccountSummary: Codable, Equatable, Identifiable {
+  let githubUserId: Int
+  let login: String
+  /// `"copilot_app"` or `"github_app"` (reused `DAEX for GitHub`).
+  let source: String
+  /// `"active"` or `"needs_reauth"`.
+  let state: String
+  let reason: String?
+  let whereScope: IntegrationWhereScope
+  var availableHere: Bool
+  var availableOnCloud: Bool
+  let createdAt: String
+  let updatedAt: String
+
+  var id: Int { githubUserId }
+  var isReusedGithubApp: Bool { source == "github_app" }
+  var needsReauth: Bool { state == "needs_reauth" }
+
+  private enum CodingKeys: String, CodingKey {
+    case githubUserId, login, source, state, reason
+    case whereScope = "where"
+    case availableHere, availableOnCloud, createdAt, updatedAt
+  }
+}
+
+struct CopilotReusableGithubApp: Codable, Equatable {
+  let githubUserId: Int
+  let login: String
+}
+
+struct CopilotGithubAccountsResponse: Codable, Equatable {
+  let accounts: [CopilotGithubAccountSummary]
+  let reusableGithubApp: CopilotReusableGithubApp?
+  let copilotAppConfigured: Bool
+  /// The account's choice for new Cloud chats. A server from before this field leaves it out.
+  let defaultCloudGithubUserId: Int?
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    accounts = try container.decode([CopilotGithubAccountSummary].self, forKey: .accounts)
+    reusableGithubApp = try container.decodeIfPresent(CopilotReusableGithubApp.self, forKey: .reusableGithubApp)
+    copilotAppConfigured = try container.decode(Bool.self, forKey: .copilotAppConfigured)
+    defaultCloudGithubUserId = (try? container.decodeIfPresent(Int.self, forKey: .defaultCloudGithubUserId)) ?? nil
+  }
+}
+
+extension IntegrationWhereScope {
+  /// Turns one place on or off and leaves every other computer, offline and
+  /// future ones too, as it is (`toggleCopilotWhereTarget` on the desktop).
+  func settingTarget(_ targetKey: String, enabled: Bool, knownMachineKeys: [String] = []) -> IntegrationWhereScope {
+    let key = targetKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !key.isEmpty else { return self }
+    let only = whereMode == .only
+    var listed = Set(machines)
+    if only == enabled { listed.insert(key) } else { listed.remove(key) }
+    var seen = Set<String>()
+    let ordered = (knownMachineKeys + [Self.cloudKey] + machines + [key])
+      .filter { listed.contains($0) && seen.insert($0).inserted }
+    // An empty "all except" list becomes "all computers" in the initializer.
+    return IntegrationWhereScope(whereMode: only ? .only : .except, machines: ordered)
+  }
+}
+
+private struct CopilotSignInStartAnswer: Decodable {
+  let signInId: String
+  let authorizeUrl: String
+}
+
+private struct CopilotSignInReadAnswer: Decodable {
+  let status: String
+  let resultCode: String?
+  let githubLogin: String?
+}
+
+/// Manages GitHub Copilot OAuth accounts directly against `account-directory`
+/// (`/github/copilot/*`). Never wakes sleeping DAEX Cloud computers.
+@MainActor
+final class CopilotAccountsStore: ObservableObject {
+  @Published private(set) var accounts: [CopilotGithubAccountSummary] = []
+  @Published private(set) var reusableGithubApp: CopilotReusableGithubApp?
+  @Published private(set) var copilotAppConfigured = true
+  @Published private(set) var defaultCloudGithubUserId: Int?
+  /// One computer's own default, from that computer. `machineDefaultKnown` is
+  /// false while it is away or too old to answer.
+  @Published private(set) var machineDefaultGithubUserId: Int?
+  @Published private(set) var machineDefaultKnown = false
+  @Published private(set) var loading = false
+  @Published private(set) var loaded = false
+  @Published private(set) var busy = false
+  @Published var errorMessage: String?
+
+  private var lastMachineKey: String?
+  private var lastIsCloud = true
+  private var loadGeneration = 0
+  private var machineDefaultGeneration = 0
+  private var webSession: ASWebAuthenticationSession?
+  private let anchor = CopilotWebAuthAnchor()
+  #if DEBUG
+  private var previewing = false
+
+  func seedPreview(
+    accounts: [CopilotGithubAccountSummary],
+    reusableGithubApp: CopilotReusableGithubApp? = nil,
+    defaultCloudGithubUserId: Int? = nil,
+    machineDefaultGithubUserId: Int? = nil,
+    machineDefaultKnown: Bool = true,
+    copilotAppConfigured: Bool = true
+  ) {
+    previewing = true
+    self.accounts = accounts
+    self.reusableGithubApp = reusableGithubApp
+    self.defaultCloudGithubUserId = defaultCloudGithubUserId
+    self.machineDefaultGithubUserId = machineDefaultGithubUserId
+    self.machineDefaultKnown = machineDefaultKnown
+    self.copilotAppConfigured = copilotAppConfigured
+    self.loading = false
+    self.loaded = true
+    self.errorMessage = nil
+  }
+  #endif
+
+  /// RFC 3986 unreserved characters so `+`, `&`, and `=` in machine keys never corrupt query parameters.
+  private static let queryValueAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+
+  func load(machineKey: String?, isCloud: Bool) async {
+    #if DEBUG
+    if previewing { return }
+    #endif
+    loadGeneration += 1
+    let gen = loadGeneration
+    let ownerId = AccountService.shared.identity?.userId
+    lastMachineKey = machineKey
+    lastIsCloud = isCloud
+    loading = true
+    errorMessage = nil
+    defer {
+      if gen == loadGeneration { loading = false }
+    }
+
+    var path = "github/copilot/accounts"
+    if let machineKey, !machineKey.isEmpty {
+      let encoded = machineKey.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? machineKey
+      path += "?machineKey=\(encoded)"
+    } else if isCloud {
+      path += "?isCloud=1"
+    }
+
+    do {
+      let data = try await request("GET", path: path, body: nil)
+      guard gen == loadGeneration, AccountService.shared.identity?.userId == ownerId else { return }
+      let decoded = try JSONDecoder().decode(CopilotGithubAccountsResponse.self, from: data)
+      apply(decoded, readHere: true)
+      loaded = true
+    } catch {
+      guard gen == loadGeneration, AccountService.shared.identity?.userId == ownerId else { return }
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  @discardableResult
+  func reuseConnectedGithub() async -> Bool {
+    guard !busy else { return false }
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+    do {
+      let data = try await request("POST", path: "github/copilot/accounts/reuse-github", body: [:])
+      let decoded = try JSONDecoder().decode(CopilotGithubAccountsResponse.self, from: data)
+      apply(decoded)
+      await load(machineKey: lastMachineKey, isCloud: lastIsCloud)
+      return true
+    } catch {
+      errorMessage = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult
+  func connect(ephemeralSession: Bool = false) async -> Bool {
+    guard !busy else { return false }
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+
+    do {
+      let scheme = GitHubAccountConnection.clientScheme
+      let startData = try await request(
+        "POST",
+        path: "github/copilot/sign-in",
+        body: ["client": "ios", "returnTo": "\(scheme)://github/copilot"]
+      )
+      let started = try JSONDecoder().decode(CopilotSignInStartAnswer.self, from: startData)
+      guard let url = URL(string: started.authorizeUrl), url.scheme == "https" else {
+        errorMessage = "\(Brand.name) could not start GitHub Copilot sign-in."
+        return false
+      }
+      let opened = await presentWebSheet(url: url, scheme: scheme, ephemeralSession: ephemeralSession)
+      guard opened else {
+        errorMessage = "\(Brand.name) couldn't open GitHub. Try again."
+        return false
+      }
+      let readData = try await request("GET", path: "github/copilot/sign-in/\(started.signInId)", body: nil)
+      let status = try JSONDecoder().decode(CopilotSignInReadAnswer.self, from: readData)
+      if status.status == "done" {
+        await load(machineKey: lastMachineKey, isCloud: lastIsCloud)
+        return true
+      }
+      if status.status == "expired" {
+        errorMessage = "That GitHub sign-in expired. Try again."
+      } else if status.status == "failed", status.resultCode != "denied" {
+        errorMessage = "GitHub sign-in didn't finish. Try again."
+      }
+      await load(machineKey: lastMachineKey, isCloud: lastIsCloud)
+      return false
+    } catch {
+      errorMessage = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult
+  func setWhere(githubUserId: Int, whereScope: IntegrationWhereScope) async -> Bool {
+    await updateWhere(githubUserId: githubUserId, body: ["where": whereScope.json])
+  }
+
+  private func updateWhere(githubUserId: Int, body: [String: Any]) async -> Bool {
+    guard !busy else { return false }
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+    do {
+      let data = try await request(
+        "PUT",
+        path: "github/copilot/accounts/\(githubUserId)/where",
+        body: body
+      )
+      let decoded = try JSONDecoder().decode(CopilotGithubAccountsResponse.self, from: data)
+      apply(decoded)
+      await load(machineKey: lastMachineKey, isCloud: lastIsCloud)
+      return true
+    } catch {
+      errorMessage = error.localizedDescription
+      return false
+    }
+  }
+
+  /// The switch for new chats on one place: a computer's key, or
+  /// `IntegrationWhereScope.cloudKey`. Chats that run keep their account.
+  @discardableResult
+  func toggleTargetEnabled(
+    account: CopilotGithubAccountSummary,
+    targetKey: String,
+    enabled: Bool,
+    knownMachineKeys: [String]
+  ) async -> Bool {
+    guard !busy else { return false }
+    // The switch moves at once, and moves back if the write fails.
+    show(account.githubUserId, targetKey: targetKey, enabled: enabled)
+    let saved = await updateWhere(githubUserId: account.githubUserId, body: [
+      "targetKey": targetKey, "enabled": enabled, "knownMachineKeys": knownMachineKeys
+    ])
+    if !saved { show(account.githubUserId, targetKey: targetKey, enabled: !enabled) }
+    return saved
+  }
+
+  private func show(_ githubUserId: Int, targetKey: String, enabled: Bool) {
+    guard let index = accounts.firstIndex(where: { $0.githubUserId == githubUserId }) else { return }
+    if targetKey == IntegrationWhereScope.cloudKey {
+      accounts[index].availableOnCloud = enabled
+    } else {
+      accounts[index].availableHere = enabled
+    }
+  }
+
+  /// The account new Cloud chats start on. Kept with the DAEX account, so it
+  /// never wakes a cloud computer.
+  @discardableResult
+  func setCloudDefault(githubUserId: Int?) async -> Bool {
+    guard !busy else { return false }
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+    do {
+      let data = try await request(
+        "PUT",
+        path: "github/copilot/default-cloud",
+        body: ["githubUserId": githubUserId ?? NSNull()]
+      )
+      apply(try JSONDecoder().decode(CopilotGithubAccountsResponse.self, from: data))
+      return true
+    } catch {
+      errorMessage = error.localizedDescription
+      return false
+    }
+  }
+
+  static func supportsMachineDefault(_ host: ProviderAccountsHost?) -> Bool {
+    guard let host, host.providerAccountsConnected, host.canChangeProviderAccounts else { return false }
+    return host.supportsProviderAccountsAction("ai.copilotAccountsList")
+      && host.supportsProviderAccountsAction("ai.copilotAccountsSetDefault")
+  }
+
+  /// Asks a connected computer for its default. `host` nil: no computer to ask.
+  func loadMachineDefault(using host: ProviderAccountsHost?) async {
+    #if DEBUG
+    if previewing { return }
+    #endif
+    machineDefaultGeneration += 1
+    let gen = machineDefaultGeneration
+    let ownerId = AccountService.shared.identity?.userId
+    guard let host, Self.supportsMachineDefault(host) else {
+      machineDefaultKnown = false
+      machineDefaultGithubUserId = nil
+      return
+    }
+    let answer = try? await host.runProviderAccountsCommand("ai.copilotAccountsList", args: [:]) as? [String: Any]
+    guard !Task.isCancelled, gen == machineDefaultGeneration, AccountService.shared.identity?.userId == ownerId else { return }
+    machineDefaultKnown = answer != nil
+    machineDefaultGithubUserId = (answer?["defaultGithubUserId"] as? NSNumber)?.intValue
+  }
+
+  @discardableResult
+  func setMachineDefault(githubUserId: Int, using host: ProviderAccountsHost) async -> Bool {
+    guard !busy else { return false }
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+    do {
+      _ = try await host.runProviderAccountsCommand("ai.copilotAccountsSetDefault", args: ["githubUserId": githubUserId])
+      machineDefaultKnown = true
+      machineDefaultGithubUserId = githubUserId
+      return true
+    } catch {
+      errorMessage = signInFailureMessage(error)
+      return false
+    }
+  }
+
+  @discardableResult
+  func disconnect(githubUserId: Int) async -> Bool {
+    guard !busy else { return false }
+    busy = true
+    errorMessage = nil
+    defer { busy = false }
+    do {
+      let data = try await request("DELETE", path: "github/copilot/accounts/\(githubUserId)", body: nil)
+      let decoded = try JSONDecoder().decode(CopilotGithubAccountsResponse.self, from: data)
+      apply(decoded)
+      await load(machineKey: lastMachineKey, isCloud: lastIsCloud)
+      return true
+    } catch {
+      errorMessage = error.localizedDescription
+      return false
+    }
+  }
+
+  /// A write answers for the account, not for a computer, so its
+  /// `availableHere` is not this page's. Keep the one on screen until the next read.
+  private func apply(_ response: CopilotGithubAccountsResponse, readHere: Bool = false) {
+    let here = readHere ? [:] : Dictionary(accounts.map { ($0.githubUserId, $0.availableHere) }, uniquingKeysWith: { first, _ in first })
+    accounts = response.accounts.map { account in
+      var account = account
+      account.availableHere = here[account.githubUserId] ?? account.availableHere
+      return account
+    }
+    reusableGithubApp = response.reusableGithubApp
+    copilotAppConfigured = response.copilotAppConfigured
+    defaultCloudGithubUserId = response.defaultCloudGithubUserId
+  }
+
+  private func request(_ method: String, path: String, body: [String: Any]?) async throws -> Data {
+    guard let baseURL = AccountConfig.directoryBaseURL else {
+      throw NSError(domain: "CopilotAccounts", code: 1, userInfo: [NSLocalizedDescriptionKey: "Account sign-in isn't configured."])
+    }
+    guard let session = await AccountService.shared.pairingSession() else {
+      throw NSError(domain: "CopilotAccounts", code: 2, userInfo: [NSLocalizedDescriptionKey: "Sign in to your \(Brand.name) account first."])
+    }
+    let cleanBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    guard let url = URL(string: "\(cleanBase)/\(path)") else {
+      throw URLError(.badURL)
+    }
+    func send(token: String) async throws -> (Data, HTTPURLResponse) {
+      var req = URLRequest(url: url)
+      req.httpMethod = method
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+      req.setValue("application/json", forHTTPHeaderField: "Accept")
+      if let body {
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+      }
+      let (data, raw) = try await URLSession.shared.data(for: req)
+      guard let http = raw as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+      return (data, http)
+    }
+    var (data, http) = try await send(token: session.token)
+    if http.statusCode == 401,
+       let refreshed = try? await AccountService.shared.freshRelaySession(expectedAuthorization: session.authorization) {
+      (data, http) = try await send(token: refreshed.token)
+    }
+    guard (200..<300).contains(http.statusCode) else {
+      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let errObj = obj["error"] as? [String: Any],
+         let message = errObj["message"] as? String, !message.isEmpty {
+        throw NSError(domain: "CopilotAccounts", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: message])
+      }
+      throw NSError(domain: "CopilotAccounts", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Couldn't reach your \(Brand.name) account."])
+    }
+    return data
+  }
+
+  private func presentWebSheet(url: URL, scheme: String, ephemeralSession: Bool) async -> Bool {
+    defer { webSession = nil }
+    return await withCheckedContinuation { continuation in
+      var resumed = false
+      let session = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { _, _ in
+        guard !resumed else { return }
+        resumed = true
+        continuation.resume(returning: true)
+      }
+      session.prefersEphemeralWebBrowserSession = ephemeralSession
+      session.presentationContextProvider = anchor
+      webSession = session
+      if !session.start() {
+        webSession = nil
+        if !resumed {
+          resumed = true
+          continuation.resume(returning: false)
+        }
+      }
+    }
+  }
+}
+
+private final class CopilotWebAuthAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
+  func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+    MainActor.assumeIsolated { adeWebAuthPresentationAnchor() }
   }
 }

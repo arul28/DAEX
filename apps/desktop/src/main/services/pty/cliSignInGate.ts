@@ -22,9 +22,8 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { TerminalResumeProvider } from "../../../shared/types";
-import { COPILOT_TOKEN_ENV_KEYS, factoryConfigHome, ghHostsFiles, qwenConfigHome } from "../shared/providerConfigHomes";
+import { factoryConfigHome, qwenConfigHome, readEnvCaseInsensitive } from "../shared/providerConfigHomes";
 import { captureError } from "../../../shared/sentry/capture";
-import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { loadQwenUserSettings } from "../ai/qwenUserSettings";
 import { claudeLoginMenuOnScreen } from "./turnSignals/firstRunPrompts";
@@ -59,7 +58,7 @@ async function nonEmptyFile(target: string): Promise<boolean> {
 export async function readCliLaunchSignIn(
   provider: TerminalResumeProvider,
   env: NodeJS.ProcessEnv,
-  options: { projectRoot?: string | null } = {},
+  options: { projectRoot?: string | null; copilotAuth?: { kind: string } | null } = {},
 ): Promise<CliLaunchSignInState> {
   try {
     switch (provider) {
@@ -141,15 +140,11 @@ export async function readCliLaunchSignIn(
         return process.platform === "darwin" ? "unknown" : "signed-out";
       }
       case "copilot": {
-        // The spawn adds the account's Copilot token on a cloud computer.
-        const carried = withCopilotCarriedEnv(env);
-        if (envSet(carried, ...COPILOT_TOKEN_ENV_KEYS)) return "signed-in";
-        const { readAgentCliSavedLogin } = await import("../ai/authDetector");
-        if ((await readAgentCliSavedLogin("copilot", env)).signedIn) return "signed-in";
-        for (const hostsFile of ghHostsFiles({ env })) {
-          if (await nonEmptyFile(hostsFile)) return "signed-in";
-        }
-        return "signed-out";
+        if (readEnvCaseInsensitive(env, "COPILOT_PROVIDER_BASE_URL")?.trim()) return "signed-in";
+        if (options.copilotAuth) return options.copilotAuth.kind === "none" ? "signed-out" : "signed-in";
+        const { resolveCopilotSessionAuth } = await import("../ai/copilotAccountAuth");
+        const auth = await resolveCopilotSessionAuth({ env, forExistingChat: false });
+        return auth.kind === "none" ? "signed-out" : "signed-in";
       }
       case "qwen": {
         // On a DAEX Cloud computer OPENAI_API_KEY is the Codex key, not Qwen's.

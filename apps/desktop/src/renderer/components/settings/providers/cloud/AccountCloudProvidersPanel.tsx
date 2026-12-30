@@ -30,7 +30,7 @@ import { BRAND } from "../../../../../shared/brand";
 import "../../ProvidersSection.css";
 
 /** These logins stay on the computer they were made on, so one made here would not reach the next chat. */
-const STAYS_ON_ITS_COMPUTER: ReadonlySet<string> = new Set(["claude", "codex", "antigravity", "copilot", "muse"]);
+const STAYS_ON_ITS_COMPUTER: ReadonlySet<string> = new Set(["claude", "codex", "antigravity", "muse"]);
 /** After a sign-in, when to read the account again: the computer saves the login there within a minute. */
 const SAVED_READS_MS = [3_000, 12_000, 30_000, 60_000];
 const SAVED_WINDOW_MS = SAVED_READS_MS[SAVED_READS_MS.length - 1]!;
@@ -237,7 +237,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts }: {
         <header className="ade-pvl-head">
           <span className="ade-pvl-summary">
             {onOpenAccounts
-              ? `Claude Code, Codex, Antigravity and OpenCode use the sign-ins on your computers. API keys saved here are available on ${BRAND.CLOUD_NAME}.`
+              ? `Claude Code, Codex, Antigravity and OpenCode use the sign-ins on your computers. GitHub Copilot accounts work on your computers and ${BRAND.CLOUD_NAME}. API keys saved here are available on ${BRAND.CLOUD_NAME}.`
               : sharingOff
                 ? `Sign-in sharing with ${BRAND.CLOUD_NAME} is off, so provider sign-ins stay on each computer. Saved API keys still work.`
                 : "Sign in once here, or when you start a chat. Your next cloud chats use the same account."}
@@ -285,15 +285,15 @@ export function AccountCloudProvidersPanel({ onOpenAccounts }: {
             const openCode = descriptor.id === "opencode";
             const brand = providerBrand(descriptor.id);
             const edit = tile.key && saved ? () => setEditing(descriptor.id) : undefined;
-            const accounts = onOpenAccounts && hasComputerAccounts(descriptor.id) ? () => onOpenAccounts(descriptor.id) : undefined;
+            const accounts = onOpenAccounts && isMachineFirstPageProvider(descriptor.id) ? () => onOpenAccounts(descriptor.id) : undefined;
             const action: ProviderTileAction | null = openCode
               // Its keys are on the API keys page, and an older OpenRouter key on its DAEX Cloud page and on Pi.
               ? null
-              : (accounts || descriptor.id === "codex" || descriptor.id === "antigravity") && edit && saved?.saved
+              : (accounts || hasOwnKey(descriptor.id)) && edit && saved?.saved
               // The tile opens the accounts/machine-first page, so the saved key needs its own way in.
-              ? { kind: "button", label: "Manage key", aria: `Manage your ${descriptor.label} key`, run: edit }
+              ? { kind: "button", label: `Manage ${keyWord(descriptor.id)}`, aria: `Manage your ${descriptor.label} ${keyWord(descriptor.id)}`, run: edit }
               : edit && !saved?.saved && tile.state !== "connected"
-                ? { kind: "button", label: "Add key", aria: `Add your ${descriptor.label} key`, run: edit }
+                ? { kind: "button", label: `Add ${keyWord(descriptor.id)}`, aria: `Add your ${descriptor.label} ${keyWord(descriptor.id)}`, run: edit }
                 : tile.signsIn
                   ? { kind: "button", label: "Sign in", aria: `Sign in to ${descriptor.label}`, run: () => void signIn(descriptor.id), busy: (computers.loading && !computers.result) || openingProvider === descriptor.id }
                   : null;
@@ -307,7 +307,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts }: {
                 facts={[{ text: tile.fact }]}
                 accent={brand.neutral ? "var(--color-fg)" : brand.accent}
                 action={action}
-                onOpen={accounts ?? (hasComputerAccounts(descriptor.id)
+                onOpen={accounts ?? (isMachineFirstPageProvider(descriptor.id)
                   ? () => navigate(settingsRouteFor(`agents.provider.${descriptor.id}`, "cloud"))
                   : edit)}
                 wrapFacts
@@ -338,7 +338,8 @@ export function AccountCloudProvidersPanel({ onOpenAccounts }: {
         />
       ) : null}
       {edited?.signIn && editedKey ? (
-        // The account's own key: the same sheet as on the provider's page, with DAEX Cloud picked.
+        // The account's own key: the same sheet as on the provider's page. `ONLY_CLOUD` makes DAEX Cloud
+        // its target; a new Copilot token still starts on every computer (the sheet decides).
         <ProviderApiKeySheet
           provider={editedKey}
           open
@@ -366,8 +367,11 @@ export function AccountCloudProvidersPanel({ onOpenAccounts }: {
 
 type AccountTile = { state: string; chipLabel: string | null; chipTone: "ok" | "warn" | undefined; fact: string; key: boolean; signsIn: boolean };
 
-/** These keep their sign-ins per computer and open the machine-first page. */
-const hasComputerAccounts = isMachineFirstPageProvider;
+const COPILOT_FACT = `Sign in with GitHub across your computers and ${BRAND.CLOUD_NAME}, or save a Copilot token`;
+
+/** Saving one of these keys is not a sign-in: the provider has its own, and its tile opens the page for that. */
+const hasOwnKey = (provider: string): boolean => provider === "codex" || provider === "antigravity" || provider === "copilot";
+const keyWord = (provider: string): string => provider === "copilot" ? "token" : "key";
 
 /** A provider the account server didn't list: still being read, not reachable now, or not on DAEX Cloud. */
 function unlistedTile(listed: boolean, failed: boolean): AccountTile {
@@ -379,7 +383,7 @@ function unlistedTile(listed: boolean, failed: boolean): AccountTile {
 /** A tile while a computer is connected: accounts are its own, and other sign-ins happen on it. */
 function connectedTile(provider: string, tile: AccountTile): AccountTile {
   if (tile.state === "connected") return tile;
-  if (hasComputerAccounts(provider)) {
+  if (isMachineFirstPageProvider(provider)) {
     return {
       ...tile,
       state: "unknown",
@@ -387,6 +391,7 @@ function connectedTile(provider: string, tile: AccountTile): AccountTile {
       chipTone: undefined,
       fact: provider === "antigravity"
         ? "Manage Google sign-in on your computers, or save a Gemini API key"
+        : provider === "copilot" ? COPILOT_FACT
         : "Manage accounts on your computers",
     };
   }
@@ -399,8 +404,7 @@ function accountTile(
   facts: { signIn: CloudAccountSignIn | null; carried: boolean; signedInOn: string | null; read: boolean; vaultUnknown: boolean; sharingOff: boolean },
 ): AccountTile {
   const kind = provider.remoteSignIn;
-  // Saving one of these keys is not a sign-in: chats use it only when the person chooses it.
-  const ownKey = provider.provider === "codex" || provider.provider === "antigravity";
+  const ownKey = hasOwnKey(provider.provider);
   const key = kind === "api_key" || ownKey;
   if (provider.provider === "opencode") {
     if (provider.models.some((model) => isOpenCodeApiConnectionProviderId(model.id.split("/", 2)[1]))) {
@@ -418,7 +422,7 @@ function accountTile(
     };
   }
   if (facts.signIn?.saved && (key || !facts.sharingOff)) {
-    return { state: "connected", chipLabel: ownKey ? "Key saved" : SIGNED_IN_LABEL, chipTone: "ok", fact: ownKey ? `${facts.signIn.keyName} available for Cloud chats` : key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key, signsIn: false };
+    return { state: "connected", chipLabel: ownKey ? (provider.provider === "copilot" ? "Token saved" : "Key saved") : SIGNED_IN_LABEL, chipTone: "ok", fact: ownKey ? `${facts.signIn.keyName} available for Cloud chats` : key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key, signsIn: false };
   }
   if (provider.provider === "codex") {
     return {
@@ -439,6 +443,9 @@ function accountTile(
       key: true,
       signsIn: false,
     };
+  }
+  if (provider.provider === "copilot") {
+    return { state: "unknown", chipLabel: null, chipTone: undefined, fact: COPILOT_FACT, key: true, signsIn: false };
   }
   if (kind === "desktop" && STAYS_ON_ITS_COMPUTER.has(provider.provider)) {
     return { state: "unknown", chipLabel: null, chipTone: undefined, fact: "Signs in on each cloud computer", key, signsIn: false };

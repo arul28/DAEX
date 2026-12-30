@@ -12,6 +12,8 @@ import type { ApplePlanPrefSlot, ApplePlanWriterKind } from "../../../shared/app
 import {
   DEVICE_PLACE_HERE,
   machinePlace,
+  placeMachineKey,
+  sameDevicePlace,
   normalizeDevicePlace,
   readDevicePick,
   type DevicePick,
@@ -146,6 +148,15 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     if (to === "chat") {
       if (!root) throw new Error("Pick it from a chat.");
       for (const id of chain) if (id !== root && deps.chats.pickOf(id, kind)) deps.chats.savePick(id, kind, null);
+      // Only a person answering a device card can add a peer. Never carry
+      // these grants into project/account storage, an agent source or Mac control.
+      if (writer === "plan-ask-card" && kind !== "mac") {
+        const prior = deps.chats.pickOf(root, kind)?.chatPeers ?? [];
+        kept.chatPeers = !pick.price && placeMachineKey(pick.place)
+          ? [...prior.filter((peer) => !sameDevicePlace(peer.place, pick.place)),
+            { place: pick.place, label: pick.label, at }].slice(-32)
+          : prior;
+      }
       deps.chats.savePick(root, kind, kept);
       return { ...kept, place: pick.place, scope: to };
     }
@@ -164,7 +175,26 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     return { ...kept, place: pick.place, scope: to };
   };
 
-  return { resolve, save, scopesFor, rootOf, selfKey: deps.selfKey };
+  const approvedPeers = ({ chatSessionId, kind }: DevicePickTarget): ResolvedDevicePick[] => {
+    if (!chatSessionId || kind === "mac") return [];
+    const root = rootOf(chatSessionId);
+    const peers = new Map<string, ResolvedDevicePick>();
+    for (const source of ["ios", "android"] as const) {
+      const answer = deps.chats.pickOf(root, source);
+      for (const peer of answer?.chatPeers ?? []) {
+        const key = placeMachineKey(peer.place)?.toLowerCase();
+        if (!key || key === deps.selfKey()?.toLowerCase()) continue;
+        const earlier = peers.get(key);
+        const currentAnswer = source === kind && answer?.at === peer.at && sameDevicePlace(answer.place, peer.place);
+        if (!earlier || currentAnswer || (!earlier.currentAnswer && earlier.at < peer.at)) {
+          peers.set(key, { ...peer, scope: "chat", currentAnswer });
+        }
+      }
+    }
+    return [...peers.values()];
+  };
+
+  return { approvedPeers, resolve, save, scopesFor, rootOf, selfKey: deps.selfKey };
 }
 
 export type DevicePickStore = ReturnType<typeof createDevicePickStore>;

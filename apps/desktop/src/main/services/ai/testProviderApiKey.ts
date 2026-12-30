@@ -8,6 +8,7 @@ const endpoints = {
   anthropic: "https://api.anthropic.com/v1/models?limit=1",
   openai: "https://api.openai.com/v1/models",
   "antigravity-gemini": "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+  copilot: "https://api.github.com/copilot_internal/user",
 };
 
 function failure(message: string): ProviderKeyTestResult {
@@ -15,9 +16,19 @@ function failure(message: string): ProviderKeyTestResult {
 }
 
 async function probe(provider: NativeKeyProvider, key: string): Promise<"ok" | "invalid" | "quota" | "network" | "error"> {
+  if (provider === "copilot" && key.startsWith("ghp_")) return "invalid";
   const headers: Record<string, string> = provider === "anthropic"
     ? { "x-api-key": key, "anthropic-version": "2023-06-01" }
-    : provider === "openai" ? { Authorization: "Bearer " + key } : { "x-goog-api-key": key };
+    : provider === "openai"
+      ? { Authorization: "Bearer " + key }
+      : provider === "copilot"
+        ? {
+            Authorization: "Bearer " + key,
+            Accept: "application/json",
+            "X-Github-Api-Version": "2025-04-01",
+            "User-Agent": "DAEX",
+          }
+        : { "x-goog-api-key": key };
   try {
     const response = await fetch(endpoints[provider], { headers, signal: AbortSignal.timeout(8000), redirect: "error" });
     if (response.ok || response.status === 429) {
@@ -25,6 +36,17 @@ async function probe(provider: NativeKeyProvider, key: string): Promise<"ok" | "
       return response.ok ? "ok" : "quota";
     }
     if (response.status >= 500 || response.status === 408) return "network";
+    if (provider === "copilot" && response.status === 403) {
+      if (response.headers.has("retry-after") || response.headers.get("x-ratelimit-remaining") === "0") {
+        await response.body?.cancel();
+        return "quota";
+      }
+      return /secondary rate limit|abuse/i.test(await response.text()) ? "quota" : "invalid";
+    }
+    if (provider === "copilot" && response.status === 401) {
+      await response.body?.cancel();
+      return "invalid";
+    }
     const body = await response.json().catch((error: unknown) => {
       if (error instanceof SyntaxError) return null;
       throw error;
@@ -45,7 +67,7 @@ async function probe(provider: NativeKeyProvider, key: string): Promise<"ok" | "
 
 /** Only stored native keys, only fixed first-party endpoints, no prompt or generation. */
 export async function testProviderApiKey(input: unknown): Promise<ProviderKeyTestResult> {
-  if (!isRecord(input) || typeof input.provider !== "string" || !["anthropic", "openai", "antigravity-gemini"].includes(input.provider)
+  if (!isRecord(input) || typeof input.provider !== "string" || !["anthropic", "openai", "antigravity-gemini", "copilot"].includes(input.provider)
     || (input.credentialId !== undefined && typeof input.credentialId !== "string")) {
     return failure("Choose a native provider key.");
   }
@@ -65,7 +87,11 @@ export async function testProviderApiKey(input: unknown): Promise<ProviderKeyTes
     if (kind === "network") return { ok: false, kind, message: "Could not reach the provider. Try again." };
     if (kind === "quota") return { ok: false, kind, message: "The provider reported a quota or rate limit." };
     if (kind === "error") return failure("The provider could not verify this key.");
-    const message = "The provider rejected this API key.";
+    const message = provider === "copilot"
+      ? key.startsWith("ghp_")
+        ? "Classic GitHub tokens (ghp_) don't work with Copilot. Use a fine-grained token (github_pat_) with the Copilot Requests permission."
+        : "GitHub rejected this Copilot token. Check that it is a fine-grained token with the Copilot Requests permission."
+      : "The provider rejected this API key.";
     const applied = kind === "ok" ? await clearProviderApiKeyRejection(guard)
       : await markProviderApiKeyRejected({ ...guard, reason: message });
     if (!applied) return failure("The key changed or its status could not be saved. Refresh and try again.");

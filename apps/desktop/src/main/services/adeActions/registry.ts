@@ -210,8 +210,11 @@ import {
   draftArgsFromPerson,
   getDraft,
   listDrafts,
+  MAX_DRAFT_ATTACHMENTS,
   updateDraft,
 } from "../chat/draftService";
+import { sniffImageMimeType } from "../../../shared/imageSniff";
+import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../../shared/types/chat";
 import type {
   AiConfig,
   AiProviderModelListArgs,
@@ -266,6 +269,7 @@ import {
   projectAttachmentsDir,
   stageAttachmentBytes,
   stageAttachmentCopy,
+  unlinkStagedAttachmentQuietly,
 } from "../../../shared/chatAttachmentStagingFs";
 import {
   buildLaneEnvTeardown,
@@ -1824,6 +1828,63 @@ function buildChatDomainService(
       agentChatService.refreshDraftScheduler?.();
       return created;
     },
+    // CLI-supplied local images travel as bytes. The host stages them under the
+    // project it actually serves, then saves the row. A confirmed rejection
+    // removes only files this call made; a lost reply after success keeps both.
+    createDraftWithImages: async (args?: DraftCreateArgs & { images?: Array<{ data: string; filename: string }> }) => {
+      const record = readObjectActionArg(args, "chat.createDraftWithImages");
+      const images = record.images;
+      if (!Array.isArray(images) || images.length === 0 || images.length > MAX_DRAFT_ATTACHMENTS
+        || (Array.isArray(record.attachments) && record.attachments.length > 0)) {
+        throw new AdeExpectedError(`Supply 1 to ${MAX_DRAFT_ATTACHMENTS} images.`, "user");
+      }
+      assertDraftTargetHasAnAgent(runtime, record.schedule);
+      const checked = images.map((candidate) => {
+        const item = candidate as { data?: unknown; filename?: unknown };
+        if (typeof item.data !== "string" || item.data.length > maxBase64EncodedLength(MAX_TEMP_ATTACHMENT_BYTES)
+          || typeof item.filename !== "string") throw new AdeExpectedError("Draft image data is invalid.", "user");
+        const content = Buffer.from(item.data, "base64");
+        const mime = sniffImageMimeType(content);
+        if (!content.length || content.length > MAX_TEMP_ATTACHMENT_BYTES || mime === "image/svg+xml"
+          || !mime || !Object.values(IMAGE_ATTACHMENT_MEDIA_TYPES).includes(mime)) {
+          throw new AdeExpectedError("Draft image data is missing, too large, or unsupported.", "user");
+        }
+        return { content, filename: item.filename };
+      });
+      const staged: string[] = [];
+      let created: ReturnType<typeof createDraft>;
+      try {
+        for (const image of checked) {
+          const saved = await stageAttachmentBytes({
+            content: image.content, filename: image.filename,
+            attachmentsDir: projectAttachmentsDir(runtime.projectRoot),
+          });
+          staged.push(saved.path);
+        }
+        created = createDraft(runtime.db, {
+          ...record, images: undefined,
+          attachments: staged.map((path) => ({ path, type: "image" as const })),
+        });
+      } catch (error) {
+        // If a DB write's outcome is uncertain, keep its images. Only remove
+        // them after a successful read proves no row owns any of these paths.
+        let confirmedUnused = false;
+        try {
+          const rows = runtime.db.all<{ attachments_json: string }>("select attachments_json from prompt_stashes");
+          confirmedUnused = !rows.some((row) => {
+            try {
+              const refs = JSON.parse(row.attachments_json) as Array<{ path?: string }>;
+              return refs.some((ref) => staged.includes(ref.path ?? ""));
+            // An unreadable row cannot prove these files are unowned.
+            } catch { return true; }
+          });
+        } catch { /* Preserve staged files while the write outcome is unknown. */ }
+        if (confirmedUnused) await Promise.all(staged.map(unlinkStagedAttachmentQuietly));
+        throw error;
+      }
+      agentChatService.refreshDraftScheduler?.();
+      return created;
+    },
     deleteDraft: (args?: DraftDeleteArgs) => {
       const record = readObjectActionArg(args, "chat.deleteDraft");
       const deleted = deleteDraft(runtime.db, requireNonEmptyString(record.id, "id"));
@@ -1839,7 +1900,12 @@ function buildChatDomainService(
     },
     claimDraft: (args?: DraftClaimArgs) => {
       const record = readObjectActionArg(args, "chat.claimDraft");
-      return claimDraft(runtime.db, requireNonEmptyString(record.id, "id"));
+      if (record.expectedUpdatedAt !== undefined
+        && (typeof record.expectedUpdatedAt !== "string" || !record.expectedUpdatedAt.trim())) {
+        throw new AdeExpectedError("Expected draft version is invalid.", "user");
+      }
+      return claimDraft(runtime.db, requireNonEmptyString(record.id, "id"),
+        record.expectedUpdatedAt as string | undefined);
     },
     // Delivers the draft as a real user turn now, whatever its fire time. Owned
     // by the chat service rather than the draft store: sending is a chat
@@ -4121,6 +4187,49 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
     antigravitySignInCancel: async (args?: AntigravitySignInCancelArgs) => {
       const { cancelAntigravitySignIn } = await import("../ai/antigravitySignIn");
       return cancelAntigravitySignIn({ flowId: requireNonEmptyString(args?.flowId, "flowId") });
+    },
+    copilotAccountsList: async (args?: { force?: boolean }) => {
+      const { getCopilotMachineAccountsSnapshot } = await import("../ai/copilotAccountAuth");
+      return getCopilotMachineAccountsSnapshot({ force: args?.force === true });
+    },
+    copilotAccountsReuseGithub: async () => {
+      const { reuseConnectedGithubForCopilot } = await import("../ai/copilotAccountAuth");
+      const result = await reuseConnectedGithubForCopilot();
+      invalidateReadiness("copilot");
+      return result;
+    },
+    copilotAccountsSignInStart: async (args?: { client?: "desktop" | "web" | "ios" | "cli"; returnTo?: string }) => {
+      const { startCopilotGithubSignIn } = await import("../ai/copilotAccountAuth");
+      const clientKind = args?.client === "web" || args?.client === "ios" || args?.client === "cli" ? args.client : "desktop";
+      return startCopilotGithubSignIn(clientKind, typeof args?.returnTo === "string" ? args.returnTo : undefined);
+    },
+    copilotAccountsSignInRead: async (args?: { signInId?: string }) => {
+      const { readCopilotGithubSignIn } = await import("../ai/copilotAccountAuth");
+      const result = await readCopilotGithubSignIn(requireNonEmptyString(args?.signInId, "signInId"));
+      if (result.status === "done") invalidateReadiness("copilot");
+      return result;
+    },
+    copilotAccountsSetWhere: async (args?: unknown) => {
+      const { setCopilotGithubAccountWhere } = await import("../ai/copilotAccountAuth");
+      const result = await setCopilotGithubAccountWhere(args);
+      invalidateReadiness("copilot");
+      return result;
+    },
+    copilotAccountsRemove: async (args?: { githubUserId?: number }) => {
+      const { removeCopilotGithubAccount } = await import("../ai/copilotAccountAuth");
+      const githubUserId = typeof args?.githubUserId === "number" && Number.isSafeInteger(args.githubUserId) && args.githubUserId > 0
+        ? args.githubUserId
+        : null;
+      if (githubUserId == null) throw new Error("githubUserId is required.");
+      const result = await removeCopilotGithubAccount(githubUserId);
+      invalidateReadiness("copilot");
+      return result;
+    },
+    copilotAccountsSetDefault: async (args: import("../../../shared/types/copilotAccounts").CopilotAccountsSetDefaultArgs) => {
+      const { setCopilotAccountsDefault } = await import("../ai/copilotAccountAuth");
+      const result = await setCopilotAccountsDefault(args);
+      invalidateReadiness("copilot");
+      return result;
     },
     // An agent CLI's own sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi) on
     // THIS machine: ADE's pinned copy runs here in a private PTY, and the
@@ -7522,7 +7631,7 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
       const userId = runtime.accountAuthService?.getStatus().userId;
       if (onCloudComputer || !userId) return { allow: false, reason: "not_eligible" };
       const setting = await readHydratedMachineChecksSetting(runtime.accountSettingsStore, machineKey);
-      if (!setting.loaded || !setting.allowed) return { allow: false, reason: setting.loaded ? "setting_off" : "setting_unloaded" };
+      if (!setting.loaded || (setting.explicit && !setting.allowed)) return { allow: false, reason: setting.loaded ? "setting_off" : "setting_unloaded" };
       const health = await peerHealthForWait(runtime, userId, machineKey);
       if (!health || runtime.accountAuthService?.getStatus().userId !== userId) return { allow: false, reason: "not_eligible" };
       return evaluatePeerAutoChecks({

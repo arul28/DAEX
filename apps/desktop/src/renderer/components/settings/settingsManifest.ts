@@ -61,7 +61,7 @@ export function isSettingAvailable(entry: SettingEntry): boolean {
     }
     return entry.webOnly !== true;
   }
-  if ((entry.id === "agents.accounts" || entry.id === "agents.provider.claude" || entry.id === "agents.provider.codex" || entry.id === "agents.provider.antigravity" || entry.id === "agents.provider.opencode") && webProjectResolver?.().accountProviders) return true;
+  if ((entry.id === "agents.accounts" || entry.id === "agents.provider.claude" || entry.id === "agents.provider.codex" || entry.id === "agents.provider.antigravity" || entry.id === "agents.provider.copilot" || entry.id === "agents.provider.opencode") && webProjectResolver?.().accountProviders) return true;
   if (entry.web === "hidden") return false;
   if (webCardNeedsProject(entry) && !hasWebMachineBinding()) return false;
   // A machine-scoped setting writes to the machine the active project tab is

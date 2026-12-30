@@ -167,6 +167,12 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   // travels; the machine that owns the lane resolves it against its own store.
   const instanceId = asTrimmedString(value.instanceId);
   if (instanceId) parsed.instanceId = instanceId;
+  if (parsed.provider === "copilot" && value.githubUserId != null) {
+    if (typeof value.githubUserId !== "number" || !Number.isSafeInteger(value.githubUserId) || value.githubUserId <= 0) {
+      throw new Error("Choose a valid Copilot GitHub account.");
+    }
+    parsed.githubUserId = value.githubUserId;
+  }
   if ("piProfileId" in value) parsed.piProfileId = value.piProfileId == null ? null : asTrimmedString(value.piProfileId) ?? null;
   if ("piProviderId" in value) parsed.piProviderId = value.piProviderId == null ? null : asTrimmedString(value.piProviderId) ?? null;
   if ("piModelId" in value) parsed.piModelId = value.piModelId == null ? null : asTrimmedString(value.piModelId) ?? null;

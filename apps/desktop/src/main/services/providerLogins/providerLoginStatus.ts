@@ -20,7 +20,7 @@ import {
 import { PROVIDER_LOGIN_CARRY } from "./providerLoginCarry";
 import { createGhCliStatus } from "./providerLoginGhCli";
 import { originId } from "./providerLoginPayload";
-import { APPLY_MESSAGES, accountGithubLogin, accountGithubVaultSummary, isSavedKeySource, LOCAL_MESSAGES, LOCAL_STATE_RANK, OFF_MESSAGES, type SyncShared } from "./providerLoginSyncShared";
+import { APPLY_MESSAGES, accountGithubVaultSummary, isSavedKeySource, LOCAL_MESSAGES, LOCAL_STATE_RANK, OFF_MESSAGES, type SyncShared } from "./providerLoginSyncShared";
 import { BRAND } from "../../../shared/brand";
 
 export function createStatus(s: SyncShared) {
@@ -78,7 +78,7 @@ export function createStatus(s: SyncShared) {
           },
           ...(row.provider === "copilot" && ghCli ? { ghCli } : {}),
           ...(ownLogins.has(row.provider) ? { ownLogin: ownLogins.get(row.provider) } : {}),
-          ...(row.provider === "copilot" ? { gitHubLogin: Boolean(vault && accountUserId && accountGithubLogin(vault)) } : {}),
+          ...(row.provider === "copilot" ? { gitHubLogin: false } : {}),
         };
       });
     return {

@@ -12,12 +12,12 @@ import type { ProviderDescriptor } from "./types";
 /**
  * Machine-first providers with a native API key of their own. Only Claude and
  * Codex (`isProviderInstanceProvider`) hold multiple local config-home
- * accounts; Antigravity uses single-account per-computer sign-in.
+ * accounts; Antigravity and Copilot have their own sign-in panels.
  */
-export type MachineFirstSettingsProvider = ProviderInstanceProvider | "antigravity";
+export type MachineFirstSettingsProvider = ProviderInstanceProvider | "antigravity" | "copilot";
 
 export function isMachineFirstSettingsProvider(id: string | null | undefined): id is MachineFirstSettingsProvider {
-  return isProviderInstanceProvider(id) || id === "antigravity";
+  return isProviderInstanceProvider(id) || id === "antigravity" || id === "copilot";
 }
 
 /**

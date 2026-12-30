@@ -194,6 +194,54 @@ describe("Cloud boot sign-in wait contracts", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
+  it("prefers Cloud Copilot OAuth over automatic PATs and honors explicit key selection", async () => {
+    const auth = await import("../../../../desktop/src/main/services/ai/copilotAccountAuth");
+    const keys = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
+    const row = { provider: "copilot", credentialId: "default", label: "PAT", source: "store" as const,
+      createdAt: "", updatedAt: "", keyVersion: KEY_VERSION, useWhenSignedOut: true, useForCloudChats: false };
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(row);
+    const key = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-pat");
+    const env = { HOME: dir, ADE_HOME: dir, GH_CONFIG_DIR: dir, COPILOT_HOME: dir, DAEX_CLOUD_INSTANCE_ID: "cloudbox01" };
+    const ready = createProviderReady(async () => [], env);
+    const route = { cli: false, useStoredKey: vi.fn(), onKeyVersion: vi.fn() };
+    let availableOnCloud = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+      accounts: [{ githubUserId: 7, login: "work", state: "active", availableHere: false, availableOnCloud }],
+    }));
+    auth.configureCopilotAccountAuth({
+      getAccountUserId: () => "owner",
+      getBaseUrl: () => "https://account.test", getBearerToken: async () => "test",
+      getMachineKey: () => null, getAdeDir: () => dir, isCloud: () => true,
+    });
+    try {
+      expect(await ready("copilot", route)).toBe("ready");
+      expect(route.useStoredKey).not.toHaveBeenCalled();
+      expect(key).not.toHaveBeenCalled();
+      summary.mockReturnValue({ ...row, useWhenSignedOut: false, useForCloudChats: true });
+      expect(await ready("copilot", route)).toBe("ready");
+      expect(route.useStoredKey).not.toHaveBeenCalled();
+      expect(route.onKeyVersion).not.toHaveBeenCalled();
+      expect(key).not.toHaveBeenCalled();
+      expect(await ready("copilot", { ...route, credentialId: "default" })).toBe("ready");
+      expect(route.onKeyVersion).toHaveBeenCalledWith(KEY_VERSION);
+      route.onKeyVersion.mockClear();
+      availableOnCloud = false;
+      expect(await ready("copilot", route)).toBe("ready");
+      expect(route.useStoredKey).toHaveBeenCalledWith("default");
+      expect(route.onKeyVersion).toHaveBeenCalledWith(KEY_VERSION);
+    } finally {
+      auth.configureCopilotAccountAuth(null);
+    }
+
+    summary.mockReturnValue(row);
+    expect(await ready("copilot", route)).toBe("missing");
+    expect(route.useStoredKey).toHaveBeenCalledOnce();
+    const explicit = { ...route, credentialId: "default" };
+    expect(await ready("copilot", explicit)).toBe("ready");
+    summary.mockReturnValue({ ...row, rejectedAt: new Date().toISOString() });
+    expect(await ready("copilot", explicit)).toMatchObject({ kind: "failed", reasonCode: "key-ineligible" });
+  });
+
   it("requires a matching agy method or Google login before starting native Cloud Chat", async () => {
     const auth = await import("../../../../desktop/src/main/services/ai/antigravityAuth");
     const spawn = await import("../../../../desktop/src/main/services/shared/offThreadSpawn");

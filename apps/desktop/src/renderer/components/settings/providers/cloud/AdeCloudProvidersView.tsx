@@ -13,7 +13,6 @@ import type { ProviderLoginProvider, ProviderLoginStatus } from "../../../../../
 import { isProviderLoginProvider } from "../../../../../shared/types/providerLogins";
 import { AnchoredMenu } from "../../../ui/AnchoredMenu";
 import { Banner } from "../../../ui/notice";
-import { confirmDialog } from "../../../ui/dialog/confirm";
 import { availableProviderDescriptors } from "../descriptors";
 import { providerBrand } from "../providerBrand";
 import { ProviderTileView, withApiKeysTile, type ProviderTileAction } from "../ProviderTileView";
@@ -22,7 +21,6 @@ import {
   ADE_CLOUD_OFF_BANNER,
   ADE_CLOUD_REACH_LINE,
   ADE_CLOUD_TILE_ORDER,
-  COPILOT_REPO_LINE,
   adeCloudPageLine,
   adeCloudTile,
   cloudSignInsOn,
@@ -147,16 +145,7 @@ export function AdeCloudProvidersView({
     warning: "[providers] ADE Cloud sign-in change failed",
   });
 
-  // False when the person said no to the confirm, so a card of several copies stops there.
-  const setSwitch = useCallback(async (key: string, on: boolean, confirmOn: boolean): Promise<boolean> => {
-    if (on && confirmOn) {
-      const ok = await confirmDialog({
-        title: `Use this GitHub login on ${BRAND.CLOUD_NAME}?`,
-        message: `Copilot works on each cloud computer with no new sign-in. ${COPILOT_REPO_LINE}`,
-        confirmLabel: "Turn on",
-      });
-      if (!ok) return false;
-    }
+  const setSwitch = useCallback(async (key: string, on: boolean): Promise<boolean> => {
     await runWrite(`switch:${key}`, () => window.ade?.providerLogins?.setCloud?.({ key, on }, accountPin), `${BRAND.NAME} couldn't change that sign-in. Try again.`);
     return true;
   }, [accountPin, runWrite]);
@@ -184,7 +173,7 @@ export function AdeCloudProvidersView({
           aria: `Use ${descriptor.label} on ${BRAND.CLOUD_NAME}`,
           checked: action.on,
           busy: busy.has(`switch:${action.key}`),
-          run: (next) => void setSwitch(action.key, next, action.confirmOn),
+          run: (next) => void setSwitch(action.key, next),
         };
       case "recheck":
         return { kind: "button", label: "Re-check", aria: `Re-check ${descriptor.label} on ${BRAND.CLOUD_NAME}`, busy: signIns.rechecking, run: () => void recheck() };

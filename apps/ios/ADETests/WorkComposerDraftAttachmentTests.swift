@@ -7,6 +7,42 @@ import XCTest
 /// text migration, ref persistence separate from text, and the clear symmetry
 /// that must drop refs and cached bytes together.
 final class WorkComposerDraftAttachmentTests: XCTestCase {
+  @MainActor
+  func testStagedDraftImageNeedsACompleteContiguousTransferBeforeClaim() async throws {
+    let png = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2)).image { context in
+      UIColor.blue.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+    }.pngData())
+    func chunk(_ offset: Int) -> ChatAttachmentChunk {
+      let end = min(png.count, offset + 64)
+      let part = png[offset..<end]
+      return ChatAttachmentChunk(base64: part.base64EncodedString(), offset: offset,
+                                 byteLength: part.count, totalBytes: png.count,
+                                 mimeType: "application/octet-stream", eof: end == png.count)
+    }
+    let restored = try await workChatStagedDraftImage { chunk($0) }
+    XCTAssertEqual(restored.data, png)
+    XCTAssertEqual(restored.mimeType, "image/png")
+
+    // Even a decodable image must be refused when the host said more was coming.
+    do {
+      _ = try await workChatStagedDraftImage { offset in
+        var reply = chunk(offset)
+        reply.totalBytes += 1
+        return reply
+      }
+      XCTFail("Accepted a truncated draft image")
+    } catch {}
+    do {
+      _ = try await workChatStagedDraftImage { offset in
+        var reply = chunk(offset)
+        if offset > 0 { reply.offset -= 1 }
+        return reply
+      }
+      XCTFail("Accepted overlapping draft image bytes")
+    } catch {}
+  }
+
   private func key() -> String {
     WorkComposerDraftStore.chatKey(sessionId: "draft-attach-\(UUID().uuidString)")
   }

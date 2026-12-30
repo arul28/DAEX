@@ -57,16 +57,24 @@ One setting has one home. Another page may link to it with
 | `android` | Android emulators | The Android SDK and emulators on one computer. | `machine` |
 | `advanced` | Repair & reset | The background service, the command line, reports, database copies and reset. | `machine` |
 
-**Claude Code** (`agents.provider.claude`), **Codex** (`agents.provider.codex`)
-and **Antigravity** (`agents.provider.antigravity`) show sign-ins per computer.
+**Claude Code** (`agents.provider.claude`), **Codex** (`agents.provider.codex`),
+**Antigravity** (`agents.provider.antigravity`) and **GitHub Copilot**
+(`agents.provider.copilot`) use the per-computer Settings shell.
 Desktop and web select one computer above Accounts
 (`?on=<machineId>`). Its accounts, chat routing and settings stay together.
 AI sign-ins links here with the computer selected. For remote, Cloud and web
 sign-ins, Claude and Codex open a private terminal on the target. Antigravity
-uses a Google link and pasted code there and on iOS. On local Desktop, Codex
-and Antigravity use a browser callback. Older DAEX Cloud Claude or Codex links select
-`?on=cloud`. Only awake cloud computers load account controls. Sleeping
-computers stay asleep. iOS also lets the person choose the target computer.
+uses a Google link and pasted code there and on iOS. GitHub Copilot uses
+multi-account GitHub OAuth (`DAEX for Copilot` and 1-click reuse of connected
+`DAEX for GitHub`). Each account has one switch for new chats on the computer
+shown, or on all of DAEX Cloud, and each place has its own default. Chats that
+run keep their account. The switch edits the account's `WhereScope`. One **Add
+account** button has every way in: GitHub, a fine-grained `Copilot token`, and
+on desktop and web a device-code sign-in for one computer.
+On local Desktop, Codex and Antigravity use a browser callback. Older DAEX Cloud
+Claude or Codex links select `?on=cloud`. Only awake cloud computers load
+account controls. Sleeping computers stay asleep. iOS also lets the person
+choose the target computer.
 
 **OpenCode** (`agents.provider.opencode`) uses the same computer choice
 (`?on=<machineId>`, `?on=cloud`) for the model provider accounts it keeps on

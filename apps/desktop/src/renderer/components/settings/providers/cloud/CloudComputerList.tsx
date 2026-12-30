@@ -28,8 +28,10 @@ import { Banner } from "../../../ui/notice/Banner";
 import { useMenuKeys } from "../../../ui/useMenuKeys";
 import { dashLanes, removedReasonText, STATE_LABEL, type DashLane } from "../../cloudDashboard/cloudDashboardModel";
 import { ProviderPanel } from "../../providerSectionPrimitives";
-import { settingsMachineScope, SettingsMachineScopeProvider, type SettingsMachineScope } from "../../SettingsMachineScope";
+import { settingsMachineScope, SettingsMachineScopeProvider, useSettingsMachineScope, type SettingsMachineScope } from "../../SettingsMachineScope";
 import { AntigravityAccounts, antigravityLoginSummary, antigravityMethodOf } from "../accounts/AntigravityAccounts";
+import { CopilotAccounts } from "../accounts/CopilotAccounts";
+import { copilotLoginSummary, useCopilotAccounts } from "../accounts/useCopilotAccounts";
 import { AddApiKeyButton, ApiKeyAccountCard, ApiKeySuggestionCard, useApiKeySheet, useKeySuggestion } from "../accounts/ApiKeyAccountCard";
 import { MachineAccountsView, useMachineAccounts, useMachineProviderKeys } from "../accounts/ProviderAccountsPanel";
 import { useAntigravitySignIn } from "../accounts/useAntigravitySignIn";
@@ -177,6 +179,8 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin, InS
 }) {
   const name = provider === "claude" ? "Claude" : provider === "codex" ? "Codex" : label;
   const isAntigravity = provider === "antigravity";
+  const isCopilot = provider === "copilot";
+  const cloudCopilot = useCopilotAccounts({ pin: null, enabled: isCopilot });
   const [selected, setSelected] = useState<string | null>(null);
   const [autoStartKey, setAutoStartKey] = useState<string | null>(null);
   const [wakingKey, setWakingKey] = useState<string | null>(null);
@@ -265,29 +269,36 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin, InS
   const moving = lanes.rows.filter((lane) => ![awake, asleep, gone].some((group) => group.includes(lane)));
   return (
     <div className="ade-pv-cloud-lanes">
-      {provider === "opencode" ? <OpenCodeCloudKeys /> : <CloudKeyPanel provider={provider} keys={keys} />}
+      {provider === "opencode" ? <OpenCodeCloudKeys />
+        // Copilot's list holds its accounts and its token.
+        : provider === "copilot" ? <CopilotAccounts flow={cloudCopilot} keys={keys} mode="cloud" onChanged={() => invalidateAiDiscoveryCache()} />
+          : <CloudKeyPanel provider={provider} keys={keys} />}
 
       <header className="ade-pv-lanes-head">
         <h3>Cloud computers</h3>
         {lanes.computers ? <span>{lanes.awake} of {lanes.computers} awake</span> : null}
-        <CloudAddAccount lanes={lanes.rows} canWake={canWakeToSignIn} onPick={(lane) => {
-          if (!connectable(lane)) return void wakeSleepingForAntigravity(lane);
-          setAutoStartKey(lane.key);
-          setSelected(lane.key);
-        }} />
+        {isCopilot ? null : (
+          <CloudAddAccount lanes={lanes.rows} canWake={canWakeToSignIn} onPick={(lane) => {
+            if (!connectable(lane)) return void wakeSleepingForAntigravity(lane);
+            setAutoStartKey(lane.key);
+            setSelected(lane.key);
+          }} />
+        )}
       </header>
 
       {!lanes.rows.length ? (
         <div className="kit-card ade-pv-machine-note">
           {lanes.loading ? "Checking cloud computers…" : lanes.error ? (
             <>{lanes.error} <button type="button" className="kit-btn" onClick={lanes.refresh}>Try again</button></>
-          ) : `No cloud computers yet. When you start ${/^[aeiou]/iu.test(name) ? "an" : "a"} ${name} lane on ${BRAND.CLOUD_NAME}, you sign in there.`}
+          ) : isCopilot
+            ? "No cloud computers yet."
+            : `No cloud computers yet. When you start ${/^[aeiou]/iu.test(name) ? "an" : "a"} ${name} lane on ${BRAND.CLOUD_NAME}, you sign in there.`}
         </div>
       ) : null}
       {awake.map(row)}
       {moving.map(row)}
       {asleep.length ? (
-        <LaneGroup title={`Sleeping computers (${asleep.length})`} startOpen={awake.length === 0 && asleep.length <= 3}>{asleep.map(row)}</LaneGroup>
+        <LaneGroup title={`Sleeping computers (${asleep.length})`} startOpen={false}>{asleep.map(row)}</LaneGroup>
       ) : null}
       {gone.length ? <LaneGroup title={`Other cloud lanes (${gone.length})`} startOpen={false}>{gone.map(row)}</LaneGroup> : null}
       {cloudSignInMachine ? (
@@ -406,7 +417,9 @@ function AwakeLane({ machineKey, onConnected, ...props }: LaneProps & { machineK
           ? <CloudAccounts {...props} provider={props.provider} />
           : props.provider === "opencode"
             ? <CloudOpenCodeLane {...props} pin={connection.pin} />
-            : <CloudAntigravityLane {...props} />}
+            : props.provider === "copilot"
+              ? <CloudCopilotLane {...props} />
+              : <CloudAntigravityLane {...props} />}
       </KeyPlaceProvider>
     </SettingsMachineScopeProvider>
   );
@@ -475,6 +488,20 @@ function CloudAntigravityLane({ lane, expanded, toggle, autoStartSignIn = false,
     <section className="kit-card ade-pv-awake">
       <LaneRow lane={lane} summary={summary} expanded={expanded} toggle={toggle} />
       {expanded ? <AntigravityAccounts signIn={signIn} keys={keys} onChanged={() => invalidateAiDiscoveryCache()} /> : signIn.sheet}
+    </section>
+  );
+}
+
+/** An awake cloud computer's GitHub Copilot view: shares the account OAuth grants plus any local login there. */
+function CloudCopilotLane({ lane, expanded, toggle }: LaneProps) {
+  const { pin } = useSettingsMachineScope();
+  const flow = useCopilotAccounts({ pin, enabled: true, onChanged: () => invalidateAiDiscoveryCache() });
+  const keys = useMachineProviderKeys("copilot", expanded);
+  const summary = flow.error ? "Sign-in unavailable" : copilotLoginSummary(flow.snapshot);
+  return (
+    <section className="kit-card ade-pv-awake">
+      <LaneRow lane={lane} summary={summary} expanded={expanded} toggle={toggle} />
+      {expanded ? <CopilotAccounts flow={flow} keys={keys} onChanged={() => invalidateAiDiscoveryCache()} /> : null}
     </section>
   );
 }
