@@ -38,7 +38,7 @@ import { placeClaudeForkFromTransport } from "../externalSessions/claudeSessionT
 import { findCodexRolloutForTransfer } from "../externalSessions/discoverCodex";
 import { uuidV7TimestampMs } from "./codexSubagentUsage";
 import { codexHomeDir } from "../mcp/codexMcpOff";
-import { extendCodexRollout, portableCodexRollout, publishCodexRollout, standaloneCodexRollout } from "./codexPortableRollout";
+import { extendCodexRollout, portableCodexRollout, publishCodexRollout, rewriteCodexRolloutCwd, standaloneCodexRollout } from "./codexPortableRollout";
 import {
   CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED,
   crossMachineForkOversizeError,
@@ -207,37 +207,6 @@ export async function packageCliConversation(args: {
     };
   }
   return { conversation: null, reason: cliFreshReason(args.provider, args.conversationId) ?? `${name} can't carry its conversation.` };
-}
-
-/**
- * A Codex rollout with its recorded working folder set to `targetCwd`: the
- * `session_meta` header and each `turn_context` record carry the folder the
- * thread ran in, and the resumed CLI runs in the destination lane. Other
- * lines (and lines that are not JSON) stay byte for byte.
- */
-export function rewriteCodexRolloutCwd(content: Buffer, targetCwd: string): Buffer {
-  const raw = content.toString("utf8");
-  const lines = raw.split(/\r?\n/);
-  const hadTrailingNewline = /\r?\n$/.test(raw);
-  if (hadTrailingNewline) lines.pop();
-  const rewritten = lines.map((line) => {
-    if (!line.includes("\"cwd\"")) return line;
-    try {
-      const record = JSON.parse(line) as { type?: unknown; payload?: unknown };
-      if (
-        (record.type === "session_meta" || record.type === "turn_context")
-        && record.payload
-        && typeof record.payload === "object"
-        && typeof (record.payload as { cwd?: unknown }).cwd === "string"
-      ) {
-        return JSON.stringify({ ...record, payload: { ...(record.payload as object), cwd: targetCwd } });
-      }
-    } catch {
-      // Not JSON: keep it as it is; Codex reads its own rollouts tolerantly.
-    }
-    return line;
-  });
-  return Buffer.from(`${rewritten.join("\n")}${hadTrailingNewline ? "\n" : ""}`, "utf8");
 }
 
 /** Compare complete lines so an unterminated legacy record cannot be a partial match. */

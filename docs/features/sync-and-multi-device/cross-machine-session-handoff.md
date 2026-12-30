@@ -252,7 +252,9 @@ offer a brief.
   On return, DAEX keeps the original file's existing bytes and adds only new
   turns so other forks can still read their earlier history. If a required
   parent file is missing or inconsistent, Chat can replay its saved transcript.
-  A native CLI move stops.
+  A native CLI move stops. For a single CLI move, DAEX checks for conflicting
+  history before applying lane changes. A conflict keeps both copies intact.
+  You can then choose to send a brief from that terminal instead.
 
   Older destinations need a DAEX update to receive paginated history. Group
   moves check support for all Codex sessions moving with full history before

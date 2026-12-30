@@ -3,6 +3,7 @@ import { lstatSync, renameSync, type Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { verifiedCodexResumePath } from "../externalSessions/discoverCodex";
+import { pathsEqual } from "../shared/pathCompare";
 import { uuidV7TimestampMs } from "./codexSubagentUsage";
 import { CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED, crossMachineForkOversizeError } from "./crossMachineForkTransport";
 
@@ -199,6 +200,37 @@ export function standaloneCodexRollout(content: Buffer, id: string) {
 }
 
 /**
+ * A Codex rollout with its recorded working folder set to `targetCwd`: the
+ * `session_meta` header and each `turn_context` record carry the folder the
+ * thread ran in, and a resumed CLI or chat runs in its destination lane. Other
+ * records retain their content.
+ */
+export function rewriteCodexRolloutCwd(content: Buffer, targetCwd: string): Buffer {
+  const raw = content.toString("utf8");
+  const lines = raw.split(/\r?\n/);
+  const hadTrailingNewline = /\r?\n$/.test(raw);
+  if (hadTrailingNewline) lines.pop();
+  const rewritten = lines.map((line) => {
+    if (!line.includes("\"cwd\"")) return line;
+    try {
+      const record = JSON.parse(line) as { type?: unknown; payload?: unknown };
+      if (
+        (record.type === "session_meta" || record.type === "turn_context")
+        && record.payload
+        && typeof record.payload === "object"
+        && typeof (record.payload as { cwd?: unknown }).cwd === "string"
+      ) {
+        return JSON.stringify({ ...record, payload: { ...(record.payload as object), cwd: targetCwd } });
+      }
+    } catch {
+      // Not JSON: keep it as it is; Codex reads its own rollouts tolerantly.
+    }
+    return line;
+  });
+  return Buffer.from(`${rewritten.join("\n")}${hadTrailingNewline ? "\n" : ""}`, "utf8");
+}
+
+/**
  * Codex paginated forks refer back to the parent's file on every restart.
  * Give the independent copy a fresh identity in the selected account. Never
  * install or replace the source id, even if this computer has an older copy.
@@ -225,11 +257,11 @@ export async function installPaginatedCodexFork(
   for (const component of ["sessions", ...date]) {
     dir = path.join(dir, component);
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    if (await fs.realpath(dir) !== dir) throw incomplete();
+    if (!pathsEqual(await fs.realpath(dir), dir)) throw incomplete();
   }
   const file = path.join(dir, "rollout-" + date.join("-") + "T" + time + "-" + id + ".jsonl");
   const staging = file + ".import";
-  const copy = Buffer.concat([Buffer.from(JSON.stringify(header) + "\n"), records]);
+  const copy = Buffer.concat([Buffer.from(JSON.stringify(header) + "\n"), rewriteCodexRolloutCwd(records, cwd)]);
   const handle = await fs.open(staging, "wx", 0o600);
   try {
     await handle.writeFile(copy);

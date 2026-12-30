@@ -148,6 +148,13 @@ it("archives a sleeping lane at once, and its computer goes only when its last s
   // An archived CLI can be skipped at the next save. Neither the new
   // report nor confirmation for a replaced upload can cover this one.
   exec("update cloud_fork_capsules set codex_cli_verified_key='previous' where chat_id='fork'");
+  for (const refresh of [{ allSaved: false }, { ignoredSaved: false }, { complete: false }]) {
+    await report(NEXT_REPORT, null, refresh);
+    await rest(NEXT_REPORT);
+    expect(await archive("lane-1", true)).toBe(200);
+    expect(stays).toContain("Codex CLI");
+    expect(deleted).toEqual([]);
+  }
   await report(NEXT_REPORT, null);
   await rest(NEXT_REPORT);
   expect(await archive("lane-1", true)).toBe(200);

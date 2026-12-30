@@ -117,17 +117,20 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const box = await sleepingComputer();
     box.exec(`insert into cloud_fork_capsules
       (user_id, machine_key, chat_id, instance_id, session_kind, provider, r2_key, pending_r2_key, committed_at, created_at, updated_at)
-      values ('user-1', 'mk-1', 'cli-old', 'inst1', 'cli', 'codex', 'committed/', 'pending/', 1, 1, 2)`);
+      values ('user-1', 'mk-1', 'cli-old', 'inst1', 'cli', 'codex', 'committed/', 'pending/', 1, 1, 2),
+             ('user-1', 'mk-2', 'cli-old', 'inst2', null, null, 'first/', 'first/', null, 1, 2),
+             ('user-1', 'mk-3', 'cli-old', 'inst3', 'chat', 'codex', 'other/', 'new/', 1, 1, 2)`);
     box.exec(`insert into cloud_session_edits (user_id, machine_key, session_id, deleted_at, updated_at)
       values ('user-1', 'mk-1', 'cli-old', ?, ?)`, NOW, NOW);
-    const parts = ["committed/part/1", "pending/part/1", "new/part/1"];
+    const parts = ["committed/part/1", "pending/part/1", "first/part/1", "other/part/1", "new/part/1"];
     for (const key of parts) box.r2.store.set(key, new Uint8Array(1));
     const confirm = (updatedAt: number) => box.call("POST", "/applied", { applied: [{ sessionId: "cli-old", updatedAt }] });
     await confirm(NOW - 1);
-    expect(parts.map(key => box.r2.store.has(key))).toEqual([true, true, true]);
+    expect(parts.map(key => box.r2.store.has(key))).toEqual([true, true, true, true, true]);
     await confirm(NOW);
-    expect(parts.map(key => box.r2.store.has(key))).toEqual([false, false, true]);
-    expect(await box.env.DB.prepare("select 1 from cloud_fork_capsules where chat_id = 'cli-old'").first()).toBeNull();
+    expect(parts.map(key => box.r2.store.has(key))).toEqual([false, false, false, true, true]);
+    expect((await box.env.DB.prepare("select machine_key from cloud_fork_capsules where chat_id = 'cli-old'").all()).results)
+      .toEqual([{ machine_key: "mk-3" }]);
   });
 
   it("keeps a deleted chat hidden until its computer answers for that exact change, then removes its copies", async () => {

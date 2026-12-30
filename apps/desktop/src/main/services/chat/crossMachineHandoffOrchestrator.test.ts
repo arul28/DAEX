@@ -65,7 +65,7 @@ afterEach(() => {
 
 type AcceptBehavior = (capsule: AgentChatCrossMachineHandoffCapsule) => unknown;
 
-function createHarness(options: { permissionLevel?: string; turnActive?: boolean; userMessageIds?: string[]; now?: () => string } = {}) {
+function createHarness(options: { permissionLevel?: string; turnActive?: boolean; userMessageIds?: string[]; now?: () => string; codexCli?: boolean } = {}) {
   const dir = makeTempDir("ade-cm-orchestrator-");
   const kv = new Map<string, unknown>();
   const store = createCrossMachineHandoffSource({
@@ -135,7 +135,7 @@ function createHarness(options: { permissionLevel?: string; turnActive?: boolean
         turnActive: chat.turnActive,
         awaitingInput: false,
         permissionLevel: chat.permissionLevel,
-        provider: "claude",
+        provider: options.codexCli ? "codex" : "claude",
         title: "Fix login",
       }
       : null),
@@ -166,10 +166,11 @@ function createHarness(options: { permissionLevel?: string; turnActive?: boolean
         version: 1,
         handoffId: args.handoffId,
         createdAt: "2026-10-07T10:00:00.000Z",
+        ...(options.codexCli ? { cli: { provider: "codex", continuation: args.mode === "brief" ? "fresh" : "resume" } } : {}),
         source: {
           machineName: "MacBook",
           sessionId: SESSION,
-          provider: "claude",
+          provider: options.codexCli ? "codex" : "claude",
           model: "claude",
           title: "Fix login",
           laneName: "login",
@@ -928,6 +929,28 @@ describe("cross-machine move orchestrator", () => {
         expect(pickNewerCrossMachineHandoffRecord(writes[index], earlier)).toBe(writes[index]);
       }
     }
+  });
+
+  it("lets the person choose a brief after the destination refused Codex CLI history before launch", async () => {
+    const h = createHarness({ codexCli: true });
+    h.setAccept(() => {
+      throw new Error("Remote ADE service method chat.acceptCrossMachineHandoff failed (code 400): cross_machine_cli_history_refused: History differs.");
+    });
+    h.setPreflight(() => ({ ...READY_PREFLIGHT, cliMoveSupport: 1, forkHandoffSupport: { supported: true } }));
+    const first = await h.start({ mode: "fork", targetModelId: "openai/gpt-5.4" });
+    expect(await h.settled()).toMatchObject({ state: "failed", checkpoint: null, reason: "History differs." });
+    expect(h.accepted).toHaveLength(1);
+    expect(h.hasOutbox(first.handoffId)).toBe(false);
+    expect((await h.orchestrator.getOptions(SESSION)).blockers.map((blocker) => blocker.id)).not.toContain("move_unknown");
+    h.setAccept((capsule) => ({
+      handoffId: capsule.handoffId, laneId: "lane-there",
+      session: { id: "cli-there", laneId: "lane-there", provider: "codex", model: "m" },
+      reusedLane: true, reusedSession: false, cli: { continuation: "fresh" },
+    }));
+    await h.orchestrator.retry(SESSION, { asBrief: true });
+    expect(await h.settled()).toMatchObject({ state: "continued" });
+    expect(h.prepared.at(-1)?.mode).toBe("brief");
+    expect(h.accepted).toHaveLength(2);
   });
 
   // A move that may have landed: its answer was lost, or it failed after

@@ -25,6 +25,9 @@ import { folderMayBeThere, type FolderPresence } from "./projectFolderState";
  */
 export const CROSS_MACHINE_RETURN_REFUSED_CODE = "cross_machine_return_refused";
 
+/** No receipt or lane changes were made. The source can safely resume. */
+export const CROSS_MACHINE_CLI_HISTORY_REFUSED_CODE = "cross_machine_cli_history_refused";
+
 /**
  * A move's continuation instruction when the person gave none (the destination
  * then adds nothing of its own). It is a sentinel on the wire, never shown:

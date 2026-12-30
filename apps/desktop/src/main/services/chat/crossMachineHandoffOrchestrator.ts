@@ -37,6 +37,7 @@ import { randomUUID } from "node:crypto";
 import { isCodedError, parseCodedErrorMessage } from "../../../shared/codedError";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import {
+  CROSS_MACHINE_CLI_HISTORY_REFUSED_CODE,
   CROSS_MACHINE_RETURN_REFUSED_CODE,
   decodeAcceptCrossMachineHandoffResult,
   decodeCrossMachineDestinationPreflightResult,
@@ -390,10 +391,9 @@ const IDLE_POLL_MS = 250;
 /** After the person denies an agent's move, the agent may not ask again for this long. */
 const AGENT_ASK_AFTER_DECLINE_MS = 2 * 60_000;
 
-function isDefinitiveCrossMachineReturnRefusal(error: unknown): boolean {
+function isHandoffRefusal(error: unknown, code: string): boolean {
   if (!(error instanceof Error)) return false;
-  return isCodedError(error, CROSS_MACHINE_RETURN_REFUSED_CODE)
-    || parseCodedErrorMessage(error).code === CROSS_MACHINE_RETURN_REFUSED_CODE;
+  return isCodedError(error, code) || parseCodedErrorMessage(error).code === code;
 }
 
 function unwrapActionResult(value: unknown): unknown {
@@ -1253,7 +1253,14 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
           timeoutMs: ACCEPT_TIMEOUT_MS,
         });
       } catch (error) {
-        if (prepared.capsule.returnTo && isDefinitiveCrossMachineReturnRefusal(error)) {
+        if (prepared.capsule.cli?.provider === "codex" && isHandoffRefusal(error, CROSS_MACHINE_CLI_HISTORY_REFUSED_CODE)) {
+          // The destination refused before binding the handoff id. A
+          // retry can now prepare a fresh capsule, including a brief.
+          const refused = { ...persisted, record: { ...persisted.record, checkpoint: null } };
+          end(sessionId, refused, "failed", parseCodedErrorMessage(error).message);
+          return;
+        }
+        if (prepared.capsule.returnTo && isHandoffRefusal(error, CROSS_MACHINE_RETURN_REFUSED_CODE)) {
           // The destination explicitly refused the return before committing it.
           // Drop the outbox and remember the refusal: the next move (or a
           // retry) to that machine goes as a new chat there instead.
@@ -1424,8 +1431,8 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     if (persisted.record.state !== "failed" && persisted.record.state !== "unknown") return persisted.record;
     if (running.has(sourceSessionId)) return persisted.record;
     if (options.asBrief) {
-      // Only a fork that failed before it was packed: nothing was sent, so a
-      // brief with the same saved choices can replace it.
+      // Only a fork that failed before the destination could take it.
+      // A brief with the same saved choices can safely replace it.
       if (persisted.record.mode !== "fork" || persisted.record.state !== "failed" || persisted.record.checkpoint != null
         || deps.outbox.read(persisted.record.handoffId)) {
         throw new Error("Only a fork that failed before it was sent can continue as a brief.");

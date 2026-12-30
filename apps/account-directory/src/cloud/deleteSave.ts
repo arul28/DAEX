@@ -82,7 +82,7 @@ export async function lastSave(
 ): Promise<{ ok: true; reportId: string; restedAt: number | null } | SaveRefusal> {
   const row = await env.DB.prepare(`
     select c.backup_rest_at, c.backup_report_at, c.backup_report_id, c.backup_report_state, c.backup_problems_json, s.all_saved, s.ignored_saved,
-      case when s.all_saved = 1 then exists (
+      exists (
         select 1 from cloud_fork_capsules f
         where f.user_id = c.user_id and f.instance_id = c.instance_id
           and f.session_kind = 'cli' and f.provider = 'codex' and f.committed_at is not null
@@ -95,7 +95,7 @@ export async function lastSave(
               and fresh.instance_id = f.instance_id and fresh.session_kind = 'cli' and fresh.provider = 'codex'
               and fresh.committed_at > f.committed_at and fresh.codex_cli_verified_key = fresh.r2_key
           )
-      ) else 0 end as unverified_codex_cli
+      ) as unverified_codex_cli
     from cloud_computers c left join cloud_computer_saves s on s.instance_id = c.instance_id and s.user_id = c.user_id and s.report_id = c.backup_report_id
     where c.instance_id = ?
   `).bind(instanceId).first<Pick<ComputerRow, "backup_rest_at" | "backup_report_at" | "backup_report_id" | "backup_report_state" | "backup_problems_json"> & {
@@ -105,6 +105,9 @@ export async function lastSave(
     ok: false, code, reason, unsaved: true,
     ...(idleCheckAt == null ? {} : { diagnostic: { stage, signal: reportAge(row?.backup_report_id == null ? null : row.backup_report_at, idleCheckAt) } }),
   });
+  // A failed refresh cannot vouch for an older CLI or remove the warning
+  // the person needs before deleting the only copy of its parent turns.
+  if (chats && row?.unverified_codex_cli) return no(BACKUP_INCOMPLETE_CODE, CLOUD_SAVE_CODEX_CLI_SENTENCE, "chats_unconfirmed");
   if (row?.backup_report_id == null) {
     // A wake can clear the active report but leave the previous timestamp.
     return no(BACKUP_NEVER_SAVED_CODE, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, !row ? "unknown" : row.backup_report_at == null ? "no_report" : "no_active_report");
@@ -118,9 +121,6 @@ export async function lastSave(
     row.ignored_saved === null ? "proof_missing" : row.ignored_saved === 0 ? "ignored_unconfirmed" : "unknown");
   if (chats && row.all_saved !== 1) return no(BACKUP_INCOMPLETE_CODE, CLOUD_SAVE_CHATS_LEFT_SENTENCE,
     row.all_saved === 0 ? "chats_unconfirmed" : "unknown");
-  // A pre-upgrade save can lack a CLI's parents. Its terminal screen alone
-  // cannot resume that conversation. Chat has a separate transcript fallback.
-  if (chats && row.unverified_codex_cli) return no(BACKUP_INCOMPLETE_CODE, CLOUD_SAVE_CODEX_CLI_SENTENCE, "chats_unconfirmed");
   return { ok: true, reportId: row.backup_report_id, restedAt: row.backup_rest_at ?? null };
 }
 

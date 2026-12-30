@@ -318,15 +318,33 @@ async function readAccountRollout({ file, stat }: Paginated, home: string, id: s
   return { original, content };
 }
 
+// A conflict ends both readers early. On Node 24.24 returning the iterator
+// of a composed stream can emit an uncaught AbortError on its other half.
+// Let the iterator close the decoder and close its file even on early return.
+async function* standaloneChunks(file: string) {
+  const source = fs.createReadStream(file);
+  if (!file.endsWith(".zst")) {
+    yield* source;
+    return;
+  }
+  const decoder = zlib.createZstdDecompress();
+  const closed = new Promise<void>((resolve) => source.once("close", resolve));
+  source.on("error", (error) => decoder.destroy(error));
+  try {
+    yield* source.pipe(decoder);
+  } finally {
+    source.destroy();
+    await closed;
+  }
+}
+
 // Standalone threads need no flattening. Compare and check one record at a
 // time, including in compressed archives larger than the fork memory budget.
 async function* standaloneRecords(file: string, id: string) {
-  const stream = fs.createReadStream(file);
-  const input = file.endsWith(".zst") ? stream.compose(zlib.createZstdDecompress()) : stream;
   let ordinal: number | undefined;
   const fragments: Buffer[] = [];
   let pending = 0;
-  for await (const chunk of input) {
+  for await (const chunk of standaloneChunks(file)) {
     let start = 0;
     while (start < chunk.length) {
       const end = chunk.indexOf(10, start);

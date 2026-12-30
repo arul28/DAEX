@@ -2076,6 +2076,7 @@ import {
 } from "../../../shared/laneNameFallback";
 import { resolveSubagentCapability } from "../../../shared/subagentCapabilities";
 import {
+  CROSS_MACHINE_CLI_HISTORY_REFUSED_CODE,
   CROSS_MACHINE_HANDOFF_DEFAULT_PROMPT,
   decodeCrossMachineDestinationPreflightArgs,
   crossMachinePreflightRoute,
@@ -77194,24 +77195,32 @@ export function createAgentChatService(args: {
   /** CLIs a move stopped, by handoff id: a move that ends before anything was sent starts them again. */
   const cliStoppedByMove = new Map<string, string>();
 
-  /** The account config home a CLI ran under here, or null for the default. */
+  /** The machine's own login also has a config home. A missing account must
+   * not pull a different Codex account's copy of the same thread. */
   const cliMoveConfigHome = (provider: string, instanceId: string | null): string | null => {
     if (!isProviderInstanceProvider(provider)) return null;
     try {
-      return getMachineProviderInstanceStore().resolve(provider, instanceId ?? undefined).instance.configHome || null;
+      const { instance, fellBack } = getMachineProviderInstanceStore().resolve(provider, instanceId ?? undefined);
+      return provider === "codex" && (fellBack || instance.ownLoginRemoved) ? null : instance.configHome || null;
     } catch {
       return null;
     }
   };
 
+  const recordedCliAccount = (row: TerminalSessionSummary) =>
+    row.resumeMetadata?.instanceId?.trim() || row.resumeMetadata?.launch?.instanceId?.trim() || null;
+
   const cliSourceInstance = async (row: TerminalSessionSummary, provider: string, routed: boolean, conversationId: string | null) => {
-    const metadata = row.resumeMetadata;
-    let instanceId = metadata?.instanceId?.trim() || metadata?.launch?.instanceId?.trim() || null;
+    let instanceId = recordedCliAccount(row);
     if (!routed && !instanceId && provider === "codex") {
+      const store = getMachineProviderInstanceStore();
+      // Older CLIs used the machine's login. Keep its identity after removal
+      // so a copy in another home cannot take its place during a Cloud save.
+      if (store.ownLoginRemovedHere(provider)) return provider;
       // A CLI can predate an account promotion. A restored copy may be
       // newer than the one in the thread's original date directory.
       const holder = conversationId
-        ? await findNewestProviderThreadCopy(provider, conversationId, getMachineProviderInstanceStore().list(provider))
+        ? await findNewestProviderThreadCopy(provider, conversationId, store.list(provider))
         : null;
       instanceId = holder?.home.id ?? currentDefaultInstanceId(provider) ?? null;
     }
@@ -77345,7 +77354,15 @@ export function createAgentChatService(args: {
     // A history-only capsule leaves the CLI running: nothing moves, it is only saved. Its
     // conversation id is read first when the CLI has not named it yet, or the capsule
     // would carry no history and the save would not try again until the CLI changes.
-    if (!historyOnly) assertCliMovable(cliMoveRow(row.id) ?? row);
+    if (!historyOnly) {
+      const latest = cliMoveRow(row.id) ?? row;
+      assertCliMovable(latest);
+      // Restarting after a failed move can migrate a thread. Leave a live
+      // CLI alone if we already know its original account is unavailable.
+      if (provider === "codex" && args.mode === "fork" && !cliMoveConfigHome(provider, recordedCliAccount(latest) ?? provider)) {
+        throw new AdeExpectedError("The Codex CLI's original account is unavailable. Check the account or choose a brief.", "user");
+      }
+    }
     const stopped = historyOnly ? { row: await cliLifecycle.withResumeTarget(row), stopped: false } : await cliLifecycle.stopForMove(row);
     if (stopped.stopped) cliStoppedByMove.set(row.id, handoffId);
     const current = stopped.row;
@@ -77358,7 +77375,7 @@ export function createAgentChatService(args: {
     const configHome = routed
       ? (brain?.status === "ready" ? brain.env[provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"] : null)
       : cliMoveConfigHome(provider, instanceId);
-    let freshReason: string | null = (routed || (provider === "codex" && instanceId)) && !configHome
+    let freshReason: string | null = (routed || provider === "codex") && !configHome
       ? "The CLI's original sign-in is unavailable, so its conversation could not be saved."
       : args.mode === "brief"
       ? `A brief move: the ${cliName} CLI starts fresh there with a brief of this conversation.`
@@ -77394,6 +77411,10 @@ export function createAgentChatService(args: {
       }
     }
 
+    if (!historyOnly && provider === "codex" && args.mode === "fork" && !conversation && (conversationId || !configHome)) {
+      throw new AdeExpectedError("The Codex CLI history could not be copied from its original account. Check the account or choose a brief.", "user");
+    }
+
     const portableText = (value: string): string =>
       portableHandoffText(value, { worktreePath: lane.worktreePath, projectRoot });
     const rawContinuationPrompt = typeof args.continuationPrompt === "string" ? args.continuationPrompt.trim() : "";
@@ -77402,9 +77423,9 @@ export function createAgentChatService(args: {
     const launch = cliMoveLaunch(metadata, route);
     const targetModelId = cliMoveModelId(provider, launch.model ?? null);
     const targetDescriptor = getModelById(targetModelId) ?? getAppDefaultModelDescriptor();
-    // A rest save resumes the scoped history. A live move's fallback brief
-    // looks across provider homes and does not belong in the saved copy.
-    const context = historyOnly ? null : await cliLifecycle.handoffContext(current);
+    // A transcript lookup by thread id can pick another Codex account's
+    // newer, divergent copy. Only use this terminal's output for its brief.
+    const context = historyOnly ? null : await cliLifecycle.handoffContext(current, { terminalOnly: provider === "codex" });
     const brief = targetDescriptor && context
       ? cutTextAtCodePoint(portableText(cliHandoffBrief(current, context, targetDescriptor).trim()), 16_000)
       : "";
@@ -77527,8 +77548,8 @@ export function createAgentChatService(args: {
     const configHome = cliMoveConfigHome(cli.provider, instanceId);
     const sourcePath = conversation.kind === "claude-jsonl"
       ? findClaudeSessionTranscript(conversation.nativeSessionId, current.lane.worktreePath, configHome)?.transcriptPath ?? null
-      : instanceId && !configHome ? null
-      : await findCodexRolloutForTransfer(conversation.nativeSessionId, configHome ?? codexHomeDir(process.env), uuidV7TimestampMs(conversation.nativeSessionId));
+      : !configHome ? null
+      : await findCodexRolloutForTransfer(conversation.nativeSessionId, configHome, uuidV7TimestampMs(conversation.nativeSessionId));
     let unchanged = false;
     try {
       const packed = decodeCrossMachineForkFile(conversation.mainFile, CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED, "CLI conversation");
@@ -77553,13 +77574,15 @@ export function createAgentChatService(args: {
    * A moved CLI's move ended without anything reaching the destination: the
    * CLI this move stopped starts again, resuming its conversation.
    */
-  const restartCliAfterUnsentMove = (sessionId: string, record: AgentChatCrossMachineHandoffRecord): void => {
+  const restartCliAfterUnsentMove = (sessionId: string, record: Pick<AgentChatCrossMachineHandoffRecord, "handoffId" | "state">): void => {
     if (cliStoppedByMove.get(sessionId) !== record.handoffId) return;
     cliStoppedByMove.delete(sessionId);
     if (record.state !== "failed" && record.state !== "cancelled") return;
     // The destination may hold it (its capsule is kept for a reconciling retry).
     if (crossMachineSource.outbox.read(record.handoffId)) return;
     if (!ptyService?.resumeSession) return;
+    const row = cliMoveRow(sessionId);
+    if (row && cliMoveProvider(row) === "codex" && !cliMoveConfigHome("codex", recordedCliAccount(row) ?? "codex")) return;
     void ptyService.resumeSession({ sessionId }).then(() => {
       logger.info("agent_chat.cross_machine_cli_restarted_after_failed_move", { sessionId, handoffId: record.handoffId });
     }).catch((error) => {
@@ -78837,8 +78860,8 @@ export function createAgentChatService(args: {
   /**
    * The destination half of a CLI move, once its lane is ready here: the
    * conversation file goes where the CLI looks for it under this lane's path,
-   * the CLI row is made in the lane, and the CLI resumes it; without a
-   * conversation (or when the resume fails) a fresh CLI starts with the brief.
+   * the CLI row is made in the lane, and the CLI resumes it. A Codex
+   * conversation must resume. Only a separate brief move may replace it.
    * The row id is derived from the handoff id, so a retry finds the row the
    * first attempt made instead of starting a second CLI.
    */
@@ -78901,6 +78924,11 @@ export function createAgentChatService(args: {
         resumeTargetId = placed.conversationId;
       } catch (error) {
         logger.warn("agent_chat.cross_machine_cli_conversation_place_failed", { handoffId, error: getErrorMessage(error) });
+        if (cli.provider === "codex") {
+          // A change after preflight may have landed alongside lane changes.
+          // Retain this move's receipt so only the same capsule can retry.
+          throw new AdeExpectedError("The Codex history could not be installed. No CLI started. Check the destination copy and retry.", "user");
+        }
         notices.push(`Started a new CLI with a brief: ${BRAND.NAME} couldn't write its conversation here (${getErrorMessage(error)}).`);
       }
     } else if (cli.freshReason) {
@@ -78930,6 +78958,7 @@ export function createAgentChatService(args: {
         ...(cli.launch.presetId ? { presetId: cli.launch.presetId } : {}),
       },
       resumeTargetId,
+      requireResume: cli.provider === "codex" && cli.continuation === "resume",
       brief: [
         `This CLI session moved here from ${capsule.source.machineName}; continue its work in this folder.`,
         "",
@@ -79007,7 +79036,24 @@ export function createAgentChatService(args: {
     }
     if (!priorRecord) {
       const history = capsule.cli?.conversation ?? capsule.forkTransport;
-      if (history?.provider === "codex") await requireStandaloneCodexCopy(history, false);
+      if (history?.provider === "codex") {
+        const bytes = await requireStandaloneCodexCopy(history, false);
+        const cli = capsule.cli;
+        if (cli?.provider === "codex" && cli.continuation === "resume") {
+          // Check before importing a lane or binding this handoff id. The
+          // actual write compares again in case the local CLI has advanced.
+          const home = cliMoveConfigHome("codex", movedAccountInstance("codex", cli.accountEmail, cli.accountId)
+            ?? currentDefaultInstanceId("codex") ?? null);
+          try {
+            await planCodexCliPlacement(history.nativeSessionId, home ?? codexConfigHome(), bytes, projectRoot);
+          } catch {
+            throw markExpected(codedError(
+              "The Codex CLI history could not be matched to the destination copy. Both copies were kept. Check the destination history or choose a brief.",
+              CROSS_MACHINE_CLI_HISTORY_REFUSED_CODE,
+            ), "user");
+          }
+        }
+      }
     }
     if (capsule.returnTo) {
       if (!capsule.cli && priorRecord?.state !== "complete" && priorRecord?.state !== "dispatched") {
@@ -109748,7 +109794,7 @@ export function createAgentChatService(args: {
         && (turn.phase === "working" || turn.backgroundAgentCount > 0));
     },
     loadProviderDetail: (detailArgs, options) => loadExternalSessionDetail(detailArgs, options),
-    readCliTranscript: (sessionId) => readCliTranscript(sessionId),
+    readCliTranscript,
     logger,
   });
 
@@ -120508,9 +120554,14 @@ ${schedule.prompt}`
     endSideChat,
     prepareCrossMachineHandoff: async (prepareArgs: AgentChatPrepareCrossMachineHandoffArgs) => {
       const cliRow = cliMoveRow(prepareArgs.sourceSessionId);
-      return cliRow
-        ? await prepareCliCrossMachineMove(prepareArgs, cliRow)
-        : await prepareCrossMachineHandoff(prepareArgs);
+      if (!cliRow) return await prepareCrossMachineHandoff(prepareArgs);
+      // Direct preparation has no orchestrator to deliver noticeEnded.
+      try {
+        return await prepareCliCrossMachineMove(prepareArgs, cliRow);
+      } catch (error) {
+        restartCliAfterUnsentMove(cliRow.id, { handoffId: prepareArgs.handoffId, state: "failed" });
+        throw error;
+      }
     },
     /**
      * The fork capsule an ADE Cloud computer saves at rest

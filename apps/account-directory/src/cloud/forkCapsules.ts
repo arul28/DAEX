@@ -355,7 +355,11 @@ export async function deleteCapsule(env: CloudEnv, userId: string, machineKey: s
   // replacement alone until the computer confirms the edit again.
   for (let attempt = 0; attempt < (options?.onlyCli ? 1 : 2); attempt += 1) {
     const row = await readRow(env, userId, machineKey, chatId);
-    if (!row || (options?.onlyCli && row.session_kind !== "cli")) return true;
+    if (!row) return true;
+    // The first upload only gets its kind at commit. Once deletion is
+    // confirmed, retire that upload too so a late commit can't restore it.
+    const firstUpload = row.session_kind == null && row.committed_at == null && row.pending_r2_key != null;
+    if (options?.onlyCli && row.session_kind !== "cli" && !firstUpload) return true;
     const targets = [partsOf(row.r2_key), ...(row.pending_r2_key && row.pending_r2_key !== row.r2_key ? [partsOf(row.pending_r2_key)] : [])];
     const now = Date.now();
     const still = rowStill(row);

@@ -4333,53 +4333,23 @@ describe("createAgentChatService", () => {
       }
     });
 
-    it("keeps a key-bound automated CLI on its source and restores its Cloud copy only with that route", async () => {
-      const keys = await import("../ai/apiKeyStore");
-      const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
-        provider: "openai", credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "",
-      });
-      vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-key");
-      vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox02");
-      const stop = vi.fn();
-      const create = vi.fn(async (args: any) => sessionService.create(args));
-      const { service, sessionService } = createService({
-        ptyService: { stopAndWaitForExit: stop, create, getRuntimeState: () => "idle", canAcceptScheduledTurn: () => true },
-      });
-      try {
-        const sessionId = "bound-cli";
-        sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex", ptyId: "live" });
-        const metadata = { provider: "codex", launch: { credentialId: "default" }, inheritedUnattended: true };
-        Object.assign(mockState.sessions.get(sessionId)!, { resumeMetadata: metadata });
-        const args = { sourceSessionId: sessionId, handoffId: "bound-cli-move", targetModelId: "openai/gpt-5.5" };
-        await expect(service.prepareCrossMachineHandoff({ ...args, mode: "brief" })).rejects.toThrow(/automated CLI/);
-        metadata.inheritedUnattended = false;
-        await expect(service.prepareCrossMachineHandoff({ ...args, mode: "fork" })).rejects.toThrow(/key or preset/);
-        expect(stop).not.toHaveBeenCalled();
-        metadata.inheritedUnattended = true;
-        sessionService.end({ sessionId, status: "completed" });
-        const { capsule } = await service.prepareCloudRestCapsule(args);
-        expect(capsule).toMatchObject({ source: { inheritedUnattended: true }, cli: { launch: { credentialId: "default" } } });
-        expect(JSON.stringify(capsule)).not.toContain("test-key");
-        const restore = { sessionId: "restored-cli", laneId: "lane-1", toolType: "codex", title: null, capsule, prompt: "Continue", clientMessageId: "m1" };
-        await service.restoreSavedCloudCli(restore);
-        expect(create.mock.calls[0]?.[0].runtimeCliLaunch).toMatchObject({ credentialId: "default", inheritedUnattended: true });
-        summary.mockReturnValue(null);
-        await expect(service.restoreSavedCloudCli({
-          ...restore, sessionId: "screen-only", capsule: null, cliRoute: { credentialId: "default", inheritedUnattended: true },
-        })).rejects.toThrow(/API key/);
-        expect(create).toHaveBeenCalledTimes(1);
-      } finally {
-        vi.unstubAllEnvs();
-        service.forceDisposeAll();
-      }
-    });
-
     it("checks a paginated CLI against the inherited turns it packed and preserves the original byte offsets on return", async () => {
       installCleanCrossMachineGitFixture();
       const home = path.join(tmpHomeRoot, "codex-cli-history");
       process.env.CODEX_HOME = home;
       let restarting = false;
-      const { service, sessionService } = createService({ ptyService: { isCliResumePending: () => restarting } });
+      const resume = vi.fn(async () => undefined);
+      const { service, sessionService } = createService({ ptyService: {
+        isCliResumePending: () => restarting,
+        stopAndWaitForExit: async (id: string) => {
+          sessionService.end({ sessionId: id, status: "completed" });
+          return true;
+        },
+        resumeSession: resume,
+        previewTerminal: async () => ({ transcript: "Current terminal only" }),
+        getRuntimeState: () => "idle",
+        canAcceptScheduledTurn: () => true,
+      } });
       const sessionId = "cli-paginated";
       const parent = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001";
       const thread = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0002";
@@ -4397,7 +4367,7 @@ describe("createAgentChatService", () => {
       fs.writeFileSync(childPath, original);
       sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex" });
       sessionService.end({ sessionId, status: "completed" });
-      mockState.sessions.get(sessionId)!.resumeMetadata = { provider: "codex", targetId: thread };
+      mockState.sessions.get(sessionId)!.resumeMetadata = { provider: "codex", targetId: thread, instanceId: "codex" };
       const prepared = await service.prepareCrossMachineHandoff({
         sourceSessionId: sessionId, handoffId: "cli-handoff-paged", mode: "fork", targetModelId: "openai/gpt-5.4",
       });
@@ -4409,6 +4379,8 @@ describe("createAgentChatService", () => {
       const packed = gunzipFromBase64(conversation.mainFile.contentBase64Gzip);
       expect(packed.toString()).toContain("Shared");
       expect(conversation.codexPaginated).toBe(true);
+      const rest = await service.prepareCloudRestCapsule({ sourceSessionId: sessionId, handoffId: "paged-rest", targetModelId: "openai/gpt-5.4" });
+      expect(rest.capsule.cli?.conversation?.codexPaginated).toBe(true);
       await expect(service.preflightSavedCloudCli("codex", undefined, prepared.capsule)).resolves.toBeUndefined();
       for (const content of [original, packed.toString() + '{"ordinal":4,', packed.toString().replace('"Shared"', '"Divergent"')]) {
         const older = structuredClone(prepared.capsule);
@@ -4419,6 +4391,10 @@ describe("createAgentChatService", () => {
         if (content === original) {
           const capsuleFingerprint = createHash("sha256").update(stableStringify(older)).digest("hex");
           await expect(service.acceptCrossMachineHandoff({ capsule: older, capsuleFingerprint })).rejects.toThrow(/more history/);
+        } else if (content.includes("Divergent")) {
+          const capsuleFingerprint = createHash("sha256").update(stableStringify(older)).digest("hex");
+          await expect(service.acceptCrossMachineHandoff({ capsule: older, capsuleFingerprint }))
+            .rejects.toMatchObject({ code: "cross_machine_cli_history_refused" });
         }
         expect(fs.readFileSync(childPath, "utf8")).toBe(original);
       }
@@ -4429,6 +4405,31 @@ describe("createAgentChatService", () => {
       await placeCliConversation({ conversation, mainContent: Buffer.concat([packed, suffix]), sideFiles: [], targetCwd: "/return", configHome: home });
       expect(fs.readFileSync(childPath, "utf8")).toBe(original + suffix.toString());
       await expect(validate()).rejects.toThrow(/changed after the move/);
+
+      const removed = { sourceSessionId: sessionId, handoffId: "removed-home", targetModelId: "openai/gpt-5.4" };
+      mockState.sessions.get(sessionId)!.resumeMetadata = { provider: "codex", targetId: thread, instanceId: "removed" };
+      await expect(service.prepareCrossMachineHandoff({ ...removed, mode: "fork" })).rejects.toThrow(/original account/);
+      fs.appendFileSync(childPath, '{"ordinal":5,"type":"event_msg","payload":{"type":"agent_message","message":"Other account only"}}\n');
+      const brief = await service.prepareCrossMachineHandoff({ ...removed, mode: "brief" });
+      expect(brief.capsule.cli?.continuation).toBe("fresh");
+      expect(brief.capsule.brief).toContain("Current terminal only");
+      expect(brief.capsule.brief).not.toContain("Other account only");
+      expect(resume).not.toHaveBeenCalled();
+
+      // Direct preparation has no orchestrator to restart a CLI that it stopped.
+      const liveId = "live-paginated";
+      sessionService.create({ sessionId: liveId, laneId: "lane-1", toolType: "codex", ptyId: "live" });
+      mockState.sessions.get(liveId)!.resumeMetadata = { provider: "codex", targetId: thread, instanceId: "removed" };
+      await expect(service.prepareCrossMachineHandoff({ ...removed, sourceSessionId: liveId, mode: "fork" })).rejects.toThrow(/original account/);
+      expect(sessionService.get(liveId)?.status).toBe("running");
+      expect(resume).not.toHaveBeenCalled();
+      mockState.sessions.get(liveId)!.resumeMetadata = { provider: "codex", targetId: thread, instanceId: "codex" };
+      fs.unlinkSync(parentPath);
+      await expect(service.prepareCrossMachineHandoff({
+        sourceSessionId: liveId, handoffId: "missing-parent", mode: "fork", targetModelId: "openai/gpt-5.4",
+      })).rejects.toThrow(/complete conversation/);
+      expect(resume).toHaveBeenCalledWith({ sessionId: liveId });
+      expect(resume).toHaveBeenCalledTimes(1);
     });
 
     it("moves a tracked CLI's schedule once and refuses new work on the old machine", async () => {

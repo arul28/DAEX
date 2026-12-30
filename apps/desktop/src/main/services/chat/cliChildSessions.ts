@@ -100,7 +100,7 @@ export function createCliChildSessionAccess(options: CliChildSessionAccessOption
     };
   };
 
-  const readCliTranscript = async (sessionId: string): Promise<{
+  const readCliTranscript = async (sessionId: string, { terminalOnly = false } = {}): Promise<{
     sessionId: string;
     entries: AgentChatTranscriptEntry[];
     truncated: boolean;
@@ -113,7 +113,7 @@ export function createCliChildSessionAccess(options: CliChildSessionAccessOption
     const provider = lineage?.provider ?? row.resumeMetadata?.provider ?? "";
     let providerMessage: string | null = null;
     try {
-      if (provider) providerMessage = await options.readProviderMessage(row, provider);
+      if (provider && !terminalOnly) providerMessage = await options.readProviderMessage(row, provider);
     } catch {
       providerMessage = null;
     }

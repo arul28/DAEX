@@ -114,7 +114,8 @@ async function copyKeys(env: CloudEnv, userId: string, sessionId: string): Promi
   const rows = (await env.DB.prepare(`
     select machine_key from cloud_chat_copies where user_id = ? and chat_id = ?
     union select machine_key from cloud_session_copies where user_id = ? and session_id = ?
-    union select machine_key from cloud_fork_capsules where user_id = ? and chat_id = ? and session_kind = 'cli'
+    union select machine_key from cloud_fork_capsules where user_id = ? and chat_id = ?
+      and (session_kind = 'cli' or (session_kind is null and committed_at is null and pending_r2_key is not null))
   `).bind(userId, sessionId, userId, sessionId, userId, sessionId).all<{ machine_key: string }>()).results ?? [];
   return rows.map((row) => row.machine_key);
 }

@@ -93,6 +93,25 @@ describe("switchAccount", () => {
     return relative;
   }
 
+  it("keeps a legacy CLI from saving another account's history after the machine login was removed", async () => {
+    const store = getMachineProviderInstanceStore();
+    const originalHome = store.getDefault("codex").configHome;
+    const alternate = store.create({ provider: "codex", label: "Alternate" }).instance;
+    await signIn("codex", originalHome, "original@example.com");
+    await signIn("codex", alternate.configHome, "alternate@example.com");
+    writeCodexRollout(alternate.configHome, threadIdToSwitch);
+    await store.removeOwnLogin({ provider: "codex", email: "original@example.com" });
+    const { service, sessionService } = createService();
+    const sessionId = "legacy-account-cli";
+    sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex" });
+    sessionService.end({ sessionId, status: "completed" });
+    mockState.sessions.get(sessionId)!.resumeMetadata = { provider: "codex", targetId: threadIdToSwitch };
+    const args = { sourceSessionId: sessionId, handoffId: "legacy-cloud-save", targetModelId: "openai/gpt-5.4" };
+    const { capsule } = await service.prepareCloudRestCapsule(args);
+    expect(capsule.cli?.conversation).toBeUndefined();
+    expect(capsule.cli?.accountEmail).toBeUndefined();
+  });
+
   async function codexChatOnWorkAccount(overrides: Record<string, unknown> = {}) {
     const store = getMachineProviderInstanceStore();
     const work = store.create({ provider: "codex", label: "Work" }).instance;
@@ -265,6 +284,47 @@ describe("switchAccount", () => {
   });
 });
 
+it("keeps a key-bound automated CLI on its source and restores its Cloud copy only with that route", async () => {
+  const keys = await import("../ai/apiKeyStore");
+  const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+    provider: "openai", credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "",
+  });
+  vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-key");
+  vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox02");
+  const stop = vi.fn();
+  const create = vi.fn(async (args: any) => sessionService.create(args));
+  const { service, sessionService } = createService({
+    ptyService: { stopAndWaitForExit: stop, create, getRuntimeState: () => "idle", canAcceptScheduledTurn: () => true },
+  });
+  try {
+    const sessionId = "bound-cli";
+    sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex", ptyId: "live" });
+    const metadata = { provider: "codex", launch: { credentialId: "default" }, inheritedUnattended: true };
+    Object.assign(mockState.sessions.get(sessionId)!, { resumeMetadata: metadata });
+    const args = { sourceSessionId: sessionId, handoffId: "bound-cli-move", targetModelId: "openai/gpt-5.5" };
+    await expect(service.prepareCrossMachineHandoff({ ...args, mode: "brief" })).rejects.toThrow(/automated CLI/);
+    metadata.inheritedUnattended = false;
+    await expect(service.prepareCrossMachineHandoff({ ...args, mode: "fork" })).rejects.toThrow(/key or preset/);
+    expect(stop).not.toHaveBeenCalled();
+    metadata.inheritedUnattended = true;
+    sessionService.end({ sessionId, status: "completed" });
+    const { capsule } = await service.prepareCloudRestCapsule(args);
+    expect(capsule).toMatchObject({ source: { inheritedUnattended: true }, cli: { launch: { credentialId: "default" } } });
+    expect(JSON.stringify(capsule)).not.toContain("test-key");
+    const restore = { sessionId: "restored-cli", laneId: "lane-1", toolType: "codex", title: null, capsule, prompt: "Continue", clientMessageId: "m1" };
+    await service.restoreSavedCloudCli(restore);
+    expect(create.mock.calls[0]?.[0].runtimeCliLaunch).toMatchObject({ credentialId: "default", inheritedUnattended: true });
+    summary.mockReturnValue(null);
+    await expect(service.restoreSavedCloudCli({
+      ...restore, sessionId: "screen-only", capsule: null, cliRoute: { credentialId: "default", inheritedUnattended: true },
+    })).rejects.toThrow(/API key/);
+    expect(create).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.unstubAllEnvs();
+    service.forceDisposeAll();
+  }
+});
+
 it("restores a paginated Codex fork after its parents disappear, excluding later turns on each branch", async () => {
   const home = path.join(tmpHomeRoot, "codex-paged");
   process.env.CODEX_HOME = home;
@@ -288,10 +348,11 @@ it("restores a paginated Codex fork after its parents disappear, excluding later
       ...(from ? { history_base: { thread_id: from, end_ordinal_exclusive: ordinal, end_byte_offset: Buffer.byteLength(prefix) } } : {}),
     },
   }) + "\n";
-  const initial = header(0, root) + message(1, "First 🐢");
-  const branch = header(2, parent, root, initial) + message(3, "Second");
-  fs.writeFileSync(file(parent), branch + message(4, "Unrelated branch"));
-  fs.writeFileSync(file(leaf), header(4, leaf, parent, branch) + message(5, "Third"));
+  const context = (ordinal: number, cwd: string) => JSON.stringify({ ordinal, type: "turn_context", payload: { cwd } }) + "\n";
+  const initial = header(0, root) + context(1, "/old/root") + message(2, "First 🐢");
+  const branch = header(3, parent, root, initial) + message(4, "Second");
+  fs.writeFileSync(file(parent), branch + message(5, "Unrelated branch"));
+  fs.writeFileSync(file(leaf), header(5, leaf, parent, branch) + context(6, "/old/leaf") + message(7, "Third"));
   const request = { sourceSessionId: chat.id, handoffId: "paged-history", targetModelId: "openai/gpt-5.5" };
   // A missing or mismatched ancestor must leave Chat on its existing
   // transcript replay path, never a native copy with turns missing.
@@ -300,7 +361,7 @@ it("restores a paginated Codex fork after its parents disappear, excluding later
   fs.writeFileSync(file(root), initial.replace('"ordinal":1', '"ordinal":9'));
   const mismatched = await service.prepareCloudRestCapsule(request);
   expect(mismatched.capsule.forkTransport).toBeUndefined();
-  fs.writeFileSync(file(root), initial + message(2, "Unrelated parent"));
+  fs.writeFileSync(file(root), initial + message(3, "Unrelated parent"));
   const { capsule } = await service.prepareCloudRestCapsule(request);
   expect(capsule.forkTransport?.kind).toBe("codex-rollout");
   fs.unlinkSync(file(root));
@@ -317,7 +378,10 @@ it("restores a paginated Codex fork after its parents disappear, excluding later
   const [first, ...body] = fs.readFileSync(placed!, "utf8").split("\n");
   expect(JSON.parse(first)).toMatchObject({ ordinal: 0, payload: { id, session_id: id, forked_from_id: leaf, history_mode: "paginated" } });
   expect(JSON.parse(first).payload.history_base).toBeUndefined();
-  expect(body.join("\n")).toBe(message(1, "First 🐢") + message(3, "Second") + message(5, "Third"));
+  const cwd = JSON.parse(first).payload.cwd;
+  expect(cwd).toBeTruthy();
+  expect(cwd).not.toBe("/old/home");
+  expect(body.join("\n")).toBe(context(1, cwd) + message(2, "First 🐢") + message(4, "Second") + context(6, cwd) + message(7, "Third"));
   expect(fs.readFileSync(file(leaf), "utf8")).toBe(stale);
   expect(mockState.codexRequestPayloads.some(({ method }) => method === "turn/start")).toBe(false);
 });

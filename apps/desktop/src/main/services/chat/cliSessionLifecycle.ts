@@ -84,7 +84,7 @@ export type CliSessionLifecycleDeps = {
     options: { includeAdeOwned: true },
   ) => Promise<ExternalSessionDetail>;
   /** The CLI's last provider message and terminal lines (`cliChildSessions.readCliTranscript`). */
-  readCliTranscript?: (sessionId: string) => Promise<{ entries: AgentChatTranscriptEntry[] } | null>;
+  readCliTranscript?: (sessionId: string, options?: { terminalOnly?: boolean }) => Promise<{ entries: AgentChatTranscriptEntry[] } | null>;
   logger: LoggerLike;
 };
 
@@ -525,7 +525,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
    * conversation file when ADE knows its id and can read it, else the CLI's
    * last message and terminal lines.
    */
-  const handoffContext = async (row: TerminalSessionSummary): Promise<CliHandoffContext> => {
+  const handoffContext = async (row: TerminalSessionSummary, options: { terminalOnly?: boolean } = {}): Promise<CliHandoffContext> => {
     const current = await withResumeTarget(row);
     const resumeProvider = current.resumeMetadata?.provider ?? providerFromTool(current.toolType ?? null);
     const provider = resumeProvider && isExternalSessionProvider(resumeProvider) ? resumeProvider : null;
@@ -533,7 +533,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
       ? text(current.resumeMetadata?.targetId)
       : null;
     const model = text(current.resumeMetadata?.launch?.model);
-    if (provider && conversationId && deps.loadProviderDetail) {
+    if (!options.terminalOnly && provider && conversationId && deps.loadProviderDetail) {
       try {
         const detail = await deps.loadProviderDetail({ provider, sessionId: conversationId }, { includeAdeOwned: true });
         const messages = detail.messages.filter((message) => message.text.trim().length > 0);
@@ -566,7 +566,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
         });
       }
     }
-    const terminal = await deps.readCliTranscript?.(row.id).catch(() => null) ?? null;
+    const terminal = await deps.readCliTranscript?.(row.id, options).catch(() => null) ?? null;
     return {
       provider,
       conversationId,
@@ -628,7 +628,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     provider: AgentChatCliLaunchProvider;
     resumeMetadata: TerminalResumeMetadata;
     resumeTargetId: string | null;
-    /** A queued Cloud continuation must never run without its saved conversation. */
+    /** A native Codex move or queued Cloud continuation needs its original conversation. */
     requireResume?: boolean;
     brief: string;
     beforeLaunch?: () => void;
