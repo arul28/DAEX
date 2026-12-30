@@ -1,0 +1,4 @@
+{
+  "wide": { "url": 11, "open": 6, "inspect": 4, "hover": 4, "select": 6, "ask": 20, "reply": 13, "update": 8 },
+  "square": { "url": 11, "open": 6, "inspect": 4, "hover": 4, "select": 6, "ask": 20, "reply": 13, "update": 8 }
+}
