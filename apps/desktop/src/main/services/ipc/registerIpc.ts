@@ -10176,7 +10176,7 @@ export function registerIpc({
     _event,
     arg: DraftClaimArgs,
   ): Promise<DraftEntry | null> => {
-    return claimDraft(ensureDbContext().db, arg?.id ?? "");
+    return claimDraft(ensureDbContext().db, arg?.id ?? "", arg?.expectedUpdatedAt);
   });
 
   handle(IPC.agentChatDraftsSendNow, async (
