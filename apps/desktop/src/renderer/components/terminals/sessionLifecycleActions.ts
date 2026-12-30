@@ -970,9 +970,14 @@ function confirmsCliHandoff(args: AgentChatHandoffArgs, result: AgentChatHandoff
   // may inherit a sign-in, API route, key revision or fallback model.
   if (!choice) return isFreeModelId(modelId) && !presetId && session.provider === "opencode" && session.model === modelId
     && !session.credentialId && !session.connectionKeyVersion && !session.instanceId && !session.antigravityGoogle;
-  if (choice.harness === "codex" && (session.permissionMode !== args.permissionMode
-    || (args.permissionMode === "plan" ? session.codexSandbox !== "read-only"
-      : args.permissionMode !== "full-auto" || session.codexSandbox !== "danger-full-access" || session.codexApprovalPolicy !== "never"))) return false;
+  if (choice.harness === "codex") {
+    if (session.permissionMode !== args.permissionMode || session.codexConfigSource !== "flags") return false;
+    if (args.permissionMode === "plan") {
+      if (session.codexSandbox !== "read-only" || session.codexApprovalPolicy !== "on-request") return false;
+    } else if (args.permissionMode !== "full-auto" || session.codexSandbox !== "danger-full-access" || session.codexApprovalPolicy !== "never") {
+      return false;
+    }
+  }
   // Native CLI tokens may be shorter than their canonical IDs. A direct
   // model is already raw, even when its spelling matches a registry entry.
   const descriptor = presetId ? undefined : getModelById(modelId);
